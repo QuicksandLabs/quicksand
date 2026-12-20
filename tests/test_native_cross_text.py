@@ -34,6 +34,36 @@ check({kind} x, {kind} y) {{
 class CrossText(CrossCase):
     test_literal_and_dynamic_length_and_units = test_utf16.Utf16Tests.test_literal_and_dynamic_length_and_units
 
+    def test_strip_byte_sets_in_strided_views(self):
+        rng = random.Random(42608)
+        source = ["""
+check(str text, str chars) {
+    print(text.strip(chars), text.lstrip(chars), text.rstrip(chars), sep="|")
+}
+ascii sample = "++word++"
+print(sample.strip("+"))
+"""]
+        want = ["word\n"]
+        cases = [("", ""), ("", "a"), ("a", ""), ("aaaa", "a"), ("\0\tword\t\0", "\0\t")]
+        for _ in range(45):
+            alphabet = "a\0z\x7f"
+            text = "".join(rng.choices(alphabet, k=rng.randrange(64)))
+            chars = "".join(rng.choices(alphabet, k=rng.randrange(9)))
+            cases.append((text, chars))
+        for text, chars in cases:
+            value = encoded(text, rng.choice([-5, -2, -1, 1, 2, 4]))
+            sample = encoded(chars, rng.choice([-3, -1, 1, 2, 5]))
+            source.append(f"check({value}, {sample})")
+            raw, remove = text.encode(), chars.encode()
+            want.append(b"|".join([raw.strip(remove), raw.lstrip(remove), raw.rstrip(remove)]).decode() + "\n")
+        self.source("\n".join(source))
+        for arch in TARGETS:
+            with self.subTest(target=arch):
+                cold, listing = self.build(arch, "--asm", "--no-cache", "-j1")
+                self.assertIn(b"check:", listing)
+                self.assertEqual(self.build(arch, "-j4")[0], cold)
+                self.expect(arch, "".join(want).encode())
+
     def test_noncontiguous_search_and_relations(self):
         rng = random.Random(3428121)
         source = [checker("str")]

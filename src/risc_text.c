@@ -105,13 +105,48 @@ static void trim(Risc *e, unsigned width, bool left) {
     r_bind(e, done);
 }
 
+static void trim_bytes(Risc *e, bool left) {
+    Label *loop = r_label(), *scan = r_label(), *match = r_label(), *done = r_label();
+    if (!left) {
+        r_binary(e, MUL, RR_T3, RR_T1, RR_T2);
+        r_binary(e, ADD, RR_T3, RR_T3, RR_T0);
+    }
+    r_bind(e, loop);
+    r_branch(e, RC_EQ, RR_T1, RR_ZERO, done);
+    if (!left) r_binary(e, SUB, RR_T3, RR_T3, RR_T2);
+    r_memory(e, true, 1, RR_T4, left ? RR_T0 : RR_T3, 0);
+    r_move(e, RR_A3, RR_A0);
+    r_move(e, RR_A4, RR_A1);
+    r_bind(e, scan);
+    r_branch(e, RC_EQ, RR_A4, RR_ZERO, done);
+    r_memory(e, true, 1, RR_T5, RR_A3, 0);
+    r_branch(e, RC_EQ, RR_T5, RR_T4, match);
+    r_binary(e, ADD, RR_A3, RR_A3, RR_A2);
+    r_step(e, RR_A4, RR_A4, -1);
+    r_jump(e, scan);
+    r_bind(e, match);
+    if (left) r_binary(e, ADD, RR_T0, RR_T0, RR_T2);
+    r_step(e, RR_T1, RR_T1, -1);
+    r_jump(e, loop);
+    r_bind(e, done);
+}
+
 static void strip(Risc *e, RFunction *f, Instruction *op, unsigned width) {
     r_move(e, RR_T0, r_read(e, f, op->a, 0, RR_T0));
     r_move(e, RR_T1, r_length(e, f, op->a, RR_T1));
     if (width == 2) r_load(e, RR_T2, 2);
     else r_stride(e, f, op->a, RR_T2);
-    if ((op->imm & 255) != RSTRIP) trim(e, width, true);
-    if ((op->imm & 255) != LSTRIP) trim(e, width, false);
+    unsigned method = op->imm & 255;
+    if (op->b) {
+        r_move(e, RR_A0, r_read(e, f, op->b, 0, RR_A0));
+        r_move(e, RR_A1, r_length(e, f, op->b, RR_A1));
+        r_stride(e, f, op->b, RR_A2);
+        if (method != RSTRIP) trim_bytes(e, true);
+        if (method != LSTRIP) trim_bytes(e, false);
+    } else {
+        if (method != RSTRIP) trim(e, width, true);
+        if (method != LSTRIP) trim(e, width, false);
+    }
     if (width == 1 && e->strided) {
         r_step(e, RR_T2, RR_T2, -1);
         r_shift(e, LEFT, RR_T2, RR_T2, 32);

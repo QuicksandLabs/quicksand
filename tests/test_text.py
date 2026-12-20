@@ -508,7 +508,7 @@ print(part, text)
             ('print("a".rstrip(0))', "cannot convert"),
         ]:
             self.reject(text, message)
-        self.source('print("a".strip("a"))')
+        self.source('utf8 s = "a"\nprint(s.strip("a"))')
         for target in ["rv64gc", "armv8.2-a"]:
             with self.subTest(target=target):
                 result = self.command("build", "--target=" + target, status=1)
