@@ -123,7 +123,7 @@ typedef struct {
     Type type;
     uint32_t shape;
     Node *value;
-    bool copy, captured;
+    bool copy, captured, reference;
     uint8_t text_access, rest, atomic;
 } Param;
 
@@ -755,6 +755,14 @@ Source read_source(const char *path);
 Tokens lex(Source *source);
 static inline bool is(const Token *t, const char *text) {
     return (t->kind == NAME || t->kind == SYMBOL) && *t->text == *text && !strcmp(t->text, text);
+}
+static inline bool assigned_name(const Token *t) {
+    static const char *const updates[] = {"=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", "&=", "|=", "^=",
+                                          "++", "--"};
+    if (t->kind != NAME || is(t - 1, ".") || is(t - 1, "->") || is(t - 1, "*") || is(t - 1, "&")) return false;
+    for (size_t j = 0; j < sizeof(updates) / sizeof(*updates); ++j)
+        if (is(t + 1, updates[j])) return true;
+    return false;
 }
 Module *parse(Program *program, char *path, Token *site);
 Function *resolve(Module *module, Token *name);

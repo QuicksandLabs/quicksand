@@ -199,6 +199,8 @@ static Ref borrow_object(Check *s, Node *node, Type type, Receivers **keep, int 
     TypeRule *rule = base->interface;
     if (!r || (!rule && !derives(r, base)) || (input.type & TAINT))
         error(t, "cannot borrow %s as %s", type_string(input.type), type_string(type));
+    if (rule && r->callable && r->borrows)
+        unsupported(t, "a function type for a lambda that changes a captured variable or captures a pointer");
     if (rule) add_receiver(s, rule, r, t);
     Receivers *owners = *keep = allocate(sizeof(Receivers) + sizeof(Ref));
     owners->count = 1;

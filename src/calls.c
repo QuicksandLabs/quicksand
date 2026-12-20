@@ -244,6 +244,7 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
     for (int j = 0; value && j < value->count; ++j) {
         int index = f->count - f->captures + j;
         args[index] = field_ref(callee, value->fields[j]);
+        if (pointer_type(args[index].type)) args[index] = pointer_value(s, args[index]);
         types[index] = value->fields[j].type;
     }
     if (pending || rest[0].pending) literal_arguments(s, f, pending, rest, bindings, args, types);
@@ -743,6 +744,7 @@ static bool lambda_parameter(Function *f, Token *t) {
 
 static bool capturable(Type type) {
     if (integer(type) || floating(type) || unqualified(type) == BOOL || string(type) || table_type(type)) return true;
+    if (pointer_type(type)) return true;
     if (type & LIST) return capturable(list_leaf(type));
     Record *r = record(type);
     if (!r || r->capability || r->view_of || r->destroyers || r->links || r->pool || r->task || r->worker)
@@ -750,6 +752,35 @@ static bool capturable(Type type) {
     for (int j = 0; j < r->count; ++j)
         if (!capturable(r->fields[j].type)) return false;
     return true;
+}
+
+static bool written_capture(Check *s, Function *f, Token *name) {
+    for (Token *t = f->start; t < f->end; ++t)
+        if (is(t, name->text) && assigned_name(t) && !lambda_parameter(f, t)) return true;
+    Function *owner = f->owner;
+    Token *end = owner && owner->end ? owner->end : s->module->tokens.data + s->module->tokens.count;
+    for (Token *t = f->end; t < end; ++t)
+        if (is(t, name->text) && assigned_name(t)) return true;
+    return false;
+}
+
+static void dereference_captures(Node *n, const Param *captures, int count) {
+    for (; n; n = n->next) {
+        if (n->kind == IDENT) {
+            for (int j = 0; j < count; ++j) {
+                if (!captures[j].reference || !is(n->token, captures[j].name->text)) continue;
+                Node *inner = allocate(sizeof(Node));
+                *inner = (Node){.kind = IDENT, .token = n->token};
+                Node *next = n->next;
+                *n = (Node){.kind = DEREFERENCE, .token = n->token, .a = inner, .next = next};
+                break;
+            }
+            continue;
+        }
+        Node *children[] = {n->a, n->b, n->c, n->d, n->bound, n->invariants};
+        for (size_t j = 0; j < sizeof(children) / sizeof(*children); ++j)
+            if (children[j]) dereference_captures(children[j], captures, count);
+    }
 }
 
 static void resolve_captures(Check *s, Function *f) {
@@ -769,7 +800,16 @@ static void resolve_captures(Check *s, Function *f) {
     if (!count) return;
     Param *params = allocate((size_t)(f->count + count) * sizeof(Param));
     if (f->count) memcpy(params, f->params, (size_t)f->count * sizeof(Param));
-    for (int j = 0; j < count; ++j) params[f->count + j] = (Param){.name = names[j], .captured = true};
+    bool rewrite = false;
+    for (int j = 0; j < count; ++j) {
+        Variable *outer = lookup(s, names[j], false);
+        Type type = outer->ref.type;
+        bool scalar = integer(type) || floating(type) || unqualified(type) == BOOL;
+        bool reference = outer->reference || (scalar && written_capture(s, f, names[j]));
+        params[f->count + j] = (Param){.name = names[j], .captured = true, .reference = reference};
+        rewrite |= reference;
+    }
+    if (rewrite) dereference_captures(f->body, params + f->count, count);
     f->params = params;
     if (f->scheme) {
         TypePattern *patterns = allocate((size_t)(f->count + count) * sizeof(*patterns));
@@ -811,12 +851,19 @@ Ref function_value(Check *s, Token *site, Function *f) {
     if (s->context) f = context_function(s, f);
     Ref values[MAX_ARGS];
     for (int j = 0; j < f->captures; ++j) {
-        Token *name = f->params[f->count - f->captures + j].name;
+        Param *param = f->params + f->count - f->captures + j;
+        Token *name = param->name;
         Variable *v = lookup(s, name, false);
         if (!v) error(name, "captured name '%s' is not in scope where the lambda is created", name->text);
         Node *read = allocate(sizeof(Node));
         *read = (Node){.kind = IDENT, .token = name};
+        if (param->reference && !v->reference) {
+            Node *address = allocate(sizeof(Node));
+            *address = (Node){.kind = ADDRESS_OF, .token = name, .a = read, .name = name};
+            read = address;
+        }
         values[j] = value(s, read, UNKNOWN);
+        if (param->reference) continue;
         if (!capturable(values[j].type))
             unsupported(name, format("capturing a %s variable in a lambda", type_string(values[j].type)));
         for (Loop *loop = s->loop; loop; loop = loop->outer) {
@@ -834,8 +881,10 @@ Ref function_value(Check *s, Token *site, Function *f) {
         return aggregate(s, empty, r);
     }
     int dst = slots(s, site, r->slots);
-    for (int j = 0; j < r->count; ++j)
+    for (int j = 0; j < r->count; ++j) {
         emit(s, site, COPY, dst + r->fields[j].offset, values[j].slot, 0, values[j].type);
+        if (s->instance->pointers) copy_pointers(s, site, dst + r->fields[j].offset, values[j].slot, values[j].type);
+    }
     return reference(dst, r->type);
 }
 

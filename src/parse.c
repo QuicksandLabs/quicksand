@@ -891,6 +891,14 @@ static Node *lambda(Parser *p) {
     p->group = group;
     f->end = p->at;
     p->function = owner;
+    if (owner && !owner->addresses) {
+        Token *first = owner->start ? owner->start : p->module->tokens.data;
+        for (Token *t = f->body->token; t < f->end && !owner->addresses; ++t) {
+            if (!assigned_name(t)) continue;
+            for (Token *at = first; at < open && !owner->addresses; ++at)
+                if (at->kind == NAME && is(at, t->text)) owner->addresses = true;
+        }
+    }
     Function **tail = &p->module->lambdas;
     while (*tail) tail = &(*tail)->next;
     *tail = f;
