@@ -378,3 +378,36 @@ print(saved.len(), word.len(), word[0], word[-1])
                 data = b"a" * length + b"z\n"
                 self.assertEqual(self.command("run", stdin=data).stdout,
                                  f"{length + 1} {4 * (length + 1)} 97 122\n".encode())
+
+    def test_utf8_negative_slice_lint(self):
+        self.source('utf8 s = "héllo"\nprint(s[-3:])')
+        result = self.command("lint")
+        self.assertEqual(result.stdout, b"")
+        self.assertIn(b"counts bytes", result.stderr)
+        self.assertEqual(result.stderr.count(b"counts bytes"), 1)
+        self.assertEqual(self.command("run").stdout, b"llo\n")
+        self.assertIn(b"counts bytes", self.command("run").stderr)
+        self.assertIn(b"counts bytes", self.command("run", "--no-cache").stderr)
+        result = self.command("lint", "-Werror", status=1)
+        self.assertIn(b"counts bytes", result.stderr)
+        self.source('utf8 s = "héllo"\nprint(s[:-4])')
+        self.assertIn(b"counts bytes", self.command("lint").stderr)
+        self.output("""
+pick(x, int n) {
+    utf8 s = "héllo"
+    return s[-3:]
+}
+print(pick(1, 2), pick("a", 2))
+""", "llo llo\n")
+        result = self.command("lint")
+        self.assertEqual(result.stderr.count(b"counts bytes"), 1)
+        for source in [
+            'ascii s = "hello"\nprint(s[-3:])',
+            's = "héllo"\nprint(s[-3:])',
+            'utf8 s = "héllo"\nprint(s[1:])',
+            'utf8 s = "héllo"\nn = 3\nprint(s[-n:])',
+            'utf16 s = "héllo"\nprint(s[-3:])',
+        ]:
+            with self.subTest(source=source):
+                self.source(source)
+                self.assertNotIn(b"counts bytes", self.command("lint").stderr)

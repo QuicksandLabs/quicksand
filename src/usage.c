@@ -4,7 +4,8 @@
 #include <stdlib.h>
 
 typedef enum {
-    UNUSED_VARIABLE, UNCHANGED, UNUSED_FUNCTION, UNUSED_METHOD, UNUSED_GLOBAL, UNUSED_IMPORT, EXCESS_OUTCOME, PANIC_ARM
+    UNUSED_VARIABLE, UNCHANGED, UNUSED_FUNCTION, UNUSED_METHOD, UNUSED_GLOBAL, UNUSED_IMPORT, EXCESS_OUTCOME, PANIC_ARM,
+    UTF8_SLICE
 } Issue;
 
 typedef struct {
@@ -82,6 +83,7 @@ static void report(Program *p, Diagnostic d) {
     case UNUSED_IMPORT: warning(p, t, "unused import '%s'", t->text); break;
     case EXCESS_OUTCOME: warning(p, t, "declared outcome cannot occur"); break;
     case PANIC_ARM: warning(p, t, "panic arm can never run"); break;
+    case UTF8_SLICE: warning(p, t, "negative literal on a utf8 string counts bytes and may cut a character"); break;
     }
 }
 
@@ -93,6 +95,10 @@ void report_usage(Program *p) {
         for (LocalNotice *n = i->locals; n; n = n->next)
             add(&list, n->name, n->unchanged ? UNCHANGED : UNUSED_VARIABLE);
         if (i->has_handlers) panic_arms(&list, i, &scratch);
+        for (Instruction *op = i->first; op; op = op->next)
+            if (op->op == VIEW && unqualified(instruction_type(op->imm)) == UTF8 &&
+                (op->imm & (RELATIVE | REL_END)))
+                add(&list, op->token, UTF8_SLICE);
     }
     for (Module *m = p->modules; m; m = m->next) {
         if (m->dependency) continue;
