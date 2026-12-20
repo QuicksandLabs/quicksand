@@ -527,3 +527,66 @@ int rt_strip(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
     replace(dst, retain(substring(*v, start, end - start)));
     return OK;
 }
+
+static size_t strip_scalar(Value text, int64_t at, Type type, uint32_t *scalar) {
+    if (type == UTF16 || type == UTF8) {
+        size_t width = case_decode(text, at, type == UTF16, scalar);
+        if (width) return width;
+    }
+    *scalar = span_unit(type == UTF16, span_of(text), at);
+    return 1;
+}
+
+static int64_t scalar_start(Value text, int64_t start, int64_t end, Type type) {
+    int64_t last = end - 1;
+    if (type == UTF16) {
+        if (last > start && unit_kind(span_unit(true, span_of(text), last)) == LOW_SURROGATE) --last;
+    } else if (type == UTF8) {
+        while (last > start && end - last < 4 && (unit(text, last) & 0xc0) == 0x80) --last;
+    }
+    return last;
+}
+
+static bool strip_member(Value set, Type type, uint32_t scalar, const uint64_t *bytes, uint64_t mask) {
+    if (scalar < 256) return (bytes[scalar / 64] >> (scalar % 64)) & 1u;
+    if (!((mask >> (scalar % 64)) & 1u)) return false;
+    for (int64_t at = 0; at < set.length;) {
+        uint32_t member;
+        size_t width = strip_scalar(set, at, type, &member);
+        if (member == scalar) return true;
+        at += (int64_t)width;
+    }
+    return false;
+}
+
+int rt_strip_set(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
+    (void)s;
+    unsigned op = info & 255;
+    Type type = unqualified(info >> 8);
+    uint64_t bytes[4] = {0}, mask = 0;
+    int64_t start = 0, end = v->length;
+    if (end && arg->length) {
+        for (int64_t at = 0; at < arg->length;) {
+            uint32_t scalar;
+            at += (int64_t)strip_scalar(*arg, at, type, &scalar);
+            uint64_t flag = UINT64_C(1) << (scalar % 64);
+            if (scalar < 256) bytes[scalar / 64] |= flag;
+            else mask |= flag;
+        }
+        if (op != RSTRIP) while (start < end) {
+            uint32_t scalar;
+            size_t width = strip_scalar(*v, start, type, &scalar);
+            if (!strip_member(*arg, type, scalar, bytes, mask)) break;
+            start += (int64_t)width;
+        }
+        if (op != LSTRIP) while (start < end) {
+            uint32_t scalar;
+            int64_t at = scalar_start(*v, start, end, type);
+            if ((int64_t)strip_scalar(*v, at, type, &scalar) != end - at ||
+                !strip_member(*arg, type, scalar, bytes, mask)) break;
+            end = at;
+        }
+    }
+    replace(dst, retain(substring(*v, start, end - start)));
+    return OK;
+}

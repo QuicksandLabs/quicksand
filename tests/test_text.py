@@ -464,6 +464,56 @@ print(text)
                 result = self.command("build", "--target=" + target, status=1)
                 self.assertIn(b"this string method is unavailable", result.stderr)
 
+    def test_strip_explicit_character_sets(self):
+        self.output("""
+trim(str text, str chars) heap(0) { return text.strip(chars) }
+print(trim("abxyba", "ab"), trim("xy", ""), trim("ab", "ab").len())
+print("abxyba"[::-1].lstrip("ab"), "abxyba"[::-1].rstrip("ab"))
+mut growable(str) text = "....hi...."
+let part = text.strip(".")
+text[4] = 'X'
+text += "!"
+print(part, text)
+""", "xy xy 0\nyxba abyx\nhi ....Xi....!\n")
+        examples = [
+            ("", "😀"),
+            ("\0é\0", "\0"),
+            ("😀é🧪é😀", "😀é"),
+            ("é🧪é", ""),
+            ("😀βéßβ😀😀", "β😀"),
+            ("ééß日日é", "ß"),
+            ("😀😀", "😀"),
+            ("œİxİœ", "œİ"),
+            ("ÆΩÆ", "Ж"),
+            ("🧪", "𐀀"),
+        ]
+        source = []
+        want = []
+        def literal(value):
+            return '"' + "".join(f"\\u{{{ord(scalar):x}}}" for scalar in value) + '"'
+        for encoding in ["utf8", "utf16"]:
+            for index, (text, chars) in enumerate(examples):
+                source.extend([
+                    f"{encoding} text_{encoding}_{index} = {literal(text)}",
+                    f"{encoding} chars_{encoding}_{index} = {literal(chars)}",
+                    f"print(text_{encoding}_{index}.strip(chars_{encoding}_{index}), "
+                    f"text_{encoding}_{index}.lstrip(chars_{encoding}_{index}), "
+                    f'text_{encoding}_{index}.rstrip(chars_{encoding}_{index}), sep="|")',
+                ])
+                want.append("|".join([text.strip(chars), text.lstrip(chars), text.rstrip(chars)]))
+        self.output("\n".join(source), "\n".join(want) + "\n")
+        for text, message in [
+            ('print("a".strip("a", "b"))', "expected one positional argument"),
+            ('print("a".lstrip(chars = "a"))', "expected one positional argument"),
+            ('print("a".rstrip(0))', "cannot convert"),
+        ]:
+            self.reject(text, message)
+        self.source('print("a".strip("a"))')
+        for target in ["rv64gc", "armv8.2-a"]:
+            with self.subTest(target=target):
+                result = self.command("build", "--target=" + target, status=1)
+                self.assertIn(b"this string method is unavailable", result.stderr)
+
     def test_utf8_negative_slice_lint(self):
         self.source('utf8 s = "héllo"\nprint(s[-3:])')
         result = self.command("lint")

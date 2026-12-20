@@ -985,9 +985,11 @@ static Ref string_method(Check *s, Node *n, Ref v) {
         error(t, "invalid receiver for '%s'", t->text);
     Type result = op == JOIN ? element(v.type) : v.type;
     Ref arg = {0}, extra = {0};
-    if (op <= RSTRIP || op == LINES) {
+    if (op <= LOWER || op == LINES) {
         if (n->b) error(t, "expected no arguments");
         if (op == LINES) result |= LIST;
+    } else if (op <= RSTRIP) {
+        if (n->b) arg = single_argument(s, n, v.type);
     } else if (op == JOIN && !n->b) {
         arg = text_value(s, t, result, "", 0);
     } else if (op == REPLACE || op == SPLIT) {

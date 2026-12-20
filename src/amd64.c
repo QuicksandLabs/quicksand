@@ -518,6 +518,7 @@ static size_t select_helper(Encoder *e, Instruction *op, size_t fallback) {
         default: return wide_string(item) ? rt_sort_wide : rt_sort_text;
         }
     case STRING_OP: {
+        if (type >= STRIP && type <= RSTRIP && op->b) return rt_strip_set;
         if (wide_string((op->imm >> 8) & ~LIST)) {
             switch (type) {
             case STARTS: case ENDS: return rt_affix16;
