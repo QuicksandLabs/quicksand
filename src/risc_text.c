@@ -131,6 +131,86 @@ static void trim_bytes(Risc *e, bool left) {
     r_bind(e, done);
 }
 
+static void scalar_at(Risc *e, unsigned width, bool left, Label *done) {
+    Label *ready = r_label();
+    if (left) r_move(e, RR_T3, RR_T0);
+    else {
+        r_step(e, RR_T3, RR_T1, -1);
+        if (width == 2) r_shift(e, LEFT, RR_T3, RR_T3, 1);
+        r_binary(e, ADD, RR_T3, RR_T0, RR_T3);
+    }
+    r_load(e, RR_A5, 1);
+    r_memory(e, true, width, RR_T4, RR_T3, 0);
+    if (width == 2) {
+        r_shift(e, R_LSR, RR_T4, RR_T4, 10);
+        r_step(e, RR_T4, RR_T4, left ? -54 : -55);
+        r_branch(e, RC_NE, RR_T4, RR_ZERO, ready);
+        r_load(e, RR_A5, 2);
+        r_branch(e, RC_BELOW, RR_T1, RR_A5, done);
+        if (!left) r_step(e, RR_T3, RR_T3, -2);
+    } else if (left) {
+        r_step(e, RR_T5, RR_T4, -128);
+        r_branch(e, RC_LT, RR_T5, RR_ZERO, ready);
+        r_load(e, RR_A5, 2);
+        r_step(e, RR_T5, RR_T4, -224);
+        r_branch(e, RC_LT, RR_T5, RR_ZERO, ready);
+        r_load(e, RR_A5, 3);
+        r_step(e, RR_T5, RR_T4, -240);
+        r_branch(e, RC_LT, RR_T5, RR_ZERO, ready);
+        r_load(e, RR_A5, 4);
+    } else {
+        Label *lead = r_label();
+        r_bind(e, lead);
+        r_shift(e, R_LSR, RR_T4, RR_T4, 6);
+        r_step(e, RR_T4, RR_T4, -2);
+        r_branch(e, RC_NE, RR_T4, RR_ZERO, ready);
+        r_branch(e, RC_EQ, RR_A5, RR_T1, done);
+        r_step(e, RR_T5, RR_A5, -4);
+        r_branch(e, RC_EQ, RR_T5, RR_ZERO, done);
+        r_step(e, RR_T3, RR_T3, -1);
+        r_step(e, RR_A5, RR_A5, 1);
+        r_memory(e, true, 1, RR_T4, RR_T3, 0);
+        r_jump(e, lead);
+    }
+    r_bind(e, ready);
+    r_branch(e, RC_BELOW, RR_T1, RR_A5, done);
+}
+
+static void trim_scalars(Risc *e, unsigned width, bool left) {
+    Label *loop = r_label(), *scan = r_label(), *units = r_label(), *different = r_label(), *done = r_label();
+    r_bind(e, loop);
+    r_branch(e, RC_EQ, RR_T1, RR_ZERO, done);
+    r_branch(e, RC_EQ, RR_A1, RR_ZERO, done);
+    scalar_at(e, width, left, done);
+    r_move(e, RR_A3, RR_A0);
+    r_move(e, RR_A4, RR_A1);
+    r_bind(e, scan);
+    r_branch(e, RC_BELOW, RR_A4, RR_A5, done);
+    r_move(e, RR_A2, RR_ZERO);
+    r_bind(e, units);
+    if (width == 2) r_shift(e, LEFT, RR_T4, RR_A2, 1);
+    else r_move(e, RR_T4, RR_A2);
+    r_binary(e, ADD, RR_T5, RR_T4, RR_A3);
+    r_binary(e, ADD, RR_T4, RR_T4, RR_T3);
+    r_memory(e, true, width, RR_T5, RR_T5, 0);
+    r_memory(e, true, width, RR_T4, RR_T4, 0);
+    r_branch(e, RC_NE, RR_T4, RR_T5, different);
+    r_step(e, RR_A2, RR_A2, 1);
+    r_branch(e, RC_BELOW, RR_A2, RR_A5, units);
+    if (left) {
+        if (width == 2) r_shift(e, LEFT, RR_T4, RR_A5, 1);
+        else r_move(e, RR_T4, RR_A5);
+        r_binary(e, ADD, RR_T0, RR_T0, RR_T4);
+    }
+    r_binary(e, SUB, RR_T1, RR_T1, RR_A5);
+    r_jump(e, loop);
+    r_bind(e, different);
+    r_step(e, RR_A3, RR_A3, (int)width);
+    r_step(e, RR_A4, RR_A4, -1);
+    r_jump(e, scan);
+    r_bind(e, done);
+}
+
 static void strip(Risc *e, RFunction *f, Instruction *op, unsigned width) {
     r_move(e, RR_T0, r_read(e, f, op->a, 0, RR_T0));
     r_move(e, RR_T1, r_length(e, f, op->a, RR_T1));
@@ -140,9 +220,14 @@ static void strip(Risc *e, RFunction *f, Instruction *op, unsigned width) {
     if (op->b) {
         r_move(e, RR_A0, r_read(e, f, op->b, 0, RR_A0));
         r_move(e, RR_A1, r_length(e, f, op->b, RR_A1));
-        r_stride(e, f, op->b, RR_A2);
-        if (method != RSTRIP) trim_bytes(e, true);
-        if (method != LSTRIP) trim_bytes(e, false);
+        if (width == 2 || unqualified((Type)(op->imm >> 8)) == UTF8) {
+            if (method != RSTRIP) trim_scalars(e, width, true);
+            if (method != LSTRIP) trim_scalars(e, width, false);
+        } else {
+            r_stride(e, f, op->b, RR_A2);
+            if (method != RSTRIP) trim_bytes(e, true);
+            if (method != LSTRIP) trim_bytes(e, false);
+        }
     } else {
         if (method != RSTRIP) trim(e, width, true);
         if (method != LSTRIP) trim(e, width, false);

@@ -508,11 +508,6 @@ print(part, text)
             ('print("a".rstrip(0))', "cannot convert"),
         ]:
             self.reject(text, message)
-        self.source('utf8 s = "a"\nprint(s.strip("a"))')
-        for target in ["rv64gc", "armv8.2-a"]:
-            with self.subTest(target=target):
-                result = self.command("build", "--target=" + target, status=1)
-                self.assertIn(b"this string method is unavailable", result.stderr)
 
     def test_utf8_negative_slice_lint(self):
         self.source('utf8 s = "héllo"\nprint(s[-3:])')

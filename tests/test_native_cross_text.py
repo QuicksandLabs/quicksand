@@ -64,6 +64,38 @@ print(sample.strip("+"))
                 self.assertEqual(self.build(arch, "-j4")[0], cold)
                 self.expect(arch, "".join(want).encode())
 
+    def test_strip_encoded_scalar_sets(self):
+        rng = random.Random(630992)
+        source = ["""
+from8(utf8 text, utf8 chars) { print(text.strip(chars), text.lstrip(chars), text.rstrip(chars), sep="|") }
+from16(utf16 text, utf16 chars) { print(text.strip(chars), text.lstrip(chars), text.rstrip(chars), sep="|") }
+"""]
+        want = []
+        cases = [
+            ("", ""), ("a", ""), ("", "é😀"), ("é😀", "é😀"),
+            ("éêé", "ê"), ("𐐀😀𐐨", "𐐨"), ("😀🧪é🧪😀", "😀🧪"),
+            ("\0𐐀\0", "\0"), ("x😀x", "💗"), ("Ὠ\u2002é\u2002Ὠ", "Ὠ\u2002"),
+        ]
+        alphabet = "ax\0éê♧♤💗𐐀𐐨😀🧪"
+        for _ in range(46):
+            chars = "".join(rng.choices(alphabet, k=rng.randrange(8)))
+            body = "".join(rng.choices(alphabet, k=rng.randrange(24)))
+            left = "".join(rng.choices(chars, k=rng.randrange(9))) if chars else ""
+            right = "".join(rng.choices(chars, k=rng.randrange(9))) if chars else ""
+            cases.append((left + body + right, chars))
+        for text, chars in cases:
+            for bits in [8, 16]:
+                source.append(f"from{bits}({literal(text)}, {literal(chars)})")
+                want.append("|".join([text.strip(chars), text.lstrip(chars), text.rstrip(chars)]) + "\n")
+        self.source("\n".join(source))
+        for arch in TARGETS:
+            with self.subTest(target=arch):
+                cold, listing = self.build(arch, "--asm", "--no-cache", "-j1")
+                self.assertIn(b"from8:", listing)
+                self.assertIn(b"from16:", listing)
+                self.assertEqual(self.build(arch, "-j4")[0], cold)
+                self.expect(arch, "".join(want).encode())
+
     def test_noncontiguous_search_and_relations(self):
         rng = random.Random(3428121)
         source = [checker("str")]

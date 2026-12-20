@@ -159,9 +159,7 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
     }
     case STRING_OP: {
         unsigned method = op->imm & 255;
-        if (!string(op->imm >> 8) || ((method < STRIP || method > ENDS) && method != VALIDATE) ||
-            (method >= STRIP && method <= RSTRIP && op->b &&
-             unqualified((Type)(op->imm >> 8)) != STR && unqualified((Type)(op->imm >> 8)) != ASCII))
+        if (!string(op->imm >> 8) || ((method < STRIP || method > ENDS) && method != VALIDATE))
             r_unsupported(e, op->token, "this string method");
         if (method >= STRIP && method <= RSTRIP && op->b) f->calls = true;
         pair = method != STARTS && method != ENDS;
