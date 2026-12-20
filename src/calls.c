@@ -883,7 +883,10 @@ Ref function_value(Check *s, Token *site, Function *f) {
     int dst = slots(s, site, r->slots);
     for (int j = 0; j < r->count; ++j) {
         emit(s, site, COPY, dst + r->fields[j].offset, values[j].slot, 0, values[j].type);
-        if (s->instance->pointers) copy_pointers(s, site, dst + r->fields[j].offset, values[j].slot, values[j].type);
+        if (pointer_type(values[j].type))
+            remember_pointer(s, site, dst + r->fields[j].offset, pointer_value(s, values[j]).pointer);
+        else if (s->instance->pointers)
+            copy_pointers(s, site, dst + r->fields[j].offset, values[j].slot, values[j].type);
     }
     return reference(dst, r->type);
 }

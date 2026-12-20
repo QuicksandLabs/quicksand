@@ -57,7 +57,7 @@ Instruction *emit(Check *s, Token *t, Opcode op, int dst, int a, int b, uint64_t
         (op == WRITE_BINDING || op == MUTATE_BINDING || op == MOVE_BINDING)) {
         for (Loan *loan = s->loans; loan; loan = loan->next) {
             for (int j = 0; j < loan->owners->count; ++j) {
-                if (loan->owners->items[j].slot != dst) continue;
+                if (loan->owners->items[j].slot != dst || loan->owners->items[j].pointer) continue;
                 emit(s, t, MOVE_BINDING, loan->view->ref.slot, 0, 0, 0);
                 break;
             }
@@ -220,7 +220,21 @@ void writable(Check *s, Variable *v, Token *t, bool resize) {
         query_local(s->instance, t, v->name, v->ref.type, v->ref.shape);
 }
 
+static void end_loans(Check *s, Variable *outer) {
+    for (Loan *loan = s->loans; loan; loan = loan->next) {
+        bool survives = false;
+        for (Variable *at = outer; at && !survives; at = at->next) survives = at == loan->view;
+        if (!survives) continue;
+        for (Variable *at = s->vars; at != outer; at = at->next)
+            for (int j = 0; j < loan->owners->count; ++j)
+                if (at->ref.slot == loan->owners->items[j].slot && !at->payload)
+                    error(at->name, "'%s' ends with its block while '%s' still borrows it", at->name->text,
+                          loan->view->name->text);
+    }
+}
+
 void leave(Check *s, Variable *outer) {
+    if (s->loans) end_loans(s, outer);
     while (s->vars != outer) {
         Variable *v = s->vars;
         if (!v->parameter && (!v->used || (v->explicit_mut && !v->changed)))

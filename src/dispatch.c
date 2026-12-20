@@ -1,4 +1,4 @@
-#include "check.h"
+#include "pointers.h"
 #include "context.h"
 #include <string.h>
 
@@ -155,6 +155,29 @@ static Ref upcast(Token *site, Ref v, Type type) {
 }
 
 static Receivers *merge_receivers(Check *s, Receivers **roots, int count);
+static Receivers *pointed_owners(Check *s, Token *t, Ref input, Record *r) {
+    int count = 1;
+    for (unsigned j = 0; r->callable && j < r->borrow_count; ++j)
+        for (Pointer *p = pointer_field(s, input, r->borrows + j).pointer; p; p = p->next) ++count;
+    Receivers *owners = allocate(sizeof(Receivers) + (size_t)count * sizeof(Ref));
+    owners->count = 1;
+    for (unsigned j = 0; r->callable && j < r->borrow_count; ++j) {
+        Pointer *p = pointer_field(s, input, r->borrows + j).pointer;
+        if (!p) error(t, "cannot determine the lifetime of this safe pointer");
+        for (; p; p = p->next) {
+            if (p->element || p->node || !p->root)
+                unsupported(t, "a function type for a lambda that captures a pointer into a collection");
+            if (!(r->borrows[j].type & CONST_POINTER)) {
+                p->root->changed = true;
+                if (p->parameter) record_writes(s, p);
+            }
+            owners->items[owners->count] = p->root->ref;
+            owners->items[owners->count++].pointer = p;
+        }
+    }
+    return owners;
+}
+
 static Ref borrow_object(Check *s, Node *node, Type type, Receivers **keep, int dst, bool stored);
 
 static Ref borrow_choice(Check *s, Node *node, Type type, Receivers **keep, int dst, bool stored) {
@@ -203,11 +226,8 @@ static Ref borrow_object(Check *s, Node *node, Type type, Receivers **keep, int 
     TypeRule *rule = base->interface;
     if (!r || (!rule && !derives(r, base)) || (input.type & TAINT))
         error(t, "cannot borrow %s as %s", type_string(input.type), type_string(type));
-    if (rule && r->callable && r->borrows)
-        unsupported(t, "a function type for a lambda that changes a captured variable or captures a pointer");
     if (rule) add_receiver(s, rule, r, t);
-    Receivers *owners = *keep = allocate(sizeof(Receivers) + sizeof(Ref));
-    owners->count = 1;
+    Receivers *owners = *keep = pointed_owners(s, t, input, r);
     owners->items[0] = v && v->owner ? v->owner->ref : input;
     if (!dst) dst = slots(s, t, 1);
     Instruction *borrow = emit(s, t, BORROW_VIEW, dst, input.slot, 0, input.type);
