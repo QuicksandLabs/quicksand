@@ -763,6 +763,12 @@ static void resolve_captures(Check *s, Function *f) {
     if (f->count) memcpy(params, f->params, (size_t)f->count * sizeof(Param));
     for (int j = 0; j < count; ++j) params[f->count + j] = (Param){.name = names[j], .captured = true};
     f->params = params;
+    if (f->scheme) {
+        TypePattern *patterns = allocate((size_t)(f->count + count) * sizeof(*patterns));
+        memcpy(patterns, f->scheme->parameters, (size_t)f->count * sizeof(*patterns));
+        for (int j = 0; j < count; ++j) patterns[f->count + j] = (TypePattern){0};
+        f->scheme->parameters = patterns;
+    }
     f->count += count;
     f->captures = count;
 }

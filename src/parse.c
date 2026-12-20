@@ -855,7 +855,14 @@ static Node *lambda(Parser *p) {
     p->function = f;
     int group = p->group;
     parameters(p, f);
-    if (f->scheme) unsupported(f->name, "generic parameters on a lambda");
+    if (f->scheme) {
+        if (f->scheme->count) unsupported(f->name, "generic parameters on a lambda");
+        for (int j = 0; j < f->count; ++j) {
+            TypeRule *rule = f->scheme->parameters[j].rule;
+            if (rule && rule->kind != CALLABLE)
+                unsupported(f->params[j].name, "generic parameters on a lambda");
+        }
+    }
     p->group = 0;
     f->body = block(p);
     p->group = group;
@@ -2041,10 +2048,7 @@ static void parameters(Parser *p, Function *f) {
         if (f->keywords) error(p->at, "keyword rest must be the last parameter");
         Param param = {0};
         param.copy = take(p, "copy");
-        Token *declared = p->at;
         TypePattern pattern = {.rule = parameter_rule(p)};
-        if (pattern.rule && pattern.rule->kind == CALLABLE && f->owner)
-            unsupported(declared, "a function type on a lambda parameter");
         if (pattern.rule) {
             if (!f->scheme) f->scheme = allocate(sizeof(Scheme));
         } else if (is(p->at, "atomic")) {

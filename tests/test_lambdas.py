@@ -398,6 +398,60 @@ class FunctionTypes(CompilerCase):
         self.assertIn("both(lambda 54:10 f, lambda 54:10 g)", lowered)
         self.assertIn("int64 lambda(int64 v)", lowered)
 
+    def test_function_types_on_lambda_parameters(self):
+        self.output("""
+call = (fn(long) -> long f) { return f(2) }
+print(call((x) { return x }))
+identity(int x) { return x }
+one = (fn(int) -> int f = identity) { return f(1) }
+print(one())
+""", "2\n1\n")
+        self.assertIn(b"int64 lambda(int64 x)", self.command("lower").stdout)
+
+    def test_function_types_on_returned_lambdas_with_captures(self):
+        source = """
+make(int offset) {
+    step = (int v) { return v + offset }
+    return (fn(int) -> int panic callback) {
+        return callback(step(offset))
+    }
+}
+first = make(7)
+second = make(8)
+triple = (v) { return v * 3 }
+print(first(triple), second(triple))
+"""
+        self.output(source, "42 48\n")
+        self.command("fmt", "main.q")
+        self.assertIn("fn(int) -> int panic callback", self.path.read_text())
+        self.command("fmt", "--check", "main.q")
+        self.command("build", "--no-cache", "-j1")
+        image = (self.work / "main").read_bytes()
+        self.command("build", "-j4")
+        self.assertEqual((self.work / "main").read_bytes(), image)
+        self.command("build")
+        self.assertEqual((self.work / "main").read_bytes(), image)
+        self.source(source.replace("v * 3", "v + 3"))
+        self.assertEqual(self.command("run").stdout, b"17 19\n")
+        self.source(source + "\nunrelated() { return 2048 }\n")
+        self.command("build")
+        unrelated = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache")
+        self.assertEqual((self.work / "main").read_bytes(), unrelated)
+        self.source(source.replace("fn(int) -> int panic callback", "fn(int) -> double panic callback"))
+        result = self.command("build", status=1)
+        self.assertIn(b"returns int but fn(int) -> double panic requires double", result.stderr)
+        self.assertEqual((self.work / "main").read_bytes(), unrelated)
+
+    def test_function_types_on_lambdas_reject_incompatible_callbacks(self):
+        for call, message in [
+            ("g(1, 1)", "requires a function value, got int"),
+            ("g((x) { return 1.5 }, 1)", "returns double but fn(int) -> int requires int"),
+            ("g((x) { return x * x }, 2147483647)", "add 'panic' to its result"),
+        ]:
+            with self.subTest(call=call):
+                self.reject(f"g = (fn(int) -> int f, int v) {{ return f(v) }}\nprint({call})", message)
+
     def test_calls_through_the_parameter_use_the_declared_types(self):
         self.output("""
 run(fn(long) -> long f) {
@@ -475,7 +529,6 @@ print(keep((v) { return v * 2 }))
              "cannot convert double to int implicitly"),
             ("run(fn(str) -> str f) { return f(\"a\") }\nprint(run((s) { return s * 2 }))",
              "add 'err' to its result"),
-            ("g = (fn(int) -> int f) { return f(1) }\nprint(1)", "a function type on a lambda parameter"),
             ("fn(int) -> int h = (v) { return v }\nprint(h(1))", "a function type outside a parameter declaration"),
             ("dataclass Box {\n    fn(int) -> int f\n}\nprint(1)", "a function type outside a parameter declaration"),
             ("fn(int) -> int make() { return (v) { return v } }\nprint(make()(1))",
