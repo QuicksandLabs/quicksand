@@ -24,6 +24,15 @@ run_stages(list(fn(int) -> int panic) stages, int start) {
     return value
 }
 
+generic T, U
+map_all(list(T) values, fn(T) -> U panic f) {
+    mut list(U) out = []
+    for value in values {
+        out.append(f(value))
+    }
+    return out
+}
+
 readings = [3, -4, 12, 7]
 print(apply_twice((v) { return v * 2 }, 5))
 print(count_matching(readings, (v) { return v > 0 }))
@@ -33,3 +42,4 @@ allowed = [3, 7]
 print(count_matching(readings, (v) { return v in allowed }))
 list(fn(int) -> int panic) stages = [(v) { return v + limit }, (v) { return v * 2 }]
 print(run_stages(stages, 1))
+print(map_all(readings, (v) { return v > limit }))
