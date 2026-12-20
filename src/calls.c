@@ -1210,6 +1210,8 @@ Ref method(Check *s, Node *n, Type expected) {
             if (list || v->ref.type == dynamic.type) error(t, "unknown or private dynamic method '%s'", t->text);
         }
         if (v && view_list(v->ref.type)) {
+            if (!is(t, "len") && callable_view_rule(list_leaf(v->ref.type)))
+                unsupported(t, "changing the elements of a list with a declared function type, replace the list instead");
             if (!is(t, "len")) error(t, "a dynamic view list only supports read-only access");
             if (n->b) error(t, "len takes no arguments");
             lookup(s, n->a->token, true);

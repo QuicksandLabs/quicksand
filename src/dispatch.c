@@ -262,7 +262,7 @@ static Receivers *merge_receivers(Check *s, Receivers **roots, int count) {
     return owners;
 }
 
-static Ref borrow_list(Check *s, Node *node, Type type, Receivers **keep, bool stored) {
+static Ref borrow_list(Check *s, Node *node, Type type, Receivers **keep, bool stored, int dst) {
     Token *t = node->token;
     Variable *v = named_view_list(s, node);
     if (v) {
@@ -281,7 +281,7 @@ static Ref borrow_list(Check *s, Node *node, Type type, Receivers **keep, bool s
         if (view.slot != at) emit(s, item->token, COPY, at, view.slot, 0, view.type);
     }
     *keep = merge_receivers(s, roots, count);
-    int dst = slots(s, t, 1);
+    if (!dst) dst = slots(s, t, 1);
     Instruction *make = emit(s, t, VIEW_LIST, dst, first, 0, (unsigned)count);
     if (count) fallible(s, make, ERROR);
     return reference(dst, type);
@@ -313,7 +313,7 @@ Type callable_view_source(Check *s, Node *node) {
 }
 
 Ref view_argument(Check *s, Node *node, Type type, Receivers **keep) {
-    if (type & LIST) return borrow_list(s, node, type, keep, false);
+    if (type & LIST) return borrow_list(s, node, type, keep, false, 0);
     return borrow_object(s, node, type, keep, 0, false);
 }
 
@@ -331,13 +331,11 @@ bool bind_view(Check *s, Node *n, Type declared) {
     Record *view = record(list_leaf(declared));
     if (!view || !view->view_of) return false;
     Token *name = n->a->token;
-    bool rebind = n->mode == 2 && callable_view_rule(declared);
-    if (n->mode == 2 && !rebind && callable_view_rule(list_leaf(declared)))
-        unsupported(name, "changing a list with a declared function type");
+    bool rebind = n->mode == 2 && callable_view_rule(list_leaf(declared));
     if ((n->mode == 2 && !rebind) || n->mode == 3) error(name, "a dynamic view is a read-only borrow");
     Receivers *owners = NULL;
     int dst = slots(s, name, 1);
-    Ref input = declared & LIST ? borrow_list(s, source, declared, &owners, true) :
+    Ref input = declared & LIST ? borrow_list(s, source, declared, &owners, true, 0) :
                                 borrow_object(s, source, declared, &owners, dst, true);
     Variable *v = declare(s, name, reference(dst, declared), !rebind);
     v->explicit_mut = rebind;
@@ -349,12 +347,13 @@ bool bind_view(Check *s, Node *n, Type declared) {
 
 bool rebind_view(Check *s, Node *n, Variable *v) {
     Type type = v->ref.type;
-    if (!callable_view_rule(type)) return false;
+    if (!callable_view_rule(list_leaf(type))) return false;
     Token *name = n->a->token;
     if (n->kind != ASSIGN || n->mode || n->type) error(name, "a function value can only be replaced with '='");
     writable(s, v, name, false);
     Receivers *roots[2] = {view_owners(s, v), NULL};
-    Ref input = borrow_object(s, n->b, type, roots + 1, v->ref.slot, true);
+    Ref input = type & LIST ? borrow_list(s, n->b, type, roots + 1, true, n->b->kind == ARRAY ? v->ref.slot : 0) :
+                              borrow_object(s, n->b, type, roots + 1, v->ref.slot, true);
     if (input.slot != v->ref.slot) emit(s, name, COPY, v->ref.slot, input.slot, 0, type);
     emit(s, name, WRITE_BINDING, v->ref.slot, 0, 0, 0);
     for (Loop *loop = s->loop; loop && roots[1]; loop = loop->outer) {
