@@ -447,6 +447,19 @@ static void assignment(Check *s, Node *n) {
     store_value(s, var, name, update ? NULL : n->b, v);
 }
 
+static bool static_view(Check *s, Node *n, Type expected) {
+    if (n->kind != IDENT || !callable_view_rule(expected)) return false;
+    Variable *v = lookup(s, n->token, false);
+    if (!v || v->ref.type != expected) return false;
+    Receivers *owners = view_owners(s, v);
+    if (!owners) return false;
+    for (int j = 0; j < owners->count; ++j) {
+        Record *r = record(owners->items[j].type);
+        if (owners->items[j].pointer || !r || !r->callable || r->count) return false;
+    }
+    return true;
+}
+
 static bool callable_name(Check *s, Node *n) {
     if (n->kind != IDENT) return false;
     Variable *v = lookup(s, n->token, false);
@@ -479,7 +492,8 @@ static bool return_statement(Check *s, Node *n) {
     if (n->kind == BECOME) s->becoming = n->a;
     bool owned = n->a && callable_view_rule(expected) && !(f->receiver && f->receiver->callable) &&
                  (n->a->kind == LAMBDA || n->a->kind == CALL || callable_name(s, n->a));
-    Ref result = n->a ? expression(s, n->a, owned ? UNKNOWN : expected) : reference(0, VOID);
+    Ref result = n->a && static_view(s, n->a, expected) ? lookup(s, n->a->token, true)->ref :
+                 n->a ? expression(s, n->a, owned ? UNKNOWN : expected) : reference(0, VOID);
     if (owned) result = owned_result(s, n->token, result, expected);
     else if (record(s->instance->result) && record(s->instance->result)->callable && result.type != NEVER &&
              result.type != s->instance->result)

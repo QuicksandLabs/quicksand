@@ -1381,6 +1381,36 @@ class FunctionResults(CompilerCase):
     def test_functions_return_function_values(self):
         self.output(FUNCTION_RESULTS, "10 6 2 1\n-7\n49\n8\n-3 81 8\n")
 
+    def test_functions_return_bindings_of_functions_without_captures(self):
+        self.output("""
+inc(int v) { return v + 1 }
+dbl(int v) { return v * 2 }
+neg(int v) { return -v }
+fn(int) -> int panic pick(str name) {
+    mut fn(int) -> int panic f = inc
+    if name == "dbl" {
+        f = dbl
+    } else if name == "neg" {
+        f = neg
+    }
+    return f
+}
+fn(int) -> int panic plain() {
+    let fn(int) -> int panic g = (v) { return v * 10 }
+    return g
+}
+print(pick("dbl")(5), pick("neg")(5), pick("x")(5), plain()(2))
+""", "10 -5 6 20\n")
+        for source in (
+            "fn(int) -> int panic make(int k) {\n    let fn(int) -> int panic g = (v) { return v + k }\n    return g\n}\n"
+            "print(make(1)(1))",
+            "inc(int v) { return v + 1 }\nfn(int) -> int panic make() {\n    mut c = 0\n"
+            "    let fn(int) -> int panic g = (v) { return v + c }\n    c = 2\n    mut fn(int) -> int panic h = inc\n"
+            "    h = g\n    return h\n}\nprint(make()(1))",
+        ):
+            with self.subTest(source=source):
+                self.reject(source, "borrows its captures, so call it or pass it as an argument")
+
     def test_functions_return_lambdas_that_own_their_captures(self):
         self.output("""
 fn(int) -> int panic adder(int k) {
@@ -1423,8 +1453,6 @@ print(adder(1)(2), g(), greet("al")(), shifted(3)(1), f(1), same((v) { return v 
             ("fn(int) -> int panic make() { return 5 }\nprint(make()(1))", "cannot convert int to fn(int) -> int panic"),
             (inc + "fn(int) -> int make() { return inc }\nprint(make()(1))",
              "'inc' can propagate an outcome that fn(int) -> int does not declare, add 'panic' to its result"),
-            (inc + "fn(int) -> int panic make() {\n    fn(int) -> int panic g = inc\n    return g\n}\nprint(make()(1))",
-             "borrows its captures, so call it or pass it as an argument"),
         ]:
             with self.subTest(source=source):
                 self.reject(source, message)
