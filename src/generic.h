@@ -138,6 +138,7 @@ void check_implementations(Program *p);
 void check_implementation(Program *p, Record *r);
 void validate_interfaces(Program *p);
 void require_type(Check *s, TypeRule *rule, Type type, Token *site);
+bool callable_waits(Function *f, int index, Type actual, Type *bindings);
 Function *callable_bound(Function *f, int index);
 void check_interface_method(Program *p, TypeRule *rule, Token *site, Function *signature, Instance *method);
 Type interface_view(TypeRule *rule);

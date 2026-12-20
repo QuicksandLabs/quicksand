@@ -1614,21 +1614,20 @@ print(map_all(nums, (v) { return v * v }), map_all(nums, half), keep(nums, (v) {
 print(keep(map_all(nums, (v) { return v + floor }), (v) { return v > 4 }), map_all(["ab", "c"], (s) { return s.len() }))
 let fn(int) -> int panic h = inc
 let id = (v) { return v }
-print(map_all(nums, h), map_all([1], id), map_all(["x"], id), run(inc, 3))
+print(map_all(nums, h), map_all([1], id), map_all(["x"], id), run(inc, 3), run((v) { return v * 10 }, 4))
 """
 
 
 class GenericFunctionTypes(CompilerCase):
     def test_function_types_use_the_generics_of_their_function(self):
         self.output(GENERIC_TYPES, "[1, 4, 9, 16] [0.5, 1.0, 1.5, 2.0] [2, 4]\n[5, 6] [2, 1]\n"
-                                   "[2, 3, 4, 5] [1] [x] 4\n")
+                                   "[2, 3, 4, 5] [1] [x] 4 40\n")
 
     def test_rejections(self):
-        run = "generic T\nrun(fn(T) -> T panic f, T x) { return f(x) }\n"
         each = "generic T, U\neach(list(T) xs, fn(T) -> U panic f) { return f(xs[0]) }\n"
         for source, message in [
-            (run + "print(run((v) { return v }, 3))",
-             "fn(T) -> T panic needs the type of its argument 1 from an earlier argument or a typed parameter"),
+            ("generic T\nrun(fn(T) -> T panic f) { return 1 }\nprint(run((v) { return v }))",
+             "fn(T) -> T panic needs the type of its argument 1 from another argument or a typed parameter"),
             (each + "print(each([1, 2], (str s) { return s }))",
              "parameter 's' of the lambda at 3:20 takes str, but fn(T) -> U panic passes int"),
             ("generic T\nf(list(T) xs) {\n    let fn(T) -> T panic g = (v) { return v }\n    return g(xs[0])\n}\nprint(f([1]))",
