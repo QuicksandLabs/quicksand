@@ -445,6 +445,22 @@ static void assignment(Check *s, Node *n) {
     store_value(s, var, name, update ? NULL : n->b, v);
 }
 
+static bool callable_name(Check *s, Node *n) {
+    if (n->kind != IDENT) return false;
+    Variable *v = lookup(s, n->token, false);
+    return v && record(v->ref.type) && record(v->ref.type)->callable;
+}
+
+static Ref owned_result(Check *s, Token *t, Ref result, Type declared) {
+    Record *r = record(result.type);
+    if (!r || !r->callable || !r->count) return convert(s, t, result, declared, false);
+    require_type(s, callable_view_rule(declared), result.type, t);
+    if (s->returned && s->instance->result != result.type)
+        error(t, "a function that returns a lambda with captures must return that lambda on every path");
+    s->instance->result = result.type;
+    return result;
+}
+
 static bool return_statement(Check *s, Node *n) {
     Function *f = s->instance->function;
     if (n->kind == BECOME) tail_position(s, n);
@@ -459,7 +475,13 @@ static bool return_statement(Check *s, Node *n) {
     }
     Type expected = declared_result(s->instance);
     if (n->kind == BECOME) s->becoming = n->a;
-    Ref result = n->a ? expression(s, n->a, expected) : reference(0, VOID);
+    bool owned = n->a && callable_view_rule(expected) && !(f->receiver && f->receiver->callable) &&
+                 (n->a->kind == LAMBDA || n->a->kind == CALL || callable_name(s, n->a));
+    Ref result = n->a ? expression(s, n->a, owned ? UNKNOWN : expected) : reference(0, VOID);
+    if (owned) result = owned_result(s, n->token, result, expected);
+    else if (record(s->instance->result) && record(s->instance->result)->callable && result.type != NEVER &&
+             result.type != s->instance->result)
+        error(n->token, "a function that returns a lambda with captures must return that lambda on every path");
     if (n->kind == BECOME) {
         s->becoming = NULL;
         tail_transfer(s, n, result);
