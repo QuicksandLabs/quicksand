@@ -315,11 +315,8 @@ static void assign_field(Check *s, Node *n) {
 static void indexed_assignment(Check *s, Node *n, bool stream) {
     Node *place = n->a;
     Variable *target = place->a->kind == IDENT ? lookup(s, place->a->token, false) : NULL;
-    if (target && view_list(target->ref.type)) {
-        if (callable_view_rule(list_leaf(target->ref.type)))
-            unsupported(place->token, "changing the elements of a list with a declared function type, replace the list instead");
-        error(place->token, "a dynamic view list only supports read-only access");
-    }
+    if (target && view_list(target->ref.type) && callable_view_rule(list_leaf(target->ref.type)) && !target->immutable)
+        unsupported(place->token, "changing the elements of a list with a declared function type, replace the list instead");
     if (place->a->kind == INDEX || (target && target->collection && (target->ref.type & LIST)) ||
         row_list_member(s, place->a)) {
         set_nested(s, n, stream);
