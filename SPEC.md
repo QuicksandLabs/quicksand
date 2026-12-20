@@ -405,6 +405,7 @@ for k, v in table.items() { ... }
 - **Ordinary code.** They are methods in the standard library, resolved at compile time with no dispatch and compiled only when used, and the receiver's type picks them, so `split` on a `utf8` string gives `utf8` pieces. A class can define methods with the same names, and they get no special treatment.
 
 The standard `split` accepts a separator and an optional `maxsplit`. A zero limit returns the original string as one piece. A positive limit leaves the unsplit suffix as the last piece. Reject an empty separator. Use a text grammar for alternatives. The standard module's public declarations give the full method set.
+- **Trimming.** Without an argument, `strip`, `lstrip` and `rstrip` remove Python's Unicode whitespace from `utf8` and `utf16`, and ASCII whitespace from `str` and `ascii`. With an argument, they remove members of the given character set, not a prefix or suffix.
 - **Pieces are slices.** `split` and `lines` give a list of slices of the original, and a slice is a view unless it is mutated, so the only allocation is the list, and an element that is changed becomes a copy. `join` and `replace` allocate a new string.
 - **Effects and failure.** They have the `alloc` effect where they allocate and no other effect. `index` and `get` come up `none` when there is nothing to return, and `pop` on an empty list is a panic like a bad index.
 

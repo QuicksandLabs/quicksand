@@ -96,6 +96,17 @@ from16(utf16 text, utf16 chars) { print(text.strip(chars), text.lstrip(chars), t
                 self.assertEqual(self.build(arch, "-j4")[0], cold)
                 self.expect(arch, "".join(want).encode())
 
+    def test_default_unicode_whitespace(self):
+        source, expected = test_utf16.unicode_trim_case()
+        self.source(source)
+        for arch in TARGETS:
+            with self.subTest(target=arch):
+                cold, listing = self.build(arch, "--asm", "--no-cache", "-j1")
+                self.assertIn(b"narrow:", listing)
+                self.assertIn(b"wide:", listing)
+                self.assertEqual(self.build(arch, "-j4")[0], cold)
+                self.expect(arch, expected)
+
     def test_noncontiguous_search_and_relations(self):
         rng = random.Random(3428121)
         source = [checker("str")]

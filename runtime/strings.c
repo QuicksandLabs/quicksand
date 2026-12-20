@@ -1,5 +1,6 @@
 #include "runtime.h"
 #include "case_tables.h"
+#include "unicode_space.h"
 
 static void transfer(unsigned char *out, Value text) {
     copy_elements(out, text, 1);
@@ -520,10 +521,9 @@ int rt_strip(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
     (void)s;
     (void)arg;
     unsigned op = info & 255;
-    bool wide = wide_string(info >> 8);
     int64_t start = 0, end = v->length;
-    if (op != RSTRIP) while (start < end && whitespace(span_unit(wide, span_of(*v), start))) ++start;
-    if (op != LSTRIP) while (start < end && whitespace(span_unit(wide, span_of(*v), end - 1))) --end;
+    if (op != RSTRIP) while (start < end && whitespace(unit(*v, start))) ++start;
+    if (op != LSTRIP) while (start < end && whitespace(unit(*v, end - 1))) --end;
     replace(dst, retain(substring(*v, start, end - start)));
     return OK;
 }
@@ -545,6 +545,76 @@ static int64_t scalar_start(Value text, int64_t start, int64_t end, Type type) {
         while (last > start && end - last < 4 && (unit(text, last) & 0xc0) == 0x80) --last;
     }
     return last;
+}
+
+static inline __attribute__((always_inline)) bool unicode_ascii_space(uint32_t scalar) {
+#define ASCII_BITS(first, last) | (((UINT64_C(1) << ((last) - (first) + 1)) - 1) << (first))
+    const uint64_t spaces = 0 QS_UNICODE_ASCII_SPACES(ASCII_BITS);
+#undef ASCII_BITS
+    return scalar <= 32 && ((spaces >> scalar) & 1u);
+}
+
+static bool unicode_nonascii_space(uint32_t scalar) {
+#define MATCH_SPACE(first, last) if (scalar - (first) <= (last) - (first)) return true;
+    QS_UNICODE_NONASCII_SPACES(MATCH_SPACE)
+#undef MATCH_SPACE
+    return false;
+}
+
+static size_t space_utf8(Value text, int64_t at) {
+    uint32_t scalar;
+    size_t width = text.stride == 1 ?
+                   decode_utf8(data(text) + at, (size_t)(text.length - at), &scalar) :
+                   case_decode(text, at, false, &scalar);
+    return width && unicode_nonascii_space(scalar) ? width : 0;
+}
+
+static inline bool space_utf16(TextSpan text, int64_t at) {
+    unsigned scalar = span_unit(true, text, at);
+    return scalar < 0x80 ? unicode_ascii_space(scalar) : unicode_nonascii_space(scalar);
+}
+
+int rt_strip16(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
+    (void)s;
+    (void)arg;
+    unsigned op = info & 255;
+    int64_t start = 0, end = v->length;
+    TextSpan text = span_of(*v);
+    if (op != RSTRIP) while (start < end && space_utf16(text, start)) ++start;
+    if (op != LSTRIP) while (start < end && space_utf16(text, end - 1)) --end;
+    replace(dst, retain(substring(*v, start, end - start)));
+    return OK;
+}
+
+int rt_strip8(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
+    (void)s;
+    (void)arg;
+    unsigned op = info & 255;
+    int64_t start = 0, end = v->length;
+    if (op != RSTRIP) while (start < end) {
+        unsigned first = unit(*v, start);
+        if (first < 0x80) {
+            if (!unicode_ascii_space(first)) break;
+            ++start;
+        } else {
+            size_t width = space_utf8(*v, start);
+            if (!width) break;
+            start += (int64_t)width;
+        }
+    }
+    if (op != LSTRIP) while (start < end) {
+        unsigned last = unit(*v, end - 1);
+        if (last < 0x80) {
+            if (!unicode_ascii_space(last)) break;
+            --end;
+        } else {
+            int64_t at = scalar_start(*v, start, end, UTF8);
+            if ((int64_t)space_utf8(*v, at) != end - at) break;
+            end = at;
+        }
+    }
+    replace(dst, retain(substring(*v, start, end - start)));
+    return OK;
 }
 
 static bool strip_member(Value set, Type type, uint32_t scalar, const uint64_t *bytes, uint64_t mask) {

@@ -12,7 +12,44 @@ def units(text):
     return struct.unpack(f"<{len(data) // 2}H", data)
 
 
+def whitespace_cases():
+    candidates = sorted({scalar + offset for scalar in
+                         [9, 13, 28, 32, 0x85, 0xA0, 0x1680, 0x180E, 0x2000, 0x200A,
+                          0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF, 0x10000, 0x1F600]
+                         for offset in (-1, 0, 1)})
+    spaces = "".join(chr(scalar) for scalar in range(0x3001) if chr(scalar).isspace())
+    return ["", spaces, spaces + "𝔘\0你好 😀" + spaces[::-1]] + [
+        spaces + chr(scalar) + spaces for scalar in candidates
+    ]
+
+
+def unicode_trim_case():
+    source = ["""
+narrow(utf8 text) { print(text.strip(), text.lstrip(), text.rstrip(), sep="|") }
+wide(utf16 text) { print(text.strip(), text.lstrip(), text.rstrip(), sep="|") }
+raw(str text) { print(text.strip(), text.lstrip(), text.rstrip(), sep="|") }
+ascii ascii_text = "\\x1e hello \\x1f"
+print(ascii_text.strip(), ascii_text.lstrip(), ascii_text.rstrip(), sep="|")
+"""]
+    ascii_text = b"\x1e hello \x1f"
+    want = [b"|".join([ascii_text.strip(), ascii_text.lstrip(), ascii_text.rstrip()]) + b"\n"]
+    raw = "\x1f  word  \x1c\u00a0\x20"
+    source.append(f"raw({literal(raw)})")
+    buffer = raw.encode()
+    want.append(b"|".join([buffer.strip(), buffer.lstrip(), buffer.rstrip()]) + b"\n")
+    for case in whitespace_cases():
+        result = "|".join([case.strip(), case.lstrip(), case.rstrip()]).encode() + b"\n"
+        for method in ("narrow", "wide"):
+            source.append(f"{method}({literal(case)})")
+            want.append(result)
+    return "\n".join(source), b"".join(want)
+
+
 class Utf16Tests(CompilerCase):
+    def test_default_unicode_whitespace(self):
+        source, expected = unicode_trim_case()
+        self.output(source, expected.decode())
+
     def test_literal_and_dynamic_length_and_units(self):
         value = "Aé日🧪\0"
         code = units(value)

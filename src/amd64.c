@@ -518,7 +518,11 @@ static size_t select_helper(Encoder *e, Instruction *op, size_t fallback) {
         default: return wide_string(item) ? rt_sort_wide : rt_sort_text;
         }
     case STRING_OP: {
-        if (type >= STRIP && type <= RSTRIP && op->b) return rt_strip_set;
+        if (type >= STRIP && type <= RSTRIP) {
+            if (op->b) return rt_strip_set;
+            Type text = unqualified(op->imm >> 8);
+            return text == UTF8 ? rt_strip8 : text == UTF16 ? rt_strip16 : rt_strip;
+        }
         if (wide_string((op->imm >> 8) & ~LIST)) {
             switch (type) {
             case STARTS: case ENDS: return rt_affix16;
@@ -526,13 +530,12 @@ static size_t select_helper(Encoder *e, Instruction *op, size_t fallback) {
             case REPLACE: return rt_replace16;
             case JOIN: return rt_join16;
             case LINES: return rt_lines16;
-            case STRIP: case LSTRIP: case RSTRIP: return rt_strip;
             case UPPER: case LOWER: return rt_case;
             default: fatal("invalid utf16 string method");
             }
         }
         static const size_t methods[] = {
-            [UPPER] = rt_case, [LOWER] = rt_case, [STRIP] = rt_strip, [LSTRIP] = rt_strip, [RSTRIP] = rt_strip,
+            [UPPER] = rt_case, [LOWER] = rt_case,
             [JOIN] = rt_join, [LINES] = rt_lines
         };
         if (type > LINES || !methods[type]) fatal("invalid string method");

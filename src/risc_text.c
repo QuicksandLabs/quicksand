@@ -1,4 +1,5 @@
 #include "risc_frame.h"
+#include "unicode_space.h"
 
 static void step(Risc *e, RFunction *f, int slot, unsigned width, RRegister p) {
     if (e->strided && width == 1) {
@@ -131,7 +132,7 @@ static void trim_bytes(Risc *e, bool left) {
     r_bind(e, done);
 }
 
-static void scalar_at(Risc *e, unsigned width, bool left, Label *done) {
+static void scalar_at(Risc *e, unsigned width, bool left, RRegister count, Label *done) {
     Label *ready = r_label();
     if (left) r_move(e, RR_T3, RR_T0);
     else {
@@ -139,41 +140,41 @@ static void scalar_at(Risc *e, unsigned width, bool left, Label *done) {
         if (width == 2) r_shift(e, LEFT, RR_T3, RR_T3, 1);
         r_binary(e, ADD, RR_T3, RR_T0, RR_T3);
     }
-    r_load(e, RR_A5, 1);
+    r_load(e, count, 1);
     r_memory(e, true, width, RR_T4, RR_T3, 0);
     if (width == 2) {
         r_shift(e, R_LSR, RR_T4, RR_T4, 10);
         r_step(e, RR_T4, RR_T4, left ? -54 : -55);
         r_branch(e, RC_NE, RR_T4, RR_ZERO, ready);
-        r_load(e, RR_A5, 2);
-        r_branch(e, RC_BELOW, RR_T1, RR_A5, done);
+        r_load(e, count, 2);
+        r_branch(e, RC_BELOW, RR_T1, count, done);
         if (!left) r_step(e, RR_T3, RR_T3, -2);
     } else if (left) {
         r_step(e, RR_T5, RR_T4, -128);
         r_branch(e, RC_LT, RR_T5, RR_ZERO, ready);
-        r_load(e, RR_A5, 2);
+        r_load(e, count, 2);
         r_step(e, RR_T5, RR_T4, -224);
         r_branch(e, RC_LT, RR_T5, RR_ZERO, ready);
-        r_load(e, RR_A5, 3);
+        r_load(e, count, 3);
         r_step(e, RR_T5, RR_T4, -240);
         r_branch(e, RC_LT, RR_T5, RR_ZERO, ready);
-        r_load(e, RR_A5, 4);
+        r_load(e, count, 4);
     } else {
         Label *lead = r_label();
         r_bind(e, lead);
         r_shift(e, R_LSR, RR_T4, RR_T4, 6);
         r_step(e, RR_T4, RR_T4, -2);
         r_branch(e, RC_NE, RR_T4, RR_ZERO, ready);
-        r_branch(e, RC_EQ, RR_A5, RR_T1, done);
-        r_step(e, RR_T5, RR_A5, -4);
+        r_branch(e, RC_EQ, count, RR_T1, done);
+        r_step(e, RR_T5, count, -4);
         r_branch(e, RC_EQ, RR_T5, RR_ZERO, done);
         r_step(e, RR_T3, RR_T3, -1);
-        r_step(e, RR_A5, RR_A5, 1);
+        r_step(e, count, count, 1);
         r_memory(e, true, 1, RR_T4, RR_T3, 0);
         r_jump(e, lead);
     }
     r_bind(e, ready);
-    r_branch(e, RC_BELOW, RR_T1, RR_A5, done);
+    r_branch(e, RC_BELOW, RR_T1, count, done);
 }
 
 static void trim_scalars(Risc *e, unsigned width, bool left) {
@@ -181,7 +182,7 @@ static void trim_scalars(Risc *e, unsigned width, bool left) {
     r_bind(e, loop);
     r_branch(e, RC_EQ, RR_T1, RR_ZERO, done);
     r_branch(e, RC_EQ, RR_A1, RR_ZERO, done);
-    scalar_at(e, width, left, done);
+    scalar_at(e, width, left, RR_A5, done);
     r_move(e, RR_A3, RR_A0);
     r_move(e, RR_A4, RR_A1);
     r_bind(e, scan);
@@ -211,16 +212,76 @@ static void trim_scalars(Risc *e, unsigned width, bool left) {
     r_bind(e, done);
 }
 
+static void trim_unicode(Risc *e, unsigned width, bool left) {
+    Label *loop = r_label(), *space = r_label(), *done = r_label();
+    r_bind(e, loop);
+    r_branch(e, RC_EQ, RR_T1, RR_ZERO, done);
+    if (width == 2) {
+        if (left) r_move(e, RR_T3, RR_T0);
+        else {
+            r_step(e, RR_T3, RR_T1, -1);
+            r_shift(e, LEFT, RR_T3, RR_T3, 1);
+            r_binary(e, ADD, RR_T3, RR_T0, RR_T3);
+        }
+        r_memory(e, true, 2, RR_T4, RR_T3, 0);
+    } else {
+        Label *decoded = r_label(), *three = r_label(), *tail = r_label();
+        scalar_at(e, 1, left, RR_T2, done);
+        r_memory(e, true, 1, RR_T4, RR_T3, 0);
+        r_step(e, RR_T5, RR_T2, -1);
+        r_branch(e, RC_EQ, RR_T5, RR_ZERO, decoded);
+        r_step(e, RR_T5, RR_T2, -3);
+        r_branch(e, RC_LT, RR_ZERO, RR_T5, done);
+        r_branch(e, RC_EQ, RR_T5, RR_ZERO, three);
+        r_extend(e, RR_T4, RR_T4, 5, true);
+        r_jump(e, tail);
+        r_bind(e, three);
+        r_extend(e, RR_T4, RR_T4, 4, true);
+        r_shift(e, LEFT, RR_T4, RR_T4, 6);
+        r_memory(e, true, 1, RR_T5, RR_T3, 1);
+        r_extend(e, RR_T5, RR_T5, 6, true);
+        r_binary(e, BIT_OR, RR_T4, RR_T4, RR_T5);
+        r_step(e, RR_T3, RR_T3, 1);
+        r_bind(e, tail);
+        r_shift(e, LEFT, RR_T4, RR_T4, 6);
+        r_memory(e, true, 1, RR_T5, RR_T3, 1);
+        r_extend(e, RR_T5, RR_T5, 6, true);
+        r_binary(e, BIT_OR, RR_T4, RR_T4, RR_T5);
+        r_bind(e, decoded);
+    }
+#define MATCH_SPACE(first, last) \
+    r_step(e, RR_T5, RR_T4, -(first)); \
+    if (first == last) r_branch(e, RC_EQ, RR_T5, RR_ZERO, space); \
+    else { \
+        r_load(e, RR_T3, (last) - (first) + 1); \
+        r_branch(e, RC_BELOW, RR_T5, RR_T3, space); \
+    }
+    QS_UNICODE_SPACES(MATCH_SPACE)
+#undef MATCH_SPACE
+    r_jump(e, done);
+    r_bind(e, space);
+    if (width == 2) {
+        if (left) r_step(e, RR_T0, RR_T0, 2);
+        r_step(e, RR_T1, RR_T1, -1);
+    } else {
+        if (left) r_binary(e, ADD, RR_T0, RR_T0, RR_T2);
+        r_binary(e, SUB, RR_T1, RR_T1, RR_T2);
+    }
+    r_jump(e, loop);
+    r_bind(e, done);
+}
+
 static void strip(Risc *e, RFunction *f, Instruction *op, unsigned width) {
     r_move(e, RR_T0, r_read(e, f, op->a, 0, RR_T0));
     r_move(e, RR_T1, r_length(e, f, op->a, RR_T1));
     if (width == 2) r_load(e, RR_T2, 2);
     else r_stride(e, f, op->a, RR_T2);
     unsigned method = op->imm & 255;
+    bool unicode = width == 2 || unqualified((Type)(op->imm >> 8)) == UTF8;
     if (op->b) {
         r_move(e, RR_A0, r_read(e, f, op->b, 0, RR_A0));
         r_move(e, RR_A1, r_length(e, f, op->b, RR_A1));
-        if (width == 2 || unqualified((Type)(op->imm >> 8)) == UTF8) {
+        if (unicode) {
             if (method != RSTRIP) trim_scalars(e, width, true);
             if (method != LSTRIP) trim_scalars(e, width, false);
         } else {
@@ -228,6 +289,10 @@ static void strip(Risc *e, RFunction *f, Instruction *op, unsigned width) {
             if (method != RSTRIP) trim_bytes(e, true);
             if (method != LSTRIP) trim_bytes(e, false);
         }
+    } else if (unicode) {
+        if (method != RSTRIP) trim_unicode(e, width, true);
+        if (method != LSTRIP) trim_unicode(e, width, false);
+        if (width == 1 && e->strided) r_load(e, RR_T2, 1);
     } else {
         if (method != RSTRIP) trim(e, width, true);
         if (method != LSTRIP) trim(e, width, false);
