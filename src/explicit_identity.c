@@ -36,6 +36,7 @@ static void type_origin(Hash *hash, Type type) {
         uint64_t ordinal = 0;
         for (Function *at = f->module->lambdas; f->owner && at && at != f; at = at->next) ++ordinal;
         NUMBERS(hash, ordinal);
+        for (int j = 0; j < r->count; ++j) type_origin(hash, r->fields[j].type);
         return;
     }
     hash_string(hash, type_string(type));

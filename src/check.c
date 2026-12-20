@@ -203,6 +203,8 @@ Variable *declare(Check *s, Token *name, Ref v, bool immutable) {
 }
 
 void writable(Check *s, Variable *v, Token *t, bool resize) {
+    if (v->capture) unsupported(t, "assigning to a captured variable inside a lambda");
+    if (v->captured) unsupported(t, format("changing '%s' after a lambda captured it", v->name->text));
     if (v->payload) emit(s, t, READ_BINDING, 0, v->payload, 0, PAYLOAD_USE);
     if (v->owner) writable(s, v->owner, t, true);
     if (v->immutable && (resize || !string(v->ref.type) || v->ref.access == TEXT_READ))
@@ -213,6 +215,7 @@ void writable(Check *s, Variable *v, Token *t, bool resize) {
                                       v->path ? v->path->base : v->collection ? v->collection : v->ref.slot);
     if (resize && v->borrowed) error(t, "cannot resize or replace '%s' while borrowed for iteration", v->name->text);
     v->changed = true;
+    v->written_at = ++s->write_clock;
     if (s->program->querying && is(t, v->name->text))
         query_local(s->instance, t, v->name, v->ref.type, v->ref.shape);
 }

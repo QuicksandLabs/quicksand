@@ -122,7 +122,7 @@ typedef struct {
     Type type;
     uint32_t shape;
     Node *value;
-    bool copy;
+    bool copy, captured;
     uint8_t text_access, rest, atomic;
 } Param;
 
@@ -211,13 +211,13 @@ struct Function {
     Record *receiver;
     struct Member *member;
     Param *params;
-    int count;
+    int count, captures;
     Type result;
     unsigned outcomes, reason_mask;
     uint8_t reason_order[R_COUNT];
     bool test, implicit, explicit_locals, transaction, cpu_regions, all_variants, single_thread, waitfree, lemma;
     uint8_t inlining, result_access, rest, keywords, placement;
-    bool optimize_size, host_fp, addresses;
+    bool optimize_size, host_fp, addresses, captures_resolved;
     struct SectionSlot *section;
     Token *example;
     Token *heap, *stack, *recursion;

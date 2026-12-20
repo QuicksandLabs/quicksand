@@ -375,7 +375,8 @@ Ref each(Check *s, Node *n, Type expected) {
     }
     bounded |= base.shape != 0;
     Ref remaining = loop_limit(s, n->bound, &bounded);
-    Loop loop = {.step = label(), .end = label(), .node = n, .outer = s->loop, .scope = s->vars, .path = path};
+    Loop loop = {.step = label(), .end = label(), .node = n, .outer = s->loop, .scope = s->vars, .path = path,
+                 .entry_clock = s->write_clock};
     s->loop = &loop;
     Label *start = label();
     start->alignment = n->alignment;

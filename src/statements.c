@@ -533,7 +533,8 @@ static bool loop(Check *s, Node *n) {
     }
     bool bounded = false;
     Ref remaining = loop_limit(s, n->bound, &bounded);
-    Loop loop = {.step = label(), .end = label(), .node = n, .outer = s->loop, .scope = s->vars};
+    Loop loop = {.step = label(), .end = label(), .node = n, .outer = s->loop, .scope = s->vars,
+                 .entry_clock = s->write_clock};
     Label *start = label();
     start->alignment = n->alignment;
     start->bounded_loop = bounded;

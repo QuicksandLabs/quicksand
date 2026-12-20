@@ -72,7 +72,9 @@ static bool direct_receiver(Check *s, Node *n, Function *f) {
 
 Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first, Node *thread) {
     Record *value = s->callee_value;
+    Ref callee = s->callee_ref;
     s->callee_value = NULL;
+    s->callee_ref = (Ref){0};
     Ref actual = receiver;
     Instruction *address = s->instance->last;
     Function *original = f;
@@ -218,6 +220,11 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
             if (f->scheme) check_argument(s, f, j, args[j].type, bindings, site);
             types[j] = args[j].type;
         }
+    }
+    for (int j = 0; value && j < value->count; ++j) {
+        int index = f->count - f->captures + j;
+        args[index] = field_ref(callee, value->fields[j]);
+        types[index] = value->fields[j].type;
     }
     if (pending || rest[0].pending) literal_arguments(s, f, pending, rest, bindings, args, types);
     if (f->rest || f->keywords) {
@@ -696,21 +703,105 @@ bool captures_block_context(Check *s, Type type) {
     return false;
 }
 
+static bool lambda_parameter(Function *f, Token *t) {
+    for (Function *g = f->module->lambdas; g; g = g->next) {
+        if (t < g->start || t >= g->end) continue;
+        Function *at = g;
+        while (at && at != f) at = at->owner;
+        if (!at) continue;
+        for (int j = 0; j < g->count - g->captures; ++j)
+            if (is(t, g->params[j].name->text)) return true;
+    }
+    return false;
+}
+
+static bool capturable(Type type) {
+    Record *r = record(type);
+    if (r && r->callable) {
+        for (int j = 0; j < r->count; ++j)
+            if (!capturable(r->fields[j].type)) return false;
+        return true;
+    }
+    return integer(type) || floating(type) || unqualified(type) == BOOL;
+}
+
+static void resolve_captures(Check *s, Function *f) {
+    f->captures_resolved = true;
+    Token *names[MAX_ARGS];
+    int count = 0;
+    for (Token *t = f->start; t < f->end; ++t) {
+        if (t->kind != NAME || (t > f->start && is(t - 1, "."))) continue;
+        if (is(t + 1, "=") && (is(t - 1, "(") || is(t - 1, ","))) continue;
+        if (lambda_parameter(f, t) || !lookup(s, t, false)) continue;
+        bool seen = false;
+        for (int j = 0; j < count && !seen; ++j) seen = is(t, names[j]->text);
+        if (seen) continue;
+        if (count + f->count >= MAX_ARGS) error(t, "too many captured variables");
+        names[count++] = t;
+    }
+    if (!count) return;
+    Param *params = allocate((size_t)(f->count + count) * sizeof(Param));
+    if (f->count) memcpy(params, f->params, (size_t)f->count * sizeof(Param));
+    for (int j = 0; j < count; ++j) params[f->count + j] = (Param){.name = names[j], .captured = true};
+    f->params = params;
+    f->count += count;
+    f->captures = count;
+}
+
+static Record *capture_record(Check *s, Function *f, const Ref *values) {
+    Record *r = f->value_type;
+    for (; r; r = r->next) {
+        if (r->callable_context != s->context) continue;
+        int j = 0;
+        while (j < f->captures && r->fields[j].type == values[j].type) ++j;
+        if (j == f->captures) return r;
+    }
+    r = new_record(NULL, f->name);
+    r->defined = true;
+    r->callable = f;
+    r->callable_context = s->context;
+    if (f->captures) {
+        r->fields = allocate((size_t)f->captures * sizeof(Field));
+        for (int j = 0; j < f->captures; ++j)
+            r->fields[j] = (Field){.name = f->params[f->count - f->captures + j].name, .type = values[j].type};
+        r->count = f->captures;
+    }
+    r->next = f->value_type;
+    f->value_type = r;
+    value_slots(r->type);
+    return r;
+}
+
 Ref function_value(Check *s, Token *site, Function *f) {
     if (pure_clause(s)) error(site, "contract requires a pure expression");
+    if (f->owner && !f->captures_resolved) resolve_captures(s, f);
     if (s->context) f = context_function(s, f);
-    Record *r = f->value_type;
-    while (r && r->callable_context != s->context) r = r->next;
-    if (!r) {
-        r = new_record(NULL, f->name);
-        r->defined = true;
-        r->callable = f;
-        r->callable_context = s->context;
-        r->next = f->value_type;
-        f->value_type = r;
+    Ref values[MAX_ARGS];
+    for (int j = 0; j < f->captures; ++j) {
+        Token *name = f->params[f->count - f->captures + j].name;
+        Variable *v = lookup(s, name, false);
+        if (!v) error(name, "captured name '%s' is not in scope where the lambda is created", name->text);
+        Node read = {.kind = IDENT, .token = name};
+        values[j] = value(s, &read, UNKNOWN);
+        if (!capturable(values[j].type))
+            unsupported(name, format("capturing a %s variable in a lambda", type_string(values[j].type)));
+        for (Loop *loop = s->loop; loop; loop = loop->outer) {
+            bool outside = false;
+            for (Variable *at = loop->scope; at && !outside; at = at->next) outside = at == v;
+            if (outside && v->written_at > loop->entry_clock)
+                unsupported(name, format("changing '%s' after a lambda captured it", name->text));
+        }
+        v->captured = true;
     }
-    Node empty = {.kind = CALL, .token = site};
-    return aggregate(s, &empty, r);
+    Record *r = capture_record(s, f, values);
+    if (!f->captures) {
+        Node empty = {.kind = CALL, .token = site};
+        return aggregate(s, &empty, r);
+    }
+    int dst = slots(s, site, r->slots);
+    for (int j = 0; j < r->count; ++j)
+        emit(s, site, COPY, dst + r->fields[j].offset, values[j].slot, 0, values[j].type);
+    return reference(dst, r->type);
 }
 
 Function *named_function(Check *s, Token *name) {
@@ -730,6 +821,7 @@ static Ref invoke_value(Check *s, Node *n, Ref callee) {
     Record *r = callable_record(callee.type);
     if (!r) error(n->token, "cannot call a value of type %s", type_string(callee.type));
     s->callee_value = r;
+    s->callee_ref = callee;
     return invoke(s, n, r->callable, (Ref){0});
 }
 

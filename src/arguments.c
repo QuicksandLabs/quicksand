@@ -59,13 +59,14 @@ bool next_argument(Check *s, Arguments *args, const Param *rest) {
 }
 
 int parameter_index(Function *f, Token *name, Token *site, int start, int position) {
+    int visible = f->count - f->captures;
     if (!name) {
         if (f->rest && position >= f->rest - 1) return f->rest - 1;
-        if (position >= f->count || f->params[position].rest == KEYWORD_REST)
+        if (position >= visible || f->params[position].rest == KEYWORD_REST)
             error(site, "too many arguments to '%s'", f->name->text);
         return position;
     }
-    for (int j = start; j < f->count; ++j)
+    for (int j = start; j < visible; ++j)
         if (!f->params[j].rest && is(name, f->params[j].name->text)) return j;
     if (f->keywords) return f->keywords - 1;
     error(site, "unknown argument '%s'", name->text);
