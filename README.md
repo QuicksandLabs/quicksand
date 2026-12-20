@@ -19,13 +19,15 @@
 
 - **[Safe by design.](SPEC.md#memory-safety)** Buffer overflow, use-after-free, data races, and more are impossible in safe code.
 
-- **[375-byte Hello World.](tests/perf/hello.S)** Includes error handling on x86-64 Linux. No libc required.
+- **375-byte Hello World.** Includes error handling on x86-64 Linux. No libc required.
 
-- **Unboxed dynamic collections.** A million 32-bit integers take 4 MB of element storage. No boxing.
+- **Prove it or fail the build.** Invariants, linear types, formal verification, built-in proof checker, Lean model generation, and more.
 
-- **Prove it or fail the build.** `prove ensures result >= 0` rules out negative returns.
+- **Cybersecurity is solved.** We aim to eliminate all application-level vulnerabilies like XSS, SQL injection, DOS, etc. through our capability-based security, information-flow tracking and fine-grained resource control.
 
-- **[Control your dependencies.](SPEC.md#build-and-dependencies)** The spec requires signed packages, pinned versions, and explicit permissions.
+- **C-ABI compatible.** The ABI is public, stable, and C-compatible. Effortless interoperability with C.
+
+- **[Control your dependencies.](SPEC.md#build-and-dependencies)** The spec requires signed packages and explicit permissions. Your JSON parser can't suddenly decide to access the network.
 
 > [!NOTE]
 > Quicksand is in development. Some features in the [spec](SPEC.md) are still being built.
@@ -43,7 +45,7 @@
 **Rust**
 
 - ✅ Borrow data safely without a garbage collector.
-- 🔁 Rust requires [exclusive access through `&mut`](https://doc.rust-lang.org/book/ch04-02-references-and-borrowing.html). Quicksand lets two [writable pointers](SPEC.md#safe-pointers) refer to the same value.
+- 🔁 Rust requires [exclusive access through `&mut`](https://doc.rust-lang.org/book/ch04-02-references-and-borrowing.html). Quicksand lets two [writable pointers](SPEC.md#safe-pointers) safely refer to the same value.
 - 🔁 Rust’s [`LinkedList`](https://doc.rust-lang.org/src/alloc/collections/linked_list.rs.html) uses `unsafe` internally. [This doubly linked list](tests/examples/linked_list.q) uses safe `links next <-> prev`.
 
 **Zig**
@@ -124,7 +126,7 @@ first = &score
 second = &score
 *first += 2
 *second *= 3
-print(score) // 21. Both pointers can write to the same value.
+print(score) // 21. Both pointers can write to the same value (this is still memory-safe!)
 
 wait_in_ms(int(ms) delay) {
     return delay
