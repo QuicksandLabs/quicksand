@@ -1,4 +1,5 @@
 #include "risc_frame.h"
+#include "generic.h"
 #include "risc_float.h"
 #include "native_ops.h"
 #include "unit.h"
@@ -37,8 +38,14 @@ static bool basic(Type type) {
     return scalar_word(type) || string(type);
 }
 
+static _Noreturn void indirect_call(Risc *e, Token *site, Type view) {
+    r_unsupported(e, site, format("calling a %s value", callable_view_rule(view)->name->text));
+}
+
 static void signature(Risc *e, Instance *i) {
     Function *fn = i->function;
+    if (fn->receiver && fn->receiver->callable && fn->count && callable_view_rule(i->args[0]))
+        indirect_call(e, fn->name, i->args[0]);
     if (fn->stack || fn->heap || fn->recursion)
         r_unsupported(e, fn->name, "explicit resource limits");
     if (i->arguments != fn->count || i->results != 1 || i->receiver_result ||
@@ -82,6 +89,8 @@ static void note(RFunction *f, int slot) {
 
 static void observe(Risc *e, RFunction *f, Instruction *op) {
     if (omitted_check(op) || op->op == DROP) return;
+    if (op->dispatch && op->callee && op->callee->function->count && callable_view_rule(op->callee->args[0]))
+        indirect_call(e, op->token, op->callee->args[0]);
     if (op->resource || op->dispatch) r_unsupported(e, op->token, "this call or resource");
     if (op->handled) e->recover = f->calls = f->handlers = true;
     bool pair = false;

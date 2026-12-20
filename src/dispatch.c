@@ -154,10 +154,32 @@ static Ref upcast(Token *site, Ref v, Type type) {
     return reference(v.slot, type);
 }
 
+static Receivers *merge_receivers(Check *s, Receivers **roots, int count);
+static Ref borrow_object(Check *s, Node *node, Type type, Receivers **keep, int dst, bool stored);
+
+static Ref borrow_choice(Check *s, Node *node, Type type, Receivers **keep, int dst, bool stored) {
+    Token *t = node->token;
+    if (!dst) dst = slots(s, t, 1);
+    Label *alternate = label(), *done = label();
+    Receivers *roots[2] = {0};
+    branch_condition(s, t, IF_FALSE, node->b, alternate, 0);
+    Ref first = borrow_object(s, node->a, type, roots, dst, stored);
+    if (first.slot != dst) emit(s, t, COPY, dst, first.slot, 0, type);
+    jump(s, t, JUMP, 0, done);
+    bind_label(s, alternate);
+    Ref second = borrow_object(s, node->c, type, roots + 1, dst, stored);
+    if (second.slot != dst) emit(s, t, COPY, dst, second.slot, 0, type);
+    bind_label(s, done);
+    *keep = merge_receivers(s, roots, 2);
+    return reference(dst, type);
+}
+
 static Ref borrow_object(Check *s, Node *node, Type type, Receivers **keep, int dst, bool stored) {
     Token *t = node->token;
     Variable *v = NULL;
     Ref original = {0};
+    bool callable = callable_view_rule(type) != NULL;
+    if (callable && node->kind == CONDITIONAL) return borrow_choice(s, node, type, keep, dst, stored);
     if (node->kind == IDENT) {
         v = lookup(s, t, false);
         original = dynamic_receiver(s, v);
@@ -170,7 +192,7 @@ static Ref borrow_object(Check *s, Node *node, Type type, Receivers **keep, int 
         *keep = view_owners(s, v);
         return upcast(t, original, type);
     }
-    if (stored && node->kind != IDENT) error(t, "a stored dynamic view needs a named receiver");
+    if (stored && node->kind != IDENT && !callable) error(t, "a stored dynamic view needs a named receiver");
     Ref input = value(s, node, UNKNOWN);
     Record *r = record(input.type);
     Record *base = record(type)->view_of;
@@ -239,6 +261,19 @@ static Ref borrow_list(Check *s, Node *node, Type type, Receivers **keep, bool s
     return reference(dst, type);
 }
 
+Type callable_view_source(Check *s, Node *node) {
+    if (!s->program->has_views) return UNKNOWN;
+    Type type = UNKNOWN;
+    if (node->kind == IDENT) {
+        Variable *v = lookup(s, node->token, false);
+        if (v) type = v->ref.type;
+    } else if (node->kind == INDEX) {
+        Variable *list = named_view_list(s, node->a);
+        if (list) type = element(list->ref.type);
+    }
+    return callable_view_rule(type) ? type : UNKNOWN;
+}
+
 Ref view_argument(Check *s, Node *node, Type type, Receivers **keep) {
     if (type & LIST) return borrow_list(s, node, type, keep, false);
     return borrow_object(s, node, type, keep, 0, false);
@@ -258,6 +293,8 @@ bool bind_view(Check *s, Node *n, Type declared) {
     Record *view = record(list_leaf(declared));
     if (!view || !view->view_of) return false;
     Token *name = n->a->token;
+    if (n->mode == 2 && callable_view_rule(list_leaf(declared)))
+        unsupported(name, "rebinding a variable with a declared function type");
     if (n->mode == 2 || n->mode == 3) error(name, "a dynamic view is a read-only borrow");
     Receivers *owners = NULL;
     int dst = slots(s, name, 1);

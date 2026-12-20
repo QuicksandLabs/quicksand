@@ -167,7 +167,7 @@ match (x) {
             ("f = (v) { return v }\nprint(f)", "cannot print a function value"),
             ("f = (v) { return v }\nprint(f == f)", "function values cannot be compared"),
             ("a = (v) { return v }\nb = (v) { return v + 1 }\nf = a if true else b\nprint(f(1))",
-             "choosing between function values at run time"),
+             "choosing between function values at run time needs a declared function type"),
             ("g = () { return 1 }\napply (rand = () { return 2 }) {\n    g = () { return 2 }\n}\nprint(g())",
              "rebinding a function value to a different function"),
             ("print([1][0](2))", "cannot call a value of type int"),
@@ -297,6 +297,12 @@ print(big(2147483647))
         ]:
             with self.subTest(source=source):
                 self.reject(source, message)
+
+    def test_explicit_source_reads_captures_after_checking(self):
+        self.source("k = 3\nf = (v) { return v + k }\nprint(f(1))\n")
+        result = self.command("explicit", "main.q", "--level", "2")
+        self.assertIn("rechecked explicit source", result.stderr.decode())
+        self.assertIn("f = (v) { return v + k }", result.stdout.decode())
 
     def test_builds_are_deterministic(self):
         self.source(CAPTURES)
@@ -529,11 +535,12 @@ print(keep((v) { return v * 2 }))
              "cannot convert double to int implicitly"),
             ("run(fn(str) -> str f) { return f(\"a\") }\nprint(run((s) { return s * 2 }))",
              "add 'err' to its result"),
-            ("fn(int) -> int h = (v) { return v }\nprint(h(1))", "a function type outside a parameter declaration"),
-            ("dataclass Box {\n    fn(int) -> int f\n}\nprint(1)", "a function type outside a parameter declaration"),
+            ("dataclass Box {\n    fn(int) -> int f\n}\nprint(1)",
+             "a function type outside a parameter, local binding or list element"),
             ("fn(int) -> int make() { return (v) { return v } }\nprint(make()(1))",
-             "a function type outside a parameter declaration"),
-            ("run(list(fn(int) -> int) fs) { return 1 }\nprint(1)", "a function type outside a parameter declaration"),
+             "a function type outside a parameter, local binding or list element"),
+            ("run((int, fn(int) -> int) pair) { return 1 }\nprint(1)",
+             "a function type outside a parameter, local binding or list element"),
             ("run(fn(fn(int) -> int) -> int f) { return 1 }\nprint(1)", "a function type inside a function type"),
             ("run(fn(int) -> fn(int) -> int f) { return 1 }\nprint(1)", "a function type inside a function type"),
             ("run(fn(int *) -> int f) { return 1 }\nprint(1)", "a pointer parameter in a function type"),
@@ -585,3 +592,201 @@ print(apply_twice(triple, 5), apply_twice((v) { return v + 1 }, 5))
                 result = subprocess.run([qemu, self.work / "main"], cwd=self.work, capture_output=True, timeout=10)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, b"45 7\n")
+
+
+RUNTIME_VALUES = """
+inc(int v) {
+    return v + 1
+}
+
+double_it(int v) {
+    return v * 2
+}
+
+pick(bool doubled, int x) {
+    fn(int) -> int panic f = double_it if doubled else inc
+    return f(x)
+}
+
+run_all(list(fn(int) -> int panic) stages, int start) {
+    value = start
+    for stage in stages {
+        value = stage(value)
+    }
+    return value
+}
+
+apply_twice(fn(int) -> int panic f, int x) {
+    return f(f(x))
+}
+
+call(g, x) {
+    return g(x)
+}
+
+parse(str text) {
+    return int.parse(text)
+}
+
+below(int limit, int v) {
+    if v < limit {
+        return v
+    }
+    return none
+}
+
+offset = 100
+scale = 3
+list(fn(int) -> int panic) stages = [inc, (v) { return v * scale }, double_it, (v) { return v - offset }]
+print(pick(true, 5), pick(false, 5), run_all(stages, 4), stages.len())
+print(stages[1](7), apply_twice(stages[0], 1), call(stages[3], 1))
+fn(int) -> int panic shift = (v) { return v + offset }
+print(apply_twice(shift, 1), call(shift, 2), run_all([shift, inc], 0))
+fn(str) -> int err read = parse
+fn(int) -> int? small = (v) { return below(10, v) }
+print(read("42"), small(3) ?? -1, small(30) ?? -1)
+fn(int) -> void err show = (v) { print("shown", v) }
+show(9)
+"""
+
+
+class RunTimeFunctionValues(CompilerCase):
+    def test_declared_function_types_choose_targets_at_run_time(self):
+        self.output(RUNTIME_VALUES, "10 6 -70 4\n21 3 -99\n201 102 101\n42 3 -1\nshown 9\n")
+        lowered = self.command("lower").stdout.decode()
+        self.assertIn("fn(int) -> int panic -> fn double_it, fn inc, lambda #1, lambda #2, lambda #3", lowered)
+        self.assertIn("int panic fn inc(fn(int) -> int panic this, int $1)", lowered)
+        self.assertIn("int panic lambda #1(fn(int) -> int panic this, int $1)", lowered)
+        self.assertIn("fn(str) -> int err -> fn parse", lowered)
+        self.assertIn("run_all(list(fn(int) -> int panic) stages, int start)", lowered)
+        self.assertIn("apply_twice(fn(int) -> int panic f, int x)", lowered)
+
+    def test_one_value_type_per_signature(self):
+        self.output("""
+twice(long v) { return v * 2 }
+widen = (long v) { return v + 1 }
+fn(int) -> long panic a = twice
+fn(long) -> long panic b = twice
+fn(int)->long panic c = widen
+fn(long) -> long panic d = widen
+total(list(fn(int) -> long panic) fs) {
+    long t = 0
+    for f in fs { t += f(10) }
+    return t
+}
+list(fn(int)->long panic) xs = [a, c]
+print(a(3), b(4), c(5), d(6), total(xs), total([twice, widen]))
+""", "6 8 6 7 31 31\n")
+
+    def test_captures_contexts_and_failures_follow_the_target(self):
+        self.output("""
+fixed() { return 4 }
+call_it(fn() -> int panic g) { return g() }
+for x in [1, 2, 3] {
+    fn(int) -> int panic g = (v) { return v + x }
+    print(g(10))
+}
+apply (rand = fixed) {
+    base = 10
+    fn() -> int panic h = () { return rand() + base }
+    print(h(), call_it(h))
+}
+generic T
+T ident(T v) { return v }
+fn(int) -> int same = ident
+fn(str) -> str text = ident
+fn(int) -> int panic step = (v, int by = 2) { return v + by }
+print(same(3), text("x"), step(1))
+""", "11\n12\n13\n14 14\n3 x 3\n")
+        self.fails("""
+big(int v) { return v * 2147483647 }
+keep(int v) { return v }
+list(fn(int) -> int panic) fs = [keep, big]
+for f in fs { print(f(1)) }
+for f in fs { print(f(2)) }
+""", "IntegerOverflow")
+        self.fails("""
+parse(str text) { return int.parse(text) }
+fn(str) -> int err read = parse
+print(read("12"))
+print(read("zz") ?? -1)
+""", "InvalidInteger", tag="err")
+
+    def test_rejections(self):
+        inc = "inc(int v) { return v + 1 }\n"
+        for source, message in [
+            ("fn(int) -> int f = (v) { return v * 1.5 }\nprint(f(1))",
+             "the lambda at 1:20 returns double but fn(int) -> int requires int"),
+            ("fn(int) -> int f = (a, b) { return a }\nprint(f(1))",
+             "the lambda at 1:20 needs an argument for 'b' that fn(int) -> int does not pass"),
+            ("fn(int) -> int f = 5\nprint(f(1))", "cannot borrow int as fn(int) -> int"),
+            ("hello(int v) { print(v) }\nfn(int) -> void f = hello\nf(7)",
+             "'hello' can propagate an outcome that fn(int) -> void does not declare, add 'err' to its result"),
+            (inc + "fn(int) -> int panic f = inc\nprint(f(1, 2))", "a call through fn(int) -> int panic takes 1 argument, got 2"),
+            (inc + "fn(int) -> int panic f = inc\nprint(f(v = 1))", "takes positional arguments"),
+            (inc + "fn(int) -> int panic f = inc\nprint(f(1.5))", "cannot convert double to int implicitly"),
+            (inc + "leak() {\n    fn(int) -> int panic g = inc\n    return g\n}\nprint(leak()(1))",
+             "a function value of type fn(int) -> int panic borrows its captures, so call it or pass it as an argument"),
+            (inc + "fn(int) -> int panic g = inc\nxs = [g]\nprint(xs.len())", "borrows its captures"),
+            (inc + "fn(int) -> int panic g = inc\nprint(g)", "borrows its captures"),
+            (inc + "mut fn(int) -> int panic g = inc\nprint(g(1))", "rebinding a variable with a declared function type"),
+            (inc + "fn(int) -> int panic g = inc\ng = inc\nprint(g(1))", "cannot change immutable binding 'g'"),
+            ("k = 1\nfn(int) -> int panic g = (v) { return v + k }\nk = 5\nprint(g(1))",
+             "changing 'k' after a lambda captured it"),
+            ("run(fn(int) -> int panic f) { return f(1) }\n" + inc + "fn(int) -> int err g = inc\nprint(run(g))",
+             "fn(int) -> int err can propagate an outcome that fn(int) -> int panic does not declare"),
+            ("run(fn(long) -> int f) { return f(1) }\nfn(int) -> int g = (v) { return v }\nprint(run(g))",
+             "argument 1 of fn(int) -> int takes int, but fn(long) -> int passes int64"),
+            ("run(fn(int, int) -> int f) { return f(1, 2) }\nfn(int) -> int g = (v) { return v }\nprint(run(g))",
+             "fn(int) -> int takes 1 argument but fn(int, int) -> int passes 2"),
+            ("run(fn(int) -> long f) { return f(1) }\nfn(int) -> int g = (v) { return v }\nprint(run(g))",
+             "fn(int) -> int returns int but fn(int) -> long requires int64"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
+
+    def test_formatting_round_trips(self):
+        self.source("inc(int v) { return v + 1 }\nfn(int)->int panic f = inc\n"
+                    "list(fn(int)->int panic) fs = [f, inc]\nprint(f(1), fs[1](2))\n")
+        self.command("fmt", "main.q")
+        formatted = self.path.read_text()
+        self.assertIn("fn(int) -> int panic f = inc", formatted)
+        self.assertIn("list(fn(int) -> int panic) fs = [f, inc]", formatted)
+        self.command("fmt", "--check", "main.q")
+        self.assertEqual(self.command("run").stdout, b"2 3\n")
+
+    def test_explicit_source_names_the_run_time_choice(self):
+        self.source(RUNTIME_VALUES)
+        explicit = self.command("explicit", "main.q", "--level", "2").stdout.decode()
+        self.assertIn("forms fn(int) -> int panic from fn double_it", explicit)
+        self.assertIn("fn(int) -> int panic value selects its target at run time", explicit)
+
+    def test_builds_are_deterministic_and_cached(self):
+        self.source(RUNTIME_VALUES)
+        images = []
+        for options in (["--no-cache", "-j1"], ["-j4"], []):
+            self.command("build", *options)
+            images.append((self.work / "main").read_bytes())
+        self.assertEqual(images[0], images[1])
+        self.assertEqual(images[0], images[2])
+        self.path.write_text(RUNTIME_VALUES.replace("v * scale", "v * scale + 1"))
+        self.command("build")
+        cached = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache")
+        self.assertEqual(cached, (self.work / "main").read_bytes())
+        self.assertEqual(self.command("run").stdout.split(b"\n")[1], b"22 3 -99")
+        self.path.write_text(RUNTIME_VALUES.replace("(v) { return v + offset }", "(v) { return v * 1.5 }"))
+        result = self.command("build", status=1)
+        self.assertIn("the lambda at 47:30 returns double but fn(int) -> int panic requires int", result.stderr.decode())
+
+    def test_cross_targets_reject_the_indirect_call(self):
+        for source in (
+            "inc(int v) { return v + 1 }\nfn(int) -> int panic f = inc\nprint(f(1))\n",
+            "inc(int v) { return v + 1 }\nlist(fn(int) -> int panic) fs = [inc]\nfor f in fs { print(f(1)) }\n",
+        ):
+            self.source(source)
+            for target, arch in (("armv8.2-a", "aarch64"), ("rv64gc", "riscv64")):
+                with self.subTest(source=source, target=target):
+                    result = self.command("build", "--target=" + target, status=1)
+                    self.assertIn(f"calling a fn(int) -> int panic value is unavailable on {arch}",
+                                  result.stderr.decode())

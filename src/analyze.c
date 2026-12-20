@@ -334,6 +334,8 @@ static void check_outcomes(Program *program) {
                     Function *base = op->dispatch->contract;
                     if (callee->receiver_result || callee->result != op->imm || callee->arguments != op->callee->arguments)
                         error(callee->function->name, "dynamic override requires a common method signature");
+                    Record *receiver = callee->function->receiver;
+                    if (receiver && receiver->callable) continue;
                     if (base->result && (families(callee->reason_mask) & ~base->outcomes))
                         error(callee->function->name, "dynamic override can propagate an undeclared outcome");
                     unsigned typed = (base->reason_mask & ERROR_MASK ? ERROR_MASK : 0) |
@@ -594,6 +596,13 @@ void inspect(Program *p) {
             if (!d || op->inactive) continue;
             if (!d->base) {
                 printf("  target %s via startup table\n", d->contract->name->text);
+                continue;
+            }
+            if (d->base->interface && d->base->interface->kind == CALLABLE) {
+                printf("  %s ->", d->base->name->text);
+                for (size_t j = 0; j < d->count; ++j)
+                    printf("%s %s", j ? "," : "", d->targets[j]->function->name->text);
+                putchar('\n');
                 continue;
             }
             printf("  dyn %s.%s ->", d->base->name->text, d->contract->name->text);

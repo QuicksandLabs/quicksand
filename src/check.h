@@ -375,6 +375,7 @@ static inline bool view_list(Type type) {
 }
 
 Ref view_argument(Check *s, Node *node, Type type, Receivers **keep);
+Type callable_view_source(Check *s, Node *node);
 Ref dynamic_receiver(Check *s, Variable *v);
 Receivers *view_owners(Check *s, Variable *v);
 Variable *named_view_list(Check *s, Node *node);

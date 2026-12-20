@@ -28,6 +28,7 @@ typedef struct TypeRule {
     TypeMember *members;
     struct Matches *matches;
     struct InterfaceViews *views;
+    struct TypeRule *next_view;
 } TypeRule;
 
 typedef struct {
@@ -140,6 +141,9 @@ void require_type(Check *s, TypeRule *rule, Type type, Token *site);
 Function *callable_bound(Function *f, int index);
 void check_interface_method(Program *p, TypeRule *rule, Token *site, Function *signature, Instance *method);
 Type interface_view(TypeRule *rule);
+Type callable_view(Program *program, TypeRule *rule);
+TypeRule *callable_view_rule(Type type);
+Function *callable_slot(Record *base);
 Function *interface_method(Record *base, Token *name);
 void add_receiver(Check *s, TypeRule *rule, Record *r, Token *site);
 Instance *interface_call(Check *s, Record *base, Function *method, Type *types, Dispatch **table);

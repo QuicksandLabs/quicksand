@@ -660,6 +660,9 @@ static Ref lower(Check *s, Node *n, Type expected) {
         if (pool_layout(v->ref.type)) error(t, "a pool owner cannot be copied, borrow its address");
         if (v->ref.merged && s->variant_source != n && record(v->ref.type) && record(v->ref.type)->tag_type)
             error(t, "a merged union has no standalone storage, use copy or a separate variant");
+        if (callable_view_rule(list_leaf(v->ref.type)))
+            error(t, "a function value of type %s borrows its captures, so call it or pass it as an argument",
+                  type_string(list_leaf(v->ref.type)));
         if (record(list_leaf(v->ref.type)) && record(list_leaf(v->ref.type))->view_of)
             error(t, "dynamic borrow cannot escape, call a method or forward to a dyn parameter");
         if (v->collection) return iteration_item(s, t, v);

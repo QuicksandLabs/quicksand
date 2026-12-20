@@ -43,6 +43,8 @@ static Type parse_view(Parser *p);
 static bool begins_view_list(Parser *p);
 static Type parse_view_list(Parser *p);
 static TypeRule *parameter_rule(Parser *p);
+static TypeRule *callable_rule(Parser *p);
+static bool function_type_ahead(Parser *p, Token *t);
 static Token *after_parentheses(Token *open, Token *end);
 static void result_type(Parser *p, Function *f);
 static unsigned resource_size(Parser *p, Token *kind, bool bytes);
@@ -281,7 +283,8 @@ static bool begins_binding_type(Parser *p) {
 
 static Type base_type(Parser *p) {
     Token *t = p->at;
-    if (function_type_ahead(p, t)) unsupported(t, "a function type outside a parameter declaration");
+    if (function_type_ahead(p, t))
+        unsupported(t, "a function type outside a parameter, local binding or list element");
     if (is(t, "pool") && is(ahead(p, 1), "(")) {
         p->at += 2;
         Token *node_type = name(p, false);
@@ -1200,13 +1203,19 @@ static Type parse_view(Parser *p) {
     return type;
 }
 
+static Type function_view(Parser *p) {
+    p->program->has_views = true;
+    return callable_view(p->program, callable_rule(p));
+}
+
 static bool begins_view_list(Parser *p) {
-    return is(p->at, "list") && is(ahead(p, 1), "(") && is(ahead(p, 2), "dyn");
+    return is(p->at, "list") && is(ahead(p, 1), "(") &&
+           (is(ahead(p, 2), "dyn") || function_type_ahead(p, ahead(p, 2)));
 }
 
 static Type parse_view_list(Parser *p) {
-    p->at += 3;
-    Type type = parse_view(p);
+    p->at += 2;
+    Type type = take(p, "dyn") ? parse_view(p) : function_view(p);
     expect(p, ")");
     return LIST | type;
 }
@@ -1425,6 +1434,7 @@ static Node *simple(Parser *p) {
     uint8_t access = TEXT_READ;
     if (ahead(p, 1)->kind == NAME && take(p, "dyn")) type = parse_view(p);
     else if (begins_view_list(p)) type = parse_view_list(p);
+    else if (function_type_ahead(p, p->at)) type = function_view(p);
     else if (begins_binding_type(p)) {
         type = binding_type(p, &access);
         if (type == VOID) error(t, "variable cannot have type void");
@@ -1983,6 +1993,12 @@ static bool header(Parser *p) {
     if ((p->at->kind != NAME && !is(p->at, "(")) ||
         one_of(p->at, "if for while match assert precheck return apply dispatch encoding spawn await")) return false;
     Token *saved = p->at;
+    if (function_type_ahead(p, p->at)) {
+        callable_rule(p);
+        bool typed = p->at->kind == NAME && !ahead(p, 1)->newline && is(ahead(p, 1), "(");
+        p->at = saved;
+        return typed;
+    }
     if (begins_binding_type(p)) {
         uint8_t access = TEXT_READ;
         binding_type(p, &access);
