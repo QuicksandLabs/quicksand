@@ -1239,6 +1239,7 @@ static Type function_view(Parser *p) {
     Token *start = p->at;
     TypeRule *rule = callable_rule(p);
     if (rule->open) unsupported(start, "a generic type in a nested or run-time function type");
+    if (rule->pointers) unsupported(start, "a pointer parameter in a nested or run-time function type");
     return callable_view(p->program, rule);
 }
 
@@ -2454,8 +2455,8 @@ static TypeRule *callable_rule(Parser *p) {
         Token *site = p->at;
         Type type = function_type_ahead(p, site) ? function_view(p) : parse_type(p);
         if (type == VOID) error(site, "parameter cannot have type void");
-        if (pointer_type(type)) unsupported(site, "a pointer parameter in a function type");
         rule->open |= open_type(type);
+        rule->pointers |= pointer_type(type);
         params[count++] = (Param){.type = type, .name = site};
         if (!take(p, ",")) {
             expect(p, ")");

@@ -777,7 +777,7 @@ print(keep((v) { return v * 2 }))
              "returning a function value that captures variables"),
             ("run((int, fn(int) -> int) pair) { return 1 }\nprint(1)",
              "a function type outside a parameter, result, local binding or list element"),
-            ("run(fn(int *) -> int f) { return 1 }\nprint(1)", "a pointer parameter in a function type"),
+            ("run(fn(int) -> int * f) { return 1 }\nprint(1)", "a pointer result in a function type"),
         ]:
             with self.subTest(source=source):
                 self.reject(source, message)
@@ -1641,6 +1641,56 @@ class GenericFunctionTypes(CompilerCase):
 
     def test_builds_are_deterministic(self):
         self.source(GENERIC_TYPES)
+        images = []
+        for options in (["--no-cache", "-j1"], ["-j4"], []):
+            self.command("build", *options)
+            images.append((self.work / "main").read_bytes())
+        self.assertEqual(images[0], images[1])
+        self.assertEqual(images[0], images[2])
+
+
+POINTER_TYPES = """
+each_ptr(fn(int *) -> void panic f, int n) {
+    mut total = 0
+    for i in 0..n {
+        f(&total)
+    }
+    return total
+}
+
+peek(fn(const int *) -> int panic f) {
+    let x = 41
+    return f(&x)
+}
+
+bump(int *p) {
+    *p += 2
+}
+
+print(each_ptr((p) { *p += 1 }, 2), each_ptr(bump, 3), peek((p) { return *p + 1 }))
+"""
+
+
+class PointerFunctionTypes(CompilerCase):
+    def test_function_types_pass_safe_pointers(self):
+        self.output(POINTER_TYPES, "3 8 42\n")
+
+    def test_rejections(self):
+        peek = "peek(fn(const int *) -> int panic f) {\n    let x = 41\n    return f(&x)\n}\n"
+        for source, message in [
+            (peek + "print(peek((p) {\n    *p = 3\n    return 0\n}))", "cannot write through a const pointer"),
+            (peek + "put(int *p) {\n    *p = 1\n    return 0\n}\nprint(peek(put))",
+             "parameter 'p' of 'put' takes int *, but fn(const int *) -> int panic passes const int *"),
+            ("bump(int *p) { *p += 2 }\nlet fn(int *) -> void panic g = bump\nprint(1)",
+             "a pointer parameter in a nested or run-time function type"),
+            ("run(fn(fn(int *) -> void panic) -> int panic h) { return 1 }\nprint(1)",
+             "a pointer parameter in a nested or run-time function type"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
+
+    def test_builds_are_deterministic(self):
+        self.source(POINTER_TYPES)
         images = []
         for options in (["--no-cache", "-j1"], ["-j4"], []):
             self.command("build", *options)
