@@ -554,9 +554,64 @@ match sum(item(x) for x in 1..3) {
 }
 """, "1\n2\nstop\n")
 
+    def test_list_materializes_generator_once_and_owns_elements(self):
+        source = """
+trace(int n) { print(n); return n }
+source() { print("prepared"); return [0, 1, 2, 3] }
+data = source()
+values = list(trace(x * x) for x in data if x != 0)
+values[0] = 99
+data[1] = 8
+print(values, data)
+list(uint8) bytes = list((255 for x in 1..2))
+print(bytes, list(x for x in 2..1), list(x for x in 0..2 if false))
+pairs = [(1, 2), (3, 4)]
+print(list(y for x, y in pairs if x < 2))
+"""
+        expected = "prepared\n1\n4\n9\n[99, 4, 9] [0, 8, 2, 3]\n[255, 255] [] []\n[2]\n"
+        self.output(source, expected)
+        self.command("fmt")
+        self.command("fmt", "--check")
+        self.assertEqual(self.command("run").stdout, expected.encode())
+        self.command("build", "--no-cache", "-j1")
+        cold = (self.work / "main").read_bytes()
+        self.command("build", "-j4")
+        self.assertEqual((self.work / "main").read_bytes(), cold)
+        self.source(source.replace("x < 2", "x < 4"))
+        self.command("build", "-j4")
+        warm = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache", "-j1")
+        self.assertEqual((self.work / "main").read_bytes(), warm)
+        self.assertEqual(self.command("run").stdout, expected.replace("[2]\n", "[2, 4]\n").encode())
+        self.source(source.replace("255 for", "256 for"))
+        result = self.command("build", "-j4", status=1)
+        self.assertIn(b"does not fit uint8", result.stderr)
+        self.assertEqual((self.work / "main").read_bytes(), warm)
+
+    def test_list_generator_propagates_failure_and_preserves_the_heap_limit(self):
+        self.output("""
+materialize(int limit) heap(0) { return list(x for x in 1..limit) }
+match materialize(0) { ok(items) => print(items) err(e) => print(e) }
+match materialize(2) { ok(items) => print(items) err(e) => print(e) }
+item(int x) {
+    print(x)
+    if x == 2 { return err("stop") }
+    return x
+}
+data = [8]
+match data = list(item(x) for x in 1..3) {
+    ok(items) => print(items)
+    err(e) => print(e, data)
+}
+""", "[]\nOutOfMemory\n1\n2\nstop [8]\n")
+        self.reject(
+            "tainted bool allowed = true\nint n = list(1 for x in 1..3 if allowed).len()",
+            "tainted input")
+        self.reject("print(list((x for x in 1..3), 6))", "list requires one generator expression")
+
     def test_unsupported_generator_uses_are_diagnosed(self):
         for source, message in [
-            ("g = (x for x in 1..3)\nprint(g)", "a generator outside immediate consumption by sum"),
+            ("g = (x for x in 1..3)\nprint(g)", "a generator outside immediate consumption by sum or list"),
             ("print(sum((x for x in 1..3), split(2)))", "does not accept reduction options"),
             ("print(sum(x for x in 1..3 if x))", "condition requires bool"),
             ("print(sum(missing for x in 1..3))", "undefined name 'missing'"),

@@ -517,7 +517,7 @@ static Node *argument_list(Parser *p, bool reduction, bool braces) {
             arg->a = transaction_body(p, arg->name);
         else {
             arg->a = expression(p, 1);
-            if (reduction && count == 1 && !arg->name && take(p, "for")) {
+            if (!braces && count == 1 && !arg->name && take(p, "for")) {
                 arg->a = generator(p, p->at - 1, arg->a);
                 expect(p, close);
                 *tail = arg;

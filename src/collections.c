@@ -306,11 +306,12 @@ static void tuple_bindings(Check *s, Node *n, Node *second, Ref base, int index,
     }
 }
 
-Ref each(Check *s, Node *n, Type expected) {
+static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     Token *t = n->token;
     bool range = n->b->kind == RANGE;
-    bool collect = n->kind == COMPREHENSION;
-    bool sum = n->kind == GENERATOR;
+    bool collect = n->kind == COMPREHENSION || materialize;
+    bool list = collect && (materialize || n->mode == BUILD_LIST);
+    bool sum = n->kind == GENERATOR && !materialize;
     bool quantify = n->kind == QUANTIFIER;
     bool universal = is(t, "every");
     bool table = false;
@@ -368,7 +369,7 @@ Ref each(Check *s, Node *n, Type expected) {
     Instruction *make = NULL;
     if (collect) {
         result.slot = slots(s, t, 1);
-        make = emit(s, t, n->mode == BUILD_LIST ? NEW_LIST : TABLE_CLEAR, result.slot, 0, 0, 0);
+        make = emit(s, t, list ? NEW_LIST : TABLE_CLEAR, result.slot, 0, 0, 0);
     }
     if (quantify || sum) {
         result = constant(s, t, quantify ? BOOL : UNKNOWN, quantify && universal);
@@ -438,10 +439,10 @@ Ref each(Check *s, Node *n, Type expected) {
             result.type = yielded.type | ((item | filter) & TAINT);
             Ref added = math_op(s, t, ADD, result, yielded);
             emit(s, t, COPY, result.slot, added.slot, 0, result.type);
-        } else if (n->mode == BUILD_LIST) {
+        } else if (list) {
             Ref v = row_record(expected) ? row_value(s, n->a, element(expected)) :
                     value(s, n->a, expected & LIST ? element(expected) : UNKNOWN);
-            result.type = list_type(t, v.type) | (item & TAINT);
+            result.type = list_type(t, v.type) | ((item | (materialize ? filter : 0)) & TAINT);
             Record *row = row_record(result.type);
             if (row) {
                 row_creation(s, make, row, n == s->row_source ? s->row_layout : 0, 0);
@@ -496,4 +497,12 @@ Ref each(Check *s, Node *n, Type expected) {
     if (path && path->row) leave_row_list(path);
     leave(s, scope);
     return result;
+}
+
+Ref each(Check *s, Node *n, Type expected) {
+    return iteration(s, n, expected, false);
+}
+
+Ref collect_generator(Check *s, Node *n, Type expected) {
+    return iteration(s, n, expected, true);
 }

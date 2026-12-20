@@ -718,7 +718,7 @@ static Ref lower(Check *s, Node *n, Type expected) {
     case TABLE_LITERAL: return table_literal(s, n, expected);
     case INDEX: case SLICE: case ARRAY: return collection(s, n, expected);
     case COMPREHENSION: case QUANTIFIER: return each(s, n, expected);
-    case GENERATOR: unsupported(t, "a generator outside immediate consumption by sum");
+    case GENERATOR: unsupported(t, "a generator outside immediate consumption by sum or list");
     case INTERPOLATE: return interpolate(s, n);
     case MATCH: return match(s, n, expected, NULL);
     case RANGE: unsupported(t, "range outside iteration");

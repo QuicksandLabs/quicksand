@@ -446,6 +446,7 @@ void check_postconditions(Check *s, Ref result);
 void invariants(Check *s, Node *loop);
 Ref old_value(Check *s, Node *n);
 Ref each(Check *s, Node *n, Type expected);
+Ref collect_generator(Check *s, Node *n, Type expected);
 Ref match(Check *s, Node *n, Type expected, bool *exits);
 void join_arm(Check *s, Join *join, Token *t, Node *n);
 Ref join_result(Check *s, Join *join, Token *t, Type taint);
