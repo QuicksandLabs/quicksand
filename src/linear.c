@@ -101,6 +101,7 @@ Ref destruct(Check *s, Node *n) {
         error(t, "destruct is only allowed in a listed destroyer of this type");
     move_resource(s, t, v->ref);
     if (!r->count) return reference(0, VOID);
+    if (r->count == 1) return snapshot(s, t, field_ref(v->ref, r->fields[0]), false);
     Field *fields = allocate((size_t)r->count * sizeof(Field));
     for (int j = 0; j < r->count; ++j) fields[j].type = r->fields[j].type;
     Ref tuple = reference(v->ref.slot, tuple_type(t, fields, r->count));

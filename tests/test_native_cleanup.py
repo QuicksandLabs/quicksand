@@ -192,8 +192,8 @@ main() {
     def test_inline_unmanaged_transfer_and_recovery(self):
         self.equivalent("""
 linear(close, fail=cancel) struct Ticket { int id }
-STYLE close(Ticket t) { data = destruct t; print("close", data.0) }
-cancel(Ticket t) { data = destruct t; match print("cancel", data.0) { err(_) => {} } }
+STYLE close(Ticket t) { id = destruct t; print("close", id) }
+cancel(Ticket t) { id = destruct t; match print("cancel", id) { err(_) => {} } }
 STYLE finish(Ticket t, bool reject) {
     if reject { return err("failed") }
     close(t)

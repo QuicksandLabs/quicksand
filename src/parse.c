@@ -1063,8 +1063,37 @@ static Operator operation(Token *t) {
     error(t, "invalid operator");
 }
 
+static char *source_span(Token *first, Token *last) {
+    while (first < last && is(first, "(") && is(last, ")")) {
+        int depth = 0;
+        Token *t = first;
+        for (; t < last; ++t) {
+            if (is(t, "(")) ++depth;
+            else if (is(t, ")") && !--depth) break;
+        }
+        if (t != last) break;
+        ++first;
+        --last;
+    }
+    if (first > last || first->source != last->source || last->end - first->start > 60) return NULL;
+    return format("%.*s", (int)(last->end - first->start), first->source->bytes + first->start);
+}
+
+_Noreturn static void floor_division_hint(Parser *p, Token *begin, Token *op) {
+    char *left = source_span(begin, op - 1);
+    p->at = op + 1;
+    char *right = NULL;
+    if (left && p->at->kind != END && !p->at->newline) {
+        expression(p, 14);
+        right = source_span(op + 1, p->at - 1);
+    }
+    if (!left || !right) error(op, "use floordiv(a, b) for floor division");
+    error(op, "use floordiv(%s, %s) for floor division", left, right);
+}
+
 static Node *expression(Parser *p, int minimum) {
     enter(p);
+    Token *begin = p->at;
     Node *left = primary(p);
     unsigned length = 0;
     while (p->at->kind != END) {
@@ -1091,7 +1120,10 @@ static Node *expression(Parser *p, int minimum) {
         } else if (take(p, "[")) {
             left = subscript(p, left, t);
         } else {
-            if (one_of(t, "div floordiv")) error(t, "use floordiv(a, b) for floor division");
+            if (one_of(t, "div floordiv")) {
+                if (minimum > 13) break;
+                floor_division_hint(p, begin, t);
+            }
             int prec = precedence(t);
             if (prec < minimum) break;
             ++p->at;
