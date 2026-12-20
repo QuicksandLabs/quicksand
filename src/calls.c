@@ -736,13 +736,14 @@ static bool lambda_parameter(Function *f, Token *t) {
 }
 
 static bool capturable(Type type) {
+    if (integer(type) || floating(type) || unqualified(type) == BOOL || string(type) || table_type(type)) return true;
+    if (type & LIST) return capturable(list_leaf(type));
     Record *r = record(type);
-    if (r && r->callable) {
-        for (int j = 0; j < r->count; ++j)
-            if (!capturable(r->fields[j].type)) return false;
-        return true;
-    }
-    return integer(type) || floating(type) || unqualified(type) == BOOL;
+    if (!r || r->capability || r->view_of || r->destroyers || r->links || r->pool || r->task || r->worker)
+        return false;
+    for (int j = 0; j < r->count; ++j)
+        if (!capturable(r->fields[j].type)) return false;
+    return true;
 }
 
 static void resolve_captures(Check *s, Function *f) {

@@ -29,5 +29,7 @@ print(apply_twice((v) { return v * 2 }, 5))
 print(count_matching(readings, (v) { return v > 0 }))
 limit = 5
 print(count_matching(readings, (v) { return v > limit }))
+allowed = [3, 7]
+print(count_matching(readings, (v) { return v in allowed }))
 list(fn(int) -> int panic) stages = [(v) { return v + limit }, (v) { return v * 2 }]
 print(run_stages(stages, 1))
