@@ -5,15 +5,15 @@
   </picture>
 </p>
 
-<h1 align="center">Quicksand</h1>
+Write memory-safe systems code that’s as easy to read as JavaScript, with C-level control over memory and no garbage collector.
 
-<p align="center">
+<h3 align="center">
   <a href="SPEC.md">Language specification</a>
   &nbsp; &middot; &nbsp;
   <a href="tests/examples/">Runnable examples</a>
-</p>
+</h3>
 
-Quicksand lets you write memory-safe systems code that’s as easy to read as JavaScript, with C-level control over memory and no garbage collector.
+---
 
 - **Make whole classes of vulnerabilities impossible.** In [safe Quicksand](SPEC.md#no-undefined-behavior), a pointer can’t be null and can’t outlive its target. That rules out null dereferences and use-after-free. An out-of-bounds write stops before it can corrupt memory. The compiler rejects data races.
 - **Build a [doubly linked list](tests/examples/linked_list.q) without `unsafe`.** [Rust’s standard library](https://doc.rust-lang.org/src/alloc/collections/linked_list.rs.html) uses `unsafe` for this. Quicksand’s borrow checker lets two writable pointers share a target. Declare [`links next <-> prev`](SPEC.md#pools-arenas-and-links) and writing one link updates the other.
@@ -23,6 +23,8 @@ Quicksand lets you write memory-safe systems code that’s as easy to read as Ja
 - **Spend bytes on your data.** A million 32-bit integers take four million bytes of element storage. A complete Linux x86-64 “Hello, world!” is [375 bytes](tests/perf/hello.S), including error handling, with no libc or dynamic loader.
 
 The compiler is in development. The [specification](SPEC.md) defines the full guarantees, including features still being implemented. Our [performance targets](SPEC.md#performance-and-deployment-goals) are faster builds than Go and faster programs than Rust, Zig, or C.
+
+---
 
 ## Build and install
 
