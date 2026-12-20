@@ -22,7 +22,7 @@ typedef struct TypeRule {
     Module *module;
     Token *name, *end;
     RuleKind kind;
-    bool resolving, open;
+    bool resolving, open, pointers;
     Type *types;
     unsigned count;
     TypeMember *members;
