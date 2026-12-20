@@ -20,6 +20,24 @@ linear(close) struct Handle { int id }
 close(Handle h) { _ = destruct h }
 """
 
+    def test_destruct_one_field_gives_the_value(self):
+        self.output("""
+linear(close) struct Handle { int id }
+linear(finish) struct Note { str text }
+close(Handle h) {
+    id = destruct h
+    print("closed", id, id + 1)
+}
+finish(Note n) {
+    text = destruct n
+    print(text.upper(), text.len())
+}
+close(Handle(3))
+finish(Note("bye"))
+""", "closed 3 4\nBYE 3\n")
+        self.output(self.transaction + "commit(Transaction(1, \"a\"))", "commit 1 a\n")
+        self.reject(self.handle.replace("_ = destruct h", "x = destruct h; print(x.0)"), "expected a tuple or record receiver")
+
     def test_c04(self):
         self.source(self.transaction + """
 transfer(bool valid) {

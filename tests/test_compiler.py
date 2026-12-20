@@ -20,8 +20,14 @@ class Compiler(CompilerCase):
         self.output("next(x) { print(x); return x }\nprint(floordiv(next(7), next(-2)))", "7\n-2\n-4\n")
         for args in ["", "1", "1,2,3", "a=4,b=2"]:
             self.reject(f"print(floordiv({args}))", "two positional arguments")
-        for text in ["10 floordiv 5", "print(10 floordiv 5)", "a = 4 div 2", "x = 7 floordiv(1)"]:
-            self.reject(text, "floordiv(a, b)")
+        for text, hint in [
+            ("10 floordiv 5", "floordiv(10, 5)"), ("print(10 floordiv 5)", "floordiv(10, 5)"),
+            ("a = 4 div 2", "floordiv(4, 2)"), ("x = 7 floordiv(1)", "floordiv(7, 1)"),
+            ("x = 7 div 2", "floordiv(7, 2)"), ("n = 9\nx = (n + 1) div -n", "floordiv(n + 1, -n)"),
+            ("a = 2\nx = a * 7 div a", "floordiv(a * 7, a)"), ("x = 1 + 7 div 2", "floordiv(7, 2)"),
+            ("xs = [8]\nx = xs[0] floordiv xs.len()", "floordiv(xs[0], xs.len())"), ("x = 7 div", "floordiv(a, b)"),
+        ]:
+            self.reject(text, f"use {hint} for floor division")
         self.reject('print(floordiv("one", "two"))', "not defined")
         self.source("x=floordiv (10,-5)")
         self.command("fmt")
