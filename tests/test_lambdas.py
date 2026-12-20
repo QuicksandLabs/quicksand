@@ -357,19 +357,11 @@ print(big(2147483647))
 
     def test_rejections(self):
         for source, message in [
-            ("n = 1\nf = () { return n }\nn = 2\nprint(f())", "changing 'n' after a lambda captured it"),
-            ("n = 1\nf = () { return n }\nn++\nprint(f())", "changing 'n' after a lambda captured it"),
-            ("n = 0\nwhile n < 3 {\n    f = () { return n }\n    print(f())\n    n += 1\n}",
-             "changing 'n' after a lambda captured it"),
-            ("n = 0\nwhile n < 3 {\n    n += 1\n    f = () { return n }\n    print(f())\n}",
-             "changing 'n' after a lambda captured it"),
-            ("n = 1\nf = () {\n    n = 5\n    return n\n}\nprint(f())",
+            ("s = \"a\"\nf = () {\n    s += \"b\"\n    return s\n}\nprint(f())",
              "assigning to a captured variable inside a lambda"),
-            ("n = 1\nf = () {\n    n += 1\n    return n\n}\nprint(f())",
-             "assigning to a captured variable inside a lambda"),
+            ("xs = [1]\nf = () { return xs.len() }\nxs = [1, 2]\nprint(f())", "changing 'xs' after a lambda captured it"),
             ("linear(fail=end) struct X { str name }\nend(X x) { _ = destruct x }\nx = X(\"a\")\n"
              "f = () { return x.name }\nprint(f())\nend(x)", "capturing a X variable in a lambda"),
-            ("n = 1\np = &n\nf = () { return *p }\nprint(f())", "capturing a int * variable in a lambda"),
             ("k = 3\nf = (v) { return v + k }\nprint(f(1, 2))", "too many arguments to 'lambda'"),
             ("k = 3\nf = (v) { return v + k }\nprint(f(1, k = 2))", "unknown argument 'k'"),
             ("make() {\n    apply (alloc = arena) {\n        k = 2\n        return (v) { return v * k }\n    }\n}\n"
@@ -976,7 +968,7 @@ print(read("zz") ?? -1)
             (inc + "mut fn(int) -> int panic g = inc\nprint(g(1))", "rebinding a variable with a declared function type"),
             (inc + "fn(int) -> int panic g = inc\ng = inc\nprint(g(1))", "cannot change immutable binding 'g'"),
             ("k = 1\nfn(int) -> int panic g = (v) { return v + k }\nk = 5\nprint(g(1))",
-             "changing 'k' after a lambda captured it"),
+             "a function type for a lambda that changes a captured variable or captures a pointer"),
             ("run(fn(int) -> int panic f) { return f(1) }\n" + inc + "fn(int) -> int err g = inc\nprint(run(g))",
              "fn(int) -> int err can propagate an outcome that fn(int) -> int panic does not declare"),
             ("run(fn(long) -> int f) { return f(1) }\nfn(int) -> int g = (v) { return v }\nprint(run(g))",
@@ -1164,3 +1156,103 @@ print(h(1))
                 result = self.command("build", "--target=" + target, status=1)
                 self.assertIn("this argument type is unavailable", result.stderr.decode())
                 self.source("name = \"ab\"\nf = () { return name.len() }\nprint(f())\n")
+
+
+CAPTURE_WRITES = """
+each(list(int) xs, f) {
+    for x in xs {
+        f(x)
+    }
+}
+
+counter() {
+    count = 0
+    inc = () { count += 1 }
+    inc()
+    inc()
+    return count
+}
+
+hits = 0
+seen = false
+average = 0.0
+note = (double v) {
+    hits++
+    seen = true
+    average = (average * (hits - 1) + v) / hits
+}
+note(2.0)
+note(4.0)
+print(hits, seen, average, counter())
+best = -1
+each([3, 9, 2], (v) { if v > best { best = v } })
+n = 1
+show = () { return n }
+double_it = () {
+    twice = () { n *= 2 }
+    twice()
+    n += 1
+}
+double_it()
+print(best, n, show())
+n = 7
+print(show())
+for i in 0..2 {
+    c = i
+    bump = () { c += 100 }
+    bump()
+    print(c)
+}
+p = &n
+read = () { return *p }
+print(read())
+"""
+
+
+class CaptureWrites(CompilerCase):
+    def test_assignments_update_the_captured_binding(self):
+        self.output(CAPTURE_WRITES, "2 true 3.0 2\n9 3 3\n7\n100\n101\n102\n7\n")
+        lowered = self.command("lower").stdout.decode()
+        self.assertIn("lambda(double v, int * hits, bool * seen, double * average)", lowered)
+        self.assertIn("lambda(int * n)", lowered)
+
+    def test_checks_still_apply_through_the_capture(self):
+        self.fails("n = 2147483647\nbump = () { n += 1 }\nbump()\nprint(n)", "IntegerOverflow")
+
+    def test_rejections(self):
+        for source, message in [
+            ("make() {\n    c = 0\n    return () { c += 1 }\n}\nmake()()", "cannot return a pointer into local value 'c'"),
+            ("make() {\n    c = 0\n    g = () { return c }\n    c = 5\n    return g\n}\nprint(make()())",
+             "cannot return a pointer into local value 'c'"),
+            ("n = 0\nfn() -> void g = () { n += 1 }\ng()",
+             "a function type for a lambda that changes a captured variable or captures a pointer"),
+            ("xs = [1]\nf = () {\n    xs = [2]\n    return xs.len()\n}\nprint(f())",
+             "assigning to a captured variable inside a lambda"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
+
+    def test_builds_are_deterministic(self):
+        self.source(CAPTURE_WRITES)
+        images = []
+        for options in (["--no-cache", "-j1"], ["-j4"], []):
+            self.command("build", *options)
+            images.append((self.work / "main").read_bytes())
+        self.assertEqual(images[0], images[1])
+        self.assertEqual(images[0], images[2])
+        self.path.write_text(CAPTURE_WRITES.replace("n = 7", "n = 8"))
+        self.command("build")
+        cached = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache")
+        self.assertEqual(cached, (self.work / "main").read_bytes())
+        self.assertIn(b"\n8\n", self.command("run").stdout)
+
+    def test_cross_targets(self):
+        self.source("n = 0\ninc = () { n += 1 }\ninc()\ninc()\nprint(n)\n")
+        for target in ("armv8.2-a", "rv64gc"):
+            with self.subTest(target=target):
+                self.command("build", "--target=" + target)
+                qemu = emulator("aarch64" if target.startswith("arm") else "riscv64")
+                if qemu:
+                    result = subprocess.run([qemu, self.work / "main"], cwd=self.work, capture_output=True, timeout=10)
+                    self.assertEqual(result.stdout, b"2\n")
