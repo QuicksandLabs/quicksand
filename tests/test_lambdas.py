@@ -457,6 +457,8 @@ print(keep((v) { return v * 2 }))
             ("run(fn(int) -> int f) { return f(1) }\nprint(run(5))", "fn(int) -> int requires a function value, got int"),
             ("run(fn(int) -> int f) { return f(1) }\nprint(run((v) { return v * 1.5 }))",
              "the lambda at 2:11 returns double but fn(int) -> int requires int"),
+            ("twice(fn(int) -> int panic f, int x) { return f(f(x)) }\nprint(twice((v) { return v * 1.5 }, 5))",
+             "the lambda at 2:13 returns double but fn(int) -> int panic requires int"),
             ("run(fn(int) -> int f) { return f(1) }\nprint(run((a, b) { return a + b }))",
              "the lambda at 2:11 needs an argument for 'b' that fn(int) -> int does not pass"),
             ("run(fn(int) -> int f) { return f(1) }\nprint(run(() { return 1 }))",

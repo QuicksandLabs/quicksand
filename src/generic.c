@@ -277,6 +277,9 @@ static void require_callable(Check *s, TypeRule *rule, Type type, Token *site) {
     Dispatch *table = NULL;
     Instance *target = cpu_callee(s, f, args, &table, bindings, NULL);
     s->context = context;
+    if (target->result && target->result != NEVER && target->result != signature->result)
+        error(site, "%s returns %s but %s requires %s", name, type_string(target->result), bound,
+              type_string(signature->result));
     size_t count = table ? table->count : 1;
     for (size_t j = 0; j < count; ++j)
         check_interface_method(s->program, rule, site, signature, table ? table->targets[j] : target);
