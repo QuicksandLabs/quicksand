@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="240" viewBox="0 0 240 240" role="img">
+  <title>Quicksand — Drift (colour)</title>
+  <defs>
+    <linearGradient id="qs01-gd0" x1="0" y1="0" x2="0.94" y2="0.52">
+      <stop offset="0" stop-color="#ffac00"/>
+      <stop offset="0.5" stop-color="#ff5a10"/>
+      <stop offset="1" stop-color="#ed174d"/>
+    </linearGradient>
+    <linearGradient id="qs01-gd1" x1="0" y1="1" x2="1" y2="0.5">
+      <stop offset="0" stop-color="#fe8000"/>
+      <stop offset="1" stop-color="#fd4222"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#qs01-gd0)" fill-rule="evenodd" d="M22 36C81 64 143 0 218 30L186 59C127 39 98 88 50 67Z"/>
+  <path fill="url(#qs01-gd1)" fill-rule="evenodd" d="M59 79C102 94 134 49 177 69L143 98Q119 92 89 109Z"/>
+  <g transform="rotate(180 120 120)">
+    <path fill="url(#qs01-gd0)" fill-rule="evenodd" d="M22 36C81 64 143 0 218 30L186 59C127 39 98 88 50 67Z"/>
+    <path fill="url(#qs01-gd1)" fill-rule="evenodd" d="M59 79C102 94 134 49 177 69L143 98Q119 92 89 109Z"/>
+  </g>
+  <path fill="#ff5b0f" fill-rule="evenodd" d="M120 103l15 17 -15 17 -15 -17Z"/>
+</svg>
