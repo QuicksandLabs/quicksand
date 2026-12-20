@@ -443,6 +443,43 @@ print(wrong())
         self.source(source.replace("1 + 2", "1 + 4"))
         self.assertEqual(self.command("run").stdout, b"5 8 10\n")
 
+    def test_lambda_defaults_with_calls_groups_lists_and_indices(self):
+        source = """
+step(int n) {
+    print(n)
+    return n + 1
+}
+from_call = (int seed, int value = step(n = seed)) { return value }
+grouped = (int x = (2 + 3)) { return x }
+from_list = (values = [2, 4]) { return values[1] }
+indexed = (int n = [6, 8][0]) { return n }
+if (grouped() == 5) {
+    print(grouped(), from_list(), from_list([8, 9]), indexed())
+}
+print(from_call(2), from_call(3), from_call(4, value = 10))
+"""
+        expected = b"5 4 9 6\n2\n3\n3 4 10\n"
+        self.source(source)
+        self.assertEqual(self.command("run", "--no-cache", "-j1").stdout, expected)
+        self.command("fmt", "main.q")
+        self.command("fmt", "--check", "main.q")
+        self.assertEqual(self.command("run", "-j4").stdout, expected)
+        self.command("build", "--no-cache", "-j1")
+        clean = (self.work / "main").read_bytes()
+        self.command("build", "-j4")
+        self.assertEqual((self.work / "main").read_bytes(), clean)
+        source = (self.work / "main.q").read_text()
+        self.source(source.replace("[2, 4]", "[2, 7]"))
+        self.assertEqual(self.command("run", "-j4").stdout, expected.replace(b"5 4", b"5 7"))
+        previous = (self.work / "main").read_bytes()
+        self.source("""
+bad = (int n = (2 + 3), int required) { return n + required }
+print(bad())
+""")
+        result = self.command("build", status=1)
+        self.assertIn(b"required parameter after a default", result.stderr)
+        self.assertEqual((self.work / "main").read_bytes(), previous)
+
     def test_function_types_on_returned_lambdas_with_captures(self):
         source = """
 make(int offset) {

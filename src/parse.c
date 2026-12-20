@@ -842,12 +842,12 @@ static bool lambda_header(Parser *p) {
             else if (is(close, ",")) has_default = false;
         }
     }
-    if (close + 1 >= p->end || !is(close, ")") || !is(close + 1, "{") || close[1].newline) return false;
+    if (p->end - close < 2 || !is(close, ")") || !is(close + 1, "{") || close[1].newline) return false;
     if (close == open + 1) return true;
     Token *last = close - 1;
     if (close == open + 2 && last->kind == NAME && type_name(last->text)) return false;
     return (last->kind == NAME && !type_name(last->text)) || last->kind == NUMBER || last->kind == REAL ||
-           last->kind == STRING || last->kind == CHARACTER || (has_default && !braces && is(last, "}"));
+           last->kind == STRING || last->kind == CHARACTER || (has_default && !braces && one_of(last, ") ] }"));
 }
 
 static Node *lambda(Parser *p) {
