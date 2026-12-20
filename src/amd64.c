@@ -526,6 +526,7 @@ static size_t select_helper(Encoder *e, Instruction *op, size_t fallback) {
             case JOIN: return rt_join16;
             case LINES: return rt_lines16;
             case STRIP: case LSTRIP: case RSTRIP: return rt_strip;
+            case UPPER: case LOWER: return rt_case;
             default: fatal("invalid utf16 string method");
             }
         }

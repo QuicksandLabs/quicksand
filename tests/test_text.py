@@ -422,13 +422,47 @@ f() heap(4096, static) {
 }
 print(f())
 """, "SS\n")
-        self.reject('utf16 x = "a"\nprint(x.upper())', "Unicode case conversion")
-        self.reject('utf16 x = "a"\nprint(x.lower())', "Unicode case conversion")
         self.source('utf8 s = "é"\nprint(s.upper())')
         result = self.command("build", "--target=rv64gc", status=1)
         self.assertIn(b"unavailable on riscv64", result.stderr)
         result = self.command("build", "--target=armv8.2-a", status=1)
         self.assertIn(b"unavailable on aarch64", result.stderr)
+
+    def test_utf16_case_conversion(self):
+        for text in ["", "CAFÉ Straße", "ß ﬀ ǰ ΐ", "ΛΟΓΟΣ ΟΣ‧Α", "𐐀𐐨 𐐷", "a\0ß"]:
+            with self.subTest(text=text):
+                literal = '"' + "".join(f"\\u{{{ord(c):x}}}" for c in text) + '"'
+                upper, lower = text.upper(), text.lower()
+                self.output(f"""
+utf16 s = {literal}
+utf16 upper = s.upper()
+utf16 lower = s.lower()
+print(upper)
+print(lower)
+print(upper.len(), lower.len())
+""", f"{upper}\n{lower}\n{len(upper.encode('utf-16-le')) // 2} {len(lower.encode('utf-16-le')) // 2}\n")
+        self.output("""
+mut growable(utf16) text = "xß𐐨y"
+let view = text[1:4]
+let utf16 result = view.upper()
+text += "!"
+print(result, text)
+print(result[1], result[2], result[3])
+""", "SS𐐀 xß𐐨y!\n83 55297 56320\n")
+        self.output("""
+convert(utf16 text) heap(0) { return text.upper() }
+utf16 text = "ß𐐨"
+match convert(text) {
+    ok(_) => print("unexpected")
+    err(OutOfMemory e) => print(e)
+}
+print(text)
+""", "OutOfMemory\nß𐐨\n")
+        self.source('utf16 s = "é"\nprint(s.upper())')
+        for target in ["rv64gc", "armv8.2-a"]:
+            with self.subTest(target=target):
+                result = self.command("build", "--target=" + target, status=1)
+                self.assertIn(b"this string method is unavailable", result.stderr)
 
     def test_utf8_negative_slice_lint(self):
         self.source('utf8 s = "héllo"\nprint(s[-3:])')

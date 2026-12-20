@@ -376,7 +376,8 @@ static unsigned transfer(Analysis *a, Instruction *op) {
             dst = length_of(interval((input.lo + 3) / 4,
                                      input.hi > INT32_MAX / 3 ? INT32_MAX : input.hi * 3));
         }
-        else if (method == UPPER || method == LOWER) dst = length_of(values[op->a]);
+        else if ((method == UPPER || method == LOWER) && !wide_string((Type)(op->imm >> 8)))
+            dst = length_of(values[op->a]);
         if (method == STRIP || method == LSTRIP || method == RSTRIP)
             dst = interval(0, length_of(values[op->a]).hi);
         if (method == STARTS || method == ENDS) dst = interval(0, 1);

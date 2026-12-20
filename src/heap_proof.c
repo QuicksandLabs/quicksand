@@ -685,7 +685,9 @@ static bool transfer(Proof *p, Instruction *op) {
     case STRING_OP:
         if (type == UPPER || type == LOWER) {
             size_t count = a->extent ? a->extent - 1 : 0;
-            if (unqualified((Type)((op->imm >> 8) & 255)) == UTF8) count *= 3;
+            Type encoding = (Type)(op->imm >> 8);
+            if (wide_string(encoding)) return false;
+            if (unqualified(encoding) == UTF8) count *= 3;
             return a->extent && make_text(p, dst, count, 1, false);
         }
         if (type == STRIP || type == LSTRIP || type == RSTRIP || type == VALIDATE) {

@@ -423,18 +423,25 @@ static const CaseMapping *case_mapping(bool upper, uint32_t scalar) {
     return NULL;
 }
 
-static size_t case_decode(Value source, int64_t at, uint32_t *scalar) {
-    unsigned char bytes[4];
+static size_t case_decode(Value source, int64_t at, bool wide, uint32_t *scalar) {
     size_t left = (size_t)(source.length - at);
+    unsigned char bytes[4];
+    if (wide) {
+        const unsigned char *start = data(source) + at * source.stride;
+        if (source.stride == 2) return decode_utf16(start, left, scalar);
+        store_unit16(bytes, read_unit16(start));
+        if (left > 1) store_unit16(bytes + 2, read_unit16(start + source.stride));
+        return decode_utf16(bytes, left, scalar);
+    }
     size_t count = left > 4 ? 4 : left;
     for (size_t i = 0; i < count; ++i) bytes[i] = unit(source, at + (int64_t)i);
     return decode_utf8(bytes, count, scalar);
 }
 
-static bool sigma_final(Value source, int64_t at, size_t width) {
+static bool sigma_final(Value source, int64_t at, size_t width, bool wide) {
     for (int64_t next = at + (int64_t)width; next < source.length;) {
         uint32_t scalar;
-        size_t step = case_decode(source, next, &scalar);
+        size_t step = case_decode(source, next, wide, &scalar);
         if (!step) return true;
         if (!ignorable_scalar(scalar)) return !cased_scalar(scalar);
         next += (int64_t)step;
@@ -442,14 +449,17 @@ static bool sigma_final(Value source, int64_t at, size_t width) {
     return true;
 }
 
-static size_t case_convert(Value source, bool upper, unsigned char *out) {
+static size_t case_convert(Value source, bool upper, bool wide, unsigned char *out) {
     size_t produced = 0;
     bool prev_cased = false;
     for (int64_t at = 0; at < source.length;) {
         uint32_t scalar;
-        size_t width = case_decode(source, at, &scalar);
+        size_t width = case_decode(source, at, wide, &scalar);
         if (!width) {
-            if (out) out[produced] = unit(source, at);
+            if (out) {
+                if (wide) store_unit16(out + produced * 2, read_unit16(data(source) + at * source.stride));
+                else out[produced] = unit(source, at);
+            }
             ++produced;
             ++at;
             prev_cased = false;
@@ -460,7 +470,7 @@ static size_t case_convert(Value source, bool upper, unsigned char *out) {
         if (scalar < 128) {
             if (upper && scalar >= 'a' && scalar <= 'z') mapped[0] = scalar - 32;
             else if (!upper && scalar >= 'A' && scalar <= 'Z') mapped[0] = scalar + 32;
-        } else if (!upper && scalar == 0x03A3 && prev_cased && sigma_final(source, at, width)) {
+        } else if (!upper && scalar == 0x03A3 && prev_cased && sigma_final(source, at, width, wide)) {
             mapped[0] = 0x03C2;
         } else {
             const CaseMapping *mapping = case_mapping(upper, scalar);
@@ -472,8 +482,10 @@ static size_t case_convert(Value source, bool upper, unsigned char *out) {
             }
         }
         if (!ignorable_scalar(scalar)) prev_cased = cased_scalar(scalar);
-        for (unsigned i = 0; i < count; ++i)
-            produced += encode_utf8(out ? out + produced : NULL, mapped[i]);
+        for (unsigned i = 0; i < count; ++i) {
+            if (wide) produced += encode_utf16(out ? out + produced * 2 : NULL, mapped[i]);
+            else produced += encode_utf8(out ? out + produced : NULL, mapped[i]);
+        }
         at += (int64_t)width;
     }
     return produced;
@@ -482,14 +494,16 @@ static size_t case_convert(Value source, bool upper, unsigned char *out) {
 int rt_case(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
     (void)arg;
     bool upper = (info & 255) == UPPER;
-    if (unqualified(info >> 8) == UTF8) {
-        size_t length = case_convert(*v, upper, NULL);
+    Type type = unqualified(info >> 8);
+    bool wide = wide_string(type);
+    if (wide || type == UTF8) {
+        size_t length = case_convert(*v, upper, wide, NULL);
         if (length > MAX_LENGTH) return failure(s, E_MEMORY);
         Value out = {0};
-        if (allocate_value(s, &out, length, STR)) return ERROR;
-        case_convert(*v, upper, data(out));
+        if (allocate_value(s, &out, length, wide ? UTF16 : STR)) return ERROR;
+        case_convert(*v, upper, wide, data(out));
         out.length = (int64_t)length;
-        terminate_units(out, 1);
+        terminate_units(out, text_width(type));
         replace(dst, out);
         return OK;
     }
