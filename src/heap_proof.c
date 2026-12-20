@@ -683,8 +683,11 @@ static bool transfer(Proof *p, Instruction *op) {
         return make_text(p, dst, (size_t)(a->extent - 1) * (wide_string(type) ? 1 : 3),
                          text_width(type), false);
     case STRING_OP:
-        if (type == UPPER || type == LOWER)
-            return a->extent && make_text(p, dst, a->extent - 1, 1, false);
+        if (type == UPPER || type == LOWER) {
+            size_t count = a->extent ? a->extent - 1 : 0;
+            if (unqualified((Type)((op->imm >> 8) & 255)) == UTF8) count *= 3;
+            return a->extent && make_text(p, dst, count, 1, false);
+        }
         if (type == STRIP || type == LSTRIP || type == RSTRIP || type == VALIDATE) {
             forget(a);
             *dst = (Slot){.extent = a->extent};

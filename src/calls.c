@@ -847,7 +847,7 @@ static Ref string_method(Check *s, Node *n, Ref v) {
     if (op == JOIN ? !string(element(v.type)) || !(v.type & LIST) : !string(v.type))
         error(t, "invalid receiver for '%s'", t->text);
     Type result = op == JOIN ? element(v.type) : v.type;
-    if ((unqualified(v.type) == UTF8 || wide_string(v.type)) && (op == UPPER || op == LOWER))
+    if (wide_string(v.type) && (op == UPPER || op == LOWER))
         unsupported(t, "Unicode case conversion");
     Ref arg = {0}, extra = {0};
     if (op <= RSTRIP || op == LINES) {

@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "case_tables.h"
 
 static void transfer(unsigned char *out, Value text) {
     copy_elements(out, text, 1);
@@ -390,11 +391,110 @@ TEXT_HELPERS(, find_byte_baseline, compare_bytes, ascii_span, count_byte_baselin
 TEXT_HELPERS(_target, find_byte_target, compare_bytes_target, ascii_span_target, count_byte_target)
 TEXT_HELPERS(_auto, select_find(s), select_compare(s), select_ascii(s), select_count(s))
 
+static bool in_ranges(const uint32_t *ranges, size_t count, uint32_t scalar) {
+    size_t lo = 0, hi = count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (scalar < ranges[2 * mid]) hi = mid;
+        else if (scalar > ranges[2 * mid + 1]) lo = mid + 1;
+        else return true;
+    }
+    return false;
+}
+
+static bool cased_scalar(uint32_t scalar) {
+    return in_ranges(cased_ranges, sizeof(cased_ranges) / sizeof(*cased_ranges) / 2, scalar);
+}
+
+static bool ignorable_scalar(uint32_t scalar) {
+    return in_ranges(ignorable_ranges, sizeof(ignorable_ranges) / sizeof(*ignorable_ranges) / 2, scalar);
+}
+
+static const CaseMapping *case_mapping(bool upper, uint32_t scalar) {
+    const CaseMapping *table = upper ? upper_mappings : lower_mappings;
+    size_t lo = 0, hi = upper ? sizeof(upper_mappings) / sizeof(*upper_mappings) :
+                                sizeof(lower_mappings) / sizeof(*lower_mappings);
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (scalar < table[mid].from) hi = mid;
+        else if (scalar > table[mid].from) lo = mid + 1;
+        else return &table[mid];
+    }
+    return NULL;
+}
+
+static size_t case_decode(Value source, int64_t at, uint32_t *scalar) {
+    unsigned char bytes[4];
+    size_t left = (size_t)(source.length - at);
+    size_t count = left > 4 ? 4 : left;
+    for (size_t i = 0; i < count; ++i) bytes[i] = unit(source, at + (int64_t)i);
+    return decode_utf8(bytes, count, scalar);
+}
+
+static bool sigma_final(Value source, int64_t at, size_t width) {
+    for (int64_t next = at + (int64_t)width; next < source.length;) {
+        uint32_t scalar;
+        size_t step = case_decode(source, next, &scalar);
+        if (!step) return true;
+        if (!ignorable_scalar(scalar)) return !cased_scalar(scalar);
+        next += (int64_t)step;
+    }
+    return true;
+}
+
+static size_t case_convert(Value source, bool upper, unsigned char *out) {
+    size_t produced = 0;
+    bool prev_cased = false;
+    for (int64_t at = 0; at < source.length;) {
+        uint32_t scalar;
+        size_t width = case_decode(source, at, &scalar);
+        if (!width) {
+            if (out) out[produced] = unit(source, at);
+            ++produced;
+            ++at;
+            prev_cased = false;
+            continue;
+        }
+        uint32_t mapped[3] = {scalar, 0, 0};
+        unsigned count = 1;
+        if (scalar < 128) {
+            if (upper && scalar >= 'a' && scalar <= 'z') mapped[0] = scalar - 32;
+            else if (!upper && scalar >= 'A' && scalar <= 'Z') mapped[0] = scalar + 32;
+        } else if (!upper && scalar == 0x03A3 && prev_cased && sigma_final(source, at, width)) {
+            mapped[0] = 0x03C2;
+        } else {
+            const CaseMapping *mapping = case_mapping(upper, scalar);
+            if (mapping) {
+                mapped[0] = mapping->to[0];
+                mapped[1] = mapping->to[1];
+                mapped[2] = mapping->to[2];
+                count = mapping->to[2] ? 3 : mapping->to[1] ? 2 : 1;
+            }
+        }
+        if (!ignorable_scalar(scalar)) prev_cased = cased_scalar(scalar);
+        for (unsigned i = 0; i < count; ++i)
+            produced += encode_utf8(out ? out + produced : NULL, mapped[i]);
+        at += (int64_t)width;
+    }
+    return produced;
+}
+
 int rt_case(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
     (void)arg;
+    bool upper = (info & 255) == UPPER;
+    if (unqualified(info >> 8) == UTF8) {
+        size_t length = case_convert(*v, upper, NULL);
+        if (length > MAX_LENGTH) return failure(s, E_MEMORY);
+        Value out = {0};
+        if (allocate_value(s, &out, length, STR)) return ERROR;
+        case_convert(*v, upper, data(out));
+        out.length = (int64_t)length;
+        terminate_units(out, 1);
+        replace(dst, out);
+        return OK;
+    }
     if (duplicate(s, dst, *v, (size_t)v->length, false)) return ERROR;
     unsigned char *out = data(*dst);
-    bool upper = (info & 255) == UPPER;
     unsigned char first = upper ? 'a' : 'A';
     for (int64_t i = 0; i < dst->length; ++i) {
         if ((unsigned)(out[i] - first) < 26) out[i] ^= 32;
