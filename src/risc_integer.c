@@ -1,4 +1,5 @@
 #include "risc_frame.h"
+#include "risc_float.h"
 #include "listing.h"
 #include "native_ops.h"
 #include "numeric.h"
@@ -47,10 +48,11 @@ static void population(Risc *e, Type type, RRegister x) {
         x = RR_T0;
     }
     if (e->arm) {
-        r_neon(e, RN_LOAD_SCALAR, 0, r_physical(e, x), 0);
-        r_neon(e, RN_COUNT_BITS, 0, 0, 0);
-        r_neon(e, RN_SUM_LOWER, 0, 0, 0);
-        r_neon(e, RN_FIRST_BYTE, r_physical(e, RR_T2), 0, 0);
+        unsigned temp = r_temporary_float(e, 0);
+        r_float(e, RF_D_FROM_X, temp, r_physical(e, x), 0, 0);
+        r_neon(e, RN_COUNT_BITS, temp, temp, 0);
+        r_neon(e, RN_SUM_LOWER, temp, temp, 0);
+        r_neon(e, RN_FIRST_BYTE, r_physical(e, RR_T2), temp, 0);
         return;
     }
     uint64_t mask = UINT64_MAX >> (64 - bits);
@@ -105,7 +107,7 @@ static void zeros(Risc *e, unsigned bits, RRegister x, bool trailing) {
     r_bind(e, done);
 }
 
-static void root(Risc *e, Instruction *op, Type type, RRegister x, bool logarithm) {
+void r_integer_root(Risc *e, Instruction *op, Type type, RRegister x, bool logarithm) {
     if (op->reasons & ABSENT_MASK) {
         Label *none = r_failure(e, op->token, R_ABSENT);
         if (!unsigned_type(type)) r_branch(e, RC_LT, x, RR_ZERO, none);
@@ -142,7 +144,7 @@ void r_integer(Risc *e, Instruction *op, RRegister a, RRegister b) {
     Intrinsic kind = (Intrinsic)(op->imm >> 8);
     switch (kind) {
     case ABSOLUTE_VALUE: case GREATEST_DIVISOR: magnitude(e, op, type, a, b); break;
-    case INTEGER_SQRT: case INTEGER_LOG2: root(e, op, type, a, kind == INTEGER_LOG2); break;
+    case INTEGER_SQRT: case INTEGER_LOG2: r_integer_root(e, op, type, a, kind == INTEGER_LOG2); break;
     case BIT_COUNT: case SCALAR_BIT_COUNT: population(e, type, a); break;
     case LEADING_ZEROS: case SCALAR_LEADING_ZEROS: zeros(e, width(type), a, false); break;
     case TRAILING_ZEROS: case SCALAR_TRAILING_ZEROS: zeros(e, width(type), a, true); break;

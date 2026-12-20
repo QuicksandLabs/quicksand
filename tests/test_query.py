@@ -299,7 +299,7 @@ class QueryLanguage(QueryCase):
         self.assertEqual(tables, {
             "files", "functions", "instances", "types", "calls", "unsafe_blocks", "diagnostics",
             "dependencies", "tests", "coverage", "refs", "exprs", "effects", "flows", "contracts",
-            "checks", "service_calls", "db_routes", "cells", "fields", "bindings", "measurements"
+            "checks", "service_calls", "db_routes", "cells", "fields", "bindings", "measurements", "proofs"
         })
         described = self.query("describe functions")
         self.assertIn(("signature", "text"), [(row["column"], row["type"]) for row in described])

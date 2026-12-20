@@ -1,10 +1,12 @@
 #include "amd64.h"
+#include "incremental.h"
 #include "native_machine.h"
 #include "native_ops.h"
 #include "native_pins.h"
 #include "native_target.h"
 #include "rows.h"
 #include <stdlib.h>
+#include <string.h>
 
 typedef struct {
     int first, last, block, writes;
@@ -271,6 +273,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
     bool rows = false;
     for (Instruction *op = fn->first; op; op = op->next) {
         ++n;
+        if (op->callee || op->dispatch || target_group(op) || op->op == ACQUIRE) fn->no_calls = false;
         if (op->op == ROW_GET || op->op == ROW_SET) rows = true;
         if (op->op == LABEL) {
             op->target->position = (size_t)n;
@@ -506,6 +509,77 @@ static bool memory_operand(Instruction *load, Range *r, int pc) {
 }
 
 enum { LOCAL_FIRST = DI, LOCAL_LAST = 11, LEAF_FIRST = 8, LEAF_COUNT = LOCAL_LAST - LEAF_FIRST + 1 };
+
+enum { PLAN_SLOTS = 32, PLAN_NARROW = 32 };
+
+static bool scalar_plan(Instance *fn) {
+    if (!independent_body(fn->function) || fn->slots > PLAN_SLOTS || fn->arguments >= fn->slots ||
+        fn->resources || fn->directives || fn->has_cold || fn->arrays || fn->pin_slots) return false;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->target || op->callee || op->dispatch || op->profile || op->form || op->pins || op->split_result)
+            return false;
+        switch (op->op) {
+        case CONSTANT: case COPY: case CONVERT: case COMPARE: case MATH: case FINISH:
+            if (!direct(op)) return false;
+            break;
+        default:
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool scalar_register(unsigned reg, bool argument, bool narrow) {
+    if (reg == IMMEDIATE) return !narrow && !argument;
+    return reg ? reg >= LOCAL_FIRST && reg <= LOCAL_LAST : argument && !narrow;
+}
+
+void save_leaf_layout(Instance *fn, Buffer *out) {
+    unsigned char plan[PLAN_SLOTS];
+    unsigned homes = (unsigned)fn->arguments + 1;
+    bool compact = fn->full_slots == homes && fn->frame_bytes == homes * SLOT_SIZE && !fn->saved &&
+                   !fn->preserve_ymm && scalar_plan(fn);
+    for (int j = 1; compact && j < fn->slots; ++j) {
+        Storage slot = fn->storage[j];
+        bool arg = j <= fn->arguments;
+        compact = slot.offset == (arg ? (unsigned)j * SLOT_SIZE : 0) && !slot.length_reg && !slot.vector_reg &&
+                  !slot.packed && !slot.vector && !slot.inherited_layout && !slot.memory_operand &&
+                  scalar_register(slot.reg, arg, slot.narrow);
+        plan[j - 1] = (unsigned char)(slot.reg | (slot.narrow ? PLAN_NARROW : 0));
+    }
+    put_blob(out, plan, compact ? (size_t)fn->slots - 1 : 0);
+}
+
+bool restore_leaf_layout(Instance *fn, Buffer plan) {
+    if (!plan.size) return true;
+    if (plan.size != (size_t)fn->slots - 1 || !scalar_plan(fn)) return false;
+    uint32_t immediate = 0;
+    for (int j = 1; j < fn->slots; ++j) {
+        unsigned packed = plan.data[j - 1], reg = packed & ~PLAN_NARROW;
+        if (!scalar_register(reg, j <= fn->arguments, packed & PLAN_NARROW)) return false;
+        if (reg == IMMEDIATE) immediate |= 1u << j;
+    }
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->op == CONSTANT) immediate &= ~(1u << op->dst);
+    }
+    if (immediate) return false;
+    fn->storage = allocate((size_t)fn->slots * sizeof(Storage));
+    for (int j = 1; j < fn->slots; ++j) {
+        unsigned packed = plan.data[j - 1];
+        fn->storage[j].reg = (uint8_t)(packed & ~PLAN_NARROW);
+        fn->storage[j].narrow = (packed & PLAN_NARROW) != 0;
+        if (j <= fn->arguments) fn->storage[j].offset = (unsigned)j * SLOT_SIZE;
+    }
+    for (Instruction *op = fn->first; op; op = op->next) {
+        op->native = true;
+        if (op->op == CONSTANT) fn->storage[op->dst].immediate = op->imm;
+    }
+    fn->full_slots = (unsigned)fn->arguments + 1;
+    fn->frame_bytes = fn->full_slots * SLOT_SIZE;
+    fn->no_calls = true;
+    fn->reads_cpu = entry_cpu(fn);
+    return true;
+}
 
 static void callee_saved(Instance *fn, unsigned reg) {
     unsigned count = reg == BP ? 1 : reg == 14 ? 2 : reg == 15 ? 3 : 0;
@@ -748,8 +822,13 @@ void argument_storage(Instance *fn) {
 
 void assign_storage(Instance *fn, Program *program) {
     size_t size = (size_t)fn->slots;
-    Range *ranges = allocate(size * sizeof(Range));
+    Range local[16], *ranges;
+    if (size <= sizeof(local) / sizeof(*local)) {
+        ranges = local;
+        memset(ranges, 0, size * sizeof(*ranges));
+    } else ranges = allocate(size * sizeof(*ranges));
     fn->storage = allocate(size * sizeof(Storage));
+    fn->no_calls = !fn->resources && !program->has_tasks;
     LoopWindow *loops;
     bool leaf = true, drops = false;
     bool vectors = usage(fn, ranges, &loops, &leaf, &drops);

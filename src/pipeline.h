@@ -15,6 +15,7 @@ typedef void (*IndexTask)(Program *program, unsigned index);
 
 Failure *catch_errors(Failure *failure);
 void parallel(Program *p, Task task);
+void parallel_inference(Program *p, Instance **items, unsigned count, Task task);
 void parallel_indices(Program *p, unsigned count, IndexTask task);
 void parallel_files(Program *p, unsigned count, unsigned capacity, IndexTask task);
 void finish_pool(Program *p);

@@ -220,19 +220,21 @@ int lean_vacuity(LeanModel *m) {
     }
     unsigned count = observations(m);
     finish_pool(m->program);
-    Observation result = replay(m, "Quicksand observations 1\n");
+    Observation result = replay(m, "Quicksand observations 2\n");
     if (result.output.size != (size_t)m->sites + 1 || result.output.data[0] || result.diagnostics.size)
         fatal("malformed Lean observation report");
     const unsigned char *seen = result.output.data;
     for (LeanCondition *item = m->conditions; item; item = item->next) {
-        if (!item->id || item->id > m->sites || seen[item->id] > 3) fatal("invalid Lean observation");
+        if (!item->id || item->id > m->sites || seen[item->id] > 7) fatal("invalid Lean observation");
         if (item->unreachable && seen[item->id])
             error(item->site, "observed a condition marked unreachable by control flow");
     }
     printf("Lean observations over %u input%s with successful writes\n", count, count == 1 ? "" : "s");
     for (LeanCondition *item = m->conditions; item; item = item->next) {
         Token *site = item->site;
-        const char *state = item->unreachable ? "unreachable by control flow" : states[seen[item->id]];
+        unsigned flags = seen[item->id];
+        const char *state = item->unreachable ? "unreachable by control flow" :
+                            flags == 4 ? "premises never satisfied in sampled inputs" : states[flags & 3];
         printf("%s:%u:%u  %s  %s\n", site->source->path, site->line, site->column, item->name, state);
     }
     return 0;

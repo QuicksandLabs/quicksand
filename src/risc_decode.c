@@ -1,4 +1,5 @@
 #include "risc_decode.h"
+#include "risc_float.h"
 #include <inttypes.h>
 #include <stdarg.h>
 
@@ -58,12 +59,60 @@ static const char *const conditions[] = {
     "eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le"
 };
 
+static const char *rv(unsigned index);
+
+static const char *real_operand(bool arm64, char type, unsigned value, char temp[4]) {
+    static const char *const floats[] = {
+        "ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7", "fs0", "fs1", "fa0", "fa1",
+        "fa2", "fa3", "fa4", "fa5", "fa6", "fa7", "fs2", "fs3", "fs4", "fs5", "fs6", "fs7",
+        "fs8", "fs9", "fs10", "fs11", "ft8", "ft9", "ft10", "ft11"
+    };
+    if (type == 'x') return arm64 ? a64(value) : rv(value);
+    if (type == 'w') return arm64 ? a64w(value) : rv(value);
+    if (!arm64) return floats[value];
+    snprintf(temp, 4, "%c%u", type, value & 31);
+    return temp;
+}
+
+static bool real_operation(Decoder *d, bool arm64) {
+    uint32_t word = d->word;
+    unsigned reg[] = {
+        (word >> (arm64 ? 0 : 7)) & 31, (word >> (arm64 ? 5 : 15)) & 31,
+        (word >> (arm64 ? 16 : 20)) & 31, (word >> (arm64 ? 10 : 27)) & 31
+    };
+    for (unsigned op = 0; op < RF_COUNT; ++op) {
+        const RFForm *form = real_instructions + op;
+        uint32_t code = arm64 ? form->arm : form->rv;
+        if (!code) continue;
+        size_t n = strlen(form->operands);
+        bool duplicate = !arm64 && r_repeated_fp_source((RFOperation)op);
+        uint32_t fields = arm64 ? 0x3ff : 0xf8f80;
+        if (n >= 3 || duplicate) fields |= arm64 ? 0x1f0000 : 0x1f00000;
+        if (n == 4) fields |= arm64 ? 0x7c00 : 0xf8000000;
+        if ((word & ~fields) != code) continue;
+        if ((duplicate && reg[1] != reg[2]) || (op == RF_COMPARE && reg[0])) return false;
+        if (!d->text) return true;
+        const char *name = arm64 ? form->arm_name : form->rv_name;
+        const char *rounding = !arm64 && form->rounding ? form->rounding : NULL;
+        char names[4][4];
+        const char *arg[4] = {0};
+        for (size_t k = op == RF_COMPARE; k < n; ++k)
+            arg[k] = real_operand(arm64, form->operands[k], reg[k], names[k]);
+        if (op == RF_COMPARE) return show(d, "%s %s, %s", name, arg[1], arg[2]);
+        return show(d, "%s %s, %s%s%s%s%s%s%s", name, arg[0], arg[1],
+                    arg[2] ? ", " : "", arg[2] ? arg[2] : "", arg[3] ? ", " : "", arg[3] ? arg[3] : "",
+                    rounding ? ", " : "", rounding ? rounding : "");
+    }
+    return false;
+}
+
 static bool arm(Decoder *d) {
     uint32_t ins = d->word;
     unsigned dst = ins & 31, x = (ins >> 5) & 31, y = (ins >> 16) & 31;
     if (ins == 0xd4000001) return show(d, "svc #0");
     if (ins == 0xd65f03c0) return show(d, "ret");
     if (ins == 0xd503201f) return show(d, "nop");
+    if ((ins & 0x1e000000) == 0x1e000000) return real_operation(d, true);
     if ((ins & 0xffffffe0) == 0x4f000400) return show(d, "movi v%u.4s, #0", dst);
     if ((ins & 0xffe0fc00) == 0x6e208c00) return show(d, "cmeq v%u.16b, v%u.16b, v%u.16b", dst, x, y);
     if ((ins & 0xffe08000) == 0x9b008000)
@@ -77,7 +126,6 @@ static bool arm(Decoder *d) {
     case 0x4e042c00: return show(d, "smov %s, v%u.s[0]", a64(dst), x);
     case 0xdac01000: return show(d, "clz %s, %s", a64(dst), a64(x));
     case 0xdac00000: return show(d, "rbit %s, %s", a64(dst), a64(x));
-    case 0x9e670000: return show(d, "fmov d%u, %s", dst, a64(x));
     case 0x0e205800: return show(d, "cnt v%u.8b, v%u.8b", dst, x);
     case 0x0e31b800: return show(d, "addv b%u, v%u.8b", dst, x);
     case 0x0e013c00: return show(d, "umov %s, v%u.b[0]", a64w(dst), x);
@@ -159,6 +207,7 @@ static bool riscv(Decoder *d) {
     if (ins == 0x73) return show(d, "ecall");
     if (ins == 0x8067) return show(d, "ret");
     if (ins == 0x13) return show(d, "nop");
+    if (op == 0x53 || op == 0x43) return real_operation(d, false);
     if (op == 0x63) {
         static const char *const names[] = {"beq", "bne", NULL, NULL, "blt", "bge", "bltu", "bgeu"};
         if (!names[kind]) return false;

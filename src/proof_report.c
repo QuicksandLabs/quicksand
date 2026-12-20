@@ -1,4 +1,6 @@
 #include "proof.h"
+#include "quartz.h"
+#include "numeric.h"
 #include "amd64.h"
 #include "cache.h"
 #include "context.h"
@@ -13,6 +15,9 @@ const char *proof_state(ProofState state) {
     case UNDEFINED_GOAL: return "open, predicate may fail";
     case EXHAUSTED_GOAL: return "open, proof budget exhausted";
     case UNREACHED_GOAL: return "unreachable";
+    case QUARTZ_CHECKED: return "discharged by Quartz";
+    case QUARTZ_HOLE: return "open, proof hole";
+    case QUARTZ_UNSUPPORTED: return "open, unsupported tactic input";
     case OPEN_GOAL: return "open";
     }
     fatal("invalid proof state");
@@ -28,12 +33,9 @@ const char *proof_kind(Reason reason) {
     }
 }
 
-static bool unresolved(ProofState state) {
-    return state != TRUE_CONSTANT && state != RANGE_CHECKED && state != UNREACHED_GOAL;
-}
-
 static void print_signature(Instance *i) {
     Function *f = i->function;
+    if (f->lemma) printf("lemma ");
     if (f->receiver) printf("%s.", f->receiver->name->text);
     printf("%s(", f->name->text);
     for (int j = 0; j < f->count; ++j) {
@@ -44,6 +46,17 @@ static void print_signature(Instance *i) {
     if (i->profile) printf(" [%s]", profile_text(i->profile));
     const char *context = context_key(i);
     if (*context) printf(" [%s]", context);
+    putchar('\n');
+}
+
+static void counterexample(Instance *i, const uint64_t *args) {
+    printf("    Counterexample");
+    for (int j = 0; j < i->arguments; ++j) {
+        printf(" %s=", i->function->params[j].name->text);
+        if (unqualified(i->args[j]) == BOOL) printf("%s", args[j] ? "true" : "false");
+        else if (unsigned_type(i->args[j])) printf("%ju", (uintmax_t)args[j]);
+        else printf("%jd", (intmax_t)signed_bits(args[j]));
+    }
     putchar('\n');
 }
 
@@ -76,8 +89,8 @@ static void assumptions(Program *p, bool blocked) {
     puts("Analysis  compiler type checks, constant evaluation and bounded range analysis");
     const char *abi = p->arch == ARCH_AMD64 ? "System V ABI" : p->arch == ARCH_AARCH64 ? "AAPCS64" : "LP64D ABI";
     printf("Platform  Linux %s ELF loader, %s, OS system calls and memory protection\n", platform_name(p->arch), abi);
-    printf("Target  %s  CPU model %s  panic=result  proof budget %u\n",
-           target_label(p), machine_name(p->model), p->proof_budget);
+    printf("Target  %s  CPU model %s  panic=result  proof budget %u  Quartz budget %u\n",
+           target_label(p), machine_name(p->model), p->proof_budget, p->written_budget);
     if (p->numa_target) puts("Memory target  NUMA");
     if (!p->root || blocked || (!p->main && !p->library)) return;
     Buffer image;
@@ -96,10 +109,11 @@ static void assumptions(Program *p, bool blocked) {
 }
 
 int show_proofs(Program *p, const char *mode, const char *selector) {
+    if (!strcmp(mode, "--find")) return find_lemmas(p, selector);
     bool details = !strcmp(mode, "--show"), roots = !strcmp(mode, "--assumptions");
     bool blocked = false, matched = false;
     size_t closed = 0, open = 0, runtime = 0, inactive = 0;
-    for (Instance *i = p->instances; i; i = i->next) {
+    for (Instance *i = first_proof(p); i; i = next_proof(p, i)) {
         bool selected = !selector || !strcmp(selector, i->function->name->text);
         matched |= selected;
         bool printed = false;
@@ -109,7 +123,7 @@ int show_proofs(Program *p, const char *mode, const char *selector) {
             printed = true;
         }
         for (Obligation *g = i->proofs; g; g = g->next) {
-            bool pending = unresolved(g->state);
+            bool pending = proof_open(g->state);
             blocked |= pending;
             if (!selected) continue;
             if (pending) ++open;
@@ -119,8 +133,17 @@ int show_proofs(Program *p, const char *mode, const char *selector) {
             if (!printed) print_signature(i);
             printed = true;
             location(g->site);
-            printf("prove %s  %s\n", proof_kind(g->reason), proof_state(g->state));
+            printf("prove %s  %s", proof_kind(g->reason), proof_state(g->state));
+            if (g->quartz && g->quartz->cases)
+                printf("  by %s, exhausted all %u input%s", g->quartz->method->text, g->quartz->cases,
+                       g->quartz->cases == 1 ? "" : "s");
+            else if (g->quartz)
+                printf("  by %s, %u certificate%s, %u kernel step%s", g->quartz->method->text,
+                       g->quartz->witnesses, g->quartz->witnesses == 1 ? "" : "s",
+                       g->quartz->steps, g->quartz->steps == 1 ? "" : "s");
+            putchar('\n');
             if (details || pending) {
+                if (g->quartz && g->quartz->counterexample) counterexample(i, g->quartz->counterexample);
                 Token *where = g->clause->token;
                 printf("    %s:%u:%u  %s\n", where->source->path, where->line, where->column, goal_text(p, g));
             }

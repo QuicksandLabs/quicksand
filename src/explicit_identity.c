@@ -127,6 +127,8 @@ static Digest behavior(const Digest *keys, Instance *i, bool main) {
             hash_field(&hash, op->text, op->imm * (op->op == TEXT16 ? 2 : 1));
         if (op->op == TEXT_FORMAT) hash_field(&hash, op->text, op->imm & TEXT_PARTS);
         if (op->op == ROW_NEW) hash_field(&hash, op->text, row_metadata(op));
+        if ((op->op == NODE_NEW || op->op == POOL_NEW) && op->node_layout)
+            hash_field(&hash, op->node_layout, node_layout_bytes(op->node_layout->count));
         if (op->op == STACK_ARGS || op->op == ARRAY_STORAGE) {
             NUMBERS(&hash, op->spreads);
             if (op->contract) hash_field(&hash, op->pack_layout, row_metadata(op));
@@ -202,7 +204,7 @@ Digest explicit_identity(Program *program, ExplicitProject *project) {
     qsort(instances, n, sizeof(Digest), compare_digests);
     Hash h = hash_start();
     NUMBERS(&h, program->arch, program->cpu, program->model, program->explicit_target, program->numa_target, program->library,
-            program->proof_budget, n);
+            program->proof_budget, program->written_budget, n);
     hash_field(&h, instances, n * sizeof(Digest));
     for (Module *m = program->modules; m; m = m->next) {
         hash_string(&h, m->source.path);

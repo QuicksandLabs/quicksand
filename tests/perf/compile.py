@@ -52,6 +52,7 @@ def benchmark(options, workspace):
         go = shutil.which(options.go)
         if not go:
             raise FileNotFoundError(options.go)
+        go = str(Path(go).resolve())
         tools.append((go, True))
         print(subprocess.check_output([go, "version"], env=env, text=True).strip())
         (workspace / "init.go").write_text("package main\nfunc main() {}\n")

@@ -151,6 +151,8 @@ static bool impure(Validation *plan, Instruction *op, bool projection) {
     case OPEN_VIEW: case THREAD_AVAILABLE: case GROUP_ENTER: case GROUP_ADD: case GROUP_EXIT:
     case POINTER_ADDRESS: case POINTER_OFFSET: case POINTER_LOAD: case POINTER_STORE:
     case OPEN_NODES: case CLOSE_NODES: case NODE_NEW: case NODE_FREE:
+    case POOL_NEW: case ARENA_RESET:
+    case NODE_READ_VALUE: case NODE_WRITE_VALUE:
     case NODE_LOAD: case NODE_STORE: case NODE_LINK:
     case POINTER_VIEW: case POINTER_GET: case POINTER_SET: case POINTER_EQUAL:
     case ATOMIC_ADDRESS: case ATOMIC_OP: case SCHED_OPEN: case SCHED_CLOSE: case TASK_SPAWN: case TASK_AWAIT:

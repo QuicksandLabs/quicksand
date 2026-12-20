@@ -127,7 +127,11 @@ void r_math(Risc *e, RFunction *f, Instruction *op) {
         r_write(e, f, op->dst, 0, RR_T2);
         return;
     }
-    if (!integer(type) || kind == DIV) r_unsupported(e, op->token, "floating-point arithmetic");
+    if (floating(type) || (integer(type) && kind == DIV)) {
+        r_real_math(e, f, op, a, b);
+        return;
+    }
+    if (!integer(type)) r_unsupported(e, op->token, "this arithmetic type");
     Label *overflow = op->reasons & (1u << P_OVERFLOW) ? r_failure(e, op->token, P_OVERFLOW) : NULL;
     RRegister dst = r_destination(f, op->dst, RR_T2);
     if (kind == LEFT || kind == RIGHT) {
@@ -150,6 +154,14 @@ void r_math(Risc *e, RFunction *f, Instruction *op) {
 
 void r_comparison(Risc *e, RFunction *f, Instruction *op) {
     Type type = op->imm & 255;
+    if (string(type)) {
+        r_text_compare(e, f, op);
+        return;
+    }
+    if (floating(type)) {
+        r_real_comparison(e, f, op);
+        return;
+    }
     Operator kind = (Operator)((op->imm >> 8) & 255);
     if ((!integer(type) && unqualified(type) != BOOL) || kind < EQ || kind > GE)
         r_unsupported(e, op->token, "this comparison");
@@ -169,6 +181,10 @@ void r_comparison(Risc *e, RFunction *f, Instruction *op) {
 
 void r_convert(Risc *e, RFunction *f, Instruction *op) {
     Type from = op->imm & 255, to = (Type)(op->imm >> 8);
+    if (floating(from) || floating(to)) {
+        r_real_convert(e, f, op);
+        return;
+    }
     if (!integer(from) || !integer(to)) r_unsupported(e, op->token, "this conversion");
     RRegister a = r_read(e, f, op->a, 0, RR_T0);
     Label *fail = op->reasons & (1u << P_CAST) ? r_failure(e, op->token, P_CAST) : NULL;
@@ -194,7 +210,10 @@ void r_intrinsic(Risc *e, RFunction *f, Instruction *op) {
         r_bind(e, no);
         r_move(e, RR_T2, r_read(e, f, op->c, 0, RR_T3));
         r_bind(e, done);
-    } else if (!integer(type)) r_unsupported(e, op->token, "floating-point intrinsic");
+    } else if (floating(type)) {
+        r_real_intrinsic(e, f, op, a, b);
+        return;
+    } else if (!integer(type)) r_unsupported(e, op->token, "this intrinsic");
     else if (kind == MULTIPLY_HIGH) {
         bool uns = unsigned_type(type);
         if (width(type) == 64) r_binary(e, uns ? R_UMULH : R_SMULH, RR_T2, a, b);

@@ -1,4 +1,5 @@
 #include "compiler.h"
+#include "quartz.h"
 #include "server.h"
 #include "work.h"
 #include "incremental.h"
@@ -36,6 +37,7 @@ static Node *expression(Parser *p, int minimum);
 static Node *block(Parser *p);
 static Node *simple(Parser *p);
 static void parameters(Parser *p, Function *f);
+static Node *proof_method(Parser *p);
 static Type parse_type(Parser *p);
 static Type parse_view(Parser *p);
 static bool begins_view_list(Parser *p);
@@ -186,6 +188,8 @@ static int table_kind(Token *t) {
 }
 
 static bool type_word(Parser *p, Token *t) {
+    if (is(t, "pool") && t < p->end && is(t + 1, "(") && t + 1 < p->end)
+        return (t + 2)->kind == NAME && find_record(p->module, t + 2);
     if (one_of(t, "const restrict") && t < p->end && (t + 1)->kind == NAME) {
         for (Token *next = t + 1; next < p->end && !next->newline; ++next) {
             if (is(next, "*")) return true;
@@ -258,7 +262,7 @@ static bool type_application(Parser *p) {
 
 static bool begins_binding_type(Parser *p) {
     if (!begins_type(p)) return false;
-    if (table_kind(p->at) || one_of(p->at, "( list mutable growable") || !one_of(ahead(p, 1), "( .")) return true;
+    if (table_kind(p->at) || one_of(p->at, "( list mutable growable pool") || !one_of(ahead(p, 1), "( .")) return true;
     Token *after = after_application(p);
     if (!after) after = quantity_after(p->at, p->end);
     return after && !after->newline && (one_of(after, "? *") ||
@@ -267,6 +271,16 @@ static bool begins_binding_type(Parser *p) {
 
 static Type base_type(Parser *p) {
     Token *t = p->at;
+    if (is(t, "pool") && is(ahead(p, 1), "(")) {
+        p->at += 2;
+        Token *node_type = name(p, false);
+        Record *r = find_record(p->module, node_type);
+        if (!r) error(node_type, "a typed pool requires a record type");
+        if (private_name(r->name) && r->module != p->module) error(node_type, "private node type");
+        if (p->program->querying) node_type->record_use = true;
+        expect(p, ")");
+        return pool_type(p->program, t, r);
+    }
     if (take(p, "(")) {
         enter(p);
         Field *fields = allocate(MAX_ARGS * sizeof(Field));
@@ -792,11 +806,21 @@ static Node *cpu_dispatch(Parser *p, Token *t, bool sequence) {
     return n;
 }
 
+static bool named_allocator(Parser *p) {
+    if (!is(ahead(p, 1), "(") || ahead(p, 2)->kind != NAME) return false;
+    unsigned end = one_of(ahead(p, 3), ". ->") ? 5 : 3;
+    return is(ahead(p, end), ")") && ahead(p, end + 1)->kind == NAME && is(ahead(p, end + 2), "{");
+}
+
 static Node *primary(Parser *p) {
     Token *t = p->at;
-    if (is(t, "new") && ahead(p, 1)->kind == NAME && is(ahead(p, 2), "{")) {
+    if (is(t, "new") && ((ahead(p, 1)->kind == NAME && is(ahead(p, 2), "{")) || named_allocator(p))) {
         ++p->at;
         Node *n = node(NEW_NODE, t);
+        if (take(p, "(")) {
+            n->b = expression(p, 1);
+            expect(p, ")");
+        }
         n->name = name(p, false);
         if (p->program->querying) n->name->record_use = true;
         if (p->function) p->function->addresses = true;
@@ -1275,6 +1299,10 @@ static Node *simple(Parser *p) {
         n->mode = take(p, "prove");
         expect(p, "assert");
         n->a = expression(p, 1);
+        if (!p->at->newline && take(p, "by")) {
+            n->mode = true;
+            n->b = proof_method(p);
+        }
         return n;
     }
     if (take(p, "match")) {
@@ -2082,8 +2110,10 @@ static void instance_limit(Parser *p, Function *f) {
     expect(p, ")");
 }
 
+enum { LEMMA_NAME = 3 };
+
 static unsigned category(Function *f) {
-    return f->example ? 2 : f->test;
+    return f->lemma ? LEMMA_NAME : f->example ? 2 : f->test;
 }
 
 static Function **position(Module *m, Token *name, Record *receiver, unsigned kind) {
@@ -2111,6 +2141,7 @@ static void index_function(Module *m, Function *f) {
     }
     Function **slot = position(m, f->name, f->receiver, category(f));
     if (*slot) {
+        if (f->lemma) error(f->name, "duplicate lemma '%s'", f->name->text);
         add_overload(*slot, f);
         return;
     }
@@ -2120,6 +2151,15 @@ static void index_function(Module *m, Function *f) {
 
 Function *resolve(Module *m, Token *name) {
     return m->names ? *position(m, name, NULL, false) : NULL;
+}
+
+Function *resolve_lemma(Module *m, Token *name) {
+    return m->names ? *position(m, name, NULL, LEMMA_NAME) : NULL;
+}
+
+Function *public_lemma(Module *m, Token *name) {
+    Function *f = resolve_lemma(m, name);
+    return f && !private_name(f->name) ? f : NULL;
 }
 
 Function *resolve_public(Module *m, Token *name) {
@@ -2521,7 +2561,8 @@ static void directive(Parser *p, Token *t) {
                 unsupported(i->alias, "math member");
             if (module) {
                 Token *unit = unit_declaration(module, i->alias);
-                bool found = (unit && !private_name(unit)) || resolve_public(module, i->alias) != NULL;
+                bool found = (unit && !private_name(unit)) || resolve_public(module, i->alias) ||
+                             public_lemma(module, i->alias);
                 for (Record *r = module->records; r; r = r->next) {
                     if (is(r->name, i->alias->text) && !private_name(r->name)) found = true;
                 }
@@ -2533,7 +2574,7 @@ static void directive(Parser *p, Token *t) {
                 int index;
                 Record *r = find_variant(module, i->alias, &index);
                 if (r && !private_name(r->name) && !private_name(r->fields[index].name)) found = true;
-                if (!found) error(i->alias, "no public function or type with this name");
+                if (!found) error(i->alias, "no public function, type or lemma with this name");
             }
         }
         i->next = p->module->imports;
@@ -2570,11 +2611,16 @@ static Token *model_header(Token *start, Token *end) {
 
 static void collect_types(Parser *p) {
     int depth = 0;
+    size_t headers = 0;
     Token *model = NULL;
     for (Token *t = p->at; t < p->end; ++t) {
         if (t->kind == SYMBOL && t->length == 1) {
             switch (*t->text) {
-            case '{': case '(': case '[': ++depth; break;
+            case '{':
+                if (!depth && t != p->at && is(t - 1, ")")) ++headers;
+                ++depth;
+                break;
+            case '(': case '[': ++depth; break;
             case '}': case ')': case ']': --depth; break;
             }
         }
@@ -2618,6 +2664,17 @@ static void collect_types(Parser *p) {
             declare_type_rule(p->module, t + 1, kind, start, last);
             t = last;
         }
+    }
+    Module *m = p->module;
+    if (headers >= 16 && !m->names) {
+        m->name_capacity = 32;
+        while (m->name_capacity < headers * 2) m->name_capacity *= 2;
+        m->names = allocate(m->name_capacity * sizeof(*m->names));
+    }
+    if (p->program->incremental) {
+        m->path_prefix = allocate(sizeof(Hash));
+        *m->path_prefix = hash_start();
+        hash_string(m->path_prefix, m->source.path);
     }
 }
 
@@ -2794,7 +2851,20 @@ static Function **record_body(Parser *p, Function **tail, bool hidden) {
             expect(p, "<");
             expect(p, "->");
             pair->right = name(p, false);
-            if (is(p->at, ".")) unsupported(p->at, "links between different structs");
+            if (take(p, ".")) {
+                Token *type = pair->right;
+                Record *peer = find_record(p->module, type);
+                if (!peer || peer->module != p->module || generic_record(peer))
+                    error(type, "a reciprocal link requires a struct in the same module");
+                if (p->program->querying) type->record_use = true;
+                pair->right = name(p, false);
+                if (peer != r) {
+                    pair->peer = peer;
+                    LinkPair *inverse = allocate(sizeof(*inverse));
+                    *inverse = (LinkPair){.left = pair->right, .right = pair->left, .peer = r, .next = peer->links};
+                    peer->links = inverse;
+                }
+            }
             pair->next = r->links;
             r->links = pair;
             terminate(p);
@@ -2824,6 +2894,85 @@ static Function **record_body(Parser *p, Function **tail, bool hidden) {
     }
     r->defined = true;
     return tail;
+}
+
+static Node *proof_method(Parser *p) {
+    Token *method = name(p, false);
+    Token *qualifier = NULL;
+    if (!p->at->newline && take(p, ".")) {
+        qualifier = method;
+        method = name(p, false);
+    }
+    if (!p->at->newline && is(p->at, "(")) {
+        Node *call = node(CALL, method);
+        call->name = qualifier;
+        call->a = node(IDENT, method);
+        call->b = arguments(p, false);
+        return call;
+    }
+    if (qualifier) error(method, "expected a lemma call");
+    if (!quartz_method(method)) error(method, "unknown Quartz tactic '%s'", method->text);
+    return node(IDENT, method);
+}
+
+static Function *lemma(Parser *p, bool hidden) {
+    Function *f = allocate(sizeof(*f));
+    f->start = p->at++;
+    f->module = p->module;
+    f->lemma = true;
+    f->name = name(p, false);
+    f->name->file_local = hidden;
+    f->result = VOID;
+    if (quartz_method(f->name)) error(f->name, "lemma name conflicts with a Quartz tactic");
+    index_function(p->module, f);
+    Function *owner = p->function;
+    p->function = f;
+    parameters(p, f);
+    if (f->scheme || f->count > LINEAR_VARIABLES) error(f->name, "expected at most %d concrete lemma parameters",
+                                                         LINEAR_VARIABLES);
+    for (int i = 0; i < f->count; ++i) {
+        Param arg = f->params[i];
+        if ((!representable(arg.type) && arg.type != BOOL) || arg.shape || arg.copy || arg.value || arg.rest)
+            error(arg.name, "lemma requires a fixed integer or boolean parameter");
+    }
+    Node **tail = &f->contracts;
+    bool post = false;
+    while (one_of(p->at, "requires ensures")) {
+        if (is(p->at, "ensures")) post = true;
+        else if (post) error(p->at, "requires must precede ensures");
+        *tail = clause(p, false);
+        tail = &(*tail)->next;
+    }
+    if (!post) error(f->name, "lemma needs an ensures clause");
+    Node *body = f->body = node(BLOCK, p->at);
+    if (take(p, "steps")) {
+        Token *setting = p->at - 1;
+        expect(p, "(");
+        unsigned budget = resource_size(p, setting, false);
+        if (!budget || budget > 100000000) error(setting, "expected 1 to 100000000 proof steps");
+        body->mode = (int)budget;
+        expect(p, ")");
+    }
+    expect(p, "{");
+    tail = &body->a;
+    unsigned steps = 0;
+    while (take(p, "have")) {
+        if (++steps > MAX_DEPTH) error(p->at - 1, "too many intermediate steps in lemma");
+        Node *fact = *tail = node(ASSERT, p->at - 1);
+        fact->mode = true;
+        fact->a = expression(p, 1);
+        expect(p, "by");
+        fact->b = proof_method(p);
+        terminate(p);
+        tail = &fact->next;
+    }
+    if (!is(p->at, "hole")) expect(p, "by");
+    body->b = proof_method(p);
+    take(p, ";");
+    expect(p, "}");
+    f->end = p->at;
+    p->function = owner;
+    return f;
 }
 
 static CodeSection *open_section(Parser *p) {
@@ -2945,6 +3094,12 @@ Module *parse(Program *program, char *path, Token *site) {
             if (hidden) error(p->at - 1, "only declarations can be private");
             if (m->defaults) error(p->at, "imports must precede file-level apply");
             directive(p, p->at - 1);
+        } else if (is(p->at, "lemma") && ahead(p, 1)->kind == NAME && !ahead(p, 1)->newline) {
+            if (section) error(p->at, "lemma cannot have a code section");
+            Function *f = lemma(p, hidden);
+            subject = f->name;
+            f->next = m->lemmas;
+            m->lemmas = f;
         } else if (is(p->at, "unit") && ahead(p, 1)->kind == NAME && !ahead(p, 1)->newline) {
             ++p->at;
             subject = name(p, false);
@@ -3051,6 +3206,7 @@ Module *parse(Program *program, char *path, Token *site) {
     }
     if (section) error(section_start, "unclosed section");
     for (Import *i = m->imports; i; i = i->next) {
+        if (resolve_lemma(m, i->alias)) error(i->alias, "lemma name conflicts with import");
         if (find_variant(m, i->alias, NULL)) error(i->alias, "variant conflicts with import");
         if (unit_declaration(m, i->alias)) error(i->alias, "unit conflicts with import");
         TypeRule *rule = find_type_rule(m, i->alias);

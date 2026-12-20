@@ -211,6 +211,7 @@ void leave(Check *s, Variable *outer) {
         if (!v->parameter && (!v->used || (v->explicit_mut && !v->changed)))
             local_notice(s->usage, v->name, v->used);
         if (v->pin) release_pin(s, v, v->name, false);
+        if (s->instance->pointers && s->instance->pointers->links) drop_pool(s, v->name, v);
         v->expired = true;
         if (!v->payload) emit(s, v->name, END_BINDING, v->ref.slot, 0, 0, 0);
         if (s->loans && s->loans->view == v) s->loans = s->loans->next;
@@ -637,6 +638,7 @@ static Ref lower(Check *s, Node *n, Type expected) {
             return constant(s, t, I32, units);
         }
         Variable *v = lookup(s, t, true);
+        if (pool_layout(v->ref.type)) error(t, "a pool owner cannot be copied, borrow its address");
         if (v->ref.merged && s->variant_source != n && record(v->ref.type) && record(v->ref.type)->tag_type)
             error(t, "a merged union has no standalone storage, use copy or a separate variant");
         if (record(list_leaf(v->ref.type)) && record(list_leaf(v->ref.type))->view_of)
@@ -671,6 +673,10 @@ static Ref lower(Check *s, Node *n, Type expected) {
     case CPU_DISPATCH: return cpu_region(s, n, expected, NULL);
     case FIELD: {
         if (indirect_field(n)) return dereference(s, n);
+        if (s->instance->pointers && s->instance->pointers->links && n->a->kind == IDENT) {
+            Variable *v = lookup(s, n->a->token, false);
+            if (v && pool_layout(v->ref.type)) return pool_read(s, n, lookup(s, n->a->token, true)->ref);
+        }
         Ref field = machine_field(s, n);
         if (field.type) return field;
         field = read_member(s, n);

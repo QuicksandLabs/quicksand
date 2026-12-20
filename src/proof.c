@@ -1,4 +1,5 @@
 #include "proof.h"
+#include "quartz.h"
 #include "numeric.h"
 
 static ProofValue read_value(const Obligation *g, ProofFrame frame, int slot) {
@@ -38,6 +39,7 @@ static unsigned paths(Instruction *op, ProofValue a, ProofValue b) {
 
 ProofState assess(Obligation *goal, ProofFrame frame) {
     unsigned remaining = goal->budget;
+    if (goal->quartz) quartz_observe(goal, frame);
     for (int k = 0; k < goal->limit - goal->base; ++k)
         frame.locals[k] = (ProofValue){unconstrained(), 0};
     for (Instruction *op = goal->first; op; op = op->next) {
@@ -98,7 +100,9 @@ ProofState assess(Obligation *goal, ProofFrame frame) {
 }
 
 void check_obligations(Program *p) {
-    for (Instance *i = p->instances; i; i = i->next) {
+    QuartzCheck *checker = NULL;
+    for (Instance *i = first_proof(p); i; i = next_proof(p, i)) {
+        bool blocked = false;
         Instruction *current = i->first;
         size_t at = 0;
         for (Obligation *g = i->proofs; g; g = g->next) {
@@ -107,13 +111,22 @@ void check_obligations(Program *p) {
                 current = current->next;
             }
             if (current && current->inactive) g->state = UNREACHED_GOAL;
+            if (blocked) g->state = OPEN_GOAL;
+            else if (g->quartz) quartz_check(&checker, p, i, g);
+            if (i->function->lemma && g->state != QUARTZ_CHECKED) blocked = true;
             if (p->proof_report) continue;
             switch (g->state) {
-            case TRUE_CONSTANT: case RANGE_CHECKED: case UNREACHED_GOAL: break;
+            case TRUE_CONSTANT: case RANGE_CHECKED: case UNREACHED_GOAL: case QUARTZ_CHECKED: break;
+            case QUARTZ_HOLE: error(g->quartz->method, "proof hole leaves this goal open");
+            case QUARTZ_UNSUPPORTED: error(g->quartz->method, "unsupported input for Quartz tactic '%s'", g->quartz->method->text);
             case FALSE_GOAL: error(g->site, "proof-only clause is false");
             case UNDEFINED_GOAL: error(g->site, "unresolved proof-only clause, predicate may fail");
             case EXHAUSTED_GOAL: error(g->site, "proof budget exhausted, unresolved proof-only clause");
-            case OPEN_GOAL: error(g->site, "unresolved proof-only clause, provide a provable bound or a constant expression");
+            case OPEN_GOAL:
+                if (g->quartz)
+                    error(g->quartz->method, "this step does not follow by %s, check the bounds in the goal",
+                          g->quartz->method->text);
+                error(g->site, "unresolved proof-only clause, provide a provable bound or a constant expression");
             }
         }
     }

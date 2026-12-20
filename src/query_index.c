@@ -100,6 +100,12 @@ static const QColumn contracts[] = {
     TEXT_FIELD(function), TEXT_FIELD(kind), BOOL_FIELD(proof_only), TEXT_FIELD(symbol), LOCATION
 };
 
+static const QColumn proofs[] = {
+    TEXT_FIELD(function), BOOL_FIELD(lemma), TEXT_FIELD(kind), TEXT_FIELD(expression), TEXT_FIELD(status),
+    BOOL_FIELD(pending), TEXT_FIELD(tactic), INT_FIELD(certificates), INT_FIELD(steps), INT_FIELD(cases),
+    INSTANCE, LOCATION
+};
+
 static const QColumn checks[] = {
     TEXT_FIELD(function), TEXT_FIELD(kind), BOOL_FIELD(handled), INSTANCE, BOOL_FIELD(active), LOCATION
 };
@@ -154,6 +160,7 @@ static const Schema schemas[] = {
     [QT_FIELDS] = SCHEMA(fields),
     [QT_BINDINGS] = SCHEMA(bindings),
     [QT_MEASUREMENTS] = SCHEMA(measurements),
+    [QT_PROOFS] = SCHEMA(proofs),
     [QT_SOURCES] = SCHEMA(sources)
 };
 

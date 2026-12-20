@@ -6,14 +6,18 @@
 #include "native_placement.h"
 #include "native_target.h"
 #include "rows.h"
+#include "risc_float.h"
 
 void native_forms(Program *p) {
     if (p->arch != ARCH_AMD64) {
         puts(target_label(p));
         if (p->arch == ARCH_AARCH64)
-            puts("integer x + y    add\ninteger x - y    sub\nbranch           b.cond, cbz, cbnz\ncall             bl");
+            puts("integer x + y    add\ninteger x - y    sub\nbranch           b.cond, cbz, cbnz\ncall             bl\n"
+                 "scalar float     fadd, fsub, fmul, fdiv, fsqrt\nfma(x,y,z)       fmadd");
         else
-            puts("integer x + y    add\ninteger x - y    sub\nbranch           beq, bne, blt, bge, bltu, bgeu\ncall             jal, auipc + jalr");
+            puts("integer x + y    add\ninteger x - y    sub\nbranch           beq, bne, blt, bge, bltu, bgeu\n"
+                 "call             jal, auipc + jalr\nscalar float     fadd, fsub, fmul, fdiv, fsqrt (.s / .d)\n"
+                 "fma(x,y,z)       fmadd.s, fmadd.d");
         return;
     }
     unsigned cpu = p->explicit_target ? p->cpu : 0;
@@ -173,6 +177,10 @@ static const char *instruction(Program *p, Instruction *op) {
     case NODE_STORE: return "write node field";
     case NODE_LINK: return "update reciprocal links";
     case NODE_FREE: return "free linked node";
+    case POOL_NEW: return "allocate from a node pool";
+    case ARENA_RESET: return "reset node arena";
+    case NODE_READ_VALUE: return "read owned node field";
+    case NODE_WRITE_VALUE: return "write owned node field";
     case POINTER_OFFSET: return "borrow field";
     case POINTER_LOAD: return "read through pointer";
     case POINTER_STORE: return "write through pointer";
@@ -332,12 +340,37 @@ static const char *instruction(Program *p, Instruction *op) {
     }
 }
 
+static const char *risc_real_operation(Program *p, Instruction *op) {
+    Type type = unqualified(op->imm & 255);
+    if (!floating(type)) return NULL;
+    unsigned kind = (unsigned)(op->imm >> 8);
+    bool single = type == F32;
+    RFOperation code;
+    if (op->op == MATH) {
+        if (kind > DIV) return NULL;
+        code = (RFOperation)((single ? RF_S_ADD : RF_D_ADD) + kind);
+    } else if (kind == SQUARE_ROOT) code = single ? RF_S_SQRT : RF_D_SQRT;
+    else if (kind == FUSED_MULTIPLY_ADD || kind == SOFTWARE_MULTIPLY_ADD)
+        code = single ? RF_S_FMA : RF_D_FMA;
+    else return NULL;
+    const RFForm *form = real_instructions + code;
+    return p->arch == ARCH_AARCH64 ? form->arm_name : form->rv_name;
+}
+
 const char *native_decision(Program *p, Instruction *op) {
     if (p->arch != ARCH_AMD64) {
         switch (op->op) {
         case INVOKE: return inline_call(op) ? "inline" : p->arch == ARCH_AARCH64 ? "bl" : "jal or jalr";
-        case COUNT:
-            if (op->b || !byte_string(instruction_type(op->imm))) return NULL;
+        case MATH: case INTRINSIC: return risc_real_operation(p, op);
+        case VIEW:
+            if (wide_string(instruction_type(op->imm))) return "UTF-16 view, check surrogate boundaries";
+            if (unqualified(instruction_type(op->imm)) == UTF8) return "UTF-8 view, check code point boundaries";
+            return byte_string(instruction_type(op->imm)) ? "strided byte view" : NULL;
+        case SUBSTRING: return op->imm & WIDE_TEXT ? "rt_search16" : "rt_search8";
+        case FIND: case COUNT:
+            if (!string(instruction_type(op->imm))) return NULL;
+            if (op->b) return wide_string(instruction_type(op->imm)) ? "rt_search16" : "rt_search8";
+            if (op->op != COUNT || !byte_string(instruction_type(op->imm))) return NULL;
             return p->arch == ARCH_AARCH64 && !op->inactive && !op->narrow ?
                    "NEON cmeq, saddlp, sadalp and scalar tail" : "scalar byte count";
         case FINISH: return "ret";

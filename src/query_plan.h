@@ -213,6 +213,7 @@ const char *q_render(QValue value);
 QValue q_code_function(QRun *run, QExpr *expr, const QValue *args, unsigned count);
 QValue q_pattern_function(QRun *run, QExpr *expr, const QValue *args, unsigned count);
 bool q_match(QRun *run, QExpr *expr, const char *s, const char *pattern);
+bool q_unifies(QExecution *exec, Tokens text, Tokens pattern, Function *scope, bool subterm);
 Buffer q_format(const QTable *table, const char *mode);
 unsigned q_distance(const char *a, const char *b);
 

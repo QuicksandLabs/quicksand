@@ -9,7 +9,8 @@
 enum {
     MAX_DEPTH = 128, MAX_ARGS = 64, MAX_SLOTS = (MAX_STACK - FRAME_HEADER - FRAME_RESERVE) / SLOT_SIZE,
     MAX_FILES = 128, MAX_UNROLL = 1024,
-    MAX_SOURCE = 32 << 20, MAX_TOKENS = 2000000, MAX_INSTANCES = 262144
+    MAX_SOURCE = 32 << 20, MAX_TOKENS = 2000000, MAX_INSTANCES = 262144,
+    DEFAULT_PROOF_BUDGET = 10000, DEFAULT_WRITTEN_BUDGET = 10000000, MAX_PROOF_BUDGET = 1000000
 };
 
 typedef struct {
@@ -138,7 +139,9 @@ typedef struct {
 
 typedef struct LinkPair {
     Token *left, *right;
+    Record *peer;
     struct LinkPair *next;
+    NodeLayout *owned;
 } LinkPair;
 
 struct Record {
@@ -150,6 +153,7 @@ struct Record {
     uint32_t *inline_sizes;
     struct BorrowField *borrows;
     LinkPair *links;
+    struct PoolLayout *pool;
     unsigned borrow_count;
     Field *fields;
     int count, slots, height;
@@ -210,7 +214,7 @@ struct Function {
     Type result;
     unsigned outcomes, reason_mask;
     uint8_t reason_order[R_COUNT];
-    bool test, implicit, explicit_locals, transaction, cpu_regions, all_variants, single_thread, waitfree;
+    bool test, implicit, explicit_locals, transaction, cpu_regions, all_variants, single_thread, waitfree, lemma;
     uint8_t inlining, result_access, rest, keywords, placement;
     bool optimize_size, host_fp, addresses;
     struct SectionSlot *section;
@@ -241,7 +245,7 @@ typedef struct AtomicCell {
     Type type;
     unsigned offset;
     uint64_t initial;
-    bool used;
+    bool used, retained;
     unsigned model_slot;
     struct AtomicCell *next;
 } AtomicCell;
@@ -260,12 +264,13 @@ struct Module {
     AtomicCell *atomics, **atomic_names;
     size_t atomic_count;
     Digest fingerprint;
+    Hash *path_prefix;
     Tokens tokens;
     Function **names;
     size_t name_count, name_capacity;
     struct TypeRules *type_rules;
     Record *records;
-    Function *functions;
+    Function *functions, *lemmas;
     Scope *defaults;
     Import *imports;
     unsigned import_count;
@@ -308,7 +313,8 @@ typedef enum {
     TABLE_REPLACE, TABLE_COLLECT, TABLE_UPDATE, TABLE_COMBINE, TABLE_EQUAL,
     THREAD_AVAILABLE, THREAD_START, THREAD_JOIN, GROUP_ENTER, GROUP_ADD, GROUP_EXIT,
     SCHED_OPEN, SCHED_CLOSE, TASK_SPAWN, TASK_AWAIT, ATOMIC_ADDRESS, ATOMIC_OP,
-    OPEN_NODES, CLOSE_NODES, NODE_NEW, NODE_LOAD, NODE_STORE, NODE_LINK, NODE_FREE,
+    OPEN_NODES, CLOSE_NODES, NODE_NEW, NODE_LOAD, NODE_STORE, NODE_LINK, NODE_FREE, POOL_NEW, ARENA_RESET,
+    NODE_READ_VALUE, NODE_WRITE_VALUE,
     POINTER_ADDRESS, POINTER_OFFSET, POINTER_LOAD, POINTER_STORE,
     POINTER_VIEW, POINTER_GET, POINTER_SET, POINTER_EQUAL,
     PAR_FOR, PAR_STORE, PAR_UNIQUE, COV_MATCH, COV_SAMPLE, TRIAL, TIME_SLOT, UNIT_SCALE, BORROW_VIEW, OPEN_VIEW, VIEW_LIST, VIEW_AT,
@@ -327,6 +333,7 @@ typedef enum {
 #define PAYLOAD_USE (UINT64_C(1) << 61)
 #define LINK_USE (UINT64_C(1) << 60)
 #define LINK_GUARD (UINT64_C(1) << 59)
+#define LINK_HEAD (UINT64_C(1) << 58)
 
 enum { CHECK_START, CHECK_OPTION, CHECK_BODY, CHECK_END, CHECK_HOLD };
 enum { BOTH_PATHS, ONLY_JUMP, ONLY_NEXT };
@@ -364,6 +371,7 @@ struct Instruction {
     union {
         uint64_t divisor, spreads, variant_mask;
         char *text;
+        NodeLayout *node_layout;
         struct RangeFact *call_ranges;
         Obligation *obligation;
         struct LeanCondition *lean_condition;
@@ -533,7 +541,7 @@ struct Instance {
     unsigned caller_count, ordinal;
     Digest key;
     Reuse *reuse;
-    bool restored, reused_code, external_imports;
+    bool restored, reused_code, external_imports, no_calls;
     unsigned char *import_uses;
     struct LocalNotice *locals;
     ScalarLocals *scalar_locals;
@@ -630,6 +638,7 @@ typedef struct {
 typedef struct {
     Module *root, *modules;
     struct UnitSet *units;
+    struct PoolLayout *pool_types;
     Footprint footprint;
     Artifact artifact;
     RiscSize *risc;
@@ -640,7 +649,8 @@ typedef struct {
     struct Coverage *coverage;
     struct TrialOptions *trial_options;
     struct TrialSuite *trials;
-    Instance *instances, *main;
+    Instance *instances, *main, *lemmas;
+    struct InstanceChunk *instance_chunk;
     Dispatch *dispatches, *cpu_dispatches;
     struct CodeSections *sections;
     struct ForeignExport *exports;
@@ -656,7 +666,7 @@ typedef struct {
     int module_count, instance_count, analysis_depth, record_depth;
     bool has_models;
     bool testing, examples, notebook_tests, library, warnings_as_errors, explicit_target;
-    unsigned warnings, proof_budget, cpu, model;
+    unsigned warnings, proof_budget, written_budget, cpu, model;
     Architecture arch;
     unsigned jobs;
     bool timings, querying, no_cache, scalar_image, threaded, spawns, reads_input, numa_target, numa, placement;
@@ -707,15 +717,17 @@ static inline unsigned call_reasons(Instruction *op, Instance *callee) {
     return callee->reason_mask;
 }
 
+static inline bool target_group(Instruction *op) {
+    return op->op == GROUP_EXIT || op->op == SCHED_CLOSE || (op->op == TASK_AWAIT && op->group);
+}
+
 static inline size_t target_count(Instruction *op) {
-    if (op->op == GROUP_EXIT || op->op == SCHED_CLOSE || (op->op == TASK_AWAIT && op->group))
-        return op->group->count;
+    if (target_group(op)) return op->group->count;
     return op->dispatch ? op->dispatch->count : op->callee != NULL;
 }
 
 static inline Instance *target_at(Instruction *op, size_t j) {
-    if (op->op == GROUP_EXIT || op->op == SCHED_CLOSE || (op->op == TASK_AWAIT && op->group))
-        return op->group->entries[j];
+    if (target_group(op)) return op->group->entries[j];
     return op->dispatch ? op->dispatch->targets[j] : op->callee;
 }
 
@@ -763,6 +775,7 @@ Type vector_name(const char *name);
 Record *find_record(Module *module, Token *name);
 Record *find_variant(Module *module, Token *name, int *index);
 Record *new_record(Module *module, Token *name);
+Type pool_type(Program *program, Token *site, Record *node);
 Type tuple_type(Token *t, Field *fields, int count);
 int value_slots(Type type);
 size_t layout_size(Type type, bool alignment);

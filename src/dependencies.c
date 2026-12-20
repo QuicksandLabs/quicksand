@@ -33,12 +33,12 @@ static void follow(Worklist *work, Instance *caller, Instance *target, bool acti
     target->reachable |= live;
     target->retained |= caller->retained;
     target->used |= caller->used;
-    enqueue(work, target);
+    if (!target->no_calls) enqueue(work, target);
 }
 
 static void reachability(Program *p, Worklist *work) {
     for (Instance *i = p->instances; i; i = i->next)
-        if (i->reachable || i->retained || i->used) enqueue(work, i);
+        if (!i->no_calls && (i->reachable || i->retained || i->used)) enqueue(work, i);
     while (work->head != work->tail) {
         Instance *caller = pop(work);
         for (Resource *r = caller->resources; r; r = r->next)
@@ -188,6 +188,7 @@ void index_callers(Program *p) {
     for (int n = 0; n < p->instance_count; ++n) {
         Instance *i = p->ordered[n];
         i->ordinal = (unsigned)n;
+        if (i->no_calls) continue;
         for (Resource *r = i->resources; r; r = r->next) {
             if (!r->cleanup) continue;
             ++r->cleanup->caller_count;
@@ -207,6 +208,7 @@ void index_callers(Program *p) {
         i->caller_count = 0;
     }
     for (Instance *i = p->instances; i; i = i->next) {
+        if (i->no_calls) continue;
         for (Resource *r = i->resources; r; r = r->next)
             if (r->cleanup) add_caller(r->cleanup, i, NULL, r);
         for (Instruction *op = i->first; op; op = op->next)

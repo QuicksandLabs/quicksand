@@ -47,9 +47,12 @@ static void compile_source(Analysis *analysis, Session *session, const Request *
     if (placement && placement->type != JSON_BOOL) fatal("expected a boolean for numa");
     program->numa_target = placement && placement->number;
     select_target(program, target ? target->text : NULL);
-    program->proof_budget = 10000;
+    program->proof_budget = DEFAULT_PROOF_BUDGET;
+    program->written_budget = DEFAULT_WRITTEN_BUDGET;
     program->start_ns = nanos();
     program->querying = !q_same(request->method, "build");
+    program->proof_report = program->querying && !q_same(request->method, "check") &&
+                            !request->publish && !q_same(request->method, "textDocument/diagnostic");
     const Json *uncached = json_get(request->params, "noCache");
     if (uncached && uncached->type != JSON_BOOL) fatal("expected a boolean for noCache");
     program->no_cache = uncached && uncached->number;
@@ -68,8 +71,7 @@ static void compile_source(Analysis *analysis, Session *session, const Request *
     }
     catch_errors(outer);
     finish_pool(program);
-    if (program->querying && !q_same(request->method, "check") && !request->publish &&
-        !q_same(request->method, "textDocument/diagnostic")) {
+    if (program->proof_report) {
         analysis->index = query_index(analysis->valid ? program : NULL);
         if (analysis->valid && q_same(request->method, "query"))
             cover_join(program, analysis->index, cache_load(program, cache_key(program, "coverage")));

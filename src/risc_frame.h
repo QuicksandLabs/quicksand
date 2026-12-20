@@ -3,21 +3,28 @@
 
 #include "risc.h"
 
+enum { R_REAL_FRAME = 496, R_TEXT_FRAME = 304, R_SEARCH_FRAME = 48 };
+
 typedef struct {
     uint64_t bits;
     unsigned offset, uses;
-    uint8_t reg;
+    uint8_t reg, fp, real;
     bool constant, written, pair, addressed;
 } RSlot;
+
+typedef struct {
+    unsigned index;
+    bool fp;
+} RArgument;
 
 typedef struct RFunction {
     Instance *instance;
     Instruction *first;
     Label entry, success, leave;
     RSlot *slots;
-    unsigned *args;
+    RArgument *args;
     unsigned incoming, outgoing, saved, frame;
-    bool calls, decimal, handlers;
+    bool calls, decimal, shows_real, shows_text, shows_wide, searches, views, handlers, uses_real;
 } RFunction;
 
 typedef struct RFailure {
@@ -58,9 +65,27 @@ void r_comparison(Risc *e, RFunction *f, Instruction *op);
 void r_convert(Risc *e, RFunction *f, Instruction *op);
 void r_intrinsic(Risc *e, RFunction *f, Instruction *op);
 void r_integer(Risc *e, Instruction *op, RRegister a, RRegister b);
+void r_integer_root(Risc *e, Instruction *op, Type type, RRegister x, bool logarithm);
+void r_real_math(Risc *e, RFunction *f, Instruction *op, RRegister a, RRegister b);
+void r_real_comparison(Risc *e, RFunction *f, Instruction *op);
+void r_real_convert(Risc *e, RFunction *f, Instruction *op);
+void r_real_intrinsic(Risc *e, RFunction *f, Instruction *op, RRegister a, RRegister b);
+void r_real_scale(Risc *e, RFunction *f, Instruction *op);
+void r_place_reals(Risc *e, RFunction *f);
+bool r_direct_real(Risc *e, RFunction *f, Instruction *op);
+void r_copy_real(Risc *e, RFunction *f, int slot, unsigned dst, bool single);
 void r_power(Risc *e, RFunction *f, Instruction *op);
 void r_scale(Risc *e, RFunction *f, Instruction *op);
 void r_product(Risc *e);
+void r_real_output(Risc *e);
+void r_span_output(Risc *e, bool wide);
+void r_view(Risc *e, RFunction *f, Instruction *op);
+void r_search(Risc *e, RFunction *f, Instruction *op);
+void r_search_helper(Risc *e, unsigned width);
+void r_text_compare(Risc *e, RFunction *f, Instruction *op);
+void r_text_method(Risc *e, RFunction *f, Instruction *op);
+RRegister r_length(Risc *e, RFunction *f, int slot, RRegister scratch);
+void r_stride(Risc *e, RFunction *f, int slot, RRegister dst);
 void r_function(Risc *e, RFunction *f);
 void r_startup(Risc *e);
 void r_runtime(Risc *e);

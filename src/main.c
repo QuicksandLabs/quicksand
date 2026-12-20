@@ -46,6 +46,7 @@ static void usage(void) {
          "   qs build|check|test [member] [--root directory] [--affected --since REV]\n"
          "   qs check [file.q] [--patch[=file]|--interleave N]\n"
          "   qs prove [--status|--show|--assumptions] [NAME] [--file ENTRY]\n"
+         "   qs prove --find PATTERN [--file ENTRY]\n"
          "   qs lean [--export|--check|--conform|--vacuity|--assumptions] [NAME] [--file ENTRY]\n"
          "   qs verify [--compiler] FILE [--file ENTRY] [--evidence BUNDLE]\n"
          "   qs cache clean\n"
@@ -159,7 +160,6 @@ static int compile(Program *program, int argc, char **argv) {
     bool prove = equal(command, "prove");
     bool lean = program->lean_model = equal(command, "lean");
     const char *proof_mode = NULL, *selector = NULL;
-    program->proof_report = prove;
     bool fmt = equal(command, "fmt") || tangle;
     bool annotate = equal(command, "explicit");
     ExplicitOptions explicit_options = {0};
@@ -184,11 +184,13 @@ static int compile(Program *program, int argc, char **argv) {
     bool forms = false;
     bool check = equal(command, "check") || equal(command, "lint");
     program->querying = equal(command, "query");
+    program->proof_report = prove || program->querying;
     if (!fmt && !build && !verify && !annotate && !document && !testing &&
         !lower && !check && !program->querying && !equal(command, "run"))
         fatal("unknown command '%s', see qs --help", command);
     program->testing = testing;
-    program->proof_budget = 10000;
+    program->proof_budget = DEFAULT_PROOF_BUDGET;
+    program->written_budget = DEFAULT_WRITTEN_BUDGET;
     bool jobs_set = false, model_set = false;
     bool update = true;
     const char *mode = NULL, *sql = NULL, *patch = NULL, *review = NULL;
@@ -204,7 +206,12 @@ static int compile(Program *program, int argc, char **argv) {
             if (annotate && (work.affected || work.since)) fatal("explicit requires a single source selection");
             continue;
         }
-        if (prove && (equal(arg, "--show") || equal(arg, "--assumptions") || equal(arg, "--status"))) {
+        if (prove && equal(arg, "--find")) {
+            if (proof_mode || selector) fatal("expected one proof report mode");
+            if (++i == argc || !*argv[i] || !strncmp(argv[i], "--", 2)) fatal("expected a lemma search pattern");
+            proof_mode = arg;
+            selector = argv[i];
+        } else if (prove && (equal(arg, "--show") || equal(arg, "--assumptions") || equal(arg, "--status"))) {
             if (proof_mode) fatal("expected one proof report mode");
             proof_mode = arg;
         } else if (lean && (equal(arg, "--export") || equal(arg, "--check") ||
@@ -302,8 +309,8 @@ static int compile(Program *program, int argc, char **argv) {
             if (++i == argc || !*argv[i] || strspn(argv[i], "0123456789") != strlen(argv[i]))
                 fatal("expected an unsigned proof budget");
             unsigned long budget = strtoul(argv[i], NULL, 10);
-            if (budget > 1000000) fatal("proof budget exceeds 1000000 steps");
-            program->proof_budget = (unsigned)budget;
+            if (budget > MAX_PROOF_BUDGET) fatal("proof budget exceeds %u steps", MAX_PROOF_BUDGET);
+            program->proof_budget = program->written_budget = (unsigned)budget;
         } else if (equal(arg, "-Werror")) program->warnings_as_errors = true;
         else if (fmt && !tangle && equal(arg, "--check")) dry_run = true;
         else if (equal(arg, "--verified") || equal(arg, "--evidence"))

@@ -1,3 +1,4 @@
+import test_links
 import test_pointer_rights
 import test_pointers
 from test_native_cross import CrossCase, TARGETS
@@ -62,10 +63,16 @@ update(&row)
 print(row.g0.f0, row.g0.f1, row.g6.f38, row.g6.f39, *last(&row))
 """, "7 1 278 290 290\n")
 
-    def test_projected_alias_requires_owned_storage(self):
-        self.source('read(int *p) { return *p }\nxs = [1, 2]\nprint(read(&xs[0]))')
+    def reject_storage(self, program):
+        self.source(program)
         for target in TARGETS:
             with self.subTest(target=target):
                 result = self.command("build", "--target=" + target, status=1)
                 self.assertIn(target.encode(), result.stderr)
                 self.assertFalse((self.work / "main").exists())
+
+    def test_projected_alias_requires_owned_storage(self):
+        self.reject_storage('read(int *p) { return *p }\nxs = [1, 2]\nprint(read(&xs[0]))')
+
+    def test_linked_nodes_require_packed_storage(self):
+        self.reject_storage(test_links.NODE + 'a = new Node{1}\nprint(a->val)')

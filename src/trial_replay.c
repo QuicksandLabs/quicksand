@@ -64,6 +64,7 @@ static void identify(TrialSuite *suite) {
     hash_string(&h, compiler_identity(p, true));
     hash_string(&h, cover_detailed(p) ? p->coverage->suite : "unit");
     hash_bytes(&h, &p->proof_budget, sizeof(p->proof_budget));
+    hash_bytes(&h, &p->written_budget, sizeof(p->written_budget));
     for (Module *m = p->modules; m; m = m->next) {
         hash_string(&h, m->source.path);
         hash_bytes(&h, &m->fingerprint, sizeof(Digest));

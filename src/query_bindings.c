@@ -1,4 +1,5 @@
 #include "query_facts.h"
+#include "quartz.h"
 #include "generic.h"
 #include "type_labels.h"
 #include <stdlib.h>
@@ -104,6 +105,14 @@ static void field_entries(QFacts *facts, QFile *file, Record *r, const char *own
 }
 
 static void module_names(QFacts *facts, QFile *file) {
+    for (Function *f = file->module->lemmas; f; f = f->next) {
+        Name *binding = insert(facts, NULL, f->name, "lemma");
+        if (!binding) continue;
+        binding->symbol = format("%s::%s", file->path, f->name->text);
+        QLocation where = binding->where;
+        Q_ROW(&facts->index->tables[QT_REFS], q_text(f->name->text), q_null(), q_text("declaration"),
+              q_text("lemma"), q_text(binding->symbol), q_text(where.span), q_null(), q_null(), Q_AT(where));
+    }
     for (AtomicCell *cell = file->module->atomics; cell; cell = cell->next) {
         Name *binding = insert(facts, NULL, cell->name, "atomic");
         if (!binding) continue;
@@ -142,6 +151,11 @@ static void declared_uses(QFacts *facts, Module *module) {
     }
     for (Import *i = module->imports; i; i = i->next) {
         if (!i->module || i->qualified) continue;
+        Function *lemma = public_lemma(i->module, i->alias);
+        if (lemma) {
+            recorded_use(facts, i->alias, lemma->name, "lemma", "import");
+            continue;
+        }
         Function *f = resolve_public(i->module, i->alias);
         if (f) {
             QFunction *info = q_find_function(facts, f);

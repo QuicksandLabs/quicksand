@@ -220,19 +220,30 @@ static void bounds_of(Node *node, Source *source, unsigned *start, unsigned *end
             bounds_of(child, source, start, end, depth + 1);
 }
 
-const char *clause_text(Module *module, Node *node) {
+Tokens clause_tokens(Module *module, Node *node) {
     Tokens tokens = module->tokens;
     Source *source = &module->source;
     unsigned start = node->token->start, end = node->token->end;
     bounds_of(node, source, &start, &end, 0);
     size_t lo = token_index(tokens, start);
-    Buffer text = {0};
     unsigned open = 0;
-    for (size_t i = lo; i < tokens.count; ++i) {
+    size_t i = lo;
+    for (; i < tokens.count; ++i) {
         Token *t = tokens.data + i;
         if (t->kind == END || (!open && t->start >= end)) break;
         if (is(t, "(") || is(t, "[")) ++open;
         else if (open && (is(t, ")") || is(t, "]"))) --open;
+    }
+    if (i == tokens.count) return (Tokens){0};
+    return (Tokens){.data = tokens.data + lo, .count = i - lo + 1};
+}
+
+const char *clause_text(Module *module, Node *node) {
+    Tokens tokens = clause_tokens(module, node);
+    Source *source = &module->source;
+    Buffer text = {0};
+    for (size_t i = 0; i + 1 < tokens.count; ++i) {
+        Token *t = tokens.data + i;
         if (text.size + t->end - t->start + 1 > BUILD_FIELD_BYTES) return NULL;
         if (text.size) append(&text, " ", 1);
         append(&text, source->bytes + t->start, t->end - t->start);

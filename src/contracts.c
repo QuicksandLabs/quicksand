@@ -1,6 +1,7 @@
 #include "check.h"
 #include "proof.h"
 #include "lean.h"
+#include "quartz.h"
 
 static void prove(Check *s, Node *clause, Token *site) {
     Instance *owner = s->instance;
@@ -13,18 +14,24 @@ static void prove(Check *s, Node *clause, Token *site) {
     check.handler = NULL;
     check.handled = 0;
     check.proving = true;
-    check.proof_remaining = s->program->proof_budget;
+    check.proof_remaining = clause->kind == ASSERT && clause->b ? s->program->written_budget : s->program->proof_budget;
     Ref result = predicate(&check, clause->a);
     Obligation *goal = allocate(sizeof(Obligation));
     *goal = (Obligation){
         .clause = clause, .site = site, .first = scratch.first, .base = owner->slots, .limit = scratch.slots,
         .result = result.slot, .reason = s->contract, .budget = check.proof_remaining, .next = owner->proofs
     };
-    goal->constant = result.known && !scratch.reason_mask;
+    if (clause->kind == ASSERT && clause->b) {
+        goal->quartz = allocate(sizeof(QuartzClause));
+        goal->quartz->method = clause->b->token;
+        if (clause->b->kind == CALL) quartz_use(s, goal);
+    }
+    goal->constant = result.known && !scratch.reason_mask && !(goal->quartz && goal->quartz->derivation);
     if (goal->constant) goal->state = result.bits ? TRUE_CONSTANT : FALSE_GOAL;
     owner->proofs = goal;
     emit(s, site, PROOF_SITE, 0, 0, 0, 0)->obligation = goal;
-    for (Instruction *i = scratch.first; i; i = i->next) {
+    Instruction *reads = goal->quartz && goal->quartz->derivation ? goal->quartz->derivation->first : scratch.first;
+    for (Instruction *i = reads; i; i = i->next) {
         if (i->op == READ_BINDING && i->a < s->instance->slots)
             emit(s, i->token, READ_BINDING, 0, i->a, 0, i->imm);
     }

@@ -19,7 +19,7 @@ struct Syntax {
     Buffer tree;
     Token *deferred;
     size_t records_size;
-    bool complex, review;
+    bool complex, review, independent;
     struct Saved *saved;
 };
 
@@ -128,18 +128,38 @@ void begin_incremental(Program *p) {
 
 void hash_tokens(Hash *h, Token *start, Token *end) {
     _Static_assert(TAIL < 16 && MAX_SOURCE < (1 << 27), "token identity must fit in 32 bits");
+    unsigned char block[256];
+    size_t used = 0;
     for (Token *t = start; t < end; ++t) {
         uint32_t meta = ((uint32_t)t->length << 5) | (unsigned)t->kind |
                         (t != start && t->newline ? 16u : 0u);
-        hash_bytes(h, &meta, sizeof(meta));
-        hash_bytes(h, t->text, t->length);
+        size_t span = sizeof(meta) + t->length;
+        if (span > sizeof(block) - used) {
+            hash_bytes(h, block, used);
+            used = 0;
+            if (span > sizeof(block)) {
+                hash_bytes(h, &meta, sizeof(meta));
+                hash_bytes(h, t->text, t->length);
+                continue;
+            }
+        }
+        memcpy(block + used, &meta, sizeof(meta));
+        memcpy(block + used + sizeof(meta), t->text, t->length);
+        used += span;
     }
+    hash_bytes(h, block, used);
+}
+
+static Hash module_path(Module *m) {
+    if (m->path_prefix) return *m->path_prefix;
+    Hash h = hash_start();
+    hash_string(&h, m->source.path);
+    return h;
 }
 
 static void identify(Program *p, Function *f) {
     Syntax *syntax = f->syntax = allocate(sizeof(Syntax));
-    Hash h = hash_start();
-    hash_string(&h, f->module->source.path);
+    Hash h = module_path(f->module);
     hash_type_rules(&h, f->module);
     if (f->receiver) hash_string(&h, f->receiver->name->text);
     hash_bytes(&h, &f->implicit, sizeof(f->implicit));
@@ -306,7 +326,7 @@ static Node *decode_nodes(Reader *r, Function *f, int depth) {
 }
 
 static unsigned body_flags(Reader *r, Function *f, bool restore) {
-    unsigned flags = (unsigned)read_number(r, 15);
+    unsigned flags = (unsigned)read_number(r, 31);
     if (flags & 8) {
         Token *last = NULL;
         for (Token *t; (t = read_token(r, f)); last = t) {
@@ -368,6 +388,7 @@ bool restore_body(Program *p, Function *f, Token **at, Token *end) {
     unsigned flags = body_flags(&r, f, true);
     if (read_number(&r, APPLY - 1) != BLOCK || read_token(&r, f) != *at || r.invalid) return false;
     f->syntax->review = flags & 4;
+    f->syntax->independent = flags & 16;
     f->syntax->tree = saved->tree;
     if (p->querying || (flags & 2) || !saved->instances.size) {
         f->body = decode_body(f, *at);
@@ -385,6 +406,59 @@ bool restore_body(Program *p, Function *f, Token **at, Token *end) {
     return true;
 }
 
+static bool scalar_nodes(Function *f, Node *node, unsigned depth) {
+    if (depth > MAX_DEPTH) return false;
+    for (Node *n = node; n; n = n->next) {
+        if (n->bound || n->invariants || n->name || n->d) return false;
+        switch (n->kind) {
+        case LITERAL:
+            if (n->token->kind != NUMBER && n->token->kind != REAL && n->token->kind != CHARACTER &&
+                !is(n->token, "true") && !is(n->token, "false")) return false;
+            break;
+        case IDENT: {
+            int j = 0;
+            while (j < f->count && !is(n->token, f->params[j].name->text)) ++j;
+            if (j == f->count) return false;
+            break;
+        }
+        case IF:
+            if (n->mode) return false;
+            break;
+        case BLOCK: case RETURN: case UNARY: case BINARY: case CHAIN: case CONDITIONAL:
+            break;
+        case CAST:
+            if (!integer(n->type) && !floating(n->type)) return false;
+            break;
+        default:
+            return false;
+        }
+        if (n->a && !scalar_nodes(f, n->a, depth + 1)) return false;
+        if (n->b && !scalar_nodes(f, n->b, depth + 1)) return false;
+        if (n->c && !scalar_nodes(f, n->c, depth + 1)) return false;
+    }
+    return true;
+}
+
+static bool independent_signature(Function *f) {
+    if (f->receiver || f->scheme || f->constraint || f->test || f->implicit || f->contracts ||
+        f->targets || f->trial || f->transaction || f->addresses || f->parallel || f->result_names ||
+        f->cpu_regions || f->rest || f->keywords || is(f->name, "main")) return false;
+    if (f->result && f->result != VOID && !integer(f->result) && !floating(f->result) &&
+        unqualified(f->result) != BOOL) return false;
+    for (int j = 0; j < f->count; ++j) {
+        Param *p = &f->params[j];
+        if (p->shape || p->atomic || !p->name ||
+            (!integer(p->type) && !floating(p->type) && unqualified(p->type) != BOOL)) return false;
+    }
+    return true;
+}
+
+bool independent_body(Function *f) {
+    if (!independent_signature(f)) return false;
+    if (f->syntax && f->syntax->tree.size) return f->syntax->independent;
+    return f->body && scalar_nodes(f, f->body, 0);
+}
+
 static void save_body(Function *f) {
     Buffer b = {0};
     put_number(&b, f->explicit_locals);
@@ -398,7 +472,8 @@ static void save_body(Function *f) {
         }
     }
     if (encode_nodes(&b, f, f->body, 0)) {
-        b.data[0] |= (f->syntax->complex << 1) | (f->syntax->review << 2);
+        f->syntax->independent = independent_body(f);
+        b.data[0] |= (f->syntax->complex << 1) | (f->syntax->review << 2) | (f->syntax->independent << 4);
         f->syntax->tree = b;
     }
 }
@@ -787,6 +862,7 @@ static bool decode_ir(Incremental *inc, Instance *i, Reuse *saved, unsigned cpu)
                 if (type != BOOL && !integer(type) && !floating(type) && !string(type)) return false;
             }
         } else if (op->op == INVOKE) {
+            if (i->function->syntax->independent) return false;
             op->callee = callee(inc, &r, op->imm);
             if (!op->callee) return false;
             if (stable && (!op->callee->restored || !op->callee->reuse->stable_dependencies)) {
@@ -828,8 +904,10 @@ static bool decode_ir(Incremental *inc, Instance *i, Reuse *saved, unsigned cpu)
         if (!name || name->kind != NAME) return false;
         local_notice(i, name, read_number(&r, 1));
     }
+    Buffer registers = read_blob(&r);
     if (inc->querying && !query_restore_trace(i, &r, slots)) return false;
     if (!finished(&r)) return false;
+    Type declared = i->result;
     i->first = ops;
     i->last = ops + count - 1;
     i->slots = slots;
@@ -840,6 +918,11 @@ static bool decode_ir(Incremental *inc, Instance *i, Reuse *saved, unsigned cpu)
     i->text_access = access;
     i->arrays = arrays;
     i->format_bounds = formats;
+    if (!restore_leaf_layout(i, registers)) {
+        i->result = declared;
+        return false;
+    }
+    saved->restored_layout = registers.size != 0;
     saved->stable_dependencies = stable;
     i->restored = true;
     if (single_path) restore_paths(i);
@@ -848,7 +931,8 @@ static bool decode_ir(Incremental *inc, Instance *i, Reuse *saved, unsigned cpu)
 
 bool restore_checks(Program *p, Instance *i) {
     Incremental *inc = p->incremental;
-    if (!inc || !inc->simple || !eligible(i) || !same_digest(inc->previous, inc->scope)) return false;
+    if (!inc || !inc->simple || !eligible(i)) return false;
+    if (!same_digest(inc->previous, inc->scope) && !independent_body(i->function)) return false;
     Saved *entry = i->function->syntax->saved;
     if (!entry) return false;
     if (p->coverage) {
@@ -944,6 +1028,7 @@ void save_checks(Program *p, Instance *i) {
         if (!token_ref(&b, i->function, n->name)) return;
         put_number(&b, n->unchanged);
     }
+    save_leaf_layout(i, &b);
     if (p->querying && !query_save_trace(i, &b)) return;
     i->reuse = allocate(sizeof(Reuse));
     i->reuse->ir = b;
@@ -951,8 +1036,7 @@ void save_checks(Program *p, Instance *i) {
 
 static void instance_shape(Program *p, Instance *i) {
     Function *f = i->function;
-    Hash h = hash_start();
-    hash_string(&h, f->module->source.path);
+    Hash h = module_path(f->module);
     hash_string(&h, f->receiver ? f->receiver->name->text : "");
     hash_string(&h, f->name->text);
     hash_bytes(&h, &f->syntax->signature, sizeof(Digest));
@@ -1000,8 +1084,12 @@ static void instance_key(Program *p, Instance *i) {
     hash_bytes(&h, &p->examples, sizeof(p->examples));
     hash_bytes(&h, &p->library, sizeof(p->library));
     hash_bytes(&h, &p->proof_budget, sizeof(p->proof_budget));
+    hash_bytes(&h, &p->written_budget, sizeof(p->written_budget));
+    bool unlocated = i->function->syntax->independent && !i->lowered && !i->reason_mask &&
+                     !i->thread_entry && !i->function->depth_limit && !p->library && !p->testing;
     unsigned index = 0;
     for (Instruction *op = i->first; op; op = op->next, ++index) {
+        if (!op->native || op->reasons || op->inactive || op->target || op->callee) unlocated = false;
         if (op->op == TEXT_FORMAT) {
             uint64_t placement[] = {index, op->op, op->imm, op->scratch};
             hash_bytes(&h, placement, sizeof(placement));
@@ -1015,6 +1103,11 @@ static void instance_key(Program *p, Instance *i) {
             hash_bytes(&h, &index, sizeof(index));
             hash_bytes(&h, &op->op, sizeof(op->op));
             hash_field(&h, op->text, row_metadata(op));
+        }
+        if ((op->op == NODE_NEW || op->op == POOL_NEW) && op->node_layout) {
+            hash_bytes(&h, &index, sizeof(index));
+            hash_bytes(&h, &op->op, sizeof(op->op));
+            hash_field(&h, op->node_layout, node_layout_bytes(op->node_layout->count));
         }
         size_t count = target_count(op);
         if (!count && !op->discharged && !op->narrow) continue;
@@ -1059,12 +1152,19 @@ static void instance_key(Program *p, Instance *i) {
                 hash_bytes(&h, op->text, op->imm * (op->op == TEXT16 ? 2 : 1));
             if (op->op == TEXT_FORMAT) hash_bytes(&h, op->text, op->imm & TEXT_PARTS);
             if (op->op == ROW_NEW) hash_field(&h, op->text, row_metadata(op));
+            if ((op->op == NODE_NEW || op->op == POOL_NEW) && op->node_layout)
+                hash_field(&h, op->node_layout, node_layout_bytes(op->node_layout->count));
             for (size_t n = 0; n < target_count(op); ++n)
                 hash_bytes(&h, &shapes[target_at(op, n)->ordinal], sizeof(Digest));
         }
     }
     i->key = hash_end(&h);
     if (!i->reuse) return;
+    if (unlocated) {
+        if (!same_digest(i->key, i->reuse->machine_key)) i->reuse->code = (Buffer){0};
+        i->reuse->machine_key = i->key;
+        return;
+    }
     h = hash_start();
     hash_bytes(&h, &i->key, sizeof(Digest));
     hash_bytes(&h, &i->function->name->line, sizeof(unsigned));

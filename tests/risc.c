@@ -1,4 +1,5 @@
 #include "risc.h"
+#include "risc_float.h"
 #include "risc_decode.h"
 #include <assert.h>
 #include <elf.h>
@@ -85,7 +86,7 @@ static void neon(void) {
     r_neon(&e, RN_EXTRACT, 0, 3, 0);
     r_arm_clz(&e, RR_A0, RR_A1, false);
     r_arm_clz(&e, RR_A2, RR_A3, true);
-    r_neon(&e, RN_LOAD_SCALAR, 3, 1, 0);
+    r_float(&e, RF_D_FROM_X, 3, 1, 0, 0);
     r_neon(&e, RN_COUNT_BITS, 3, 1, 0);
     r_neon(&e, RN_SUM_LOWER, 3, 1, 0);
     r_neon(&e, RN_FIRST_BYTE, 3, 1, 0);
@@ -97,6 +98,48 @@ static void neon(void) {
         assert(risc_decode(ARCH_AARCH64, e.code.data, 0, e.code.size, at, &op, line, sizeof(line)));
         assert(!op.branch && !op.address && line[0]);
     }
+    release_all();
+}
+
+static void real_instructions_test(bool arm) {
+    static const uint32_t a64[] = {
+        0x9e670130, 0x9e66020b, 0x1e270130, 0x1e26020b, 0x1e624230,
+        0x1e22c230, 0x9e620130, 0x9e630130, 0x9e220130, 0x9e230130,
+        0x9e78020b, 0x9e79020b, 0x1e722a30, 0x1e723a30, 0x1e720a30,
+        0x1e721a30, 0x1e322a30, 0x1e323a30, 0x1e320a30, 0x1e321a30,
+        0x1f524e30, 0x1f124e30, 0x1e61c230, 0x1e21c230, 0x1e614230,
+        0x1e60c230, 0x1e654230, 0x1e644230, 0x1e722220, 0x1e604230,
+        0x1e204230, 0x1e214230, 0x1e20c230
+    };
+    static const uint32_t rv64[] = {
+        0xf2028053, 0xe20003d3, 0xf0028053, 0xe00003d3, 0x40108053,
+        0x42008053, 0xd2228053, 0xd2328053, 0xd0228053, 0xd0328053,
+        0xc22013d3, 0xc23013d3, 0x02208053, 0x0a208053, 0x12208053,
+        0x1a208053, 0x00208053, 0x08208053, 0x10208053, 0x18208053,
+        0x1a208043, 0x18208043, 0x5a008053, 0x58008053, 0x22109053,
+        0x2210a053, 0xc22023d3, 0xc22003d3, 0xa220a3d3, 0xa22093d3,
+        0xa22083d3, 0x22108053, 0x20108053, 0x20109053, 0x2010a053
+    };
+    Risc e = {.arm = arm};
+    Architecture arch = arm ? ARCH_AARCH64 : ARCH_RISCV64;
+    unsigned f = r_temporary_float(&e, 0);
+    unsigned source = r_physical(&e, RR_T0), target = r_physical(&e, RR_T2);
+    for (RFOperation op = 0; op < RF_COUNT; ++op) {
+        const RFForm *form = real_instructions + op;
+        const char *name = arm ? form->arm_name : form->rv_name;
+        if (!name) continue;
+        size_t n = strlen(form->operands);
+        bool to_integer = strchr("xw", form->operands[0]) != NULL;
+        unsigned d = op == RF_COMPARE ? 0 : to_integer ? target : f;
+        unsigned x = strchr("xw", form->operands[1]) ? source : to_integer && n == 2 ? f : f + 1;
+        r_float(&e, op, d, x, n >= 3 ? f + 2 : 0, n == 4 ? f + 3 : 0);
+        char line[128];
+        RInstruction decoded;
+        assert(risc_decode(arch, e.code.data, 0, e.code.size, e.code.size - 4, &decoded, line, sizeof(line)));
+        assert(!decoded.branch && !decoded.address && !strncmp(line, name, strlen(name)));
+    }
+    assert(e.code.size == (arm ? sizeof(a64) : sizeof(rv64)));
+    assert(!memcmp(e.code.data, arm ? a64 : rv64, e.code.size));
     release_all();
 }
 
@@ -169,6 +212,7 @@ int main(void) {
     neon();
     for (int arm = 0; arm < 2; ++arm) {
         instructions(arm);
+        real_instructions_test(arm);
         jumps(arm, 0);
         jumps(arm, 1024);
         jumps(arm, 262144);

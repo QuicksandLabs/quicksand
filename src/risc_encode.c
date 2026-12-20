@@ -1,4 +1,5 @@
 #include "risc.h"
+#include "risc_float.h"
 #include "numeric.h"
 
 void r_bind(Risc *e, Label *label) {
@@ -227,7 +228,7 @@ void r_neon(Risc *e, RNeon op, unsigned dst, unsigned x, unsigned y) {
         [RN_LOAD_BYTES] = 0x3cc10400, [RN_EQ_BYTES] = 0x6e208c00,
         [RN_SUM_BYTES] = 0x4e202800, [RN_ACCUMULATE] = 0x4e606800,
         [RN_SUM_WORDS] = 0x4eb1b800, [RN_EXTRACT] = 0x4e042c00,
-        [RN_LOAD_SCALAR] = 0x9e670000, [RN_COUNT_BITS] = 0x0e205800,
+        [RN_COUNT_BITS] = 0x0e205800,
         [RN_SUM_LOWER] = 0x0e31b800, [RN_FIRST_BYTE] = 0x0e013c00
     };
     if (!e->arm || (unsigned)op >= sizeof(codes) / sizeof(*codes) || (dst | x | y) >= 32 ||
@@ -244,6 +245,21 @@ void r_arm_clz(Risc *e, RRegister dst, RRegister src, bool reverse) {
         x = d;
     }
     r_word(e, 0xdac01000 | d | (x << 5));
+}
+
+void r_float_compare(Risc *e, Operator kind, RRegister dst, unsigned x, unsigned y) {
+    unsigned reg = r_physical(e, dst);
+    if (kind < EQ || kind > GE) fatal("invalid floating-point comparison");
+    if (e->arm) {
+        static const uint8_t conditions[] = {0, 1, 4, 9, 12, 10};
+        r_float(e, RF_COMPARE, 0, x, y, 0);
+        r_word(e, 0x9a9f07e0 | ((conditions[kind - EQ] ^ 1) << 12) | reg);
+    } else {
+        RFOperation op = kind <= NE ? RF_EQ : (kind == LT || kind == GT) ? RF_LT : RF_LE;
+        bool reverse = kind == GT || kind == GE;
+        r_float(e, op, reg, reverse ? y : x, reverse ? x : y, 0);
+        if (kind == NE) r_set(e, RC_EQ, dst, dst, RR_ZERO);
+    }
 }
 
 void r_msub(Risc *e, RRegister dst, RRegister x, RRegister y, RRegister z) {

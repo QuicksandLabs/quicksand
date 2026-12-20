@@ -1,4 +1,5 @@
 #include "check.h"
+#include "links.h"
 #include "coverage_requirements.h"
 #include "trial_check.h"
 #include "sim_actions.h"
@@ -290,6 +291,10 @@ static void assign_field(Check *s, Node *n) {
     if (assign_row_member(s, n)) return;
     Variable *var;
     Ref base = assignment_base(s, n->a->a, &var);
+    if (pool_layout(base.type)) {
+        pool_write(s, n, base);
+        return;
+    }
     if (write_member(s, n, var, base)) {
         if (s->program->has_invariants && n->a->a->kind == FIELD)
             check_mutation(s, n->token, var, n->a->a);
@@ -378,6 +383,7 @@ static void assignment(Check *s, Node *n) {
     }
     Variable *var = lookup(s, name, update);
     Type declared = concrete_type(s, name, n->type);
+    if (var && pool_layout(var->ref.type)) error(name, "a pool must keep its original storage");
     uint32_t shape = n->bound ? fixed_length(s, n->bound) : 0;
     if (shape && n->text_access == TEXT_GROW) error(name, "a fixed string cannot grow");
     if (n->row_layout && var) error(name, "a layout annotation requires a new binding");
@@ -391,6 +397,7 @@ static void assignment(Check *s, Node *n) {
         if (!n->mode && s->instance->function->explicit_locals)
             error(name, "implicit declaration of '%s', use let or mut throughout this function", name->text);
         if (!n->name && !n->row_layout && s->program->has_views && bind_view(s, n, declared)) return;
+        if (n->b->kind == CALL && n->b->a->kind == IDENT && bind_pool(s, n, declared)) return;
         if (!declared) declared = collection_hint(s, n);
         Ref v = shape ? fixed_value(s, n->b, declared, shape, n->row_layout) :
                 n->row_layout ? row_initializer(s, n->b, declared, n->row_layout) : value(s, n->b, declared);
@@ -626,6 +633,7 @@ static bool lower_statement(Check *s, Node *n) {
             branch_condition(s, t, IF_FALSE, n->a, other, n->preference);
         }
         Instruction *test = s->instance->last;
+        if (s->instance->pointers && s->instance->pointers->links) pool_branch(s, n->a, true);
         bool yes = checked_branch(s, n->a, n->b, true);
         jump(s, t, JUMP, 0, done);
         if (!cold_yes && !cold_no && !compound_condition(n->a) &&
@@ -641,6 +649,7 @@ static bool lower_statement(Check *s, Node *n) {
         }
         bind_label(s, other);
         if (cold_no) s->instance->last->token = t;
+        if (s->instance->pointers && s->instance->pointers->links) pool_branch(s, n->a, false);
         bool no = n->c && checked_branch(s, n->a, n->c, false);
         if (cold_no) jump(s, t, JUMP, 0, done);
         bind_label(s, done);
@@ -654,6 +663,7 @@ static bool lower_statement(Check *s, Node *n) {
         if (!s->loop) error(t, "'%s' outside a loop", t->text);
         for (Variable *v = s->vars; v && v != s->loop->scope; v = v->next) {
             if (linear(v->ref.type)) emit(s, t, END_BINDING, v->ref.slot, 0, 0, 0);
+            if (s->instance->pointers && s->instance->pointers->links) drop_pool(s, t, v);
         }
         if (n->kind == BREAK) {
             s->loop->breaks = true;

@@ -163,6 +163,7 @@ inductive Op where
   | compare (dst x y : Nat) (op : Comparison) (t : Shape)
   | ifCompare (x y : Nat) (op : Comparison) (t : Shape) (target : Nat)
   | branch (slot : Nat) (whenTrue : Bool) (target : Nat)
+  | premise (slot target : Nat)
   | ifTag (tag : Tag) (target : Nat)
   | ifReason (name : String) (target : Nat)
   | jump (target : Nat)
@@ -211,6 +212,7 @@ structure World where
   stdout : Bytes := #[]
   writes : Nat := 0
   faultLine : Nat := 0
+  unmet : Bool := false
   observations : List Observation := []
   deriving Inhabited
 
@@ -282,6 +284,8 @@ def step (io : IOModel) (call : Call) (i : Instruction) (before : Frame) : Progr
     .ok (if take then { s with pc := target } else s)
   | .branch x whenTrue target =>
     .ok (if (s.get x).test == whenTrue then { s with pc := target } else s)
+  | .premise x target =>
+    .ok (if (s.get x).test then s else { s with pc := target, world := { s.world with unmet := true } })
   | .ifTag tag target =>
     .ok (if s.pending.tag == tag then { s with pc := target } else s)
   | .ifReason name target =>
@@ -515,16 +519,27 @@ def observeConditions (p : Program) (sites : Nat)
     let execution := run p id args successfulWrites 65536
     if execution.result.isNone then return 3
     for event in execution.world.observations do
-      let result : Option Bool := match event with
-        | .check _ cause => some (cause.outcome.tag == Tag.ok)
+      let result : Option UInt8 := match event with
+        | .check _ cause => some (if cause.outcome.tag == Tag.ok then 1 else 2)
         | .clause _ ghost vars original =>
           let trial := invoke p successfulWrites 65536 ghost vars original {}
-          trial.result.map (· == Outcome.ok (truth true))
-      let some holds := result | return 3
+          trial.result.map fun out =>
+            if trial.world.unmet then 4 else if out == Outcome.ok (truth true) then 1 else 2
+      let some outcome := result | return 3
       let some previous := seen[event.site]? | return 2
-      seen := seen.setIfInBounds event.site (previous ||| (if holds then 1 else 2))
+      seen := seen.setIfInBounds event.site (previous ||| outcome)
   let stdout ← IO.getStdout
-  stdout.write ⟨utf8 "Quicksand observations 1\n" ++ seen⟩
+  stdout.write ⟨utf8 "Quicksand observations 2\n" ++ seen⟩
   return 0
+
+theorem linearCut {a b r s x y : Int} (left : a ≤ r) (right : b ≤ s) (p q k : Int)
+    (hp : 0 ≤ p) (hq : 0 ≤ q) (hk : 0 < k)
+    (factor : p * a + q * b = k * x) (cut : p * r + q * s < k * (y + 1)) : x ≤ y := by
+  have lo := Int.mul_le_mul_of_nonneg_left left hp
+  have hi := Int.mul_le_mul_of_nonneg_left right hq
+  by_cases h : x ≤ y
+  · exact h
+  have larger := Int.mul_le_mul_of_nonneg_left (show y + 1 ≤ x by omega) (show 0 ≤ k by omega)
+  omega
 
 end Quicksand

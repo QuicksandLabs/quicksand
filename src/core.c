@@ -52,6 +52,7 @@ void *allocate(size_t size) {
         p->size = count;
         p->next = atomic_load_explicit(&pages, memory_order_relaxed);
         while (!atomic_compare_exchange_weak(&pages, &p->next, p)) {}
+        if (size == count) return p->payload;
         current = p;
     }
     void *result = (unsigned char *)current->payload + current->used;

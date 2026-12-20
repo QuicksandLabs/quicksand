@@ -1,10 +1,11 @@
 #define _GNU_SOURCE
 #include "pipeline.h"
+#include "incremental.h"
 #include <limits.h>
+#include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
 #include <string.h>
-#include <threads.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -13,16 +14,17 @@ typedef struct {
     atomic_uint node;
     unsigned end;
     Pool *pool;
-    thrd_t thread;
+    pthread_t thread;
 } Worker;
 
 struct Pool {
-    mtx_t lock;
-    cnd_t ready, done;
+    pthread_mutex_t lock;
+    pthread_cond_t ready, done;
     Worker *workers;
-    unsigned generation, threads, running;
+    unsigned generation, threads, running, inferred;
     bool closing;
     Program *program;
+    Instance **items;
     Task task;
     IndexTask indexed;
     unsigned batch;
@@ -50,7 +52,7 @@ static bool execute(Pool *pool, unsigned index, Failure *failure) {
         return false;
     }
     if (pool->indexed) pool->indexed(pool->program, index);
-    else pool->task(pool->program, pool->program->ordered[index]);
+    else pool->task(pool->program, pool->items[index]);
     catch_errors(saved);
     return true;
 }
@@ -65,13 +67,13 @@ static void drain(Pool *pool, Worker *queue, Failure *failure) {
         for (unsigned n = start; n < end; ++n) {
             if (n >= atomic_load_explicit(&pool->failed, memory_order_relaxed)) return;
             if (execute(pool, n, failure)) continue;
-            mtx_lock(&pool->lock);
+            pthread_mutex_lock(&pool->lock);
             if (n < atomic_load_explicit(&pool->failed, memory_order_relaxed)) {
                 atomic_store_explicit(&pool->failed, n, memory_order_relaxed);
                 pool->location = failure->location;
                 memcpy(pool->message, failure->message, strlen(failure->message) + 1);
             }
-            mtx_unlock(&pool->lock);
+            pthread_mutex_unlock(&pool->lock);
             return;
         }
     }
@@ -96,22 +98,22 @@ static void consume(Worker *self) {
     }
 }
 
-static int worker(void *arg) {
+static void *worker(void *arg) {
     Worker *self = arg;
     Pool *pool = self->pool;
     unsigned generation = 0;
-    mtx_lock(&pool->lock);
+    pthread_mutex_lock(&pool->lock);
     for (;;) {
-        while (!pool->closing && pool->generation == generation) cnd_wait(&pool->ready, &pool->lock);
+        while (!pool->closing && pool->generation == generation) pthread_cond_wait(&pool->ready, &pool->lock);
         if (pool->closing) break;
         generation = pool->generation;
-        mtx_unlock(&pool->lock);
+        pthread_mutex_unlock(&pool->lock);
         consume(self);
-        mtx_lock(&pool->lock);
-        if (!--pool->running) cnd_signal(&pool->done);
+        pthread_mutex_lock(&pool->lock);
+        if (!--pool->running) pthread_cond_signal(&pool->done);
     }
-    mtx_unlock(&pool->lock);
-    return 0;
+    pthread_mutex_unlock(&pool->lock);
+    return NULL;
 }
 
 static Pool *start(Program *p, unsigned tasks) {
@@ -122,14 +124,14 @@ static Pool *start(Program *p, unsigned tasks) {
     uintptr_t raw = (uintptr_t)allocate(count * sizeof(Worker) + mask);
     pool->workers = (Worker *)((raw + mask) & ~mask);
     atomic_init(&pool->failed, tasks);
-    if (mtx_init(&pool->lock, mtx_plain) != thrd_success) return NULL;
-    if (cnd_init(&pool->ready) != thrd_success) {
-        mtx_destroy(&pool->lock);
+    if (pthread_mutex_init(&pool->lock, NULL)) return NULL;
+    if (pthread_cond_init(&pool->ready, NULL)) {
+        pthread_mutex_destroy(&pool->lock);
         return NULL;
     }
-    if (cnd_init(&pool->done) != thrd_success) {
-        cnd_destroy(&pool->ready);
-        mtx_destroy(&pool->lock);
+    if (pthread_cond_init(&pool->done, NULL)) {
+        pthread_cond_destroy(&pool->ready);
+        pthread_mutex_destroy(&pool->lock);
         return NULL;
     }
     for (unsigned i = 0; i < count; ++i) {
@@ -138,26 +140,27 @@ static Pool *start(Program *p, unsigned tasks) {
         atomic_init(&w->next, 0);
         w->pool = pool;
         if (!i) continue;
-        if (thrd_create(&w->thread, worker, w) != thrd_success) break;
+        if (pthread_create(&w->thread, NULL, worker, w)) break;
         ++pool->threads;
     }
     return pool;
 }
 
-static void distribute(Program *p, unsigned count, Task task, IndexTask indexed, unsigned capacity) {
+static void distribute(Program *p, unsigned count, Task task, Instance **items, IndexTask indexed, unsigned capacity) {
     if (!p->pool && p->jobs > 1 && capacity > 1) p->pool = start(p, capacity);
     Pool *pool = p->pool;
     if (!pool || capacity < 2) {
         if (indexed) {
             for (unsigned j = 0; j < count; ++j) indexed(p, j);
         } else {
-            for (unsigned j = 0; j < count; ++j) task(p, p->ordered[j]);
+            for (unsigned j = 0; j < count; ++j) task(p, items[j]);
         }
         return;
     }
-    mtx_lock(&pool->lock);
+    pthread_mutex_lock(&pool->lock);
     atomic_store_explicit(&pool->failed, count, memory_order_relaxed);
     pool->task = task;
+    pool->items = items;
     pool->indexed = indexed;
     pool->running = pool->threads;
     unsigned total = pool->threads + 1;
@@ -171,12 +174,12 @@ static void distribute(Program *p, unsigned count, Task task, IndexTask indexed,
         w->end = first;
     }
     ++pool->generation;
-    cnd_broadcast(&pool->ready);
-    mtx_unlock(&pool->lock);
+    pthread_cond_broadcast(&pool->ready);
+    pthread_mutex_unlock(&pool->lock);
     consume(pool->workers);
-    mtx_lock(&pool->lock);
-    while (pool->running) cnd_wait(&pool->done, &pool->lock);
-    mtx_unlock(&pool->lock);
+    pthread_mutex_lock(&pool->lock);
+    while (pool->running) pthread_cond_wait(&pool->done, &pool->lock);
+    pthread_mutex_unlock(&pool->lock);
     if (atomic_load_explicit(&pool->failed, memory_order_relaxed) < count)
         error(pool->location.source ? &pool->location : NULL, "%s", pool->message);
 }
@@ -188,31 +191,37 @@ void parallel(Program *p, Task task) {
         for (Instance *i = p->instances; i; i = i->next) p->ordered[n++] = i;
     }
     unsigned count = (unsigned)p->instance_count;
-    distribute(p, count, task, NULL, count < 32 ? 1 : count);
+    distribute(p, count, task, p->ordered, NULL, count < 32 ? 1 : count);
+}
+
+void parallel_inference(Program *p, Instance **items, unsigned count, Task task) {
+    distribute(p, count, task, items, NULL, count);
+    if (p->pool && p->pool->threads) p->pool->inferred += count;
 }
 
 void parallel_indices(Program *p, unsigned count, IndexTask task) {
-    distribute(p, count, NULL, task, count < 32 ? 1 : count);
+    distribute(p, count, NULL, NULL, task, count < 32 ? 1 : count);
 }
 
 void parallel_files(Program *p, unsigned count, unsigned capacity, IndexTask task) {
     if (capacity > count) capacity = count;
     bool temporary = !p->pool && capacity < p->jobs;
-    distribute(p, count, NULL, task, capacity);
+    distribute(p, count, NULL, NULL, task, capacity);
     if (temporary) finish_pool(p);
 }
 
 void finish_pool(Program *p) {
     Pool *pool = p->pool;
     if (!pool) return;
-    mtx_lock(&pool->lock);
+    pthread_mutex_lock(&pool->lock);
     pool->closing = true;
-    cnd_broadcast(&pool->ready);
-    mtx_unlock(&pool->lock);
-    for (unsigned i = 1; i <= pool->threads; ++i) thrd_join(pool->workers[i].thread, NULL);
-    cnd_destroy(&pool->done);
-    cnd_destroy(&pool->ready);
-    mtx_destroy(&pool->lock);
+    pthread_cond_broadcast(&pool->ready);
+    pthread_mutex_unlock(&pool->lock);
+    for (unsigned i = 1; i <= pool->threads; ++i)
+        if (pthread_join(pool->workers[i].thread, NULL)) fatal("cannot join compiler worker");
+    pthread_cond_destroy(&pool->done);
+    pthread_cond_destroy(&pool->ready);
+    pthread_mutex_destroy(&pool->lock);
     p->pool = NULL;
 }
 
@@ -222,14 +231,17 @@ void report_times(Program *p) {
         fprintf(stderr, "cache hit   modules %d   total %.3f ms\n", p->module_count, 1e-6 * (nanos() - p->start_ns));
         return;
     }
-    fprintf(stderr, "cache %s   reused syntax %u   checked %u   encoded %u\n",
-            p->cache ? "miss" : "off", p->parsed_hits, p->checked_hits, p->encoded_hits);
+    unsigned layouts = 0;
+    for (Instance *i = p->instances; i; i = i->next)
+        if (i->reuse && i->reuse->restored_layout) ++layouts;
+    fprintf(stderr, "cache %s   reused syntax %u   checked %u   encoded %u   register layouts %u\n",
+            p->cache ? "miss" : "off", p->parsed_hits, p->checked_hits, p->encoded_hits, layouts);
     double ms = 1e-6;
     fprintf(stderr, "parse %.3f ms   analyze %.3f ms   encode/link %.3f ms   total %.3f ms\n",
             ms * p->parsing_ns, ms * p->analysis_ns, ms * p->encoding_ns, ms * (nanos() - p->start_ns));
-    fprintf(stderr, "modules %d   instances %d   workers %u   reserved %zu KiB\n",
+    fprintf(stderr, "modules %d   instances %d   workers %u   reserved %zu KiB   parallel inference %u\n",
             p->module_count, p->instance_count, p->pool ? p->pool->threads + 1 : 1,
-            (memory_reserved() + 1023) / 1024);
+            (memory_reserved() + 1023) / 1024, p->pool ? p->pool->inferred : 0);
     for (Instance *i = p->instances; i; i = i->next) {
         Token *t = i->function->name;
         fprintf(stderr, "%s:%u %s   infer %.3f ms   check %.3f ms   encode %.3f ms\n",

@@ -1,0 +1,194 @@
+import itertools
+import random
+
+import test_utf16
+from test_native_cross import CrossCase, TARGETS
+from test_search import encoded
+from test_utf16 import literal, units
+
+
+def bytes_literal(data):
+    return '"' + "".join(f"\\x{x:02x}" for x in data) + '"'
+
+
+def report(text, pattern, wide=False):
+    position = text.find(pattern)
+    counted = text.count(pattern) if pattern or not wide else len(units(text)) + 1
+    if wide and position != -1:
+        position = len(units(text[:position]))
+    x, y = (units(text), units(pattern)) if wide else (text, pattern)
+    row = [position, counted, pattern in text, pattern not in text, text.startswith(pattern),
+           text.endswith(pattern), x == y, x != y, x < y, x > y, x <= y, x >= y]
+    return " ".join(str(v).lower() for v in row) + "\n"
+
+
+def checker(kind):
+    return f"""
+check({kind} x, {kind} y) {{
+    print(x.index(y) ?? -1, x.count(y), y in x, y not in x, x.startswith(y), x.endswith(y),
+          x == y, x != y, x < y, x > y, x <= y, x >= y)
+}}
+"""
+
+
+class CrossText(CrossCase):
+    test_literal_and_dynamic_length_and_units = test_utf16.Utf16Tests.test_literal_and_dynamic_length_and_units
+
+    def test_noncontiguous_search_and_relations(self):
+        rng = random.Random(3428121)
+        source = [checker("str")]
+        expected = []
+        for i in range(95):
+            alphabet = "ab\0z"[:1 + i % 4]
+            text = "".join(rng.choices(alphabet, k=rng.randint(0, 240)))
+            start = rng.randint(0, len(text))
+            pattern = text[start:start + rng.randint(0, 100)]
+            if i % 3 == 1:
+                pattern = "".join(rng.choices(alphabet, k=rng.randint(0, 75)))
+            elif i % 3 == 2:
+                pattern = text
+            x = encoded(text, rng.choice([-9, -2, -1, 1, 2, 3]))
+            y = encoded(pattern, rng.choice([-4, -2, -1, 1, 2, 5]))
+            source.append(f"check({x}, {y})")
+            expected.append(report(text, pattern))
+        self.output("\n".join(source), "".join(expected))
+
+    def test_search_unaligned_surrogates_and_code_units(self):
+        rng = random.Random(94772)
+        source = [checker("utf16")]
+        expected = []
+        for i in range(72):
+            alphabet = "ab\0Āλ🧪\ufffe😀"[:1 + i % 8]
+            text = "".join(rng.choices(alphabet, k=rng.randint(0, 140)))
+            start = rng.randint(0, len(text))
+            pattern = text[start:start + rng.randint(0, 70)]
+            if i % 3 == 1:
+                pattern = "".join(rng.choices(alphabet, k=rng.randint(0, 75)))
+            elif i % 3 == 2:
+                pattern = text
+            source.append(f"check({literal(text)}, {literal(pattern)})")
+            expected.append(report(text, pattern, True))
+        self.output("\n".join(source), "".join(expected))
+
+    def test_long_periodic_inputs_and_nonoverlap(self):
+        cases = [
+            ("a" * 220000, "a" * 4096 + "b"),
+            ("a" * 220000, "a" * 4096),
+            ("ab" * 130000, "ba" * 5000),
+            ("ab" * 60000 + "ac", "ab" * 10000 + "ac"),
+            ("a" * 200000 + "x", "x"),
+            ("aaaaa", "aa"), ("", ""), ("", "a"), ("a", ""),
+        ]
+        source = [checker("str")]
+        for x, y in cases:
+            source.append(f'check("{x}", "{y}")')
+        self.source("\n".join(source))
+        expected = "".join(report(x, y) for x, y in cases)
+        for target in TARGETS:
+            with self.subTest(target=target):
+                image, _ = self.build(target)
+                self.assertEqual(image, self.build(target, "--no-cache")[0])
+                self.expect(target, expected.encode())
+
+    def test_only_one_byte_search_helper(self):
+        self.source(checker("str") + 'check("abab", "ab")')
+        for target in TARGETS:
+            with self.subTest(target=target):
+                _, listing = self.build(target, "--asm")
+                self.assertEqual(listing.count(b"\nrt_search8:\n"), 1)
+                self.assertNotIn(b"rt_search16:", listing)
+                self.assertIn(b"rt_search8", self.command("lower", "--target=" + target).stdout)
+
+    def test_stride_literal_and_dynamic_bounds(self):
+        source = ["""
+report(str text) {
+    print(text.len(), text, text.count("a"), 'a' in text, 'a' not in text)
+    if text.len() > 0 { print(text[0], text[-1]) }
+    checksum = 0
+    for c in text { checksum += c }
+    print(checksum)
+}
+"""]
+        expected = []
+        text = "this is a small example 001"
+        edges = [None, -100, -3, -1, 0, 8, 50]
+        rng = random.Random(5529)
+        cases = list(itertools.product(edges, edges, [-6, -1, 1, 3, 1000]))
+        for start, end, step in rng.sample(cases, 110):
+            item = text[start:end:step][::-2]
+            left = "" if start is None else str(start)
+            right = "" if end is None else str(end)
+            source.append(f'report("{text}"[{left}:{right}:{step}][::-2])')
+            expected.append(f"{len(item)} {item} {item.count('a')} {'a' in item} {'a' not in item}\n".lower())
+            if item:
+                expected.append(f"{ord(item[0])} {ord(item[-1])}\n")
+            expected.append(f"{sum(item.encode())}\n")
+        self.output("\n".join(source), "".join(expected))
+
+    def test_stride_failures_keep_handlers_and_line_numbers(self):
+        self.output("""
+show(str text, int x, int y, int step) {
+    match text[x:y:step] { ok(v) => print(v) panic(e) => print(e) }
+}
+show("abcdef", 0, 4, 2)
+show("abcdef", 1, 100, 2)
+show("abcdef", -1, 0, 1)
+show("abcdef", -1, -1, -1)
+show("abcdef", 1, -2, 1)
+show("abcdef", 0, 1, 0)
+""", "ac\nbdf\nOutOfBounds\nInvalidStride\nOutOfBounds\nInvalidStride\n")
+        self.source('fail(str text) { panic(text[::-1]) }\nfail("edoc")')
+        for target in TARGETS:
+            with self.subTest(target=target):
+                self.build(target)
+                self.expect(target, b"", 1, b"panic at line 1: code\n")
+
+    def test_utf8_validation_boundaries_and_slice_provenance(self):
+        source = ["""
+validate(str s) {
+    match ascii(s) { ok(x) => print(x.len()) err(e) => print(e) }
+    match utf8(s) { ok(x) => print(x.len()) err(e) => print(e) }
+}
+"""]
+        expected = []
+        cases = [bytes([x]) for x in range(256)]
+        for raw in ["λ".encode(), "🧪".encode(), bytes.fromhex("ed9fbf"), bytes.fromhex("f48fbfbf")]:
+            cases.extend(raw[:k] for k in range(len(raw) + 1))
+        cases.extend(bytes.fromhex(raw) for raw in [
+            "e08080", "c080", "eda080", "f4908080", "f5808080", "808080", "efbfbe", "f0908080",
+        ])
+        for data in cases:
+            source.append(f"validate({bytes_literal(data)})")
+            for encoding in ["ascii", "utf-8"]:
+                try:
+                    data.decode(encoding)
+                    expected.append(str(len(data)))
+                except UnicodeDecodeError:
+                    expected.append("InvalidEncoding")
+        self.output("\n".join(source), "\n".join(expected) + "\n")
+        self.output(r"""
+s = "a.\xf0.\x9f.\x98.\x80.b"
+v = utf8(s[::2])
+print(v, v[1:-1], v.len())
+match v[2:] { err(e) => print(e) }
+match v[:4] { err(e) => print(e) }
+""", "a😀b 😀 6\nInvalidEncoding\nInvalidEncoding\n")
+
+    def test_utf16_slice_boundaries_and_chunked_output(self):
+        text = "a" * 252 + "🧪λ🐝㍍\0" + "🥝aλ日" * 900 + "z"
+        self.output("""
+show(utf16 s) {
+    print(s, s[:], s.len())
+    match s[253:] { err(e) => print(e) }
+    match s[:253] { err(e) => print(e) }
+    print(s[252:254], s[-1])
+}
+""" + f"show({literal(text)})", f"{text} {text} {len(units(text))}\nInvalidEncoding\nInvalidEncoding\n🧪 122\n")
+
+    def test_stripping_and_chunked_views(self):
+        cases = ["", "\t\r\n \v\f", "\t a\nb", "foo\n", " \t" + "a\0b" * 1000 + "\t \n"]
+        source = ['show(str x) { print(x.strip(), x.lstrip(), x.rstrip(), sep="|") }']
+        for text in cases:
+            data = ".".join(text[::-1]).encode()
+            source.append(f"show({bytes_literal(data)}[::-2])")
+        self.output("\n".join(source), "".join(f"{t.strip()}|{t.lstrip()}|{t.rstrip()}\n" for t in cases))

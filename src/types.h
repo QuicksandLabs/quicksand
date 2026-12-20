@@ -115,6 +115,15 @@ enum {
 enum { SUM, MINIMUM, MAXIMUM };
 enum { MAX_SPLIT = 16 };
 enum { MAX_VECTOR_LANES = 16 };
+
+typedef struct {
+    uint16_t count;
+    uint16_t fields[];
+} NodeLayout;
+
+static inline size_t node_layout_bytes(unsigned count) {
+    return sizeof(NodeLayout) + count * sizeof(uint16_t);
+}
 enum { WIDE_SUM_BYTES = 128, WIDE_FIND_BYTES = 64, WIDE_COMPARE_BYTES = 32, WIDE_VALIDATE_BYTES = 64 };
 enum { SCOPE_FUEL, SCOPE_ARENA, SCOPE_POOL, SCOPE_AUTHORITY, SCOPE_NODE, SCOPE_INTERLEAVE, SCOPE_SCHEDULER };
 enum { NUMA_LOCAL, NUMA_INTERLEAVE, NUMA_BIND, NUMA_NODES = 1024 };

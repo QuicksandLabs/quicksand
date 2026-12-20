@@ -17,7 +17,7 @@ typedef enum {
 typedef enum {
     RN_DUP_BYTES, RN_ZERO_WORDS, RN_LOAD_BYTES, RN_EQ_BYTES,
     RN_SUM_BYTES, RN_ACCUMULATE, RN_SUM_WORDS, RN_EXTRACT,
-    RN_LOAD_SCALAR, RN_COUNT_BITS, RN_SUM_LOWER, RN_FIRST_BYTE
+    RN_COUNT_BITS, RN_SUM_LOWER, RN_FIRST_BYTE
 } RNeon;
 
 enum { R_LSR = CONTAINS + 1, R_SMULH, R_UMULH, R_SDIV, R_UDIV, R_SREM, R_UREM };
@@ -38,12 +38,14 @@ typedef struct {
 typedef struct Risc {
     Program *program;
     Buffer code, data, patches;
-    Label writer, exit, decimal, failed, product;
+    Label writer, span_writer, wide_writer, exit, decimal, real, failed, product;
+    Label search[2];
     Label *landing;
     struct RFunction *functions;
     struct RFailure *failures;
     size_t startup_end, helper_start;
-    bool arm, aligned, writes, prints, guard, recover, powers, scales;
+    bool arm, aligned, writes, prints, prints_real, guard, recover, powers, scales, strided;
+    bool searches[2], prints_wide;
 } Risc;
 
 static inline void r_word(Risc *e, uint32_t word) {

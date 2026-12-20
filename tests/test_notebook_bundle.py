@@ -21,6 +21,19 @@ class NotebookBundles(NotebookCase):
         self.assertTrue(json.loads(self.bundle.read_text())["target"]["numa"])
         self.assertIn(result.stdout, self.render())
 
+    def test_written_proof_limits_are_replayed(self):
+        for flags, written in [((), 10000000), (("--proof-budget", "10000"), 10000)]:
+            with self.subTest(flags=flags):
+                result = self.capture(*flags)
+                data = json.loads(self.bundle.read_text())
+                self.assertEqual(data["proof_budget"], 10000)
+                self.assertEqual(data["written_budget"], written)
+                self.assertIn(result.stdout, self.render())
+                data["written_budget"] = 500
+                self.bundle.write_text(json.dumps(data, separators=(",", ":")))
+                self.assertIn(b"Stale output omitted", self.render())
+                self.bundle.unlink()
+
     def test_bundle_records_complete_fresh_output_and_target(self):
         result = self.capture("--target=v1")
         data = json.loads(self.bundle.read_text())

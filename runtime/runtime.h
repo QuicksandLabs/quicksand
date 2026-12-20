@@ -477,6 +477,13 @@ int rt_project_address(State *s, Value *dst, Value *base, Value *index, unsigned
 void rt_nodes_open(State *s, Value *anchor);
 void rt_nodes_close(State *s, Value *anchor);
 int rt_node_new(State *s, Value *dst, Value *anchor, Value *unused, unsigned bytes);
+int rt_pool_new(State *s, Value *dst, Value *owner, Value *unused, unsigned bytes);
+int rt_node_new_owned(State *s, Value *dst, Value *anchor, const NodeLayout *layout, unsigned bytes);
+int rt_pool_new_owned(State *s, Value *dst, Value *owner, const NodeLayout *layout, unsigned bytes);
+void rt_node_free_owned(State *s, Value *unused, Value *address);
+void rt_node_read(State *s, Value *dst, Value *address, Value *unused, unsigned offset);
+void rt_node_write(State *s, Value *unused, Value *address, Value *src, unsigned offset);
+void rt_arena_reset(State *s, Value *unused, Value *owner);
 void rt_node_free(State *s, Value *unused, Value *address);
 int rt_project_get(State *s, Value *dst, Value *address, Value *ignored, unsigned offset);
 int rt_project_set(State *s, Value *address, Value *src, Value *ignored, unsigned offset);

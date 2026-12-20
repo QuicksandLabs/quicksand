@@ -280,7 +280,7 @@ static bool compiler_stamp(Digest *result) {
 const char *compiler_identity(Program *p, bool remember) {
     if (p->compiler_identity) return p->compiler_identity;
     Digest value;
-    if (p->cache && !p->proof_report) {
+    if (p->cache && (!p->proof_report || p->querying)) {
         Buffer stored = cache_load(p, p->cache->compiler);
         if (stored.size == sizeof(value)) {
             memcpy(&value, stored.data, sizeof(value));
@@ -346,6 +346,7 @@ void cache_open(Program *p, const char *path, const char *kind) {
     hash_bytes(&hash, &p->model, sizeof(p->model));
     hash_bytes(&hash, &p->numa_target, sizeof(p->numa_target));
     hash_bytes(&hash, &p->proof_budget, sizeof(p->proof_budget));
+    hash_bytes(&hash, &p->written_budget, sizeof(p->written_budget));
     cache->project = hash_end(&hash);
     cache->server = server_connect(cache->directory);
     p->cache = cache;

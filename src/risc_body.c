@@ -1,4 +1,5 @@
 #include "risc_frame.h"
+#include "risc_float.h"
 #include "native_ops.h"
 #include "listing.h"
 
@@ -33,14 +34,19 @@ static void output(Risc *e, RFunction *f, Instruction *op) {
         if (unsigned_type(type)) r_move(e, RR_A1, RR_ZERO);
         else r_set(e, RC_LT, RR_A1, a, RR_ZERO);
         r_call(e, &e->decimal);
+    } else if (floating(type)) {
+        r_move(e, RR_A0, a);
+        r_load(e, RR_A1, unqualified(type) == F32);
+        r_call(e, &e->real);
     } else {
-        if (byte_string(type)) {
+        if (string(type)) {
             r_move(e, RR_A1, a);
             r_move(e, RR_A2, r_read(e, f, op->a, 1, RR_T1));
         } else if (unqualified(type) == BOOL) print_bool(e, a);
         else r_unsupported(e, op->token, "printing this type");
         r_load(e, RR_A0, 1);
-        r_call(e, &e->writer);
+        if (wide_string(type)) r_call(e, &e->wide_writer);
+        else r_call(e, e->strided && byte_string(type) ? &e->span_writer : &e->writer);
     }
     r_branch(e, RC_NE, RR_A0, RR_ZERO, r_failure(e, op->token, E_WRITE));
     if (f->handlers) r_success(e);
@@ -48,19 +54,20 @@ static void output(Risc *e, RFunction *f, Instruction *op) {
 
 static void count_blocks(Risc *e, Label *done) {
     Label *tail = r_label(), *loop = r_label();
+    unsigned byte = r_temporary_float(e, 0), text = r_temporary_float(e, 1), sum = r_temporary_float(e, 2);
     r_load(e, RR_T5, 16);
     r_branch(e, RC_BELOW, RR_T1, RR_T5, tail);
-    r_neon(e, RN_DUP_BYTES, 0, r_physical(e, RR_T3), 0);
-    r_neon(e, RN_ZERO_WORDS, 2, 0, 0);
+    r_neon(e, RN_DUP_BYTES, byte, r_physical(e, RR_T3), 0);
+    r_neon(e, RN_ZERO_WORDS, sum, 0, 0);
     r_bind(e, loop);
-    r_neon(e, RN_LOAD_BYTES, 1, r_physical(e, RR_T0), 0);
+    r_neon(e, RN_LOAD_BYTES, text, r_physical(e, RR_T0), 0);
     r_step(e, RR_T1, RR_T1, -16);
-    r_neon(e, RN_EQ_BYTES, 1, 1, 0);
-    r_neon(e, RN_SUM_BYTES, 1, 1, 0);
-    r_neon(e, RN_ACCUMULATE, 2, 1, 0);
+    r_neon(e, RN_EQ_BYTES, text, text, byte);
+    r_neon(e, RN_SUM_BYTES, text, text, 0);
+    r_neon(e, RN_ACCUMULATE, sum, text, 0);
     r_branch(e, RC_AT_LEAST, RR_T1, RR_T5, loop);
-    r_neon(e, RN_SUM_WORDS, 2, 2, 0);
-    r_neon(e, RN_EXTRACT, r_physical(e, RR_T2), 2, 0);
+    r_neon(e, RN_SUM_WORDS, sum, sum, 0);
+    r_neon(e, RN_EXTRACT, r_physical(e, RR_T2), sum, 0);
     r_binary(e, SUB, RR_T2, RR_ZERO, RR_T2);
     r_branch(e, RC_EQ, RR_T1, RR_ZERO, done);
     r_bind(e, tail);
@@ -70,20 +77,41 @@ static void count_byte(Risc *e, RFunction *f, Instruction *op) {
     if (op->b || !byte_string(instruction_type(op->imm))) r_unsupported(e, op->token, "this count");
     Label *loop = r_label(), *done = r_label();
     r_move(e, RR_T0, r_read(e, f, op->a, 0, RR_T0));
-    r_move(e, RR_T1, r_read(e, f, op->a, 1, RR_T1));
+    r_move(e, RR_T1, r_length(e, f, op->a, RR_T1));
     r_load(e, RR_T2, 0);
     r_branch(e, RC_EQ, RR_T1, RR_ZERO, done);
     r_load(e, RR_T3, (op->imm >> 8) & 255);
-    if (e->arm && !op->inactive && f->instance->reachable && !op->narrow) count_blocks(e, done);
+    if (e->strided) r_stride(e, f, op->a, RR_T5);
+    if (e->arm && !op->inactive && f->instance->reachable && !op->narrow) {
+        if (e->strided) {
+            r_step(e, RR_T4, RR_T5, -1);
+            r_branch(e, RC_NE, RR_T4, RR_ZERO, loop);
+        }
+        count_blocks(e, done);
+        if (e->strided) r_load(e, RR_T5, 1);
+    }
     r_bind(e, loop);
     r_memory(e, true, 1, RR_T4, RR_T0, 0);
-    r_step(e, RR_T0, RR_T0, 1);
+    if (e->strided) r_binary(e, ADD, RR_T0, RR_T0, RR_T5);
+    else r_step(e, RR_T0, RR_T0, 1);
     r_step(e, RR_T1, RR_T1, -1);
     r_set(e, RC_EQ, RR_T4, RR_T4, RR_T3);
     r_binary(e, ADD, RR_T2, RR_T2, RR_T4);
     r_branch(e, RC_NE, RR_T1, RR_ZERO, loop);
     r_bind(e, done);
     r_write(e, f, op->dst, 0, RR_T2);
+}
+
+static void advance(Risc *e, RFunction *f, Instruction *op, RRegister dst, RRegister p, unsigned width) {
+    unsigned delta = op->cursor_bytes ? op->cursor_bytes : width;
+    if (e->strided && width == 1) {
+        r_stride(e, f, op->a, RR_T1);
+        if (delta != 1) {
+            r_load(e, RR_T3, delta);
+            r_binary(e, MUL, RR_T1, RR_T1, RR_T3);
+        }
+        r_binary(e, ADD, dst, p, RR_T1);
+    } else r_step(e, dst, p, (int)delta);
 }
 
 static void cursor(Risc *e, RFunction *f, Instruction *op) {
@@ -98,20 +126,29 @@ static void cursor(Risc *e, RFunction *f, Instruction *op) {
         break;
     case ITER_END: {
         RRegister data = r_read(e, f, op->a, 0, RR_T0);
-        RRegister len = r_read(e, f, op->a, 1, RR_T1);
+        RRegister len = r_length(e, f, op->a, RR_T1);
         if (width == 2) {
             r_shift(e, LEFT, RR_T1, len, 1);
+            len = RR_T1;
+        } else if (e->strided) {
+            r_stride(e, f, op->a, RR_T3);
+            r_binary(e, MUL, RR_T1, len, RR_T3);
             len = RR_T1;
         }
         r_binary(e, ADD, dst, data, len);
         break;
     }
     case ITER_NEXT:
-        r_step(e, dst, r_read(e, f, op->b, 0, RR_T0), (int)(op->cursor_bytes ? op->cursor_bytes : width));
+        advance(e, f, op, dst, r_read(e, f, op->b, 0, RR_T0), width);
         break;
-    case ITER_LOAD:
-        r_memory(e, true, width, dst, r_read(e, f, op->b, 0, RR_T0), op->cursor_bytes);
+    case ITER_LOAD: {
+        RRegister p = r_read(e, f, op->b, 0, RR_T0);
+        if (e->strided && width == 1 && op->cursor_bytes) {
+            advance(e, f, op, RR_T0, p, width);
+            r_memory(e, true, width, dst, RR_T0, 0);
+        } else r_memory(e, true, width, dst, p, op->cursor_bytes);
         break;
+    }
     default: fatal("invalid cursor operation");
     }
     r_write(e, f, op->dst, 0, dst);
@@ -123,7 +160,7 @@ static void index_text(Risc *e, RFunction *f, Instruction *op) {
     unsigned width = (unsigned)text_width(type);
     RRegister index = r_read(e, f, op->b, 0, RR_T0);
     if ((op->imm & RELATIVE) || (op->reasons & (1u << P_INDEX))) {
-        RRegister len = r_read(e, f, op->a, 1, RR_T1);
+        RRegister len = r_length(e, f, op->a, RR_T1);
         if (op->imm & RELATIVE) {
             r_binary(e, ADD, RR_T0, index, len);
             index = RR_T0;
@@ -135,6 +172,10 @@ static void index_text(Risc *e, RFunction *f, Instruction *op) {
     RRegister data = r_read(e, f, op->a, 0, RR_T1);
     if (width == 2) {
         r_shift(e, LEFT, RR_T0, index, 1);
+        index = RR_T0;
+    } else if (e->strided) {
+        r_stride(e, f, op->a, RR_T3);
+        r_binary(e, MUL, RR_T0, index, RR_T3);
         index = RR_T0;
     }
     r_binary(e, ADD, RR_T3, data, index);
@@ -175,6 +216,7 @@ static bool next_label(Instruction *op) {
 
 static void instruction(Risc *e, RFunction *f, Instruction *op) {
     e->landing = op->target ? op->target : &f->leave;
+    if (!f->calls && op->dst && f->slots[op->dst].fp && r_direct_real(e, f, op)) return;
     switch (op->op) {
     case LABEL:
         if (op->target->alignment) {
@@ -206,9 +248,14 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
         }
         break;
     case LENGTH:
-        r_write(e, f, op->dst, 0, r_read(e, f, op->a, 1, RR_T0));
+        r_write(e, f, op->dst, 0, r_length(e, f, op->a, RR_T0));
         break;
-    case COUNT: count_byte(e, f, op); break;
+    case VIEW: r_view(e, f, op); break;
+    case COUNT: case FIND: case SUBSTRING:
+        if (op->op == COUNT && !op->b) count_byte(e, f, op);
+        else r_search(e, f, op);
+        break;
+    case STRING_OP: r_text_method(e, f, op); break;
     case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT: cursor(e, f, op); break;
     case GET: case CHECK_INDEX: index_text(e, f, op); break;
     case POINTER_ADDRESS: case POINTER_OFFSET: case POINTER_LOAD: case POINTER_STORE:
@@ -219,7 +266,10 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
     case CONVERT: r_convert(e, f, op); break;
     case INTRINSIC: r_intrinsic(e, f, op); break;
     case POWER_MOD: r_power(e, f, op); break;
-    case UNIT_SCALE: r_scale(e, f, op); break;
+    case UNIT_SCALE:
+        if (floating(op->imm & 255)) r_real_scale(e, f, op);
+        else r_scale(e, f, op);
+        break;
     case INVOKE: r_invoke(e, f, op); break;
     case FINISH: r_result(e, f, op); break;
     case FAIL:

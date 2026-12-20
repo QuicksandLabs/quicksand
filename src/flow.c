@@ -107,9 +107,14 @@ static void validate(Instance *fn, Instruction *i) {
     } else if (i->op == OPEN_NODES || i->op == CLOSE_NODES) {
         if (!i->dst || i->a || i->b) fatal("invalid linked node owner");
         results = 2;
-    } else if (i->op == NODE_NEW) {
+    } else if (i->op == NODE_NEW || i->op == POOL_NEW) {
         if (!i->dst || !i->a || !i->imm || i->imm > MAX_HEAP) fatal("invalid linked node allocation");
-        args = 2;
+        args = i->op == POOL_NEW ? 1 : 2;
+    } else if (i->op == ARENA_RESET) {
+        if (i->dst || !i->a || i->b) fatal("invalid arena reset");
+    } else if (i->op == NODE_READ_VALUE || i->op == NODE_WRITE_VALUE) {
+        if (!i->a || (i->op == NODE_READ_VALUE) != !!i->dst || (i->op == NODE_WRITE_VALUE) != !!i->b ||
+            i->imm > UINT16_MAX) fatal("invalid managed node field");
     } else if (i->op == NODE_LOAD || i->op == NODE_STORE || i->op == NODE_LINK || i->op == NODE_FREE) {
         if (!i->a || (i->op == NODE_LOAD) != !!i->dst || (i->op == NODE_STORE && !i->b))
             fatal("invalid linked node access");
@@ -146,11 +151,18 @@ static void validate(Instance *fn, Instruction *i) {
         error(i->token, "internal error, invalid frame range in '%s'", fn->function->name->text);
 }
 
-static Graph graph(Instance *fn) {
+typedef struct {
+    Instruction *code[16];
+    Block blocks[4];
+} GraphScratch;
+
+static Graph graph(Instance *fn, GraphScratch *scratch) {
     Graph g = {0};
     int length = 0;
     for (Instruction *i = fn->first; i; i = i->next) ++length;
-    g.code = allocate(sizeof(Instruction *) * length);
+    if (scratch && (size_t)length <= sizeof(scratch->code) / sizeof(*scratch->code))
+        g.code = scratch->code;
+    else g.code = allocate(sizeof(Instruction *) * length);
     int pc = 0;
     for (Instruction *i = fn->first; i; i = i->next) {
         validate(fn, i);
@@ -160,7 +172,10 @@ static Graph graph(Instance *fn) {
         if (i->op == LABEL) i->target->block = g.count - 1;
         g.code[pc++] = i;
     }
-    g.blocks = allocate(sizeof(Block) * g.count);
+    if (scratch && (size_t)g.count <= sizeof(scratch->blocks) / sizeof(*scratch->blocks)) {
+        g.blocks = scratch->blocks;
+        memset(g.blocks, 0, sizeof(Block) * g.count);
+    } else g.blocks = allocate(sizeof(Block) * g.count);
     pc = 0;
     for (int j = 0; j < g.count; ++j) {
         Block *b = &g.blocks[j];
@@ -251,7 +266,8 @@ static void pin_transfer(Graph *g, Instance *body, int pc, Pins *state) {
 }
 
 unsigned lower_pins(Instance *body) {
-    Graph g = graph(body);
+    GraphScratch scratch;
+    Graph g = graph(body, &scratch);
     int *end = pin_extents(&g, body);
     Pins *states = allocate((size_t)g.count * sizeof(Pins));
     int *queue = allocate((size_t)g.count * sizeof(int));
@@ -322,7 +338,8 @@ static void mark_paths(Graph *g, bool decisions) {
 }
 
 void restore_paths(Instance *fn) {
-    Graph g = graph(fn);
+    GraphScratch scratch;
+    Graph g = graph(fn, &scratch);
     mark_paths(&g, true);
 }
 
@@ -492,7 +509,8 @@ static void ownership(Graph *g) {
         Instruction *i = g->code[pc];
         if (i->op == WRITE_BINDING && i->a && i->a != i->dst)
             enqueue(&w, pc + 1, i->dst, i->a, i->token);
-        if (i->op == MOVE_BINDING) enqueue(&w, pc + 1, i->dst, i->dst, i->token);
+        if (i->op == MOVE_BINDING && i->imm != LINK_HEAD)
+            enqueue(&w, pc + 1, i->dst, i->dst, i->token);
     }
     size_t steps = 0;
     while (w.queue) {
@@ -512,6 +530,10 @@ static void ownership(Graph *g) {
                 error(i->token, "this pointer may refer to a freed node, prove the pointers distinct before free");
             if (i->op == READ_BINDING && a == b && a == i->a && i->imm == LINK_GUARD)
                 error(i->token, "a node cursor may have changed, repeat the pointer comparison");
+            if (i->op == READ_BINDING && a == b && a == i->a && i->imm == LINK_HEAD)
+                error(i->token, "a pool owner field may refer to a freed node, write it before reading or returning");
+            if (i->op == MOVE_BINDING && i->imm == LINK_HEAD && a == b && a == i->a)
+                enqueue(&w, pc + 1, i->dst, i->dst, i->token);
             if (i->op == READ_BINDING && a == b && a == i->a)
                 error(i->token, "use of moved value '%s', reinitialize it or use copy before modifying an alias",
                       i->token->text);
@@ -730,6 +752,7 @@ static bool managed_type(Type type) {
 static bool managed(Instruction *op) {
     switch (op->op) {
     case COPY: return managed_type(op->imm);
+    case NODE_READ_VALUE: return true;
     case GET: return sequence(element(instruction_type(op->imm)));
     case POP: case REMOVE: case REDUCE: return sequence(element(instruction_type(op->imm)));
     case TASK_AWAIT: case THREAD_JOIN: case INVOKE: return owned_type(transfer_type(op->callee));
@@ -1034,9 +1057,10 @@ void check_flow(Instance *fn) {
     if (fn->scalar_locals) lower_scalar_fields(fn);
     bool local_text = expand_copies(fn);
     if (fn->pointers && fn->pointers->child_groups) project_lifetimes(fn);
-    Graph g = graph(fn);
-    if (g.row_addresses) check_row_addresses(&g);
     Record *tracked = is_constructor(fn->function) ? record(fn->result) : output_fields(fn);
+    GraphScratch scratch;
+    Graph g = graph(fn, tracked || fn->resources ? NULL : &scratch);
+    if (g.row_addresses) check_row_addresses(&g);
     if (tracked) initialized_fields(&g, fn, tracked);
     if (local_text) text_storage(fn, &g);
     bool decisions = false, labels = false;

@@ -1,4 +1,5 @@
 #include "risc_frame.h"
+#include "risc_float.h"
 #include "native_ops.h"
 #include "unit.h"
 
@@ -32,7 +33,7 @@ static bool plain_group(Type type) {
 static bool basic(Type type) {
     type = unit_storage(type);
     if (pointer_type(type)) return !(type & INDEX_POINTER) && plain_group(pointee(type));
-    return integer(type) || unqualified(type) == BOOL || string(type);
+    return scalar_word(type) || string(type);
 }
 
 static void signature(Risc *e, Instance *i) {
@@ -50,16 +51,28 @@ static void signature(Risc *e, Instance *i) {
     f->first = native_order(native_body(i));
     f->slots = allocate((size_t)native_body(i)->slots * sizeof(*f->slots));
     f->args = allocate((size_t)fn->count * sizeof(*f->args));
-    unsigned words = 0;
+    unsigned gp = 0, fp = 0, stack = 0;
     for (int j = 0; j < fn->count; ++j) {
         if (!basic(i->args[j])) r_unsupported(e, fn->params[j].name, "this argument type");
-        bool pair = string(i->args[j]);
-        f->slots[j + 1] = (RSlot){.written = true, .pair = pair};
-        if (e->arm && words == 7 && pair) ++words;
-        f->args[j] = words;
-        words += 1 + pair;
+        Type type = unit_storage(i->args[j]);
+        bool pair = string(type);
+        f->slots[j + 1] = (RSlot){.written = true, .pair = pair, .real = floating(type) ? unqualified(type) : 0};
+        if (floating(type)) f->uses_real = true;
+        if (floating(type) && fp < 8) f->args[j] = (RArgument){fp++, true};
+        else if (floating(type) && e->arm) f->args[j].index = 8 + stack++;
+        else {
+            if (e->arm && gp == 7 && pair) ++gp;
+            if (gp < 8) {
+                f->args[j].index = gp;
+                gp += 1 + pair;
+                if (gp > 8) ++stack;
+            } else {
+                f->args[j].index = 8 + stack;
+                stack += 1 + pair;
+            }
+        }
     }
-    f->incoming = words > 8 ? words - 8 : 0;
+    f->incoming = stack;
 }
 
 static void note(RFunction *f, int slot) {
@@ -97,6 +110,15 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         note(f, op->a);
         return;
     case TEXT: case TEXT16: pair = true; break;
+    case VIEW: {
+        Type type = instruction_type(op->imm);
+        if (!string(type)) r_unsupported(e, op->token, "this sequence view");
+        if (!wide_string(type) && unqualified(type) != UTF8) f->views = true;
+        pair = true;
+        note(f, op->b + 1);
+        note(f, op->b + 2);
+        break;
+    }
     case POINTER_ADDRESS: {
         if (!plain_group(op->imm)) r_unsupported(e, op->token, "this pointer target");
         int count = value_slots(op->imm);
@@ -117,20 +139,39 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         if (!basic(op->imm)) r_unsupported(e, op->token, "copying this value");
         pair = string(op->imm);
         break;
+    case COUNT: case FIND: case SUBSTRING: {
+        Type type = instruction_type(op->imm);
+        if (op->op != SUBSTRING && !string(type)) r_unsupported(e, op->token, "this sequence search");
+        if (op->op == COUNT && !op->b) break;
+        bool wide = op->op == SUBSTRING ? (op->imm & WIDE_TEXT) != 0 : wide_string(type);
+        f->calls = f->searches = e->searches[wide] = true;
+        break;
+    }
+    case STRING_OP: {
+        unsigned method = op->imm & 255;
+        if (!string(op->imm >> 8) || ((method < STRIP || method > ENDS) && method != VALIDATE))
+            r_unsupported(e, op->token, "this string method");
+        pair = method != STARTS && method != ENDS;
+        break;
+    }
     case CONSTANT: case CONVERT: case MATH: case COMPARE: case INTRINSIC:
-    case LENGTH: case GET: case CHECK_INDEX: case COUNT: case ITER_BEGIN: case ITER_END:
+    case LENGTH: case GET: case CHECK_INDEX: case ITER_BEGIN: case ITER_END:
     case ITER_LOAD: case ITER_NEXT: break;
     case POWER_MOD:
         f->calls = e->powers = true;
         break;
     case UNIT_SCALE:
+        if (floating(op->imm & 255)) break;
         if (!integer(op->imm & 255)) r_unsupported(e, op->token, "this unit conversion");
         e->scales = f->calls = e->powers = true;
         break;
     case PRINT:
-        if (!basic(op->imm) || wide_string(op->imm)) r_unsupported(e, op->token, "printing this value");
+        if (!basic(op->imm)) r_unsupported(e, op->token, "printing this value");
         e->writes = f->calls = true;
         if (integer(op->imm)) e->prints = f->decimal = true;
+        if (floating(op->imm)) e->prints_real = f->shows_real = true;
+        if (byte_string(op->imm)) f->shows_text = true;
+        if (wide_string(op->imm)) e->prints_wide = f->shows_wide = true;
         break;
     case INVOKE: {
         RFunction *callee = r_callee(e, op->callee);
@@ -149,6 +190,16 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
     note(f, op->c);
     if (op->dst) {
         RSlot *slot = f->slots + op->dst;
+        if (!f->calls) {
+            Type type = UNKNOWN;
+            if (op->op == MATH || op->op == UNIT_SCALE) type = unqualified(op->imm & 255);
+            if (op->op == INTRINSIC && (op->imm >> 8) != INTEGER_SQRT) type = unqualified(op->imm & 255);
+            if (op->op == COPY) type = unqualified(unit_storage(op->imm));
+            if (op->op == CONVERT) type = unqualified(op->imm >> 8);
+            if (!slot->written) slot->real = floating(type) ? type : 0;
+            else if (slot->real != type) slot->real = 0;
+            if (slot->real) f->uses_real = true;
+        }
         slot->constant = !slot->written && !slot->addressed && op->op == CONSTANT;
         if (slot->constant) slot->bits = op->imm;
         slot->pair |= pair;
@@ -159,20 +210,33 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
 
 static void assign(Risc *e, RFunction *f) {
     for (Instruction *op = f->first; op; op = op->next) observe(e, f, op);
+    if (f->views && !e->strided) {
+        for (Instruction *op = f->first; op; op = op->next) {
+            if (op->op != VIEW) continue;
+            RSlot step = f->slots[op->b + 2];
+            if (!step.constant || step.bits != 1) {
+                e->strided = true;
+                break;
+            }
+        }
+    }
     int n = native_body(f->instance)->slots;
     unsigned next = 0, limit = f->calls ? 10 : 8;
     if (!f->calls) {
         for (int j = 0; j < f->instance->arguments; ++j) {
+            if (f->args[j].fp || f->args[j].index >= 8) continue;
             RSlot *slot = f->slots + j + 1;
-            next = f->args[j] + 1 + slot->pair;
-            if (next <= 8 && !slot->addressed) slot->reg = (uint8_t)(RR_A0 + f->args[j] + 1);
+            next = f->args[j].index + 1 + slot->pair;
+            if (next <= 8 && !slot->addressed) slot->reg = (uint8_t)(RR_A0 + f->args[j].index + 1);
         }
+        if (f->uses_real) r_place_reals(e, f);
     }
     while (next < limit) {
         RSlot *best = NULL;
         for (int j = 1; j < n; ++j) {
             RSlot *slot = f->slots + j;
-            if (!slot->uses || slot->reg || slot->constant || slot->addressed || next + slot->pair >= limit) continue;
+            if (!slot->uses || slot->reg || slot->fp || slot->constant || slot->addressed ||
+                next + slot->pair >= limit) continue;
             if (!best || slot->uses > best->uses) best = slot;
         }
         if (!best) break;
@@ -183,7 +247,7 @@ static void assign(Risc *e, RFunction *f) {
     unsigned words = f->outgoing + f->saved + f->calls;
     for (int j = 1; j < n; ++j) {
         RSlot *slot = f->slots + j;
-        if (slot->reg || slot->constant || (!slot->uses && !slot->written)) continue;
+        if (slot->reg || slot->fp || slot->constant || (!slot->uses && !slot->written)) continue;
         slot->offset = words * 8;
         words += 1 + slot->pair;
     }
@@ -197,6 +261,13 @@ typedef struct {
     size_t child;
 } Walk;
 
+static unsigned helper_stack(Risc *e, RFunction *f) {
+    if (f->shows_real) return R_REAL_FRAME;
+    if ((e->strided && f->shows_text) || f->shows_wide) return R_TEXT_FRAME;
+    if (f->searches) return R_SEARCH_FRAME;
+    return f->decimal ? 32 : 0;
+}
+
 static void peaks(Risc *e) {
     Program *p = e->program;
     Walk *stack = allocate((size_t)p->instance_count * sizeof(*stack));
@@ -204,7 +275,7 @@ static void peaks(Risc *e) {
     for (Instance *i = p->instances; i; i = i->next) {
         if (!i->retained || seen[i->ordinal]) continue;
         RFunction *f = r_callee(e, i);
-        stack[0] = (Walk){f, f->first, f->decimal ? 32 : 0};
+        stack[0] = (Walk){f, f->first, helper_stack(e, f)};
         seen[i->ordinal] = 1;
         int depth = 1;
         while (depth) {
@@ -223,7 +294,7 @@ static void peaks(Risc *e) {
                 unsigned index = op->callee->ordinal;
                 if (!seen[index]) {
                     RFunction *next = r_callee(e, op->callee);
-                    stack[depth++] = (Walk){next, next->first, next->decimal ? 32 : 0};
+                    stack[depth++] = (Walk){next, next->first, helper_stack(e, next)};
                     seen[index] = 1;
                     continue;
                 }
@@ -257,7 +328,8 @@ RRegister r_read(Risc *e, RFunction *f, int slot, unsigned part, RRegister scrat
     RSlot in = f->slots[slot];
     if (!in.written || part > in.pair) fatal("invalid native source");
     if (in.reg) return r_reg(in, part);
-    if (in.constant) {
+    if (in.fp) r_from_float(e, scratch, in.fp - 1, in.real == F32);
+    else if (in.constant) {
         if (!in.bits) return RR_ZERO;
         r_load(e, scratch, in.bits);
     } else r_memory(e, true, 8, scratch, RR_SP, in.offset + 8 * part);
@@ -268,7 +340,8 @@ void r_write(Risc *e, RFunction *f, int slot, unsigned part, RRegister source) {
     if (!slot) fatal("missing native destination");
     RSlot out = f->slots[slot];
     if (out.constant || !out.written || part > out.pair) fatal("invalid native destination");
-    if (out.reg) r_move(e, r_reg(out, part), source);
+    if (out.fp) r_to_float(e, out.fp - 1, source, out.real == F32);
+    else if (out.reg) r_move(e, r_reg(out, part), source);
     else r_memory(e, false, 8, source, RR_SP, out.offset + 8 * part);
 }
 
@@ -291,13 +364,26 @@ void r_prologue(Risc *e, RFunction *f) {
     } else if (f->frame) r_step(e, RR_SP, RR_SP, -(int)f->frame);
     preserve(e, f, false);
     for (int j = 0; j < f->instance->arguments; ++j) {
+        bool single = unqualified(unit_storage(f->instance->args[j])) == F32;
+        if (f->args[j].fp) {
+            if (f->slots[j + 1].fp) continue;
+            r_from_float(e, RR_T0, r_argument_float(e, f->args[j].index), single);
+            r_write(e, f, j + 1, 0, RR_T0);
+            continue;
+        }
         for (unsigned k = 0; k <= f->slots[j + 1].pair; ++k) {
-            unsigned index = f->args[j] + k;
+            unsigned index = f->args[j].index + k;
             RRegister arg;
             if (index < 8) arg = (RRegister)(RR_A0 + index);
             else {
                 arg = RR_T0;
                 r_memory(e, true, 8, arg, RR_SP, f->frame + 8 * (index - 8));
+            }
+            if (single) {
+                unsigned scratch = r_temporary_float(e, 0);
+                r_float(e, RF_S_FROM_W, scratch, r_physical(e, arg), 0, 0);
+                r_from_float(e, RR_T0, scratch, true);
+                arg = RR_T0;
             }
             r_write(e, f, j + 1, k, arg);
         }
@@ -322,9 +408,21 @@ void r_epilogue(Risc *e, RFunction *f) {
 void r_invoke(Risc *e, RFunction *f, Instruction *op) {
     RFunction *callee = r_callee(e, op->callee);
     for (int j = 0; j < op->callee->arguments; ++j) {
+        bool single = unqualified(unit_storage(op->callee->args[j])) == F32;
+        if (callee->args[j].fp) {
+            unsigned reg = r_argument_float(e, callee->args[j].index);
+            r_to_float(e, reg, r_read(e, f, op->a + j, 0, RR_T0), single);
+            continue;
+        }
         for (unsigned k = 0; k <= callee->slots[j + 1].pair; ++k) {
-            unsigned index = callee->args[j] + k;
+            unsigned index = callee->args[j].index + k;
             RRegister arg = r_read(e, f, op->a + j, k, RR_T0);
+            if (single) {
+                unsigned scratch = r_temporary_float(e, 0);
+                r_to_float(e, scratch, arg, true);
+                r_float(e, RF_W_FROM_S, r_physical(e, RR_T0), scratch, 0, 0);
+                arg = RR_T0;
+            }
             if (index < 8) r_move(e, (RRegister)(RR_A0 + index), arg);
             else r_memory(e, false, 8, arg, RR_SP, 8 * (index - 8));
         }
@@ -332,14 +430,19 @@ void r_invoke(Risc *e, RFunction *f, Instruction *op) {
     r_call(e, &callee->entry);
     if (e->recover) r_branch(e, RC_NE, RR_A7, RR_ZERO, e->landing);
     if (!op->dst || op->discarded || op->callee->result == VOID) return;
-    r_write(e, f, op->dst, 0, RR_A0);
+    Type result = unqualified(unit_storage(op->callee->result));
+    if (floating(result)) {
+        r_from_float(e, RR_T0, r_argument_float(e, 0), result == F32);
+        r_write(e, f, op->dst, 0, RR_T0);
+    } else r_write(e, f, op->dst, 0, RR_A0);
     if (string(op->callee->result)) r_write(e, f, op->dst, 1, RR_A1);
 }
 
 void r_result(Risc *e, RFunction *f, Instruction *op) {
     if (op->a) {
-        RRegister value = r_read(e, f, op->a, 0, RR_T0);
-        r_move(e, RR_A0, value);
+        Type type = unqualified(unit_storage(f->instance->result));
+        if (floating(type)) r_copy_real(e, f, op->a, r_argument_float(e, 0), type == F32);
+        else r_move(e, RR_A0, r_read(e, f, op->a, 0, RR_T0));
         if (string(op->imm)) r_move(e, RR_A1, r_read(e, f, op->a, 1, RR_T1));
     }
     if (op->next) r_jump(e, &f->success);

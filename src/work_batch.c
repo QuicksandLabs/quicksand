@@ -35,8 +35,12 @@ static void start(Program *program, const char *root, const char *command, unsig
     }
     if (member->kind == MEMBER_LIBRARY && !strcmp(command, "build")) command = "check";
     char *args[24] = {"qs", (char *)command, "--root", (char *)root, member->entry->source.path,
-                      format("-j%u", workers), "--proof-budget", format("%u", program->proof_budget)};
-    int n = 8;
+                      format("-j%u", workers)};
+    int n = 6;
+    if (program->written_budget != DEFAULT_WRITTEN_BUDGET) {
+        args[n++] = "--proof-budget";
+        args[n++] = format("%u", program->proof_budget);
+    }
     if (program->explicit_target) args[n++] = format("--target=%s", target_label(program));
     if (program->model) args[n++] = format("--cpu=%s", machine_name(program->model));
     if (program->numa_target) args[n++] = "--numa";

@@ -1,4 +1,5 @@
 #include "query_facts.h"
+#include "quartz.h"
 #include "effects.h"
 #include "notebook.h"
 #include "coverage_data.h"
@@ -160,6 +161,34 @@ static void call_references(QFacts *facts, QInstance *item, Instruction *op, con
     }
 }
 
+static void add_proofs(QFacts *facts, Instance *inst, const char *name, QValue key, QValue context) {
+    QTable *table = &facts->index->tables[QT_PROOFS];
+    Token *previous = NULL;
+    for (Obligation *g = inst->proofs; g; g = g->next) {
+        QLocation where = q_expression_span(facts, g->clause);
+        QuartzClause *q = g->quartz;
+        if (q && q->dependency && q->method != previous) {
+            Token *callee = q->dependency->name;
+            QLocation decl = q_location(facts, callee);
+            QLocation use = q_location(facts, q->method);
+            const char *symbol = format("%s::%s", decl.file->path, callee->text);
+            Q_ROW(&facts->index->tables[QT_REFS], q_text(callee->text), q_text(name), q_text("proof"),
+                  q_text("lemma"), q_text(symbol), q_text(decl.span), key, context, Q_AT(use));
+            previous = q->method;
+        }
+        const char *expression = clause_text(where.file->module, g->clause);
+        bool pending = proof_open(g->state);
+        Q_ROW(table, q_text(name), q_bool(inst->function->lemma), q_text(proof_kind(g->reason)), q_text(expression),
+              q_text(proof_state(g->state)), q_bool(pending), q_text(q ? q->method->text : NULL),
+              q_int(q ? q->witnesses : 0), q_int(q ? q->steps : 0), q_int(q ? q->cases : 0), key, context, Q_AT(where));
+        if (pending) {
+            Token *site = q ? q->method : g->site;
+            const char *message = format("unresolved proof in '%s', %s", name, proof_state(g->state));
+            query_diagnostic(facts->index, "error", message, site->source->path, site->line, site->column);
+        }
+    }
+}
+
 static void add_instance(QFacts *facts, QInstance *item) {
     QFunction *info = item->owner;
     Instance *inst = item->instance;
@@ -179,6 +208,7 @@ static void add_instance(QFacts *facts, QInstance *item) {
           q_text(cover_identity(inst, info->symbol, item->context)), Q_AT(where));
     if (inst->projections) sample_placeholders(&tables[QT_MEASUREMENTS], inst, info, facts, key, context);
     add_effects(facts, info, inst, key, context);
+    if (inst->proofs) add_proofs(facts, inst, info->name, key, context);
     for (QueryFact *event = inst->query_facts; event; event = event->next)
         add_trace(facts, info, event, types, key, context);
     for (Projection *p = inst->projections; p; p = p->next)
@@ -236,6 +266,17 @@ QueryIndex *query_index(Program *program) {
     q_collect_files(&facts, program);
     q_collect_calls(&facts);
     q_collect_bindings(&facts);
+    for (Instance *i = program->lemmas; i; i = i->next) {
+        Function *f = i->function;
+        QLocation where = q_location(&facts, f->name);
+        const char *key = format("%s:lemma:%s", where.file->path, f->name->text);
+        add_proofs(&facts, i, f->name->text, q_text(key), q_text(""));
+        for (Node *n = f->contracts; n; n = n->next) {
+            QLocation clause = q_expression_span(&facts, n);
+            Q_ROW(&facts.index->tables[QT_CONTRACTS], q_text(f->name->text), q_text(n->token->text),
+                  q_bool(true), q_text(key), Q_AT(clause));
+        }
+    }
     for (unsigned i = 0; i < facts.count; ++i) {
         QFunction *info = facts.functions + i;
         add_declaration(&facts, info);

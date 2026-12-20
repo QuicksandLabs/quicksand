@@ -37,6 +37,7 @@ Digest cover_sources(Program *p, const QueryIndex *index) {
     hash_bytes(&inputs, &p->model, sizeof(p->model));
     hash_bytes(&inputs, &p->numa_target, sizeof(p->numa_target));
     hash_bytes(&inputs, &p->proof_budget, sizeof(p->proof_budget));
+    hash_bytes(&inputs, &p->written_budget, sizeof(p->written_budget));
     for (unsigned j = 0; j < files->count; ++j) {
         hash_string(&inputs, q_get(files, j, 0).data.text);
         hash_string(&inputs, q_get(files, j, hash).data.text);

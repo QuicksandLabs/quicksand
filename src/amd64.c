@@ -626,6 +626,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         [ARRAY_STORAGE] = rt_array,
         [OPEN_NODES] = rt_nodes_open, [CLOSE_NODES] = rt_nodes_close,
         [NODE_NEW] = rt_node_new, [NODE_FREE] = rt_node_free,
+        [POOL_NEW] = rt_pool_new, [ARENA_RESET] = rt_arena_reset,
+        [NODE_READ_VALUE] = rt_node_read, [NODE_WRITE_VALUE] = rt_node_write,
         [POINTER_VIEW] = rt_project_address, [POINTER_EQUAL] = rt_project_equal,
         [POINTER_GET] = rt_project_get, [POINTER_SET] = rt_project_set,
         [FAIL] = rt_fail, [CATCH] = rt_catch,
@@ -884,7 +886,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     case DB_CAP: case DB_ONLY: case EXIT_SCOPE: case OPEN_VIEW: case LENGTH: case CATCH:
     case TABLE_STEP: case TABLE_CLEAR: case TABLE_EQUAL:
     case TEXT: case TEXT16: case COMPARE: case SUBSTRING: case POINTER_EQUAL:
-    case OPEN_NODES: case CLOSE_NODES: case NODE_FREE:
+    case OPEN_NODES: case CLOSE_NODES: case NODE_FREE: case ARENA_RESET:
+    case NODE_READ_VALUE: case NODE_WRITE_VALUE:
     case INTRINSIC: case CPU_HERE: case THREAD_AVAILABLE:
         status = false;
         break;
@@ -892,6 +895,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     if (op->op >= sizeof(helpers) / sizeof(*helpers)) fatal("no native lowering");
     size_t selected = select_helper(e, op, helpers[op->op]);
+    if (op->op == NODE_NEW && op->node_layout) selected = rt_node_new_owned;
+    if (op->op == POOL_NEW && op->node_layout) selected = rt_pool_new_owned;
+    if (op->op == NODE_FREE && op->imm) selected = rt_node_free_owned;
     if (op->op == SCHED_OPEN && sim_threads(e->function)) selected = rt_sim_open;
     if (op->op == SCHED_CLOSE && sim_threads(e->function)) selected = rt_sim_close;
     if (op->op == TASK_AWAIT && sim_threads(e->function)) selected = rt_sim_await;
@@ -932,7 +938,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         address(e, 2, op->a);
     } else if (depth && output) encode(e, 0x48, 0x89, 0xc2);
     else address(e, 2, op->a);
-    if (op->op == TEXT_FORMAT) {
+    if ((op->op == NODE_NEW || op->op == POOL_NEW) && op->node_layout) {
+        literal_address(e, CX, (const char *)op->node_layout, node_layout_bytes(op->node_layout->count));
+    } else if (op->op == TEXT_FORMAT) {
         literal_address(e, 9, op->text, op->imm & TEXT_PARTS);
         frame_access(e, 0x8d, CX, op->scratch);
     } else if (op->op == ARRAY_STORAGE && (op->imm & PACK_OWNED)) load_constant(e, CX, 0);
@@ -1206,7 +1214,8 @@ static bool restore_fragment(Encoder *part, Instance *i) {
     unsigned features = (unsigned)read_number(&r, ISA_ALL);
     if (r.invalid || !code.size || (r.left && code.size < 4) || (features & ~ISA_ALL) ||
         (features & ~profile_features(part->cpu))) return false;
-    Instruction *order = native_order(native_body(i));
+    Instance *body = native_body(i);
+    Instruction *order = body->no_calls ? NULL : native_order(body);
     size_t count = 0;
     for (Instruction *op = order; op; op = op->next) if (op->callee || op->op == ACQUIRE) ++count;
     Instruction **calls = count ? allocate(count * sizeof(*calls)) : NULL;
@@ -1713,9 +1722,10 @@ static Label *startup(Encoder *e, bool output, Label *exit) {
 }
 
 static Buffer direct_executable(Program *p, Output *head, unsigned status) {
-    Encoder e = {.cpu = p->cpu, .footprint = &p->footprint};
-    unsigned char elf[sizeof(Elf64_Ehdr) + 2 * sizeof(Elf64_Phdr)] = {0};
-    append(&e.code, elf, sizeof(elf));
+    Encoder e = {.cpu = p->cpu, .footprint = &p->footprint, .global_bytes = p->global_bytes};
+    unsigned char elf[sizeof(Elf64_Ehdr) + 3 * sizeof(Elf64_Phdr)] = {0};
+    size_t bytes = p->global_bytes ? sizeof(elf) : sizeof(elf) - sizeof(Elf64_Phdr);
+    append(&e.code, elf, bytes);
     padding(&e.code, 16);
     size_t entry = e.code.size;
     while (head && !head->bytes.size) head = head->next;
@@ -1725,6 +1735,7 @@ static Buffer direct_executable(Program *p, Output *head, unsigned status) {
     }
     Label done = {0};
     Label *report = startup(&e, head != NULL, &done);
+    initialize_atomics(&e, p);
     list_data(p, 0, e.data.size, head ? "profile and startup" : "profile", NULL);
     for (Output *o = head; o; o = o->next) {
         if (!o->bytes.size) continue;
@@ -1745,10 +1756,11 @@ static Buffer direct_executable(Program *p, Output *head, unsigned status) {
     if (done.bound && e.code.size - done.position <= 126) small_jump(&e, 0xeb, &done);
     else encode(&e, 0x6a, 0x3c, 0x58, 0x0f, 0x05);
     p->footprint.direct = true;
-    p->footprint.headers = sizeof(elf);
+    p->footprint.headers = bytes;
     p->footprint.instructions = e.code.size - entry;
     list_function(p, entry, e.code.size, "_start", function_site(p->main->function));
-    p->artifact = (Artifact){.kind = EXECUTABLE, .entry = entry, .data = link_runtime(p, &e, DIRECT_IMAGE)};
+    p->artifact = (Artifact){.kind = EXECUTABLE, .entry = entry, .data = link_runtime(p, &e, DIRECT_IMAGE),
+                             .bss = p->global_bytes};
     headers(&e, entry, 0);
     return checked_image(p, e.code);
 }

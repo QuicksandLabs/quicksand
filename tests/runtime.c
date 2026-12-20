@@ -1035,6 +1035,59 @@ static void linked_nodes(void) {
     assert(!s.mapped);
 }
 
+static void linked_contents(void) {
+    State s = {.limit = MAX_HEAP};
+    NodeLayout *layout = malloc(node_layout_bytes(2));
+    assert(layout);
+    layout->count = 2;
+    layout->fields[0] = 8;
+    layout->fields[1] = 56;
+    for (int fail = 0; fail < 2; ++fail) {
+        Frame frame;
+        Value anchor[2], text = {0}, saved = {0}, first, second;
+        assert(!rt_reserve_default(&s, 128, &frame));
+        rt_nodes_open(&s, anchor);
+        Value pool = number((uintptr_t)anchor);
+        assert(!allocate_value(&s, &text, 64, STR));
+        text.length = 64;
+        memset(data(text), 97, 64);
+        assert(!rt_pool_new_owned(&s, &first, &pool, layout, 96));
+        assert(!rt_node_new_owned(&s, &second, anchor, layout, 96));
+        rt_node_write(&s, NULL, &first, &text, 8);
+        rt_node_write(&s, NULL, &second, &text, 56);
+        rt_node_write(&s, NULL, &first, &text, 8);
+        release(text);
+        rt_node_read(&s, &saved, &first, NULL, 8);
+        assert(saved.length == 64 && data(saved)[0] == 97 && data(saved)[63] == 97);
+        rt_node_free_owned(&s, NULL, &first);
+        for (unsigned i = 0; i < 512; ++i) {
+            Value plain, stored;
+            assert(!rt_pool_new(&s, &plain, &pool, NULL, 32));
+            assert(!rt_node_new_owned(&s, &stored, anchor, layout, 96));
+            rt_node_write(&s, NULL, &stored, &saved, 8);
+            if (i & 1) rt_node_write(&s, NULL, &stored, &saved, 56);
+            if (i % 3 == 0) rt_node_free_owned(&s, NULL, &stored);
+            if (i % 5 == 0) rt_node_free(&s, NULL, &plain);
+        }
+        if (fail) {
+            assert(failure(&s, P_INDEX) == PANIC);
+            assert(rt_leave(&s, NULL, 0) == PANIC && s.problem == P_INDEX);
+            rt_catch(&s, NULL);
+        } else {
+            rt_arena_reset(&s, NULL, &pool);
+            assert(!anchor[1].length && !anchor[1].bits);
+            rt_nodes_close(&s, anchor);
+            assert(!rt_leave(&s, NULL, 0));
+        }
+        assert(exclusive_owner(saved.owner) && data(saved)[19] == 97);
+        release(saved);
+        assert(!s.heap && !s.stack);
+    }
+    free(layout);
+    shutdown_heap(&s);
+    assert(!s.mapped);
+}
+
 static void split_sums(void) {
 #define SUM_PAIR(name) {rt_split_##name, rt_split4_##name}
     Operation *sums[][2] = {
@@ -1690,6 +1743,7 @@ int main(void) {
     vector_tails(&s);
     scoped_unwind();
     linked_nodes();
+    linked_contents();
     split_sums();
     search_views(&s);
     sorting(&s);

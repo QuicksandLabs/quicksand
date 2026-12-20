@@ -60,6 +60,7 @@ static const char *identity(Program *p, const NotebookRun *run) {
     hash_bytes(&hash, &p->numa_target, sizeof(p->numa_target));
     hash_bytes(&hash, &p->explicit_target, sizeof(p->explicit_target));
     hash_bytes(&hash, &p->proof_budget, sizeof(p->proof_budget));
+    hash_bytes(&hash, &p->written_budget, sizeof(p->written_budget));
     hash_string(&hash, run->cell ? run->cell : "");
     for (Module *m = p->modules; m; m = m->next) {
         hash_string(&hash, m->source.path);

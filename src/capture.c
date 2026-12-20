@@ -72,9 +72,12 @@ static bool observe(Capture *g, Instruction *op, int depth) {
     case PAR_FOR: case PAR_STORE: case PAR_UNIQUE: break;
     case POINTER_ADDRESS: case POINTER_OFFSET: case POINTER_LOAD: case POINTER_STORE:
     case OPEN_NODES: case CLOSE_NODES: case NODE_NEW: case NODE_FREE:
+    case POOL_NEW: case ARENA_RESET:
+    case NODE_READ_VALUE:
     case NODE_LOAD: case NODE_STORE: case NODE_LINK:
     case POINTER_VIEW: case POINTER_GET: case POINTER_SET: case POINTER_EQUAL:
     case ATOMIC_ADDRESS: case ATOMIC_OP: case SCHED_OPEN: case SCHED_CLOSE: case TASK_AWAIT: break;
+    case NODE_WRITE_VALUE: escape(g, op->b, 1); break;
     case TASK_SPAWN: case THREAD_START: escape(g, op->a, call_inputs(op)); break;
     case THREAD_AVAILABLE: case THREAD_JOIN: case GROUP_ENTER: case GROUP_ADD: case GROUP_EXIT: break;
     case INVOKE: {

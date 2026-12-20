@@ -102,6 +102,27 @@ print(f(5))
             output = run(work, COMPILER, "lean", "--conform", "f", "--target=" + arch)
             if f"Lean and {label} execution agree on 32 inputs" not in output:
                 raise RuntimeError(output)
+    entry.write_text("lemma empty(int x) requires x < x ensures false {by omega}\n")
+    output = run(work, COMPILER, "lean", "--vacuity", "empty")
+    if "premises never satisfied in sampled inputs" not in output or "observed true" in output:
+        raise RuntimeError(output)
+    entry.write_text("lemma positive(int x) requires x>0 ensures x>0 {have x>=0 by omega; by auto}\n")
+    output = run(work, COMPILER, "lean", "--vacuity", "positive")
+    if output.count("observed true") != 2 or "never satisfied" in output or "observed both" in output:
+        raise RuntimeError(output)
+    entry.write_text("f(int8 x) { assert (int)x+(int)x != 1 by omega; return x }\nprint(f(1), f(-6))\n")
+    proof = run(work, COMPILER, "lean", "--export", "f")
+    if proof.count("apply linearCut") < 3:
+        raise RuntimeError("Missing Quartz integer cuts")
+    model.write_text(proof)
+    run(work, "lean", "-DwarningAsError=true", model)
+    changed = proof.replace("(-2) * x0 ≤ -1", "(-2) * x0 ≤ 0")
+    if changed == proof:
+        raise RuntimeError("Expected an odd integer proof obligation")
+    model.write_text(changed)
+    rejection = run(work, "lean", "-DwarningAsError=true", model, fail=True)
+    if "error:" not in rejection or "omega" not in rejection:
+        raise RuntimeError(rejection)
     for source, name, count in CASES:
         entry.write_text(source + "\n")
         arguments = [COMPILER, "lean", "--conform", "--no-cache"]

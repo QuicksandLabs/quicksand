@@ -11,6 +11,10 @@ ROOT = Path(__file__).resolve().parents[1]
 QS = Path(os.environ.get("QS", ROOT / "qs")).resolve()
 SEEDS = [path.read_bytes() for path in sorted((ROOT / "tests/examples").rglob("*.q"))]
 SEEDS += [
+    b'lemma same(int x) ensures x==x { by omega }\nassert 1==1 by same(1)',
+    b'lemma narrow(int8 x) ensures (int)x*(int)x>=0 { by decide }',
+    b'lemma order(int a,int b) requires a<b ensures a<=b { have a!=b by omega; by auto }',
+    b'f(int n) { if n>0 { assert n-1<n by linarith }; return n }\nprint(f(8))',
     b'd = {"hi": 2, "qq": 3}\nd["hi"] += 9\nprint(d, "qq" in d, d.pop("hi"))',
     b's = {i*i for i in 1..12}\ns.discard(100)\nprint(s.union({3, 9}))',
     b'f = FlatDict(str,int)()\nf["hey"] = 42\nfor k,v in f.items() { f[k] = v+1 }\nprint(f.get("hey") ?? 0)',

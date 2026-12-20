@@ -48,10 +48,15 @@ static void discover(LeanModel *m, Instruction *op) {
 
 static void select_routines(LeanModel *m, const char *selector) {
     Program *p = m->program;
-    size_t capacity = (size_t)p->instance_count;
-    for (Instance *i = p->instances; i; i = i->next)
+    unsigned count = (unsigned)p->instance_count;
+    for (Instance *i = p->lemmas; i; i = i->next) {
+        if (count == MAX_INSTANCES) error(i->function->name, "too many Lean definitions");
+        i->ordinal = count++;
+    }
+    size_t capacity = count;
+    for (Instance *i = first_proof(p); i; i = next_proof(p, i))
         for (Obligation *g = i->proofs; g; g = g->next) ++capacity;
-    m->ids = allocate((size_t)p->instance_count * sizeof(unsigned));
+    m->ids = allocate(count * sizeof(unsigned));
     m->routines = allocate(capacity * sizeof(*m->routines));
     for (int n = 0; n < p->instance_count; ++n) {
         Instance *i = p->ordered[n];
@@ -63,6 +68,9 @@ static void select_routines(LeanModel *m, const char *selector) {
     if (!selector && !m->count) {
         for (int n = 0; n < p->instance_count; ++n)
             if (p->ordered[n]->function->module == p->root) include_instance(m, p->ordered[n]);
+    }
+    for (Instance *i = p->lemmas; i; i = i->next) {
+        if (!selector || lean_matches(i->function, selector)) include_instance(m, i);
     }
     if (!m->count) {
         if (selector) fatal("no concrete function instance for '%s'", selector);

@@ -55,7 +55,7 @@ static RowLayout *row_shape(Token *site, Record *r, unsigned block) {
     if (r->tag_type || r->view_of || r->capability || r->destroyers || vector_type(r->type))
         error(site, "collection elements must be ordinary records or tuples");
     value_slots(r->type);
-    if (r->borrows || r->links) unsupported(site, "borrowed pointer fields inside collection rows");
+    if (r->borrows || r->links || r->pool) unsupported(site, "borrowed pointer fields inside collection rows");
     unsigned count = r->count ? (unsigned)r->count : 1;
     RowLayout *layout = allocate(row_layout_size(count, (unsigned)r->slots));
     layout->count = count;

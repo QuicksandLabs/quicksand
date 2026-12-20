@@ -41,9 +41,9 @@ static Buffer bundle_text(Program *p, const char *output) {
     q_write(&data, ",\"compiler_digest\":");
     json_quote(&data, compiler_identity(p, false));
     q_write(&data, format(",\"target\":{\"platform\":\"linux-amd64\",\"level\":%u,\"cpu\":\"%s\","
-                          "\"explicit\":%s%s},\"proof_budget\":%u,\"seeds\":[],\"inputs\":[",
+                          "\"explicit\":%s%s},\"proof_budget\":%u,\"written_budget\":%u,\"seeds\":[],\"inputs\":[",
                           p->cpu, machine_name(p->model), p->explicit_target ? "true" : "false",
-                          p->numa_target ? ",\"numa\":true" : "", p->proof_budget));
+                          p->numa_target ? ",\"numa\":true" : "", p->proof_budget, p->written_budget));
     for (Module *m = p->modules; m; m = m->next) {
         if (m != p->modules) append(&data, ",", 1);
         const char *leaf = strrchr(m->source.path, '/');
@@ -88,7 +88,10 @@ static const char *recorded_text(Program *p, Source *source, Source *bundle) {
     bool valid = key && output && strlen(output) <= 4 * BUNDLE_OUTPUT && (!numa || numa->type == JSON_BOOL) &&
                  json_number(target, "level", &p->cpu) && p->cpu >= 1 && p->cpu <= 4 &&
                  cpu && (p->model = machine_model(cpu)) != UINT32_MAX && fixed && fixed->type == JSON_BOOL &&
-                 json_number(doc.root, "proof_budget", &p->proof_budget) && p->proof_budget <= 1000000;
+                 json_number(doc.root, "proof_budget", &p->proof_budget) && p->proof_budget <= MAX_PROOF_BUDGET &&
+                 json_number(doc.root, "written_budget", &p->written_budget) &&
+                 (p->written_budget == p->proof_budget ||
+                  (p->proof_budget == DEFAULT_PROOF_BUDGET && p->written_budget == DEFAULT_WRITTEN_BUDGET));
     const char *result = NULL;
     if (valid && !strcmp(key, source_digest(source))) {
         p->explicit_target = fixed->number != 0;

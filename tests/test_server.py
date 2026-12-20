@@ -135,6 +135,29 @@ class ServerTests(SessionCase):
         self.assertEqual(result["hash"], hashlib.sha256(binary.read_bytes()).hexdigest())
         self.stop()
 
+    def test_open_proofs_are_indexed_but_block_builds(self):
+        self.spawn("serve", "--json", "-j2")
+        sql = "select function,lemma,pending,tactic from proofs order by line"
+        program = """lemma active(int n) ensures n==n { hole }
+live(int n) { assert n==n by active(n); return n }
+print(live(42))
+"""
+        self.source(program)
+        rows = self.call("query", sql=sql)
+        self.assertEqual(rows, [
+            {"function": "active", "lemma": True, "pending": True, "tactic": "hole"},
+            {"function": "live", "lemma": False, "pending": True, "tactic": "active"},
+        ])
+        self.assertFalse(self.call("check")["valid"])
+        self.assertFalse(self.call("build")["valid"])
+        self.source(program.replace("hole", "by omega"))
+        self.assertTrue(self.call("build")["valid"])
+        self.assertEqual([r["pending"] for r in self.call("query", sql=sql)], [False, False])
+        self.source(program)
+        self.assertFalse(self.call("build")["valid"])
+        self.assertEqual(self.call("query", sql=sql), rows)
+        self.stop()
+
     def test_sql_matches_cli_and_parametrized_queries(self):
         self.spawn("serve", "--json", "-j2")
         sql = "select caller, callee, line from calls where callee = $1"

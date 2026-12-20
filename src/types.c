@@ -61,7 +61,8 @@ Type list_type(Token *site, Type item) {
     }
     if (!(item & TYPE_VARIABLE) && record(item)) {
         Record *r = record(item);
-        if (r->view_of || r->capability || r->destroyers || r->tag_type || r->borrows || r->links || vector_type(item))
+        if (r->view_of || r->capability || r->destroyers || r->tag_type || r->borrows || r->links || r->pool ||
+            vector_type(item))
             unsupported(site, "lists of borrowed, linear, vector or union values");
     }
     if (item == VOID || item == NEVER) error(site, "a list needs a value type");

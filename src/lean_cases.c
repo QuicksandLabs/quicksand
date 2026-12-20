@@ -1,5 +1,6 @@
 #include "check.h"
 #include "lean.h"
+#include "proof.h"
 #include "trial_layout.h"
 
 static uint64_t sample(Type type, unsigned ordinal, unsigned column) {
@@ -75,15 +76,28 @@ static void scalar_target(Instance *i) {
 
 void prepare_conformance(Program *program) {
     Conformance *c = program->conformance;
-    for (Instance *i = program->instances; i; i = i->next) {
+    for (Instance *i = first_proof(program); i; i = next_proof(program, i)) {
         if (!lean_matches(i->function, c->selector)) continue;
         if (c->target) fatal("Lean conformance needs one unambiguous instance of '%s'", c->selector);
         c->target = i;
     }
     Instance *target = c->target;
     if (!target) fatal("no concrete function instance for '%s'", c->selector);
+    if (target->function->lemma && !program->proof_report)
+        error(target->function->name, "a lemma has no native execution, use lean --vacuity to sample its premises");
     scalar_target(target);
+    c->count = target->arguments ? 32 : 1;
+    if (target->arguments == 1 && unqualified(target->args[0]) == BOOL) c->count = 2;
+    c->inputs = allocate(c->count * (size_t)target->arguments * sizeof(uint64_t));
+    for (unsigned n = 0; n < c->count; ++n) {
+        uint64_t *values = c->inputs + n * (size_t)target->arguments;
+        for (int j = 0; j < target->arguments; ++j) values[j] = sample(target->args[j], n, (unsigned)j);
+    }
     target->used = true;
+    if (program->proof_report) {
+        target->reachable = true;
+        return;
+    }
     if (++program->instance_count > MAX_INSTANCES) fatal("Lean conformance instance limit exceeded");
     Token *site = allocate(sizeof(*site));
     *site = *target->function->name;
@@ -100,14 +114,8 @@ void prepare_conformance(Program *program) {
     Check s = {.program = program, .module = program->root, .instance = runner};
     int titles[] = {literal_text(&s, site, "ok "), literal_text(&s, site, "none"),
                     literal_text(&s, site, "err "), literal_text(&s, site, "panic "), literal_text(&s, site, "\n")};
-    c->count = target->arguments ? 32 : 1;
-    if (target->arguments == 1 && unqualified(target->args[0]) == BOOL) c->count = 2;
-    c->inputs = allocate(c->count * (size_t)target->arguments * sizeof(uint64_t));
-    for (unsigned n = 0; n < c->count; ++n) {
-        uint64_t *values = c->inputs + n * (size_t)target->arguments;
-        for (int j = 0; j < target->arguments; ++j) values[j] = sample(target->args[j], n, (unsigned)j);
-        trial(&s, target, values, titles);
-    }
+    for (unsigned n = 0; n < c->count; ++n)
+        trial(&s, target, c->inputs + n * (size_t)target->arguments, titles);
     for (unsigned j = 0; j < 5; ++j) emit(&s, site, DROP, titles[j], 0, 0, 0);
     emit(&s, site, FINISH, 0, 0, 0, VOID);
 }

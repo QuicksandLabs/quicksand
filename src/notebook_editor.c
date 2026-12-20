@@ -96,7 +96,8 @@ static void edit(Editor *editor, const char *name) {
     Program *p = allocate(sizeof(Program));
     p->cpu = 3;
     p->jobs = editor->jobs;
-    p->proof_budget = 10000;
+    p->proof_budget = DEFAULT_PROOF_BUDGET;
+    p->written_budget = DEFAULT_WRITTEN_BUDGET;
     p->no_cache = true;
     p->root = parse(p, file->path, NULL);
     analyze(p);
@@ -110,7 +111,8 @@ static void preview(Editor *editor, const char *name, int channel) {
     Program *p = allocate(sizeof(Program));
     p->cpu = 3;
     p->jobs = editor->jobs;
-    p->proof_budget = 10000;
+    p->proof_budget = DEFAULT_PROOF_BUDGET;
+    p->written_budget = DEFAULT_WRITTEN_BUDGET;
     p->no_cache = p->testing = p->notebook_tests = true;
     p->root = parse(p, editor->path, NULL);
     NotebookRun run_options = {.plan = true, .cell = name};

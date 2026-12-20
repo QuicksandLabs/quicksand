@@ -59,15 +59,20 @@ void layout_atomics(Program *program) {
     for (Module *m = program->modules; m && !present; m = m->next) present = m->atomics != NULL;
     if (!present) return;
     for (Instance *i = program->instances; i; i = i->next) {
-        if (!i->retained) continue;
-        for (Instruction *op = i->first; op; op = op->next)
-            if ((op->op == ATOMIC_OP || op->op == ATOMIC_ADDRESS) && op->cell) op->cell->used = true;
+        if (!i->retained && !i->used) continue;
+        for (Instruction *op = i->first; op; op = op->next) {
+            if ((op->op != ATOMIC_OP && op->op != ATOMIC_ADDRESS) || !op->cell) continue;
+            op->cell->retained |= i->retained;
+            op->cell->used |= i->used;
+        }
     }
     unsigned size = 0;
     for (unsigned bytes = 8; bytes; bytes >>= 1) {
         for (Module *m = program->modules; m; m = m->next) {
             for (AtomicCell *cell = m->atomics; cell; cell = cell->next) {
-                if (!cell->used || (cell->type == BOOL ? 1 : width(cell->type) / 8) != bytes) continue;
+                if ((cell->type == BOOL ? 1 : width(cell->type) / 8) != bytes) continue;
+                if (!m->dependency && !program->library && !program->testing) cell->retained = true;
+                if (!cell->retained) continue;
                 if (program->library) unsupported(cell->name, "a library global atomic");
                 if (size > (128u << 20) - bytes) error(cell->name, "global storage limit exceeded");
                 cell->offset = size;

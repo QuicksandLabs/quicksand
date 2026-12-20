@@ -188,14 +188,50 @@ print(bump(), bump())
         self.command("build", "--layout")
         self.assertIn(b"bytes match", self.command("verify", "main", "--file", self.path, status=1).stderr)
 
-    def test_unused_global_is_free(self):
-        for body in ['print("Hello, world!")', 'f(int a) { return a * a }\nprint(f(3))']:
+    def test_unused_project_globals_warn_and_keep_storage(self):
+        for body, expected in [('print("Hello, world!")', b"Hello, world!\n"),
+                               ('f(int a) { return a * a }\nprint(f(3))', b"9\n")]:
             self.source(body)
             self.command("build")
             image = (self.work / "main").read_bytes()
             self.source(body + "\natomic uint64 unused = 1000")
-            self.command("build")
-            self.assertEqual((self.work / "main").read_bytes(), image)
+            warning = self.command("build").stderr
+            self.assertIn(b"unused global 'unused'", warning)
+            saved = (self.work / "main").read_bytes()
+            self.assertEqual(struct.unpack_from("<H", saved, 56)[0], 3)
+            header = struct.unpack_from("<II6Q", saved, 64 + 56)
+            self.assertEqual(header[:2], (1, 6))
+            self.assertEqual(header[5:], (0, 8, 4096))
+            self.assertLess(len(saved) - len(image), 128)
+            self.assertEqual(self.command("build").stderr, warning)
+            self.assertIn(b"warnings treated as errors", self.command("build", "-Werror", status=1).stderr)
+            self.assertEqual(self.command("run", "--no-cache").stdout, expected)
+            self.assertEqual(self.command("build", "--no-cache").stderr, warning)
+            self.assertEqual((self.work / "main").read_bytes(), saved)
+
+    def test_unused_dependency_globals_and_functions_have_no_footprint(self):
+        shared = self.work / "shared"
+        shared.mkdir()
+        lib = shared / "lib.q"
+        lib.write_text("answer() { return 7 }\n")
+        self.source('#from "workspace:shared" import answer\nprint(answer())')
+        self.command("build", "-Werror")
+        baseline = (self.work / "main").read_bytes()
+        lib.write_text("""answer() { return 7 }
+atomic uint64 unused = 1000
+dormant() { print("dependency-only",unused.load()) }
+""")
+        for args in [("-j4",), ("-j2",), ("--no-cache", "-j1")]:
+            self.command("build", "-Werror", *args)
+            self.assertEqual((self.work / "main").read_bytes(), baseline)
+        self.source('#from "workspace:shared" import dormant\ndormant()')
+        self.assertEqual(self.command("run", "-Werror").stdout, b"dependency-only 1000\n")
+        self.assertEqual(self.command("run", "-Werror", "--no-cache").stdout, b"dependency-only 1000\n")
+
+    def test_unused_project_global_can_be_referenced_only_by_a_test(self):
+        self.source('atomic int n = 42\ntest "value" { assert n.load() == 42 }\nprint(4)')
+        self.command("build", "-Werror")
+        self.assertEqual(self.command("test", "-Werror").stdout, b"PASS value\n")
 
     def test_reuse_and_baseline(self):
         self.source("""

@@ -338,9 +338,9 @@ void explicit_build_facts(ExplicitProject *project, Program *program) {
         if (!file->selected) continue;
         Tokens tokens = file->module->tokens;
         if (tokens.count < 2) continue;
-        explicit_note(file, tokens.data, 5, format("unverified build for %s, CPU %s, proof budget %u",
+        explicit_note(file, tokens.data, 5, format("unverified build for %s, CPU %s, proof budget %u, Quartz budget %u",
                                                  target_label(program), machine_name(program->model),
-                                                 program->proof_budget));
+                                                 program->proof_budget, program->written_budget));
         const char *path = strncmp(file->path, root, prefix) ? file->path : file->path + prefix;
         for (unsigned j = 0; j < report.count; ++j) {
             BuildFact *fact = report.facts + j;

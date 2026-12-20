@@ -197,7 +197,8 @@ typedef struct {
     Tokens text, pattern;
     const char *span, *instance;
     unsigned start;
-    bool types;
+    bool types, subterm;
+    Function *scope;
 } PatternInput;
 
 static bool token_equal(const Token *a, const Token *b) {
@@ -205,6 +206,14 @@ static bool token_equal(const Token *a, const Token *b) {
 }
 
 static bool compatible(PatternInput *in, const char *type, unsigned a, unsigned b) {
+    if (in->scope) {
+        if (b != a + 1) return false;
+        for (int j = 0; j < in->scope->count; ++j) {
+            Param param = in->scope->params[j];
+            if (is(in->text.data + a, param.name->text)) return q_same(type, type_string(param.type));
+        }
+        return false;
+    }
     if (!in->span) return false;
     const char *at = strrchr(in->span, '@');
     if (!at) return false;
@@ -259,7 +268,18 @@ static bool tree_match(PatternInput *in, unsigned text, unsigned pattern, Bindin
         }
         return false;
     }
-    return text == n && pattern == m;
+    return (in->subterm || text == n) && pattern == m;
+}
+
+bool q_unifies(QExecution *exec, Tokens text, Tokens pattern, Function *scope, bool subterm) {
+    if (text.count < 2 || pattern.count < 2) return false;
+    PatternInput in = {.exec = exec, .text = text, .pattern = pattern, .types = true,
+                       .subterm = subterm, .scope = scope};
+    for (unsigned at = 0; at + 1 < text.count; ++at) {
+        if (tree_match(&in, at, 0, NULL, 0)) return true;
+        if (!subterm) break;
+    }
+    return false;
 }
 
 static bool matches(QExecution *exec, const char *text, const char *pattern, bool types, const char *instance) {

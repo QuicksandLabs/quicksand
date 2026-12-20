@@ -1,7 +1,7 @@
 CC ?= cc
 PREFIX ?= /usr/local
 CPPFLAGS += -D_XOPEN_SOURCE=700 -Isrc -Ibuild
-CFLAGS ?= -O2 -g
+CFLAGS ?= -O2
 WARN = -std=c17 -Wall -Wextra -Wpedantic -Werror -Wformat=2 -Wshadow
 THREADS = -pthread
 HARDEN = -fstack-protector-strong -D_FORTIFY_SOURCE=3 -fPIE
@@ -10,6 +10,7 @@ RTFLAGS = -Os -ffreestanding -ffunction-sections -fdata-sections -fno-stack-prot
 SRC = $(wildcard src/*.c)
 OBJECTS = $(patsubst src/%.c,build/%.o,$(SRC))
 SANITIZED = $(patsubst src/%.c,build/san-%.o,$(SRC))
+RACE_OBJECTS = $(patsubst src/%.c,build/race-%.o,$(SRC))
 RUNTIME = $(patsubst runtime/%.c,build/rt-%.o,$(wildcard runtime/*.c)) build/rt-number_text.o build/linux.o
 V3 = $(patsubst build/rt-vector.o,build/v3-vector.o,$(RUNTIME))
 TEAM = $(patsubst runtime/%.c,build/mt-%.o,$(wildcard runtime/*.c)) build/rt-number_text.o build/linux.o
@@ -70,25 +71,25 @@ build/numa_team_avx2.o: $(patsubst build/mt-vector.o,build/mtv3-vector.o,$(NUMA_
 $(IMAGES):
 	$(LD) -r -o $@ $^
 
-build/pack: src/tools/pack.c | build
+build/pack: src/tools/pack.c Makefile | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(HARDEN) $< $(LINK) -o $@
 
 build/image.h: build/pack $(IMAGES)
 	./build/pack $(IMAGES) > $@
 
-build/amd64.o build/san-amd64.o: build/image.h
+build/amd64.o build/san-amd64.o build/race-amd64.o: build/image.h
 
 build/lean_image.h: src/lean/Model.lean | build
 	od -An -v -tu1 $< | awk '{for (i = 1; i <= NF; ++i) printf "%s,", $$i; print ""}' > $@
 
-build/lean.o build/san-lean.o: build/lean_image.h
+build/lean.o build/san-lean.o build/race-lean.o: build/lean_image.h
 
 build/identity.h: Makefile $(SRC) $(wildcard src/*.h) src/lean/Model.lean src/tools/pack.c $(IMAGES)
 	sha256sum $^ | sha256sum | awk '{print "#define QS_ID \"" $$1 "\""}' > $@
 
-build/cache.o build/san-cache.o: build/identity.h
+build/cache.o build/san-cache.o build/race-cache.o: build/identity.h
 
-build/%.o: src/%.c | build
+build/%.o: src/%.c Makefile | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(HARDEN) $(THREADS) -ffp-contract=off -MMD -MP -c $< -o $@
 
 qs: $(OBJECTS)
@@ -114,23 +115,32 @@ build/ranges: $(RANGE_TEST) $(RANGE_HEADERS) | build
 build/branches: tests/branches.c build/relax.o build/core.o
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(THREADS) $^ -o $@
 
-build/artifacts: tests/artifacts.c build/artifact.o build/risc_decode.o build/core.o
+build/compiler-memory: tests/compiler_memory.c build/core.o
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(THREADS) $^ -o $@
 
-RISC_TEST = risc_encode.o risc_decode.o risc_link.o artifact.o core.o
+build/artifacts: tests/artifacts.c build/artifact.o build/risc_decode.o build/risc_float.o build/core.o
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(THREADS) $^ -o $@
+
+RISC_TEST = risc_encode.o risc_decode.o risc_float.o risc_link.o artifact.o core.o
 
 build/risc-test: tests/risc.c $(addprefix build/,$(RISC_TEST))
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(THREADS) $^ -o $@
 
 X86_TEST = tests/x86.c src/listing.h src/x86.h build/image.h
 
-build/x86-test: $(X86_TEST) build/x86_decode.o build/x86_render.o build/risc_decode.o build/listing.o build/core.o
+build/x86-test: $(X86_TEST) build/x86_decode.o build/x86_render.o build/risc_decode.o build/risc_float.o build/listing.o build/core.o
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(THREADS) $(filter %.c %.o,$^) -o $@
+
+QUARTZ_TEST = tests/quartz.c src/quartz_kernel.c src/quartz_solver.c
+
+build/quartz-test: $(QUARTZ_TEST) src/quartz_linear.h | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(QUARTZ_TEST) -o $@
 
 build/digest-test: tests/digest.c build/digest.o build/core.o
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(THREADS) $^ -o $@
 
-test: qs build/numeric build/runtime-test build/team-test build/placement-test build/placement-team-test build/ranges build/branches build/artifacts build/x86-test build/risc-test build/digest-test
+test: qs build/numeric build/runtime-test build/team-test build/placement-test build/placement-team-test build/ranges build/branches build/compiler-memory build/artifacts build/x86-test build/risc-test build/digest-test build/quartz-test
+	./build/quartz-test
 	./build/runtime-test
 	./build/team-test
 	./build/placement-test
@@ -138,6 +148,7 @@ test: qs build/numeric build/runtime-test build/team-test build/placement-test b
 	./build/numeric
 	./build/ranges
 	./build/branches
+	./build/compiler-memory
 	./build/x86-test
 	./build/risc-test
 	QS_IMAGE_TEST=build/artifacts python3 -B -m unittest discover -s tests
@@ -145,7 +156,7 @@ test: qs build/numeric build/runtime-test build/team-test build/placement-test b
 SAN = -DQS_AUDIT_NATIVE -O1 -g -fno-omit-frame-pointer -fno-sanitize-recover=all -fsanitize=address,undefined,float-cast-overflow
 FUZZ_CASES ?= 10000
 
-build/san-%.o: src/%.c | build
+build/san-%.o: src/%.c Makefile | build
 	$(CC) $(CPPFLAGS) $(WARN) $(SAN) $(THREADS) -ffp-contract=off -MMD -MP -c $< -o $@
 
 build/qs-sanitize: $(SANITIZED)
@@ -160,25 +171,33 @@ build/ranges-sanitize: $(RANGE_TEST) $(RANGE_HEADERS) | build
 build/branches-sanitize: tests/branches.c build/san-relax.o build/san-core.o
 	$(CC) $(CPPFLAGS) $(WARN) $(SAN) $(THREADS) -no-pie $^ -o $@
 
-build/artifacts-sanitize: tests/artifacts.c build/san-artifact.o build/san-risc_decode.o build/san-core.o
+build/compiler-memory-sanitize: tests/compiler_memory.c build/san-core.o
+	$(CC) $(CPPFLAGS) $(WARN) $(SAN) $(THREADS) -no-pie $^ -o $@
+
+build/artifacts-sanitize: tests/artifacts.c build/san-artifact.o build/san-risc_decode.o build/san-risc_float.o build/san-core.o
 	$(CC) $(CPPFLAGS) $(WARN) $(SAN) $(THREADS) -no-pie $^ -o $@
 
 build/risc-sanitize: tests/risc.c $(addprefix build/san-,$(RISC_TEST))
 	$(CC) $(CPPFLAGS) $(WARN) $(SAN) $(THREADS) -no-pie $^ -o $@
 
-build/x86-sanitize: $(X86_TEST) build/san-x86_decode.o build/san-x86_render.o build/san-risc_decode.o build/san-listing.o build/san-core.o
+build/x86-sanitize: $(X86_TEST) build/san-x86_decode.o build/san-x86_render.o build/san-risc_decode.o build/san-risc_float.o build/san-listing.o build/san-core.o
 	$(CC) $(CPPFLAGS) $(WARN) $(SAN) $(THREADS) -no-pie $(filter %.c %.o,$^) -o $@
+
+build/quartz-sanitize: $(QUARTZ_TEST) src/quartz_linear.h | build
+	$(CC) $(CPPFLAGS) $(WARN) $(SAN) -no-pie $(QUARTZ_TEST) -o $@
 
 build/digest-sanitize: tests/digest.c build/san-digest.o build/san-core.o
 	$(CC) $(CPPFLAGS) $(WARN) $(SAN) $(THREADS) -no-pie $^ -o $@
 
-sanitize: build/qs-sanitize build/numeric-sanitize build/runtime-sanitize build/team-sanitize build/placement-sanitize build/ranges-sanitize build/branches-sanitize build/artifacts-sanitize build/x86-sanitize build/risc-sanitize build/digest-test build/digest-sanitize
+sanitize: build/qs-sanitize build/numeric-sanitize build/runtime-sanitize build/team-sanitize build/placement-sanitize build/ranges-sanitize build/branches-sanitize build/compiler-memory-sanitize build/artifacts-sanitize build/x86-sanitize build/risc-sanitize build/digest-test build/digest-sanitize build/quartz-sanitize
+	./build/quartz-sanitize
 	./build/runtime-sanitize
 	./build/team-sanitize
 	./build/placement-sanitize
 	./build/numeric-sanitize
 	./build/ranges-sanitize
 	./build/branches-sanitize
+	./build/compiler-memory-sanitize
 	./build/x86-sanitize
 	./build/risc-sanitize
 	QS=build/qs-sanitize QS_IMAGE_TEST=build/artifacts-sanitize QS_DIGEST_TEST=build/digest-sanitize python3 -B -m unittest discover -s tests
@@ -215,12 +234,26 @@ build/placement-sanitize: tests/numa.c $(filter-out tests/%.c,$(RUNTIME_TEST)) $
 	$(CC) $(CPPFLAGS) $(WARN) $(SAN) $(THREADS) -no-pie -DQS_NUMA -DQS_THREADS -DQS_ASAN -Iruntime \
 	    $(filter %.c %.S,$^) -Wl,--wrap=linux_call -o $@
 
-race: build/team-race
+RACE = -O1 -g -fsanitize=thread -fno-omit-frame-pointer -ffp-contract=off
+
+build/race-%.o: src/%.c Makefile | build
+	$(CC) $(CPPFLAGS) $(WARN) $(THREADS) $(RACE) -DQS_AUDIT_NATIVE -MMD -MP -c $< -o $@
+
+build/qs-race: $(RACE_OBJECTS)
+	$(CC) $(THREADS) $(RACE) -no-pie $^ -o $@
+
+build/compiler-memory-race: tests/compiler_memory.c build/race-core.o
+	$(CC) $(CPPFLAGS) $(WARN) $(THREADS) $(RACE) -no-pie $^ -o $@
+
+race: build/team-race build/compiler-memory-race build/qs-race
 	./build/team-race
+	./build/compiler-memory-race
+	QS=build/qs-race python3 -B -m unittest discover -s tests -p test_inference.py
+	QS=build/qs-race python3 -B -m unittest discover -s tests -p test_parallel_imports.py
 
 build/team-race: tests/race.c tests/thread_heap.c tests/parallel.c tests/tasks.c $(filter-out tests/%.c,$(RUNTIME_TEST)) $(RUNTIME_HEADERS) | build
-	$(CC) $(CPPFLAGS) $(WARN) $(THREADS) -D_GNU_SOURCE -DQS_THREADS -O1 -g -fsanitize=thread \
-	    -fno-omit-frame-pointer -no-pie -ffp-contract=off -Iruntime $(filter %.c %.S,$^) -Wl,--wrap=linux_call -o $@
+	$(CC) $(CPPFLAGS) $(WARN) $(THREADS) -D_GNU_SOURCE -DQS_THREADS $(RACE) \
+	    -no-pie -Iruntime $(filter %.c %.S,$^) -Wl,--wrap=linux_call -o $@
 
 build/team-test build/team-sanitize: CPPFLAGS += -DQS_THREADS
 build/team-test build/team-sanitize: tests/thread_heap.c tests/parallel.c tests/tasks.c
@@ -231,5 +264,5 @@ build/runtime-test build/team-test: $(RUNTIME_TEST) $(RUNTIME_HEADERS) | build
 build/runtime-sanitize build/team-sanitize: $(RUNTIME_TEST) $(RUNTIME_HEADERS) | build
 	$(CC) $(CPPFLAGS) $(WARN) $(SAN) $(THREADS) -no-pie -DQS_ASAN -Iruntime $(filter %.c %.S,$^) -o $@
 
-DEPS = $(OBJECTS) $(SANITIZED) $(RUNTIME) $(V3) $(TEAM) $(TEAM_V3) $(NUMA) $(NUMA_TEAM)
+DEPS = $(OBJECTS) $(SANITIZED) $(RACE_OBJECTS) $(RUNTIME) $(V3) $(TEAM) $(TEAM_V3) $(NUMA) $(NUMA_TEAM)
 -include $(sort $(DEPS:.o=.d))

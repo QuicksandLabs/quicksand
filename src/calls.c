@@ -900,6 +900,7 @@ Ref method(Check *s, Node *n, Type expected) {
     Variable *list = n->a->kind == INDEX ? named_view_list(s, n->a->a) : NULL;
     if (named || list) {
         Variable *v = named ? lookup(s, n->a->token, false) : list;
+        if (v && named && pool_layout(v->ref.type)) return reset_arena(s, n, v);
         if (v && v->atomic) return atomic_method(s, n, v, NULL);
         if (!v && named && s->module->atomics) {
             AtomicCell *cell = global_atomic(s->module, n->a->token);

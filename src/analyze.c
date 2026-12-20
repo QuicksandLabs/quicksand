@@ -1,6 +1,7 @@
 #include "check.h"
 #include "links.h"
 #include "proof.h"
+#include "quartz.h"
 #include "lean.h"
 #include "context.h"
 #include "context_db.h"
@@ -57,6 +58,9 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->external_imports = false;
     instance->restored = false;
     instance->reuse = NULL;
+    instance->storage = NULL;
+    instance->full_slots = instance->frame_bytes = instance->saved = 0;
+    instance->no_calls = false;
     instance->query_facts = NULL;
     instance->projections = NULL;
     instance->proofs = NULL;
@@ -87,6 +91,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
         int slot = slots(&state, f->params[i].name, value_slots(instance->args[i]));
         if (record(instance->args[i]) && record(instance->args[i])->links)
             error(f->params[i].name, "a linked node cannot be passed by value");
+        if (pool_layout(instance->args[i])) error(f->params[i].name, "a pool owner cannot be passed by value");
         bool self = !i && instance_method(f);
         bool shared = self && !updates_receiver(f) &&
                       (f->member || linear(instance->args[i]) || record(instance->args[i])->view_of);
@@ -113,6 +118,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     Record *outputs = output_fields(instance);
     if (is_constructor(f)) slots(&state, f->name, value_slots(instance->result));
     else if (outputs) slots(&state, f->name, value_slots(instance->result));
+    if (instance->pointers && instance->pointers->links) pool_parameters(&state);
     for (int j = 0; j < f->count; ++j) {
         if ((j || !instance_method(f)) && linear(instance->args[j])) {
             Token *t = f->params[j].name;
@@ -185,6 +191,7 @@ static void stabilize_results(Program *program) {
                 changed = true;
                 continue;
             }
+            if (i->no_calls) continue;
             for (Instruction *op = i->first; op; op = op->next) {
                 if ((op->op != INVOKE && op->op != TASK_AWAIT) || !op->callee) continue;
                 if (op->imm == transfer_type(op->callee) &&
@@ -220,6 +227,35 @@ static bool compatible_sizes(Instance *i, const Type *bindings) {
     return true;
 }
 
+typedef struct InstanceChunk {
+    unsigned used, capacity;
+    Instance items[];
+} InstanceChunk;
+
+static Instance *new_instance(Program *program, Function *f, const Type *args) {
+    if (++program->instance_count > MAX_INSTANCES)
+        error(f->name, "specialization limit reached, check for unbounded recursion");
+    InstanceChunk *chunk = program->instance_chunk;
+    if (!chunk || chunk->used == chunk->capacity) {
+        unsigned n = program->instance_count < 256 ? (unsigned)program->instance_count : 256;
+        chunk = allocate(sizeof(*chunk) + n * sizeof(Instance));
+        chunk->capacity = n;
+        program->instance_chunk = chunk;
+    }
+    Instance *i = &chunk->items[chunk->used++];
+    i->function = f;
+    i->sibling = f->specializations;
+    f->specializations = i;
+    if (f->count) {
+        size_t bytes = (size_t)f->count * sizeof(Type);
+        i->args = allocate(bytes);
+        memcpy(i->args, args, bytes);
+    }
+    i->next = program->instances;
+    program->instances = i;
+    return i;
+}
+
 Instance *specialize_sizes(Program *program, Function *f, Type *args, int depth, Context *context,
                            unsigned profile, const Type *bindings) {
     return specialize_layout(program, f, args, depth, context, profile, bindings, NULL);
@@ -253,20 +289,12 @@ Instance *specialize_layout(Program *program, Function *f, Type *args, int depth
         return i;
     }
     if (count >= 64 || f->constraint) enforce_instances(f, args, context, count + 1);
-    if (depth > MAX_DEPTH || ++program->instance_count > MAX_INSTANCES)
-        error(f->name, "specialization limit reached, check for unbounded recursion");
-    Instance *instance = allocate(sizeof(Instance));
-    instance->function = f;
+    if (depth > MAX_DEPTH) error(f->name, "specialization limit reached, check for unbounded recursion");
+    Instance *instance = new_instance(program, f, args);
     instance->profile = (uint8_t)profile;
     instance->mock_contract = signature;
     instance->borrow_layout = layout;
     instance->context = context;
-    instance->sibling = f->specializations;
-    f->specializations = instance;
-    if (bytes) {
-        instance->args = allocate(bytes);
-        memcpy(instance->args, args, bytes);
-    }
     if (dimensions) {
         uint32_t *sizes = allocate(f->scheme->count * sizeof(*sizes));
         for (unsigned j = 0; j < f->scheme->count; ++j) {
@@ -277,8 +305,6 @@ Instance *specialize_layout(Program *program, Function *f, Type *args, int depth
         instance->sizes = sizes;
     }
     instance->result = constructed ? constructed : declared_result(instance);
-    instance->next = program->instances;
-    program->instances = instance;
     if (!restore_checks(program, instance)) lower_body(program, instance, depth);
     return instance;
 }
@@ -348,30 +374,83 @@ static void check_instance(Program *program, Instance *i) {
     uint64_t started = program->timings ? nanos() : 0;
     if (!i->restored) check_flow(i);
     if (i->arrays) prepare_first_touch(i);
-    assign_storage(i, program);
+    if (!i->storage) assign_storage(i, program);
+#ifdef QS_AUDIT_NATIVE
+    else {
+        Instance expected = *i;
+        expected.storage = NULL;
+        expected.saved = expected.frame_bytes = expected.full_slots = 0;
+        expected.reads_cpu = 0;
+        assign_storage(&expected, program);
+        if (expected.saved != i->saved || expected.frame_bytes != i->frame_bytes ||
+            expected.full_slots != i->full_slots || expected.reads_cpu != i->reads_cpu ||
+            memcmp(expected.storage, i->storage, (size_t)i->slots * sizeof(Storage)))
+            fatal("restored register layout differs from fresh allocation");
+    }
+#endif
     if (!i->restored) save_checks(program, i);
     prove_ranges(program, i);
     if (started) i->checking_ns += nanos() - started;
 }
 
 static void retain_entries(Program *program, Instance *checked) {
-    for (Instance *i = program->instances; i != checked; i = i->next)
-        i->retained = i->reachable || (!program->testing && !program->library && !trial_generator(i->function));
+    bool project = !program->testing && !program->library;
+    for (Instance *i = program->instances; i != checked; i = i->next) {
+        Function *f = i->function;
+        i->retained = i->reachable || (project && !f->module->dependency && !trial_generator(f));
+    }
+}
+
+static void lower_independent(Program *p, Instance *i) {
+    if (restore_checks(p, i)) return;
+    Program local = *p;
+    lower_body(&local, i, 0);
+}
+
+static Function *infer_batch(Program *p, Function *first) {
+    unsigned count = 0;
+    unsigned available = MAX_INSTANCES - (unsigned)p->instance_count;
+    for (Function *f = first; f && count < available && !f->specializations && independent_body(f); f = f->next)
+        ++count;
+    if (!count) return NULL;
+    Instance **items = count < 32 ? NULL : allocate(count * sizeof(*items));
+    Function *f = first;
+    for (unsigned n = 0; n < count; ++n) {
+        Type args[MAX_ARGS];
+        for (int j = 0; j < f->count; ++j) args[j] = f->params[j].type;
+        Instance *i = new_instance(p, f, args);
+        i->result = declared_result(i);
+        if (items) items[n] = i;
+        else lower_independent(p, i);
+        if (n + 1 < count) f = f->next;
+    }
+    if (items) parallel_inference(p, items, count, lower_independent);
+    return f;
 }
 
 void analyze(Program *program) {
     group_inputs(program);
     prepare_records(program);
     prepare_atomics(program);
+    prepare_lemmas(program);
     resolve_destroyers(program);
     prepare_contexts(program);
     if (program->has_models) prepare_models(program);
     check_implementations(program);
+    bool batches = program->jobs > 1 && !program->contexts && !program->cpu_regions &&
+                   !program->library && !program->querying && !program->testing && !program->has_tasks;
     for (Module *m = program->modules; m; m = m->next) {
         for (Record *r = m->records; r; r = r->next)
             if (!generic_record(r)) value_slots(r->type);
         for (Function *f = m->functions; f; f = f->next) {
             if (f->test) continue;
+            if (batches && m->name_count >= 32) {
+                Function *last = infer_batch(program, f);
+                if (last) {
+                    f = last;
+                    continue;
+                }
+            }
             bool entry = !f->receiver && m == program->root && is(f->name, "main") && notebook_entry(program, f);
             if (entry && f->count) unsupported(f->name, "main parameters");
             if (entry && program->library) error(f->name, "library cannot declare main");

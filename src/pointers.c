@@ -101,6 +101,12 @@ void pointer_parameter(Check *s, Variable *var, unsigned index) {
         track_link(s, var, index);
         return;
     }
+    if (pool_pointer(type)) {
+        pool_parameter(s, var, index);
+        include_pointer(&var->ref.pointer, (Pointer){.root = var, .parameter = index + 1});
+        remember_pointer(s, var->name, var->ref.slot, var->ref.pointer);
+        return;
+    }
     if (type & OPTIONAL_POINTER) unsupported(var->name, "a nullable pointer to a non-linked value");
     if (!plain_target(pointee(type)) && !((type & CONST_POINTER) && readable_union(pointee(type))))
         error(var->name, "expected a pointer to a scalar, plain record or read-only scalar union");
@@ -164,6 +170,7 @@ static void return_origin(Check *s, Token *site, Ref result, unsigned output) {
 }
 
 void pointer_return(Check *s, Token *site, Ref result) {
+    if (pool_pointer(result.type)) error(site, "a borrowed pool owner cannot be returned");
     if (linked_pointer(result.type))
         error(site, "a linked node pointer cannot escape its allocation without a lifetime proof");
     Record *r = borrowed_record(result.type);
@@ -446,6 +453,7 @@ Ref take_address(Check *s, Node *n) {
     if (indirect_field(n->a)) {
         Indirect place = indirect(s, n->a);
         if (linked_pointer(place.address.type)) unsupported(t, "borrowing a linked node field");
+        if (pool_pointer(place.address.type)) unsupported(t, "borrowing a pool field");
         int offset = place.target.slot;
         Ref result = reference(place.address.slot,
                                POINTER_TYPE | place.target.type | (place.address.type & (CONST_POINTER | INDEX_POINTER)));
@@ -479,12 +487,13 @@ Ref take_address(Check *s, Node *n) {
         !readable_union(root->ref.type))
         error(t, "cannot take a pointer into a constrained or managed group");
     Ref target = var->ref;
+    if (count && pool_layout(target.type)) unsupported(t, "borrowing a pool field");
     while (count) {
         if (!plain_group(record(target.type))) error(t, "pointer field requires a plain record");
         target = field_value(s, target, fields[--count]);
     }
     bool tagged = readable_union(target.type);
-    if (target.shape || (!plain_target(target.type) && !tagged))
+    if (target.shape || (!plain_target(target.type) && !tagged && !pool_layout(target.type)))
         error(t, "expected a pointer to a scalar or plain record");
     Type type = POINTER_TYPE | target.type;
     if (var->immutable || root->immutable || tagged) type |= CONST_POINTER;
@@ -534,12 +543,17 @@ static Ref load_target(Check *s, Token *t, Indirect place) {
 
 Ref dereference(Check *s, Node *n) {
     Indirect place = indirect(s, n);
+    if (pool_pointer(place.address.type)) return pool_read(s, n, place.address);
     if (linked_pointer(place.address.type)) return link_read(s, n, place.address);
     return load_target(s, n->token, place);
 }
 
 void pointer_assign(Check *s, Node *n) {
     Indirect place = indirect(s, n->a);
+    if (pool_pointer(place.address.type)) {
+        pool_write(s, n, place.address);
+        return;
+    }
     if (linked_pointer(place.address.type)) {
         link_write(s, n, place.address);
         return;

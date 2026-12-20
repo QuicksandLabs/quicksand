@@ -143,6 +143,7 @@ static void layout(Record *r, int depth) {
     if (r->active) error(r->name, "recursive record has no finite layout");
     if (depth > MAX_DEPTH) error(r->name, "nested record layout too deep");
     r->active = true;
+    layout_pool(r);
     int slots_total = 0;
     r->alignment = 1;
     for (int i = 0; i < r->count; ++i) {
@@ -152,10 +153,13 @@ static void layout(Record *r, int depth) {
             if (child->links) unsupported(field->name ? field->name : r->name, "a linked node stored by value");
             if (child->destroyers) unsupported(field->name ? field->name : r->name, "linear values inside aggregates");
             layout(child, depth + 1);
+            if (child->pool && !r->pool) unsupported(r->name, "embedding a pool owner by value");
             if (child->height >= MAX_DEPTH) error(r->name, "nested record layout too deep");
             if (r->height <= child->height) r->height = child->height + 1;
         }
-        if (!r->links && (pointer_type(field->type) || (child && child->borrow_count))) {
+        if (!r->links && !r->pool && (pointer_type(field->type) || (child && child->borrow_count))) {
+            if (pool_pointer(field->type))
+                error(field->name ? field->name : r->name, "a borrowed pool owner cannot be stored in an aggregate");
             if (linked_pointer(field->type))
                 error(field->name ? field->name : r->name, "a linked node pointer requires a reciprocal link field");
             if (pointer_type(field->type) && (field->type & OPTIONAL_POINTER))
@@ -443,6 +447,7 @@ Ref field_value(Check *s, Ref base, Token *name) {
 
 Ref aggregate(Check *s, Node *n, Record *r) {
     Token *t = n->token;
+    if (r && r->pool) error(t, "a pool owner must be created in a fresh named binding");
     if (r && r->links) error(t, "a linked node must be initialized with new");
     if (r && r->tag_type) error(t, "construct %s using a variant", r->name->text);
     Function *model = generic_record(r) ? record_signature(r) : NULL;

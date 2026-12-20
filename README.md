@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  Quicksand is a memory-safe systems language designed to be easier to read than JavaScript, with C-level control and no garbage collector.
+  Memory-safe systems language that's easier than JavaScript, with C-level control and no garbage collector.
 </p>
 
 <h3 align="center">
@@ -17,11 +17,11 @@
 
 ---
 
-- **[Safe by design.](SPEC.md#memory-safety)** Null dereferences, use-after-free, and data races are impossible in safe code.
+- **[Safe by design.](SPEC.md#memory-safety)** Buffer overflow, use-after-free, data races, and more are impossible in safe code.
 
 - **[375-byte Hello World.](tests/perf/hello.S)** Includes error handling on x86-64 Linux. No libc required.
 
-- **Compact lists.** A million 32-bit integers take 4 MB of element storage. No boxing.
+- **Unboxed dynamic collections.** A million 32-bit integers take 4 MB of element storage. No boxing.
 
 - **Prove it or fail the build.** `prove ensures result >= 0` rules out negative returns.
 
@@ -30,11 +30,6 @@
 Quicksand is in development. Some features in the [spec](SPEC.md) are still being built. Our [performance goals](SPEC.md#performance-and-deployment-goals) are faster builds than Go and faster programs than Rust, Zig, or C.
 
 ## How Quicksand compares
-
-**JavaScript**
-
-- ✅ Use familiar braces, list literals, and `await`.
-- 🔁 Grab the last item with `samples[-1]` where JavaScript uses [`samples.at(-1)`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/at).
 
 **C**
 
@@ -54,8 +49,8 @@ Quicksand is in development. Some features in the [spec](SPEC.md) are still bein
 
 **Go**
 
-- ✅ Start concurrent work with a single keyword.
-- 🔁 [`go f()`](https://go.dev/ref/spec#Go_statements) discards the return value. In Quicksand, `job = spawn f()` lets you get the result with `await job`.
+- ✅ Start concurrent work with a single keyword `spawn task()`.
+- 🔁 Quicksand's algebraic effect handlers support Rust-like "zero cost abstraction" and stackless coroutines.
 
 ## Build and install
 

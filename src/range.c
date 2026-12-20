@@ -1,9 +1,16 @@
 #include "proof.h"
+#include "quartz.h"
+#include "lean.h"
 #include "native_ops.h"
 #include "numeric.h"
 #include "pipeline.h"
 #include "rows.h"
 #include <stdlib.h>
+
+typedef struct {
+    unsigned from, count;
+    bool taken;
+} Predecessor;
 
 typedef struct {
     size_t first, end;
@@ -38,6 +45,7 @@ typedef struct RangeAnalysis {
     Iteration *iterations;
     RangeFact *values, *taken, *input, *outgoing;
     OperandRanges **operands;
+    Predecessor *predecessors;
     RangeFact result, output;
     Audit *audit;
     Audit *scratch;
@@ -45,7 +53,7 @@ typedef struct RangeAnalysis {
     ProofFrame proof;
     uint64_t audit_budget;
     unsigned passes;
-    bool replay, changed, returned, queued, callee_changed, args_changed, guards, pruned, packs_only;
+    bool replay, changed, returned, queued, callee_changed, args_changed, guards, pruned, packs_only, straight;
 } Analysis;
 
 const OperandRanges *operand_ranges(Instance *i, Instruction *op, size_t pc) {
@@ -120,18 +128,19 @@ static void forget(Analysis *a, RangeFact *fact, int slot, bool grows) {
     }
 }
 
-static void replace(Analysis *a, int slot, RangeFact value, bool grows) {
-    if (!slot) return;
-    if (a->observed[slot]) {
-        if (a->remaining < (unsigned)a->slots) {
-            a->remaining = 0;
-            return;
-        }
-        a->remaining -= (unsigned)a->slots;
-        for (int j = 1; j < a->slots; ++j) forget(a, &a->values[j], slot, grows);
-        forget(a, &value, slot, grows);
+static bool invalidate(Analysis *a, int slot, RangeFact *value, bool grows) {
+    if (a->remaining < (unsigned)a->slots) {
+        a->remaining = 0;
+        return false;
     }
-    a->values[slot] = value;
+    a->remaining -= (unsigned)a->slots;
+    for (int j = 1; j < a->slots; ++j) forget(a, &a->values[j], slot, grows);
+    forget(a, value, slot, grows);
+    return true;
+}
+
+static inline void replace(Analysis *a, int slot, RangeFact value, bool grows) {
+    if (slot && (!a->observed[slot] || invalidate(a, slot, &value, grows))) a->values[slot] = value;
 }
 
 static void assign(Analysis *a, int slot, RangeFact value) {
@@ -615,6 +624,49 @@ static void count_iterations(Analysis *a, size_t start) {
         a->iterations[update].safe_increment = true;
 }
 
+static void ancestors(Analysis *a) {
+    memset(a->predecessors, 0, a->blocks * sizeof(*a->predecessors));
+    for (size_t j = 0; j < a->blocks; ++j) {
+        if (!a->block[j].ready) continue;
+        Instruction *last = a->code[a->block[j].end - 1];
+        if (last->target && last->op != LABEL) {
+            Predecessor *edge = a->predecessors + a->leader[last->target->position - 1];
+            ++edge->count;
+            edge->from = (unsigned)j;
+            edge->taken = true;
+        }
+        if (j + 1 == a->blocks || last->op == JUMP || last->op == FINISH ||
+            last->op == PROPAGATE || last->op == FAIL) continue;
+        Predecessor *edge = a->predecessors + j + 1;
+        ++edge->count;
+        edge->from = (unsigned)j;
+        edge->taken = false;
+    }
+}
+
+static void path_conditions(Analysis *a, QuartzClause *q, size_t n, size_t pc) {
+    Instance *i = a->proof.instance;
+    q->guards = 0;
+    if (i->arguments != i->function->count || i->function->receiver || !a->predecessors) return;
+    for (unsigned depth = 0; n && depth < 64 && q->guards < QUARTZ_GUARDS; ++depth) {
+        Predecessor edge = a->predecessors[n];
+        if (!depth && pc == a->block[n].first && a->code[pc]->op == LABEL)
+            edge = (Predecessor){.count = 1, .from = (unsigned)n - 1};
+        if (edge.count != 1 || edge.from >= n) break;
+        n = edge.from;
+        RangeBlock *b = a->block + n;
+        Instruction *last = a->code[b->end - 1];
+        Instruction *test = comparison(a, b, last);
+        if (!test || (test->imm >> 8) < EQ || (test->imm >> 8) > GE) continue;
+        Type t = test->imm & 255;
+        int x = test->a, y = test->b;
+        if (!representable(t) || x <= 0 || y <= 0 || x > i->arguments || y > i->arguments ||
+            a->proof.changed[x] || a->proof.changed[y] ||
+            unqualified(i->args[x - 1]) != t || unqualified(i->args[y - 1]) != t) continue;
+        q->guard[q->guards++] = (QuartzGuard){test, edge.taken != (last->op == IF_FALSE)};
+    }
+}
+
 static bool step(Analysis *a, size_t n) {
     RangeBlock *b = a->block + n;
     if (!b->ready) return true;
@@ -631,6 +683,7 @@ static bool step(Analysis *a, size_t n) {
             frame.values = a->values;
             frame.inputs = a->input;
             goal->pending = assess(goal, frame);
+            if (goal->quartz) path_conditions(a, goal->quartz, n, pc);
         }
         if (a->replay && a->operands && !a->audit) {
             Instruction *op = a->code[pc];
@@ -713,17 +766,26 @@ static bool solve(Analysis *a, Instance *i) {
         }
         next += value_slots(i->args[j]);
     }
-    do {
-        a->changed = false;
-        for (size_t n = 0; n < a->blocks; ++n)
-            if (!step(a, n)) return false;
-    } while (a->changed);
+    if (a->straight && a->blocks == 1 && !a->audit) {
+        if (a->remaining <= a->count) return false;
+        a->remaining -= a->count;
+    } else {
+        do {
+            a->changed = false;
+            for (size_t n = 0; n < a->blocks; ++n)
+                if (!step(a, n)) return false;
+        } while (a->changed);
+    }
     a->replay = true;
     if (a->iterations && !a->audit)
         for (size_t pc = 0; pc < a->count; ++pc) a->iterations[pc].safe_increment = false;
     if (!a->audit && !a->packs_only) {
+        if (a->predecessors) ancestors(a);
         a->goal = i->proofs;
-        for (Obligation *g = a->goal; g; g = g->next) g->pending = OPEN_GOAL;
+        for (Obligation *g = a->goal; g; g = g->next) {
+            g->pending = OPEN_GOAL;
+            if (g->quartz) g->quartz->observed = g->quartz->published = false;
+        }
     }
     for (size_t n = 0; n < a->blocks; ++n)
         if (!step(a, n)) return false;
@@ -746,8 +808,10 @@ static void publish_packs(Analysis *a) {
 }
 
 static void publish(Analysis *a, Instance *i) {
-    for (Obligation *g = i->proofs; g; g = g->next)
+    for (Obligation *g = i->proofs; g; g = g->next) {
         if (!g->constant) g->state = g->pending;
+        if (g->quartz) g->quartz->published = g->quartz->observed;
+    }
     a->result = a->returned ? passed(a->output, i->result) : limits_of(i->result);
     a->args_changed = false;
     size_t offset = 0;
@@ -842,6 +906,17 @@ static void guard_expressions(Analysis *a) {
     }
 }
 
+static bool scalar_step(Instruction *op) {
+    if (op->target) return false;
+    switch (op->op) {
+    case CONSTANT: case COPY: case DROP: case CONVERT: case MATH: case COMPARE: case INVOKE: case FINISH:
+    case READ_BINDING: case WRITE_BINDING: case MUTATE_BINDING: case MOVE_BINDING: case END_BINDING:
+        return !vector_op(op);
+    default:
+        return false;
+    }
+}
+
 void prove_ranges(Program *p, Instance *i) {
     if (!i->first || (i->needs_cleanup && !i->stack_args)) return;
     Analysis a = {.slots = i->slots, .width = (size_t)i->slots * sizeof(RangeFact)};
@@ -851,11 +926,13 @@ void prove_ranges(Program *p, Instance *i) {
         a.packs_only = true;
     }
     a.remaining = (uint64_t)p->proof_budget * 16;
+    a.straight = true;
     bool iteration = false;
     bool candidate = i->result != VOID && i->result != NEVER && !i->function->test && p->main != i &&
                      (representable(i->result) || unqualified(i->result) == BOOL || sequence(i->result));
     for (Instruction *op = i->first; op; op = op->next) {
         if (op->op >= SCHED_OPEN && op->op <= POINTER_EQUAL) return;
+        if (a.straight && !scalar_step(op)) a.straight = false;
         bool handle = a.packs_only && (op->op == ACQUIRE || op->op == CONSUME);
         if ((op->op >= BORROW_VIEW && !handle && !row_operation(op)) ||
             (op->op >= ENTER_SCOPE && op->op < ITER_BEGIN)) return;
@@ -929,6 +1006,11 @@ void prove_ranges(Program *p, Instance *i) {
         ++block;
     }
     a.block[block - 1].end = a.count;
+    for (Obligation *g = i->proofs; g; g = g->next) {
+        if (!g->quartz) continue;
+        a.predecessors = allocate(a.blocks * sizeof(*a.predecessors));
+        break;
+    }
     bool complete = a.remaining && analyze_ranges(&a, i);
     if (a.packs_only) return;
     if (a.guards || complete) {
@@ -1046,7 +1128,8 @@ void validate_window(Instance *i, size_t start, size_t body, size_t end) {
     protect_inputs(a, audit, start, body, false);
 }
 
-static bool inputs(Instance *i) {
+static bool inputs(Program *p, Instance *i) {
+    if (p->conformance && p->conformance->target == i && p->proof_report) return false;
     if (!i->caller_count || !i->arguments || i->arguments != i->function->count ||
         i->exported || i->external_variant || i->function->test || i->function->receiver) return false;
     Analysis *a = i->ranges;
@@ -1066,6 +1149,7 @@ static bool inputs(Instance *i) {
     for (int j = 0; j < i->arguments; ++j) {
         RangeFact before = a->input ? a->input[j] : limits_of(i->args[j]);
         if (!same(before, facts[j])) changed = true;
+        if (facts[j].length || facts[j].below || facts[j].ceiling) a->straight = false;
         if (facts[j].length) a->observed[facts[j].length] = true;
         if (facts[j].below) a->observed[facts[j].below] = true;
         if (facts[j].ceiling) a->observed[facts[j].ceiling] = true;
@@ -1111,7 +1195,7 @@ void propagate_ranges(Program *p) {
         Instance *i = q.instances[--q.count];
         Analysis *a = i->ranges;
         a->queued = false;
-        if (!inputs(i) && !a->callee_changed) continue;
+        if (!inputs(p, i) && !a->callee_changed) continue;
         a->callee_changed = false;
         RangeFact previous = a->result;
         uint64_t started = p->timings ? nanos() : 0;

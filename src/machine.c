@@ -1370,7 +1370,7 @@ void initialize_atomics(Encoder *e, Program *p) {
     }
     for (Module *m = p->modules; m; m = m->next) {
         for (AtomicCell *cell = m->atomics; cell; cell = cell->next) {
-            if (!cell->used || !cell->initial) continue;
+            if (!cell->retained || !cell->initial) continue;
             load_constant(e, AX, cell->initial);
             Instruction op = {.cell = cell};
             atomic_move(e, &op, atomic_width(cell->type), 0x88);

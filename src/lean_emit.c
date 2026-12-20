@@ -1,4 +1,5 @@
 #include "lean_model.h"
+#include "quartz.h"
 #include <inttypes.h>
 #include <stdarg.h>
 
@@ -292,6 +293,8 @@ static void statement(LeanModel *m, LeanRoutine *owner, Instruction *op, size_t 
                         op->handled & (1u << r) ? "runtime, handled" : "runtime";
     lean_write(b, "def %s_analysis : String := \"%s\"\n", name, state);
     if (!predicate) certificate(m, owner, op, pc, r, name);
+    else if (op->obligation->state == QUARTZ_CHECKED)
+        quartz_lean(b, name, op->obligation->quartz);
     lean_write(b, "\n");
 }
 
@@ -366,7 +369,9 @@ void lean_definition(LeanModel *m, LeanRoutine *r) {
             error(op->token, "unresolved branch in Lean model");
         if (mapping && dest) dest = mapping[dest];
         lean_write(b, "    ⟨");
-        operation(m, op, dest);
+        if (g && g->quartz && op->op == IF_FALSE && op->target == g->quartz->premise_end)
+            lean_write(b, ".premise %d %zu", op->a, dest);
+        else operation(m, op, dest);
         lean_write(b, ", %zu, %u, %u⟩%s\n", is_transfer(op->op) ? 0 : dest,
                    observe(m, r, op, pc - 1), op->token->line, op->next || g ? "," : "");
     }
