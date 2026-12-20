@@ -29,27 +29,73 @@ Type interface_view(TypeRule *rule) {
     return view_type(rule->views->base);
 }
 
-Function *interface_method(Record *base, Token *name) {
-    for (TypeMember *m = base->interface->members; m; m = m->next) {
-        Function *signature = m->signature;
-        if (!m->method || !is(name, signature->name->text)) continue;
-        if (m->slot) return m->slot;
-        if (signature->count == MAX_ARGS) error(name, "too many parameters for a dynamic method");
-        Function *f = m->slot = allocate(sizeof(Function));
-        *f = *signature;
-        f->receiver = base;
-        ++f->count;
-        f->params = allocate((size_t)f->count * sizeof(Param));
-        Token *self = allocate(sizeof(Token));
-        *self = *signature->name;
-        self->text = "this";
-        self->length = 4;
-        f->params[0] = (Param){.name = self, .type = base->view->type};
-        if (signature->count)
-            memcpy(f->params + 1, signature->params, (size_t)signature->count * sizeof(Param));
-        return f;
+static Function *member_slot(Record *base, TypeMember *m, Token *name) {
+    if (m->slot) return m->slot;
+    Function *signature = m->signature;
+    if (signature->count == MAX_ARGS) error(name, "too many parameters for a dynamic method");
+    Function *f = m->slot = allocate(sizeof(Function));
+    *f = *signature;
+    f->receiver = base;
+    ++f->count;
+    f->params = allocate((size_t)f->count * sizeof(Param));
+    Token *self = allocate(sizeof(Token));
+    *self = *signature->name;
+    self->text = "this";
+    self->length = 4;
+    f->params[0] = (Param){.name = self, .type = base->view->type};
+    if (signature->count)
+        memcpy(f->params + 1, signature->params, (size_t)signature->count * sizeof(Param));
+    if (base->interface->kind == CALLABLE) {
+        for (int j = 1; j < f->count; ++j) {
+            Token *arg = allocate(sizeof(Token));
+            *arg = *f->params[j].name;
+            arg->text = format("$%d", j);
+            arg->length = (uint32_t)strlen(arg->text);
+            arg->kind = NAME;
+            f->params[j].name = arg;
+        }
     }
+    return f;
+}
+
+Function *interface_method(Record *base, Token *name) {
+    if (base->interface->kind == CALLABLE) return NULL;
+    for (TypeMember *m = base->interface->members; m; m = m->next)
+        if (m->method && is(name, m->signature->name->text)) return member_slot(base, m, name);
     return NULL;
+}
+
+Function *callable_slot(Record *base) {
+    TypeMember *m = base->interface->members;
+    return member_slot(base, m, m->signature->name);
+}
+
+static bool same_signature(Function *a, Function *b) {
+    if (a->count != b->count || a->result != b->result || a->result_access != b->result_access ||
+        a->outcomes != b->outcomes || a->reason_mask != b->reason_mask ||
+        memcmp(a->reason_order, b->reason_order, sizeof(a->reason_order)))
+        return false;
+    for (int j = 0; j < a->count; ++j)
+        if (a->params[j].type != b->params[j].type || a->params[j].text_access != b->params[j].text_access)
+            return false;
+    return true;
+}
+
+Type callable_view(Program *program, TypeRule *rule) {
+    Function *signature = rule->members->signature;
+    for (TypeRule *at = program->callable_views; at; at = at->next_view)
+        if (same_signature(at->members->signature, signature)) return interface_view(at);
+    rule->next_view = program->callable_views;
+    program->callable_views = rule;
+    return interface_view(rule);
+}
+
+TypeRule *callable_view_rule(Type type) {
+    if (type < 256) return NULL;
+    Record *view = record(type);
+    if (!view || !view->view_of || !view->view_of->interface) return NULL;
+    TypeRule *rule = view->view_of->interface;
+    return rule->kind == CALLABLE ? rule : NULL;
 }
 
 static void schedule(Program *p, InterfaceSlot *slot) {
@@ -115,6 +161,60 @@ Instance *interface_call(Check *s, Record *base, Function *method, Type *types, 
     return contract;
 }
 
+static Node *syntax_node(Kind kind, Token *token) {
+    Node *n = allocate(sizeof(Node));
+    n->kind = kind;
+    n->token = token;
+    return n;
+}
+
+typedef struct CallableEntry {
+    Function *slot, *entry;
+    struct CallableEntry *next;
+} CallableEntry;
+
+static Function *callable_entry(Record *r, Function *slot) {
+    for (CallableEntry *at = r->entries; at; at = at->next)
+        if (at->slot == slot) return at->entry;
+    Function *callable = r->callable;
+    Function *f = allocate(sizeof(Function));
+    CallableEntry *cached = allocate(sizeof(CallableEntry));
+    *cached = (CallableEntry){slot, f, r->entries};
+    r->entries = cached;
+    f->module = callable->module;
+    f->name = allocate(sizeof(Token));
+    *f->name = *slot->name;
+    unsigned ordinal = 1;
+    for (Function *at = callable->module->lambdas; callable->owner && at && at != callable; at = at->next) ++ordinal;
+    f->name->text = callable->owner ? format("lambda #%u", ordinal) : format("fn %s", callable->name->text);
+    f->name->length = (uint32_t)strlen(f->name->text);
+    f->start = callable->start;
+    f->end = callable->end;
+    f->receiver = r;
+    f->count = slot->count;
+    f->params = allocate((size_t)f->count * sizeof(Param));
+    memcpy(f->params, slot->params, (size_t)f->count * sizeof(Param));
+    f->params[0].type = r->type;
+    Node *call = syntax_node(CALL, slot->name);
+    call->a = syntax_node(IDENT, f->params[0].name);
+    Node **tail = &call->b;
+    for (int j = 1; j < f->count; ++j) {
+        Node *arg = syntax_node(ARGUMENT, f->params[j].name);
+        arg->a = syntax_node(IDENT, f->params[j].name);
+        *tail = arg;
+        tail = &arg->next;
+    }
+    Node *body = f->body = syntax_node(BLOCK, slot->name);
+    if (slot->result == VOID) {
+        body->a = syntax_node(EVAL, slot->name);
+        body->a->a = call;
+    } else {
+        body->a = syntax_node(RETURN, slot->name);
+        body->a->a = call;
+    }
+    return f;
+}
+
 void complete_dispatch(Program *p) {
     while (p->pending_slots) {
         InterfaceSlot *slot = p->pending_slots;
@@ -124,7 +224,8 @@ void complete_dispatch(Program *p) {
         InterfaceViews *views = rule->views;
         while (d->count < views->count) {
             Record *receiver = views->receivers[d->count];
-            Function *method = find_method(receiver, d->contract->name);
+            Function *method = rule->kind == CALLABLE ? callable_entry(receiver, d->contract) :
+                               find_method(receiver, d->contract->name);
             if (!method) error(receiver->name, "missing dynamic method '%s'", d->contract->name->text);
             if (operator_function(method) || updates_receiver(method))
                 error(method->name, "an operator or mutating member cannot occupy a read-only dynamic slot");
@@ -143,7 +244,7 @@ void complete_dispatch(Program *p) {
                 args[0] = view_type(receiver);
             }
             Instance *target = specialize_profile(p, method, args, 0, d->context, d->profile);
-            check_interface_method(p, rule, method->name, d->contract, target);
+            if (rule->kind != CALLABLE) check_interface_method(p, rule, method->name, d->contract, target);
             d->targets[d->count++] = target;
         }
         d->receivers = views->receivers;

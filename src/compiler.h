@@ -165,6 +165,7 @@ struct Record {
     Record *base, *view, *view_of;
     struct RowShape *row_shapes;
     Function *properties, *constructor, *callable;
+    struct CallableEntry *entries;
     Context *callable_context;
     Node *invariants;
     Token *self;
@@ -663,6 +664,7 @@ typedef struct {
     struct Catalog *catalogs;
     struct TypeCheck *type_checks;
     struct InterfaceSlot *pending_slots;
+    struct TypeRule *callable_views;
     struct HeapBound *heap_bounds;
     bool has_context, has_views, has_invariants, has_tasks;
     unsigned global_bytes;

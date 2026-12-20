@@ -238,7 +238,43 @@ static const char *callable_name(Function *f) {
     return format("'%s'", f->name->text);
 }
 
+static unsigned declared_outcomes(Function *f);
+
+static void require_view(TypeRule *rule, TypeRule *view, Token *site) {
+    Function *signature = rule->members->signature, *f = view->members->signature;
+    const char *bound = rule->name->text, *name = view->name->text;
+    if (f->count != signature->count)
+        error(site, "%s takes %d argument%s but %s passes %d", name, f->count, f->count == 1 ? "" : "s",
+              bound, signature->count);
+    for (int j = 0; j < f->count; ++j) {
+        Type declared = signature->params[j].type, accepted = f->params[j].type;
+        if (accepted != declared && !implicit(declared, accepted))
+            error(site, "argument %d of %s takes %s, but %s passes %s", j + 1, name, type_string(accepted),
+                  bound, type_string(declared));
+        if (f->params[j].text_access > signature->params[j].text_access)
+            error(site, "%s requires stronger access to argument %d than %s permits", name, j + 1, bound);
+    }
+    if (f->result != signature->result)
+        error(site, "%s returns %s but %s requires %s", name, type_string(f->result), bound,
+              type_string(signature->result));
+    if (f->result_access < signature->result_access)
+        error(site, "%s weakens the result access required by %s", name, bound);
+    unsigned missing = f->outcomes & ~signature->outcomes;
+    if (missing)
+        error(site, "%s can propagate an outcome that %s does not declare, add '%s' to its result", name,
+              bound, missing & PANIC ? "panic" : missing & ERROR ? "err" : "?");
+    unsigned typed = (signature->reason_mask & ERROR_MASK ? ERROR_MASK : 0) |
+                     (signature->reason_mask & PANIC_MASK ? PANIC_MASK : 0);
+    if (declared_outcomes(f) & typed & ~signature->reason_mask)
+        error(site, "%s exceeds the failure types listed by %s", name, bound);
+}
+
 static void require_callable(Check *s, TypeRule *rule, Type type, Token *site) {
+    TypeRule *view = callable_view_rule(type);
+    if (view) {
+        require_view(rule, view, site);
+        return;
+    }
     Record *r = record(type);
     const char *bound = rule->name->text;
     if (!r || !r->callable) error(site, "%s requires a function value, got %s", bound, type_string(type));

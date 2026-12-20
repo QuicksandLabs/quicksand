@@ -131,7 +131,8 @@ Type common(Type a, Type b, Token *where) {
     }
     if ((floating(a) || floating(b)) && implicit(a, F64) && implicit(b, F64)) return F64;
     if (record(a) && record(b) && record(a)->callable && record(b)->callable)
-        unsupported(where, "choosing between function values at run time");
+        error(where, "choosing between function values at run time needs a declared function type, "
+                     "such as fn(int) -> int f = a if c else b");
     error(where, "incompatible types %s and %s, use an explicit cast", type_string(a), type_string(b));
 }
 

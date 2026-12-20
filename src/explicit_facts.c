@@ -186,7 +186,10 @@ static void instruction(Decisions *decisions, Instruction *op) {
     }
     if (op->inactive) return;
     if (op->op == INVOKE) {
-        if (op->dispatch && op->dispatch->base)
+        if (op->dispatch && op->dispatch->base && op->dispatch->base->interface &&
+            op->dispatch->base->interface->kind == CALLABLE)
+            note(decisions, site, 2, format("%s value selects its target at run time", op->dispatch->base->name->text));
+        else if (op->dispatch && op->dispatch->base)
             note(decisions, site, 2, format("dyn %s selects slot %u for %s", op->dispatch->base->name->text,
                                            op->dispatch->index, op->dispatch->contract->name->text));
         for (size_t i = 0; i < target_count(op); ++i)
@@ -194,7 +197,9 @@ static void instruction(Decisions *decisions, Instruction *op) {
                  format("resolved call %s", instance_label(decisions->scope, target_at(op, i), level >= 3)));
     }
     if (op->op == BORROW_VIEW && op->contract)
-        note(decisions, site, 2, format("forms dyn %s from %s", op->contract->name->text, type_string((Type)op->imm)));
+        note(decisions, site, 2, format("forms %s%s from %s", op->contract->interface &&
+                                        op->contract->interface->kind == CALLABLE ? "" : "dyn ",
+                                        op->contract->name->text, type_string((Type)op->imm)));
     if (op->op == CONVERT)
         note(decisions, site, 2, format("conversion %s to %s", type_string(op->imm & 255), type_string(op->imm >> 8)));
     if (op->op == TRANSCODE)

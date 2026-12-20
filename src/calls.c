@@ -183,7 +183,7 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
             continue;
         }
         if (provided) provided[index] = NULL;
-        Type expected = bound ? bound->params[index].type : f->params[index].type;
+        Type expected = bound && !actual.type ? bound->params[index].type : f->params[index].type;
         Type variable = bindings ? f->scheme->parameters[index].variable : UNKNOWN;
         if (bindings && f->scheme->parameters[index].application && !arguments.value.type &&
             (arg->a->kind == CALL || arg->a->kind == ARRAY || arg->a->kind == TUPLE ||
@@ -209,12 +209,13 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
             }
         }
         Record *r = record(list_leaf(f->params[index].type));
+        Type function_view = r && r->view_of ? UNKNOWN : callable_view_source(s, arg->a);
         Ref v;
         if (arguments.value.type) v = convert(s, arg->token, arguments.value, expected, false);
         else if (first && arg == n->b) v = convert(s, arg->token, *first, f->params[index].type, false);
-        else if (r && r->view_of) {
+        else if ((r && r->view_of) || function_view) {
             Receivers *owners = NULL;
-            v = view_argument(s, arg->a, f->params[index].type, &owners);
+            v = view_argument(s, arg->a, function_view ? function_view : f->params[index].type, &owners);
             borrow(&borrowed, owners, arg->a->token);
         } else v = parameter_value(s, arg->a, expected, f->params[index].shape);
         if (bound) {
@@ -806,8 +807,9 @@ Ref function_value(Check *s, Token *site, Function *f) {
         Token *name = f->params[f->count - f->captures + j].name;
         Variable *v = lookup(s, name, false);
         if (!v) error(name, "captured name '%s' is not in scope where the lambda is created", name->text);
-        Node read = {.kind = IDENT, .token = name};
-        values[j] = value(s, &read, UNKNOWN);
+        Node *read = allocate(sizeof(Node));
+        *read = (Node){.kind = IDENT, .token = name};
+        values[j] = value(s, read, UNKNOWN);
         if (!capturable(values[j].type))
             unsupported(name, format("capturing a %s variable in a lambda", type_string(values[j].type)));
         for (Loop *loop = s->loop; loop; loop = loop->outer) {
@@ -820,8 +822,9 @@ Ref function_value(Check *s, Token *site, Function *f) {
     }
     Record *r = capture_record(s, f, values);
     if (!f->captures) {
-        Node empty = {.kind = CALL, .token = site};
-        return aggregate(s, &empty, r);
+        Node *empty = allocate(sizeof(Node));
+        *empty = (Node){.kind = CALL, .token = site};
+        return aggregate(s, empty, r);
     }
     int dst = slots(s, site, r->slots);
     for (int j = 0; j < r->count; ++j)
@@ -851,10 +854,24 @@ static Ref invoke_value(Check *s, Node *n, Ref callee, Function *bound) {
     return invoke(s, n, r->callable, (Ref){0});
 }
 
+static Ref invoke_view(Check *s, Node *n, Variable *v, Variable *list) {
+    Ref view = list ? read_view(s, n->a, list) : dynamic_receiver(s, v);
+    if (!list) lookup(s, n->a->token, true);
+    if (pure_clause(s)) error(n->token, "contract requires a pure expression");
+    Record *base = record(view.type)->view_of;
+    s->callee_bound = base->interface->members->signature;
+    return invoke(s, n, callable_slot(base), view);
+}
+
 Ref call(Check *s, Node *n, Type expected) {
     Token *name = n->a->token;
+    if (n->a->kind == INDEX) {
+        Variable *list = named_view_list(s, n->a->a);
+        if (list && callable_view_rule(element(list->ref.type))) return invoke_view(s, n, NULL, list);
+    }
     if (n->a->kind != IDENT) return invoke_value(s, n, value(s, n->a, UNKNOWN), NULL);
     Variable *local = lookup(s, name, false);
+    if (local && callable_view_rule(local->ref.type)) return invoke_view(s, n, local, NULL);
     if (local && callable_record(local->ref.type))
         return invoke_value(s, n, value(s, n->a, UNKNOWN), local->bound);
     if (is(name, "old") && s->contract) return old_value(s, n);
