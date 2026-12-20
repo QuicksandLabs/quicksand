@@ -130,6 +130,8 @@ Type common(Type a, Type b, Token *where) {
         }
     }
     if ((floating(a) || floating(b)) && implicit(a, F64) && implicit(b, F64)) return F64;
+    if (record(a) && record(b) && record(a)->callable && record(b)->callable)
+        unsupported(where, "choosing between function values at run time");
     error(where, "incompatible types %s and %s, use an explicit cast", type_string(a), type_string(b));
 }
 
@@ -283,6 +285,11 @@ Ref convert(Check *s, Token *t, Ref v, Type target, bool cast) {
         v.type = target;
         return v;
     }
+    Record *from = record(v.type), *to = record(target);
+    if (from && to && from->callable && from->callable == to->callable)
+        error(t, "a function value cannot leave the apply block that created it");
+    if (from && to && from->callable && to->callable)
+        unsupported(t, "rebinding a function value to a different function");
     bool numeric = (integer(v.type) || floating(v.type)) && (integer(target) || floating(target));
     if (!numeric || (!cast && !implicit(v.type, target))) {
         if (!cast && floating(v.type) && integer(target))
@@ -359,6 +366,8 @@ Ref math_op(Check *s, Token *t, Operator op, Ref a, Ref b) {
 }
 
 Ref compare(Check *s, Token *t, Operator op, Ref a, Ref b) {
+    Record *left = record(list_leaf(a.type)), *right = record(list_leaf(b.type));
+    if ((left && left->callable) || (right && right->callable)) error(t, "function values cannot be compared");
     if (op != CONTAINS && (quantity(a.type) || quantity(b.type))) return quantity_operation(s, t, op, a, b);
     if (pointer_type(a.type) || pointer_type(b.type)) {
         if (pointer_type(a.type)) a = pointer_value(s, a);

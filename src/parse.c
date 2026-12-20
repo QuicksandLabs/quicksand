@@ -812,8 +812,53 @@ static bool named_allocator(Parser *p) {
     return is(ahead(p, end), ")") && ahead(p, end + 1)->kind == NAME && is(ahead(p, end + 2), "{");
 }
 
+static bool lambda_header(Parser *p) {
+    Token *open = p->at;
+    if (!is(open, "(") || open == p->module->tokens.data || !one_of(open - 1, "= ( , [ return")) return false;
+    int depth = 0;
+    Token *close = open;
+    for (; close < p->end; ++close) {
+        if (one_of(close, "( [")) ++depth;
+        else if (one_of(close, ") ]") && !--depth) break;
+    }
+    if (close + 1 >= p->end || !is(close, ")") || !is(close + 1, "{") || close[1].newline) return false;
+    if (close == open + 1) return true;
+    Token *last = close - 1;
+    if (close == open + 2 && last->kind == NAME && type_name(last->text)) return false;
+    return (last->kind == NAME && !type_name(last->text)) || last->kind == NUMBER || last->kind == REAL ||
+           last->kind == STRING || last->kind == CHARACTER;
+}
+
+static Node *lambda(Parser *p) {
+    Token *open = p->at;
+    Function *owner = p->function;
+    Function *f = allocate(sizeof(Function));
+    f->module = p->module;
+    f->start = open;
+    f->owner = owner;
+    f->name = allocate(sizeof(Token));
+    *f->name = *open;
+    f->name->kind = NAME;
+    f->name->text = "lambda";
+    f->name->length = 6;
+    p->function = f;
+    int group = p->group;
+    parameters(p, f);
+    if (f->scheme) unsupported(f->name, "generic parameters on a lambda");
+    p->group = 0;
+    f->body = block(p);
+    p->group = group;
+    f->end = p->at;
+    p->function = owner;
+    Function **tail = &p->module->lambdas;
+    while (*tail) tail = &(*tail)->next;
+    *tail = f;
+    return node(LAMBDA, open);
+}
+
 static Node *primary(Parser *p) {
     Token *t = p->at;
+    if (lambda_header(p)) return lambda(p);
     if (is(t, "new") && ((ahead(p, 1)->kind == NAME && is(ahead(p, 2), "{")) || named_allocator(p))) {
         ++p->at;
         Node *n = node(NEW_NODE, t);
@@ -2151,6 +2196,12 @@ static void index_function(Module *m, Function *f) {
 
 Function *resolve(Module *m, Token *name) {
     return m->names ? *position(m, name, NULL, false) : NULL;
+}
+
+Function *lambda_function(Module *m, Token *open) {
+    for (Function *f = m->lambdas; f; f = f->next)
+        if (f->start == open) return f;
+    fatal("missing lambda declaration");
 }
 
 Function *resolve_lemma(Module *m, Token *name) {

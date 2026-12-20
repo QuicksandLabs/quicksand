@@ -111,6 +111,7 @@ struct Check {
     Module *module;
     Instance *instance, *usage;
     Context *context;
+    Record *callee_value;
     struct ContextPath *path;
     struct Guard *guards;
     Variable *vars, *parameters, *receiver;
@@ -335,6 +336,10 @@ void assign_tuple(Check *s, Node *n);
 void tuple_addresses(Check *s, Node *call, Variable *vars, Module *module, TypeBindings bindings);
 Ref assignment_base(Check *s, Node *n, Variable **root);
 Ref call(Check *s, Node *n, Type expected);
+Ref function_value(Check *s, Token *site, Function *f);
+Function *named_function(Check *s, Token *name);
+bool captured_name(Check *s, Token *name);
+bool captures_block_context(Check *s, Type type);
 Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first, Node *thread);
 void resolve_tasks(Program *program);
 void connect_tasks(Program *program);

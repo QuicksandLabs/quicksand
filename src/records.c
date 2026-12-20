@@ -271,6 +271,8 @@ bool large_value(Type type) {
 }
 
 const char *record_name(Record *r) {
+    if (r->callable && r->callable->owner) return format("lambda %u:%u", r->name->line, r->name->column);
+    if (r->callable) return format("fn %s", r->name->text);
     if (r->view_of) return format("dyn %s", record_name(r->view_of));
     if (r->open_tuple || (r->application && !generic_record(r))) return pattern_name(NULL, r->type);
     if (!r->tuple) return r->name->text;

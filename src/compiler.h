@@ -53,7 +53,7 @@ typedef enum {
     ASSERT, EVAL, MATCH, ARM, ARGUMENT, CLAUSE, QUANTIFIER, TUPLE, FIELD, MEASURE, DESTRUCT,
     COMPTIME, CPU_DISPATCH, PRECHECK, RELEASE, TABLE_LITERAL, ISEL, SELECTION_BLOCK, ENCODING_BLOCK,
     SPREAD, OBJECTIVE, GOTO, GOTO_LABEL, BECOME, HOIST, UNSWITCH, APPLY, THREAD_SCOPE, TRANSACTION_BODY,
-    PARALLEL_LOOP, SPAWN, AWAIT, ATOMIC_DECL, ADDRESS_OF, DEREFERENCE, NEW_NODE, PROPERTY, ASSUME, EVENT, NOTE, PIN_CASE
+    PARALLEL_LOOP, SPAWN, AWAIT, ATOMIC_DECL, ADDRESS_OF, DEREFERENCE, NEW_NODE, PROPERTY, ASSUME, EVENT, NOTE, PIN_CASE, LAMBDA
 } Kind;
 
 enum { BUILD_LIST, BUILD_DICT, BUILD_SET, BUILD_FLAT_DICT, BUILD_FLAT_SET };
@@ -164,7 +164,8 @@ struct Record {
     uint8_t row_layout;
     Record *base, *view, *view_of;
     struct RowShape *row_shapes;
-    Function *properties, *constructor;
+    Function *properties, *constructor, *callable;
+    Context *callable_context;
     Node *invariants;
     Token *self;
     unsigned method_count;
@@ -227,6 +228,8 @@ struct Function {
     struct ParallelLoop *parallel;
     struct TrialSettings *trial;
     Node *body, *contracts, *targets;
+    Function *owner;
+    Record *value_type;
     Function *next;
 };
 
@@ -270,7 +273,7 @@ struct Module {
     size_t name_count, name_capacity;
     struct TypeRules *type_rules;
     Record *records;
-    Function *functions, *lemmas;
+    Function *functions, *lemmas, *lambdas;
     Scope *defaults;
     Import *imports;
     unsigned import_count;
@@ -752,6 +755,7 @@ static inline bool is(const Token *t, const char *text) {
 }
 Module *parse(Program *program, char *path, Token *site);
 Function *resolve(Module *module, Token *name);
+Function *lambda_function(Module *module, Token *open);
 Function *resolve_public(Module *module, Token *name);
 Function *declared_method(Record *receiver, Token *name);
 bool math_member(Token *name);

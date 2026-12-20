@@ -32,6 +32,7 @@ static bool plain_group(Type type) {
 
 static bool basic(Type type) {
     type = unit_storage(type);
+    if (record(type) && record(type)->callable) return true;
     if (pointer_type(type)) return !(type & INDEX_POINTER) && plain_group(pointee(type));
     return scalar_word(type) || string(type);
 }

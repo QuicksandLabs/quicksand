@@ -29,6 +29,7 @@ SEEDS += [
     b'raw = read_line(stdin)\nw = utf16(raw)\nprint(w.replace("a","b"), w.len(), utf8(w))',
     b'xs = [utf16("a"), utf16("b")]\nxs.sort()\nprint(xs.join(""))',
     b'int panic f(int x) { return x * x }\nprint(f(1))',
+    b'twice(f, x) { return f(f(x)) }\ng = (int v) { return v * 2 }\nprint(twice(g, 3), (() { return 1 })())',
     b'let x = [1,2,3]\nprint(x[-1::2], x[:])',
     b'match none ?? 3 { ok(x) => print(x) none => return }',
     b'print(f"hi {1 + 2} {{ }} {f"{3}"}")',
