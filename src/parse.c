@@ -829,18 +829,25 @@ static bool named_allocator(Parser *p) {
 static bool lambda_header(Parser *p) {
     Token *open = p->at;
     if (!is(open, "(") || open == p->module->tokens.data || !one_of(open - 1, "= ( , [ return")) return false;
-    int depth = 0;
+    int depth = 0, braces = 0;
+    bool has_default = false;
     Token *close = open;
     for (; close < p->end; ++close) {
         if (one_of(close, "( [")) ++depth;
         else if (one_of(close, ") ]") && !--depth) break;
+        if (is(close, "{")) ++braces;
+        else if (is(close, "}")) --braces;
+        else if (depth == 1 && !braces) {
+            if (is(close, "=")) has_default = true;
+            else if (is(close, ",")) has_default = false;
+        }
     }
     if (close + 1 >= p->end || !is(close, ")") || !is(close + 1, "{") || close[1].newline) return false;
     if (close == open + 1) return true;
     Token *last = close - 1;
     if (close == open + 2 && last->kind == NAME && type_name(last->text)) return false;
     return (last->kind == NAME && !type_name(last->text)) || last->kind == NUMBER || last->kind == REAL ||
-           last->kind == STRING || last->kind == CHARACTER;
+           last->kind == STRING || last->kind == CHARACTER || (has_default && !braces && is(last, "}"));
 }
 
 static Node *lambda(Parser *p) {

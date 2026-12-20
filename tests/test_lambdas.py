@@ -414,6 +414,34 @@ print(one())
 """, "2\n1\n")
         self.assertIn(b"int64 lambda(int64 x)", self.command("lower").stdout)
 
+    def test_inline_callback_defaults_on_lambda_parameters(self):
+        source = """
+pick = (int v, fn(int) -> int f = (x) {
+    if x < 0 {
+        return (1 + 2)
+    }
+    return x
+}, fn(int) -> int g = (x) { return x }) {
+    return g(f(v))
+}
+print(pick(-5), pick(8), pick(8, (x) { return 10 }))
+"""
+        self.output(source, "3 8 10\n")
+        self.command("fmt", "main.q")
+        self.command("fmt", "--check", "main.q")
+        self.assertEqual(self.command("run").stdout, b"3 8 10\n")
+        self.reject("""
+wrong = (fn(int) -> int f = (x) { return 1.5 }) { return f(1) }
+print(wrong())
+""", "returns double but fn(int) -> int requires int")
+        self.source(source)
+        self.command("build", "--no-cache", "-j1")
+        clean = (self.work / "main").read_bytes()
+        self.command("build", "-j4")
+        self.assertEqual((self.work / "main").read_bytes(), clean)
+        self.source(source.replace("1 + 2", "1 + 4"))
+        self.assertEqual(self.command("run").stdout, b"5 8 10\n")
+
     def test_function_types_on_returned_lambdas_with_captures(self):
         source = """
 make(int offset) {
