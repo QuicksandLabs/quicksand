@@ -609,9 +609,89 @@ match data = list(item(x) for x in 1..3) {
             "tainted input")
         self.reject("print(list((x for x in 1..3), 6))", "list requires one generator expression")
 
+    def test_for_generator_is_lazy_across_continue_break_and_discard(self):
+        source = """
+trace(int x) { print("yield", x); return x }
+bound_value(int x) { print("bound", x); return x }
+scan(int high) heap(0, static) {
+    offset = 80
+    for v in (trace(x) for x in bound_value(0)..bound_value(high) if x > 0) {
+        if v == 2 { continue }
+        if v == 4 { break }
+        v += 10
+        print("body", v, offset)
+    }
+}
+scan(5)
+scan(-1)
+for _ in (trace(x) for x in 0..1) { print("discard") }
+for x in (x for x in 1..1) { print("fresh", x) }
+"""
+        expected = ("bound 0\nbound 5\nyield 1\nbody 11 80\nyield 2\nyield 3\nbody 13 80\nyield 4\n"
+                    "bound 0\nbound -1\nyield 0\ndiscard\nyield 1\ndiscard\nfresh 1\n")
+        self.output(source, expected)
+        self.command("fmt")
+        self.command("fmt", "--check")
+        self.assertEqual(self.command("run").stdout, expected.encode())
+        self.command("build", "--no-cache", "-j1")
+        cold = (self.work / "main").read_bytes()
+        self.command("build", "-j4")
+        self.assertEqual((self.work / "main").read_bytes(), cold)
+        self.source(source.replace("offset = 80", "offset = 90"))
+        self.command("build", "-j4")
+        warm = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache", "-j1")
+        self.assertEqual((self.work / "main").read_bytes(), warm)
+        self.assertEqual(self.command("run").stdout, expected.replace(" 80", " 90").encode())
+        self.source(source.replace('print("body", v, offset)', 'print(hidden)'))
+        result = self.command("build", "-j4", status=1)
+        self.assertIn(b"undefined name 'hidden'", result.stderr)
+        self.assertEqual((self.work / "main").read_bytes(), warm)
+
+    def test_for_generator_failure_and_return_do_not_resume_it(self):
+        self.output("""
+item(int x) {
+    print("item", x)
+    if x == 2 { return err("stop") }
+    return x
+}
+scan(bool exit_early) {
+    for v in (item(x) for x in 1..4) {
+        if exit_early { return v }
+        print("body", v)
+    }
+    return 0
+}
+print(scan(true))
+match scan(false) { ok(v) => print(v) err(e) => print(e) }
+""", "item 1\n1\nitem 1\nbody 1\nitem 2\nstop\n")
+        self.output("""
+xs = [1, 2, 3]
+for value in (x for x in xs) {
+    value += 2
+    print(value)
+}
+xs.append(4)
+print(xs)
+""", "3\n4\n5\n[1, 2, 3, 4]\n")
+
+    def test_for_generator_preserves_the_source_borrow_and_scope(self):
+        for src, message in [
+            ("xs = [1]\nfor v in (x for x in xs) { xs.append(v) }", "while borrowed for iteration"),
+            ("for v in (inner for inner in 1..2) { print(inner) }", "undefined name 'inner'"),
+            ("inner = 0\nfor v in (inner for inner in 1..2) { print(v) }", "cannot shadow 'inner'"),
+            ("for v in (x for x in 1..2) { print(v) }\nprint(v)", "undefined name 'v'"),
+            ('for v in ("text" for x in 1..2) { print(v) }', "non-scalar values"),
+            ("for a, b in ((x, x) for x in 1..2) { print(a, b) }", "destructuring a generator result"),
+            ("for v in (x for x in 1..2) bound(1) { print(v) }", "loop directives on immediate generator iteration"),
+            ("tainted bool ok = true\nfor v in (1 for x in 1..2 if ok) { int n = v; print(n) }", "tainted input"),
+        ]:
+            with self.subTest(src=src):
+                self.reject(src, message)
+
     def test_unsupported_generator_uses_are_diagnosed(self):
         for source, message in [
-            ("g = (x for x in 1..3)\nprint(g)", "a generator outside immediate consumption by sum or list"),
+            ("g = (x for x in 1..3)\nprint(g)", "a generator outside immediate consumption by sum, list or for"),
             ("print(sum((x for x in 1..3), split(2)))", "does not accept reduction options"),
             ("print(sum(x for x in 1..3 if x))", "condition requires bool"),
             ("print(sum(missing for x in 1..3))", "undefined name 'missing'"),

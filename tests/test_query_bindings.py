@@ -122,6 +122,19 @@ print(total)
         for flags in ((), ("--no-update",), ("--no-cache",)):
             self.assertEqual(self.rows(sql, flags=flags), expected)
 
+    def test_for_generator_keeps_inner_and_consumer_scopes_separate(self):
+        self.source("""upper = 3
+for result in (inner*inner for inner in 1..upper if inner > 0) {
+    print(result)
+}
+print(upper)
+""")
+        self.check_at(2, 18, "inner upper")
+        self.check_at(2, 44, "upper")
+        self.check_at(2, 56, "inner upper")
+        self.check_at(3, 13, "result upper")
+        self.check_at(5, 7, "upper")
+
     def test_shadowed_register_and_restored_outer_binding(self):
         self.source("""ebx int x = 1
 release x

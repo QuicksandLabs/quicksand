@@ -306,16 +306,41 @@ static void tuple_bindings(Check *s, Node *n, Node *second, Ref base, int index,
     }
 }
 
+static void consume_generator(Check *s, Node *consumer, Node *element, Type taint, Variable *scope) {
+    Ref yielded = value(s, element, UNKNOWN);
+    if (!(integer(yielded.type) || floating(yielded.type) || unqualified(yielded.type) == BOOL))
+        unsupported(element->token, "iteration over a generator of non-scalar values");
+    Token *name = consumer->name;
+    Ref binding = {0};
+    if (!is(name, "_")) {
+        binding = reference(slots(s, name, 1), yielded.type | taint);
+        emit(s, name, COPY, binding.slot, yielded.slot, 0, binding.type);
+    }
+    leave(s, scope);
+    if (binding.slot) declare(s, name, binding, false)->parameter = true;
+    statement(s, consumer->d);
+    leave(s, scope);
+}
+
 static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
+    Node *consumer = n->kind == EACH && n->b->kind == GENERATOR ? n : NULL;
+    if (consumer) {
+        if (consumer->a)
+            unsupported(consumer->token, "destructuring a generator result in a loop");
+        if (consumer->bound || consumer->invariants || consumer->unroll || consumer->peel ||
+            consumer->alignment || consumer->interleave || (s->switching && s->switching->b == consumer))
+            unsupported(consumer->token, "loop directives on immediate generator iteration");
+        n = consumer->b;
+    }
     Token *t = n->token;
     bool range = n->b->kind == RANGE;
     bool collect = n->kind == COMPREHENSION || materialize;
     bool list = collect && (materialize || n->mode == BUILD_LIST);
-    bool sum = n->kind == GENERATOR && !materialize;
+    bool sum = n->kind == GENERATOR && !materialize && !consumer;
     bool quantify = n->kind == QUANTIFIER;
     bool universal = is(t, "every");
     bool table = false;
-    Node *second = collect || sum ? n->d : n->kind == EACH ? n->a : NULL;
+    Node *second = collect || sum || consumer ? n->d : n->kind == EACH ? n->a : NULL;
     Node *receiver = n->b;
     if (receiver->kind == METHOD && !receiver->b &&
         (is(receiver->name, "items") || is(receiver->name, "keys") || is(receiver->name, "values")) &&
@@ -377,7 +402,8 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     }
     bounded |= base.shape != 0;
     Ref remaining = loop_limit(s, n->bound, &bounded);
-    Loop loop = {.step = label(), .end = label(), .node = n, .outer = s->loop, .scope = s->vars, .path = path,
+    Loop loop = {.step = label(), .end = label(), .node = consumer ? consumer : n, .outer = s->loop,
+                 .scope = s->vars, .path = path,
                  .entry_clock = s->write_clock};
     s->loop = &loop;
     Label *start = label();
@@ -430,9 +456,11 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
         result.type |= (test.type | item) & TAINT;
         emit(s, t, COPY, result.slot, test.slot, 0, BOOL);
         jump(s, t, universal ? IF_FALSE : IF_TRUE, result.slot, loop.end);
-    } else if (collect || sum) {
+    } else if (collect || sum || consumer) {
         Type filter = n->c ? branch_condition(s, t, IF_FALSE, n->c, loop.step, 0).type : UNKNOWN;
-        if (sum) {
+        if (consumer) {
+            consume_generator(s, consumer, n->a, (item | filter) & TAINT, scope);
+        } else if (sum) {
             Ref yielded = value(s, n->a, UNKNOWN);
             if (!integer(yielded.type) && !floating(yielded.type))
                 error(n->a->token, "sum over a generator requires numeric values");
