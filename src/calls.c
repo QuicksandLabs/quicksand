@@ -910,6 +910,13 @@ static Ref invoke_value(Check *s, Node *n, Ref callee, Function *bound) {
     return invoke(s, n, r->callable, (Ref){0});
 }
 
+static Ref call_view(Check *s, Node *n, Ref view) {
+    if (pure_clause(s)) error(n->token, "contract requires a pure expression");
+    Record *base = record(view.type)->view_of;
+    s->callee_bound = base->interface->members->signature;
+    return invoke(s, n, callable_slot(base), view);
+}
+
 static Ref invoke_view(Check *s, Node *n, Variable *v, Variable *list) {
     Ref view = list ? read_view(s, n->a, list) : dynamic_receiver(s, v);
     if (!list) lookup(s, n->a->token, true);
@@ -925,7 +932,11 @@ Ref call(Check *s, Node *n, Type expected) {
         Variable *list = named_view_list(s, n->a->a);
         if (list && callable_view_rule(element(list->ref.type))) return invoke_view(s, n, NULL, list);
     }
-    if (n->a->kind != IDENT) return invoke_value(s, n, value(s, n->a, UNKNOWN), NULL);
+    if (n->a->kind != IDENT) {
+        Ref callee = value(s, n->a, UNKNOWN);
+        if (callable_view_rule(callee.type)) return call_view(s, n, callee);
+        return invoke_value(s, n, callee, NULL);
+    }
     Variable *local = lookup(s, name, false);
     if (local && callable_view_rule(local->ref.type)) return invoke_view(s, n, local, NULL);
     if (local && callable_record(local->ref.type))

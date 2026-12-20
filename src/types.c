@@ -287,6 +287,7 @@ Ref convert(Check *s, Token *t, Ref v, Type target, bool cast) {
         return v;
     }
     Record *from = record(v.type), *to = record(target);
+    if (from && from->callable && callable_view_rule(target)) return owned_function_view(s, t, v, target);
     if (from && to && from->callable && from->callable == to->callable)
         error(t, "a function value cannot leave the apply block that created it");
     if (from && to && from->callable && to->callable)
