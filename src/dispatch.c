@@ -194,6 +194,10 @@ static Ref borrow_object(Check *s, Node *node, Type type, Receivers **keep, int 
     }
     if (stored && node->kind != IDENT && !callable) error(t, "a stored dynamic view needs a named receiver");
     Ref input = value(s, node, UNKNOWN);
+    if (callable && callable_view_rule(input.type)) {
+        *keep = NULL;
+        return upcast(t, input, type);
+    }
     Record *r = record(input.type);
     Record *base = record(type)->view_of;
     TypeRule *rule = base->interface;
@@ -260,6 +264,18 @@ static Ref borrow_list(Check *s, Node *node, Type type, Receivers **keep, bool s
     int dst = slots(s, t, 1);
     Instruction *make = emit(s, t, VIEW_LIST, dst, first, 0, (unsigned)count);
     if (count) fallible(s, make, ERROR);
+    return reference(dst, type);
+}
+
+Ref owned_function_view(Check *s, Token *site, Ref v, Type type) {
+    Record *r = record(v.type);
+    Record *base = record(type)->view_of;
+    if (r->count) unsupported(site, "returning a function value that captures variables");
+    add_receiver(s, base->interface, r, site);
+    int dst = slots(s, site, 1);
+    Instruction *borrow = emit(s, site, BORROW_VIEW, dst, v.slot, 0, v.type);
+    borrow->receiver = r;
+    borrow->contract = base;
     return reference(dst, type);
 }
 

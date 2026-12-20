@@ -772,11 +772,11 @@ print(keep((v) { return v * 2 }))
             ("run(fn(str) -> str f) { return f(\"a\") }\nprint(run((s) { return s * 2 }))",
              "add 'err' to its result"),
             ("dataclass Box {\n    fn(int) -> int f\n}\nprint(1)",
-             "a function type outside a parameter, local binding or list element"),
-            ("fn(int) -> int make() { return (v) { return v } }\nprint(make()(1))",
-             "a function type outside a parameter, local binding or list element"),
+             "a function type outside a parameter, result, local binding or list element"),
+            ("fn(int) -> int make(int k) { return (v) { return v + k } }\nprint(make(1)(1))",
+             "returning a function value that captures variables"),
             ("run((int, fn(int) -> int) pair) { return 1 }\nprint(1)",
-             "a function type outside a parameter, local binding or list element"),
+             "a function type outside a parameter, result, local binding or list element"),
             ("run(fn(fn(int) -> int) -> int f) { return 1 }\nprint(1)", "a function type inside a function type"),
             ("run(fn(int) -> fn(int) -> int f) { return 1 }\nprint(1)", "a function type inside a function type"),
             ("run(fn(int *) -> int f) { return 1 }\nprint(1)", "a pointer parameter in a function type"),
@@ -1331,3 +1331,98 @@ class FunctionRebinding(CompilerCase):
             images.append((self.work / "main").read_bytes())
         self.assertEqual(images[0], images[1])
         self.assertEqual(images[0], images[2])
+
+
+FUNCTION_RESULTS = """
+inc(int v) {
+    return v + 1
+}
+
+dbl(int v) {
+    return v * 2
+}
+
+fn(int) -> int panic pick(bool c) {
+    if c {
+        return dbl
+    }
+    return inc
+}
+
+fn(int) -> int panic either(bool c) {
+    return inc if c else ((v) { return v })
+}
+
+fn(int) -> int panic op(str name) {
+    if name == "neg" {
+        return (v) { return -v }
+    }
+    if name == "sq" {
+        return (v) { return v * v }
+    }
+    return (v) { return v }
+}
+
+fn(int) -> int panic same(fn(int) -> int panic f) {
+    return f
+}
+
+apply_twice(fn(int) -> int panic h, int x) {
+    return h(h(x))
+}
+
+let fn(int) -> int panic f = pick(true)
+print(f(5), pick(false)(5), either(true)(1), either(false)(1))
+let list(fn(int) -> int panic) more = [op("neg"), op("sq"), same(inc)]
+for g in more {
+    print(g(7))
+}
+mut fn(int) -> int panic g = op("sq")
+g = op("neg")
+print(g(3), apply_twice(op("sq"), 3), same(dbl)(4))
+"""
+
+
+class FunctionResults(CompilerCase):
+    def test_functions_return_function_values(self):
+        self.output(FUNCTION_RESULTS, "10 6 2 1\n-7\n49\n8\n-3 81 8\n")
+
+    def test_rejections(self):
+        inc = "inc(int v) { return v + 1 }\n"
+        for source, message in [
+            ("fn(int) -> int panic make(int k) {\n    return (v) { return v + k }\n}\nprint(make(3)(1))",
+             "returning a function value that captures variables"),
+            ("fn(int) -> int panic same(fn(int) -> int panic f) { return f }\nlet k = 4\n"
+             "let fn(int) -> int panic h = same((v) { return v + k })\nprint(h(1))",
+             "returning a function value that captures variables"),
+            ("fn(int) -> int panic make() { return 5 }\nprint(make()(1))", "cannot convert int to fn(int) -> int panic"),
+            (inc + "fn(int) -> int make() { return inc }\nprint(make()(1))",
+             "'inc' can propagate an outcome that fn(int) -> int does not declare, add 'panic' to its result"),
+            (inc + "fn(int) -> int panic make() {\n    fn(int) -> int panic g = inc\n    return g\n}\nprint(make()(1))",
+             "borrows its captures, so call it or pass it as an argument"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
+
+    def test_formatting_round_trips(self):
+        self.source("inc(int v) { return v + 1 }\nfn(int)->int panic make() { return inc }\nprint(make()(1))\n")
+        self.command("fmt", "main.q")
+        self.assertIn("fn(int) -> int panic make() {", self.path.read_text())
+        self.command("fmt", "--check", "main.q")
+        self.assertEqual(self.command("run").stdout, b"2\n")
+
+    def test_builds_are_deterministic(self):
+        self.source(FUNCTION_RESULTS)
+        images = []
+        for options in (["--no-cache", "-j1"], ["-j4"], []):
+            self.command("build", *options)
+            images.append((self.work / "main").read_bytes())
+        self.assertEqual(images[0], images[1])
+        self.assertEqual(images[0], images[2])
+
+    def test_cross_targets_reject_the_indirect_call(self):
+        self.source("inc(int v) { return v + 1 }\nfn(int) -> int panic make() { return inc }\nprint(make()(1))\n")
+        for target, arch in (("armv8.2-a", "aarch64"), ("rv64gc", "riscv64")):
+            with self.subTest(target=target):
+                result = self.command("build", "--target=" + target, status=1)
+                self.assertIn(f"calling a fn(int) -> int panic value is unavailable on {arch}", result.stderr.decode())

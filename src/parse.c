@@ -44,6 +44,7 @@ static bool begins_view_list(Parser *p);
 static Type parse_view_list(Parser *p);
 static TypeRule *parameter_rule(Parser *p);
 static TypeRule *callable_rule(Parser *p);
+static Type function_view(Parser *p);
 static bool function_type_ahead(Parser *p, Token *t);
 static Token *after_parentheses(Token *open, Token *end);
 static void result_type(Parser *p, Function *f);
@@ -284,7 +285,7 @@ static bool begins_binding_type(Parser *p) {
 static Type base_type(Parser *p) {
     Token *t = p->at;
     if (function_type_ahead(p, t))
-        unsupported(t, "a function type outside a parameter, local binding or list element");
+        unsupported(t, "a function type outside a parameter, result, local binding or list element");
     if (is(t, "pool") && is(ahead(p, 1), "(")) {
         p->at += 2;
         Token *node_type = name(p, false);
@@ -2322,6 +2323,10 @@ Function *declared_method(Record *receiver, Token *name) {
 }
 
 static void result_type(Parser *p, Function *f) {
+    if (function_type_ahead(p, p->at)) {
+        f->result = function_view(p);
+        return;
+    }
     p->result_start = p->at;
     f->result = binding_type(p, &f->result_access);
     p->result_start = NULL;
