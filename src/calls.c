@@ -118,6 +118,7 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
         memcpy(bindings, target->application->arguments, f->scheme->count * sizeof(Type));
     }
     Node **pending = NULL;
+    Token **waiting = NULL;
     Record *view = record(receiver.type);
     int pos = 0;
     if (receiver.type) {
@@ -224,7 +225,10 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
             if (f->params[index].type) v = convert(s, arg->token, v, f->params[index].type, false);
         }
         if (s->instance->scalar_locals && !f->params[index].copy) check_scalar_argument(s, arg->token, v, false);
-        if (f->scheme) check_argument(s, f, index, v.type, bindings, arg->token);
+        if (f->scheme && callable_waits(f, index, v.type, bindings)) {
+            if (!waiting) waiting = allocate((size_t)f->count * sizeof(Token *));
+            waiting[index] = arg->token;
+        } else if (f->scheme) check_argument(s, f, index, v.type, bindings, arg->token);
         if (origins && !f->params[index].copy && large_value(v.type)) origins[index] = v.slot;
         Record *object = record(v.type);
         if ((owned_type(v.type) && !literal(arg->a) && arg->a->kind != ARRAY) ||
@@ -249,6 +253,8 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
         types[index] = value->fields[j].type;
     }
     if (pending || rest[0].pending) literal_arguments(s, f, pending, rest, bindings, args, types);
+    for (int j = 0; waiting && j < f->count; ++j)
+        if (waiting[j]) check_argument(s, f, j, types[j], bindings, waiting[j]);
     if (f->rest || f->keywords) {
         for (int k = 0; k < 2; ++k) {
             int index = (k ? f->keywords : f->rest) - 1;

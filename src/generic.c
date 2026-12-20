@@ -378,7 +378,7 @@ static void require_open_callable(Check *s, TypeRule *rule, Type type, Token *si
             t = instantiate_type(site, pattern, outer);
         }
         if (!t)
-            error(site, "%s needs the type of its argument %d from an earlier argument or a typed parameter",
+            error(site, "%s needs the type of its argument %d from another argument or a typed parameter",
                   rule->name->text, j + 1);
         concrete->params[j].type = t;
     }
@@ -594,6 +594,16 @@ Type argument_context(Function *f, int index, Type *bindings, Node *expr) {
     TypeRule *rule = f->scheme->formals[id].bound;
     if (!bound && rule && rule->kind == TYPE_LIST && rule->count == 1) bound = rule->types[0];
     return bound ? substitute(expr->token, variable, bound) : UNKNOWN;
+}
+
+bool callable_waits(Function *f, int index, Type actual, Type *bindings) {
+    TypePattern param = f->scheme->parameters[index];
+    if (param.variable || !param.rule || !param.rule->open) return false;
+    Function *signature = param.rule->members->signature;
+    TypeBindings outer = {f->scheme, bindings};
+    for (int j = 0; j < signature->count; ++j)
+        if (!instantiate_type(f->name, signature->params[j].type, outer) && !declared_argument(actual, j)) return true;
+    return false;
 }
 
 void check_argument(Check *s, Function *f, int index, Type actual, Type *bindings, Token *site) {
