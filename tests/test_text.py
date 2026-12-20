@@ -1,0 +1,380 @@
+from support import CompilerCase
+
+
+class TextTests(CompilerCase):
+    def test_local_formatting_through_copies(self):
+        self.output("""
+display(int n) heap(0) {
+    label = f"#{n}"
+    alias = label
+    print(alias, label, alias.len(), alias.startswith("#"), label != "")
+}
+display(-2147483648)
+""", "#-2147483648 #-2147483648 12 true true\n")
+
+    def test_interpolated_values_survive_later_calls(self):
+        self.output("""
+dataclass Msg { int id; str label }
+box(int i) {
+    label = f"item {i}"
+    return Msg(i, label)
+}
+pair(int i) {
+    left = f"left {i}"
+    right = f"right {i}"
+    return (left, right)
+}
+id(str x) { return x }
+forward(int i) {
+    text = f"forwarded {i}"
+    return id(text)
+}
+items(int n) {
+    list(str) result = []
+    for i in 1..n {
+        name = f"id {i}"
+        result.append(name)
+    }
+    return result
+}
+a = box(123)
+b = pair(123)
+c = forward(123)
+d = items(5)
+print(box(456).label, pair(456), forward(456), items(2))
+print(a.label, b, c, d)
+""", "item 456 (left 456, right 456) forwarded 456 [id 1, id 2]\n"
+             "item 123 (left 123, right 123) forwarded 123 [id 1, id 2, id 3, id 4, id 5]\n")
+
+    def test_escaping_formatted_text_does_not_become_a_stack_view(self):
+        for close in ["return label", "return label[:]", "return label.strip()",
+                      "return label * 1", "return id(label)", "return (label, n)"]:
+            with self.subTest(operation=close):
+                self.output(f"""
+id(str x) {{ return x }}
+escape(int n) heap(0) {{
+    label = f"n={{n}}"
+    {close}
+}}
+match escape(5) {{ err(e) => print(e) }}
+""", "OutOfMemory\n")
+
+    def test_stack_formatting_loop_and_no_argument_call(self):
+        self.output("""
+ping() { return 1 }
+many(int n) heap(0) {
+    for i in 1..n {
+        label = f"number {i}!"
+        print(label, ping())
+    }
+}
+many(3)
+""", "number 1! 1\nnumber 2! 1\nnumber 3! 1\n")
+
+    def test_fixed_interpolation_without_heap(self):
+        self.output("""
+show(int left, uint64 right, double d, bool f) heap(0) {
+    print(f"{left} / {right} / {d} / {f}")
+    print(f"v={left}".len(), f"{left} is".endswith("is"))
+    print(left, right, sep=f"({f})", end=f"[{d}]")
+}
+show(-2147483648, 18446744073709551615, -1.7976931348623157e308, false)
+""", "-2147483648 / 18446744073709551615 / -1.7976931348623157e+308 / false\n13 true\n"
+             "-2147483648(false)18446744073709551615[-1.7976931348623157e+308]")
+
+    def test_interpolation_outlives_return_and_no_scoped_escape(self):
+        self.output("""
+tag(int n) { return f"tag({n})" }
+msg(str text, int n) heap(32) { return f"{text}:{n}!" }
+check() {
+    labels = [tag(i) for i in 0..50]
+    print(labels[0], labels[50])
+    print(msg("test", 19))
+    match msg("this one is much longer", 19) { err(e) => print(e) }
+}
+check()
+""", "tag(0) tag(50)\ntest:19!\nOutOfMemory\n")
+        self.reject('tag(int n) { apply (alloc = arena) { return f"{n}" } }\nprint(tag(9))',
+                    "cannot outlive")
+        self.output('tag() { apply (alloc = arena) { return f"answer {6 * 7}" } }\nprint(tag())',
+                    "answer 42\n")
+
+    def test_encoding_and_taint(self):
+        self.output(r"""
+ascii x = f"v={7}"
+utf8 y = f"λ{x}"
+print(x, y, f"zeros:\0{y}".len())
+label = comptime f"day {24 * 60 * 60}"
+print(label)
+""", "v=7 λv=7 12\nday 86400\n")
+        self.reject('ascii x = f"λ{7}"', "cannot convert")
+        self.reject('str text = f"{read_line(stdin)}"', "tainted")
+        self.reject('ascii text = f"{read_line(stdin).len()}"', "tainted")
+
+    def test_interpolation_dynamic_and_cached(self):
+        for n in [0, -200, 37, 0]:
+            self.source(f"""
+show(int n) {{ print(f"i={{n}}, {{n % 2 == 0}}", f"x{{n}}y".len()) }}
+main() {{ show({n}) }}
+""")
+            self.command("build")
+            self.command("build", "--no-cache", "-o", "fresh")
+            self.assertEqual((self.work / "fresh").read_bytes(), (self.work / "main").read_bytes())
+            expected = f"i={n}, {str(n % 2 == 0).lower()} {2 + len(str(n))}\n"
+            self.assertEqual(self.command("run").stdout.decode(), expected)
+
+    def test_chain_allocates_once_and_in_order(self):
+        self.output("""
+mark(str s) { print(s, end=""); return s }
+combine(str a, str b, str c) heap(32) { return mark(a) + mark(b) + mark(c) }
+grow(str a, str b) heap(32) {
+    text = a
+    text = text + b + text
+    return text
+}
+print(combine("a","b","c"), grow("1","2"))
+""", "abcabc 121\n")
+
+    def test_chain_propagates_before_allocation(self):
+        self.output("""
+part(str s, bool stop) {
+    print(s, end="")
+    if stop { return err("stopped") }
+    return s
+}
+combine(bool stop) heap(0) {
+    return part("a", false) + part("b", false) + part("c", stop) + part("d", false)
+}
+match combine(true) { err(e) => print(e) }
+match combine(false) { err(e) => print(e) }
+""", "abcstopped\nabcdOutOfMemory\n")
+
+    def test_constant_queries_and_mixed_chains(self):
+        self.output("""
+let text = "one" + "-" + "two" + "-" + "three"
+prove assert text == "one-two-three"
+mark(int n) { print(n); return n }
+cat(str a) { return a + ("x" + a) + a + "q" }
+print(cat("p"), mark(1) + mark(2) + mark(3))
+print(true && true && false, false || false || true)
+""", "1\n2\n3\npxppq 6\nfalse true\n")
+        self.reject('x = "a"\nx = x && "b"', "condition requires bool")
+
+    def test_chain_reuse_keeps_all_arguments(self):
+        for text in ["first", "second", "first"]:
+            self.source(f"""
+chain(str a, str b) {{ return a + "|" + b + "|" + a + "|" + b }}
+main() {{ print(chain("{text}", "tail")) }}
+""")
+            self.command("build")
+            self.command("build", "--no-cache", "-o", "direct")
+            self.assertEqual((self.work / "direct").read_bytes(), (self.work / "main").read_bytes())
+            self.assertEqual(self.command("run").stdout.decode(), f"{text}|tail|{text}|tail\n")
+
+    def test_repetition_and_growth(self):
+        self.output("""
+print(3 * "ab", "ab" * 3, "ab" * 0, -1 * "no", sep=":")
+repeat(str x, int n) {
+    text = x
+    text *= n
+    print(text, x * n, n * x, sep=":")
+    text += text
+    text = text + "!"
+    print(text, x)
+}
+repeat("ab", 3)
+repeat("q", 0)
+repeat("x", -1)
+""", "ababab:ababab::\nababab:ababab:ababab\nabababababab! ab\n::\n! q\n::\n! x\n")
+
+    def test_aliases_and_views(self):
+        self.output(r"""
+s = "a\0b"
+s *= 3
+other = s
+backwards = s[::-1]
+s += backwards
+print(s, backwards, other, sep="|")
+s = s + s[:3]
+print(s.len(), other.len())
+s *= 0
+print(s.len(), other, backwards, sep=":")
+t = backwards
+t += t
+print(t)
+""", "a\0b" * 3 + "b\0a" * 3 + "|" + "b\0a" * 3 + "|" + "a\0b" * 3 +
+             "\n21 9\n0:" + "a\0b" * 3 + ":" + "b\0a" * 3 + "\n" + "b\0a" * 6 + "\n")
+
+    def test_growth_in_tight_allocations(self):
+        self.output("""
+size(int n) heap(300KiB) {
+    text = ""
+    for i in 1..n { text += "az" }
+    print(text.len(), text[0], text[-1], text.count("az"))
+}
+size(120000)
+""", "240000 97 122 120000\n")
+
+    def test_integer_count_types_and_oversize(self):
+        for bits in [8, 16, 32, 64]:
+            for prefix in ["", "u", "wrap ", "wrap u"]:
+                ty = f"{prefix}int{bits}"
+                self.output(f'{ty} n = 3\nprint("z" * n, n * "z")', "zzz zzz\n")
+        self.output("""
+uint64 n = 18446744073709551615
+print(("" * n).len())
+x = "xyz"
+match x * n { err(e) => print(e, x) }
+match n * "a" { err(e) => print(e) }
+""", "0\nOutOfMemory xyz\nOutOfMemory\n")
+
+    def test_raw_unit_updates_detach_views(self):
+        self.output(r"""
+s = "abc\0"
+t = s
+s[-1] = 'q'
+s[1]++
+u = s[::-1]
+u[0] -= 1
+print(s, u, t, t[3])
+a = "abc"
+a[0] = a[-1]
+print(a)
+""", "accq pcca abc\0 0\ncbc\n")
+        self.fails('s = "a"\ns[1] = 2', "OutOfBounds")
+        self.fails('s = ""\ns[-1] = 2', "OutOfBounds")
+        self.fails(r's = "\xff"; s[0]++', "IntegerOverflow")
+        self.reject('s = "a"\ns[0] = 256', "does not fit")
+        self.reject('s = "x"\ns[0] = read_line(stdin)[0]', "tainted")
+
+    def test_writable_byte_iteration(self):
+        self.output("""
+next_word(word) {
+    for x in word { x++ }
+    return word
+}
+s = "abcd"
+r = s[::-1]
+print(next_word(r), s, r)
+for byte in s {
+    byte++
+    byte += 1
+}
+print(s)
+""", "edcb abcd dcba\ncdef\n")
+        self.reject('str a = "abc"\nfor c in a { c++ }', "immutable")
+        self.reject('change(s) { for c in s { c++ } }\nchange("abc")', "requires a mutable string")
+        self.reject('s = "abc"\nfor c in s { s += "!" }', "borrowed")
+        self.fails('mutable(ascii) a = "a"\nfor c in a { c = 255 }', "InvalidEncoding", "err")
+
+    def test_access_qualifiers(self):
+        self.output("""
+edit(mutable(str) word) { word[0] = 'Z'; return word }
+repeat(growable(str) word) { word += word; return word }
+read(str word) { return word[0] }
+mutable(str) a = "ab"
+growable(str) b = "cd"
+print(read(a), read(b), edit(a), edit(b), repeat(b), a, b, edit(copy("xy")))
+""", "97 99 Zb Zd cdcd ab cd Zy\n")
+        self.output("""
+let mutable(ascii) text = "ABC"
+text[1] = 90
+print(text, text[1])
+""", "AZC 90\n")
+        self.reject('str s = "a"\ns[0] = 1', "requires a mutable string")
+        self.reject('mut str s = "a"\ns[0] = 1', "requires a mutable string")
+        self.reject('let mutable(str) s = "a"\ns = "b"', "immutable")
+        self.reject('mutable(str) s = "ab"\ns += "x"', "requires a growable string")
+        self.reject('mutable(str) s = "ab"\ns = s + "x" + "y"', "requires a growable string")
+        self.reject('mutable(int) x = 1', "requires a string type")
+        self.reject('tainted ascii t = "é"', "not valid ascii")
+        self.reject('tainted utf8 t = "\\xff"', "not valid utf8")
+        self.reject('growable(str) x = "a"\nstr x = "b"', "reassignment changes")
+
+    def test_forwarded_access_and_encoding(self):
+        chain = """
+write(s) { s[0] = 65; return s }
+forward(s) { return write(s) }
+relay(s) { return forward(s) }
+"""
+        self.output(chain + 's = "cat"\nprint(relay(s), s)', "Aat cat\n")
+        self.reject(chain + 'print(relay("cat"))', "requires a mutable string")
+        self.reject(chain + 'let s = "cat"\nprint(relay(s))', "requires a mutable string")
+        self.reject('edit(mutable(str) s) { s[0] = 0 }\nmutable(utf8) v = "é"\nedit(v)',
+                    "requires a mutable string")
+        self.reject('edit(mutable(utf8) s) { s[0] = 0 }\nmutable(ascii) v = "a"\nedit(v)',
+                    "requires a mutable string")
+        self.reject('edit(growable(str) s) { s += "!" }\nmutable(str) v = "a"\nedit(v)',
+                    "requires a growable string")
+        self.output('edit(copy s) { s[0] = 65; return s }\nprint(edit("cat"))', "Aat\n")
+
+    def test_encoding_edits_are_atomic(self):
+        self.output("""
+edit(mutable(utf8) s) { s[1] = 168; return s }
+invalid(mutable(utf8) s) { s[0] = 0 }
+bad(mutable(ascii) s) { s[0] = 128 }
+mutable(utf8) x = "é"
+mutable(ascii) a = "a"
+print(edit(x), x)
+match invalid(x) { err(e) => print(e, x) }
+match bad(a) { err(e) => print(e, a) }
+""", "è é\nInvalidEncoding é\nInvalidEncoding a\n")
+
+    def test_exhaustive_utf8_edit_boundaries(self):
+        data = "Q\x7f\x80\u07ff\u0800\ud7ff\ue000\uffff\U00010000\U0010ffffZ".encode()
+        source = "".join(f"\\x{byte:02x}" for byte in data)
+        self.source("""
+edit(mutable(utf8) s, int i, uint8 byte) {
+    s[i] = byte
+    return s[i]
+}
+mutable(utf8) text = "%s"
+for i in 0..(text.len() - 1) {
+    for byte in 0..255 {
+        match edit(text, (int) i, (uint8) byte) {
+            ok(x) => print(x)
+            err(_) => print(-1)
+        }
+    }
+}
+print(text)
+""" % source)
+        expected = []
+        for index in range(len(data)):
+            for byte in range(256):
+                changed = data[:index] + bytes([byte]) + data[index + 1:]
+                try:
+                    changed.decode()
+                    expected.append(str(byte))
+                except UnicodeDecodeError:
+                    expected.append("-1")
+        self.assertEqual(self.command("run").stdout, ("\n".join(expected) + "\n").encode() + data + b"\n")
+
+    def test_typed_text_and_count_errors(self):
+        self.output("""
+growable(ascii) a = "ab"
+growable(utf8) b = "λ"
+a *= 2
+b = b * 2
+print(a, b, a.len(), b.len())
+""", "abab λλ 4 4\n")
+        self.reject('print("ab" * "ab")', "requires an integer count")
+        self.reject('print(true * "ab")', "requires an integer count")
+        self.reject('print(3.25 * "ab")', "requires an integer count")
+        self.reject('let a = "ab"\na *= 2', "immutable binding")
+        self.reject('growable(ascii) a = "x"\na += "λ"', "not valid ascii")
+        self.reject('s = "a"\ns *= read_line(stdin).len()', "tainted count")
+
+    def test_input_growth_and_detachment(self):
+        self.source("""
+word = read_line(stdin)
+saved = word
+word += word
+word *= 2
+print(saved.len(), word.len(), word[0], word[-1])
+""")
+        for length in [1, 14, 15, 16, 24, 25, 4095, 4096, 4097, 32767, 128931]:
+            with self.subTest(length=length):
+                data = b"a" * length + b"z\n"
+                self.assertEqual(self.command("run", stdin=data).stdout,
+                                 f"{length + 1} {4 * (length + 1)} 97 122\n".encode())

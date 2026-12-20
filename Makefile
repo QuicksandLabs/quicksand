@@ -1,0 +1,235 @@
+CC ?= cc
+PREFIX ?= /usr/local
+CPPFLAGS += -D_XOPEN_SOURCE=700 -Isrc -Ibuild
+CFLAGS ?= -O2 -g
+WARN = -std=c17 -Wall -Wextra -Wpedantic -Werror -Wformat=2 -Wshadow
+THREADS = -pthread
+HARDEN = -fstack-protector-strong -D_FORTIFY_SOURCE=3 -fPIE
+LINK = -pie -Wl,-z,relro,-z,now,-z,noexecstack
+RTFLAGS = -Os -ffreestanding -ffunction-sections -fdata-sections -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-builtin -fPIC -fvisibility=hidden -ffp-contract=off -mno-red-zone
+SRC = $(wildcard src/*.c)
+OBJECTS = $(patsubst src/%.c,build/%.o,$(SRC))
+SANITIZED = $(patsubst src/%.c,build/san-%.o,$(SRC))
+RUNTIME = $(patsubst runtime/%.c,build/rt-%.o,$(wildcard runtime/*.c)) build/rt-number_text.o build/linux.o
+V3 = $(patsubst build/rt-vector.o,build/v3-vector.o,$(RUNTIME))
+TEAM = $(patsubst runtime/%.c,build/mt-%.o,$(wildcard runtime/*.c)) build/rt-number_text.o build/linux.o
+TEAM_V3 = $(patsubst build/mt-vector.o,build/mtv3-vector.o,$(TEAM))
+PLACED = heap.o team.o thread.o placement.o tasks.o
+NUMA = $(filter-out $(addprefix build/rt-,$(PLACED)),$(RUNTIME)) $(addprefix build/numa-,$(PLACED))
+NUMA_TEAM = $(filter-out $(addprefix build/mt-,$(PLACED)),$(TEAM)) $(addprefix build/numt-,$(PLACED))
+IMAGES = build/base.o build/avx2.o build/team.o build/team_avx2.o \
+         build/numa.o build/numa_avx2.o build/numa_team.o build/numa_team_avx2.o
+
+.DELETE_ON_ERROR:
+.PHONY: all clean install test sanitize race fuzz examples verify bench bench-compile
+all: qs
+
+build:
+	mkdir -p build
+
+build/mt-%.o: CPPFLAGS += -DQS_THREADS
+build/mtv3-vector.o: CPPFLAGS += -DQS_THREADS
+build/numa-%.o: CPPFLAGS += -DQS_NUMA
+build/numt-%.o: CPPFLAGS += -DQS_NUMA -DQS_THREADS
+
+COMPILE_RUNTIME = $(CC) $(CPPFLAGS) $(WARN) $(RTFLAGS) -DQS_CPU=1 -march=x86-64 -MMD -MP -c $< -o $@
+
+build/rt-%.o: runtime/%.c Makefile | build
+	$(COMPILE_RUNTIME)
+
+build/mt-%.o: runtime/%.c Makefile | build
+	$(COMPILE_RUNTIME)
+
+build/numa-%.o: runtime/%.c Makefile | build
+	$(COMPILE_RUNTIME)
+
+build/numt-%.o: runtime/%.c Makefile | build
+	$(COMPILE_RUNTIME)
+
+build/rt-number_text.o: src/number_text.c Makefile | build
+	$(CC) $(CPPFLAGS) $(WARN) $(RTFLAGS) -march=x86-64 -MMD -MP -c $< -o $@
+
+build/v3-vector.o build/mtv3-vector.o: runtime/vector.c Makefile | build
+	$(CC) $(CPPFLAGS) $(WARN) $(RTFLAGS) -DQS_CPU=3 -march=x86-64 -MMD -MP -c $< -o $@
+
+build/rt-vector.o build/rt-sort.o build/v3-vector.o build/rt-probe.o \
+build/mt-vector.o build/mt-sort.o build/mtv3-vector.o build/mt-probe.o: RTFLAGS += -O3
+
+build/linux.o: runtime/linux.S | build
+	$(CC) -c $< -o $@
+
+build/base.o: $(RUNTIME)
+build/avx2.o: $(V3)
+build/team.o: $(TEAM)
+build/team_avx2.o: $(TEAM_V3)
+build/numa.o: $(NUMA)
+build/numa_avx2.o: $(patsubst build/rt-vector.o,build/v3-vector.o,$(NUMA))
+build/numa_team.o: $(NUMA_TEAM)
+build/numa_team_avx2.o: $(patsubst build/mt-vector.o,build/mtv3-vector.o,$(NUMA_TEAM))
+
+$(IMAGES):
+	$(LD) -r -o $@ $^
+
+build/pack: src/tools/pack.c | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(HARDEN) $< $(LINK) -o $@
+
+build/image.h: build/pack $(IMAGES)
+	./build/pack $(IMAGES) > $@
+
+build/amd64.o build/san-amd64.o: build/image.h
+
+build/lean_image.h: src/lean/Model.lean | build
+	od -An -v -tu1 $< | awk '{for (i = 1; i <= NF; ++i) printf "%s,", $$i; print ""}' > $@
+
+build/lean.o build/san-lean.o: build/lean_image.h
+
+build/identity.h: Makefile $(SRC) $(wildcard src/*.h) src/lean/Model.lean src/tools/pack.c $(IMAGES)
+	sha256sum $^ | sha256sum | awk '{print "#define QS_ID \"" $$1 "\""}' > $@
+
+build/cache.o build/san-cache.o: build/identity.h
+
+build/%.o: src/%.c | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(HARDEN) $(THREADS) -ffp-contract=off -MMD -MP -c $< -o $@
+
+qs: $(OBJECTS)
+	set -e; dest=$$(mktemp ./$@.XXXXXXXX); trap '$(RM) "$$dest"' EXIT; \
+	    $(CC) $(CFLAGS) $^ $(LDFLAGS) $(THREADS) $(LINK) -o "$$dest"; \
+	    chmod 755 "$$dest"; mv -fT "$$dest" "$@"
+
+install: qs
+	install -Dm755 qs "$(DESTDIR)$(PREFIX)/bin/qs"
+
+clean:
+	$(RM) -r build qs
+
+build/numeric: tests/numeric.c src/numeric.h src/types.h src/native_fma.h | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $< -o $@ -lm
+
+RANGE_TEST = tests/ranges.c src/range_math.c
+RANGE_HEADERS = src/compiler.h src/range.h src/types.h src/numeric.h src/digest.h
+
+build/ranges: $(RANGE_TEST) $(RANGE_HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(RANGE_TEST) -o $@
+
+build/branches: tests/branches.c build/relax.o build/core.o
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(THREADS) $^ -o $@
+
+build/artifacts: tests/artifacts.c build/artifact.o build/risc_decode.o build/core.o
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(THREADS) $^ -o $@
+
+RISC_TEST = risc_encode.o risc_decode.o risc_link.o artifact.o core.o
+
+build/risc-test: tests/risc.c $(addprefix build/,$(RISC_TEST))
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(THREADS) $^ -o $@
+
+X86_TEST = tests/x86.c src/listing.h src/x86.h build/image.h
+
+build/x86-test: $(X86_TEST) build/x86_decode.o build/x86_render.o build/risc_decode.o build/listing.o build/core.o
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(THREADS) $(filter %.c %.o,$^) -o $@
+
+build/digest-test: tests/digest.c build/digest.o build/core.o
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(THREADS) $^ -o $@
+
+test: qs build/numeric build/runtime-test build/team-test build/placement-test build/placement-team-test build/ranges build/branches build/artifacts build/x86-test build/risc-test build/digest-test
+	./build/runtime-test
+	./build/team-test
+	./build/placement-test
+	./build/placement-team-test
+	./build/numeric
+	./build/ranges
+	./build/branches
+	./build/x86-test
+	./build/risc-test
+	QS_IMAGE_TEST=build/artifacts python3 -B -m unittest discover -s tests
+
+SAN = -DQS_AUDIT_NATIVE -O1 -g -fno-omit-frame-pointer -fno-sanitize-recover=all -fsanitize=address,undefined,float-cast-overflow
+FUZZ_CASES ?= 10000
+
+build/san-%.o: src/%.c | build
+	$(CC) $(CPPFLAGS) $(WARN) $(SAN) $(THREADS) -ffp-contract=off -MMD -MP -c $< -o $@
+
+build/qs-sanitize: $(SANITIZED)
+	$(CC) $(SAN) $(THREADS) -no-pie $^ -o $@
+
+build/numeric-sanitize: tests/numeric.c src/numeric.h src/types.h src/native_fma.h | build
+	$(CC) $(CPPFLAGS) $(WARN) $(SAN) -no-pie $< -o $@ -lm
+
+build/ranges-sanitize: $(RANGE_TEST) $(RANGE_HEADERS) | build
+	$(CC) $(CPPFLAGS) $(WARN) $(SAN) -no-pie $(RANGE_TEST) -o $@
+
+build/branches-sanitize: tests/branches.c build/san-relax.o build/san-core.o
+	$(CC) $(CPPFLAGS) $(WARN) $(SAN) $(THREADS) -no-pie $^ -o $@
+
+build/artifacts-sanitize: tests/artifacts.c build/san-artifact.o build/san-risc_decode.o build/san-core.o
+	$(CC) $(CPPFLAGS) $(WARN) $(SAN) $(THREADS) -no-pie $^ -o $@
+
+build/risc-sanitize: tests/risc.c $(addprefix build/san-,$(RISC_TEST))
+	$(CC) $(CPPFLAGS) $(WARN) $(SAN) $(THREADS) -no-pie $^ -o $@
+
+build/x86-sanitize: $(X86_TEST) build/san-x86_decode.o build/san-x86_render.o build/san-risc_decode.o build/san-listing.o build/san-core.o
+	$(CC) $(CPPFLAGS) $(WARN) $(SAN) $(THREADS) -no-pie $(filter %.c %.o,$^) -o $@
+
+build/digest-sanitize: tests/digest.c build/san-digest.o build/san-core.o
+	$(CC) $(CPPFLAGS) $(WARN) $(SAN) $(THREADS) -no-pie $^ -o $@
+
+sanitize: build/qs-sanitize build/numeric-sanitize build/runtime-sanitize build/team-sanitize build/placement-sanitize build/ranges-sanitize build/branches-sanitize build/artifacts-sanitize build/x86-sanitize build/risc-sanitize build/digest-test build/digest-sanitize
+	./build/runtime-sanitize
+	./build/team-sanitize
+	./build/placement-sanitize
+	./build/numeric-sanitize
+	./build/ranges-sanitize
+	./build/branches-sanitize
+	./build/x86-sanitize
+	./build/risc-sanitize
+	QS=build/qs-sanitize QS_IMAGE_TEST=build/artifacts-sanitize QS_DIGEST_TEST=build/digest-sanitize python3 -B -m unittest discover -s tests
+
+fuzz: build/qs-sanitize
+	QS=build/qs-sanitize python3 -B tests/fuzz.py --cases $(FUZZ_CASES)
+
+examples: qs
+	python3 -B tests/example_runner.py $(EXAMPLE_ARGS)
+
+verify: qs | build
+	python3 -B tests/verification/run.py $(VERIFY_ARGS)
+
+bench: qs
+	python3 -B tests/perf/run.py $(BENCH_ARGS)
+
+bench-compile: qs
+	python3 -B tests/perf/compile.py $(BENCH_ARGS)
+
+RUNTIME_TEST = tests/runtime.c tests/tables.c tests/samples.c tests/trial.c tests/foreign.c $(wildcard runtime/*.c) src/number_text.c runtime/linux.S
+
+RUNTIME_HEADERS = $(wildcard runtime/*.h) src/parallel.h src/table_layout.h src/row_layout.h src/number_text.h src/unicode.h src/search.h src/heap_layout.h \
+	src/types.h src/numeric.h src/native_fma.h src/native_integer.h src/native_machine.h src/cpu.h src/sample_layout.h \
+	src/trial_layout.h src/foreign.h
+
+build/placement-test: tests/numa.c $(NUMA) $(RUNTIME_HEADERS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -DQS_NUMA -Iruntime $(filter %.c %.o,$^) -Wl,--wrap=linux_call -o $@
+
+build/placement-team-test: tests/numa.c $(NUMA_TEAM) $(RUNTIME_HEADERS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(THREADS) -DQS_NUMA -DQS_THREADS -Iruntime \
+	    $(filter %.c %.o,$^) -Wl,--wrap=linux_call -o $@
+
+build/placement-sanitize: tests/numa.c $(filter-out tests/%.c,$(RUNTIME_TEST)) $(RUNTIME_HEADERS) | build
+	$(CC) $(CPPFLAGS) $(WARN) $(SAN) $(THREADS) -no-pie -DQS_NUMA -DQS_THREADS -DQS_ASAN -Iruntime \
+	    $(filter %.c %.S,$^) -Wl,--wrap=linux_call -o $@
+
+race: build/team-race
+	./build/team-race
+
+build/team-race: tests/race.c tests/thread_heap.c tests/parallel.c tests/tasks.c $(filter-out tests/%.c,$(RUNTIME_TEST)) $(RUNTIME_HEADERS) | build
+	$(CC) $(CPPFLAGS) $(WARN) $(THREADS) -D_GNU_SOURCE -DQS_THREADS -O1 -g -fsanitize=thread \
+	    -fno-omit-frame-pointer -no-pie -ffp-contract=off -Iruntime $(filter %.c %.S,$^) -Wl,--wrap=linux_call -o $@
+
+build/team-test build/team-sanitize: CPPFLAGS += -DQS_THREADS
+build/team-test build/team-sanitize: tests/thread_heap.c tests/parallel.c tests/tasks.c
+
+build/runtime-test build/team-test: $(RUNTIME_TEST) $(RUNTIME_HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(THREADS) -Iruntime $(filter %.c %.S,$^) -o $@
+
+build/runtime-sanitize build/team-sanitize: $(RUNTIME_TEST) $(RUNTIME_HEADERS) | build
+	$(CC) $(CPPFLAGS) $(WARN) $(SAN) $(THREADS) -no-pie -DQS_ASAN -Iruntime $(filter %.c %.S,$^) -o $@
+
+DEPS = $(OBJECTS) $(SANITIZED) $(RUNTIME) $(V3) $(TEAM) $(TEAM_V3) $(NUMA) $(NUMA_TEAM)
+-include $(sort $(DEPS:.o=.d))

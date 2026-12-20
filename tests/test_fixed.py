@@ -1,0 +1,531 @@
+import subprocess
+
+from support import CompilerCase
+
+
+class FixedStorage(CompilerCase):
+    def test_native_initialization_of_scalars_and_zeroes(self):
+        cases = [
+            ("bool", "true, false, true"),
+            ("int8", "-128, -2, 127"),
+            ("uint8", "0, 128, 255"),
+            ("int16", "-32768, -257, 32767"),
+            ("uint16", "0, 32768, 65535"),
+            ("int", "-2147483648, 0, 2147483647"),
+            ("uint32", "0, 2147483648, 4294967295"),
+            ("int64", "-9223372036854775808, 0, 9223372036854775807"),
+            ("uint64", "0, 9223372036854775808, 18446744073709551615"),
+            ("float", "1.25, 2.5, 0.125"),
+            ("double", "1.25, 2.5, 0.125"),
+        ]
+        for ty, args in cases:
+            with self.subTest(ty=ty):
+                zero = "false" if ty == "bool" else "0.0" if ty in {"float", "double"} else "0"
+                self.output(f"{ty} xs[3] = [{args}]\n{ty} pad[257]\nprint(xs, pad[0], pad[-1])",
+                            f"[{args}] {zero} {zero}\n")
+                lower = self.command("lower").stdout
+                self.assertIn(b"inline stack storage, packed stores", lower)
+                self.assertIn(b"inline stack storage, zero fill", lower)
+                self.assertNotIn(b"rt_array", lower)
+                code = self.command("build", "--asm").stdout
+                self.assertIn(b"rep stosq", code)
+                self.assertNotIn(b"<rt_array>", code)
+                self.assertNotIn(b"<rt_push_bits>", code)
+
+    def test_native_initialization_does_not_clobber_live_parameters(self):
+        self.source("""
+inline work(int a, int b, int c, int d) heap(0, static) {
+    int x[5] = [d, a, a, b, c]
+    int large[257]
+    large[a] = a + d
+    int y[5] = [a + 1, c - 2, d * 3, b + a, x[0]]
+    return (x.sum(), y.sum(), large[a], a, b, c, d)
+}
+unroll(3) for i in 1..3 { print(work(i, i + 1, i + 2, i + 3)) }
+""")
+        expected = b"(11, 22, 5, 1, 2, 3, 4)\n(16, 30, 7, 2, 3, 4, 5)\n(21, 38, 9, 3, 4, 5, 6)\n"
+        for version in ("v1", "v2", "v3"):
+            with self.subTest(version=version):
+                self.assertEqual(self.command("run", "--target=" + version).stdout, expected)
+
+    def test_large_literal_and_escaping_packed_initialization(self):
+        args = ", ".join(map(str, range(65)))
+        self.output(f"""
+make(int x) {{
+    int xs[4] = [x, x + 1, x + 2, x + 3]
+    return xs[1:]
+}}
+int wide[65] = [{args}]
+print(wide[0], wide[64], wide.sum(), make(3), make(9))
+""", "0 64 2080 [4, 5, 6] [10, 11, 12]\n")
+        self.assertIn(b"escaping heap", self.command("lower").stdout)
+
+    def test_zeroed_character_buffer_and_padding(self):
+        self.output(r"""
+char blank[16]
+char name[16] = "a\x00b"
+print(sizeof name, alignof name, name.len(), sizeof name[2:])
+print(blank[0], blank[-1], name[0], name[1], name[2], name[3], name[-1])
+""", "16 1 16 32\n0 0 97 0 98 0 0\n")
+
+    def test_constant_count_zero_fill_and_native_loop(self):
+        self.output("""
+work() heap(0, static) {
+    const n = 257
+    int xs[n + 1] = 0
+    for i in 0..n { xs[i] = i * 2 }
+    return (sizeof xs, alignof xs, xs.len(), xs.sum(), xs[-1])
+}
+print(work())
+""", "(1032, 4, 258, 66306, 514)\n")
+
+    def test_typed_literals_and_strided_snapshots(self):
+        self.output("""
+int xs[4] = [1, 2, 3, 4]
+int copy_xs[3] = xs[3:0:-1]
+xs[1] += 10
+double ys[3] = [1.5, 2, 3.25]
+ys.reverse()
+print(xs, copy_xs, xs[1:3], ys, sizeof ys, alignof ys)
+""", "[1, 12, 3, 4] [4, 3, 2] [12, 3] [3.25, 2.0, 1.5] 24 8\n")
+
+    def test_fixed_copy_values_do_not_share_mutable_storage(self):
+        self.output("""
+work() heap(0, static) {
+    char name[16] = "hello"
+    other = name
+    last = copy(name)
+    name[0] = 72
+    other[1] = 65
+    last[2] = 33
+    return (sizeof other, name[0], other[0], name[1], other[1], name[2], last[2])
+}
+print(work())
+""", "(16, 72, 104, 101, 65, 108, 33)\n")
+
+    def test_fixed_text_capacity_byte_edits_and_reassignment(self):
+        self.output("""
+mutable(str)[16] word = "hello"
+word[0] = 72
+print(word, sizeof word, alignof word, word.len())
+word = "ok"
+print(word)
+""", "Hello 32 8 5\nok\n")
+
+    def test_utf16_units_and_utf8_validity(self):
+        self.output("""
+utf16[4] wide = utf16("A🙂Z")
+utf8[6] narrow = utf8("A🙂Z")
+print(wide.len(), narrow.len(), sizeof wide, sizeof narrow, wide[0], narrow[0])
+""", "4 6 24 16 65 65\n")
+
+    def test_zero_allocation_views_and_cross_call_bounds(self):
+        self.output("""
+take(list(int) xs) { return xs[0] }
+work() heap(0, static) {
+    int xs[3] = [1, 2, 3]
+    xs[-1] = 7
+    return take(xs) + xs[::-1][0]
+}
+print(work())
+""", "8\n")
+        lower = self.command("lower").stdout
+        self.assertIn(b"fixed list(int), 3 units, inline stack storage", lower)
+        self.assertIn(b"indexed load  proved OutOfBounds", lower)
+
+    def test_bounded_interpolation_into_fixed_strings(self):
+        self.output("""
+work(int n) heap(0, static) {
+    int values[3] = [n, -2147483648, 2147483647]
+    str[8] word = "example!"
+    str[64] result = f"{word} {values} {n}"
+    return result.len()
+}
+print(work(-2147483648))
+""", "59\n")
+
+    def test_loop_cleanup_continue_and_break(self):
+        self.output("""
+run(int n) heap(0) {
+    total = 0
+    for i in 1..n {
+        int xs[3] = [i, i + 1, i + 2]
+        if i == 5 { continue }
+        if i == 900 { break }
+        total += xs[-1]
+    }
+    return total
+}
+print(run(1000), run(1000))
+""", "406341 406341\n")
+
+    def test_managed_arrays_release_elements_on_each_iteration(self):
+        self.output("""
+work() heap(2048) {
+    for i in 1..3000 {
+        str names[3] = ["A" * (1 + i % 5), "B", "C"]
+        names[1] = names[0]
+        assert names[1].len() == 1 + i % 5
+    }
+}
+work()
+print("end")
+""", "end\n")
+
+    def test_runtime_size_mismatch_stops_before_following_effects(self):
+        self.fails("""
+convert(list(int) raw) {
+    int xs[3] = raw
+    print(xs)
+}
+convert([1, 2])
+""", "OutOfBounds")
+        self.fails('take(str text) {str[2] s = text; print(s)}\ntake("abc")', "OutOfBounds")
+        self.fails('int xs[1]=[8]\nxs, x = ([1,2], 3)\nprint(xs, x)', "OutOfBounds")
+
+    def test_wrong_shape_and_resize_rejections(self):
+        for code, message in [
+            ("char name[0]", "positive constant integer"),
+            ("char name[-1]", "positive constant integer"),
+            ("char name[true]", "positive constant integer"),
+            ("f(int n) {int a[n]; return a[0]}\nprint(f(2))", "constant expression"),
+            ("char name[999999999]", "maximum object size"),
+            ("char name[1000000]\nprint(name.len())", "stack limit"),
+            ("int a[3] = [1,2]", "requires 3 elements"),
+            ("int a[1] = [1]\nint b[2] = a", "requires 2 elements"),
+            ('char id[2] = "abc"', "more than 2 code units"),
+            ('str[3] text = "abcd"', "more than 3 code units"),
+            ('growable(str)[3] text = "hi"', "fixed string cannot grow"),
+            ('str[4] text = "x"\ntext += "y"', "cannot change size"),
+            ("str names[2]", "explicit initializer"),
+        ]:
+            with self.subTest(code=code):
+                self.reject(code, message)
+        for operation in ["append(4)", "insert(0, 9)", "clear()", "pop()", "remove(0)", "extend([4])"]:
+            with self.subTest(operation=operation):
+                self.reject("int xs[3] = [1,2,3]\nxs." + operation, "cannot change size")
+
+
+class FixedParameters(CompilerCase):
+    def test_lengths_specialize_only_explicit_size_generics(self):
+        self.output("""
+generic N
+fill(str[N] s) { return (N, s.len(), sizeof s) }
+show(str s) { return (s.len(), sizeof s) }
+str[16] a = "Hi"
+str[8] b = "abcd"
+print(fill(a), fill(b), fill("Hi"), fill("yo"), show(a), show(b))
+""", "(16, 2, 32) (8, 4, 24) (2, 2, 16) (2, 2, 16) (2, 32) (4, 32)\n")
+        lower = self.command("lower").stdout
+        self.assertEqual(lower.count(b" fill(str["), 3)
+        self.assertEqual(lower.count(b" show(str s)"), 1)
+
+    def test_shared_element_and_dimension_bindings(self):
+        self.output("""
+generic T, N
+pair(T a[N], T b[N]) { return (a[N - 1], b[0], N, sizeof a) }
+print(pair([1,2], [3,4]), pair(["a", "b", "c"], ["d", "e", "f"]))
+""", "(2, 3, 2, 8) (c, d, 3, 96)\n")
+
+    def test_generic_default_and_dependent_count(self):
+        self.output("""
+generic N
+pad(str[N] text, n = N) { char bytes[N + 1] = text; return (bytes, n) }
+print(pad("xyz"))
+""", "([120, 121, 122, 0], 3)\n")
+
+    def test_direct_literals_use_stack_and_prove_last_index(self):
+        self.output("""
+generic N
+last(int xs[N]) { return xs[N - 1] }
+exercise() heap(0, static) { return last([3,4]) + last([5,6,7]) }
+print(exercise())
+""", "11\n")
+        facts = self.command("lower").stdout
+        self.assertIn(b"last(int xs[2])", facts)
+        self.assertIn(b"last(int xs[3])", facts)
+        self.assertEqual(facts.count(b"indexed load  proved OutOfBounds"), 2)
+
+    def test_concrete_bounds_checked_for_dynamic_arguments(self):
+        self.output("""
+take(int xs[3]) { return xs[2] }
+show(str[4] text) { return text.len() }
+list(int) xs = [1,2,3]
+str[10] name = "ok"
+print(take(xs), show(name), show("abc"))
+""", "3 2 3\n")
+        self.fails("take(int xs[3]) {return xs[2]}\nlist(int) xs = [1,2]\nprint(take(xs))", "OutOfBounds")
+        self.fails('show(str[4] text) {return text.len()}\nstr[10] s = "abcde"\nprint(show(s))', "OutOfBounds")
+
+    def test_parameter_mutation_is_local_and_stack_backed(self):
+        self.output("""
+generic N
+edit(int xs[N]) heap(0, static) { xs[1] = 7; return xs[1] }
+change(copy int xs[3]) heap(0, static) { xs[0] = 11; return xs[0] }
+work() heap(0, static) {
+    int xs[3] = [1,2,3]
+    return (edit(xs), change(xs), xs[0], xs[1])
+}
+print(work())
+""", "(7, 11, 1, 2)\n")
+
+    def test_size_constraints_fail_closed(self):
+        for code, message in [
+            ("generic N\nf(int a[N], int b[N]) {return N}\nprint(f([1],[1,2]))", "same size"),
+            ("generic N\nf(int a[N]) {return N}\na=[1,2]\nprint(f(a))", "fixed array or string"),
+            ("generic N\nf(N a, int b[N]) {return a}", "type cannot also be a size"),
+            ("generic N\nf(N xs[N]) {return 1}", "size cannot also be a type"),
+            ("generic N\nN f(str[N] text) {return N}\nprint(f(\"abc\"))", "size cannot be used as a result type"),
+            ("generic N\nf(int a[N]) {a.append(1)}\nf([1])", "cannot change size"),
+            ('show(str[2] x) {return x}\nprint(show("abc"))', "at most 2 code units"),
+            ("f(int a[3]){return a[0]}\nint a[2] = [1,2]\nprint(f(a))", "requires 3 elements"),
+        ]:
+            with self.subTest(code=code):
+                self.reject(code, message)
+
+    def test_warm_incremental_and_fresh_instances_agree(self):
+        for size in [2, 3, 8, 3]:
+            source = f"""
+generic N
+size(str[N] value) {{ return N }}
+str[{size}] message = "ok"
+print(size(message), size("same"))
+"""
+            self.output(source, f"{size} 4\n")
+            warm = self.command("lower").stdout
+            self.assertEqual(warm, self.command("lower", "--no-cache").stdout)
+            self.assertIn(f"size(str[{size}] value)".encode(), warm)
+
+
+class FixedIncremental(CompilerCase):
+    def compare(self, source, expected, checks):
+        self.source(source)
+        stats = self.command("build", "--timings", "-j4").stderr
+        self.assertIn(f"checked {checks}   ".encode(), stats)
+        self.command("build", "--no-cache", "-j1", "-o", "uncached")
+        binary = self.work / "main"
+        self.assertEqual(binary.read_bytes(), (self.work / "uncached").read_bytes())
+        self.assertEqual(subprocess.check_output([binary], timeout=5), expected)
+
+    def test_reuses_inline_promoted_and_parameter_storage(self):
+        cases = [
+            ("""
+pack(int x) {
+    int xs[3] = [x, x + 1, x + 2]
+    char pad[129]
+    str[16] text = "hello"
+    xs[1] += x
+    return xs.sum() + pad[128] + text.len()
+}
+main() { print(pack(3), pack(9)) }
+""", b"20 44\n"),
+            ("""
+change(int xs[3]) { xs[0] += 1; return xs[0] }
+main() { int x[3] = [2, 3, 4]; print(change(x), x) }
+""", b"3 [2, 3, 4]\n"),
+            ("""
+make(int x) { int xs[3] = [x, x + 1, x + 2]; return xs }
+main() { print(make(7), make(12)) }
+""", b"[7, 8, 9] [12, 13, 14]\n"),
+            ("""
+work() { int x[2] = [4,9]; int y[2] = x[::-1]; str[7] msg = "ok"; char name[8]="hi"; print(x, y, msg, name[0]) }
+main() { work() }
+""", b"[4, 9] [9, 4] ok 104\n"),
+        ]
+        for source, expected in cases:
+            with self.subTest(source=source):
+                self.compare(source, expected, 0)
+                self.compare(source.replace("main()", "main( )"), expected, 2)
+
+    def test_size_instances_are_cached_by_dimension(self):
+        source = """
+generic N
+size(str[N] s) { return N }
+generic T, N
+first(T xs[N]) { return xs[0] + N }
+main() {
+  int xs[2] = [1, 2]
+  int ys[3] = [3, 4, 5]
+  str[7] s = "a"
+  print(size("ab"), size(s), first(xs), first(ys))
+}
+"""
+        self.compare(source, b"2 7 3 6\n", 0)
+        self.compare(source.replace("main()", "main( )"), b"2 7 3 6\n", 4)
+        wider = source.replace("str[7]", "str[12]").replace("ys[3] = [3, 4, 5]", "ys[4] = [3, 4, 5, 6]")
+        self.compare(wider, b"2 12 3 7\n", 2)
+        self.compare(wider.replace("first(xs), first(ys)", "first(ys), first(xs)"), b"2 12 7 3\n", 4)
+
+    def test_changed_aliasing_in_transitive_call_invalidates_stack_proof(self):
+        source = """
+leaf(list(int) xs) { return copy(xs) }
+middle(list(int) xs) { return leaf(xs) }
+top(int x) { int xs[3] = [x, x+1, x+2]; return middle(xs) }
+main() { print(top(4), top(9)) }
+"""
+        copy = b"[4, 5, 6] [9, 10, 11]\n"
+        tail = b"[5, 6] [10, 11]\n"
+        self.compare(source, copy, 0)
+        self.compare(source.replace("main()", "main( )"), copy, 4)
+        view = source.replace("copy(xs)", "xs[1:]")
+        self.compare(view, tail, 2)
+        self.compare(view.replace("main()", "main( )"), tail, 4)
+        self.compare(source.replace("main()", "main(  )"), copy, 2)
+
+    def test_changed_numeric_call_does_not_invalidate_unrelated_stack_proof(self):
+        source = """
+plus(int n) { return n + 1 }
+work(int x) { int xs[2] = [x, plus(x)]; return xs.sum() }
+main() { print(work(8)) }
+"""
+        self.compare(source, b"17\n", 0)
+        self.compare(source.replace("n + 1", "n + 2"), b"18\n", 2)
+
+
+class FixedOwnership(CompilerCase):
+    def test_escaping_view_and_recursive_aliases_survive_caller_reuse(self):
+        self.output("""
+tail(list(int) xs) { return xs[::-1][1:] }
+make(int n) { int xs[3] = [n, n+1, n+2]; return tail(xs) }
+print(make(1), make(8), make(33))
+""", "[2, 1] [9, 8] [34, 33]\n")
+        self.assertIn(b"escaping heap storage", self.command("lower").stdout)
+
+    def test_promoted_result_obeys_allocator_and_error_tag(self):
+        self.fails("""
+make() { char bytes[16]; return bytes }
+work() heap(0) { return make() }
+print(work())
+""", "OutOfMemory", "err")
+
+    def test_text_aliasing_operations_retain_result_owner(self):
+        self.output("""
+repeat(int n) { str[8] text = "hello"; return text * n }
+strip_text() { str[8] text = " hello "; return text.strip() }
+parts() { str[16] text = "a,b,c"; return text.split(",") }
+print(repeat(1), repeat(2), repeat(1), strip_text(), strip_text(), parts(), parts())
+""", "hello hellohello hello hello hello [a, b, c] [a, b, c]\n")
+        self.fails('fail() {str[8] msg = "bad"; panic(msg)}\nfail()', "bad")
+
+    def test_workers_consume_materialized_fixed_storage(self):
+        self.output("""
+generic N
+worker(int xs[N]) { return xs[N-1] }
+reverse(list(int) xs) { return xs[::-1] }
+fork_worker(int n) { int xs[3] = [n, n+1, n+2]; return thread.start(reverse, xs) }
+a = fork_worker(11)
+b = fork_worker(17)
+c = thread.start(worker, [1,2,3])
+print(join(a), join(b), join(c))
+""", "[13, 12, 11] [19, 18, 17] 3\n")
+
+    def test_zero_argument_frame_reuse_and_nested_field_view(self):
+        self.output("""
+dataclass R { char bytes[4]; str text; int z }
+dataclass P { R value; str[5] name; double d }
+make() {
+    soa P xs[2] = [P(R("hi", "aaa", 1), "a", 1.5), P(R("xx", "bbb", 2), "b", 2.5)]
+    return xs[0].value.bytes[::-1]
+}
+for i in 1..128 { assert make()[2] == 105 }
+print(make(), make())
+""", "[0, 0, 105, 104] [0, 0, 105, 104]\n")
+
+    def test_stack_rows_and_projected_fields_survive_thread_publication(self):
+        self.output("""
+dataclass R { int xs[3]; str[5] id; int z }
+worker(int xs[3]) { return xs[::-1] }
+rows(list(R) values) { return values[0].xs }
+fork_worker() {
+    soa R xs[2] = [R([1,2,3], "a", 8), R([3,4,5], "b", 11)]
+    return thread.start(worker, xs[1].xs)
+}
+batch() {
+    aosoa(4) R xs[2] = [R([1,2,3], "a", 8), R([3,4,5], "b", 11)]
+    return thread.start(rows, xs)
+}
+a = fork_worker()
+b = batch()
+print(join(a), join(b))
+""", "[5, 4, 3] [1, 2, 3]\n")
+
+    def test_fixed_field_from_variadic_pack_escapes(self):
+        self.output("""
+dataclass R { int values[3]; str[5] id }
+take(R... xs) { return xs[0].values }
+print(take(R([1,2,3], "a")), take(R([4,5,6], "b")))
+""", "[1, 2, 3] [4, 5, 6]\n")
+
+
+class FixedFields(CompilerCase):
+    def test_record_layout_inline_and_assignment(self):
+        self.output("""
+dataclass R { char id[4]; int seq; str[8] name }
+r = R("ab", 7, "xyz")
+print(sizeof r, alignof r, sizeof r.id, alignof r.id, sizeof r.name)
+r.id[2] = 99
+r.name = "abc"
+print(r)
+""", "32 8 4 1 24\nR(id=[97, 98, 99, 0], seq=7, name=abc)\n")
+        report = self.command("layout").stdout
+        self.assertIn(b"uint8[4]   offset 0   size 4", report)
+        self.assertIn(b"str[8]   offset 8   size 24", report)
+
+    def test_tuple_updates_preserve_fixed_shapes(self):
+        self.output("""
+dataclass R { int xs[3]; str[5] id; int z }
+r = R([1,2,3], "a", 8)
+r.xs, r.id = ([4,5,6], "hello")
+print(r)
+""", "R(xs=[4, 5, 6], id=hello, z=8)\n")
+
+    def test_row_layouts_preserve_fields_through_reorder_and_removal(self):
+        for layout in ["aos", "soa", "aosoa(4)", "aosoa(line)"]:
+            with self.subTest(layout=layout):
+                self.output(f"""
+dataclass R {{ int xs[3]; str[5] id; int z }}
+{layout} xs = [R([1,2,3], "a", 8), R([3,4,5], "b", 11)]
+xs[0].xs[2] += 6
+xs[1].id = "abcd"
+x = xs.remove(0)
+xs.reverse()
+print(x, xs, sizeof x.xs, sizeof xs[0].id)
+""", "R(xs=[1, 2, 9], id=a, z=8) [R(xs=[3, 4, 5], id=abcd, z=11)] 12 16\n")
+
+    def test_stack_only_projected_mutation_and_reads(self):
+        for layout in ["aos", "soa", "aosoa(8)"]:
+            with self.subTest(layout=layout):
+                self.output(f"""
+dataclass R {{ int xs[3]; str[5] id; int z }}
+work() heap(0, static) {{
+    {layout} R xs[2] = [R([1,2,3], "a", 8), R([3,4,5], "b", 11)]
+    xs[0].xs[1] = 7
+    return xs[0].xs[1] + xs[1].z
+}}
+print(work())
+""", "18\n")
+                lower = self.command("lower").stdout
+                self.assertNotIn(b"escaping heap storage", lower)
+                self.assertIn(b"indexed load  proved OutOfBounds", lower)
+
+    def test_mixed_nested_managed_field_removal(self):
+        self.output("""
+dataclass R { char bytes[4]; str text; int z }
+dataclass P { R value; str[5] name; double d }
+aosoa(8) xs = [P(R("hi","aaa",1),"a",1.5), P(R("xx","bbb",2),"b",2.5)]
+x = xs.pop()
+print(x.value.bytes, x.value.text, x.name, xs[0].value.bytes, xs[0].name)
+""", "[120, 120, 0, 0] bbb b [104, 105, 0, 0] a\n")
+
+    def test_shape_mismatches_before_row_mutation(self):
+        prefix = 'dataclass R {int xs[3]; str[5] id}\nr = R([1,2,3],"a")\n'
+        for expression, reason in [
+            ("r.xs = [4]", "requires 3 elements"),
+            ("r.xs.append(2)", "cannot change size"),
+            ('r.id = "abcdef"', "more than 5 code units"),
+            ('xs = [r]\nxs[0].id = "abcdef"', "more than 5 code units"),
+            ('xs = [r]\nxs[0].xs.clear()', "cannot change size"),
+            ('xs = [r]\nxs[0].xs = [1,2]', "requires 3 elements"),
+        ]:
+            with self.subTest(expression=expression):
+                self.reject(prefix + expression, reason)

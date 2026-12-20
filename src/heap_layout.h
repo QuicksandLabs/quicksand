@@ -1,0 +1,57 @@
+#ifndef QS_HEAP_LAYOUT_H
+#define QS_HEAP_LAYOUT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define STACK_ALLOCATION UINT32_C(0x20000000)
+#define ALLOCATION_PAYLOAD (STACK_ALLOCATION - 1)
+
+enum {
+    ALLOCATION_ALIGNMENT = 16, MANAGED_PREFIX = 16, TEXT_PREFIX = sizeof(size_t),
+    CLASS_COUNT = 40, PAGE_SIZE = 65536, DIRECT_THRESHOLD = PAGE_SIZE / 2 - ALLOCATION_ALIGNMENT,
+    MAX_LENGTH = INT32_MAX, MAX_HEAP = 256 << 20, ALLOCATION_HEADER = 8,
+    LOCAL_DIRECT_PREFIX = 8, TEAM_DIRECT_PREFIX = 24,
+#ifdef QS_THREADS
+    DIRECT_PREFIX = TEAM_DIRECT_PREFIX,
+#else
+    DIRECT_PREFIX = LOCAL_DIRECT_PREFIX,
+#endif
+    POOL_MIN_ORDER = 5, POOL_MAX_ORDER = 28, REGION_HEADER = 88, RADIX_LIMIT = 1024
+};
+
+static inline unsigned class_index(size_t bytes) {
+    if (bytes <= 64) return (unsigned)((bytes - 1) >> 4);
+    unsigned exponent = 63u - (unsigned)__builtin_clzll(bytes - 1);
+    unsigned fourth = (unsigned)((bytes - 1) >> (exponent - 2)) & 3;
+    return 4 + (exponent - 6) * 4 + fourth;
+}
+
+static inline unsigned class_bytes(unsigned index) {
+    if (index < 4) return (index + 1) * ALLOCATION_ALIGNMENT;
+    if (index == CLASS_COUNT - 1) return DIRECT_THRESHOLD;
+    index -= 4;
+    return (5u + index % 4) << (4 + index / 4);
+}
+
+static inline size_t heap_storage_bytes(size_t payload, size_t prefix) {
+    if (payload > MAX_HEAP) return SIZE_MAX;
+    size_t bytes = payload + ALLOCATION_HEADER;
+    if (bytes <= DIRECT_THRESHOLD) return class_bytes(class_index(bytes));
+    return (bytes + prefix + 4095) & ~(size_t)4095;
+}
+
+static inline size_t heap_block_bytes(size_t payload) {
+    return heap_storage_bytes(payload, DIRECT_PREFIX);
+}
+
+static inline unsigned pool_order(size_t bytes) {
+    return bytes <= (1u << POOL_MIN_ORDER) ? POOL_MIN_ORDER : 64u - (unsigned)__builtin_clzll(bytes - 1);
+}
+
+static inline size_t pool_prefix(void) {
+    size_t bins = sizeof(void *) * (POOL_MAX_ORDER - POOL_MIN_ORDER + 1);
+    return (REGION_HEADER + bins + ALLOCATION_ALIGNMENT - 1) & ~(size_t)(ALLOCATION_ALIGNMENT - 1);
+}
+
+#endif

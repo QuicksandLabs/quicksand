@@ -1,0 +1,552 @@
+#include "check.h"
+#include "links.h"
+#include "proof.h"
+#include "lean.h"
+#include "context.h"
+#include "context_db.h"
+#include "effects.h"
+#include "heap_proof.h"
+#include "pipeline.h"
+#include "parallel_loop.h"
+#include "incremental.h"
+#include "native_target.h"
+#include "coverage.h"
+#include "trial.h"
+#include "coverage_requirements.h"
+#include "native_ops.h"
+#include "range.h"
+#include "usage.h"
+#include "notebook.h"
+#include <string.h>
+
+static void unify_returns(Check *s) {
+    Instance *instance = s->instance;
+    Type target = instance->result;
+    for (Instruction *i = instance->first; i; i = i->next) {
+        if (i->tail && i->imm != NEVER && i->imm != target)
+            error(i->token, "become needs the exact return type %s", type_string(target));
+        if (i->op != FINISH || unqualified(i->imm) == unqualified(target) || string(target)) continue;
+        if (!implicit(i->imm, target)) error(i->token, "incompatible return types");
+        if (pointer_type(target)) {
+            i->imm = target;
+            continue;
+        }
+        if (record(target)) {
+            if (!record(target)->count) i->a = 0;
+            i->imm = target;
+            continue;
+        }
+        Instruction *finish = allocate(sizeof(Instruction));
+        *finish = *i;
+        i->op = CONVERT;
+        i->dst = slots(s, i->token, 1);
+        i->imm |= target << 8;
+        i->next = finish;
+        finish->a = i->dst;
+        finish->imm = target;
+        if (instance->last == i) instance->last = finish;
+        i = finish;
+    }
+}
+
+static void lower_body(Program *program, Instance *instance, int depth) {
+    uint64_t started = program->timings ? nanos() : 0;
+    instance->locals = NULL;
+    instance->scalar_locals = NULL;
+    instance->import_uses = NULL;
+    instance->external_imports = false;
+    instance->restored = false;
+    instance->reuse = NULL;
+    instance->query_facts = NULL;
+    instance->projections = NULL;
+    instance->proofs = NULL;
+    instance->result_uses = NULL;
+    instance->stack_args = NULL;
+    instance->arrays = instance->repeated_arrays = instance->format_bounds = false;
+    instance->tail_slots = 0;
+    instance->tail_loop = false;
+    instance->escapes = NULL;
+    instance->uses = NULL;
+    instance->tasks = NULL;
+    instance->pointers = NULL;
+    Function *f = instance->function;
+    Type declared = declared_result(instance);
+    if (declared) instance->result = declared;
+    instance->first = instance->last = NULL;
+    instance->resources = NULL;
+    instance->fold_work = 0;
+    instance->text_access = NULL;
+    instance->reason_mask = 0;
+    instance->active = true;
+    instance->slots = 1;
+    Check state = {.program = program, .module = f->module, .instance = instance, .usage = instance,
+                   .context = instance->context, .call_depth = depth, .profile = instance->profile,
+                   .encoding = f->optimize_size ? ENCODE_SHORT : 0};
+    if (f->scheme) state.bindings = (TypeBindings){f->scheme, type_arguments(instance)};
+    for (int i = 0; i < f->count; ++i) {
+        int slot = slots(&state, f->params[i].name, value_slots(instance->args[i]));
+        if (record(instance->args[i]) && record(instance->args[i])->links)
+            error(f->params[i].name, "a linked node cannot be passed by value");
+        bool self = !i && instance_method(f);
+        bool shared = self && !updates_receiver(f) &&
+                      (f->member || linear(instance->args[i]) || record(instance->args[i])->view_of);
+        Variable *var = declare(&state, f->params[i].name, reference(slot, instance->args[i]),
+                                shared || view_list(instance->args[i]));
+        var->parameter = true;
+        if (pointer_type(var->ref.type) || borrowed_record(var->ref.type)) pointer_parameter(&state, var, i);
+        if (f->params[i].atomic) {
+            var->atomic = f->params[i].atomic;
+            var->ref.stack_atomic = true;
+            var->immutable = true;
+        }
+        if (f->parallel && f->params[i].name != f->parallel->output) var->immutable = true;
+        var->ref.shape = parameter_shape(instance, i);
+        var->keywords = f->params[i].rest == KEYWORD_REST;
+        if (string(var->ref.type)) {
+            if (!instance->text_access) instance->text_access = allocate((size_t)f->count);
+            Param param = f->params[i];
+            instance->text_access[i] = param.copy ? TEXT_READ : param.text_access;
+            var->ref.access = param.type ? param.text_access : param.copy ? TEXT_GROW : TEXT_FORWARD + i;
+        }
+    }
+    instance->arguments = instance->slots - 1;
+    Record *outputs = output_fields(instance);
+    if (is_constructor(f)) slots(&state, f->name, value_slots(instance->result));
+    else if (outputs) slots(&state, f->name, value_slots(instance->result));
+    for (int j = 0; j < f->count; ++j) {
+        if ((j || !instance_method(f)) && linear(instance->args[j])) {
+            Token *t = f->params[j].name;
+            if (f->recursion) unsupported(t, "recursion limits on linear transfers");
+            acquire_resource(&state, t, lookup(&state, t, false)->ref, true);
+        }
+    }
+    if (instance_method(f) && record(instance->args[0])->view_of) {
+        Variable *self = lookup(&state, f->params[0].name, false);
+        Record *receiver = f->receiver;
+        if (generic_record(receiver)) receiver = record(instance->args[0])->view_of;
+        else state.virtual_self = self->ref.slot;
+        int count = value_slots(receiver->type);
+        int start = slots(&state, f->name, count);
+        if (receiver->count)
+            emit(&state, f->name, OPEN_VIEW, start, self->ref.slot, 0, receiver->type);
+        else emit(&state, f->name, CONSTANT, start, 0, 0, 0);
+        self->ref = reference(start, receiver->type);
+    }
+    if (instance_method(f)) {
+        state.receiver = lookup(&state, f->params[0].name, false);
+        bind_fields(&state, f);
+    }
+    state.parameters = state.vars;
+    if (program->contexts) enter_context(&state);
+    check_preconditions(&state, f, NULL);
+    if (is_constructor(f)) begin_constructor(&state, f);
+    else if (outputs) bind_results(&state, outputs);
+    bool complete = statement(&state, function_body(program, f));
+    if (!complete && updates_receiver(f)) finish_receiver(&state, f->name);
+    else if (!complete && outputs) finish_results(&state, f->name, (Ref){0});
+    else if (!complete) {
+        if (state.returned || (declared && declared != VOID)) error(f->name, "missing return on a reachable path");
+        check_postconditions(&state, reference(0, VOID));
+        emit(&state, f->name, FINISH, 0, 0, 0, VOID);
+    }
+    if (!declared) instance->result = state.inferred ? state.inferred :
+        state.bare_return || !complete ? VOID : NEVER;
+    else if (pointer_type(declared)) instance->result |= state.inferred & INDEX_POINTER;
+    if (f->member && instance->result == VOID && !updates_receiver(f))
+        error(f->name, "a getter or operator must return a value");
+    if (operator_function(f) && (f->member->code == CONTAINS || (f->member->code >= EQ && f->member->code <= GE)) &&
+        instance->result != NEVER && unqualified(instance->result) != BOOL)
+        error(f->name, "comparison operator must return bool");
+    unify_returns(&state);
+    if (f->receiver && !f->member) transfer_receiver(&state);
+    if (instance->pointers) close_nodes(&state);
+    instance->results = value_slots(transfer_type(instance));
+    Obligation *goals = instance->proofs;
+    instance->proofs = NULL;
+    while (goals) {
+        Obligation *next = goals->next;
+        goals->next = instance->proofs;
+        instance->proofs = goals;
+        goals = next;
+    }
+    instance->active = false;
+    if (started) instance->inference_ns += nanos() - started;
+}
+
+static void stabilize_results(Program *program) {
+    bool changed;
+    int rounds = 0;
+    do {
+        changed = false;
+        if (program->pending_slots) complete_dispatch(program);
+        for (Instance *i = program->instances; i; i = i->next) {
+            if (i->refresh_receiver || (i->mock_contract && i->result != i->mock_contract->result)) {
+                lower_body(program, i, 0);
+                changed = true;
+                continue;
+            }
+            for (Instruction *op = i->first; op; op = op->next) {
+                if ((op->op != INVOKE && op->op != TASK_AWAIT) || !op->callee) continue;
+                if (op->imm == transfer_type(op->callee) &&
+                    op->writes_receiver == !!op->callee->receiver_result) continue;
+                if (rounds > program->instance_count * 16)
+                    error(op->token, "recursive results do not converge, annotate '%s'", i->function->name->text);
+                lower_body(program, i, 0);
+                changed = true;
+                break;
+            }
+        }
+        ++rounds;
+    } while (changed || program->pending_slots);
+}
+
+Instance *specialize(Program *program, Function *f, Type *args, int depth) {
+    return specialize_context(program, f, args, depth, NULL);
+}
+
+Instance *specialize_context(Program *program, Function *f, Type *args, int depth, Context *context) {
+    return specialize_profile(program, f, args, depth, context, 0);
+}
+
+Instance *specialize_profile(Program *program, Function *f, Type *args, int depth, Context *context,
+                             unsigned profile) {
+    return specialize_sizes(program, f, args, depth, context, profile, NULL);
+}
+
+static bool compatible_sizes(Instance *i, const Type *bindings) {
+    if (!i->sizes) return true;
+    for (unsigned j = 0; j < i->function->scheme->count; ++j)
+        if (i->sizes[j] && (i->sizes[j] | SIZE_ARGUMENT) != bindings[j]) return false;
+    return true;
+}
+
+Instance *specialize_sizes(Program *program, Function *f, Type *args, int depth, Context *context,
+                           unsigned profile, const Type *bindings) {
+    return specialize_layout(program, f, args, depth, context, profile, bindings, NULL);
+}
+
+Instance *specialize_layout(Program *program, Function *f, Type *args, int depth, Context *context,
+                            unsigned profile, const Type *bindings, const BorrowLayout *layout) {
+    bool dimensions = f->scheme && f->scheme->dimensions;
+    if (dimensions && !bindings) error(f->name, "generic size requires a fixed argument");
+    Type constructed = UNKNOWN;
+    if (is_constructor(f) && generic_record(f->receiver)) {
+        if (!bindings) error(f->name, "missing generic constructor arguments");
+        constructed = apply_type(f->name, f->receiver, bindings, f->scheme->count);
+    }
+    Instance *signature = f->constraint ? mock_contract(program, f, args, depth, context, profile) : NULL;
+    if (program->contexts) context = function_context(program, f, context);
+    size_t bytes = (size_t)f->count * sizeof(Type);
+    unsigned count = 0;
+    for (Instance *i = f->specializations; i; i = i->sibling) {
+        ++count;
+        if (profile != i->profile || signature != i->mock_contract || (bytes && memcmp(i->args, args, bytes))) continue;
+        if (!!layout != !!i->borrow_layout || (layout && (layout->size != i->borrow_layout->size ||
+            memcmp(layout->bits, i->borrow_layout->bits, layout->size)))) continue;
+        if (dimensions && !compatible_sizes(i, bindings)) continue;
+        if (constructed && i->result != constructed) continue;
+        if (i->context != context && !context_matches(program, i, context)) continue;
+        if (i->active) {
+            i->recursive = true;
+            if (!i->result) error(f->name, "recursive result is unresolved, annotate '%s'", f->name->text);
+        }
+        return i;
+    }
+    if (count >= 64 || f->constraint) enforce_instances(f, args, context, count + 1);
+    if (depth > MAX_DEPTH || ++program->instance_count > MAX_INSTANCES)
+        error(f->name, "specialization limit reached, check for unbounded recursion");
+    Instance *instance = allocate(sizeof(Instance));
+    instance->function = f;
+    instance->profile = (uint8_t)profile;
+    instance->mock_contract = signature;
+    instance->borrow_layout = layout;
+    instance->context = context;
+    instance->sibling = f->specializations;
+    f->specializations = instance;
+    if (bytes) {
+        instance->args = allocate(bytes);
+        memcpy(instance->args, args, bytes);
+    }
+    if (dimensions) {
+        uint32_t *sizes = allocate(f->scheme->count * sizeof(*sizes));
+        for (unsigned j = 0; j < f->scheme->count; ++j) {
+            if (!f->scheme->formals[j].dimension) continue;
+            sizes[j] = bindings[j] & ~SIZE_ARGUMENT;
+            if (!(bindings[j] & SIZE_ARGUMENT) || !sizes[j]) error(f->name, "generic size requires a fixed argument");
+        }
+        instance->sizes = sizes;
+    }
+    instance->result = constructed ? constructed : declared_result(instance);
+    instance->next = program->instances;
+    program->instances = instance;
+    if (!restore_checks(program, instance)) lower_body(program, instance, depth);
+    return instance;
+}
+
+static void check_outcomes(Program *program) {
+    for (Instance *i = program->instances; i; i = i->next) {
+        Function *f = i->function;
+        if (f->count && linear(i->args[0]) && record(i->args[0])->failure == f &&
+            ((i->reason_mask & (ERROR_MASK | ABSENT_MASK)) || (f->outcomes & (NONE | ERROR))))
+            error(f->name, "failure destroyer must not propagate err or none");
+        for (Resource *r = i->resources; r && !i->allocation; r = r->next)
+            if (r->cleanup && (r->cleanup->effects & (1u << EFFECT_ALLOC))) i->allocation = r->name;
+        for (Instruction *op = i->first; op; op = op->next) {
+            unsigned reasons = op->reasons;
+            if (!i->allocation && (reasons & (1u << E_MEMORY))) i->allocation = op->token;
+            for (size_t j = 0; j < target_count(op); ++j) {
+                Instance *callee = target_at(op, j);
+                if (!i->allocation && (callee->effects & (1u << EFFECT_ALLOC))) i->allocation = op->token;
+                reasons |= call_reasons(op, callee);
+                if (op->dispatch && !op->dispatch->base &&
+                    (transfer_type(callee) != op->imm || callee->arguments != op->callee->arguments ||
+                     op->writes_receiver != !!callee->receiver_result))
+                    error(callee->function->name, "target variants require a common signature");
+                if (op->dispatch && op->dispatch->base) {
+                    Function *base = op->dispatch->contract;
+                    if (callee->receiver_result || callee->result != op->imm || callee->arguments != op->callee->arguments)
+                        error(callee->function->name, "dynamic override requires a common method signature");
+                    if (base->result && (families(callee->reason_mask) & ~base->outcomes))
+                        error(callee->function->name, "dynamic override can propagate an undeclared outcome");
+                    unsigned typed = (base->reason_mask & ERROR_MASK ? ERROR_MASK : 0) |
+                                     (base->reason_mask & PANIC_MASK ? PANIC_MASK : 0);
+                    if (callee->reason_mask & typed & ~base->reason_mask)
+                        error(callee->function->name, "dynamic override can propagate an undeclared failure type");
+                }
+            }
+            op->reasons = reasons;
+            if (op->op == IF_TAG || op->op == IF_REASON) i->has_handlers = true;
+            if (op->op == CHECK_SCOPE) i->has_precheck = true;
+            if (op->required & reasons)
+                error(op->token, "catch-all requires a separate %s arm",
+                      op->required & reasons & ABSENT_MASK ? "none" : "panic");
+        }
+        if (i->lowered) {
+            for (Instruction *op = i->lowered->body.first; op; op = op->next)
+                for (size_t j = 0; j < target_count(op); ++j)
+                    op->reasons |= call_reasons(op, target_at(op, j));
+        }
+        i->outcomes = families(i->reason_mask);
+        if (i->mock_contract && (i->reason_mask & ~i->mock_contract->reason_mask))
+            error(f->name, "mock of '%s' can propagate an undeclared outcome", f->name->text);
+        if (!explicit_result(f) || (trial_generator(f) && !f->outcomes)) continue;
+        for (Reason code = P_OVERFLOW; code < R_ABSENT; ++code) {
+            unsigned mask = code < P_COUNT ? PANIC_MASK : ERROR_MASK;
+            if ((f->reason_mask & mask) && (i->reason_mask & ~f->reason_mask & (1u << code)))
+                error(f->name, "undeclared %s type %s", code < P_COUNT ? "panic" : "error", reason_name(code));
+        }
+        unsigned missing = i->outcomes & ~f->outcomes;
+        if (missing) {
+            const char *variant = missing & PANIC ? "panic" : missing & ERROR ? "err" : "?";
+            error(f->name, "'%s' can propagate an undeclared outcome, add '%s' to its result or handle it",
+                  f->name->text, variant);
+        }
+    }
+}
+
+static void check_instance(Program *program, Instance *i) {
+    uint64_t started = program->timings ? nanos() : 0;
+    if (!i->restored) check_flow(i);
+    if (i->arrays) prepare_first_touch(i);
+    assign_storage(i, program);
+    if (!i->restored) save_checks(program, i);
+    prove_ranges(program, i);
+    if (started) i->checking_ns += nanos() - started;
+}
+
+static void retain_entries(Program *program, Instance *checked) {
+    for (Instance *i = program->instances; i != checked; i = i->next)
+        i->retained = i->reachable || (!program->testing && !program->library && !trial_generator(i->function));
+}
+
+void analyze(Program *program) {
+    group_inputs(program);
+    prepare_records(program);
+    prepare_atomics(program);
+    resolve_destroyers(program);
+    prepare_contexts(program);
+    if (program->has_models) prepare_models(program);
+    check_implementations(program);
+    for (Module *m = program->modules; m; m = m->next) {
+        for (Record *r = m->records; r; r = r->next)
+            if (!generic_record(r)) value_slots(r->type);
+        for (Function *f = m->functions; f; f = f->next) {
+            if (f->test) continue;
+            bool entry = !f->receiver && m == program->root && is(f->name, "main") && notebook_entry(program, f);
+            if (entry && f->count) unsupported(f->name, "main parameters");
+            if (entry && program->library) error(f->name, "library cannot declare main");
+            Type types[MAX_ARGS];
+            bool concrete = (!f->scheme || !f->scheme->dimensions) && !generic_record(f->receiver);
+            for (int i = 0; i < f->count; ++i) {
+                types[i] = f->params[i].type;
+                if (!types[i]) concrete = false;
+            }
+            bool exported = !f->receiver && !trial_generator(f) && program->library && m == program->root &&
+                            !private_name(f->name);
+            if (exported) {
+                for (int j = 0; j < f->count; ++j)
+                    if (f->params[j].atomic) error(f->name, "an atomic pointer cannot cross the C ABI");
+            }
+            if (entry || exported) {
+                for (Node *n = f->contracts; n; n = n->next) {
+                    if (n->mode && is(n->token, "requires"))
+                        error(n->token, "an external entry cannot assume a proof-only precondition");
+                }
+            }
+            if (exported && (!concrete || !f->result)) error(f->name, "exports require an explicit signature");
+            if (!concrete) continue;
+            if ((program->contexts || program->cpu_regions) && !entry && !exported) continue;
+            Instance *i = cpu_entry(program, f, types, entry || exported);
+            if (entry) {
+                if (!f->implicit && i->result != I32 && i->result != VOID && i->result != NEVER)
+                    error(f->name, "main must return int or void");
+                program->main = i;
+            }
+            i->exported = exported;
+            i->used = entry || exported;
+            i->reachable = exported || (entry && (!program->testing || program->notebook_tests));
+        }
+    }
+    retain_entries(program, NULL);
+    for (Module *m = program->modules; m; m = m->next) {
+        for (Function *f = m->functions; f; f = f->next) {
+            if (!f->test) continue;
+            unsigned level = f->all_variants ? program->explicit_target ? program->cpu : PROFILE_V4 : 0;
+            do {
+                unsigned profile = f->all_variants ? PROFILE_GUARDED | level : 0;
+                Instance *i = specialize_profile(program, f, NULL, 0, NULL, profile);
+                check_mocks(program, i);
+                i->used = true;
+                bool selected = (!f->example || program->examples || m->source.book) && trial_selected(program, i);
+                i->retained = i->reachable = program->testing && selected && !m->dependency && notebook_entry(program, f);
+            } while (level && --level);
+        }
+    }
+    if (program->contexts || program->cpu_regions) {
+        Instance *checked = program->instances;
+        for (Module *m = program->modules; m; m = m->next) {
+            for (Function *f = m->functions; f; f = f->next) {
+                if (f->test || f->specializations || generic_record(f->receiver) ||
+                    (f->scheme && f->scheme->dimensions)) continue;
+                Type types[MAX_ARGS];
+                int j = 0;
+                while (j < f->count && f->params[j].type) {
+                    types[j] = f->params[j].type;
+                    ++j;
+                }
+                if (j == f->count) cpu_entry(program, f, types, false);
+            }
+        }
+        retain_entries(program, checked);
+    }
+    stabilize_results(program);
+    if (program->has_invariants) validate_invariants(program);
+    if (program->contexts) resolve_view_calls(program);
+    if (program->conformance) prepare_conformance(program);
+    link_cleanup(program);
+    if (program->has_tasks) resolve_tasks(program);
+    resolve_stack_arguments(program);
+    parallel(program, check_instance);
+    if (program->has_tasks) connect_tasks(program);
+    index_callers(program);
+    propagate_ranges(program);
+    for (Instance *i = program->instances; i; i = i->next)
+        if (i->stack_args || i->arrays || i->format_bounds) argument_storage(i);
+    check_obligations(program);
+    if (program->testing) cover_inventory(program);
+    expand_directives(program);
+    stack_analysis(program);
+    solve_graph(program);
+    layout_atomics(program);
+    check_parallel_effects(program);
+    if (program->cpu_regions) prepare_variants(program);
+    check_outcomes(program);
+    check_heap_bounds(program);
+    validate_interfaces(program);
+    for (Instance *i = program->instances; i; i = i->next)
+        if (i->has_precheck) check_prechecks(program, i);
+    check_effects(program);
+    check_waitfree(program);
+    validate_requirements(program);
+    trial_validate(program);
+    if (program->catalogs) validate_database(program);
+    for (Instance *i = program->instances; i; i = i->next) check_duties(i);
+    report_usage(program);
+    if (program->warnings && program->warnings_as_errors) fatal("warnings treated as errors");
+    instance_keys(program);
+    if (program->coverage) cover_cases(program);
+}
+
+void inspect(Program *p) {
+    printf("target %s, vector width %u bytes\n", target_label(p), target_width(p));
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (!i->reachable) continue;
+        Function *f = i->function;
+        printf("%s%s%s%s %s(", access_type(i->result, f->result_access), i->outcomes & NONE ? "?" : "",
+               i->outcomes & ERROR ? " err" : "", i->outcomes & PANIC ? " panic" : "", f->name->text);
+        for (int j = 0; j < f->count; ++j) {
+            unsigned access = i->text_access ? i->text_access[j] : TEXT_READ;
+            uint32_t shape = parameter_shape(i, j);
+            const char *name = f->params[j].name->text;
+            if (!shape) printf("%s%s %s", j ? ", " : "", access_type(i->args[j], access), name);
+            else if (string(i->args[j]))
+                printf("%s%s[%u] %s", j ? ", " : "", access_type(i->args[j], access), shape, name);
+            else printf("%s%s %s[%u]", j ? ", " : "", type_string(element(i->args[j])), name, shape);
+        }
+        const char *context = context_key(i);
+        if (*context) printf(") [%s]\n", context);
+        else puts(")");
+        native_report(p, i);
+        for (Instruction *op = i->first; op; op = op->next) {
+            Dispatch *d = op->dispatch;
+            if (!d || op->inactive) continue;
+            if (!d->base) {
+                printf("  target %s via startup table\n", d->contract->name->text);
+                continue;
+            }
+            printf("  dyn %s.%s ->", d->base->name->text, d->contract->name->text);
+            for (size_t j = 0; j < d->count; ++j)
+                printf(" %s.%s", d->receivers[j]->name->text, d->targets[j]->function->name->text);
+            putchar('\n');
+        }
+    }
+}
+
+static void output_bound(Program *p, Instance *i) {
+    Function *f = i->function;
+    Node *body = function_body(p, f)->a;
+    if (body && body->kind == RETURN && !body->next && body->a) {
+        Node *v = body->a;
+        if (v->kind == ARRAY) {
+            int size = 0;
+            for (Node *item = v->a; item; item = item->next) ++size;
+            printf("  output: %d elements\n", size);
+            return;
+        }
+        if (v->kind == COMPREHENSION && v->b->kind == IDENT) {
+            for (int j = 0; j < f->count; ++j) {
+                char *param = f->params[j].name->text;
+                if (is(v->b->token, param) && sequence(i->args[j])) {
+                    printf("  output: at most %s.len() elements, no constant maximum inferred\n", param);
+                    return;
+                }
+            }
+        }
+    }
+    unsigned length;
+    if (output_length_bound(p, i, &length)) printf("  output: at most %u elements\n", length);
+    else puts("  output: unknown");
+}
+
+void bounds(Program *program) {
+    for (Instance *i = program->instances; i; i = i->next) {
+        Function *f = i->function;
+        if (f->test && !program->testing) continue;
+        printf("%s\n", f->name->text);
+        if (i->uses) context_bounds(i);
+        if (i->result & LIST) output_bound(program, i);
+        report_heap_bound(program, i);
+        if (f->heap) printf("  %s heap ceiling: %u bytes\n", f->heap_static ? "static" : "runtime", f->heap_limit);
+        printf("  frame: %u bytes including call reserve\n", frame_size(i));
+    }
+}

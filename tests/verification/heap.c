@@ -1,0 +1,36 @@
+#include "heap_layout.h"
+#include <assert.h>
+
+extern size_t nondet_size_t(void);
+
+int main(void) {
+    size_t payload = nondet_size_t();
+    size_t prefix = nondet_size_t() ? LOCAL_DIRECT_PREFIX : TEAM_DIRECT_PREFIX;
+    size_t storage = heap_storage_bytes(payload, prefix);
+    if (payload > MAX_HEAP) {
+        assert(storage == SIZE_MAX);
+        return 0;
+    }
+    size_t bytes = payload + ALLOCATION_HEADER;
+    assert(storage >= bytes);
+    assert(storage % ALLOCATION_ALIGNMENT == 0);
+    if (bytes <= DIRECT_THRESHOLD) {
+        unsigned i = class_index(bytes);
+        assert(i < CLASS_COUNT);
+        assert(i == 0 || class_bytes(i - 1) < bytes);
+        assert(storage == class_bytes(i));
+        assert(class_index(storage) == i);
+        assert(storage <= DIRECT_THRESHOLD);
+    } else {
+        assert(storage % 4096 == 0);
+        assert(storage >= bytes + prefix);
+        assert(storage < bytes + prefix + 4096);
+    }
+    size_t pooled = payload + ALLOCATION_ALIGNMENT;
+    unsigned order = pool_order(pooled);
+    assert(POOL_MIN_ORDER <= order && order <= POOL_MAX_ORDER + 1);
+    assert(((size_t)1 << order) >= pooled);
+    assert(order == POOL_MIN_ORDER || ((size_t)1 << (order - 1)) < pooled);
+    assert((order > POOL_MAX_ORDER) == (pooled > MAX_HEAP));
+    return 0;
+}

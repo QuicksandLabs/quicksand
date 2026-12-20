@@ -1,0 +1,697 @@
+import os
+import subprocess
+
+from support import CompilerCase
+
+
+class Tasks(CompilerCase):
+    square = "square(int n) { return n * n }\n"
+
+    def test_scheduler_and_prefix_precedence(self):
+        self.output("""
+#from <sched> import Scheduler
+fetch(str url) { return url + "!" }
+apply (sched = Scheduler()) {
+    a = spawn fetch("red")
+    b = spawn fetch("blue")
+    print(await a + await b)
+}
+""", "red!blue!\n")
+
+    def test_qualified_scheduler(self):
+        self.output("""
+#import <sched> as tasks
+combine(int x, int y = 5) { return x * 10 + y }
+apply (sched = tasks.Scheduler(threads = 3)) {
+    a = spawn combine(3, y = 7)
+    print(await a + await spawn combine(4) * 2)
+}
+""", "127\n")
+
+    def test_arguments_evaluated_once_at_spawn(self):
+        self.output("""
+observe(int x) { print("argument", x); return x }
+work(int x, int y) { print("task"); return x * 10 + y }
+apply (sched = Scheduler()) {
+    v = 3
+    a = spawn work(observe(v), observe(v + 1))
+    v = 9
+    print(v)
+    print(await a)
+}
+""", "argument 3\nargument 4\n9\ntask\n34\n")
+
+    def test_nested_tasks(self):
+        self.output("""
+step(int x) { return x + 1 }
+sum(int x) {
+    a = spawn step(x)
+    b = spawn step(x + 1)
+    return await b + await a
+}
+apply (sched = Scheduler(threads = 4)) {
+    a = spawn sum(5)
+    b = spawn sum(12)
+    print(await a + await b)
+}
+""", "40\n")
+
+    def test_dynamic_worker_count_and_move(self):
+        self.output(self.square + """
+run(int count) {
+    apply (sched = Scheduler(threads = count)) {
+        a = spawn square(count)
+        b = a
+        return await b
+    }
+}
+print(run(1), run(3))
+""", "1 9\n")
+
+    def test_specialization_and_tuple_results(self):
+        self.output("""
+identity(x) { return x }
+work(int x) { return x, "v" + str(x), [x, x + 2] }
+apply (sched = Scheduler(threads = 4)) {
+    a = spawn identity("string" + "s")
+    b = spawn work(5)
+    c = spawn identity(7)
+    x, y, z = await b
+    print(await c, x, y, z, await a)
+}
+""", "7 5 v5 [5, 7] strings\n")
+
+    def test_independent_shared_values(self):
+        self.output("""
+struct Data { str name; list(int) scores }
+revise(Data v) {
+    v.scores.append(5)
+    v.name = v.name + "!"
+    return v
+}
+apply (sched = Scheduler(threads = 4)) {
+    for i in 0..2000 {
+        x = Data("joe", [i])
+        a = spawn revise(x)
+        b = spawn revise(x)
+        x.scores[0] = 4
+        y = await a
+        z = await b
+        assert y.name == "joe!" && z.name == "joe!"
+        assert y.scores[0] == i && z.scores[0] == i
+        assert x.scores[0] == 4 && x.scores.len() == 1
+        y.scores[1] = 17
+        assert z.scores[1] == 5
+    }
+}
+""", "")
+
+    def test_task_owns_local_storage(self):
+        self.output("""
+read(list(int) xs) { print(xs) }
+enqueue(int n) {
+    int xs[3] = [n, n+1, n+2]
+    spawn read(xs[::-1])
+}
+apply (sched = Scheduler()) {
+    enqueue(1)
+    enqueue(9)
+}
+""", "[3, 2, 1]\n[11, 10, 9]\n")
+
+    def test_task_can_own_an_arena(self):
+        self.output("""
+process(int n) {
+    apply (alloc = arena) {
+        items = [n, n + 1]
+        items.append(n + 2)
+        return items[2]
+    }
+}
+apply (sched = Scheduler(threads = 3)) {
+    a = spawn process(9)
+    print(await a)
+}
+""", "11\n")
+
+    def test_spawn_context_and_specialization(self):
+        self.output("""
+#from <stdlib> import rand
+read() { return rand() }
+work() {
+    a = spawn read()
+    apply (rand = () { return 7 }) { return await a }
+}
+apply (sched = Scheduler(threads = 4), rand = () { return 41 }) {
+    a = spawn read()
+    b = spawn work()
+    apply (rand = () { return 13 }) {
+        c = spawn read()
+        print(await a, await b, await c)
+    }
+}
+""", "41 41 13\n")
+
+    def test_nested_schedulers(self):
+        self.output("""
+log(int x) { print(x) }
+apply (sched = Scheduler()) {
+    spawn log(3)
+    apply (sched = Scheduler()) {
+        spawn log(2)
+        print(1)
+    }
+}
+print(4)
+""", "1\n2\n3\n4\n")
+
+    def test_scope_completion_on_return_break_and_continue(self):
+        self.output("""
+log(int x) { print(x) }
+run() {
+    for i in 0..20 {
+        apply (sched = Scheduler()) {
+            spawn log(i)
+            if i < 2 { continue }
+            break
+        }
+    }
+    apply (sched = Scheduler()) { spawn log(3); return 4 }
+}
+print(run())
+""", "0\n1\n2\n3\n4\n")
+
+    def test_bounded_worker_pool(self):
+        self.output(self.square + """
+apply (sched = Scheduler(threads = 4)) {
+    for i in 0..25000 { spawn square(i) }
+}
+print("done")
+""", "done\n")
+
+    def test_await_void(self):
+        self.output("""
+log() { print("ready") }
+apply (sched = Scheduler()) {
+    a = spawn log()
+    await a
+    print("done")
+}
+""", "ready\ndone\n")
+
+    def test_match_await_error_and_reuse(self):
+        self.output("""
+worker(str msg) {
+    if msg.len() > 2 { err(msg + " failed") }
+    return 12
+}
+apply (sched = Scheduler(threads = 3)) {
+    a = spawn worker("load")
+    match await a { err(reason) => { print(reason) } }
+    b = spawn worker("ok")
+    print(await b)
+}
+""", "load failed\n12\n")
+
+    def test_none(self):
+        self.output("""
+select(int x) { if x < 0 { none }; return x }
+apply (sched = Scheduler(threads = 3)) {
+    a = spawn select(-1)
+    print((await a) ?? 7)
+}
+""", "7\n")
+
+    def test_await_preserves_panic(self):
+        self.source("""
+bad(int n) { if n < 0 { panic("bad" + " argument") }; return n }
+apply (sched = Scheduler(threads = 4)) {
+    a = spawn bad(-1)
+    print(await a)
+}
+""")
+        result = self.command("run", status=1)
+        self.assertIn(b"panic at line 2: bad argument", result.stderr)
+        self.assertEqual(result.stdout, b"")
+
+    def test_scope_finishes_after_failures(self):
+        self.source("""
+first() { err("first" + " failure") }
+second() { panic("second" + " failure") }
+last() { print("last") }
+apply (sched = Scheduler(threads = 4)) {
+    spawn first()
+    spawn second()
+    spawn last()
+}
+print("unreached")
+""")
+        result = self.command("run", status=1)
+        self.assertEqual(result.stdout, b"last\n")
+        self.assertIn(b"panic at line 3: second failure\nsecondary err at line 2: first failure", result.stderr)
+
+    def test_parent_failure_drains_tasks(self):
+        self.source("""
+child() { print("finished"); panic("child") }
+apply (sched = Scheduler(threads = 3)) {
+    spawn child()
+    panic("parent")
+}
+""")
+        result = self.command("run", status=1)
+        self.assertEqual(result.stdout, b"finished\n")
+        self.assertIn(b"panic at line 5: parent\nsecondary panic at line 2: child", result.stderr)
+
+    def test_scheduler_is_required(self):
+        self.reject(self.square + "a = spawn square(1)", "spawn requires a scheduler")
+        self.reject("print(await 4)", "await requires a scheduler")
+        self.reject(self.square + "apply (sched = Scheduler()) { spawn 2 }", "named function call")
+        self.reject("apply (sched = Scheduler()) { print(await 3) }", "await expects a task")
+
+    def test_reserved_prefixes(self):
+        for name in ("spawn", "await"):
+            self.reject(f"let {name} = 7", "reserved")
+
+    def test_bad_scheduler_parameters(self):
+        for invalid in ("0", "-1", "8193"):
+            self.reject("apply (sched = Scheduler(threads = " + invalid + ")) {}", "scheduler threads")
+        for invalid in ("1", "count = 2", "threads = 2, threads = 3", "preempt = 1"):
+            self.reject("apply (sched = Scheduler(" + invalid + ")) {}", "expected Scheduler")
+        self.reject("apply (sched = 2) {}", "expected Scheduler")
+        self.reject("#from <sched> import missing", "sched member")
+
+    def test_runtime_worker_limits(self):
+        for count in (0, -1, 8193):
+            self.fails("""
+run(int n) { apply (sched = Scheduler(threads = n)) { print(n) } }
+""" + f"run({count})", "Denied", "err")
+
+    def test_task_linearity(self):
+        for body, message in [
+            ("a = spawn square(2)", "call 'await'"),
+            ("a = spawn square(2); await a; await a", "moved value"),
+            ("a = spawn square(2); b = a; await b; await a", "moved value"),
+            ("a = spawn square(2); a = spawn square(3); await a", "overwrite live"),
+            ("a = spawn square(2); join(a)", "thread handle"),
+            ("a = thread.start(square, 3); await a", "await expects a task"),
+            ("a = spawn square(2); apply (sched = Scheduler()) { await a }", "own scheduler"),
+            ("a = spawn square(2); arr = [a]; print(arr)", "linear"),
+        ]:
+            with self.subTest(body=body):
+                self.reject(self.square + "apply (sched = Scheduler()) { " + body + " }", message)
+
+    def test_task_cannot_escape(self):
+        self.reject(self.square + """
+start() { return spawn square(2) }
+apply (sched = Scheduler()) { print(await start()) }
+""", "cannot escape its scheduler")
+        self.reject(self.square + """
+forward(x) { return x }
+apply (sched = Scheduler()) { a = spawn square(2); print(await forward(a)) }
+""", "must be awaited by its owner")
+
+    def test_capture_of_scoped_allocator(self):
+        self.reject(self.square + """
+apply (sched = Scheduler()) {
+    apply (alloc = arena) { spawn square(2) }
+}
+""", "task cannot cross a scoped allocator")
+        self.reject(self.square + """
+work(int x) { spawn square(x) }
+apply (sched = Scheduler()) {
+    apply (alloc = arena) { work(3) }
+}
+""", "task cannot cross a scoped allocator")
+
+    def test_external_worker_cannot_inherit_scheduler(self):
+        self.reject(self.square + """
+inner() { spawn square(9) }
+outer() { inner() }
+apply (sched = Scheduler()) {
+    handle = thread.start(outer)
+    join(handle)
+}
+""", "cannot inherit a scheduler")
+
+    def test_thread_local_scheduler(self):
+        self.output(self.square + """
+work() { apply (sched = Scheduler()) { return await spawn square(9) } }
+apply (sched = Scheduler()) {
+    handle = thread.start(work)
+    print(join(handle))
+}
+""", "81\n")
+
+    def test_recursive_task_checks_stack(self):
+        body = """
+int err panic count(int x) {
+    if x == 0 { return 1 }
+    a = spawn count(x-1)
+    return await a + 2
+}
+apply (sched = Scheduler()) { print(await spawn count(SIZE)) }
+"""
+        self.output(body.replace("SIZE", "17"), "35\n")
+        self.fails(body.replace("SIZE", "2000"), "StackOverflow")
+
+    def test_effect_bounds(self):
+        program = self.square + """
+effects(alloc, io.write, panic) main() {
+    apply (sched = Scheduler(threads = COUNT)) { print(await spawn square(3)) }
+}
+"""
+        self.output(program.replace("COUNT", "1"), "9\n")
+        self.reject(program.replace("COUNT", "3"), "effect 'thread.spawn'")
+
+    def test_no_thread_or_feature_startup_in_local_scheduler(self):
+        self.source(self.square + "apply (sched = Scheduler()) { print(await spawn square(7)) }")
+        for target in ("v1", "v3", "v4"):
+            options = ["build", "--asm", "--target=" + target]
+            asm = self.command(*options).stdout
+            self.assertEqual(asm, self.command(*options).stdout)
+            for op in (b"cpuid", b"xgetbv", b"rt_thread_", b"task_worker"):
+                self.assertNotIn(op, asm)
+            self.assertNotIn(b"rt_task_", asm)
+            self.assertNotIn(b"rt_scheduler_", asm)
+            if qemu := os.environ.get("QS_QEMU"):
+                result = subprocess.run([qemu, "-cpu", "qemu64", "./main"], capture_output=True,
+                                        cwd=self.work, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, b"49\n")
+
+    def test_dead_worker_does_not_require_cpu_features(self):
+        self.source("""
+#from <math> import popcount
+work(int x) { print(popcount(x)) }
+apply (sched = Scheduler()) { if false { spawn work(3) } }
+print(7)
+""")
+        asm = self.command("build", "--asm").stdout
+        self.assertNotIn(b"cpuid", asm)
+        self.assertNotIn(b"xgetbv", asm)
+        if qemu := os.environ.get("QS_QEMU"):
+            result = subprocess.run([qemu, "-cpu", "qemu64,-popcnt", "./main"], capture_output=True,
+                                    cwd=self.work, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, b"7\n")
+
+    def test_active_worker_checks_required_instructions(self):
+        self.source("""
+#from <math> import popcount
+work(int x) { print(popcount(x)) }
+apply (sched = Scheduler()) { spawn work(3) }
+""")
+        asm = self.command("build", "--asm").stdout
+        self.assertIn(b"popcnt", asm)
+        self.assertIn(b"cpuid", asm)
+        self.assertNotIn(b"xgetbv", asm)
+        self.assertEqual(self.command("run").stdout, b"2\n")
+
+    def test_immediate_task_cost_and_context(self):
+        programs = (
+            "print(square(7))",
+            "apply (sched = Scheduler()) { print(await spawn square(7)) }",
+            "apply (sched = Scheduler()) { a = spawn square(7); b = a; print(await b) }",
+        )
+        sizes = []
+        for program in programs:
+            self.source(self.square + program)
+            asm = self.command("build", "--asm").stdout
+            sizes.append((self.work / "main").stat().st_size)
+            self.assertNotIn(b"rt_scheduler_", asm)
+            self.assertNotIn(b"rt_task_", asm)
+            self.assertEqual(self.command("run").stdout, b"49\n")
+        for actual in sizes[1:]:
+            self.assertLessEqual(actual, sizes[0] + 16)
+
+    def test_empty_scheduler_has_no_startup_cost(self):
+        self.source('print("hello")')
+        self.command("build")
+        image = (self.work / "main").read_bytes()
+        self.source('apply (sched = Scheduler()) { print("hello") }')
+        self.command("build")
+        self.assertEqual((self.work / "main").read_bytes(), image)
+
+    def test_immediate_scoped_argument(self):
+        for count in (1, 4):
+            self.output("""
+read(list(int) xs) { return xs[1] }
+apply (sched = Scheduler(threads = COUNT)) {
+    apply (alloc = arena) {
+        xs = [3, 7]
+        a = spawn read(xs)
+        print(await a)
+    }
+}
+""".replace("COUNT", str(count)), "7\n")
+
+    def test_arena_result_cannot_escape(self):
+        self.reject("""
+make(int n) { return [n, n+1] }
+apply (sched = Scheduler()) {
+    xs = [3]
+    apply (alloc = arena) { xs = await spawn make(1) }
+    print(xs)
+}
+""", "scoped allocator storage may escape")
+
+    def test_local_scheduler_does_not_delay_cleanup_past_await(self):
+        self.output("""
+leaf() { print("leaf") }
+node() { spawn leaf(); print("node") }
+apply (sched = Scheduler()) {
+    await spawn node()
+    print("finished")
+}
+""", "node\nleaf\nfinished\n")
+
+    def test_task_survives_to_cleanup_on_intervening_failure(self):
+        self.source("""
+work() { print("joined"); return 1 }
+check(int n) { if n == 2 { err("early") } }
+apply (sched = Scheduler()) {
+    a = spawn work()
+    check(2)
+    print(await a)
+}
+""")
+        result = self.command("run", status=1)
+        self.assertEqual(result.stdout, b"joined\n")
+        self.assertIn(b"err at line 3: early", result.stderr)
+
+    def test_task_tail_calls_share_stack_across_siblings(self):
+        self.output("""
+list(int) err panic down(list(int) xs, int n) {
+    if n <= 0 { return xs }
+    xs[0] += 1
+    become up(n - 1, xs)
+}
+list(int) err panic up(int n, list(int) ys) {
+    if n <= 0 { return ys }
+    ys[0] += 2
+    become down(ys, n - 1)
+}
+apply (sched = Scheduler(threads = 4)) {
+    xs = [1]
+    a = spawn down(xs, 50000)
+    b = spawn up(50001, xs)
+    print(await a, await b, xs)
+}
+""", "[75001] [75003] [1]\n")
+
+    def test_task_cannot_tail_call_out_of_scheduler(self):
+        self.reject(self.square + """
+run(int n) {
+    apply (sched = Scheduler()) { spawn square(2); become square(n) }
+}
+print(run(1))
+""", "protected scope")
+
+    def test_worker_cannot_reset_recursion_depth(self):
+        self.source("""
+int err panic count(int n) recursion(4) {
+    if n == 0 { return 7 }
+    a = spawn count(n - 1)
+    total = 0
+    for i in 0..40000 { total += i }
+    return await a + total % 3
+}
+apply (sched = Scheduler(threads = 6)) {
+    print(await spawn count(4))
+}
+""")
+        self.command("build")
+        for _ in range(12):
+            result = subprocess.run(["./main"], cwd=self.work, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(b"RecursionLimitExceeded", result.stderr)
+
+    def test_deferred_child_obeys_declared_depth(self):
+        self.fails("""
+int err(TooDeep | OutOfMemory | Denied) panic count(int n) recursion(4) {
+    if n == 0 { return 7 }
+    spawn count(n-1)
+    return 4
+}
+apply (sched = Scheduler(threads = 4)) { print(await spawn count(5)) }
+""", "TooDeep", "err")
+
+    def test_stack_limit_is_inherited(self):
+        program = """
+consume(int n) { return n+1 }
+work() stack(LIMIT) {
+    a = spawn consume(812)
+    return await a
+}
+apply (sched = Scheduler(threads = 4)) { print(work()) }
+"""
+        self.fails(program.replace("LIMIT", "1024"), "StackOverflow")
+        self.output(program.replace("LIMIT", "8192"), "813\n")
+
+    def test_heap_limit_is_inherited(self):
+        self.fails("""
+consume(int n) {
+    xs = [0]
+    for i in 0..n { xs.append(i) }
+    return xs.len()
+}
+work() heap(4096) {
+    a = spawn consume(8192)
+    return await a
+}
+apply (sched = Scheduler(threads = 4)) { print(work()) }
+""", "OutOfMemory", "err")
+
+    def test_unhandled_child_failure_after_helper_failure(self):
+        self.reject("""
+bad() { panic("child" + " failure") }
+helper() { a = spawn bad(); err("helper") }
+int err outer() {
+    apply (sched = Scheduler(threads = 3)) {
+        match helper() { err(e) => print(e) }
+    }
+    return 0
+}
+print(outer())
+""", "add 'panic'")
+
+    def test_failure_propagates_through_delegation(self):
+        self.reject("""
+bad() { panic("child") }
+inner() { spawn bad() }
+middle() { inner() }
+int err outer() {
+    apply (sched = Scheduler()) { middle() }
+    return 0
+}
+print(outer())
+""", "add 'panic'")
+
+    def test_await_parent_catches_child_failure(self):
+        for count in (1, 3):
+            self.output("""
+bad() { panic("child" + " failure") }
+inner() { spawn bad() }
+parent() { inner() }
+int err outer() {
+    apply (sched = Scheduler(threads = COUNT)) {
+        a = spawn parent()
+        match await a { panic(reason) => print("caught", reason) }
+    }
+    return 0
+}
+print(outer())
+""".replace("COUNT", str(count)), "caught child failure\n0\n")
+
+    def test_nested_task_failures_cross_scheduler_only_once(self):
+        self.output("""
+bad() { err("child" + " failure") }
+inner() { spawn bad() }
+helper() { inner() }
+outer() { spawn helper() }
+apply (sched = Scheduler(threads = 4)) {
+    a = spawn outer()
+    match await a { err(reason) => print(reason) }
+    print("done")
+}
+print("after")
+""", "child failure\ndone\nafter\n")
+
+    def test_await_parent_reports_unhandled_child_outcome(self):
+        self.reject("""
+bad() { panic("child") }
+inner() { spawn bad() }
+int err outer() {
+    apply (sched = Scheduler()) {
+        a = spawn inner()
+        await a
+    }
+    return 1
+}
+print(outer())
+""", "add 'panic'")
+
+    def test_scheduler_arguments_use_outer_context(self):
+        program = """
+count() { return 2 }
+work() { print("done") }
+"""
+        inner = "apply (sched = Scheduler(threads = await spawn count())) { spawn work() }"
+        self.reject(program + inner, "await requires a scheduler")
+        self.output(program + "apply (sched = Scheduler()) { " + inner + " }", "done\n")
+
+    def test_scheduler_in_test_settings(self):
+        self.source("""
+#from <sched> import Scheduler
+incr(int x) { return x+1 }
+test "single" (sched = Scheduler()) { v = await spawn incr(3); assert v == 4 }
+test "multi" (sched = Scheduler(threads = 3)) { v = await spawn incr(10); assert v == 11 }
+""")
+        report = self.command("test").stdout
+        self.assertIn(b"PASS single", report)
+        self.assertIn(b"PASS multi", report)
+
+    def test_stack_includes_rejected_recursion_entry(self):
+        self.source("""
+int err panic count(int n) recursion(1) {
+    if n == 0 { return 7 }
+    a = spawn count(n - 1)
+    return await a
+}
+apply (sched = Scheduler(threads = 4)) { print(await spawn count(1)) }
+""")
+        report = self.command("stack").stdout.decode()
+        bound = int(next(s for s in report.splitlines() if s.startswith("count:")).split("peak ")[1].split()[0])
+        text = self.path.read_text()
+        for source in (text, text.replace("recursion(1)", f"recursion(1) stack({bound})")):
+            self.fails(source, "RecursionLimitExceeded")
+
+    def test_runtime_assert_awaits_handle(self):
+        self.source("""
+twice(int x) { return x * 2 }
+test "await" (sched = Scheduler(threads = 2)) {
+    x = spawn twice(3)
+    assert await x == 6
+    assert await spawn twice(5) == 10
+}
+""")
+        self.assertEqual(self.command("test").stdout, b"PASS await\n")
+
+    def test_runtime_assert_keeps_child_failure(self):
+        self.source("""boom(int n) { if n == 0 { panic("child failed") }; return n }
+test "failure" (sched = Scheduler(threads = 2)) {
+    t = spawn boom(0)
+    assert await t == 1
+}
+""")
+        result = self.command("test", status=1)
+        self.assertIn(b"panic at line 1: child failed", result.stderr)
+        self.assertNotIn(b"AssertionFailed", result.stderr)
+
+    def test_proof_cannot_consume_task(self):
+        self.reject(self.square + """
+apply (sched = Scheduler()) {
+    t = spawn square(5)
+    prove assert await t == 25
+}
+""", "executable body")

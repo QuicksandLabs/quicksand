@@ -1,0 +1,270 @@
+#include "swiss.h"
+#include "cpu.h"
+#include <assert.h>
+#include <string.h>
+
+enum { NKEYS = 271 };
+
+typedef struct {
+    uint32_t stamp;
+    uint64_t value;
+} Reference;
+
+static TableProbe probes[] = {rt_probe8, rt_probe16, rt_probe32, rt_probe64};
+static unsigned variants;
+
+void rt_catch(State *, Value *);
+
+static uint64_t roll(uint64_t *state) {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    return *state ^= *state << 17;
+}
+
+static void verify_layout(Value v) {
+    Swiss *t = swiss(v);
+    uint32_t capacity = t->mask + 1;
+    assert(capacity >= TABLE_MINIMUM && !(capacity & t->mask));
+    assert(v.length <= table_limit(capacity) && t->used <= capacity);
+    for (uint32_t i = 0; i < CTRL_BLOCK; ++i) assert(t->control[capacity + i] == t->control[i & t->mask]);
+    uint32_t active = 0, deleted = 0;
+    for (uint32_t i = 0; i < capacity; ++i) {
+        if (t->control[i] == CTRL_EMPTY) continue;
+        if (t->control[i] == CTRL_DELETED) {
+            ++deleted;
+            continue;
+        }
+        ++active;
+        uint32_t position = table_position(t, i);
+        assert(position < t->used && table_live(t, position));
+        Value key = table_read(v, position, false);
+        uint64_t hash = table_hash(t, key);
+        assert((hash >> 57) == t->control[i]);
+        for (unsigned k = 0; k < variants; ++k) {
+            TableHit hit = probes[k](v, key, hash);
+            assert(hit.position == position && hit.slot == i);
+        }
+    }
+    assert(active == v.length && deleted == t->deleted && active + deleted < capacity);
+}
+
+static void verify_contents(State *s, Value v, Reference *items, bool flat, bool set) {
+    bool seen[NKEYS] = {0};
+    uint32_t stamp = 0;
+    Value found = {0}, cursor = {0}, key = {0}, value = {0};
+    uint32_t count = 0;
+    for (;;) {
+        assert(rt_table_step(s, &found, &v, &cursor) == OK);
+        if (!found.bits) break;
+        assert(rt_table_read(s, &key, &v, &cursor, 0) == OK);
+        assert(key.bits < NKEYS && !seen[key.bits]);
+        seen[key.bits] = true;
+        assert(items[key.bits].stamp && (flat || items[key.bits].stamp > stamp));
+        stamp = items[key.bits].stamp;
+        if (!set) {
+            assert(rt_table_read(s, &value, &v, &cursor, 1) == OK);
+            assert(value.bits == items[key.bits].value);
+        }
+        ++count;
+    }
+    assert(count == v.length);
+    for (unsigned i = 0; i < NKEYS; ++i) assert(seen[i] == (items[i].stamp != 0));
+    verify_layout(v);
+}
+
+static void differential(State *s, bool flat, bool set) {
+    uint64_t state = UINT64_C(0x4df0c943a7dbbe57) + 2 * flat + set;
+    Type type = table_layout(U16, set ? UNKNOWN : U64, flat);
+    Reference items[NKEYS] = {0};
+    Value v = {0};
+    assert(rt_table_new(s, &v, 0, NULL, type) == OK);
+    for (uint32_t i = 1; i <= 100000; ++i) {
+        uint32_t j = roll(&state) % NKEYS;
+        Value key = number(j), value = number(roll(&state)), result = {0};
+        bool present = items[j].stamp != 0;
+        TableProbe probe = probes[i % variants];
+        unsigned operation = roll(&state) % 10;
+        if (operation < 4) {
+            assert(rt_table_put(s, &v, &key, &value, type, probe) == OK);
+            if (!present) items[j].stamp = i;
+            items[j].value = value.bits;
+        } else if (operation < 7) {
+            assert(rt_table_remove(s, &result, &v, &key, !present, probe) == OK);
+            if (present) assert(result.bits == (set ? j : items[j].value));
+            items[j].stamp = 0;
+        } else if (operation < 9 || set) {
+            int mode = operation == 7 ? LOOKUP_MEMBER : LOOKUP_ABSENT;
+            assert(rt_table_get(s, &result, &v, &key, mode, probe) == OK);
+            assert(result.bits == (mode == LOOKUP_MEMBER ? present : !present));
+        } else {
+            int outcome = rt_table_get(s, &result, &v, &key, LOOKUP_VALUE, probe);
+            assert(outcome == (present ? OK : NONE));
+            if (present) assert(result.bits == items[j].value);
+            else rt_catch(s, NULL);
+        }
+        if (!(i % 163)) verify_contents(s, v, items, flat, set);
+    }
+    verify_contents(s, v, items, flat, set);
+    release(v);
+}
+
+static void collisions(State *s, bool flat) {
+    Type type = table_layout(I32, U32, flat);
+    Value seed = number(41), v = {0};
+    assert(rt_table_new(s, &v, 224, &seed, type | TABLE_FIXED) == OK);
+    assert(swiss(v)->mask == 255);
+    Value keys[224];
+    uint32_t n = 0;
+    for (uint32_t i = 0; n < 224; ++i) {
+        assert(i < 50000000);
+        Value key = number(i);
+        uint64_t hash = table_hash(swiss(v), key);
+        if ((hash & 255) != 247 || (hash >> 57) != 117) continue;
+        keys[n] = key;
+        Value value = number(n++);
+        assert(rt_table_put(s, &v, &key, &value, type, probes[n % variants]) == OK);
+    }
+    verify_layout(v);
+    for (unsigned step = 0; step < 3; ++step) {
+        for (unsigned i = step; i < 224; i += 4) {
+            Value result = {0};
+            assert(rt_table_remove(s, &result, &v, &keys[i], 0, probes[(i + 1) % variants]) == OK);
+            assert(result.bits == i);
+        }
+        verify_layout(v);
+    }
+    for (unsigned i = 0; i < 224; ++i) {
+        Value value = number(224 - i);
+        assert(rt_table_put(s, &v, &keys[i], &value, type, probes[(i + 2) % variants]) == OK);
+    }
+    verify_layout(v);
+    assert(swiss(v)->mask == 255);
+    release(v);
+}
+
+static void allocation_failures(State *s, bool flat) {
+    Type type = table_layout(I32, I32, flat);
+    Value v = {0}, key = number(7), value = number(10), out = {0};
+    size_t limit = s->limit;
+    s->limit = 0;
+    assert(rt_table_put(s, &v, &key, &value, type, rt_probe16) == ERROR);
+    assert(s->problem == E_MEMORY && !v.owner);
+    rt_catch(s, NULL);
+    s->limit = limit;
+    for (unsigned i = 0; i < 7; ++i) {
+        Value item = number(i);
+        assert(rt_table_put(s, &v, &item, &value, type, rt_probe16) == OK);
+    }
+    s->limit = s->heap;
+    assert(rt_table_put(s, &v, &key, &value, type, rt_probe16) == ERROR);
+    rt_catch(s, NULL);
+    assert(v.length == 7);
+    verify_layout(v);
+    Value copy = retain(v);
+    key = number(4);
+    value = number(77);
+    assert(rt_table_put(s, &v, &key, &value, type, rt_probe8) == ERROR);
+    rt_catch(s, NULL);
+    assert(rt_table_remove(s, &out, &v, &key, 0, rt_probe16) == ERROR);
+    rt_catch(s, NULL);
+    assert(v.owner == copy.owner && v.owner->references == 2);
+    assert(rt_table_get(s, &out, &v, &key, LOOKUP_VALUE, rt_probe16) == OK && out.bits == 10);
+    s->limit = limit;
+    assert(rt_table_put(s, &v, &key, &value, type, rt_probe16) == OK && v.owner != copy.owner);
+    assert(rt_table_get(s, &out, &v, &key, LOOKUP_VALUE, rt_probe16) == OK && out.bits == 77);
+    assert(rt_table_get(s, &out, &copy, &key, LOOKUP_VALUE, rt_probe16) == OK && out.bits == 10);
+    release(copy);
+    release(v);
+}
+
+static void managed_values(State *s, bool flat) {
+    Type type = table_layout(STR, STR, flat);
+    Value v = {0}, shared = {0};
+    for (unsigned i = 0; i < 3000; ++i) {
+        Value key = {0}, value = {0};
+        assert(!allocate_value(s, &key, 4, STR) && !allocate_value(s, &value, 64, STR));
+        key.length = 4;
+        value.length = 64;
+        __builtin_memcpy(data(key), &i, sizeof(i));
+        __builtin_memset(data(value), (int)i, 64);
+        assert(rt_table_put(s, &v, &key, &value, type, probes[i % variants]) == OK);
+        assert(key.owner->references == 2 && value.owner->references == 2);
+        release(key);
+        release(value);
+        if (i >= 43) {
+            unsigned old = i - 43;
+            Value expired = bytes(&old, 4), result = {0};
+            assert(rt_table_remove(s, &result, &v, &expired, 0, rt_probe8) == OK);
+            assert(result.length == 64 && unit(result, 42) == (unsigned char)old);
+            release(result);
+        }
+        if (i == 134) shared = retain(v);
+    }
+    assert(shared.length == 43 && v.length == 43);
+    verify_layout(v);
+    verify_layout(shared);
+    release(v);
+    for (unsigned j = 92; j <= 134; ++j) {
+        Value key = bytes(&j, 4), result = {0};
+        assert(rt_table_get(s, &result, &shared, &key, 0, rt_probe16) == OK);
+        assert(result.length == 64 && unit(result, 5) == (unsigned char)j);
+        release(result);
+    }
+    release(shared);
+}
+
+static void wide_views(State *s) {
+    Type type = table_layout(UTF16, U8, true);
+    uint16_t text[256], interleaved[512], reverse[256];
+    for (unsigned i = 0; i < 256; ++i)
+        text[i] = interleaved[i * 2] = reverse[255 - i] = (uint16_t)(i * 251u);
+    Value v = {0};
+    for (unsigned n = 0; n < 256; ++n) {
+        Value key = bytes(text, n), value = number(n);
+        key.stride = 2;
+        assert(rt_table_put(s, &v, &key, &value, type, rt_probe16) == OK);
+        Value sparse = bytes(interleaved, n), backward = bytes(reverse + 255, n), result = {0};
+        sparse.stride = 4;
+        backward.stride = -2;
+        assert(rt_table_get(s, &result, &v, &sparse, 0, rt_probe8) == OK && result.bits == n);
+        assert(rt_table_get(s, &result, &v, &backward, 0, rt_probe16) == OK && result.bits == n);
+    }
+    verify_layout(v);
+    release(v);
+}
+
+static void text_views(State *s) {
+    Type type = table_layout(STR, U8, false);
+    unsigned char text[256], interleaved[512], reverse[256];
+    for (unsigned i = 0; i < 256; ++i) text[i] = interleaved[i * 2] = reverse[255 - i] = (unsigned char)i;
+    Value v = {0};
+    for (unsigned n = 0; n < 256; ++n) {
+        Value key = bytes(text, n), value = number(n);
+        assert(rt_table_put(s, &v, &key, &value, type, rt_probe16) == OK);
+        Value double_stride = bytes(interleaved, n), backward = bytes(reverse + 255, n);
+        double_stride.stride = 2;
+        backward.stride = -1;
+        Value result = {0};
+        assert(rt_table_get(s, &result, &v, &double_stride, 0, rt_probe8) == OK && result.bits == n);
+        assert(rt_table_get(s, &result, &v, &backward, 0, rt_probe16) == OK && result.bits == n);
+    }
+    verify_layout(v);
+    release(v);
+}
+
+void table_tests(State *s) {
+    size_t initial = s->heap;
+    unsigned features = cpu_facilities();
+    variants = features & CPU_HAS_AVX2 ? 3 : 2;
+    if (variants == 3 && (features & CPU_HAS_AVX512BW)) variants = 4;
+    text_views(s);
+    wide_views(s);
+    for (unsigned i = 0; i < 2; ++i) {
+        differential(s, i, false);
+        differential(s, i, true);
+        collisions(s, i);
+        allocation_failures(s, i);
+        managed_values(s, i);
+    }
+    assert(s->heap == initial);
+}

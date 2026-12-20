@@ -1,0 +1,2042 @@
+#include "amd64.h"
+#include "artifact.h"
+#include "relocation.h"
+#include "coverage.h"
+#include "foreign.h"
+#include "trial.h"
+#include "context.h"
+#include "listing.h"
+#include "native_machine.h"
+#include "native_ops.h"
+#include "native_pins.h"
+#include "native_placement.h"
+#include "native_target.h"
+#include "pipeline.h"
+#include "rows.h"
+#include "incremental.h"
+#include "image.h"
+#include <elf.h>
+#include <limits.h>
+#include <string.h>
+
+typedef struct Table {
+    Record *receiver, *contract;
+    size_t offset;
+    struct Table *next;
+} Table;
+
+typedef struct RowLiteral {
+    const char *layout;
+    size_t offset;
+    struct RowLiteral *next;
+} RowLiteral;
+
+enum {
+    PAGE = 4096, TAIL_PREFIX = 18
+};
+
+static void padding(Buffer *b, size_t alignment) {
+    size_t n = (alignment - b->size % alignment) % alignment;
+    static const unsigned char zeros[PAGE];
+    while (n > sizeof(zeros)) {
+        append(b, zeros, sizeof(zeros));
+        n -= sizeof(zeros);
+    }
+    append(b, zeros, n);
+}
+
+static Patch *patch(Encoder *e) {
+    Patch *p = allocate(sizeof(Patch));
+    p->offset = e->code.size;
+    p->next = e->patches;
+    e->patches = p;
+    word(e, 0);
+    return p;
+}
+
+void global_reference(Encoder *e, unsigned offset) {
+    Patch *p = patch(e);
+    p->global = true;
+    p->data = offset;
+}
+
+static size_t global_address(Encoder *e) {
+    return (e->code.size + e->data_gap + PAGE - 1) & ~(size_t)(PAGE - 1);
+}
+
+static void relocate(Encoder *e, size_t at, size_t to) {
+    if (at > SIZE_MAX - 4 || !put_relative32(e->code.data, e->code.size, at, at + 4, to))
+        fatal("invalid native relocation");
+}
+
+static void fixup(Encoder *e, size_t data_offset, const size_t *runtime) {
+    for (Patch *p = e->patches; p; p = p->next) {
+        size_t to = data_offset + p->data;
+        size_t gap = 0;
+        if (p->global) {
+            if (p->data >= e->global_bytes) fatal("invalid global relocation");
+            relocate(e, p->offset, global_address(e) + p->data);
+            continue;
+        }
+        if (p->helper) {
+            to = runtime[p->data];
+        } else if (p->label) {
+            if (!p->label->bound) fatal("unresolved native branch");
+            to = p->label->position;
+        } else if (p->instance) {
+            to = p->instance->address + p->data;
+            if (!p->instance->retained) fatal("call to missing instance");
+        } else gap = e->data_gap;
+        if (p->short_jump) {
+            if (p->offset >= e->code.size || to >= e->code.size) fatal("invalid short relocation");
+            int64_t delta = (int64_t)to - (int64_t)p->offset - 1;
+            if (delta < -128 || delta > 127) fatal("short branch out of range");
+            e->code.data[p->offset] = (unsigned char)delta;
+        } else {
+            if (to >= e->code.size) fatal("invalid native relocation");
+            relocate(e, p->offset, to + gap);
+        }
+    }
+    for (Table *table = e->tables; table; table = table->next) {
+        size_t at = data_offset + table->offset;
+        for (Dispatch *d = e->dispatches; d; d = d->next) {
+            if (!derives(table->contract, d->base)) continue;
+            size_t j = 0;
+            while (j < d->count && d->receivers[j] != table->receiver) ++j;
+            if (j == d->count) fatal("missing dynamic method target");
+            Instance *target = d->targets[j];
+            if (!target->retained) continue;
+            size_t pos = at + d->index * sizeof(int32_t);
+            if (pos < at || !put_relative32(e->code.data, e->code.size, pos, at + e->data_gap, target->address))
+                fatal("invalid method table relocation");
+        }
+    }
+}
+
+typedef enum { DIRECT_IMAGE, NATIVE_IMAGE, LIBRARY_IMAGE } ImageKind;
+
+static const RuntimeImage *runtime_image(const Encoder *e) {
+    if (e->numa) {
+        if (e->threaded) return e->cpu >= 3 ? &numa_team_avx2 : &numa_team;
+        return e->cpu >= 3 ? &numa_avx2 : &numa;
+    }
+    if (e->threaded) return e->cpu >= 3 ? &team_avx2 : &team;
+    return e->cpu >= 3 ? &avx2 : &baseline;
+}
+
+static size_t link_runtime(Program *program, Encoder *e, ImageKind kind) {
+    const RuntimeImage *image = runtime_image(e);
+    Footprint *size = e->footprint;
+    size->features = e->features;
+    size->data = e->data.size;
+    size_t code = e->code.size;
+    size_t *address = allocate(image->count * sizeof(*address));
+    bool *live = allocate(image->count * sizeof(*live));
+    unsigned *pending = allocate(image->count * sizeof(*pending));
+    unsigned count = 0;
+    for (Patch *p = e->patches; p; p = p->next) {
+        if (!p->helper) continue;
+        unsigned section = image->helpers[p->data];
+        if (!section) fatal("unavailable runtime helper");
+        if (!live[section]) pending[count++] = section;
+        live[section] = true;
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        const RuntimeBlock *b = image->blocks + pending[i];
+        for (unsigned j = 0; j < b->count; ++j) {
+            unsigned next = image->links[b->first + j].target;
+            if (!live[next]) pending[count++] = next;
+            live[next] = true;
+        }
+    }
+    size_t alignment = kind == DIRECT_IMAGE ? 1 : 64;
+    for (unsigned i = 1; i < image->count; ++i) {
+        if (!live[i]) continue;
+        const RuntimeBlock *b = image->blocks + i;
+        Buffer *out = b->executable ? &e->code : &e->data;
+        if (!b->executable && b->alignment > alignment) alignment = b->alignment;
+        padding(out, b->alignment);
+        address[i] = out->size;
+        append(out, runtime_data + b->offset, b->length);
+        if (b->executable) list_region(program, address[i], out->size, (const char *)runtime_data + b->label);
+        else list_data(program, address[i], out->size, "runtime constants", NULL);
+    }
+    size->helpers = e->code.size - code;
+    size->constants = e->data.size - size->data;
+    padding(&e->code, alignment);
+    size_t data_offset = e->code.size;
+    e->data_gap = kind == NATIVE_IMAGE && data_offset % PAGE ? PAGE : 0;
+    append(&e->code, e->data.data, e->data.size);
+    size->total = e->code.size;
+    size->padding = size->total - size->headers - size->instructions - size->startup -
+                    size->data - size->helpers - size->constants;
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned section = pending[i];
+        if (!image->blocks[section].executable) address[section] += data_offset;
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned section = pending[i];
+        const RuntimeBlock *b = image->blocks + section;
+        for (unsigned j = 0; j < b->count; ++j) {
+            const RuntimeLink *r = &image->links[b->first + j];
+            size_t at = address[section] + r->offset;
+            int64_t delta = (int64_t)address[r->target] + r->addend - (int64_t)at;
+            if (!image->blocks[r->target].executable) delta += (int64_t)e->data_gap;
+            if (!b->executable) delta -= (int64_t)e->data_gap;
+            if (!put_displacement32(e->code.data, e->code.size, at, delta))
+                fatal("runtime relocation out of range");
+        }
+    }
+    size_t runtime[RT_COUNT] = {0};
+    for (unsigned i = 1; i < RT_COUNT; ++i) runtime[i] = address[image->helpers[i]];
+    fixup(e, data_offset, runtime);
+    return data_offset;
+}
+
+static size_t method_table(Encoder *e, Instruction *op) {
+    for (Table *t = e->tables; t; t = t->next)
+        if (t->receiver == op->receiver && t->contract == op->contract) return t->offset;
+    padding(&e->data, 8);
+    Table *t = allocate(sizeof(Table));
+    *t = (Table){op->receiver, op->contract, e->data.size, e->tables};
+    e->tables = t;
+    size_t count = view_root(t->contract)->method_count;
+    size_t size = (count ? count : 1) * sizeof(int32_t);
+    append(&e->data, allocate(size), size);
+    return t->offset;
+}
+
+static void runtime_reference(Encoder *e, size_t offset) {
+    if (!offset || offset >= RT_COUNT) fatal("invalid runtime target");
+    const RuntimeImage *image = runtime_image(e);
+    if (e->cpu >= 3 && image->avx2[offset]) e->features |= ISA_AVX2;
+    Patch *p = patch(e);
+    p->helper = true;
+    p->data = offset;
+}
+
+static void helper(Encoder *e, size_t offset) {
+    byte(e, 0xe8);
+    runtime_reference(e, offset);
+}
+
+static void thread_slot(Encoder *e, unsigned id, unsigned offset) {
+    encode(e, 0x48, 0x8d, 0x05);
+    runtime_reference(e, id);
+    encode(e, 0x48, 0x89, 0x47, offset);
+}
+
+void branch(Encoder *e, unsigned condition, Label *target) {
+    if (condition) encode(e, 0x0f, condition);
+    else byte(e, 0xe9);
+    patch(e)->label = target ? target : e->leave;
+}
+
+void table_address(Encoder *e) {
+    padding(&e->data, 8);
+    encode(e, 0x48, 0x8d, 0x15);
+    patch(e)->data = e->data.size;
+}
+
+static void align_loop(Encoder *e, unsigned alignment) {
+    static const unsigned char nops[][9] = {
+        {0}, {0x90}, {0x66, 0x90}, {0x0f, 0x1f, 0}, {0x0f, 0x1f, 0x40, 0},
+        {0x0f, 0x1f, 0x44, 0, 0}, {0x66, 0x0f, 0x1f, 0x44, 0, 0},
+        {0x0f, 0x1f, 0x80, 0, 0, 0, 0}, {0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0},
+        {0x66, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0}
+    };
+    if (alignment > e->alignment) e->alignment = alignment;
+    size_t remaining = (alignment - e->code.size % alignment) % alignment;
+    if (remaining > 15) {
+        remaining -= 2;
+        encode(e, 0xeb, remaining);
+    }
+    while (remaining) {
+        size_t n = remaining > 9 ? 9 : remaining;
+        append(&e->code, nops[n], n);
+        remaining -= n;
+    }
+}
+
+void mark(Encoder *e, Label *l) {
+    if (l->bound) fatal("native branch bound twice");
+    if (l->alignment) align_loop(e, l->alignment);
+    l->bound = true;
+    l->position = e->code.size;
+}
+
+static void literal_units(Encoder *e, unsigned reg, const char *text, size_t n, size_t width) {
+    padding(&e->data, 8);
+    append(&e->data, &n, 8);
+    encode(e, reg >= 8 ? 0x4c : 0x48, 0x8d, 0x05 | ((reg & 7) << 3));
+    patch(e)->data = e->data.size;
+    append(&e->data, text, n * width);
+    append(&e->data, "\0", width);
+}
+
+static void literal_address(Encoder *e, unsigned reg, const char *text, size_t n) {
+    literal_units(e, reg, text, n, 1);
+}
+
+static void row_literal(Encoder *e, Instruction *op) {
+    char *layout = row_bytes(op);
+    RowLiteral *literal = e->rows;
+    while (literal && literal->layout != layout) literal = literal->next;
+    if (!literal) {
+        padding(&e->data, _Alignof(RowLayout));
+        literal = allocate(sizeof(*literal));
+        *literal = (RowLiteral){layout, e->data.size, e->rows};
+        e->rows = literal;
+        append(&e->data, layout, row_metadata(op));
+    }
+    encode(e, 0x48, 0x8d, 0x15);
+    patch(e)->data = literal->offset;
+}
+
+unsigned displacement(Encoder *e, int slot) {
+    if (slot < 0 || slot >= e->function->slots) fatal("invalid frame slot");
+    unsigned offset = e->function->storage[slot].offset;
+    if ((!offset && slot) || offset >= e->function->frame_bytes) fatal("unavailable native frame slot");
+    if (e->scalar && offset) return scalar_offset(e, slot);
+    return offset;
+}
+
+void call_instance(Encoder *e, Instance *i) {
+    byte(e, 0xe8);
+    patch(e)->instance = i;
+}
+
+void jump_instance(Encoder *e, Instance *i) {
+    byte(e, 0xe9);
+    Patch *p = patch(e);
+    p->instance = i;
+    if (!e->scalar && i->tail_slots) p->data = TAIL_PREFIX;
+}
+
+static void address(Encoder *e, unsigned reg, int slot) {
+    frame_access(e, 0x8d, reg, displacement(e, slot));
+}
+
+static void context(Encoder *e) {
+    if (uses_pin(e->function, PIN_STATE)) frame_access(e, 0x8b, DI, e->function->frame_bytes - 16);
+    else encode(e, 0x4c, 0x89, 0xe7);
+}
+
+static void result_address(Encoder *e) {
+    if (uses_pin(e->function, PIN_RESULT)) frame_access(e, 0x8b, SI, e->function->frame_bytes - 8);
+    else encode(e, 0x4c, 0x89, 0xee);
+}
+
+static void store_view(Encoder *e, int slot) {
+    unsigned dst = displacement(e, slot);
+    frame_access(e, 0x89, AX, dst);
+    frame_access(e, 0x89, CX, dst + 16);
+}
+
+static void state_operand(Encoder *e, unsigned opcode, unsigned field, unsigned offset) {
+    unsigned mode = offset ? 0x40 : 0;
+    if (uses_pin(e->function, PIN_STATE)) {
+        frame_access(e, 0x8b, AX, e->function->frame_bytes - 16);
+        encode(e, opcode, mode | (field << 3) | AX);
+    } else encode(e, 0x41, opcode, mode | (field << 3) | SP, 0x24);
+    if (offset) byte(e, (unsigned char)offset);
+}
+
+static void location(Encoder *e, Token *t) {
+    state_operand(e, 0xc7, 0, 4);
+    word(e, t->line);
+}
+
+static void check(Encoder *e, Label *target) {
+    encode(e, 0x85, 0xc0);
+    branch(e, 0x85, target);
+}
+
+static unsigned frame_header(Instance *i, bool leaf) {
+    return (leaf ? 0 : FRAME_HEADER) + (i->saved & 1) * 8 + (i->tail_slots ? 16 : 0);
+}
+
+static void restore_registers(Encoder *e, Instance *i) {
+    if (i->saved >= 3) encode(e, 0x41, 0x5f);
+    if (i->saved >= 2) encode(e, 0x41, 0x5e);
+    if (i->saved >= 1) byte(e, 0x5d);
+    encode(e, 0x41, 0x5d, 0x41, 0x5c, 0x5b);
+}
+
+static void leaf_guard(Encoder *e, unsigned budget) {
+    unsigned extra = e->threaded ? THREAD_STATE_BYTES : 0;
+    Label *framed = allocate(sizeof(Label)), *selected = allocate(sizeof(Label));
+    Label *denied = allocate(sizeof(Label)), *ready = allocate(sizeof(Label));
+    encode(e, 0x48, 0x8b, 0x47, FRAME_OFFSET + extra, 0x48, 0x85, 0xc0);
+    branch(e, 0x85, framed);
+    encode(e, 0x48, 0x8b, 0x47, STACK_LIMIT_OFFSET + extra, 0x48, 0x85, 0xc0);
+    branch(e, 0x85, selected);
+    load_constant(e, AX, MAX_STACK);
+    branch(e, 0, selected);
+    mark(e, framed);
+    encode(e, 0x48, 0x8b, 0x40, FRAME_LIMIT_OFFSET);
+    mark(e, selected);
+    encode(e, 0x48, 0x2b, 0x47, STACK_OFFSET + extra);
+    branch(e, 0x82, denied);
+    encode(e, 0x48, 0x3d);
+    word(e, budget);
+    branch(e, 0x83, ready);
+    mark(e, denied);
+    load_constant(e, SI, budget);
+    byte(e, 0xe9);
+    runtime_reference(e, rt_stack_probe);
+    mark(e, ready);
+}
+
+static void tail_call(Encoder *e, Instruction *op) {
+    Instance *i = e->function;
+    unsigned count = (unsigned)op->callee->arguments;
+    if (e->frame_mode != FULL_FRAME || count >= i->tail_slots ||
+        (!op->inactive && op->callee->tail_slots > i->tail_slots))
+        fatal("invalid tail argument capacity");
+    context(e);
+    encode(e, 0x48, 0x89, 0xe6);
+    load_constant(e, DX, i->full_slots);
+    frame_access(e, 0x8b, CX, i->frame_bytes + FRAME_HEADER);
+    address(e, 8, op->a);
+    load_constant(e, 9, count);
+    helper(e, rt_tail_leave);
+    check(e, e->leave);
+    context(e);
+    result_address(e);
+    frame_access(e, 0x8b, CX, i->frame_bytes + FRAME_HEADER);
+    encode(e, 0x48, 0x8d, 0x51, SLOT_SIZE);
+    adjust_frame(e, i->frame_bytes + frame_header(i, false), false);
+    restore_registers(e, i);
+    jump_instance(e, op->callee);
+}
+
+static size_t select_helper(Encoder *e, Instruction *op, size_t fallback) {
+    bool narrow = op->inactive || op->narrow || e->cpu < 3 ||
+                  (e->profile && !(profile_features(e->profile) & CPU_HAS_AVX2));
+    TextKernel kernel = text_kernel(op);
+    if (kernel) {
+#define SEARCH_ENTRY(name) {name, name##_target, name##_auto}
+        static const size_t routines[][3] = {
+            [TEXT_FIND] = SEARCH_ENTRY(rt_find_text),
+            [TEXT_COUNT] = SEARCH_ENTRY(rt_count_text),
+            [TEXT_CONTAINS] = SEARCH_ENTRY(rt_substring),
+            [TEXT_COMPARE] = SEARCH_ENTRY(rt_compare_text),
+            [TEXT_AFFIX] = SEARCH_ENTRY(rt_affix),
+            [TEXT_SPLIT] = SEARCH_ENTRY(rt_split),
+            [TEXT_REPLACE] = SEARCH_ENTRY(rt_replace),
+            [TEXT_VALIDATE] = SEARCH_ENTRY(rt_validate)
+        };
+#undef SEARCH_ENTRY
+        unsigned variant = narrow ? 0 : e->auto_text && !e->profile ? 2 : 1;
+        return routines[kernel][variant];
+    }
+    Type type = instruction_type(op->imm);
+    Type item = element(type);
+    bool numeric = (type & LIST) && !sequence(item);
+    switch (op->op) {
+    case COMPARE:
+        if (numeric || (string(type) && ((op->imm >> 8) & 255) == CONTAINS))
+            return rt_compare_numbers;
+        return rt_compare;
+    case FIND: return wide_string(type) ? rt_find_text16 : numeric ? rt_find_number : rt_find;
+    case COUNT: return wide_string(type) ? rt_count_text16 : numeric ? rt_count_number : rt_count;
+    case SUBSTRING: return rt_substring16;
+    case SET: return wide_string(type) ? rt_set16 : byte_string(type) ? rt_text_set : fallback;
+    case TEXT_FORMAT: {
+        bool real = false;
+        for (unsigned j = 0; j < (op->imm & TEXT_PARTS); ++j)
+            if (floating(list_leaf((unsigned char)op->text[j]))) real = true;
+        if (op->imm >> 16) return real ? rt_format_fixed : rt_format_fixed_plain;
+        return real ? rt_format_parts : rt_format_parts_plain;
+    }
+    case PRINT: case FORMAT:
+        if (op->op == PRINT && e->threaded && (op->imm & END_PRINT)) return rt_thread_print_end;
+        if (table_type(op->imm)) {
+            Type key = table_key(op->imm), value = list_leaf(table_item(op->imm));
+            bool real = floating(key) || floating(value);
+            bool wide = wide_string(key) || wide_string(value);
+            if (op->op == FORMAT) {
+                if (wide) return real ? rt_format_table_mixed : rt_format_table_wide;
+                return real ? rt_format_table_real : rt_format_table;
+            }
+            if (wide) return real ? rt_print_table_mixed : rt_print_table_wide;
+            return real ? rt_print_table_real : rt_print_table;
+        }
+        if (op->op == FORMAT) {
+            if (wide_string(list_leaf(type))) return rt_format16;
+            return floating(list_leaf(type)) ? rt_format : rt_format_plain;
+        }
+        if (wide_string(list_leaf(type))) return rt_print16;
+        if (type & LIST) return floating(list_leaf(type)) ? rt_print_reals : rt_print_list;
+        if (byte_string(type)) return rt_print_text;
+        if (unqualified(type) == BOOL) return rt_print_flag;
+        if (integer(type)) return rt_print_word;
+        if (floating(type)) return rt_print_float;
+        fatal("invalid native print type");
+    case TEXT_EXTEND: return op->imm & WIDE_TEXT ? rt_extend16 : fallback;
+    case REDUCE: {
+        if (op->imm >> 16) {
+#define SPLIT_ENTRY(name) {rt_split4_##name, rt_split_##name}
+            static const size_t split[][2] = {
+                [I8] = SPLIT_ENTRY(i8), [U8] = SPLIT_ENTRY(u8),
+                [I16] = SPLIT_ENTRY(i16), [U16] = SPLIT_ENTRY(u16),
+                [I32] = SPLIT_ENTRY(i32), [U32] = SPLIT_ENTRY(u32),
+                [I64] = SPLIT_ENTRY(i64), [U64] = SPLIT_ENTRY(u64),
+                [WRAP | I8] = SPLIT_ENTRY(wrap8), [WRAP | U8] = SPLIT_ENTRY(wrap8),
+                [WRAP | I16] = SPLIT_ENTRY(wrap16), [WRAP | U16] = SPLIT_ENTRY(wrap16),
+                [WRAP | I32] = SPLIT_ENTRY(wrap32), [WRAP | U32] = SPLIT_ENTRY(wrap32),
+                [WRAP | I64] = SPLIT_ENTRY(wrap64), [WRAP | U64] = SPLIT_ENTRY(wrap64),
+                [F32] = SPLIT_ENTRY(f32), [F64] = SPLIT_ENTRY(f64)
+            };
+#undef SPLIT_ENTRY
+            Type index = unqualified(item);
+            if (index >= sizeof(split) / sizeof(*split) || !split[index][0]) fatal("invalid split type");
+            return split[index][(op->imm >> 16) != 4];
+        }
+        if ((op->imm >> 8) != SUM) return numeric ? rt_extreme : rt_extreme_text;
+        if (item & WRAP) {
+            static const size_t wide[] = {rt_wrap8, rt_wrap16, rt_wrap32, rt_wrap64};
+            static const size_t small[] = {rt_narrow8, rt_narrow16, rt_narrow32, rt_narrow64};
+            unsigned lane = ((unqualified(item) & ~WRAP) - I8) / 2;
+            if (lane >= 4) fatal("invalid wrapping reduction");
+            return narrow ? small[lane] : wide[lane];
+        }
+        static const size_t sums[] = {
+            rt_sum_i8, rt_sum_u8, rt_sum_i16, rt_sum_u16, rt_sum_i32, rt_sum_u32,
+            rt_sum_i64, rt_sum_u64, rt_sum_f32, rt_sum_f64
+        };
+        if (!integer(item) && !floating(item)) fatal("invalid sum type");
+        return sums[unqualified(item) - I8];
+    }
+    case SORT:
+        switch (element_bytes(item)) {
+        case 1: return rt_sort8;
+        case 2: return rt_sort16;
+        case 4: return rt_sort32;
+        case 8: return rt_sort64;
+        default: return wide_string(item) ? rt_sort_wide : rt_sort_text;
+        }
+    case STRING_OP: {
+        if (wide_string((op->imm >> 8) & ~LIST)) {
+            switch (type) {
+            case STARTS: case ENDS: return rt_affix16;
+            case SPLIT: return rt_split16;
+            case REPLACE: return rt_replace16;
+            case JOIN: return rt_join16;
+            case LINES: return rt_lines16;
+            case STRIP: case LSTRIP: case RSTRIP: return rt_strip;
+            default: fatal("invalid utf16 string method");
+            }
+        }
+        static const size_t methods[] = {
+            [UPPER] = rt_case, [LOWER] = rt_case, [STRIP] = rt_strip, [LSTRIP] = rt_strip, [RSTRIP] = rt_strip,
+            [JOIN] = rt_join, [LINES] = rt_lines
+        };
+        if (type > LINES || !methods[type]) fatal("invalid string method");
+        return methods[type];
+    }
+    case ENTER_SCOPE:
+        if (placed_scope((unsigned)op->imm) && e->numa) return rt_numa_enter;
+        return op->imm == SCOPE_AUTHORITY ? rt_authority : fallback;
+    default: return fallback;
+    }
+}
+
+static void runtime_context(Encoder *e, Instruction *op) {
+    if (op->pins) preserve_pins(e, op->pins, false);
+    context(e);
+}
+
+static void invoke_helper(Encoder *e, Instruction *op, size_t id) {
+    helper(e, id);
+    if (op->pins) preserve_pins(e, op->pins, true);
+}
+
+static void signal_failure(Encoder *e, Instruction *op, Reason reason) {
+    location(e, op->token);
+    if (e->frame_mode != FULL_FRAME) {
+        if (op->target) fatal("invalid local failure in leaf frame");
+        if (!e->leaf_failure) e->leaf_failure = allocate(sizeof(Label));
+        load_constant(e, 8, reason);
+        branch(e, 0, e->leaf_failure);
+        return;
+    }
+    runtime_context(e, op);
+    load_constant(e, 8, reason);
+    invoke_helper(e, op, rt_fail);
+    branch(e, 0, op->target);
+}
+
+static void zero_upper(Encoder *e, Instruction *op, const char *where) {
+    if (e->reporting) printf("  line %u  vzeroupper %s\n", op->token->line, where);
+    encode(e, 0xc5, 0xf8, 0x77);
+    e->upper_dirty = false;
+}
+
+static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
+    if (omitted_check(op)) return;
+    if (op->op == DROP && e->frame_mode != FULL_FRAME) return;
+    e->encoding = op->encoding;
+    bool boundary = (!op->native && (op->op != LABEL || branch_label(op->target))) ||
+                    op->op == APPEND || op->op == SET || op->op == ROW_SET || op->op == IF_TRUE ||
+                    op->op == IF_FALSE || op->op == IF_COMPARE || op->op == FINISH;
+    bool clear = e->function->preserve_ymm ? op->op == FINISH && (e->features & ISA_WIDE) :
+                 boundary && e->upper_dirty;
+    if (e->cpu >= 3 && clear && !op->inactive) {
+        e->features |= ISA_AVX;
+        zero_upper(e, op, "before boundary");
+    }
+    if (op->native) {
+        machine_op(e, op);
+        return;
+    }
+    if (e->reporting) return;
+    if (op->op == ACQUIRE || op->op == GROUP_ENTER || op->op == SCHED_OPEN ||
+        op->op == ENTER_SCOPE || op->op == OPEN_NODES) e->cleanup = true;
+    if (op->op == COPY && record(op->imm) && record(op->imm)->view_of) {
+        unsigned src = displacement(e, op->a);
+        frame_access(e, 0x8b, AX, src);
+        frame_access(e, 0x8b, CX, src + 16);
+        store_view(e, op->dst);
+        return;
+    }
+    if (op->op == COPY || op->op == DROP) {
+        runtime_context(e, op);
+        address(e, 6, op->dst);
+        if (op->op == COPY) address(e, 2, op->a);
+        invoke_helper(e, op, op->op == DROP ? rt_drop : transfer ? rt_move : rt_copy);
+        unsigned length = e->function->storage[op->dst].length_reg;
+        if (length && op->op == COPY) frame_access(e, 0x8b, length, displacement(e, op->dst) + 16);
+        return;
+    }
+    if (op->op == PRINT && e->function->storage[op->a].reg) {
+        load_scalar(e, AX, op->a);
+        frame_access(e, 0x89, AX, displacement(e, op->a));
+    }
+    static const size_t helpers[] = {
+        [TEXT] = rt_text, [CONVERT] = rt_convert, [UNIT_SCALE] = rt_unit_scale,
+        [MATH] = rt_math, [CONCAT] = rt_concat,
+        [TEXT_EXTEND] = rt_text_extend, [TEXT_REPEAT] = rt_text_repeat,
+        [TEXT_JOIN] = rt_text_join,
+        [TEXT16] = rt_text16, [TRANSCODE] = rt_transcode,
+        [DISPLAY] = rt_display, [NEW_LIST] = rt_list, [APPEND] = rt_append, [GET] = rt_get,
+        [SET] = rt_set, [VIEW] = rt_view, [LENGTH] = rt_length, [REVERSE] = rt_reverse,
+        [POP] = rt_pop, [CLONE] = rt_clone, [STACK_ARGS] = rt_stack_args,
+        [ARRAY_STORAGE] = rt_array,
+        [OPEN_NODES] = rt_nodes_open, [CLOSE_NODES] = rt_nodes_close,
+        [NODE_NEW] = rt_node_new, [NODE_FREE] = rt_node_free,
+        [POINTER_VIEW] = rt_project_address, [POINTER_EQUAL] = rt_project_equal,
+        [POINTER_GET] = rt_project_get, [POINTER_SET] = rt_project_set,
+        [FAIL] = rt_fail, [CATCH] = rt_catch,
+        [EXTEND] = rt_extend, [INSERT] = rt_insert, [REMOVE] = rt_remove,
+        [INPUT] = rt_input,
+        [PARSE_INT] = rt_parse_int, [OPEN_VIEW] = rt_open_view, [RANDOM_VALUE] = rt_random, [TIME_SLOT] = rt_time_slot,
+        [VIEW_LIST] = rt_view_list, [VIEW_AT] = rt_view_at,
+        [ROW_NEW] = rt_rows_new, [ROW_CLEAR] = rt_rows_clear, [ROW_CLONE] = rt_rows_clone,
+        [ROW_GET] = rt_rows_get, [ROW_SET] = rt_rows_set, [ROW_APPEND] = rt_rows_append,
+        [ROW_EXTEND] = rt_rows_extend, [ROW_INSERT] = rt_rows_insert, [ROW_REMOVE] = rt_rows_remove,
+        [ROW_REVERSE] = rt_rows_reverse, [ROW_ORDER] = rt_rows_order, [ROW_SORT] = rt_rows_sort,
+        [INTRINSIC] = rt_fma, [POWER_MOD] = rt_pow_mod,
+        [SCHED_OPEN] = rt_scheduler_open, [SCHED_CLOSE] = rt_scheduler_close, [TASK_AWAIT] = rt_task_await,
+        [CPU_HERE] = rt_cpu_here, [THREAD_AVAILABLE] = rt_available, [PAR_UNIQUE] = rt_parallel_unique,
+        [ENTER_SCOPE] = rt_enter_scope, [EXIT_SCOPE] = rt_exit_scope, [CHARGE_WORK] = rt_charge_work,
+        [TAIL_DEPTH] = rt_tail_depth,
+        [DB_NEW] = rt_db_new, [DB_BEGIN] = rt_db_begin, [DB_COMMIT] = rt_db_commit,
+        [DB_READ] = rt_db_read, [DB_WRITE] = rt_db_write, [DB_ONLY] = rt_db_only,
+        [DB_CAP] = rt_db_cap, [DB_OPEN] = rt_db_open,
+        [TABLE_NEW] = rt_table_first, [TABLE_PUT] = rt_table_put, [TABLE_GET] = rt_table_get,
+        [TABLE_REMOVE] = rt_table_remove, [TABLE_CLEAR] = rt_table_clear, [TABLE_STEP] = rt_table_step,
+        [TABLE_READ] = rt_table_read, [TABLE_REPLACE] = rt_table_replace, [TABLE_COLLECT] = rt_table_collect,
+        [TABLE_EQUAL] = rt_table_equal, [TABLE_UPDATE] = rt_table_update, [TABLE_COMBINE] = rt_table_combine
+    };
+    bool status = true;
+    switch (op->op) {
+    case COV_MATCH:
+        return;
+    case TRIAL: {
+        TrialSite *site = op->trial;
+        if (site->action == TRIAL_PIN) return;
+        unsigned alternatives = site->action == TRIAL_EVENT ? site->event : site->alternatives;
+        uint64_t schema = op->imm | (uint64_t)site->action << 8 | (uint64_t)site->flags << 16 |
+                          (uint64_t)alternatives << 24 | (uint64_t)site->ordinal << 40;
+        runtime_context(e, op);
+        if (op->dst) address(e, 6, op->dst);
+        if (site->action == DRAW_PATTERN) {
+            load_constant(e, DX, site->ordinal);
+            load_constant(e, CX, site->slot);
+            literal_address(e, 8, (const char *)site->pattern, trial_pattern_bytes(*site->pattern));
+            invoke_helper(e, op, rt_trial_pattern);
+            return;
+        }
+        if (op->a) address(e, DX, op->a);
+        if (op->b) address(e, CX, op->b);
+        if (site->action == DRAW_SEQUENCE) {
+            TrialSequence layout = *site->sequence;
+            layout.site = site->ordinal;
+            if (site->parent) layout.parent = site->parent->ordinal + 1;
+            literal_address(e, 8, (const char *)&layout, sizeof(layout));
+        } else load_constant(e, 8, schema);
+        load_constant(e, 9, site->slot);
+        if (site->action >= DRAW_RANDOM) {
+            invoke_helper(e, op, rt_trial_sim);
+            if (op->reasons) check(e, op->target);
+        } else invoke_helper(e, op, site->action == DRAW_SEQUENCE ? rt_trial_sequence : rt_trial_operation);
+        return;
+    }
+    case COV_SAMPLE:
+        runtime_context(e, op);
+        address(e, 6, op->a);
+        cover_sample(e, op);
+        invoke_helper(e, op, rt_cover_sample);
+        return;
+    case LABEL:
+        mark(e, op->target);
+        return;
+    case JUMP: case PROPAGATE:
+        branch(e, 0, op->target);
+        return;
+    case FAIL:
+        if (op->a || op->imm == P_CUSTOM || op->imm == E_CUSTOM) break;
+        signal_failure(e, op, (Reason)op->imm);
+        return;
+    case IF_CPU:
+        state_operand(e, op->imm < 256 ? 0xf6 : 0xf7, 0, FACILITIES_OFFSET);
+        if (op->imm < 256) byte(e, (unsigned char)op->imm);
+        else word(e, (uint32_t)op->imm);
+        branch(e, 0x84, op->target);
+        return;
+    case IF_TAG:
+        state_operand(e, 0x83, 7, 0);
+        byte(e, (unsigned char)op->a);
+        branch(e, 0x84, op->target);
+        return;
+    case IF_REASON:
+        state_operand(e, 0x83, 7, 8);
+        byte(e, (unsigned char)op->a);
+        branch(e, 0x84, op->target);
+        return;
+    case FINISH:
+        if (op->a) {
+            runtime_context(e, op);
+            result_address(e);
+            address(e, 2, op->a);
+            load_constant(e, CX, (unsigned)value_slots(op->imm));
+            invoke_helper(e, op, rt_result);
+        }
+        branch(e, 0, e->leave);
+        return;
+    case BORROW_VIEW:
+        address(e, AX, op->a);
+        encode(e, 0x48, 0x8d, 0x0d);
+        patch(e)->data = method_table(e, op);
+        store_view(e, op->dst);
+        return;
+    case VIEW_AT:
+        if (op->imm || op->reasons) break;
+        load_scalar(e, AX, op->b);
+        encode(e, 0x48, 0xc1, 0xe0, 4);
+        frame_access(e, 0x03, AX, displacement(e, op->a));
+        encode(e, 0x48, 0x8b, 0x48, 8, 0x48, 0x8b, 0x00);
+        store_view(e, op->dst);
+        return;
+    case DB_RESTRICT: case DB_PROTECT:
+        if (op->reasons) location(e, op->token);
+        runtime_context(e, op);
+        address(e, 6, op->dst);
+        address(e, 2, op->a);
+        encode(e, 0x48, 0x8d, 0x0d);
+        patch(e)->instance = op->callee;
+        encode(e, 0x41, 0xb8);
+        if (op->op == DB_PROTECT) {
+            word(e, (unsigned)op->imm);
+            encode(e, 0x41, 0xb9);
+        }
+        word(e, frame_size(op->callee));
+        invoke_helper(e, op, op->op == DB_PROTECT ? rt_db_protect : rt_db_restrict);
+        if (op->reasons) check(e, op->target);
+        return;
+    case SAVE_DUTIES:
+        frame_access(e, 0x8b, AX, e->function->frame_bytes + FRAME_DUTIES);
+        store_scalar(e, op->dst, AX);
+        return;
+    case UNWIND_DUTIES:
+        runtime_context(e, op);
+        address(e, 6, op->dst);
+        invoke_helper(e, op, rt_unwind);
+        return;
+    case ACQUIRE:
+        runtime_context(e, op);
+        address(e, 6, op->dst);
+        address(e, 2, op->a);
+        if (op->resource->record->worker) encode(e, 0x48, 0x8b, 0x4f, THREAD_JOIN_OFFSET);
+        else {
+            encode(e, 0x48, 0x8d, 0x0d);
+            patch(e)->instance = op->resource->cleanup;
+        }
+        invoke_helper(e, op, rt_track);
+        return;
+    case CONSUME:
+        runtime_context(e, op);
+        address(e, 6, op->dst);
+        invoke_helper(e, op, rt_consume);
+        return;
+    case GROUP_ENTER: case GROUP_ADD: case GROUP_EXIT:
+        if (op->op == GROUP_EXIT) location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        address(e, DX, op->a);
+        if (op->op == GROUP_ENTER) encode(e, 0x48, 0x8b, 0x4f, THREAD_JOIN_OFFSET);
+        invoke_helper(e, op, op->op == GROUP_ENTER ? rt_group_enter :
+                             op->op == GROUP_EXIT ? rt_group_exit : rt_group_add);
+        if (op->op == GROUP_EXIT) check(e, op->target);
+        return;
+    case PAR_FOR: {
+        if (!e->function->reachable || op->inactive) return;
+        if (!e->threaded) fatal("parallel code needs a thread-capable image");
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        address(e, DX, op->a);
+        encode(e, 0x48, 0x8d, 0x0d);
+        patch(e)->instance = op->callee;
+        size_t stack = op->callee->stack_bound;
+        encode(e, 0x49, 0xb8);
+        word(e, (unsigned)call_inputs(op));
+        word(e, stack && stack < MAX_STACK ? (unsigned)stack : MAX_STACK);
+        encode(e, 0x49, 0xb9);
+        word(e, (unsigned)op->imm);
+        word(e, (unsigned)(op->imm >> 32));
+        invoke_helper(e, op, rt_thread_parallel);
+        check(e, op->target);
+        return;
+    }
+    case TASK_SPAWN: {
+        Instance *worker = op->callee;
+        unsigned layout = (unsigned)worker->arguments | ((unsigned)worker->results << 16);
+        if (owned_type(worker->result) || record(worker->result) || worker->needs_cleanup || has_pending_tasks(worker) ||
+            (worker->reason_mask & ((1u << E_CUSTOM) | (1u << P_CUSTOM)))) layout |= TASK_STATE;
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        address(e, DX, op->a);
+        encode(e, 0x48, 0x8d, 0x0d);
+        patch(e)->instance = worker;
+        encode(e, 0x41, 0xb8);
+        word(e, layout);
+        bool simulated = sim_threads(e->function) != 0;
+        if (simulated) {
+            size_t reserve = TASK_RESERVE + CLEANUP_RESERVE;
+            size_t stack = worker->stack_bound > MAX_STACK - reserve ? MAX_STACK : worker->stack_bound + reserve;
+            load_constant(e, 9, stack);
+        }
+        invoke_helper(e, op, simulated ? rt_sim_spawn : rt_task_spawn);
+        check(e, op->target);
+        return;
+    }
+    case THREAD_START: {
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        address(e, DX, op->a);
+        encode(e, 0x48, 0x8d, 0x0d);
+        patch(e)->instance = op->callee;
+        size_t stack = op->callee->stack_bound;
+        encode(e, 0x49, 0xb8);
+        word(e, (unsigned)op->callee->arguments | ((unsigned)op->callee->results << 16));
+        word(e, stack && stack < MAX_STACK ? (unsigned)stack : MAX_STACK);
+        if (op->b) address(e, 9, op->b);
+        else encode(e, 0x45, 0x31, 0xc9);
+        encode(e, 0xff, 0x57, THREAD_SPAWN_OFFSET);
+        if (op->pins) preserve_pins(e, op->pins, true);
+        check(e, op->target);
+        return;
+    }
+    case THREAD_JOIN:
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        address(e, DX, op->a);
+        encode(e, 0xff, 0x57, THREAD_JOIN_OFFSET);
+        if (op->pins) preserve_pins(e, op->pins, true);
+        check(e, op->target);
+        return;
+    case INVOKE:
+        location(e, op->token);
+        if (op->tail) {
+            tail_call(e, op);
+            return;
+        }
+        runtime_context(e, op);
+        address(e, 6, op->dst);
+        address(e, 2, op->a);
+        if (op->dispatch && !op->dispatch->base && op->dispatch->index != UINT32_MAX) {
+            encode(e, 0x48, 0x8b, 0x47, TARGETS_OFFSET, 0xff, 0x90);
+            word(e, op->dispatch->index * 8);
+        } else if (op->dispatch && op->dispatch->base) {
+            encode(e, 0x48, 0x8b, 0x4a, 0x10, 0x48, 0x63, 0x81);
+            word(e, op->dispatch->index * 4);
+            encode(e, 0x48, 0x01, 0xc8, 0xff, 0xd0);
+        } else call_instance(e, op->callee);
+        if (op->pins) preserve_pins(e, op->pins, true);
+        check(e, op->target);
+        return;
+    case DB_CAP: case DB_ONLY: case EXIT_SCOPE: case OPEN_VIEW: case LENGTH: case CATCH:
+    case TABLE_STEP: case TABLE_CLEAR: case TABLE_EQUAL:
+    case TEXT: case TEXT16: case COMPARE: case SUBSTRING: case POINTER_EQUAL:
+    case OPEN_NODES: case CLOSE_NODES: case NODE_FREE:
+    case INTRINSIC: case CPU_HERE: case THREAD_AVAILABLE:
+        status = false;
+        break;
+    default: break;
+    }
+    if (op->op >= sizeof(helpers) / sizeof(*helpers)) fatal("no native lowering");
+    size_t selected = select_helper(e, op, helpers[op->op]);
+    if (op->op == SCHED_OPEN && sim_threads(e->function)) selected = rt_sim_open;
+    if (op->op == SCHED_CLOSE && sim_threads(e->function)) selected = rt_sim_close;
+    if (op->op == TASK_AWAIT && sim_threads(e->function)) selected = rt_sim_await;
+    if (op->op == STACK_ARGS && op->contract) selected = rt_stack_rows;
+    if (op->op == PARSE_INT && op->b) selected = rt_unit_parse;
+    if (op->op == SET && (op->imm & STREAM_STORE)) selected = rt_stream;
+    if (!selected) fatal("no native lowering");
+    if (op->op == STRING_OP || op->op == REDUCE || op->op == COUNT || op->op == TABLE_GET || row_operation(op))
+        status = op->reasons != 0;
+    if (status) location(e, op->token);
+    unsigned depth = path_indices(op);
+    bool output = op->op == POP || op->op == REMOVE;
+    if (depth) {
+        runtime_context(e, op);
+        address(e, 6, output ? op->a : op->dst);
+        address(e, 2, op->c);
+        load_constant(e, CX, op->imm >> 32);
+        load_constant(e, 8, instruction_type(op->imm) + depth * LIST_LEVEL);
+        invoke_helper(e, op, rt_list_path);
+        encode(e, 0x48, 0x85, 0xc0);
+        branch(e, 0x84, op->target);
+    }
+    runtime_context(e, op);
+    if (depth && !output) encode(e, 0x48, 0x89, 0xc6);
+    else if (op->op == CATCH && !op->dst) encode(e, 0x31, 0xf6);
+    else address(e, 6, op->dst);
+    if (op->op == TEXT || op->op == TEXT16)
+        literal_units(e, 2, op->text, op->imm, op->op == TEXT16 ? 2 : 1);
+    else if (op->op == ROW_NEW) row_literal(e, op);
+    else if (op->op == ARRAY_STORAGE && op->contract) {
+        row_literal(e, op);
+        encode(e, 0x49, 0x89, 0xd1);
+        address(e, 2, op->a);
+    }
+    else if (op->op == STACK_ARGS && op->contract) {
+        row_literal(e, op);
+        frame_access(e, 0x89, DX, op->scratch);
+        address(e, 2, op->a);
+    } else if (depth && output) encode(e, 0x48, 0x89, 0xc2);
+    else address(e, 2, op->a);
+    if (op->op == TEXT_FORMAT) {
+        literal_address(e, 9, op->text, op->imm & TEXT_PARTS);
+        frame_access(e, 0x8d, CX, op->scratch);
+    } else if (op->op == ARRAY_STORAGE && (op->imm & PACK_OWNED)) load_constant(e, CX, 0);
+    else if (op->op == STACK_ARGS || op->op == ARRAY_STORAGE) frame_access(e, 0x8d, CX, op->scratch);
+    else address(e, 1, op->b);
+    if (op->op == SCHED_OPEN && selected == rt_sim_open) {
+        load_constant(e, 8, op->trial->ordinal);
+        load_constant(e, 9, op->trial->slot);
+    } else if (op->op == ARRAY_STORAGE) {
+        load_constant(e, 8, op->imm);
+        if (!op->contract) load_constant(e, 9, 0);
+    } else if (op->op == STACK_ARGS) {
+        load_constant(e, 8, op->imm);
+        load_constant(e, 9, op->spreads);
+    } else load_constant(e, 8, op->op == OPEN_VIEW ? (unsigned)value_slots(op->imm) : (uint32_t)op->imm);
+    if (op->op == STRING_OP || op->op == INTRINSIC || op->op == POWER_MOD || op->op == UNIT_SCALE)
+        address(e, 9, op->c);
+    if (op->op == TABLE_NEW) load_constant(e, 9, (uint32_t)(op->imm >> 32));
+    if (probes_table(op->op)) {
+        unsigned width = table_group(e->cpu, e->profile, op->inactive || op->narrow, capped_vector(op->encoding));
+        unsigned probe = width == 64 ? rt_probe64 : width == 32 ? rt_probe32 : width == 16 ? rt_probe16 : rt_probe8;
+        if (width == 64) e->features |= ISA_AVX512F | ISA_AVX512BW;
+        else if (width == 32) e->features |= ISA_AVX2;
+        encode(e, 0x4c, 0x8d, 0x0d);
+        Patch *pointer = patch(e);
+        pointer->helper = true;
+        pointer->data = probe;
+    }
+    invoke_helper(e, op, selected);
+    if (status) check(e, op->target);
+    unsigned length = e->function->storage[op->dst].length_reg;
+    if (length) frame_access(e, 0x8b, length, displacement(e, op->dst) + 16);
+}
+
+static bool last_copy(Encoder *e, Instruction *op) {
+    Instruction *drop = op->next;
+    return op->op == COPY && !op->native && drop && drop->op == DROP &&
+           op->a && op->a == drop->dst && op->a != op->dst && owned_type(op->imm) &&
+           e->frame_mode == FULL_FRAME && !e->reporting && op->profile == drop->profile &&
+           !op->target && !drop->target && !op->reasons && !drop->reasons &&
+           !op->inactive && !drop->inactive && !op->pins && !drop->pins;
+}
+
+static Instruction *operation(Encoder *e, Instruction *op) {
+    if (!e->coverage) {
+        bool transfer = last_copy(e, op);
+        emit_operation(e, op, transfer);
+        return transfer ? op->next : op;
+    }
+    Instruction *active = cover_before(e, op);
+    emit_operation(e, active, false);
+    cover_after(e, op);
+    return op;
+}
+
+static void cold_paths(Encoder *e) {
+    for (Cold *c = e->cold; c; c = c->next) {
+        Instruction *op = c->op;
+        e->encoding = op->encoding;
+        mark(e, &c->start);
+        if (c->upper_dirty) zero_upper(e, op, "on slow path");
+        if (c->reason) signal_failure(e, op, c->reason);
+        else {
+            location(e, op->token);
+            address(e, SI, op->dst);
+            load_scalar(e, DX, op->a);
+            if (op->op == SET || op->op == ROW_SET) {
+                load_scalar(e, CX, op->b);
+                runtime_context(e, op);
+                load_constant(e, 8, (unsigned)op->imm);
+                invoke_helper(e, op, op->op == ROW_SET ? rt_rows_set_bits :
+                                     op->imm & STREAM_STORE ? rt_stream_bits : rt_set_bits);
+            } else {
+                runtime_context(e, op);
+                load_constant(e, CX, (unsigned)op->imm);
+                invoke_helper(e, op, rt_push_bits);
+            }
+            check(e, op->target);
+            branch(e, 0, &c->resume);
+        }
+    }
+    e->cold = NULL;
+}
+
+static void clear_upper(Encoder *e, Instruction *op) {
+    if (e->upper_dirty && op->next && op->next->profile != op->profile) {
+        e->features |= ISA_AVX;
+        zero_upper(e, op, "at target boundary");
+    }
+}
+
+static Instruction *profile_operations(Encoder *e, Instruction *op) {
+    unsigned original = e->cpu, required = e->features;
+    uint8_t profile = op->profile;
+    bool guarded = profile & PROFILE_GUARDED;
+    e->profile = !guarded && original == 1 ? PROFILE_DEFAULT : profile;
+    e->cpu = profile_level(e->profile);
+    e->features = 0;
+    do {
+        op = operation(e, op);
+        if (!op->next || op->next->profile != profile) break;
+        op = op->next;
+    } while (true);
+    clear_upper(e, op);
+    if (e->features & ~profile_features(e->profile))
+        error(op->token, "instruction unavailable in CPU variant %s", profile_text(op->profile));
+    if (!guarded) required |= e->features;
+    e->features = required;
+    e->cpu = original;
+    e->profile = 0;
+    return op;
+}
+
+static void operations(Encoder *e, Instance *i) {
+    for (Instruction *op = cover_order(i, e->coverage); op; op = op->next) {
+        if (op->profile) op = profile_operations(e, op);
+        else {
+            op = operation(e, op);
+            clear_upper(e, op);
+        }
+    }
+}
+
+void upper_report(Program *program, Instance *instance) {
+    Instance *i = native_body(instance);
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (!vector_op(op) || vector_bytes(op->imm & 255) < 32) continue;
+        Encoder e = {.cpu = program->library ? 1 : program->cpu, .function = i,
+                     .frame_base = uses_pin(i, PIN_BX) ? SP : BX, .reporting = true};
+        e.frame_mode = native_frame(i);
+        if (e.frame_mode >= BORROWED_ARGUMENTS) e.frame_base = SP;
+        operations(&e, i);
+        for (Cold *c = e.cold; c; c = c->next)
+            if (c->upper_dirty) zero_upper(&e, c->op, "on slow path");
+        return;
+    }
+}
+
+static void function(Encoder *e, Instance *i) {
+    e->function = i;
+    e->encoding = i->function->optimize_size ? ENCODE_SHORT : 0;
+    e->frame_mode = e->coverage ? FULL_FRAME : native_frame(i);
+    bool leaf = e->frame_mode != FULL_FRAME;
+    bool borrow = e->frame_mode >= BORROWED_ARGUMENTS;
+    e->frame_base = borrow || uses_pin(i, PIN_BX) ? SP : BX;
+    unsigned frame = e->frame_mode == BORROWED_ARGUMENTS ? 0 : i->frame_bytes;
+    unsigned budget = frame_size(i);
+    Function *f = i->function;
+    Limits limits = {
+        .heap = f->heap ? f->heap_limit : UINT32_MAX,
+        .stack = f->stack ? f->stack_limit : MAX_STACK,
+        .depth = f->recursion ? f->depth_limit : UINT32_MAX,
+        .depth_reason = f->reason_mask & (1u << E_DEEP) ? E_DEEP : P_DEPTH
+    };
+    if (budget > MAX_STACK) error(f->name, "frame exceeds native stack budget");
+    Label *done = leaf ? NULL : allocate(sizeof(Label));
+    e->leave = allocate(sizeof(Label));
+    if (leaf) leaf_guard(e, budget);
+    if (i->tail_slots) {
+        size_t first = e->code.size;
+        encode(e, 0x41, 0xb8);
+        word(e, i->tail_slots);
+        encode(e, 0x48, 0x8d, 0x0d, 5, 0, 0, 0, 0xe9);
+        runtime_reference(e, rt_tail_begin);
+        if (e->code.size - first != TAIL_PREFIX) fatal("invalid tail entry offset");
+    }
+    encode(e, 0x53, 0x41, 0x54, 0x41, 0x55);
+    if (i->saved >= 1) byte(e, 0x55);
+    if (i->saved >= 2) encode(e, 0x41, 0x56);
+    if (i->saved >= 3) encode(e, 0x41, 0x57);
+    unsigned header = e->frame_mode == BORROWED_ARGUMENTS ? 0 : frame_header(i, leaf);
+    encode(e, 0x49, 0x89, 0xfc, 0x49, 0x89, 0xf5);
+    if (i->arguments) encode(e, 0x48, 0x89, 0xd3);
+    if (!leaf) {
+        load_constant(e, SI, budget);
+        adjust_frame(e, header, true);
+        if (i->tail_slots) encode(e, 0x48, 0x89, 0x4c, 0x24, FRAME_HEADER);
+        encode(e, 0x48, 0x89, 0xe2);
+        if (f->heap || f->stack || f->recursion) {
+            encode(e, 0x48, 0x8d, 0x0d);
+            patch(e)->data = e->data.size;
+            append(&e->data, &limits, sizeof(limits));
+            helper(e, rt_reserve);
+        } else helper(e, rt_reserve_default);
+        check(e, done);
+    }
+    adjust_frame(e, leaf ? frame + header : frame, true);
+    if (!borrow && i->arguments) encode(e, 0x48, 0x89, 0xde);
+    if (frame && e->frame_base == BX) encode(e, 0x48, 0x89, 0xe3);
+    _Static_assert(SLOT_SIZE == 32, "two 16-byte stores per frame slot");
+    if (leaf) {
+        if (!borrow && i->arguments) {
+            frame_access(e, 0x8d, DI, SLOT_SIZE);
+            load_constant(e, CX, i->arguments * (SLOT_SIZE / 8));
+            encode(e, 0xf3, 0x48, 0xa5);
+        }
+    } else if (!i->arguments && i->full_slots == 1 && !f->optimize_size) {
+        encode(e, 0x0f, 0x57, 0xc0, 0x0f, 0x11);
+        frame_bytes(e, 0, 0);
+        encode(e, 0x0f, 0x11);
+        frame_bytes(e, 0, 16);
+    } else {
+        encode(e, 0x48, 0x89, 0xe7);
+        if (i->arguments) {
+            load_constant(e, DX, i->arguments);
+            load_constant(e, CX, i->full_slots);
+            if (i->tail_slots) {
+                frame_access(e, 0x8b, 8, i->frame_bytes + FRAME_HEADER);
+                helper(e, rt_tail_enter);
+            } else helper(e, i->receiver_result ? rt_take_arguments : rt_enter);
+        } else {
+            load_constant(e, AX, 0);
+            load_constant(e, CX, i->full_slots * (SLOT_SIZE / 8));
+            encode(e, 0xf3, 0x48, 0xab);
+        }
+    }
+    if (i->arrays) {
+        for (Instruction *op = i->first; op; op = op->next) {
+            if (op->op != ARRAY_STORAGE || (op->imm & PACK_OWNED)) continue;
+            frame_access(e, 0xc7, 0, op->scratch + ALLOCATION_ALIGNMENT - ALLOCATION_HEADER);
+            word(e, 0);
+        }
+    }
+    if (uses_pin(i, PIN_STATE)) frame_access(e, 0x89, 12, frame - 16);
+    if (uses_pin(i, PIN_RESULT)) frame_access(e, 0x89, 13, frame - 8);
+    for (int j = 1; j <= i->arguments; ++j) {
+        unsigned reg = i->storage[j].reg;
+        if (!reg) continue;
+        frame_access(e, 0x8b, reg, displacement(e, j));
+    }
+    if (e->coverage) cover_entry(e);
+    operations(e, i);
+    mark(e, e->leave);
+    if (leaf) state_operand(e, 0x8b, AX, 0);
+    else {
+        context(e);
+        encode(e, 0x48, 0x89, e->frame_base == SP ? 0xe6 : 0xde);
+        e->encoding = f->optimize_size ? ENCODE_SHORT : 0;
+        load_constant(e, DX, i->full_slots);
+        helper(e, e->cleanup ? rt_leave : rt_leave_plain);
+    }
+    adjust_frame(e, leaf ? frame + header : frame, false);
+    if (!leaf) {
+        mark(e, done);
+        adjust_frame(e, header, false);
+    }
+    restore_registers(e, i);
+    byte(e, 0xc3);
+    cold_paths(e);
+    if (e->leaf_failure) {
+        mark(e, e->leaf_failure);
+        context(e);
+        adjust_frame(e, frame + header, false);
+        restore_registers(e, i);
+        byte(e, 0xe9);
+        runtime_reference(e, rt_fail);
+    }
+    if (e->coverage) cover_exits(e);
+}
+
+enum { PATCH_DATA, PATCH_HELPER, PATCH_CALL };
+
+static bool restore_fragment(Encoder *part, Instance *i) {
+    if (!i->reuse || !i->reuse->code.size) return false;
+    Reader r = reader(i->reuse->code);
+    if (read_number(&r, 3) != (unsigned)(part->scalar | (part->tagged << 1))) return false;
+    unsigned alignment = (unsigned)read_number(&r, 64);
+    if (alignment && alignment != 16 && alignment != 32 && alignment != 64) return false;
+    Buffer code = read_blob(&r);
+    Buffer data = read_blob(&r);
+    unsigned features = (unsigned)read_number(&r, ISA_ALL);
+    if (r.invalid || !code.size || (r.left && code.size < 4) || (features & ~ISA_ALL) ||
+        (features & ~profile_features(part->cpu))) return false;
+    Instruction *order = native_order(native_body(i));
+    size_t count = 0;
+    for (Instruction *op = order; op; op = op->next) if (op->callee || op->op == ACQUIRE) ++count;
+    Instruction **calls = count ? allocate(count * sizeof(*calls)) : NULL;
+    size_t next = 0;
+    for (Instruction *op = order; op; op = op->next) {
+        if ((op->op == ACQUIRE && op->resource->cleanup) || (op->callee && op->op != THREAD_JOIN && op->op != TASK_AWAIT))
+            calls[next++] = op;
+    }
+    Patch *head = NULL, **tail = &head;
+    while (r.left && !r.invalid) {
+        Patch *p = allocate(sizeof(Patch));
+        p->offset = read_number(&r, code.size - 4);
+        unsigned kind = (unsigned)read_number(&r, PATCH_CALL);
+        if (kind == PATCH_CALL) {
+            if (!next) return false;
+            Instruction *op = calls[--next];
+            p->instance = op->op == ACQUIRE ? op->resource->cleanup : op->callee;
+            if (!part->scalar && op->tail == TAIL_CALL && p->instance->tail_slots) p->data = TAIL_PREFIX;
+        } else if (kind == PATCH_HELPER) {
+            p->helper = true;
+            p->data = read_number(&r, RT_COUNT - 1);
+            const RuntimeImage *image = runtime_image(part);
+            if (!p->data || !image->helpers[p->data] ||
+                (part->cpu >= 3 && image->avx2[p->data] && !(features & ISA_AVX2))) return false;
+        } else {
+            if (!data.size) return false;
+            p->data = read_number(&r, data.size - 1);
+        }
+        *tail = p;
+        tail = &p->next;
+    }
+    if (!finished(&r) || next) return false;
+    part->code = code;
+    part->data = data;
+    part->features = features;
+    part->alignment = alignment;
+    part->patches = head;
+    i->reused_code = true;
+    return true;
+}
+
+static void save_fragment(Encoder *part, Instance *i) {
+    if (!i->reuse || part->tables || part->data.size + part->code.size > (16u << 20)) return;
+    Buffer b = {0};
+    put_number(&b, part->scalar | (part->tagged << 1));
+    put_number(&b, part->alignment);
+    put_blob(&b, part->code.data, part->code.size);
+    put_blob(&b, part->data.data, part->data.size);
+    put_number(&b, part->features);
+    for (Patch *p = part->patches; p; p = p->next) {
+        if (p->label || p->short_jump || p->global) return;
+        put_number(&b, p->offset);
+        put_number(&b, p->instance ? PATCH_CALL : p->helper ? PATCH_HELPER : PATCH_DATA);
+        if (!p->instance) put_number(&b, p->data);
+    }
+    i->reuse->code = b;
+}
+
+static void encode_instance(Program *p, Instance *i) {
+    if (!i->retained) return;
+    uint64_t started = p->timings ? nanos() : 0;
+    Encoder *part = allocate(sizeof(Encoder));
+    i->fragment = part;
+    part->cpu = p->library ? 1 : p->cpu;
+    part->scalar = p->scalar_image || (p->exports && p->exports[i->ordinal].scalar);
+    part->tagged = part->scalar && i->exported && export_outcomes(i->function);
+    if (p->coverage) part->coverage = cover_plan(p->coverage, i);
+    part->threaded = p->threaded;
+    part->numa = p->numa;
+    part->auto_text = !p->explicit_target && part->cpu >= 3;
+    Instance *body = native_body(i);
+    if (part->auto_text) {
+        for (Instruction *op = body->first; op; op = op->next) {
+            if (op->inactive || op->profile || op->narrow || !text_kernel(op)) continue;
+            i->reads_cpu |= DETECT_DISPATCH;
+            break;
+        }
+    }
+    if (!part->coverage && !i->function->trial && !sim_threads(i) && restore_fragment(part, i)) {
+        if (started) i->encoding_ns = nanos() - started;
+        return;
+    }
+    if (i->thread_entry) {
+        bool simulated = sim_threads(i) != 0;
+        thread_slot(part, simulated ? rt_sim_start : rt_thread_start, THREAD_SPAWN_OFFSET);
+        thread_slot(part, simulated ? rt_sim_join : rt_thread_join, THREAD_JOIN_OFFSET);
+    }
+    if (part->scalar) scalar_function(part, body);
+    else function(part, body);
+    JumpTable *tables = part->jumps;
+    resolve_branches(part);
+    if (p->listing && tables) check_jump_tables(part, tables);
+    if (!part->coverage && !i->function->trial && !sim_threads(i)) save_fragment(part, i);
+    if (started) i->encoding_ns = nanos() - started;
+}
+
+static void join(Encoder *e, Instance *i) {
+    Encoder *part = i->fragment;
+    if (part->alignment) padding(&e->code, part->alignment);
+    else if (!i->function->optimize_size && !i->function->section) padding(&e->code, 16);
+    if (part->data.size) padding(&e->data, 8);
+    i->address = e->code.size;
+    e->footprint->instructions += part->code.size;
+    for (Patch *fix = part->patches; fix; fix = fix->next) {
+        Patch *out = allocate(sizeof(Patch));
+        *out = *fix;
+        out->offset += e->code.size;
+        if (!out->helper && !out->instance && !out->global) out->data += e->data.size;
+        out->next = e->patches;
+        e->patches = out;
+    }
+    for (Table *table = part->tables; table; table = table->next) {
+        Table *out = allocate(sizeof(Table));
+        *out = *table;
+        out->offset += e->data.size;
+        out->next = e->tables;
+        e->tables = out;
+    }
+    append(&e->code, part->code.data, part->code.size);
+    append(&e->data, part->data.data, part->data.size);
+}
+
+static uint64_t mix(uint64_t hash, uint64_t word_value) {
+    return (hash ^ word_value) * UINT64_C(0x9e3779b185ebca87);
+}
+
+static uint64_t contents(uint64_t hash, Buffer b) {
+    size_t n = 0;
+    while (n + sizeof(uint64_t) <= b.size) {
+        uint64_t word_value;
+        memcpy(&word_value, b.data + n, sizeof(word_value));
+        hash = mix(hash, word_value);
+        n += sizeof(word_value);
+    }
+    while (n < b.size) hash = mix(hash, b.data[n++]);
+    return mix(hash, b.size);
+}
+
+static uint64_t fragment_hash(Encoder *part) {
+    uint64_t h = contents(contents(part->features, part->code), part->data);
+    for (Patch *p = part->patches; p; p = p->next) {
+        h = mix(h, p->offset);
+        h = mix(h, p->instance ? (uintptr_t)p->instance : p->data * 4 + 2 * p->global + p->helper);
+    }
+    return h ^ (h >> 32);
+}
+
+static bool identical(Encoder *a, Encoder *b) {
+    if (a->features != b->features || a->alignment != b->alignment ||
+        a->code.size != b->code.size || a->data.size != b->data.size ||
+        memcmp(a->code.data, b->code.data, a->code.size) ||
+        (a->data.size && memcmp(a->data.data, b->data.data, a->data.size))) return false;
+    Patch *x = a->patches, *y = b->patches;
+    while (x && y) {
+        if (x->offset != y->offset || x->instance != y->instance ||
+            x->helper != y->helper || x->global != y->global || x->data != y->data) return false;
+        x = x->next;
+        y = y->next;
+    }
+    return !x && !y;
+}
+
+static Function *placement_key(Function *f) {
+    return f->placement || f->section ? f : NULL;
+}
+
+static Instance *equivalent(Instance **entries, size_t mask, Instance *i) {
+    Encoder *part = i->fragment;
+    if (part->tables || i->recursive || i->function->recursion) return NULL;
+    Function *key = placement_key(i->function);
+    uint64_t hash = fragment_hash(part);
+    size_t at = (key ? mix(hash, key->ordinal) : hash) & mask;
+    while (entries[at]) {
+        Instance *prior = entries[at];
+        if (key == placement_key(prior->function) && identical(prior->fragment, part)) return prior;
+        at = (at + 1) & mask;
+    }
+    entries[at] = i;
+    return NULL;
+}
+
+static void resolve_targets(Encoder *e, Program *p) {
+    if (!p->cpu_tables) return;
+    size_t start = e->code.size;
+    e->resolve_cpu = allocate(sizeof(Label));
+    mark(e, e->resolve_cpu);
+    for (Dispatch *d = p->cpu_dispatches; d; d = d->next) {
+        if (d->index == UINT32_MAX) continue;
+        if (d->index > INT32_MAX / 8) fatal("too many CPU dispatch tables");
+        encode(e, 0x48, 0x8d, 0x05);
+        patch(e)->instance = d->targets[d->count - 1];
+        for (size_t j = d->count - 1; j--;) {
+            encode(e, 0x48, 0x8d, 0x0d);
+            patch(e)->instance = d->targets[j];
+            encode(e, 0xf7, 0xc6);
+            word(e, profile_filter(d->targets[j]->profile));
+            encode(e, 0x48, 0x0f, 0x45, 0xc1);
+        }
+        if (p->library) {
+            encode(e, 0x48, 0x89, 0xc1, 0x31, 0xc0, 0xf0, 0x48, 0x0f, 0xb1, 0x8f);
+        } else encode(e, 0x48, 0x89, 0x87);
+        word(e, d->index * 8);
+    }
+    byte(e, 0xc3);
+    for (Instance *i = p->instances; i; i = i->next) {
+        Dispatch *d = i->entry_dispatch;
+        if (!d || !i->reachable) continue;
+        d->adapter = allocate(sizeof(Label));
+        mark(e, d->adapter);
+        encode(e, 0x48, 0x8b, 0x47, TARGETS_OFFSET, 0xff, 0xa0);
+        word(e, d->index * 8);
+    }
+    e->footprint->instructions += e->code.size - start;
+    list_region(p, start, e->code.size, "_resolve_cpu");
+}
+
+static Token *function_site(Function *f) {
+    return f->implicit && f->body && f->body->a ? f->body->a->token : f->name;
+}
+
+static void link_instance(Program *p, Encoder *e, Instance **entries, size_t mask, Instance *i) {
+    if (!i->retained) return;
+    if (i->reachable) {
+        e->features |= i->fragment->features;
+        e->reads_cpu |= i->reads_cpu;
+    }
+    if (i->reused_code) ++p->encoded_hits;
+    i->folded = equivalent(entries, mask, i);
+    if (i->folded) {
+        i->address = i->folded->address;
+        p->footprint.merged += i->fragment->code.size + i->fragment->data.size;
+    } else {
+        join(e, i);
+        if (p->listing) {
+            Token *site = function_site(i->function);
+            const char *name = i->function->name->text;
+            list_function(p, i->address, e->code.size, name, site);
+            list_data(p, e->data.size - i->fragment->data.size, e->data.size, name, site);
+        }
+    }
+}
+
+static Encoder emit_program(Program *p) {
+    parallel(p, encode_instance);
+    Encoder e = {.dispatches = p->dispatches, .cpu = p->library ? 1 : p->cpu, .footprint = &p->footprint,
+                 .threaded = p->threaded, .numa = p->numa, .global_bytes = p->global_bytes};
+    char *profile = p->scalar_image ? format("qs unverified x86-64-v%u", p->cpu) :
+                    format("Quicksand 0.1 linux-amd64 development unverified panic=result x86-64-v%u", p->cpu);
+    append(&e.data, profile, strlen(profile) + 1);
+    list_data(p, 0, e.data.size, "profile", NULL);
+    if (!p->library) {
+        unsigned char reserved[sizeof(Elf64_Ehdr) + 4 * sizeof(Elf64_Phdr)] = {0};
+        p->footprint.headers = sizeof(reserved) - (p->scalar_image + !p->global_bytes) * sizeof(Elf64_Phdr);
+        append(&e.code, reserved, p->footprint.headers);
+    }
+    size_t capacity = 16;
+    while (capacity < (size_t)p->instance_count * 2) capacity *= 2;
+    Instance **entries = allocate(capacity * sizeof(*entries));
+    Instance **order = link_order(p);
+    size_t index = 0;
+    for (CodeSection *s = p->sections ? p->sections->first : NULL; s; s = s->next) {
+        padding(&e.code, s->alignment);
+        s->offset = e.code.size;
+        while (index < s->limit) link_instance(p, &e, entries, capacity - 1, order[index++]);
+        s->size = e.code.size - s->offset;
+    }
+    while (index < (size_t)p->instance_count) link_instance(p, &e, entries, capacity - 1, order[index++]);
+    resolve_targets(&e, p);
+    return e;
+}
+
+static unsigned launch_profile(Program *p) {
+    _Static_assert(MAX_STACK % STACK_GRANULE == 0 && (START_CPU_MASK | START_READER) < STACK_GRANULE,
+                   "startup flags fit in stack alignment bits");
+    size_t peak = 0;
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (!i->reachable || (i != p->main && !i->function->test && !i->external_variant)) continue;
+        if (!i->stack_bound || i->stack_bound >= MAX_STACK) {
+            peak = MAX_STACK;
+            break;
+        }
+        if (i->stack_bound > peak) peak = i->stack_bound;
+    }
+    unsigned size = ((unsigned)peak + STACK_GRANULE - 1u) & ~(STACK_GRANULE - 1u);
+    return size | p->cpu | (p->reads_input ? START_READER : 0);
+}
+
+static unsigned launch_helper(Encoder *e) {
+    if (e->reads_cpu & DETECT_TOPOLOGY) return rt_machine_launch;
+    if (e->reads_cpu & DETECT_PROCESSOR) return rt_processor_launch;
+    return e->reads_cpu & DETECT_DISPATCH ? rt_dispatch_launch : rt_launch;
+}
+
+static unsigned trial_helper(Encoder *e) {
+    if (e->reads_cpu & DETECT_TOPOLOGY) return rt_trial_machine;
+    if (e->reads_cpu & DETECT_PROCESSOR) return rt_trial_processor;
+    return e->reads_cpu & DETECT_DISPATCH ? rt_trial_dispatch : rt_trial_launch;
+}
+
+static void entry_reference(Encoder *e, Instance *i) {
+    if (i->entry_dispatch) patch(e)->label = i->entry_dispatch->adapter;
+    else patch(e)->instance = i;
+}
+
+static void entry_address(Encoder *e, Instance *i) {
+    encode(e, 0x48, 0x8d, 0x3d);
+    entry_reference(e, i);
+}
+
+static void trial_entry(Encoder *e, Instance *i, Label *reset) {
+    Label *entry = allocate(sizeof(Label)), *start = allocate(sizeof(Label));
+    branch(e, 0, start);
+    mark(e, entry);
+    encode(e, 0x57, 0xe8);
+    patch(e)->label = reset;
+    encode(e, 0x5f, 0xe9);
+    entry_reference(e, i);
+    mark(e, start);
+    encode(e, 0x48, 0x8d, 0x3d);
+    patch(e)->label = entry;
+}
+
+static void launch(Encoder *e, Instance *i, Program *p, Label *reset) {
+    Function *f = i->function;
+    if (reset) trial_entry(e, i, reset);
+    else {
+        initialize_atomics(e, p);
+        entry_address(e, i);
+    }
+    bool controlled = p->trials && f->test;
+    if (controlled) {
+        TrialHeader header = trial_header(p, i);
+        literal_address(e, 6, (const char *)&header, sizeof(header));
+    } else if (f->all_variants) {
+        char *name = format("%s [%s]", f->name->text, profile_text(i->profile));
+        literal_address(e, 6, name, strlen(name));
+    } else if (f->test) literal_address(e, 6, f->name->text, f->name->length);
+    else encode(e, 0x31, 0xf6);
+    byte(e, 0xba);
+    word(e, f->all_variants ? profile_filter(i->profile) : !f->implicit && i->result == I32);
+    encode(e, 0x4c, 0x89, 0xf1, 0x49, 0x89, 0xe0);
+    if (e->resolve_cpu) {
+        encode(e, 0x4c, 0x8d, 0x0d);
+        patch(e)->label = e->resolve_cpu;
+    } else if (e->reads_cpu) encode(e, 0x45, 0x31, 0xc9);
+    helper(e, controlled ? trial_helper(e) : launch_helper(e));
+    encode(e, 0x09, 0xc3);
+    if (!controlled && cover_detailed(p)) {
+        cover_record(e, p, i);
+        helper(e, rt_cover_record);
+        encode(e, 0x09, 0xc3);
+    }
+}
+
+static void headers(Encoder *e, size_t entry, size_t data_offset) {
+    size_t data_address = data_offset + e->data_gap;
+    Elf64_Ehdr header = {
+        .e_ident = {ELFMAG0, ELFMAG1, ELFMAG2, ELFMAG3, ELFCLASS64, ELFDATA2LSB, EV_CURRENT},
+        .e_type = ET_DYN, .e_machine = EM_X86_64, .e_version = EV_CURRENT, .e_entry = entry,
+        .e_phoff = sizeof(Elf64_Ehdr), .e_ehsize = sizeof(Elf64_Ehdr),
+        .e_phentsize = sizeof(Elf64_Phdr), .e_phnum = data_offset ? 2 : 1
+    };
+    Elf64_Phdr segments[4] = {
+        {.p_type = PT_LOAD, .p_flags = PF_R | PF_X, .p_filesz = data_offset,
+         .p_memsz = data_offset, .p_align = PAGE},
+        {.p_type = PT_LOAD, .p_flags = PF_R, .p_offset = data_offset, .p_vaddr = data_address,
+         .p_paddr = data_address, .p_filesz = e->data.size, .p_memsz = e->data.size, .p_align = PAGE}
+    };
+    if (!data_offset) segments[0].p_filesz = segments[0].p_memsz = e->code.size;
+    if (e->global_bytes) {
+        size_t address = global_address(e);
+        segments[header.e_phnum++] = (Elf64_Phdr){
+            .p_type = PT_LOAD, .p_flags = PF_R | PF_W, .p_offset = address, .p_vaddr = address,
+            .p_paddr = address, .p_memsz = e->global_bytes, .p_align = PAGE
+        };
+    }
+    segments[header.e_phnum++] = (Elf64_Phdr){.p_type = PT_GNU_STACK, .p_flags = PF_R | PF_W, .p_align = 16};
+    memcpy(e->code.data, &header, sizeof(header));
+    memcpy(e->code.data + sizeof(header), segments, header.e_phnum * sizeof(Elf64_Phdr));
+}
+
+static void small_jump(Encoder *e, unsigned opcode, Label *target) {
+    byte(e, (unsigned char)opcode);
+    Patch *p = allocate(sizeof(Patch));
+    p->offset = e->code.size;
+    p->label = target;
+    p->short_jump = true;
+    p->next = e->patches;
+    e->patches = p;
+    byte(e, 0);
+}
+
+static void buffer_address(Encoder *e, const void *text, size_t length) {
+    encode(e, 0x48, 0x8d, 0x35);
+    patch(e)->data = e->data.size;
+    append(&e->data, text, length);
+    if (length < 128) encode(e, 0x6a, length, 0x5a);
+    else {
+        byte(e, 0xba);
+        word(e, (uint32_t)length);
+    }
+}
+
+void scalar_failure(Encoder *e, Token *site, Reason reason) {
+    char *message = reason == R_ABSENT ? format("none at line %u\n", site->line) :
+                    format("%s at line %u: %s\n", reason < P_COUNT ? "panic" : "err",
+                           site->line, reason_name(reason));
+    buffer_address(e, message, strlen(message));
+    helper(e, rt_terminate);
+}
+
+void scalar_print(Encoder *e, Instruction *op, Instruction *literal, Label *failure) {
+    if (literal) {
+        encode(e, 0x6a, 1, 0x5f);
+        buffer_address(e, literal->text, literal->imm);
+        helper(e, rt_output_zf);
+        branch(e, 0x85, failure);
+        return;
+    }
+    load_scalar(e, DI, op->a);
+    Type type = unqualified(op->imm);
+    if (type == BOOL) helper(e, rt_print_bool);
+    else {
+        bool flag = floating(type) ? type == F32 : !unsigned_type(type);
+        if (flag) encode(e, 0x6a, 1, 0x5e);
+        else encode(e, 0x31, 0xf6);
+        helper(e, floating(type) ? rt_print_real : rt_print_integer);
+    }
+    encode(e, 0x85, 0xc0);
+    branch(e, 0x88, failure);
+}
+
+static void guard_cpu(Encoder *e, Label *report) {
+    bool avx = e->features & (ISA_WIDE | ISA_FMA);
+    bool zmm = e->features & (ISA_AVX512F | ISA_AVX512BW | ISA_AVX512VL);
+    unsigned basic = (e->features & ISA_POPCNT ? 1u << 23 : 0) |
+                     (e->features & ISA_FMA ? 1u << 12 : 0) |
+                     (avx ? 7u << 26 : 0);
+    unsigned extended = (e->features & ISA_AVX512VL ? 1u << 31 : 0) |
+                        (e->features & ISA_AVX512BW ? 1u << 30 : 0) |
+                        (e->features & ISA_BMI2 ? 1u << 8 : 0) |
+                        (zmm ? 1u << 16 : 0) | (e->features & ISA_AVX2 ? 1u << 5 : 0) |
+                        (e->features & ISA_TZCNT ? 1u << 3 : 0);
+    Label *missing = allocate(sizeof(Label)), *ready = allocate(sizeof(Label));
+    if (basic) {
+        encode(e, 0x6a, 1, 0x58, 0x0f, 0xa2, 0xf7, 0xd1, 0xf7, 0xc1);
+        word(e, basic);
+        small_jump(e, 0x75, missing);
+    }
+    if (avx) {
+        encode(e, 0x31, 0xc9, 0x0f, 0x01, 0xd0, 0xf7, 0xd0, 0xa8, zmm ? 0xe6 : 6);
+        small_jump(e, 0x75, missing);
+    }
+    if (extended) {
+        encode(e, 0x31, 0xc0, 0x0f, 0xa2, 0x83, 0xf8, 7);
+        small_jump(e, 0x72, missing);
+        encode(e, 0x31, 0xc9, 0x6a, 7, 0x58, 0x0f, 0xa2, 0xf7, 0xd3);
+        if (extended > 255) {
+            encode(e, 0xf7, 0xc3);
+            word(e, extended);
+        } else encode(e, 0xf6, 0xc3, extended);
+        small_jump(e, 0x75, missing);
+    }
+    if (e->features & ISA_LZCNT) {
+        byte(e, 0xb8);
+        word(e, 0x80000000);
+        encode(e, 0x0f, 0xa2, 0x3d);
+        word(e, 0x80000001);
+        small_jump(e, 0x72, missing);
+        byte(e, 0xb8);
+        word(e, 0x80000001);
+        encode(e, 0x0f, 0xa2, 0xf6, 0xc1, 0x20);
+        small_jump(e, 0x74, missing);
+    }
+    small_jump(e, 0xeb, ready);
+    mark(e, missing);
+    char *message = format("qs: UnsupportedCpu (x86-64-v%u, unverified)\n", e->cpu);
+    buffer_address(e, message, strlen(message));
+    small_jump(e, 0xeb, report);
+    mark(e, ready);
+}
+
+static Label *startup(Encoder *e, bool output, Label *exit) {
+    if (!output && !e->features) return NULL;
+    Label *report = allocate(sizeof(Label)), *ready = allocate(sizeof(Label));
+    if (e->features) guard_cpu(e, report);
+    if (output) {
+        encode(e, 0x31, 0xd2, 0x52, 0x52, 0x52, 0x6a, 1, 0x48, 0x89, 0xe6);
+        encode(e, 0x6a, 13, 0x58, 0x89, 0xc7, 0x6a, 8, 0x41, 0x5a, 0x0f, 0x05);
+        encode(e, 0x85, 0xc0);
+        small_jump(e, 0x74, ready);
+        char *failed = exit ? format("qs unverified x86-64-v%u: output setup failed\n", e->cpu)
+                            : "qs: cannot initialize output handling\n";
+        buffer_address(e, failed, strlen(failed));
+    } else small_jump(e, 0xeb, ready);
+    mark(e, report);
+    encode(e, 0x6a, 2, 0x5f);
+    helper(e, rt_output_zf);
+    encode(e, 0xff, 0xcf);
+    if (exit) mark(e, exit);
+    encode(e, 0x6a, 0x3c, 0x58, 0x0f, 0x05);
+    mark(e, ready);
+    return report;
+}
+
+static Buffer direct_executable(Program *p, Output *head, unsigned status) {
+    Encoder e = {.cpu = p->cpu, .footprint = &p->footprint};
+    unsigned char elf[sizeof(Elf64_Ehdr) + 2 * sizeof(Elf64_Phdr)] = {0};
+    append(&e.code, elf, sizeof(elf));
+    padding(&e.code, 16);
+    size_t entry = e.code.size;
+    while (head && !head->bytes.size) head = head->next;
+    if (!head) {
+        char *profile = format("qs unverified x86-64-v%u", p->cpu);
+        append(&e.data, profile, strlen(profile) + 1);
+    }
+    Label done = {0};
+    Label *report = startup(&e, head != NULL, &done);
+    list_data(p, 0, e.data.size, head ? "profile and startup" : "profile", NULL);
+    for (Output *o = head; o; o = o->next) {
+        if (!o->bytes.size) continue;
+        size_t data = e.data.size;
+        encode(&e, 0x6a, 1, 0x5f);
+        buffer_address(&e, o->bytes.data, o->bytes.size);
+        helper(&e, rt_output_zf);
+        small_jump(&e, 0x74, &o->resume);
+        char *message = format("err at line %u: WriteFailed\n", o->token->line);
+        buffer_address(&e, message, strlen(message));
+        list_data(p, data, e.data.size, "output and error", o->token);
+        if (e.code.size - report->position <= 126) small_jump(&e, 0xeb, report);
+        else branch(&e, 0, report);
+        mark(&e, &o->resume);
+    }
+    if (status) encode(&e, 0x6a, status, 0x5f);
+    else encode(&e, 0x31, 0xff);
+    if (done.bound && e.code.size - done.position <= 126) small_jump(&e, 0xeb, &done);
+    else encode(&e, 0x6a, 0x3c, 0x58, 0x0f, 0x05);
+    p->footprint.direct = true;
+    p->footprint.headers = sizeof(elf);
+    p->footprint.instructions = e.code.size - entry;
+    list_function(p, entry, e.code.size, "_start", function_site(p->main->function));
+    p->artifact = (Artifact){.kind = EXECUTABLE, .entry = entry, .data = link_runtime(p, &e, DIRECT_IMAGE)};
+    headers(&e, entry, 0);
+    return checked_image(p, e.code);
+}
+
+static void require_coverage(Encoder *e, Program *p) {
+    for (unsigned j = 0;; ++j) {
+        unsigned offset;
+        const char *message = cover_requirement(p, j, &offset);
+        if (!message) break;
+        Label *met = allocate(sizeof(Label));
+        encode(e, 0x80, 0xbc, 0x24);
+        word(e, offset);
+        byte(e, 0);
+        branch(e, 0x85, met);
+        buffer_address(e, message, strlen(message));
+        encode(e, 0x6a, 2, 0x5f);
+        helper(e, rt_output_zf);
+        encode(e, 0xbb, 1, 0, 0, 0);
+        mark(e, met);
+    }
+}
+
+Buffer executable(Program *p) {
+    if (p->arch != ARCH_AMD64) return risc_executable(p);
+    if (!p->main && !p->testing) fatal("no main function or executable top-level statements");
+    trial_prepare(p);
+    Output *head = NULL;
+    unsigned status;
+    if (!p->coverage && !p->sections && static_output(p, &head, &status)) return direct_executable(p, head, status);
+    p->scalar_image = !p->coverage && scalar_program(p);
+    Encoder e = emit_program(p);
+    size_t startup_literals = e.data.size;
+    if (p->scalar_image) {
+        size_t entry = e.code.size;
+        startup(&e, p->main->reason_mask != 0, NULL);
+        initialize_atomics(&e, p);
+        call_instance(&e, p->main);
+        if (!p->main->function->implicit && p->main->result == I32) encode(&e, 0x89, 0xc7);
+        else encode(&e, 0x31, 0xff);
+        encode(&e, 0x6a, 0x3c, 0x58, 0x0f, 0x05);
+        p->footprint.startup = e.code.size - entry;
+        list_region(p, entry, e.code.size, "_start");
+        list_data(p, startup_literals, e.data.size, "startup", NULL);
+        p->artifact = (Artifact){.kind = EXECUTABLE, .entry = entry, .data = link_runtime(p, &e, DIRECT_IMAGE),
+                                 .bss = p->global_bytes};
+        headers(&e, entry, 0);
+        finish_sections(p, &e.code);
+        return checked_image(p, e.code);
+    }
+    const RuntimeImage *image = runtime_image(&e);
+    if (cover_detailed(p) && e.cpu >= 3 && image->avx2[rt_cover_record]) e.features |= ISA_AVX2;
+    unsigned entry_helper = p->trials ? trial_helper(&e) : launch_helper(&e);
+    unsigned slots = trial_slots(p, p->coverage ? cover_slots(p) : p->cpu_tables);
+    unsigned start_helper = slots ? rt_target_startup : rt_startup;
+    if (e.cpu >= 3 && (image->avx2[start_helper] || image->avx2[entry_helper]))
+        e.features |= ISA_AVX2;
+    padding(&e.code, 16);
+    size_t entry = e.code.size;
+    startup(&e, true, NULL);
+    byte(&e, 0xbf);
+    word(&e, launch_profile(p));
+    if (slots) {
+        byte(&e, 0xbe);
+        word(&e, slots);
+    }
+    helper(&e, start_helper);
+    encode(&e, 0x48, 0x85, 0xc0);
+    Label *unavailable = allocate(sizeof(Label));
+    encode(&e, 0xbb, 1, 0, 0, 0);
+    branch(&e, 0x84, unavailable);
+    encode(&e, 0x48, 0x89, 0xc4);
+    encode(&e, 0x49, 0x89, 0xd6);
+    encode(&e, 0x31, 0xdb);
+    Label *reset = p->trials && p->global_bytes ? allocate(sizeof(Label)) : NULL;
+    if (p->testing) {
+        for (Module *m = p->modules; m; m = m->next)
+            for (Function *f = m->functions; f; f = f->next) {
+                if (!f->test) continue;
+                for (Instance *i = f->specializations; i; i = i->sibling)
+                    if (i->reachable) launch(&e, i, p, reset);
+            }
+        if (p->coverage && !cover_detailed(p)) {
+            encode(&e, 0x85, 0xdb);
+            branch(&e, 0x85, unavailable);
+            require_coverage(&e, p);
+        }
+        if (p->notebook_tests && p->main) {
+            encode(&e, 0x85, 0xdb);
+            branch(&e, 0x85, unavailable);
+            launch(&e, p->main, p, NULL);
+        }
+    } else launch(&e, p->main, p, NULL);
+    mark(&e, unavailable);
+    encode(&e, 0x89, 0xdf, 0xb8, 0x3c, 0, 0, 0, 0x0f, 0x05, 0x0f, 0x0b);
+    if (reset) {
+        mark(&e, reset);
+        initialize_atomics(&e, p);
+        byte(&e, 0xc3);
+    }
+    p->footprint.startup = e.code.size - entry;
+    list_region(p, entry, e.code.size, "_start");
+    list_data(p, startup_literals, e.data.size, "startup", NULL);
+    size_t data_offset = link_runtime(p, &e, NATIVE_IMAGE);
+    p->artifact = (Artifact){.kind = EXECUTABLE, .entry = entry, .data = data_offset, .bss = p->global_bytes};
+    headers(&e, entry, data_offset);
+    finish_sections(p, &e.code);
+    return checked_image(p, e.code);
+}
+
+static void export_owner(Encoder *e, Buffer *machine_slots) {
+    encode(e, 0x48, 0x8d, 0x3d);
+    append(machine_slots, &e->code.size, sizeof(size_t));
+    word(e, 0);
+    helper(e, rt_export_owner);
+}
+
+static void check_export_thread(Encoder *e, Function *f, Buffer *machine_slots) {
+    Label *valid = allocate(sizeof(Label));
+    export_owner(e, machine_slots);
+    encode(e, 0x84, 0xc0);
+    branch(e, 0x85, valid);
+    encode(e, 0x48, 0xb8);
+    word(e, wrong_thread_tag(f));
+    word(e, f->name->line);
+    encode(e, 0x48, 0x83, 0xc4, 0x28, 0xc3);
+    mark(e, valid);
+}
+
+static void floating_mode(Encoder *e, bool restore, unsigned offset) {
+    Label *done = allocate(sizeof(*done));
+    _Static_assert(offsetof(ForeignFrame, original) == 0 && offsetof(ForeignFrame, standard) == 4, "MXCSR slots");
+    if (!restore) {
+        encode(e, 0x0f, 0xae);
+        address_bytes(e, SP, 3, offset);
+    }
+    byte(e, 0x81);
+    address_bytes(e, SP, 7, offset);
+    word(e, 0x1f80);
+    branch(e, 0x84, done);
+    if (!restore) {
+        byte(e, 0xc7);
+        address_bytes(e, SP, 0, offset + 4);
+        word(e, 0x1f80);
+    }
+    encode(e, 0x0f, 0xae);
+    address_bytes(e, SP, 2, restore ? offset : offset + 4);
+    mark(e, done);
+}
+
+static void foreign_wrapper(Encoder *e, Instance *i, ForeignExport *code, Buffer *machine_slots) {
+    static const unsigned gp[] = {DI, SI, DX, CX, 8, 9};
+    adjust_frame(e, code->reserve, true);
+    for (unsigned j = 0; j < code->gp; ++j) {
+        encode(e, gp[j] >= 8 ? 0x4c : 0x48, 0x89);
+        address_bytes(e, SP, gp[j], offsetof(ForeignFrame, words) + j * 8);
+    }
+    for (unsigned j = 0; j < code->fp; ++j) {
+        encode(e, 0x66, 0x0f, 0xd6);
+        address_bytes(e, SP, j, offsetof(ForeignFrame, words) + (FOREIGN_GP + j) * 8);
+    }
+    if (code->floating) floating_mode(e, false, 0);
+    if (i->function->single_thread) export_owner(e, machine_slots);
+    entry_address(e, i);
+    if (i->function->single_thread) encode(e, 0x31, 0xd2, 0x84, 0xc0, 0x48, 0x0f, 0x44, 0xfa);
+    encode(e, 0x48, 0x89, 0xe6, 0x48, 0x8d);
+    address_bytes(e, SP, DX, code->reserve + 8);
+    literal_address(e, CX, (const char *)code->plan, code->bytes);
+    if (i->reads_cpu) {
+        encode(e, 0x4c, 0x8d, 0x0d);
+        append(machine_slots, &e->code.size, sizeof(size_t));
+        word(e, 0);
+        if (e->resolve_cpu) {
+            encode(e, 0x4c, 0x8d, 0x05);
+            patch(e)->label = e->resolve_cpu;
+        } else encode(e, 0x45, 0x31, 0xc0);
+    }
+    unsigned detect = e->reads_cpu & DETECT_TOPOLOGY ? rt_machine_foreign :
+                      e->reads_cpu & DETECT_PROCESSOR ? rt_processor_foreign : rt_dispatch_foreign;
+    helper(e, i->reads_cpu ? detect : rt_foreign);
+    if (code->floating) floating_mode(e, true, 0);
+    if (code->plan->memory) {
+        encode(e, 0x48, 0x8b);
+        address_bytes(e, SP, AX, offsetof(ForeignFrame, words));
+    } else {
+        unsigned integer_reg = AX, real_reg = 0;
+        for (unsigned j = 0; j < 2 && code->result[j]; ++j) {
+            unsigned offset = offsetof(ForeignFrame, result) + j * 8;
+            if (code->result[j] == FOREIGN_REAL) {
+                encode(e, 0xf3, 0x0f, 0x7e);
+                address_bytes(e, SP, real_reg++, offset);
+            } else {
+                Type type = unqualified(i->result) & ~WRAP;
+                if (!code->plan->outcomes && (type == I8 || type == I16)) {
+                    encode(e, 0x0f, type == I8 ? 0xbe : 0xbf);
+                } else encode(e, 0x48, 0x8b);
+                address_bytes(e, SP, integer_reg, offset);
+                integer_reg = DX;
+            }
+        }
+    }
+    adjust_frame(e, code->reserve, false);
+    byte(e, 0xc3);
+}
+
+static void wrapper(Encoder *e, Instance *instance, ForeignExport *code, Buffer *machine_slots) {
+    Function *f = instance->function;
+    padding(&e->code, 16);
+    instance->wrapper = e->code.size;
+    if (code->plan) {
+        foreign_wrapper(e, instance, code, machine_slots);
+        return;
+    }
+    adjust_frame(e, code->reserve, true);
+    if (code->scalar) {
+        scalar_boundary(e, instance, false);
+        if (code->floating) floating_mode(e, false, code->reserve - 8);
+        call_instance(e, instance);
+        if (code->floating) floating_mode(e, true, code->reserve - 8);
+        scalar_boundary(e, instance, true);
+        adjust_frame(e, code->reserve, false);
+        byte(e, 0xc3);
+        return;
+    }
+    static const unsigned regs[] = {7, 6, 2, 1, 8, 9};
+    for (int j = 0; j < f->count; ++j) {
+        unsigned reg = regs[j];
+        if (reg >= 8) byte(e, 0x44);
+        encode(e, 0x89, 0x44 | ((reg & 7) << 3), 0x24, j * 4 + (instance->reads_cpu ? 8 : 0));
+    }
+    if (f->single_thread) check_export_thread(e, f, machine_slots);
+    entry_address(e, instance);
+    if (instance->reads_cpu) encode(e, 0x48, 0x8d, 0x74, 0x24, 8, 0xba);
+    else encode(e, 0x48, 0x89, 0xe6, 0xba);
+    word(e, (unsigned)f->count);
+    literal_address(e, 1, (const char *)f->reason_order, P_COUNT);
+    encode(e, 0x41, 0xb8);
+    word(e, export_outcomes(f));
+    if (instance->reads_cpu) {
+        encode(e, 0x4c, 0x8d, 0x0d);
+        append(machine_slots, &e->code.size, sizeof(size_t));
+        word(e, 0);
+        if (e->resolve_cpu) {
+            encode(e, 0x48, 0x8d, 0x05);
+            patch(e)->label = e->resolve_cpu;
+        } else encode(e, 0x31, 0xc0);
+        encode(e, 0x48, 0x89, 0x04, 0x24);
+    }
+    unsigned detect = e->reads_cpu & DETECT_TOPOLOGY ? rt_machine_export :
+                      e->reads_cpu & DETECT_PROCESSOR ? rt_processor_export : rt_dispatch_export;
+    helper(e, instance->reads_cpu ? detect : rt_export);
+    encode(e, 0x48, 0x83, 0xc4, 0x28, 0xc3);
+}
+
+static void cpu_callers(Program *p) {
+    Instance **work = allocate((size_t)p->instance_count * sizeof(*work));
+    unsigned count = 0;
+    for (Instance *i = p->instances; i; i = i->next)
+        if (i->reachable && i->reads_cpu) work[count++] = i;
+    for (unsigned j = 0; j < count; ++j) {
+        Instance *callee = work[j];
+        for (unsigned n = 0; n < callee->caller_count; ++n) {
+            Instruction *op = callee->callers[n].op;
+            if (op && op->inactive) continue;
+            Instance *caller = callee->callers[n].instance;
+            if (!caller->reachable || caller->reads_cpu) continue;
+            caller->reads_cpu = DETECT_PROCESSOR;
+            work[count++] = caller;
+        }
+    }
+}
+
+Buffer library_code(Program *p, Buffer *machine_slots) {
+    Encoder e = emit_program(p);
+    if (e.features) fatal("library code requires unavailable CPU dispatch");
+    if (e.reads_cpu) cpu_callers(p);
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (!i->exported) continue;
+        size_t constants = e.data.size;
+        wrapper(&e, i, p->exports + i->ordinal, machine_slots);
+        if (p->listing) {
+            Token *site = i->function->name;
+            const char *name = format("export.%s", site->text);
+            list_function(p, i->wrapper, e.code.size, name, site);
+            list_data(p, (constants + 7) & ~(size_t)7, e.data.size, name, site);
+        }
+    }
+    p->artifact.data = link_runtime(p, &e, LIBRARY_IMAGE);
+    p->artifact.bss = !machine_slots->size ? 0 : e.reads_cpu ?
+                      sizeof(MachineSnapshot) + p->cpu_tables * sizeof(uintptr_t) : sizeof(uintptr_t);
+    return e.code;
+}

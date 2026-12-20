@@ -1,0 +1,83 @@
+#ifndef QS_CONTEXT_H
+#define QS_CONTEXT_H
+
+#include "compiler.h"
+
+enum { RANDOM_SLOT, ALLOC_SLOT, IO_SLOT, BUDGET_SLOT, AUTHORITY_SLOT, CPU_SLOT, SCHED_SLOT, SLOT_COUNT };
+
+typedef struct Binding Binding;
+typedef struct Mock Mock;
+typedef const char *(*ContextPosition)(void *, Binding *, Token *);
+
+struct Binding {
+    Token *slot, *module, *scope;
+    Scope *target;
+    Node *expression;
+    Function *provider;
+    Module *source;
+    unsigned kind, region, capacity, cpu, simulated_threads;
+    Token *threaded;
+    struct TaskHandle *handles;
+    bool concurrent, runtime, interleave_atomics;
+    Binding *next;
+};
+
+struct Scope {
+    Module *module;
+    Token *name, *token;
+    Binding *bindings;
+    bool test;
+    int index;
+};
+
+struct Mock {
+    Function *original, *replacement;
+    Mock *next;
+};
+
+struct Constraint {
+    Token *effects, *instances;
+    unsigned allowed, limit;
+    Scope *settings;
+    Mock *mocks;
+    Function *mock_original;
+};
+
+Constraint *constraint(Program *p, Function *f);
+Scope *new_scope(Program *p, Module *module, Token *t);
+unsigned slot_index(Token *name);
+void prepare_contexts(Program *p);
+void check_mocks(Program *p, Instance *test);
+Instance *mock_contract(Program *p, Function *f, Type *args, int depth, Context *context, unsigned profile);
+Context *function_context(Program *p, Function *f, Context *incoming);
+bool context_matches(Program *p, Instance *i, Context *context);
+const char *context_key(Instance *i);
+const char *context_label(Instance *i, ContextPosition position, void *data);
+Function *context_function(Check *s, Function *f);
+void remember_call(Check *s, Function *original, Instance *resolved);
+void remember_view_call(Check *s, Dispatch *table);
+void resolve_view_calls(Program *p);
+Binding *context_binding(Check *s, unsigned slot);
+bool apply_context(Check *s, Node *n);
+bool thread_scope(Check *s, Node *n);
+bool local_scheduler(Check *s);
+unsigned sim_threads(Instance *i);
+bool sim_atomics(Instance *i);
+bool restricted_thread(Check *s);
+void enter_context(Check *s);
+void leave_context(Check *s, Token *t, bool loop);
+void charge_work(Check *s, Token *t);
+bool bind_fuel(Check *s, Node *n);
+bool metered(Check *s);
+void check_escape(Check *s, Token *site, Type type, int slot);
+int region_boundary(Check *s);
+void check_region_write(Check *s, Token *site, Type type, int slot);
+void context_bounds(Instance *i);
+void enforce_instances(Function *f, Type *args, Context *context, unsigned count);
+bool update_requirements(Instance *i);
+void check_worker_context(Instance *i, Token *site);
+ThreadGroup *task_owner(Check *s);
+ThreadGroup *inherited_tasks(Instance *i);
+void task_call_site(Instance *i, ThreadGroup *owner, Instruction *op);
+
+#endif

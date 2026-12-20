@@ -1,0 +1,1087 @@
+#include "compiler.h"
+#include "members.h"
+#include "native_ops.h"
+#include "native_pins.h"
+#include "proof.h"
+#include "parallel_loop.h"
+#include "rows.h"
+#include "sample_layout.h"
+#include "trial.h"
+#include "context.h"
+#include <string.h>
+
+typedef struct {
+    int begin, end;
+    int next[2];
+    uint64_t *in, *arrivals;
+} Block;
+
+typedef struct {
+    int *queue, count, length;
+    unsigned *pending, *seen;
+    int *identities, identity;
+} Paths;
+
+typedef struct {
+    Paths paths;
+    uint64_t *late_reads;
+    uint64_t safe, slots[];
+} Outputs;
+
+struct Graph {
+    Instruction **code;
+    Block *blocks;
+    int count, words, *index, *slots;
+    Outputs *outputs;
+    bool addresses, row_addresses;
+};
+
+typedef struct Fact {
+    int pc, first, second;
+    struct Fact *chain, *next;
+} Fact;
+
+typedef struct {
+    Fact *queue, **buckets;
+    size_t count;
+} Work;
+
+static bool terminator(Instruction *op) {
+    return (op->target && op->op != LABEL) || op->op == FINISH ||
+           op->op == FAIL || op->op == PROPAGATE;
+}
+
+static bool falls_through(Opcode op) {
+    return op != JUMP && op != PROPAGATE && op != FINISH && op != FAIL;
+}
+
+static void validate(Instance *fn, Instruction *i) {
+    int args = 1, results = 1, other = 1, third = 1;
+    if (i->op == IF_TAG || i->op == IF_REASON) return;
+    if (i->op == PAR_FOR || i->op == PAR_STORE) validate_parallel(fn, i);
+    if (!valid_failure_output(i, fn->arguments)) fatal("invalid failure output");
+    if (!valid_list_path(i, fn->slots)) fatal("invalid list assignment path");
+    if (path_indices(i)) third = (int)path_indices(i);
+    else if (row_operation(i)) {
+        if (!i->contract || ((i->op == ROW_GET || i->op == ROW_SET) && row_column(i) >= i->contract->count))
+            fatal("invalid row operand");
+        args = row_slots(i, 1);
+        results = row_slots(i, 0);
+    } else if (vector_op(i)) {
+        if (!vector_type(i->imm & 255)) fatal("invalid vector type");
+        results = vector_slots(i, 0);
+        args = vector_slots(i, 1);
+        if (i->b) other = vector_slots(i, 2);
+        if (i->c) third = vector_slots(i, 3);
+    } else if (i->op == INVOKE || thread_edge(i)) {
+        args = call_inputs(i);
+        results = call_outputs(i);
+        if (i->op == THREAD_START && i->b) other = 3;
+    } else if (i->op == ARRAY_STORAGE) {
+        unsigned mode = array_mode(i->imm);
+        Type type = stack_type(i);
+        if (!i->dst || !sequence(type) || !(i->imm >> 32) || (i->imm >> 32) > MAX_LENGTH ||
+            mode > ARRAY_VALUES || (mode == ARRAY_TEXT) != string(type) ||
+            (!!i->a != (mode >= ARRAY_COPY)) || (!!i->contract != !!i->pack_layout) ||
+            (i->contract && (i->contract->slots != ((RowLayout *)i->pack_layout)->slots ||
+                             (mode != ARRAY_ELEMENTS && mode != ARRAY_COPY))))
+            fatal("invalid fixed storage");
+        if (mode == ARRAY_VALUES) {
+            if ((i->imm >> 32) > MAX_ARGS || sequence(element(type)) || i->a <= fn->arguments)
+                fatal("invalid fixed literal");
+            args = (int)(i->imm >> 32);
+        }
+    } else if (i->op == STACK_ARGS) {
+        args = (int)stack_count(i->imm);
+        Type type = instruction_type(i->imm);
+        if (!i->dst || !i->a || !args || args > MAX_ARGS || !(type & LIST) ||
+            (args < 64 && i->spreads >> args) || (!i->spreads && i->imm >> 32 != (unsigned)args))
+            fatal("invalid argument pack");
+        if (i->contract && (!i->pack_layout || i->contract->slots != ((RowLayout *)i->pack_layout)->slots))
+            fatal("invalid argument layout");
+        args = stack_slots(i);
+    } else if (i->op == TRIAL) {
+        if (!i->trial || (!fn->function->test && !trial_generator(fn->function) && !sim_threads(fn)))
+            fatal("invalid test operation");
+        if (i->dst) results = 2;
+    } else if (i->op == OPEN_NODES || i->op == CLOSE_NODES) {
+        if (!i->dst || i->a || i->b) fatal("invalid linked node owner");
+        results = 2;
+    } else if (i->op == NODE_NEW) {
+        if (!i->dst || !i->a || !i->imm || i->imm > MAX_HEAP) fatal("invalid linked node allocation");
+        args = 2;
+    } else if (i->op == NODE_LOAD || i->op == NODE_STORE || i->op == NODE_LINK || i->op == NODE_FREE) {
+        if (!i->a || (i->op == NODE_LOAD) != !!i->dst || (i->op == NODE_STORE && !i->b))
+            fatal("invalid linked node access");
+    } else if (i->op == POINTER_VIEW) {
+        if (!i->dst || !i->a || !i->b || i->imm > UINT32_MAX) fatal("invalid projected address");
+        results = projected_slots(i->imm);
+    } else if (i->op == POINTER_GET || i->op == POINTER_SET) {
+        if (!i->dst || !i->a || i->b || i->imm >= MAX_SLOTS) fatal("invalid projected access");
+    } else if (i->op == POINTER_EQUAL) {
+        if (!i->dst || !i->a || !i->b || i->imm > UINT32_MAX) fatal("invalid pointer comparison");
+    } else if (i->op == POINTER_ADDRESS) {
+        if (!i->a || !i->dst) fatal("invalid pointer address");
+        args = value_slots(i->imm);
+    } else if (i->op == POINTER_LOAD || i->op == POINTER_STORE || i->op == POINTER_OFFSET) {
+        if (!i->a || i->imm >= MAX_SLOTS || (i->op == POINTER_STORE ? !i->b : !i->dst))
+            fatal("invalid pointer access");
+    } else if (i->op == COV_SAMPLE) {
+        if (!i->projection || !i->a || !i->imm || i->imm > SAMPLE_FIELDS) fatal("invalid observation slots");
+        args = (int)i->imm;
+    } else if (i->op == VIEW_LIST) {
+        args = (int)i->imm;
+        if (i->imm > MAX_SLOTS || (args && !i->a)) fatal("invalid view list range");
+    } else if (i->op == TEXT_JOIN || i->op == TEXT_FORMAT) {
+        args = (int)(i->imm & TEXT_PARTS);
+        if (!args || !i->a) fatal("empty text construction");
+    } else if ((i->op == FINISH && i->a) || i->op == KEEP_ALIVE ||
+               i->op == BORROW_VIEW || i->op == ACQUIRE) args = value_slots(i->imm);
+    else if (i->op == OPEN_VIEW) results = value_slots(i->imm);
+    else if (i->op == DB_READ || i->op == DB_OPEN) results = (int)i->imm;
+    else if (i->op == DB_WRITE) other = (int)i->imm;
+    else if (i->op == VIEW) other = 3;
+    if (i->dst < 0 || i->dst > fn->slots - results || i->a < 0 || i->a > fn->slots - args ||
+        i->b < 0 || i->b > fn->slots - other || i->c < 0 || i->c > fn->slots - third)
+        error(i->token, "internal error, invalid frame range in '%s'", fn->function->name->text);
+}
+
+static Graph graph(Instance *fn) {
+    Graph g = {0};
+    int length = 0;
+    for (Instruction *i = fn->first; i; i = i->next) ++length;
+    g.code = allocate(sizeof(Instruction *) * length);
+    int pc = 0;
+    for (Instruction *i = fn->first; i; i = i->next) {
+        validate(fn, i);
+        if (i->op == ATOMIC_ADDRESS && i->c) g.addresses = true;
+        if (i->op == POINTER_VIEW && i->contract) g.row_addresses = true;
+        if (!pc || i->op == LABEL || terminator(g.code[pc - 1])) ++g.count;
+        if (i->op == LABEL) i->target->block = g.count - 1;
+        g.code[pc++] = i;
+    }
+    g.blocks = allocate(sizeof(Block) * g.count);
+    pc = 0;
+    for (int j = 0; j < g.count; ++j) {
+        Block *b = &g.blocks[j];
+        b->begin = pc;
+        do ++pc; while (pc < length && g.code[pc]->op != LABEL && !terminator(g.code[pc - 1]));
+        b->end = pc;
+        Instruction *last = g.code[pc - 1];
+        b->next[0] = falls_through(last->op) && j + 1 < g.count ? j + 1 : -1;
+        b->next[1] = last->target && last->op != LABEL ? last->target->block : -1;
+    }
+    for (int j = 0; j < g.count; ++j) {
+        Instruction *last = g.code[g.blocks[j].end - 1];
+        if (!last->target) continue;
+        if (last->target->block < 0 || last->target->block >= g.count) fatal("invalid control flow target");
+        Instruction *at = g.code[g.blocks[last->target->block].begin];
+        if (at->op != LABEL || at->target != last->target) fatal("unbound control flow target");
+    }
+    return g;
+}
+
+typedef struct {
+    int active[PIN_COUNT];
+    bool seen;
+} Pins;
+
+static int *pin_extents(Graph *g, Instance *body) {
+    int count = g->blocks[g->count - 1].end;
+    int *end = allocate((size_t)(count + 1) * sizeof(int));
+    int *open = allocate((size_t)body->slots * sizeof(int));
+    body->pin_slots = allocate(PIN_COUNT * sizeof(uint16_t));
+    for (int pc = 0; pc < count; ++pc) {
+        Instruction *op = g->code[pc];
+        if (op->op != PIN && op->op != UNPIN) continue;
+        unsigned reg = pin_index(op);
+        if (reg >= PIN_COUNT || !pin_type(op->imm & 255) || op->a <= body->arguments)
+            error(op->token, "invalid register binding");
+        if (op->op == PIN) {
+            if (open[op->a]) error(op->token, "overlapping register binding");
+            open[op->a] = pc + 1;
+            if (body->pin_slots[reg]) continue;
+            if (body->slots == MAX_SLOTS) error(op->token, "register binding exceeds the frame limit");
+            body->pin_slots[reg] = (uint16_t)body->slots++;
+        } else if (!(op->imm & EXPLICIT_RELEASE)) {
+            int first = open[op->a];
+            if (!first || g->code[first - 1]->imm != op->imm) error(op->token, "unmatched register binding");
+            end[first] = pc;
+            open[op->a] = 0;
+        }
+    }
+    return end;
+}
+
+static void pin_transfer(Graph *g, Instance *body, int pc, Pins *state) {
+    Instruction *op = g->code[pc];
+    if (op->op == PIN || op->op == UNPIN) {
+        unsigned reg = pin_index(op);
+        int first = state->active[reg];
+        Instruction *active = first ? g->code[first - 1] : NULL;
+        if (op->op == PIN) {
+            if (active)
+                error(op->token, "register %s already pinned at %s:%u", pin_name(op),
+                      active->token->source->path, active->token->line);
+            state->active[reg] = pc + 1;
+        } else {
+            if (active && active->a == op->a) state->active[reg] = 0;
+            else if (op->imm & EXPLICIT_RELEASE)
+                error(op->token, "'%s' has no active register binding", op->token->text);
+            if (op->imm & EXPLICIT_RELEASE) {
+                op->op = COPY;
+                op->imm &= 255;
+                op->dst = op->a;
+                op->a = body->pin_slots[reg];
+            }
+        }
+        return;
+    }
+    for (unsigned k = 0; k < PIN_COUNT; ++k) {
+        int first = state->active[k];
+        if (!first) continue;
+        op->pins |= 1u << k;
+        if (op->op == IF_TAG || op->op == IF_REASON) continue;
+        int old = g->code[first - 1]->a, slot = body->pin_slots[k];
+        if (op->dst == old) op->dst = slot;
+        if (op->a == old) op->a = slot;
+        if (op->b == old) op->b = slot;
+        if (op->c == old) op->c = slot;
+    }
+}
+
+unsigned lower_pins(Instance *body) {
+    Graph g = graph(body);
+    int *end = pin_extents(&g, body);
+    Pins *states = allocate((size_t)g.count * sizeof(Pins));
+    int *queue = allocate((size_t)g.count * sizeof(int));
+    states[0].seen = true;
+    queue[0] = 0;
+    int count = 1;
+    for (int j = 0; j < count; ++j) {
+        Block *block = g.blocks + queue[j];
+        Pins out = states[queue[j]];
+        for (int pc = block->begin; pc < block->end; ++pc)
+            pin_transfer(&g, body, pc, &out);
+        for (unsigned edge = 0; edge < 2; ++edge) {
+            int next = block->next[edge];
+            if (next < 0) continue;
+            int pc = g.blocks[next].begin;
+            Pins incoming = out;
+            for (unsigned k = 0; k < PIN_COUNT; ++k) {
+                int first = incoming.active[k];
+                if (first && (pc < first || pc >= end[first])) incoming.active[k] = 0;
+            }
+            if (!states[next].seen) {
+                states[next] = incoming;
+                queue[count++] = next;
+            } else if (memcmp(states[next].active, incoming.active, sizeof(incoming.active)))
+                error(g.code[pc]->token, "register binding must be released consistently across all incoming paths");
+        }
+    }
+    Instruction **tail = &body->first;
+    body->last = NULL;
+    unsigned kept = 0;
+    while (*tail) {
+        Instruction *op = *tail;
+        if (op->op == PIN || op->op == UNPIN) *tail = op->next;
+        else {
+            ++kept;
+            body->last = op;
+            tail = &op->next;
+        }
+    }
+    return kept;
+}
+
+static void mark_paths(Graph *g, bool decisions) {
+    bool *visited = allocate((size_t)g->count * sizeof(bool));
+    int *queue = allocate((size_t)g->count * sizeof(int));
+    int end = 1;
+    visited[0] = true;
+    queue[0] = 0;
+    for (int head = 0; head < end; ++head) {
+        Block *b = g->blocks + queue[head];
+        Instruction *last = g->code[b->end - 1];
+        for (int edge = 0; edge < 2; ++edge) {
+            if (decisions && last->direction == (edge ? ONLY_NEXT : ONLY_JUMP)) continue;
+            int next = b->next[edge];
+            if (next < 0 || visited[next]) continue;
+            visited[next] = true;
+            queue[end++] = next;
+        }
+    }
+    for (int j = 0; j < g->count; ++j) {
+        if (visited[j]) continue;
+        Block *b = g->blocks + j;
+        Instruction *first = g->code[b->begin];
+        if (!decisions && first->op == LABEL && first->imm == GOTO_DIRECT)
+            error(first->token, "unreachable label '%s'", first->token->text);
+        for (int pc = b->begin; pc < b->end; ++pc) g->code[pc]->inactive = true;
+    }
+}
+
+void restore_paths(Instance *fn) {
+    Graph g = graph(fn);
+    mark_paths(&g, true);
+}
+
+static void initialized_fields(Graph *g, Instance *fn, Record *r) {
+    if (!r->count) return;
+    int self = fn->arguments + 1;
+    uint64_t *outputs = NULL, *written = NULL;
+    if (r->tuple) {
+        g->outputs = allocate(sizeof(Outputs) + (size_t)r->slots * sizeof(*outputs));
+        outputs = g->outputs->slots;
+        for (int j = 0; j < r->count; ++j)
+            outputs[r->fields[j].offset] = UINT64_C(1) << j;
+        for (int j = 0; j < fn->function->count; ++j) {
+            if (fn->function->params[j].copy || !large_value(fn->args[j])) continue;
+            written = allocate((size_t)g->count * sizeof(uint64_t));
+            g->outputs->late_reads = allocate((size_t)self * sizeof(uint64_t));
+            break;
+        }
+    }
+    uint64_t inherited = r->base ? field_mask(r->base->count) : 0;
+    uint64_t *pending = allocate((size_t)g->count * sizeof(*pending));
+    bool *queued = allocate((size_t)g->count * sizeof(*queued));
+    int *work = allocate((size_t)g->count * sizeof(*work));
+    int size = 1;
+    work[0] = 0;
+    queued[0] = true;
+    pending[0] = field_mask(r->count);
+    while (size) {
+        int index = work[--size];
+        queued[index] = false;
+        Block *b = &g->blocks[index];
+        uint64_t missing = pending[index];
+        uint64_t assigned = written ? written[index] : 0;
+        for (int pc = b->begin; (missing || written) && pc < b->end; ++pc) {
+            Instruction *op = g->code[pc];
+            uint64_t required = 0;
+            if (op->op == FINISH && op->a == self) required = missing;
+            else if (outputs) {
+                if (op->op == WRITE_BINDING && op->dst >= self && op->dst < self + r->slots) {
+                    if (written) assigned |= outputs[op->dst - self];
+                    missing &= ~outputs[op->dst - self];
+                }
+                if (op->op == READ_BINDING && op->a >= self && op->a < self + r->slots)
+                    required = outputs[op->a - self] & missing;
+                if (assigned && op->op == READ_BINDING && op->a && op->a < self) {
+                    int slot = op->imm ? (int)(op->imm >> 32) : op->a;
+                    int width = op->imm ? (int)(uint32_t)op->imm : 1;
+                    if (!op->imm && op->a == 1 && instance_method(fn->function)) width = value_slots(fn->args[0]);
+                    if (slot <= 0 || width <= 0 || width > self - slot) fatal("invalid parameter read");
+                    for (int k = 0; k < width; ++k) g->outputs->late_reads[slot + k] |= assigned;
+                }
+            } else if (op->op == MUTATE_BINDING && op->dst == self) {
+                if ((op->imm & ~inherited) && (missing & inherited))
+                    error(op->token, "initialize base fields before derived fields");
+                missing &= ~op->imm;
+            } else if (op->op == READ_BINDING && op->a == self) {
+                required = op->imm ? op->imm & missing : missing;
+            }
+            if (required) {
+                Token *name = r->fields[__builtin_ctzll(required)].name;
+                if (outputs) error(op->token, "named result '%s' may be uninitialized", name->text);
+                error(op->token, "field '%s' of %s may be uninitialized", name->text, r->name->text);
+            }
+        }
+        if (!missing && !assigned) continue;
+        Instruction *last = g->code[b->end - 1];
+        for (int edge = 0; edge < 2; ++edge) {
+            int next = b->next[edge];
+            if (next < 0 || last->direction == (edge ? ONLY_NEXT : ONLY_JUMP)) continue;
+            if (!(missing & ~pending[next]) && !(written && (assigned & ~written[next]))) continue;
+            pending[next] |= missing;
+            if (written) written[next] |= assigned;
+            if (!queued[next]) {
+                queued[next] = true;
+                work[size++] = next;
+            }
+        }
+    }
+}
+
+enum { BUCKETS = 4096, MAX_FACTS = 500000 };
+
+static void pending_fact(Work *w, int pc, int first, int second, Token *t) {
+    if (!w->buckets) w->buckets = allocate(BUCKETS * sizeof(Fact *));
+    unsigned key = ((unsigned)pc * 31 + (unsigned)first * 131 + second) % BUCKETS;
+    for (Fact *f = w->buckets[key]; f; f = f->chain) {
+        if (f->pc == pc && f->first == first && f->second == second) return;
+    }
+    if (++w->count > MAX_FACTS) error(t, "ownership analysis limit reached, simplify the aliases");
+    Fact *f = allocate(sizeof(Fact));
+    *f = (Fact){pc, first, second, w->buckets[key], w->queue};
+    w->queue = w->buckets[key] = f;
+}
+
+typedef struct Incoming {
+    int predecessor;
+    struct Incoming *next;
+} Incoming;
+
+static bool row_result(Instruction *op, int slot) {
+    if (!op->dst || slot < op->dst || op->op >= KEEP_ALIVE || row_mutation(op->op) ||
+        op->op == DROP || op->op == IF_REASON || op->op == IF_TAG) return false;
+    if (op->dst == slot) return true;
+    int offset = slot - op->dst;
+    if (op->op == INVOKE || thread_edge(op)) return offset < call_outputs(op);
+    if (row_operation(op)) return offset < row_slots(op, 0);
+    if (op->op == OPEN_VIEW) return offset < value_slots(op->imm);
+    if (op->op == DB_READ || op->op == DB_OPEN) return offset < (int)op->imm;
+    return false;
+}
+
+static void check_row_addresses(Graph *g) {
+    Incoming **inputs = allocate((size_t)g->count * sizeof(*inputs));
+    Work work = {0};
+    for (int j = 0; j < g->count; ++j) {
+        Block *block = g->blocks + j;
+        for (int k = 0; k < 2; ++k) {
+            int target = block->next[k];
+            if (target < 0) continue;
+            Incoming *link = allocate(sizeof(*link));
+            *link = (Incoming){j, inputs[target]};
+            inputs[target] = link;
+        }
+        for (int pc = block->begin; pc < block->end; ++pc) {
+            Instruction *op = g->code[pc];
+            if (op->op == POINTER_VIEW && op->contract)
+                pending_fact(&work, ~j, op->a, pc, op->token);
+        }
+    }
+    unsigned steps = 0;
+    while (work.queue) {
+        Fact *fact = work.queue;
+        work.queue = fact->next;
+        bool prefix = fact->pc < 0;
+        int index = prefix ? ~fact->pc : fact->pc;
+        Block *block = g->blocks + index;
+        int slot = fact->first, site = fact->second;
+        Token *t = g->code[site]->token;
+        int end = prefix ? site : block->end;
+        for (int pc = end; pc > block->begin && slot; ) {
+            if (++steps > 50000000) error(t, "row layout analysis limit reached, simplify the aliases");
+            Instruction *op = g->code[--pc];
+            if (!row_result(op, slot)) continue;
+            if (op->op == ROW_NEW || ((op->op == ARRAY_STORAGE || op->op == STACK_ARGS) && op->contract)) {
+                if (((RowLayout *)row_bytes(op))->block != 1)
+                    error(t, "cannot borrow a whole split row, take a pointer to a column or gather a copy");
+                slot = 0;
+            } else if (op->op == ROW_CLONE || op->op == VIEW || (op->op == COPY && row_record(op->imm))) {
+                slot = op->a;
+            } else error(t, "cannot prove a contiguous row layout, use an explicit aos binding");
+        }
+        if (!slot) continue;
+        if (!index) error(t, "cannot prove a contiguous row layout, use an explicit aos binding");
+        for (Incoming *link = inputs[index]; link; link = link->next)
+            pending_fact(&work, link->predecessor, slot, site, t);
+    }
+}
+
+static void enqueue(Work *w, int pc, int a, int b, Token *t) {
+    pending_fact(w, pc, a < b ? a : b, a < b ? b : a, t);
+}
+
+static void ownership(Graph *g) {
+    Work w = {0};
+    int length = g->blocks[g->count - 1].end;
+    for (int pc = 0; pc < length; ++pc) {
+        Instruction *i = g->code[pc];
+        if (i->op == WRITE_BINDING && i->a && i->a != i->dst)
+            enqueue(&w, pc + 1, i->dst, i->a, i->token);
+        if (i->op == MOVE_BINDING) enqueue(&w, pc + 1, i->dst, i->dst, i->token);
+    }
+    size_t steps = 0;
+    while (w.queue) {
+        Fact *f = w.queue;
+        w.queue = f->next;
+        int a = f->first, b = f->second;
+        for (int pc = f->pc; pc < length; ++pc) {
+            Instruction *i = g->code[pc];
+            if (++steps > 50000000) error(i->token, "ownership analysis limit reached, simplify the function");
+            if (i->op == READ_BINDING && a == b && a == i->a && i->imm == RESTRICT_USE)
+                error(i->token, "another access overlaps the live restrict pointer, use distinct storage or copy");
+            if (i->op == READ_BINDING && a == b && a == i->a && i->imm == INDEXED_USE)
+                error(i->token, "a borrowed element may have moved, take a fresh pointer after changing the collection");
+            if (i->op == READ_BINDING && a == b && a == i->a && i->imm == PAYLOAD_USE)
+                error(i->token, "the variant payload may have changed, match the union again before using it");
+            if (i->op == READ_BINDING && a == b && a == i->a && i->imm == LINK_USE)
+                error(i->token, "this pointer may refer to a freed node, prove the pointers distinct before free");
+            if (i->op == READ_BINDING && a == b && a == i->a && i->imm == LINK_GUARD)
+                error(i->token, "a node cursor may have changed, repeat the pointer comparison");
+            if (i->op == READ_BINDING && a == b && a == i->a)
+                error(i->token, "use of moved value '%s', reinitialize it or use copy before modifying an alias",
+                      i->token->text);
+            if (i->op == MUTATE_BINDING && (a == i->dst || b == i->dst)) {
+                if (a == b) error(i->token, "cannot modify a moved value");
+                int lost = a == i->dst ? b : a;
+                enqueue(&w, pc + 1, lost, lost, i->token);
+                break;
+            }
+            if (i->op == WRITE_BINDING && i->dst != i->a) {
+                if (i->dst == a || i->dst == b) break;
+                if (i->a == a || i->a == b)
+                    enqueue(&w, pc + 1, i->dst, i->a == a ? b : a, i->token);
+            }
+            if ((i->op == END_BINDING || i->op == MOVE_BINDING) && (i->dst == a || i->dst == b)) {
+                if (i->op == MOVE_BINDING && i->imm && a != b) {
+                    int lost = a == i->dst ? b : a;
+                    enqueue(&w, pc + 1, lost, lost, i->token);
+                }
+                break;
+            }
+            if (i->target && i->op != LABEL)
+                enqueue(&w, g->blocks[i->target->block].begin, a, b, i->token);
+            if (!falls_through(i->op)) break;
+        }
+    }
+}
+
+static Paths new_paths(Graph *g) {
+    int length = g->blocks[g->count - 1].end;
+    size_t bytes = sizeof(unsigned) * (size_t)length;
+    return (Paths){.length = length, .queue = allocate(sizeof(int) * (size_t)length),
+                   .pending = allocate(bytes), .seen = allocate(bytes)};
+}
+
+static void follow(Paths *paths, int pc, unsigned outcomes) {
+    if (pc == paths->length || !outcomes) return;
+    if (paths->identities) {
+        int *prior = &paths->identities[pc];
+        if (!paths->seen[pc]) *prior = paths->identity;
+        else if (*prior && *prior != paths->identity) {
+            *prior = 0;
+            outcomes |= paths->seen[pc];
+            paths->seen[pc] = 0;
+        }
+    }
+    outcomes &= ~paths->seen[pc];
+    if (!outcomes) return;
+    paths->seen[pc] |= outcomes;
+    if (!paths->pending[pc]) paths->queue[paths->count++] = pc;
+    paths->pending[pc] |= outcomes;
+}
+
+static unsigned advance(Graph *g, Paths *paths, int pc, unsigned state, bool pending) {
+    Instruction *op = g->code[pc];
+    if (op->op == CATCH) state = 1;
+    unsigned branch = op->reasons;
+    if (pending && op->op != TASK_SPAWN && op->op != THREAD_START && target_count(op))
+        branch |= ERROR_MASK | PANIC_MASK | ABSENT_MASK;
+    if (op->op == IF_REASON || op->op == IF_TAG) {
+        unsigned test = op->op == IF_REASON ? 1u << op->a : op->a ? family_mask(op->a) : 1;
+        branch = state & test;
+        state &= ~test;
+    } else if (op->op == JUMP || op->op == IF_TRUE || op->op == IF_FALSE ||
+               op->op == IF_COMPARE || op->op == IF_CPU || op->op == PROPAGATE) {
+        branch = state;
+    }
+    if (branch && op->direction != ONLY_NEXT && op->target)
+        follow(paths, g->blocks[op->target->block].begin, branch);
+    if (op->direction != ONLY_JUMP && falls_through(op->op) && !(op->op == INVOKE && op->imm == NEVER))
+        follow(paths, pc + 1, state);
+    return !op->target && op->direction != ONLY_NEXT ? branch : 0;
+}
+
+static void atomic_lifetimes(Graph *g, Instance *fn) {
+    int *source = allocate((size_t)fn->slots * sizeof(int));
+    int *borrowed = allocate((size_t)fn->slots * sizeof(int));
+    Paths paths = new_paths(g);
+    size_t bytes = sizeof(unsigned) * (size_t)paths.length;
+    paths.identities = allocate(sizeof(int) * (size_t)paths.length);
+    size_t steps = 0;
+    for (int i = 0; i < paths.length; ++i) {
+        Instruction *start = g->code[i];
+        if (start->op == ATOMIC_ADDRESS) source[start->dst] = start->c;
+        if (start->op == COPY && start->imm == ATOMIC_REF) source[start->dst] = source[start->a];
+        if (start->op != THREAD_START && start->op != TASK_SPAWN) continue;
+        bool local = false;
+        for (int j = 0; j < start->callee->arguments; ++j) {
+            int cell = source[start->a + j];
+            if (!cell) continue;
+            borrowed[cell] = i + 1;
+            local = true;
+        }
+        if (!local) continue;
+        if ((steps += paths.length) > 50000000)
+            error(start->token, "atomic borrow analysis limit reached, split the function");
+        ThreadGroup *scheduler = start->op == TASK_SPAWN ? task_group(start->imm) : NULL;
+        memset(paths.seen, 0, bytes);
+        paths.identity = start->dst;
+        follow(&paths, i + 1, 1);
+        while (paths.count) {
+            int pc = paths.queue[--paths.count];
+            unsigned state = paths.pending[pc];
+            paths.pending[pc] = 0;
+            Instruction *op = g->code[pc];
+            int handle = paths.identities[pc];
+            if (op->op == WRITE_BINDING && borrowed[op->dst] == i + 1)
+                error(start->token, "a worker may still borrow atomic '%s' when it is reinitialized", op->token->text);
+            if (op->op == SCHED_CLOSE && scheduler && op->group == scheduler) continue;
+            if (handle > 0) {
+                if ((op->op == TASK_AWAIT || op->op == THREAD_JOIN) && op->a == handle) continue;
+                if (op->op == GROUP_ADD && op->a == handle) handle = -op->dst;
+                else if (op->op == COPY && op->a == handle) handle = op->dst;
+                else if ((op->op == COPY || op->op == THREAD_START || op->op == TASK_SPAWN) && op->dst == handle)
+                    handle = 0;
+            } else if (handle < 0 && op->op == GROUP_EXIT && op->dst == -handle) continue;
+            paths.identity = handle;
+            advance(g, &paths, pc, state, true);
+        }
+    }
+}
+
+static void protect_arguments(ResultUse *use, Instance *callee, Outputs *out) {
+    Record *r = output_fields(callee);
+    for (int slot = 1; slot <= callee->arguments; ++slot) {
+        if (!use->inputs[slot]) continue;
+        uint64_t overlap = out->late_reads[slot] & use->existing;
+        while (overlap) {
+            int field = __builtin_ctzll(overlap);
+            int offset = use->inputs[slot] - use->targets[field];
+            int width = use->indexed & (UINT64_C(1) << field) ? 1 : value_slots(r->fields[field].type);
+            if (offset >= 0 && offset < width)
+                error(use->call->token, "'%s' may read the argument after writing '%s', use copy(...) on the argument",
+                      callee->function->name->text, r->fields[field].name->text);
+            overlap &= overlap - 1;
+        }
+    }
+}
+
+static void protect_existing(ResultUse *use, Instance *callee) {
+    if (use->call->inactive || !use->existing) return;
+    Graph *g = callee->graph;
+    if (!g || !g->outputs) return;
+    Outputs *out = g->outputs;
+    if (out->late_reads && use->inputs) protect_arguments(use, callee, out);
+    if (!(callee->reason_mask & (ERROR_MASK | ABSENT_MASK))) return;
+    uint64_t protected = use->existing & ~out->safe;
+    if (!protected) return;
+    int start = callee->arguments + 1;
+    int end = start + output_fields(callee)->slots;
+    Paths *paths = &out->paths;
+    if (!paths->length) *paths = new_paths(g);
+    else memset(paths->seen, 0, (size_t)paths->length * sizeof(unsigned));
+    for (int pc = 0; pc < paths->length; ++pc) {
+        Instruction *op = g->code[pc];
+        if (op->inactive || op->op != WRITE_BINDING || op->dst < start || op->dst >= end) continue;
+        if (out->slots[op->dst - start] & protected) follow(paths, pc + 1, 1);
+    }
+    while (paths->count) {
+        int pc = paths->queue[--paths->count];
+        unsigned state = paths->pending[pc];
+        paths->pending[pc] = 0;
+        if (advance(g, paths, pc, state, false) & (ERROR_MASK | ABSENT_MASK))
+            error(use->call->token, "'%s' may write a named result before err or none, bind to a new name first",
+                  callee->function->name->text);
+    }
+    out->safe |= protected;
+}
+
+static void leaving(Resource *r, Token *t, bool failure) {
+    if (failure && (r->cleanup || r->record->worker || r->record->task)) return;
+    error(t, "linear value '%s' is not ended on this %s path, call '%s'%s",
+          r->name->text, failure ? "failure" : "normal", r->record->destroyers->name->text,
+          failure && !r->destroyer_input ? " or provide fail=" : "");
+}
+
+static void duties(Graph *g, Instance *fn, bool pending) {
+    if (!fn->resources) return;
+    Paths paths = new_paths(g);
+    int length = paths.length;
+    size_t bytes = sizeof(unsigned) * (size_t)length;
+    size_t steps = 0;
+    for (Resource *r = fn->resources; r; r = r->next) {
+        if (pending && !r->record->task) continue;
+        if ((steps += length) > 50000000) error(r->name, "linear analysis limit reached, split the function");
+        memset(paths.seen, 0, bytes);
+        for (int j = 0; j < length; ++j) {
+            Instruction *op = g->code[j];
+            if (op->op == ACQUIRE && op->resource == r) follow(&paths, j + 1, 1);
+        }
+        while (paths.count) {
+            int pc = paths.queue[--paths.count];
+            unsigned state = paths.pending[pc];
+            paths.pending[pc] = 0;
+            Instruction *op = g->code[pc];
+            if (op->op == CONSUME && op->resource == r) continue;
+            if (pending) {
+                if (!advance(g, &paths, pc, state, true)) continue;
+                defer_orphan(r->record);
+                while (paths.count) paths.pending[paths.queue[--paths.count]] = 0;
+                break;
+            }
+            if (op->op == ACQUIRE && op->resource == r)
+                error(op->token, "cannot overwrite live linear value '%s'", r->name->text);
+            if (op->op == FINISH || op->tail || (op->op == END_BINDING && op->dst == r->slot))
+                leaving(r, op->token, false);
+            if (advance(g, &paths, pc, state, false)) leaving(r, op->token, true);
+        }
+    }
+}
+
+static bool managed_type(Type type) {
+    return owned_type(type) || type == UNION_SLOT;
+}
+
+static bool managed(Instruction *op) {
+    switch (op->op) {
+    case COPY: return managed_type(op->imm);
+    case GET: return sequence(element(instruction_type(op->imm)));
+    case POP: case REMOVE: case REDUCE: return sequence(element(instruction_type(op->imm)));
+    case TASK_AWAIT: case THREAD_JOIN: case INVOKE: return owned_type(transfer_type(op->callee));
+    case TABLE_NEW: case TABLE_CLEAR: case TABLE_COLLECT: case TABLE_COMBINE: return true;
+    case TABLE_GET: case TABLE_REMOVE: case TABLE_READ: return owned_type((Type)(op->imm >> 32));
+    case DB_NEW: case DB_BEGIN: case DB_ONLY: case DB_RESTRICT: case DB_PROTECT: case DB_CAP: return true;
+    case TEXT: case TEXT16: case TRANSCODE: case CONCAT: case FORMAT: case TEXT_EXTEND:
+    case TEXT_REPEAT: case TEXT_JOIN: case TEXT_FORMAT:
+    case NEW_LIST: case VIEW_LIST: case VIEW: case CLONE: case STACK_ARGS: case ARRAY_STORAGE:
+    case ROW_NEW: case ROW_CLONE: case ROW_ORDER:
+    case STRING_OP: case CATCH: case INPUT: return true;
+    default: return false;
+    }
+}
+
+static int owners(Graph *g, Instance *fn, bool include_linear) {
+    g->index = allocate(sizeof(int) * fn->slots);
+    g->slots = allocate(sizeof(int) * fn->slots);
+    int count = 0;
+    int arg = 1;
+    for (int j = 0; j < fn->function->count; ++j) {
+        Record *r = record(fn->args[j]);
+        int n = value_slots(fn->args[j]);
+        for (int k = 0; k < n; ++k) {
+            if (managed_type(r ? r->flat[k] : fn->args[j])) g->index[arg + k] = ++count;
+        }
+        arg += n;
+    }
+    for (Instruction *i = fn->first; i; i = i->next) {
+        if (((i->op == INVOKE || i->op == THREAD_JOIN || i->op == TASK_AWAIT) &&
+             record(transfer_type(i->callee))) || i->op == OPEN_VIEW ||
+            i->op == ROW_GET || i->op == ROW_REMOVE) {
+            Type type = row_operation(i) ? row_operand(i) : (Type)i->imm;
+            Record *r = record(type);
+            int n = value_slots(type);
+            for (int k = 0; k < n; ++k)
+                if (managed_type(r ? r->flat[k] : type) && !g->index[i->dst + k])
+                    g->index[i->dst + k] = ++count;
+        } else if (i->dst && managed(i) && !g->index[i->dst]) g->index[i->dst] = ++count;
+    }
+    if (!include_linear) {
+        for (Resource *r = fn->resources; r; r = r->next)
+            for (int j = 0; j < r->record->slots; ++j) g->index[r->slot + j] = 0;
+    }
+    for (int j = 1; j < fn->slots; ++j) g->slots[g->index[j]] = j;
+    g->words = (count + 64) / 64;
+    return count;
+}
+
+int *managed_slots(Instance *fn) {
+    Graph g = {0};
+    return owners(&g, fn, true) ? g.index : NULL;
+}
+
+static void drop_after(Instruction *after, int slot) {
+    Instruction *op = allocate(sizeof(Instruction));
+    *op = (Instruction){.op = DROP, .profile = after->profile, .token = after->token,
+                        .dst = slot, .next = after->next};
+    after->next = op;
+}
+
+static void visit(int slot, Graph *g, uint64_t *live, bool write, Instruction *after) {
+    int id = g->index[slot];
+    if (!id) return;
+    uint64_t mask = UINT64_C(1) << (id % 64);
+    uint64_t *word = live + id / 64;
+    if (after && !(*word & mask)) drop_after(after, slot);
+    if (write) *word &= ~mask;
+    else *word |= mask;
+}
+
+static void transfer(Graph *g, Instruction *op, uint64_t *live, bool drop, bool edge) {
+    if (op->op >= READ_BINDING || op->op == IF_TAG || op->op == IF_REASON) return;
+    Instruction *after = drop ? op : NULL;
+    bool modifies = op->dst == op->a || op->dst == op->b || op->dst == op->c ||
+                    op->op == APPEND || op->op == EXTEND || op->op == SET ||
+                    op->op == PAR_STORE || op->op == PAR_FOR || op->op == PAR_UNIQUE ||
+                    op->op == TABLE_PUT || op->op == TABLE_REPLACE || op->op == TABLE_UPDATE ||
+                    op->op == SORT || op->op == REVERSE || op->op == INSERT ||
+                    row_mutation(op->op) || (op->op == NEW_LIST && path_indices(op));
+    if (op->dst) visit(op->dst, g, live, !edge && !modifies, after);
+    if (row_operation(op)) {
+        int results = row_slots(op, 0), args = row_slots(op, 1);
+        for (int j = 1; j < results; ++j) visit(op->dst + j, g, live, !edge, after);
+        for (int j = 0; j < args; ++j) visit(op->a + j, g, live, false, after);
+        visit(op->b, g, live, false, after);
+    } else if (vector_op(op)) {
+        int groups[] = {op->dst, op->a, op->b, op->c};
+        for (unsigned k = 0; k < 4; ++k) {
+            if (!groups[k]) continue;
+            int count = vector_slots(op, k);
+            for (int j = k == 0; j < count; ++j) visit(groups[k] + j, g, live, !k && !edge && !modifies, after);
+        }
+    } else if (op->op == INVOKE || thread_edge(op)) {
+        if (op->op == THREAD_START && op->b) visit(op->b, g, live, false, after);
+        for (int j = 1; j < call_outputs(op); ++j)
+            visit(op->dst + j, g, live, !edge, after);
+        for (int j = 0; j < call_inputs(op); ++j)
+            visit(op->a + j, g, live, false, after);
+    } else if (op->op == VIEW_LIST || op->op == STACK_ARGS || op->op == COV_SAMPLE) {
+        int count = op->op == STACK_ARGS ? stack_slots(op) : (int)op->imm;
+        for (int j = 0; j < count; ++j) visit(op->a + j, g, live, false, after);
+    } else if (op->op == TEXT_JOIN || op->op == TEXT_FORMAT) {
+        for (int j = 0; j < (int)(op->imm & TEXT_PARTS); ++j) visit(op->a + j, g, live, false, after);
+        if (op->b && op->b != op->dst) visit(op->b, g, live, false, after);
+    } else if (op->op == OPEN_VIEW) {
+        for (int j = 1; j < value_slots(op->imm); ++j) visit(op->dst + j, g, live, true, after);
+        visit(op->a, g, live, false, after);
+    } else if ((op->op == FINISH && op->a) || op->op == KEEP_ALIVE || op->op == BORROW_VIEW) {
+        for (int j = 0; j < value_slots(op->imm); ++j) visit(op->a + j, g, live, false, after);
+    } else {
+        visit(op->a, g, live, false, after);
+        visit(op->b, g, live, false, after);
+        visit(op->c, g, live, false, after);
+        for (unsigned j = 1; j < path_indices(op); ++j) visit(op->c + (int)j, g, live, false, after);
+    }
+}
+
+static void merge(uint64_t *dst, uint64_t *src, int words) {
+    for (int j = 0; j < words; ++j) dst[j] |= src[j];
+}
+
+static void live_out(Graph *g, Block *b, uint64_t *live) {
+    memset(live, 0, sizeof(uint64_t) * g->words);
+    for (int j = 0; j < 2; ++j) {
+        if (b->next[j] >= 0) merge(live, g->blocks[b->next[j]].in, g->words);
+    }
+}
+
+static void lifetimes(Graph *g, Instance *fn) {
+    size_t bytes = sizeof(uint64_t) * g->words;
+    uint64_t *live = allocate(bytes);
+    for (int j = 0; j < g->count; ++j) {
+        g->blocks[j].in = allocate(bytes);
+        g->blocks[j].arrivals = allocate(bytes);
+    }
+    for (int j = 1; j <= fn->arguments; ++j) visit(j, g, g->blocks[0].arrivals, false, NULL);
+    bool changed;
+    do {
+        changed = false;
+        for (int j = g->count - 1; j >= 0; --j) {
+            Block *b = &g->blocks[j];
+            live_out(g, b, live);
+            for (int pc = b->end; pc > b->begin;) transfer(g, g->code[--pc], live, false, false);
+            if (memcmp(b->in, live, bytes)) {
+                memcpy(b->in, live, bytes);
+                changed = true;
+            }
+        }
+    } while (changed);
+    for (int j = 0; j < g->count; ++j) {
+        Block *b = &g->blocks[j];
+        live_out(g, b, live);
+        Instruction *last = g->code[b->end - 1];
+        if (terminator(last)) {
+            transfer(g, last, live, false, true);
+            if (tag_arm(last) && !(last->imm & TAG_FIRST)) {
+                merge(live, b->arrivals, g->words);
+                memset(b->arrivals, 0, bytes);
+            }
+            for (int k = 0; k < 2; ++k) {
+                if (b->next[k] >= 0) merge(g->blocks[b->next[k]].arrivals, live, g->words);
+            }
+            live_out(g, b, live);
+        }
+        for (int pc = b->end; pc > b->begin;) {
+            Instruction *op = g->code[--pc];
+            transfer(g, op, live, !terminator(op), false);
+        }
+    }
+    Instruction head = {.token = fn->function->name, .profile = fn->profile, .next = fn->first};
+    Instruction *prev = &head;
+    for (int j = 0; j < g->count; ++j) {
+        Block *b = &g->blocks[j];
+        Instruction *first = g->code[b->begin];
+        while (prev->next != first) prev = prev->next;
+        if (first->op == LABEL) prev = first;
+        for (int k = 0; k < g->words; ++k) {
+            uint64_t dead = b->arrivals[k] & ~b->in[k];
+            while (dead) {
+                int id = k * 64 + __builtin_ctzll(dead);
+                drop_after(prev, g->slots[id]);
+                dead &= dead - 1;
+            }
+        }
+    }
+    fn->first = head.next;
+}
+
+static bool expand_copies(Instance *fn) {
+    bool local_text = false;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->op == TEXT_FORMAT && op->scratch) local_text = true;
+        if (op->op != COPY || vector_type(op->imm) || !record(op->imm)) continue;
+        Record *r = record(op->imm);
+        int n = value_slots(op->imm);
+        op->imm = r->flat[0];
+        for (int j = 1; j < n; ++j) {
+            Instruction *i = allocate(sizeof(Instruction));
+            *i = *op;
+            ++i->dst;
+            ++i->a;
+            i->imm = r->flat[j];
+            op->next = i;
+            op = i;
+        }
+    }
+    return local_text;
+}
+
+typedef struct {
+    Instruction *source;
+    int block;
+    bool seen;
+} TextUse;
+
+static void escape(TextUse *slot) {
+    if (slot->source) slot->source->scratch = 0;
+    slot->seen = true;
+}
+
+static void text_storage(Instance *fn, Graph *g) {
+    TextUse *slots = allocate(sizeof(TextUse) * ((size_t)fn->slots + 1));
+    for (int j = 0; j <= fn->arguments; ++j) slots[j].seen = true;
+    for (int j = 0; j < g->count; ++j) {
+        Block *block = g->blocks + j;
+        for (int pc = block->begin; pc < block->end; ++pc) {
+            Instruction *op = g->code[pc];
+            if (op->op >= READ_BINDING || op->op == IF_TAG || op->op == IF_REASON) continue;
+            TextUse *dst = slots + op->dst, *input = slots + op->a;
+            if (dst->seen) escape(dst);
+            if (input->source && input->block != j) escape(input);
+            if (slots[op->b].source && slots[op->b].block != j) escape(slots + op->b);
+            switch (op->op) {
+            case COPY:
+                if (string(op->imm) && !dst->seen && input->source)
+                    *dst = *input;
+                else escape(input);
+                break;
+            case TEXT_FORMAT: case TEXT_JOIN:
+                if (op->op == TEXT_FORMAT && op->scratch) {
+                    if (dst->seen) op->scratch = 0;
+                    else *dst = (TextUse){op, j, true};
+                }
+                for (int k = 0; k < (int)(op->imm & TEXT_PARTS); ++k) {
+                    TextUse *part = input + k;
+                    if (part->source && part->block != j) escape(part);
+                    part->seen = true;
+                }
+                break;
+            case COMPARE: case LENGTH: case PRINT: case DISPLAY: case PARSE_INT: case GET: case ARRAY_STORAGE:
+            case CHECK_INDEX: case PREFETCH:
+            case COUNT: case FIND: case SUBSTRING: case CONCAT:
+                break;
+            case STRING_OP:
+                if ((op->imm & 255) != STARTS && (op->imm & 255) != ENDS) escape(input);
+                escape(slots + op->b);
+                break;
+            case TASK_SPAWN: case TASK_AWAIT: case THREAD_START: case THREAD_JOIN: case PAR_FOR: case INVOKE:
+                for (int k = 0; k < call_inputs(op); ++k) escape(input + k);
+                for (int k = 0; k < call_outputs(op); ++k) escape(dst + k);
+                if (op->op == THREAD_START && op->b) escape(slots + op->b);
+                break;
+            case STACK_ARGS:
+                for (int k = 0; k < stack_slots(op); ++k) escape(input + k);
+                break;
+            case ROW_APPEND: case ROW_SET: case ROW_INSERT: case ROW_GET: case ROW_REMOVE:
+                for (int k = row_slots(op, 1); k; --k) escape(input + k - 1);
+                for (int k = row_slots(op, 0); k; --k) escape(dst + k - 1);
+                break;
+            case FINISH: case BORROW_VIEW: case KEEP_ALIVE:
+                if (op->a) for (int k = 0; k < value_slots(op->imm); ++k) escape(input + k);
+                break;
+            case DB_WRITE:
+                for (int k = 0; k < (int)op->imm; ++k) escape(slots + op->b + k);
+                escape(input);
+                break;
+            default:
+                escape(input);
+                escape(slots + op->b);
+                break;
+            }
+            dst->seen = true;
+            input->seen = true;
+            slots[op->b].seen = true;
+            escape(slots + op->c);
+        }
+    }
+    unsigned unhandled = 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->op == TEXT_FORMAT && op->scratch == UINT32_MAX) fn->format_bounds = true;
+        else if (op->op == TEXT_FORMAT && op->scratch) {
+            op->imm |= (uint64_t)op->scratch << 16;
+            op->reasons = 0;
+        }
+        unhandled |= op->reasons & ~op->handled;
+    }
+    if (!(unhandled & (1u << E_MEMORY))) fn->reason_mask &= ~(1u << E_MEMORY);
+}
+
+void check_flow(Instance *fn) {
+    if (fn->scalar_locals) lower_scalar_fields(fn);
+    bool local_text = expand_copies(fn);
+    if (fn->pointers && fn->pointers->child_groups) project_lifetimes(fn);
+    Graph g = graph(fn);
+    if (g.row_addresses) check_row_addresses(&g);
+    Record *tracked = is_constructor(fn->function) ? record(fn->result) : output_fields(fn);
+    if (tracked) initialized_fields(&g, fn, tracked);
+    if (local_text) text_storage(fn, &g);
+    bool decisions = false, labels = false;
+    for (int j = 0; j < g.count; ++j) {
+        Instruction *first = g.code[g.blocks[j].begin];
+        labels |= first->op == LABEL && first->imm == GOTO_DIRECT;
+        decisions |= g.code[g.blocks[j].end - 1]->direction != 0;
+    }
+    if (labels) mark_paths(&g, false);
+    if (decisions) mark_paths(&g, true);
+    ownership(&g);
+    if (g.addresses && fn->resources) atomic_lifetimes(&g, fn);
+    if (fn->resources) {
+        for (Instruction *op = fn->first; op; op = op->next)
+            if (op->op == GROUP_ADD && !op->inactive) op->group->active = true;
+    }
+    if (fn->resources || g.outputs) {
+        fn->graph = allocate(sizeof(Graph));
+        *fn->graph = g;
+    }
+    if (owners(&g, fn, false)) lifetimes(&g, fn);
+    Instruction **tail = &fn->first;
+    size_t pc = 0;
+    fn->last = NULL;
+    while (*tail) {
+        Instruction *op = *tail;
+        if (op->op == PROOF_SITE) op->obligation->pc = pc;
+        bool empty = op->op >= GROUP_ENTER && op->op <= GROUP_EXIT && !op->group->active;
+        bool untracked = op->resource && !op->resource->cleanup && !op->resource->record->worker;
+        if (op->op >= KEEP_ALIVE || empty || untracked) *tail = op->next;
+        else {
+            ++pc;
+            fn->last = op;
+            tail = &op->next;
+        }
+    }
+}
+
+void collect_orphans(Instance *fn) {
+    if (fn->resources) duties(fn->graph, fn, true);
+}
+
+void check_duties(Instance *fn) {
+    if (fn->resources) duties(fn->graph, fn, false);
+    for (ResultUse *use = fn->result_uses; use; use = use->next)
+        for (size_t j = 0; j < target_count(use->call); ++j)
+            protect_existing(use, target_at(use->call, j));
+}

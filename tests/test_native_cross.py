@@ -1,0 +1,186 @@
+import json
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import unittest
+
+from example_runner import emulator
+from support import CompilerCase
+
+
+TARGETS = {"aarch64": "armv8.2-a", "riscv64": "rv64gc"}
+
+
+class CrossCase(CompilerCase):
+    def output(self, text, expected):
+        self.source(text)
+        for target in TARGETS:
+            with self.subTest(target=target):
+                self.build(target, "--asm")
+                self.expect(target, expected.encode())
+
+    def build(self, target, *options):
+        output = self.command("build", "--target=" + target, *options).stdout
+        return (self.work / "main").read_bytes(), output
+
+    def run_target(self, target, **kwargs):
+        qemu = emulator(target)
+        if not qemu:
+            self.skipTest("requires qemu-" + target)
+        options = dict(cwd=self.work, input=b"", capture_output=True, timeout=10)
+        options.update(kwargs)
+        result = subprocess.run([qemu, self.work / "main"], **options)
+        self.assertGreaterEqual(result.returncode, 0, result.stderr)
+        return result
+
+    def expect(self, target, output, status=0, diagnostics=b""):
+        result = self.run_target(target)
+        self.assertEqual(result.returncode, status, result.stderr)
+        self.assertEqual(result.stderr, diagnostics)
+        self.assertEqual(result.stdout, output)
+
+
+class CrossOutput(CrossCase):
+    def test_target_selection_and_artifact_cache(self):
+        self.source("""comptime if target.arch == aarch64 { print("arm") }
+else comptime if target.arch == riscv64 { print("risc") }
+else { print("x86") }
+print(target.arch, target.os, target.vector.bytes)
+""")
+        images = {}
+        for arch, profile in TARGETS.items():
+            with self.subTest(arch=arch):
+                image, raw = self.build(arch, "--build-record")
+                images[arch] = image
+                facts = {(r["subject"], r["field"]): r["value"] for r in json.loads(raw)}
+                self.assertEqual(facts["program", "target"], f"Linux {arch} {profile}")
+                self.assertEqual(facts["image", "CPU guard"], "none")
+                self.assertEqual(image, self.build(profile, "-j1")[0])
+                self.assertEqual(image, self.build(profile, "-j4", "--no-cache")[0])
+                self.command("build", env=dict(os.environ, QSARCH=arch, QSOS="linux"))
+                self.assertEqual(image, (self.work / "main").read_bytes())
+                target = "--target=" + profile
+                self.assertIn(profile.encode(), self.command("lower", target).stdout)
+                self.assertIn(arch.encode(), self.command("hints", "size", target).stdout)
+                self.assertIn(profile.encode(), self.command("lower", "--forms", target).stdout)
+                self.assertIn(arch.encode(), self.command("prove", "--assumptions", target).stdout)
+        self.assertNotEqual(*images.values())
+        self.assertEqual(self.command("run").stdout, b"x86\nx86_64 linux 32\n")
+        for arch, image in images.items():
+            with self.subTest(execution=arch):
+                self.assertEqual(image, self.build(arch)[0])
+                self.expect(arch, b"arm\naarch64 linux 16\n" if arch == "aarch64" else b"risc\nriscv64 linux 0\n")
+
+    def test_elf_permissions_and_exact_instruction_listing(self):
+        self.source('print("hello")')
+        for arch in TARGETS:
+            with self.subTest(arch=arch):
+                arm = arch == "aarch64"
+                image, listing = self.build(arch, "--asm")
+                self.assertEqual(image, self.build(arch)[0])
+                self.assertEqual(image[:7], b"\x7fELF\x02\x01\x01")
+                self.assertEqual(struct.unpack_from("<HHI", image, 16), (3, 183 if arm else 243, 1))
+                self.assertEqual(struct.unpack_from("<QQQI", image, 24), (176, 64, 0, 0 if arm else 4))
+                self.assertEqual(struct.unpack_from("<HHH", image, 52), (64, 56, 2))
+                load = struct.unpack_from("<IIQQQQQQ", image, 64)
+                self.assertEqual(load, (1, 5, 0, 0, 0, len(image), len(image), 65536 if arm else 4096))
+                self.assertEqual(struct.unpack_from("<IIQQQQQQ", image, 120), (0x6474e551, 6, 0, 0, 0, 0, 0, 16))
+                self.assertIn(b"_start:", listing)
+                self.assertIn(b"rt_output:", listing)
+                self.assertIn(b"svc #0" if arm else b"ecall", listing)
+                self.assertIn(b"adrp " if arm else b"auipc ", listing)
+                self.assertIn(b"bl " if arm else b"jal ra,", listing)
+                self.assertNotIn(b"syscall", listing)
+                rebuilt = bytearray()
+                for address, field in re.findall(rb"(?m)^([a-f0-9]{8})  ([a-f0-9]+)  ", listing):
+                    self.assertEqual(int(address, 16), len(rebuilt))
+                    rebuilt.extend(bytes.fromhex(field.decode()))
+                self.assertEqual(bytes(rebuilt), image)
+                layout = self.build(arch, "--layout")[1]
+                self.assertIn(b"output and error", layout)
+                self.assertIn(b".text", layout)
+                self.assertIn(b".rodata", layout)
+
+    def test_constant_status_omits_output_setup(self):
+        self.source("int main() { return 232 }")
+        for arch in TARGETS:
+            with self.subTest(arch=arch):
+                image, listing = self.build(arch, "--asm")
+                self.assertLess(len(image), 240)
+                self.assertNotIn(b"rt_output:", listing)
+                self.assertEqual(listing.count(b"svc #0" if arch == "aarch64" else b"ecall"), 1)
+                self.assertIn(b"peak 0 bytes", self.command("stack", "--target=" + arch).stdout)
+                self.expect(arch, b"", 232)
+
+    def test_wide_constants_embedded_nul_and_page_crossings(self):
+        text = "πabc" * 16385
+        self.source('print("a\\0b", utf16("😀"), -7.25, 42, true)\nprint("' + text + '")\nprint("done")')
+        expected = ("a\0b 😀 -7.25 42 true\n" + text + "\ndone\n").encode()
+        for arch in TARGETS:
+            with self.subTest(arch=arch):
+                self.build(arch)
+                self.expect(arch, expected)
+
+    def test_output_failure_reports_source_line(self):
+        self.source('\n\nprint("first")\nprint("unreachable")')
+        for arch in TARGETS:
+            with self.subTest(arch=arch), open("/dev/full", "wb") as full:
+                self.build(arch)
+                result = self.run_target(arch, capture_output=False, stdout=full, stderr=subprocess.PIPE)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stderr, b"err at line 3: WriteFailed\n")
+
+    def test_unsupported_architecture_and_directives_are_errors(self):
+        for args, env in [
+            (["--target=aarch64"], {"QSARCH": "amd64"}),
+            (["--target=v3"], {"QSARCH": "riscv64"}),
+            (["--target=rv32gc"], {}),
+            (["--target=aarch64", "--cpu=zen5"], {}),
+            (["--target=riscv64", "--numa"], {}),
+            ([], {"QSOS": "windows"}),
+            ([], {"QSCHIP": "unknown"}),
+        ]:
+            with self.subTest(args=args, env=env):
+                self.source("print(1)")
+                self.command("build", *args, env=dict(os.environ, **env), status=1)
+                self.assertFalse((self.work / "main").exists())
+        self.source("ebx int n = 12\nprint(n)")
+        for arch in TARGETS:
+            with self.subTest(arch=arch):
+                error = self.command("build", "--target=" + arch, status=1).stderr
+                self.assertIn(arch.encode(), error)
+                self.assertFalse((self.work / "main").exists())
+
+    def test_replay_rejects_corrupt_instructions_and_wrong_isa(self):
+        self.source('print("ok")')
+        for arch in TARGETS:
+            with self.subTest(arch=arch):
+                image = self.build(arch)[0]
+                target = "--target=" + arch
+
+                def verify(arg=target):
+                    return self.command("verify", "main", "--file", "main.q", arg, status=1).stderr
+
+                self.assertIn(b"bytes match", verify())
+                self.assertIn(b"invalid ELF header", verify("--target=v1"))
+                for offset, word, reason in [
+                    (176, 0xffffffff, b"unknown or truncated instruction"),
+                    (176, 0x17ffffff if arch == "aarch64" else 0xffdff06f, b"branch outside"),
+                    (180, 0x90000fe1 if arch == "aarch64" else 0x10000597, b"invalid constant reference"),
+                    (68, 7, b"invalid segment"),
+                ]:
+                    broken = bytearray(image)
+                    struct.pack_into("<I", broken, offset, word)
+                    (self.work / "main").write_bytes(broken)
+                    self.assertIn(reason, verify())
+
+    @unittest.skipUnless(os.environ.get("QS_IMAGE_TEST"), "requires the artifact validator")
+    def test_structural_decoder_fuzz(self):
+        validator = Path(os.environ["QS_IMAGE_TEST"]).resolve()
+        self.source('print("hello", true)')
+        for arch in TARGETS:
+            with self.subTest(arch=arch):
+                self.build(arch)
+                subprocess.run([validator, self.work / "main"], check=True, timeout=30)

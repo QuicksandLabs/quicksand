@@ -1,0 +1,535 @@
+import os
+import subprocess
+
+from support import CompilerCase
+
+
+class Threads(CompilerCase):
+    worker = "square(int x) { return x * x }\n"
+
+    def test_typed_entry_and_reverse_join(self):
+        self.output("""
+#import <thread>
+worker(int a, int b = 5) { return a * 100 + b }
+a = thread.start(worker, 20, name = "first", stack = 256KiB)
+b = thread.start(worker, 10, b = 7, name = "second")
+print(thread.join(b), join(a))
+""", "1007 2005\n")
+
+    def test_imports_and_generic_worker(self):
+        self.output("""
+#from <thread> import start, join
+identity(x) { return x }
+a = start(identity, "quicksand")
+b = start(identity, 810)
+print(join(a), join(b))
+""", "quicksand 810\n")
+
+    def test_joins_zero_argument_worker(self):
+        self.output("""
+worker() { print("done") }
+t = thread.start(worker)
+join(t)
+print("after")
+""", "done\nafter\n")
+
+    def test_move_thread_and_pass_result(self):
+        self.output(self.worker + """
+fork(int x) { return thread.start(square, x) }
+handle = fork(22)
+moved = handle
+print(join(moved), join(fork(-5)))
+""", "484 25\n")
+
+    def test_owned_result_spans_slots(self):
+        self.output("""
+worker() { return 1, "hi" + "there", [2,3] }
+t = thread.start(worker)
+x, y, z = join(t)
+print(x, y, z)
+""", "1 hithere [2, 3]\n")
+
+    def test_arguments_are_independent(self):
+        self.output("""
+struct Box { str label; list(int) values }
+worker(Box x) {
+    x.values[0] = 11
+    x.label = x.label + "cd"
+    return x
+}
+x = Box("ab", [3,4])
+t = thread.start(worker, x)
+x.values.append(12)
+y = join(t)
+print(x.label, x.values, y.label, y.values)
+""", "ab [3, 4, 12] abcd [11, 4]\n")
+
+    def test_nested_ownership_and_reversed_views(self):
+        self.output("""
+worker(list(list(int)) rows) { rows[1].append(5); return rows }
+d = [[1,2], [7,8]]
+t = thread.start(worker, d[::-1])
+d[1][1] = -20
+print(join(t), d)
+""", "[[7, 8], [1, 2, 5]] [[1, 2], [7, -20]]\n")
+
+    def test_shared_swiss_table(self):
+        self.output("""
+worker(dict(int, str) data) { data[10] = "new"; return data }
+d = {10: "o" + "ld", 11: "abc"}
+t = thread.start(worker, d)
+d[9] = "other"
+print(join(t), d)
+""", "{10: new, 11: abc} {10: old, 11: abc, 9: other}\n")
+
+    def test_nested_workers(self):
+        self.output("""
+worker(str x) { return x + "!" }
+parent(str msg) {
+    a = thread.start(worker, msg)
+    b = thread.start(worker, msg)
+    return join(a) + join(b)
+}
+t = thread.start(parent, "abc" + "d")
+print(join(t))
+""", "abcd!abcd!\n")
+
+    def test_direct_result_survives_child_exit(self):
+        self.output("""
+worker(int n) { return [i for i in 0..n] }
+t = thread.start(worker, 234567)
+numbers = join(t)
+numbers.append(44)
+print(numbers.len(), numbers[129111], numbers[-1])
+""", "234569 129111 44\n")
+
+    def test_repeated_handoffs(self):
+        self.output("""
+worker(int i) { return i, "x" * 40000 }
+total = 0
+for i in 0..127 {
+    t = thread.start(worker, i)
+    n, text = join(t)
+    total += text.len() + n
+}
+print(total)
+""", f"{128 * 40000 + sum(range(128))}\n")
+
+    def test_many_workers_one_owner(self):
+        workers = 24
+        self.output("""
+worker(list(int) xs, int k) {
+    xs[k] = -k
+    for i in 0..2000 { xs.append(i) }
+    return xs
+}
+source = [i for i in 0..40000]
+""" + "".join(f"w{j} = thread.start(worker, source, {j})\n" for j in range(workers)) +
+                    "source[3] = 11\ntotal = 0\n" +
+                    "".join(f"a{j} = join(w{j})\ntotal += a{j}[{j}] + a{j}[-1]\n"
+                            for j in reversed(range(workers))) +
+                    "print(total, source[3], source.len())\n",
+                    f"{workers * 2000 - sum(range(workers))} 11 40001\n")
+
+    def test_panic_is_a_join_error(self):
+        self.output("""
+worker(int x) { if x < 0 { panic("bad" + " argument") }; return x }
+t = thread.start(worker, -1)
+match join(t) { err(reason) => { print("caught", reason) } }
+""", "caught Panicked\n")
+
+    def test_worker_error_retains_reason(self):
+        self.output("""
+worker(str msg) { if msg.len() > 2 { err(msg + " failed") }; return 12 }
+t = thread.start(worker, "load")
+match join(t) { err(reason) => { print(reason) } }
+""", "load failed\n")
+
+    def test_parent_failure_waits_for_worker(self):
+        self.source("""
+worker() { print("worker") }
+t = thread.start(worker)
+panic("parent")
+""")
+        result = self.command("run", status=1)
+        self.assertEqual(result.stdout, b"worker\n")
+        self.assertIn(b"panic at line 4: parent", result.stderr)
+
+    def test_worker_failure_during_parent_cleanup(self):
+        self.source("""
+worker() { panic("inside") }
+t = thread.start(worker)
+panic("parent")
+""")
+        result = self.command("run", status=1)
+        self.assertIn(b"panic at line 4: parent\nsecondary err at line 4: Panicked", result.stderr)
+
+    def test_explicit_stack_limit(self):
+        self.fails(self.worker + "t = thread.start(square, 8, stack = 1)\nprint(join(t))", "Panicked", "err")
+
+    def test_invalid_worker_and_handle_use(self):
+        for body, message in [
+            ("t = thread.start(square, 3)", "call 'join'"),
+            ("thread.start(square, 3)", "discard a linear value"),
+            ("t = thread.start(square, 1)\njoin(t)\njoin(t)", "moved value"),
+            ("t = thread.start(square, 3)\nt = thread.start(square, 2)\njoin(t)", "overwrite live"),
+            ("t = thread.start(square, 4)\nu = t\njoin(u)\njoin(t)", "moved value"),
+            ("t = thread.start(square, 2)\nprint(t)\njoin(t)", "linear value"),
+            ("join(1)", "thread handle"),
+            ("thread.start(5)", "named worker"),
+            ("thread.start(absent, 4)", "worker function"),
+            ("thread.start(square)", "missing argument"),
+            ("thread.start(square, 4, stack = 0)", "thread stack"),
+            ("thread.start(square, 4, stack = 1MiB)", "thread stack"),
+            ("thread.start(square, 4, core = -1)", "thread core"),
+            ("thread.start(square, 4, name = 2)", "str"),
+            ("thread.start(square, 4, name = \"a\", name = \"b\")", "supplied twice"),
+            ("thread.start(square, name = \"a\", x = 2)", "precede thread options"),
+        ]:
+            with self.subTest(body=body):
+                self.reject(self.worker + body, message)
+
+    def test_linear_argument_cannot_escape(self):
+        self.reject("""
+linear(close) struct Handle { int id }
+close(Handle h) { _ = destruct h }
+worker(Handle h) { close(h) }
+t = thread.start(worker, Handle(6))
+join(t)
+""", "cannot transfer")
+
+    def test_reject_thread_effect(self):
+        self.reject(self.worker + """
+effects(alloc, io.write) main() {
+    t = thread.start(square, 6)
+    print(join(t))
+}
+""", "effect 'thread.spawn'")
+
+    def test_reachable_code_selects_allocator(self):
+        call = "t = thread.start(square, 3); print(join(t))"
+        for body, threaded in [
+            (call, True),
+            ("if false { " + call + " }\nprint(9)", False),
+            ("unused() { " + call + " }\nprint(9)", False),
+        ]:
+            with self.subTest(body=body):
+                self.source(self.worker + body)
+                asm = self.command("build", "--asm").stdout
+                report = self.command("hints", "mem").stdout
+                self.assertEqual(b"lwmalloc multithreaded" in report, threaded)
+                self.assertEqual(b"lwmalloc single-threaded" in report, not threaded)
+                self.assertEqual(b"\nrt_thread_start:" in asm, threaded)
+                self.assertEqual(b"\nrt_thread_join:" in asm, threaded)
+                self.assertEqual(b"lock " in asm, threaded)
+                self.assertNotIn(b"cpuid", asm)
+                self.assertNotIn(b"xgetbv", asm)
+                self.assertEqual(self.command("run").stdout, b"9\n")
+
+    def test_invalid_name_fails_before_worker_executes(self):
+        self.source("""
+worker() { print("unexpected") }
+t = thread.start(worker, name = "0123456789abcdef")
+join(t)
+""")
+        result = self.command("run", status=1)
+        self.assertEqual(result.stdout, b"")
+        self.assertIn(b"err at line 3: TooLong", result.stderr)
+
+    def test_pin_to_allowed_cpu(self):
+        cpu = min(os.sched_getaffinity(0))
+        self.output(self.worker + f"t = thread.start(square, 7, core = {cpu})\nprint(join(t))", "49\n")
+
+    def test_baseline_cpu_and_cache(self):
+        source = self.worker + "t = thread.start(square, 14)\nprint(join(t))"
+        qemu = os.environ.get("QS_QEMU")
+        for cpu in (1, 3, 4):
+            self.source(source)
+            options = ["build", f"--target=v{cpu}", "--asm"]
+            listing = self.command(*options).stdout
+            image = (self.work / "main").read_bytes()
+            self.assertEqual(self.command(*options).stdout, listing)
+            self.assertEqual(self.command(*options, "--no-cache").stdout, listing)
+            self.assertEqual((self.work / "main").read_bytes(), image)
+            if qemu:
+                run = subprocess.run([qemu, "-cpu", "qemu64", "./main"], cwd=self.work,
+                                     capture_output=True, timeout=10)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(run.stdout, b"196\n")
+
+    def test_available_respects_process_affinity(self):
+        self.source("#import <thread>\nprint(thread.available())")
+        listing = self.command("build", "--asm").stdout
+        self.assertNotIn(b"rt_thread_start", listing)
+        self.assertNotIn(b"lock ", listing)
+        workers = int(self.command("run").stdout)
+        allowed = os.sched_getaffinity(0)
+        self.assertGreaterEqual(workers, 1)
+        self.assertLessEqual(workers, len(allowed))
+        only = min(allowed)
+        pinned = subprocess.run(["./main"], cwd=self.work, capture_output=True, timeout=10,
+                                preexec_fn=lambda: os.sched_setaffinity(0, {only}))
+        self.assertEqual(pinned.returncode, 0, pinned.stderr)
+        self.assertEqual(pinned.stdout, b"1\n")
+
+    def test_worker_observes_pinning(self):
+        cpu = min(os.sched_getaffinity(0))
+        self.output(f"""
+worker() {{ return thread.available() }}
+t = thread.start(worker, core = {cpu})
+print(join(t))
+""", "1\n")
+
+    def test_deny_invalid_affinity_before_work(self):
+        self.source("""
+worker() { print("unexpected") }
+t = thread.start(worker, core = 8191)
+join(t)
+""")
+        if (os.cpu_count() or 1) >= 8192:
+            self.skipTest("all representable CPU numbers could be accessible")
+        result = self.command("run", status=1)
+        self.assertEqual(result.stdout, b"")
+        self.assertIn(b"err at line 3: Denied", result.stderr)
+
+    def test_record_layouts_publish_managed_fields(self):
+        source = """
+dataclass Item { int n; str label }
+worker(list(Item) source, int n) {
+    for i in 0..7 {
+        source[n].label = source[n].label + "!"
+        source[n].n += i
+    }
+    source.append(Item(-1, "extra"))
+    return source
+}
+LAYOUT items = [Item(i, "item" + str(i)) for i in 0..1024]
+first = thread.start(worker, items, 42)
+second = thread.start(worker, items, 42)
+items[42].label = "parent"
+a = join(first)
+b = join(second)
+print(items[42].label, a[42].label, b[42].n, a[-1].label, b.len())
+"""
+        for layout in ("aos", "soa", "aosoa(8)", "aosoa(line)"):
+            with self.subTest(layout=layout):
+                self.output(source.replace("LAYOUT", layout), "parent item42!!!!!!!! 70 extra 1026\n")
+
+    def test_scope_waits_for_entire_loop(self):
+        self.output("""
+worker() { print("worker") }
+thread.scope {
+    for i in 0..15 { thread.start(worker) }
+}
+print("done")
+""", "worker\n" * 16 + "done\n")
+
+    def test_nested_scopes(self):
+        self.output("""
+worker(str msg) { print(msg) }
+thread.scope {
+    thread.scope { thread.start(worker, "inner") }
+    print("between")
+    thread.start(worker, "outer")
+}
+print("done")
+""", "inner\nbetween\nouter\ndone\n")
+
+    def test_scope_closes_on_return_and_loop_exit(self):
+        self.output("""
+worker() { print("worker") }
+parent() {
+    thread.scope {
+        thread.start(worker)
+        return 3
+    }
+}
+print(parent())
+for i in 0..4 {
+    thread.scope {
+        thread.start(worker)
+        if i == 2 { break }
+        continue
+    }
+}
+print("done")
+""", "worker\n3\nworker\nworker\nworker\ndone\n")
+
+    def test_scope_drops_large_results(self):
+        self.output("""
+worker(int n) { return [i for i in 0..n] }
+thread.scope { for i in 0..15 { thread.start(worker, 100000 + i) } }
+print("done")
+""", "done\n")
+
+    def test_scope_explicit_join(self):
+        self.output(self.worker + """
+thread.scope {
+    t = thread.start(square, 2)
+    print(join(t))
+}
+""", "4\n")
+
+    def test_scope_observes_each_worker_failure(self):
+        self.source("""
+first() { err("first" + " failure") }
+second() { panic("second") }
+last() { print("last") }
+thread.scope {
+    thread.start(first)
+    thread.start(second)
+    thread.start(last)
+}
+print("unreached")
+""")
+        result = self.command("run", status=1)
+        self.assertEqual(result.stdout, b"last\n")
+        self.assertIn(b"first failure\nsecondary err", result.stderr)
+        self.assertIn(b"Panicked", result.stderr)
+
+    def test_scope_preserves_parent_failure(self):
+        self.source("""
+worker() { panic("secondary") }
+thread.scope {
+    thread.start(worker)
+    panic("parent")
+}
+""")
+        result = self.command("run", status=1)
+        self.assertIn(b"panic at line 5: parent", result.stderr)
+        self.assertIn(b"secondary err", result.stderr)
+        self.assertIn(b"Panicked", result.stderr)
+
+    def test_scope_dead_worker_does_not_require_cpu_features(self):
+        self.source("""
+#from <math> import popcount
+worker(int x) { print(popcount(x)) }
+thread.scope { if false { thread.start(worker, 7) } }
+print(9)
+""")
+        asm = self.command("build", "--asm").stdout
+        self.assertIn(b"popcnt", asm)
+        for instruction in (b"cpuid", b"xgetbv", b"rt_thread_", b"rt_group_"):
+            self.assertNotIn(instruction, asm)
+        self.assertEqual(self.command("run").stdout, b"9\n")
+        if qemu := os.environ.get("QS_QEMU"):
+            proc = subprocess.run([qemu, "-cpu", "qemu64", "./main"], cwd=self.work,
+                                  timeout=10, capture_output=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout, b"9\n")
+
+    def test_scope_active_worker_keeps_cpu_guard(self):
+        self.source("""
+#from <math> import popcount
+worker(int x) { print(popcount(x)) }
+thread.scope { thread.start(worker, 7) }
+""")
+        asm = self.command("build", "--asm").stdout
+        self.assertIn(b"cpuid", asm)
+        self.assertNotIn(b"xgetbv", asm)
+        self.assertIn(b"popcnt", asm)
+        if qemu := os.environ.get("QS_QEMU"):
+            proc = subprocess.run([qemu, "-cpu", "qemu64,-popcnt", "./main"], cwd=self.work,
+                                  timeout=10, capture_output=True)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertIn(b"UnsupportedCpu", proc.stderr)
+            self.assertEqual(proc.stdout, b"")
+
+    def test_scope_heterogeneous_workers(self):
+        source = ["worker" + str(i) + "() { return " + str(i) + " }" for i in range(10)]
+        source += ["thread.scope {"] + [f"thread.start(worker{i})" for i in range(10)]
+        source += ["}", 'print("done")']
+        self.output("\n".join(source), "done\n")
+
+    def test_parallel_print_keeps_each_row_together(self):
+        self.source("""
+worker(int id) {
+    for i in 0..119 { print("row", id, i, [id, i], sep = "|") }
+}
+thread.scope {
+    for n in 0..11 { thread.start(worker, n) }
+}
+print("done")
+""")
+        expected = {f"row|{n}|{i}|[{n}, {i}]" for n in range(12) for i in range(120)}
+        for _ in range(3):
+            result = self.command("run").stdout.decode().splitlines()
+            self.assertEqual(result.pop(), "done")
+            self.assertEqual(len(result), len(expected))
+            self.assertEqual(set(result), expected)
+
+    def test_parallel_read_preserves_buffered_lines(self):
+        self.source("""
+worker() {
+    while true {
+        line = read_line(stdin) ?? break
+        print(line)
+    }
+}
+thread.scope { for n in 0..7 { thread.start(worker) } }
+""")
+        lines = [f"{i}:" + chr(65 + i % 26) * (i % 17 + 30) for i in range(1400)]
+        data = "\r\n".join(lines).encode()
+        observed = self.command("run", stdin=data).stdout.decode().splitlines()
+        self.assertEqual(sorted(observed), sorted(lines))
+
+    def test_output_failure_releases_waiters(self):
+        self.source("""
+worker() { match print("hello", 123) { err(_) => {} } }
+thread.scope { for n in 0..15 { thread.start(worker) } }
+""")
+        self.command("build")
+        with open("/dev/full", "wb") as sink:
+            run = subprocess.run(["./main"], cwd=self.work, timeout=10, stdout=sink, stderr=subprocess.PIPE)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stderr, b"")
+
+    def test_allocator_selection_does_not_link_worker_stubs(self):
+        for setting, name in (("true", "multithreaded"), ("false", "single-threaded")):
+            with self.subTest(setting=setting):
+                self.output(f"""
+#from <stdlib> import lwmalloc
+apply (alloc = lwmalloc(threaded = {setting}))
+a = [1, 2]
+a.append(3)
+print(a)
+""", "[1, 2, 3]\n")
+                hint = f"lwmalloc {name}   explicit threaded={setting}".encode()
+                self.assertIn(hint, self.command("hints", "mem").stdout)
+                asm = self.command("build", "--asm").stdout
+                self.assertNotIn(b"\nrt_thread_start:", asm)
+                self.assertNotIn(b"\nrt_thread_join:", asm)
+                self.assertEqual(b"lock " in asm, setting == "true")
+                self.assertNotIn(b"cpuid", asm)
+
+    def test_reject_allocator_setting_conflicts(self):
+        setting = "apply (alloc = lwmalloc(threaded = false))"
+        call = "t = thread.start(square, 6); print(join(t))"
+        for source in (setting + "\n" + self.worker + call, self.worker + setting + " { " + call + " }"):
+            self.reject(source, "conflicts with reachable thread.spawn")
+        self.reject(setting + " { print(1) }\n" + setting.replace("false", "true") + " { print(2) }",
+                    "conflicting lwmalloc threading settings")
+        for bad in ("0", '"true"', "1 == 1", "false, size = 10"):
+            self.reject(setting.replace("false", bad) + "\nprint(1)", "lwmalloc expects")
+
+    def test_test_entry_binds_workers_only_when_reachable(self):
+        self.source(self.worker + """
+test "threaded" { t = thread.start(square, 4); value = join(t); assert value == 16 }
+test "plain" { assert square(5) == 25 }
+print(10)
+""")
+        for option in ([], ["--no-cache"], []):
+            result = self.command("test", *option)
+            self.assertIn(b"PASS threaded", result.stdout)
+            self.assertIn(b"PASS plain", result.stdout)
+            self.assertNotIn(b"rt_thread_start", self.command("build", "--asm", *option).stdout)
+
+    def test_runtime_assert_joins_worker(self):
+        self.source(self.worker + """
+test "join" {
+    handle = thread.start(square, 7)
+    assert join(handle) == 49
+    assert join(thread.start(square, 3)) == 9
+}
+""")
+        self.assertEqual(self.command("test").stdout, b"PASS join\n")

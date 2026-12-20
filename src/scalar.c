@@ -1,0 +1,519 @@
+#include "amd64.h"
+#include "foreign.h"
+#include "unit.h"
+#include "native_encoding.h"
+#include "native_pins.h"
+
+static bool scalar_type(Type type) {
+    type = unit_storage(type);
+    return type == ATOMIC_REF || integer(type) || floating(type) || unqualified(type) == BOOL;
+}
+
+static unsigned convention(Instance *i, uint8_t *places);
+
+static bool eligible(Instance *i) {
+    if (i->profile || i->function->cpu_regions || i->pointers) return false;
+    Function *f = i->function;
+    bool optional = i->exported && (f->outcomes & NONE);
+    if ((i->recursive && i->stack_bound == SIZE_MAX) || i->needs_cleanup ||
+        f->stack || f->heap || f->recursion ||
+        f->receiver || i->arguments != f->count || i->results != 1) return false;
+    if (!scalar_type(i->result) && i->result != VOID && i->result != NEVER) return false;
+    for (int j = 0; j < f->count; ++j)
+        if (!scalar_type(i->args[j])) return false;
+    i = native_body(i);
+    Instruction **literals = allocate((size_t)i->slots * sizeof(*literals));
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (op->handled || op->dispatch || op->resource || (op->op == COPY && vector_type(op->imm))) return false;
+        switch (op->op) {
+        case LABEL: case JUMP: case IF_COMPARE: case IF_TRUE: case IF_FALSE: case CHECK_SCOPE:
+            continue;
+        case TEXT:
+            if (literals[op->dst]) return false;
+            literals[op->dst] = op;
+            break;
+        case DROP:
+            if (!literals[op->dst]) return false;
+            break;
+        case PRINT:
+            if (string(op->imm)) {
+                if (!literals[op->a]) return false;
+            } else if (!scalar_type(op->imm)) return false;
+            break;
+        case FAIL:
+            if (op->a || !op->imm || op->imm >= R_COUNT || (op->imm == R_ABSENT && !optional) ||
+                op->imm == P_CUSTOM || op->imm == E_CUSTOM) return false;
+            break;
+        case ATOMIC_ADDRESS: case ATOMIC_OP: case CONSTANT: case COPY: case MATH: case COMPARE: case CONVERT: case INTRINSIC:
+            if (!op->native) return false;
+            break;
+        case FINISH:
+            if (op->a && !op->native) return false;
+            break;
+        case INVOKE:
+            if (!op->callee) return false;
+            if (op->tail && (op->callee->arguments != op->callee->function->count ||
+                convention(op->callee, NULL) > convention(i, NULL))) return false;
+            break;
+        default:
+            return false;
+        }
+        if (op->target) return false;
+    }
+    return true;
+}
+
+bool scalar_program(Program *p) {
+    if (!p->main || p->testing || p->library || p->main->stack_bound > 16384) return false;
+    for (Instance *i = p->instances; i; i = i->next)
+        if (i->retained && !eligible(i)) return false;
+    return true;
+}
+
+static bool calls_helper(Instance *i) {
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (omitted_check(op) || op->tail) continue;
+        if (op->reasons || op->op == INVOKE || op->op == FAIL || op->op == PRINT) return true;
+    }
+    return false;
+}
+
+enum { SYSV_GPRS = FOREIGN_GP, SYSV_SSE = FOREIGN_FP, ARG_SSE = 16, ARG_STACK = ARG_SSE + SYSV_SSE };
+
+typedef struct {
+    uint8_t dst, src;
+    bool narrow;
+    int slot;
+} Transfer;
+
+typedef struct ScalarSlot {
+    Instruction *literal;
+    uint16_t source;
+    uint8_t accesses;
+    bool staged : 1, forward : 1;
+    uint16_t index;
+    uint8_t precision, xmm;
+} ScalarSlot;
+
+unsigned scalar_offset(Encoder *e, int slot) {
+    unsigned index = e->scalar_slots[slot].index;
+    if (!index) fatal("unavailable scalar stack slot");
+    return (index - 1) * 8;
+}
+
+unsigned scalar_real(Encoder *e, int slot, bool single) {
+    ScalarSlot value = e->scalar_slots[slot];
+    if (value.xmm && value.precision != (single ? F32 : F64)) fatal("inconsistent scalar register precision");
+    return value.xmm;
+}
+
+static void precision(ScalarSlot *slot, Type type) {
+    if (!type || (slot->precision && slot->precision != type)) slot->precision = UINT8_MAX;
+    else slot->precision = (uint8_t)type;
+}
+
+static bool real_values(Instruction *op, ScalarSlot *slots) {
+    Type type = unqualified(op->op == COPY || op->op == FINISH ? unit_storage(op->imm) : op->imm & 255);
+    unsigned kind = op->imm >> 8;
+    bool arithmetic = op->op == MATH && kind <= DIV;
+    bool intrinsic = op->op == INTRINSIC && (kind == SQUARE_ROOT || kind == FUSED_MULTIPLY_ADD);
+    bool compare = op->op == COMPARE;
+    bool candidate = floating(type) && (arithmetic || intrinsic || compare || op->op == COPY || op->op == FINISH);
+    if (!candidate) type = UNKNOWN;
+    if (op->dst) precision(slots + op->dst, compare ? UNKNOWN : type);
+    if (op->a) precision(slots + op->a, type);
+    if (op->b) precision(slots + op->b, type);
+    if (op->c) precision(slots + op->c, type);
+    return candidate;
+}
+
+static void real_registers(Instance *i, ScalarSlot *slots) {
+    static const uint8_t registers[IMMEDIATE + 1] = {
+        [DI] = 8, [8] = 9, [9] = 10, [10] = 11, [11] = 12, [BP] = 13, [14] = 14, [15] = 15
+    };
+    unsigned incoming = 0, available = 0xff00;
+    for (int j = 1; j < i->slots; ++j) {
+        bool arg = j <= i->arguments;
+        unsigned src = arg && floating(unit_storage(i->args[j - 1])) ? incoming++ : SYSV_SSE;
+        if (!slots[j].precision || slots[j].precision == UINT8_MAX) continue;
+        if (arg && slots[j].precision != unqualified(unit_storage(i->args[j - 1]))) {
+            slots[j].precision = UINT8_MAX;
+            continue;
+        }
+        slots[j].xmm = src >= 3 && src <= 5 ? src : registers[i->storage[j].reg];
+        available &= ~(1u << slots[j].xmm);
+    }
+    for (int j = 1; available && j < i->slots; ++j) {
+        if (!slots[j].precision || slots[j].precision == UINT8_MAX || slots[j].xmm) continue;
+        slots[j].xmm = __builtin_ctz(available);
+        available &= available - 1;
+    }
+}
+
+static unsigned convention(Instance *i, uint8_t *places) {
+    static const uint8_t gpr[] = {DI, SI, DX, CX, 8, 9};
+    _Static_assert(sizeof(gpr) == SYSV_GPRS && ARG_STACK + MAX_ARGS <= UINT8_MAX, "System V arguments");
+    unsigned gp = 0, fp = 0, stack = 0;
+    for (int j = 0; j < i->arguments; ++j) {
+        bool real = floating(unit_storage(i->args[j]));
+        uint8_t reg;
+        if (real && fp < SYSV_SSE) reg = ARG_SSE + fp++;
+        else if (!real && gp < SYSV_GPRS) reg = gpr[gp++];
+        else reg = ARG_STACK + stack++;
+        if (places) places[j] = reg;
+    }
+    return stack * 8;
+}
+
+bool scalar_export(Instance *i) {
+    if (i->entry_dispatch || i->external_variant || i->reads_cpu ||
+        i->tail_slots || i->thread_entry || !eligible(i)) return false;
+    Function *f = i->function;
+    bool tagged = i->exported && f->outcomes;
+    if (f->single_thread || (tagged && (i->caller_count || (f->reason_mask & (1u << E_BAD_VALUE))))) return false;
+    unsigned allowed = tagged ? f->reason_mask | (f->outcomes & NONE ? ABSENT_MASK : 0) : 0;
+    if ((i->reason_mask & ~allowed) || (i->outcomes && !tagged)) return false;
+    for (Instruction *op = native_body(i)->first; op; op = op->next) {
+        if (omitted_check(op)) continue;
+        if ((op->reasons & ~allowed) || op->op == PRINT || (tagged && op->op == INVOKE)) return false;
+        if (op->op == FAIL && !(allowed & (1u << op->imm))) return false;
+    }
+    return true;
+}
+
+static void normalize(Encoder *e, Type type, unsigned reg, unsigned stack) {
+    Type t = unqualified(unit_storage(type)) & ~WRAP;
+    bool wide = t == I8 || t == I16 || t == I32 || t == I64 || t == U64 || floating(t);
+    if (!stack && (t == I64 || t == U64 || floating(t))) return;
+    unsigned rex = (wide ? 0x48 : 0x40) | (reg >= 8 ? 5 : 0);
+    if (rex != 0x40 || reg >= 4) byte(e, rex);
+    if (t == BOOL || t == U8 || t == I8) encode(e, 0x0f, wide ? 0xbe : 0xb6);
+    else if (t == I16 || t == U16) encode(e, 0x0f, wide ? 0xbf : 0xb7);
+    else byte(e, t == I32 ? 0x63 : 0x8b);
+    if (stack) address_bytes(e, SP, reg, stack);
+    else byte(e, 0xc0 | (reg & 7) * 9);
+    if (t == BOOL) {
+        if (reg >= 8) byte(e, 0x41);
+        encode(e, 0x83, 0xe0 | (reg & 7), 1);
+    }
+}
+
+void scalar_boundary(Encoder *e, Instance *i, bool result) {
+    if (result) {
+        if (export_outcomes(i->function)) return;
+        Type t = unqualified(unit_storage(i->result)) & ~WRAP;
+        if (t == BOOL || (t >= I8 && t <= U16)) normalize(e, t, AX, 0);
+        return;
+    }
+    uint8_t places[MAX_ARGS];
+    unsigned reserve = foreign_reserve(i->args, i->arguments, unit_storage);
+    if (convention(i, places) > reserve - 8) fatal("insufficient C argument space");
+    for (int j = 0; j < i->arguments; ++j) {
+        unsigned src = places[j];
+        if (src < ARG_SSE) normalize(e, i->args[j], src, 0);
+        if (src >= ARG_STACK) {
+            unsigned offset = (src - ARG_STACK) * 8;
+            normalize(e, i->args[j], AX, reserve + 8 + offset);
+            encode(e, 0x48, 0x89);
+            address_bytes(e, SP, AX, offset);
+        }
+    }
+}
+
+static void transfer(Encoder *e, Transfer *pending, unsigned count) {
+    while (count) {
+        unsigned sources = 0;
+        for (unsigned j = 0; j < count; ++j) sources |= 1u << pending[j].src;
+        unsigned at = 0;
+        while (at < count && (sources & (1u << pending[at].dst))) ++at;
+        if (at == count) {
+            unsigned reg = pending[0].src;
+            move_scalar(e, AX, reg, false);
+            for (unsigned j = 0; j < count; ++j)
+                if (pending[j].src == reg) pending[j].src = AX;
+            continue;
+        }
+        Transfer m = pending[at];
+        pending[at] = pending[--count];
+        if (m.src == IMMEDIATE) load_scalar(e, m.dst, m.slot);
+        else move_scalar(e, m.dst, m.src, m.narrow);
+    }
+}
+
+static void arguments(Encoder *e, Instance *i, unsigned stack) {
+    uint8_t places[MAX_ARGS];
+    convention(i, places);
+    Transfer pending[SYSV_GPRS];
+    unsigned count = 0;
+    for (int j = 0; j < i->arguments; ++j) {
+        unsigned src = places[j];
+        unsigned reg = i->storage[j + 1].reg;
+        if (src >= ARG_SSE || reg == src) continue;
+        if (reg) pending[count++] = (Transfer){.dst = reg, .src = src};
+        else frame_access(e, 0x89, src, displacement(e, j + 1));
+    }
+    transfer(e, pending, count);
+    for (int j = 0; j < i->arguments; ++j) {
+        unsigned src = places[j];
+        if (src < ARG_SSE) continue;
+        bool single = unqualified(unit_storage(i->args[j])) == F32;
+        if (src < ARG_STACK) {
+            unsigned reg = src - ARG_SSE;
+            if (single && !scalar_real(e, j + 1, true)) {
+                xmm(e, false, 2, 0x5a, reg, reg, reg);
+                single = false;
+            }
+            store_real(e, j + 1, reg, single);
+        } else {
+            unsigned offset = stack + (src - ARG_STACK) * 8;
+            if (single || scalar_real(e, j + 1, false)) {
+                vector_frame(e, false, single ? 2 : 3, 0x10, 7, offset);
+                store_real(e, j + 1, 7, single);
+            } else {
+                unsigned reg = i->storage[j + 1].reg;
+                frame_access(e, 0x8b, reg, offset);
+                if (!reg) frame_access(e, 0x89, AX, displacement(e, j + 1));
+            }
+        }
+    }
+}
+
+typedef struct {
+    unsigned stack, frame;
+    bool state, result, save_base;
+} ScalarFrame;
+
+static void restore(Encoder *e, ScalarFrame layout) {
+    Instance *i = e->function;
+    adjust_frame(e, layout.frame, false);
+    if (i->saved >= 3) encode(e, 0x41, 0x5f);
+    if (i->saved >= 2) encode(e, 0x41, 0x5e);
+    if (i->saved >= 1) byte(e, 0x5d);
+    if (layout.result) encode(e, 0x41, 0x5d);
+    if (layout.state) encode(e, 0x41, 0x5c);
+    if (layout.save_base) byte(e, 0x5b);
+}
+
+static void invoke(Encoder *e, Instruction *op, ScalarSlot *slots, ScalarFrame layout) {
+    if (op->pins && !op->tail) preserve_pins(e, op->pins, false);
+    Instance *callee = op->callee;
+    uint8_t places[MAX_ARGS];
+    unsigned available = op->tail ? convention(e->function, NULL) : e->outgoing;
+    if (convention(callee, places) > available) fatal("invalid outgoing scalar frame");
+    Transfer pending[SYSV_GPRS];
+    unsigned count = 0;
+    for (int j = 0; j < callee->arguments; ++j) {
+        int id = op->a + j;
+        int slot = slots[id].staged ? slots[id].source : id;
+        unsigned reg = places[j];
+        bool single = unqualified(unit_storage(callee->args[j])) == F32;
+        if (reg < ARG_SSE) {
+            Storage src = e->function->storage[slot];
+            if (reg != src.reg || src.narrow)
+                pending[count++] = (Transfer){reg, src.reg ? src.reg : IMMEDIATE, src.narrow, slot};
+        } else if (reg < ARG_STACK) load_real(e, reg - ARG_SSE, slot, single);
+        else {
+            unsigned offset = (reg - ARG_STACK) * 8;
+            if (op->tail) offset += layout.stack;
+            if (single) {
+                load_real(e, 8, slot, true);
+                vector_frame(e, false, 2, 0x11, 8, offset);
+            } else {
+                load_scalar(e, AX, slot);
+                frame_access(e, 0x89, AX, offset);
+            }
+        }
+    }
+    transfer(e, pending, count);
+    if (op->tail) {
+        restore(e, layout);
+        jump_instance(e, callee);
+        return;
+    }
+    call_instance(e, callee);
+    if (op->pins) preserve_pins(e, op->pins, true);
+    if (slots[op->dst].forward) return;
+    Type result = unit_storage(callee->result);
+    if (floating(result)) store_real(e, op->dst, 0, unqualified(result) == F32);
+    else if (op->imm != VOID && op->imm != NEVER)
+        frame_access(e, 0x89, AX, displacement(e, op->dst));
+}
+
+static void access_value(ScalarSlot *slot) {
+    if (slot->accesses < 3) ++slot->accesses;
+}
+
+static ScalarSlot *plan_calls(Encoder *e, Instance *i, Instruction *first) {
+    _Static_assert(MAX_SLOTS + MAX_ARGS <= UINT16_MAX, "compact scalar frame locations");
+    ScalarSlot *slots = allocate((size_t)i->slots * sizeof(*slots));
+    bool leaf = true, real = false;
+    for (Instruction *op = first; op; op = op->next) {
+        access_value(slots + op->dst);
+        access_value(slots + op->a);
+        access_value(slots + op->b);
+        access_value(slots + op->c);
+        if (op->op == TEXT) slots[op->dst].literal = op;
+        if (op->op == INVOKE || op->op == PRINT) leaf = false;
+        if (leaf) real |= real_values(op, slots);
+        if (op->op != INVOKE) continue;
+        unsigned stack = convention(op->callee, NULL);
+        if (op->tail) slots[op->dst].forward = true;
+        else if (e->outgoing < stack) e->outgoing = stack;
+        for (int j = 1; j < op->callee->arguments; ++j) access_value(slots + op->a + j);
+    }
+    if (leaf && real) real_registers(i, slots);
+    int previous = 0, copies = 0;
+    for (Instruction *op = first; op; op = op->next) {
+        if (op->op == COPY && op->native && !op->target && !op->reasons && op->a) {
+            copies = op->dst == previous + 1 ? copies + 1 : 1;
+            previous = op->dst;
+            slots[previous].source = op->a;
+            continue;
+        }
+        if (op->op == INVOKE && op->a && copies >= op->callee->arguments &&
+            previous == op->a + op->callee->arguments - 1) {
+            bool safe = true;
+            for (int j = op->a; j <= previous; ++j)
+                if (slots[j].accesses != 2 || slots[j].source >= op->a) safe = false;
+            if (safe) for (int j = op->a; j <= previous; ++j) slots[j].staged = true;
+        }
+        if (op->op == INVOKE && op->dst && slots[op->dst].accesses == 2 && op->next &&
+            op->next->op == FINISH && op->next->a == op->dst && op->imm == op->next->imm)
+            slots[op->dst].forward = true;
+        copies = 0;
+    }
+    return slots;
+}
+
+static Label *output_error(Encoder *e, Instruction *op) {
+    if (e->cold && e->cold->reason == E_WRITE && e->cold->op->token->line == op->token->line)
+        return &e->cold->start;
+    Cold *c = allocate(sizeof(Cold));
+    c->op = op;
+    c->reason = E_WRITE;
+    c->next = e->cold;
+    e->cold = c;
+    return &c->start;
+}
+
+static void success(Encoder *e) {
+    Function *f = e->function->function;
+    Type t = unqualified(f->result) & ~WRAP;
+    if (t == VOID || t == I64 || t == U64 || t == F64) {
+        if (t == I64 || t == U64) encode(e, 0x48, 0x89, 0xc2);
+        if (t == F64 && f->outcomes != NONE) encode(e, 0x66, 0x48, 0x0f, 0x7e, 0xc2);
+        encode(e, 0x31, 0xc0);
+        return;
+    }
+    if (t == F32) encode(e, 0x66, 0x0f, 0x7e, 0xc0);
+    if (t == BOOL || t == I8 || t == U8) encode(e, 0x0f, 0xb6, 0xc0);
+    if (t == I16 || t == U16) encode(e, 0x0f, 0xb7, 0xc0);
+    unsigned shift = f->outcomes == NONE ? (unsigned)layout_size(t, false) * 8 : 32;
+    encode(e, 0x48, 0xc1, 0xe0, shift);
+}
+
+static void failed(Encoder *e, Token *site, Reason reason) {
+    if (!e->tagged) {
+        scalar_failure(e, site, reason);
+        return;
+    }
+    Function *f = e->function->function;
+    Type t = unqualified(f->result) & ~WRAP;
+    bool wide = t == I64 || t == U64 || t == F64;
+    if (reason == R_ABSENT) {
+        if (t == F64 && f->outcomes == NONE) encode(e, 0x0f, 0x57, 0xc0);
+        else if (wide) encode(e, 0x31, 0xd2);
+        load_constant(e, AX, f->outcomes == NONE ? 1 : 0x4000);
+    } else {
+        unsigned tag = (reason < P_COUNT ? 0xc000 : 0x8000) | f->reason_order[reason];
+        if (wide) {
+            load_constant(e, AX, tag);
+            load_constant(e, DX, site->line);
+        } else load_constant(e, AX, ((uint64_t)site->line << 32) | tag);
+    }
+    branch(e, 0, e->leave);
+}
+
+static void body(Encoder *e, Instruction *first, ScalarSlot *slots, ScalarFrame layout) {
+    for (Instruction *op = first; op; op = op->next) {
+        if (omitted_check(op)) continue;
+        if (op->op == COPY && slots[op->dst].staged) continue;
+        unsigned features = e->features;
+        e->encoding = op->encoding;
+        switch (op->op) {
+        case TEXT: case DROP: break;
+        case PRINT: {
+            Instruction *text = slots[op->a].literal;
+            if (!text || text->imm) {
+                if (op->pins) preserve_pins(e, op->pins, false);
+                scalar_print(e, op, text, output_error(e, op));
+                if (op->pins) preserve_pins(e, op->pins, true);
+            }
+            break;
+        }
+        case INVOKE: invoke(e, op, slots, layout); break;
+        case FINISH:
+            if (op->a && !slots[op->a].forward) {
+                Type result = unit_storage(op->imm);
+                if (floating(result)) load_real(e, 0, op->a, unqualified(result) == F32);
+                else load_scalar(e, AX, op->a);
+            }
+            if (e->tagged) success(e);
+            if (op->next) branch(e, 0, e->leave);
+            break;
+        case FAIL: failed(e, op->token, (Reason)op->imm); break;
+        case LABEL: mark(e, op->target); break;
+        case JUMP: branch(e, 0, op->target); break;
+        default: machine_op(e, op); break;
+        }
+        if (op->inactive) e->features = features;
+    }
+}
+
+void scalar_function(Encoder *e, Instance *i) {
+    e->function = i;
+    e->frame_base = uses_pin(i, PIN_BX) ? SP : BX;
+    e->leave = allocate(sizeof(Label));
+    Instruction *first = native_order(i);
+    ScalarSlot *slots = plan_calls(e, i, first);
+    e->scalar_slots = slots;
+    unsigned words = e->outgoing / 8;
+    if (i->pin_slots) {
+        for (unsigned k = 0; k < PIN_COUNT; ++k) {
+            if (i->pin_slots[k]) slots[i->pin_slots[k]].index = ++words;
+        }
+    }
+    for (int j = 1; j < i->slots; ++j) {
+        if (!i->storage[j].offset || i->storage[j].reg || slots[j].xmm ||
+            slots[j].staged || slots[j].forward || slots[j].literal) continue;
+        slots[j].index = ++words;
+    }
+    unsigned used = words * 8;
+    bool state = uses_pin(i, PIN_STATE), result = uses_pin(i, PIN_RESULT);
+    unsigned odd = (i->saved + state + result) & 1;
+    bool save_base = used || e->frame_base == SP || (!odd && !e->tagged && calls_helper(i));
+    unsigned alignment = save_base ? odd * 8 : 0;
+    unsigned frame = ((used + alignment + 15) & ~15u) - alignment;
+    unsigned stack = frame + 8 * (1 + save_base + state + result + i->saved);
+    if (stack > frame_size(i)) fatal("invalid scalar frame size");
+    if (save_base) byte(e, 0x53);
+    if (state) encode(e, 0x41, 0x54);
+    if (result) encode(e, 0x41, 0x55);
+    if (i->saved >= 1) byte(e, 0x55);
+    if (i->saved >= 2) encode(e, 0x41, 0x56);
+    if (i->saved >= 3) encode(e, 0x41, 0x57);
+    adjust_frame(e, frame, true);
+    if (!used) e->frame_base = SP;
+    if (e->frame_base == BX) encode(e, 0x48, 0x89, 0xe3);
+    if (i->arguments) arguments(e, i, stack);
+    ScalarFrame layout = {stack, frame, state, result, save_base};
+    body(e, first, slots, layout);
+    mark(e, e->leave);
+    restore(e, layout);
+    byte(e, 0xc3);
+    for (Cold *c = e->cold; c; c = c->next) {
+        mark(e, &c->start);
+        failed(e, c->op->token, c->reason);
+    }
+    e->cold = NULL;
+}

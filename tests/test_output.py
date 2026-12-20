@@ -1,0 +1,172 @@
+import os
+import subprocess
+
+from support import CompilerCase
+
+
+class Output(CompilerCase):
+    def test_basic_print_does_not_link_unused_handlers(self):
+        for source, expected, output in [
+            ('n = [1, 2]\nprint(n)', b"[1, 2]\n", b"rt_print_list"),
+            ('n = [1, 2]\nprint(n.sum())', b"3\n", b"rt_print_word"),
+            ('x = [true, false]\nprint(x[1])', b"false\n", b"rt_print_flag"),
+            ('x = ["alpha", "beta"]\nprint(x[1])', b"beta\n", b"rt_print_text"),
+            ('a = {"one": 1, "two": 2}\nprint(a)', b"{one: 1, two: 2}\n", b"rt_print_table"),
+        ]:
+            with self.subTest(source=source):
+                self.source(source)
+                assembly = self.command("build", "--asm").stdout
+                self.assertEqual(self.command("run").stdout, expected)
+                self.assertIn(b"\n" + output + b":", assembly)
+                for helper in (b"real_text", b"format_real", b"print_wide", b"cleanup_entry", b"rt_leave"):
+                    self.assertNotIn(b"\n" + helper + b":", assembly)
+
+    def test_formatters_follow_value_types(self):
+        for source, expected, real, wide in [
+            ('x = 7\nprint(f"value={x}")', "value=7", False, False),
+            ('name="Quicksand"\nprint(f"Hello {name}")', "Hello Quicksand", False, False),
+            ('x = 12\nprint(str(x))', "12", False, False),
+            ('x = [1,2]\nprint(str(x), f"value={x}")', "[1, 2] value=[1, 2]", False, False),
+            ('x = {"a":1}\nprint(str(x), f"value={x}")', "{a: 1} value={a: 1}", False, False),
+            ('x = {utf16("λ"):1}\nprint(str(x))', "{λ: 1}", False, True),
+            ('x = {utf16("λ"):1.25}\nprint(str(x))', "{λ: 1.25}", True, True),
+            ('x = {"a":[1.25]}\nprint(str(x))', "{a: [1.25]}", True, False),
+            ('x = 1.25\nprint(f"value={x}")', "value=1.25", True, False),
+            ('x = [1.25]\nprint(f"value={x}")', "value=[1.25]", True, False),
+            ('x = [[utf16("猫")]]\nprint(str(x))', "[[猫]]", False, True),
+        ]:
+            with self.subTest(source=source):
+                self.output('if true {\n' + source + '\n}', expected + "\n")
+                listing = self.command("build", "--asm").stdout
+                self.assertEqual(b"\nreal_text:" in listing, real)
+                self.assertEqual(b"\nformat_wide:" in listing, wide)
+
+    def test_known_output_agrees_with_dynamic_path(self):
+        for source in [
+            'x = 4\ny = x + 2\nprint(x * y, -x, x != y, x << 2, y >> 1)',
+            'x = 2\nprint(floordiv(-7, x), 7 % x, (double) x < 4.5)',
+            'wrap int x = 2147483647\nprint(x + 1, x * 2)',
+            'uint64 n = 18446744073709551615\nprint(n >> 63, n, n > 0)',
+            's = "a\\0é"\nt = utf16("🙂")\nprint(s.len(), t.len(), s, t)',
+            'x = 1.25\nprint(f"value={x}, double={x * 2}")',
+            'x = 0.0\nprint(x / x, x != x / x, 1.0 / x, -x)',
+            'a = true\nprint(!a, f"saved={a}")',
+            'i = 1\ni = i + 2\nprint(i)',
+        ]:
+            with self.subTest(source=source):
+                self.source("if true {\n" + source + "\n}")
+                expected = self.command("run", "--target=v1").stdout
+                self.source(source)
+                for profile in ("v1", "v3", "v4"):
+                    target = "--target=" + profile
+                    listing = self.command("build", "--asm", target).stdout
+                    self.assertNotIn(b"\nmain:", listing)
+                    self.assertNotIn(b"cpuid", listing)
+                    self.assertNotIn(b"xgetbv", listing)
+                    self.assertLess((self.work / "main").stat().st_size, len(expected) + 400)
+                    self.assertEqual(self.command("run", target).stdout, expected)
+
+    def test_direct_return_and_failures(self):
+        self.source("main() { x = 9; return x * 31 }")
+        self.command("run", status=23)
+        self.assertNotIn(b"\nmain:", self.command("build", "--asm").stdout)
+        for source, error in [
+            ("x = 0\nprint(floordiv(17, x))", "DivisionByZero"),
+            ("x = 2147483647\nprint(x + 1)", "IntegerOverflow"),
+            ("x = 128\nprint((int8) x)", "CastOutOfRange"),
+            ("x = -1\nprint(1 << x)", "InvalidShift"),
+        ]:
+            with self.subTest(source=source):
+                self.source(source)
+                result = self.command("run", status=1)
+                self.assertEqual(result.stdout, b"")
+                self.assertEqual(result.stderr, f"panic at line 2: {error}\n".encode())
+
+    def test_direct_output_preserves_allocation_limits(self):
+        self.source('main() heap(0) { name = "quicksand"; print(f"Hi {name}") }')
+        self.assertEqual(self.command("run").stdout, b"Hi quicksand\n")
+        result = self.command("run", "--proof-budget", "0", status=1)
+        self.assertIn(b"OutOfMemory", result.stderr)
+        self.assertEqual(result.stdout, b"")
+        self.source('greet(str name) heap(0) { return f"Hi {name}" }\nprint(greet("quicksand"))')
+        result = self.command("run", status=1)
+        self.assertIn(b"OutOfMemory", result.stderr)
+        self.assertEqual(result.stdout, b"")
+
+    def test_buffer_boundaries_and_reverse_views(self):
+        for width in (0, 1, 1019, 1020, 1021, 1022, 1023, 1024, 1025, 2047, 2048, 4097):
+            with self.subTest(width=width):
+                x = ("ab" * 2100)[:width]
+                source = f"""
+s = "{x}"
+values = [s[::-1], "", s, "end"]
+print(values, values[::-1], sep = "|", end = "!")
+"""
+                self.output(source, f"[{x[::-1]}, , {x}, end]|[end, {x}, , {x[::-1]}]!")
+
+    def test_mixed_nested_formats(self):
+        self.output("""
+print([[1.25, 3.5], [-0.5]], [[true, false], [true]])
+print({utf16("λ"): 2, utf16("β"): 3})
+print({utf16("猫"): 1.25, utf16("☁"): -3.5})
+print({"a": [1.0, 2.0], "b": [-0.5]})
+print({1: utf16("❄"), 2: utf16("☀")})
+""", """[[1.25, 3.5], [-0.5]] [[true, false], [true]]
+{λ: 2, β: 3}
+{猫: 1.25, ☁: -3.5}
+{a: [1.0, 2.0], b: [-0.5]}
+{1: ❄, 2: ☀}
+""")
+
+    def test_multi_page_table_and_unicode_flush_order(self):
+        key = "abc" * 420
+        first = "界" * 700
+        last = "𝄞" * 250
+        self.output(f"""
+print({{"{key}": utf16("{first}"), "tail": utf16("{last}")}})
+""", f"{{{key}: {first}, tail: {last}}}\n")
+
+    def test_large_collection_writes_and_failure_location(self):
+        self.source("""
+a = [i for i in 0..9999]
+print(a)
+print("end")
+""")
+        self.command("build")
+        binary = self.work / "main"
+        data = subprocess.check_output([binary], timeout=10)
+        self.assertEqual(data, (str(list(range(10000))) + "\nend\n").encode())
+        expected = b"err at line 3: WriteFailed\n"
+        with open("/dev/full", "wb") as sink:
+            result = subprocess.run([binary], stdout=sink, stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual((result.returncode, result.stderr), (1, expected))
+        reader, writer = os.pipe()
+        try:
+            os.close(reader)
+            result = subprocess.run([binary], stdout=writer, stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual((result.returncode, result.stderr), (1, expected))
+        finally:
+            os.close(writer)
+
+    def test_buffered_output_releases_thread_lock_on_failure(self):
+        self.source("""
+worker(int n) {
+    a = [x + n for x in 0..900]
+    match print(a) { err(_) => {} }
+}
+thread.scope { for n in 1..10 { thread.start(worker, n) } }
+""")
+        self.command("build")
+        with open("/dev/full", "wb") as sink:
+            result = subprocess.run(["./main"], cwd=self.work, stdout=sink, stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual((result.returncode, result.stderr), (0, b""))
+
+    def test_unwind_needed_on_scoped_failure(self):
+        self.source("""
+worker() { panic("failed") }
+thread.scope { thread.start(worker) }
+""")
+        assembly = self.command("build", "--asm").stdout
+        self.assertIn(b"\ncleanup_entry:", assembly)
+        failed = self.command("run", status=1)
+        self.assertIn(b"Panicked", failed.stderr)

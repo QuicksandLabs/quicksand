@@ -1,0 +1,491 @@
+#include "launch.h"
+
+_Static_assert(offsetof(State, machine) == MACHINE_OFFSET, "machine state offset");
+_Static_assert(offsetof(State, facilities) == FACILITIES_OFFSET, "CPU facilities offset");
+_Static_assert(offsetof(State, targets) == TARGETS_OFFSET, "CPU target table offset");
+
+#ifdef QS_THREADS
+_Static_assert(offsetof(State, spawn) == THREAD_SPAWN_OFFSET, "thread spawn offset");
+_Static_assert(offsetof(State, join) == THREAD_JOIN_OFFSET, "thread join offset");
+enum { STATE_EXTRA = THREAD_STATE_BYTES };
+#else
+enum { STATE_EXTRA = 0 };
+#endif
+
+_Static_assert(offsetof(State, stack) == STACK_OFFSET + STATE_EXTRA, "stack usage offset");
+_Static_assert(offsetof(State, stack_limit) == STACK_LIMIT_OFFSET + STATE_EXTRA, "stack ceiling offset");
+_Static_assert(offsetof(State, frame) == FRAME_OFFSET + STATE_EXTRA, "active frame offset");
+_Static_assert(offsetof(Frame, stack_limit) == FRAME_LIMIT_OFFSET, "active stack ceiling offset");
+
+void release(Value v) {
+    Allocation *p = v.owner;
+    if (!p || !drop_reference(p)) return;
+    if (p->extent & MANAGED_LIST) {
+        const RowLayout *layout = managed_layout(p);
+        if (layout) release_rows(p, layout);
+        else {
+            size_t count = managed_count(p);
+            Value *items = (Value *)(void *)(p->data + MANAGED_PREFIX);
+            for (size_t i = 0; i < count; ++i) release(items[i]);
+        }
+    }
+    reclaim(p);
+}
+
+void replace(Value *slot, Value v) {
+    release(*slot);
+    *slot = v;
+}
+
+int failure(State *s, Reason problem) {
+    s->problem = problem;
+    s->tag = families(1u << problem);
+    replace(&s->reason, literal(reason_name(problem)));
+    return (int)s->tag;
+}
+
+int allocate_value(State *s, Value *dst, size_t length, Type type) {
+    if (length > MAX_LENGTH) return failure(s, E_MEMORY);
+    bool list = type & LIST;
+    size_t stride = list ? element_bytes(element(type)) : text_width(type);
+    if (list && !length) {
+        replace(dst, (Value){.stride = (int64_t)stride});
+        return OK;
+    }
+    bool managed = stride == sizeof(Value);
+    size_t prefix = managed ? MANAGED_PREFIX : list ? 0 : TEXT_PREFIX;
+    Allocation *p = acquire(s, (length + !list) * stride + prefix);
+    if (!p) return failure(s, E_MEMORY);
+    if (managed) {
+        p->extent |= MANAGED_LIST;
+        set_managed_count(p, 0);
+        set_stored_capacity(p, 0);
+        set_managed_layout(p, NULL);
+    }
+    if (!list) {
+        __builtin_memcpy(p->data, &length, TEXT_PREFIX);
+        if (stride == 2) store_unit16(p->data + prefix + length * 2, 0);
+        else p->data[prefix + length] = 0;
+    }
+    Value v = {.bits = (uintptr_t)(p->data + prefix), .owner = p, .stride = (int64_t)stride};
+    replace(dst, v);
+    return OK;
+}
+
+void copy_elements(unsigned char *dst, Value source, size_t width) {
+    if (source.stride == (int64_t)width)
+        move_bytes(dst, data(source), (size_t)source.length * width);
+    else {
+        for (int64_t i = 0; i < source.length; ++i)
+            move_bytes(dst + (size_t)i * width, data(source) + i * source.stride, width);
+    }
+}
+
+int duplicate(State *s, Value *dst, Value source, size_t capacity, Type list) {
+    Value fresh = {0};
+    if (capacity < (size_t)source.length) capacity = (size_t)source.length;
+    if (allocate_value(s, &fresh, capacity, list)) return ERROR;
+    fresh.length = source.length;
+    copy_elements(data(fresh), source, (size_t)fresh.stride);
+    if (fresh.owner && fresh.stride == sizeof(Value)) {
+        set_managed_count(fresh.owner, (size_t)fresh.length);
+        Allocation *original = source.owner;
+        if (original && dst->owner == original && exclusive_owner(original) &&
+            source.stride == sizeof(Value) && data(source) == original->data + MANAGED_PREFIX &&
+            managed_count(original) == (size_t)source.length) {
+            set_managed_count(original, 0);
+        } else {
+            for (int64_t i = 0; i < fresh.length; ++i) retain(*item(fresh, i));
+        }
+    }
+    if (!(list & LIST)) terminate_units(fresh, text_width(list));
+    replace(dst, fresh);
+    return OK;
+}
+
+typedef struct {
+    uintptr_t stack;
+    Launch layout;
+} Startup;
+
+_Static_assert(sizeof(Startup) == 16 && offsetof(Startup, layout) == 8, "two startup result registers");
+
+static Startup startup(unsigned flags, unsigned slots) {
+    size_t size = (flags & ~(STACK_GRANULE - 1u)) + STACK_RECOVERY;
+    size_t extra = (size_t)slots * sizeof(uintptr_t) + (flags & START_READER ? INPUT_BYTES : 0);
+    long bytes = (long)(size + extra);
+    long base = linux_call(9, 0, bytes + STACK_GRANULE, 0, 34, -1, 0);
+    if (base < 0 || linux_call(10, base + STACK_GRANULE, bytes, 3, 0, 0, 0) < 0) {
+        write_all(2, literal("panic at line 0: StackOverflow\n"));
+        return (Startup){0};
+    }
+    return (Startup){(uintptr_t)base + STACK_GRANULE + size, {flags, slots}};
+}
+
+Startup rt_startup(unsigned flags) {
+    return startup(flags, 0);
+}
+
+Startup rt_target_startup(unsigned flags, unsigned slots) {
+    return startup(flags, slots);
+}
+
+static inline size_t stack_ceiling(State *s) {
+    if (s->frame) return s->frame->stack_limit;
+    return s->stack_limit ? s->stack_limit : MAX_STACK;
+}
+
+static inline void push_frame(State *s, size_t size, Frame *frame, const Limits *limits,
+                              size_t ceiling, unsigned depth_left) {
+    *frame = (Frame){s->frame, limits, ceiling, *heap_limit(s), 0, (uint32_t)s->stack, depth_left};
+    s->frame = frame;
+    s->stack += size;
+}
+
+int rt_stack_probe(State *s, size_t size) {
+    size_t ceiling = stack_ceiling(s);
+    if (s->stack > ceiling || size > ceiling - s->stack) return failure(s, P_STACK);
+    return OK;
+}
+
+int rt_reserve_default(State *s, size_t size, Frame *frame) {
+    size_t ceiling = stack_ceiling(s);
+    if (s->stack > ceiling || size > ceiling - s->stack) return failure(s, P_STACK);
+    push_frame(s, size, frame, NULL, ceiling, 0);
+    return OK;
+}
+
+int rt_reserve(State *s, size_t size, Frame *frame, const Limits *limits) {
+    size_t ceiling = stack_ceiling(s);
+    if (s->stack > ceiling) return failure(s, P_STACK);
+    unsigned remaining = limits->depth;
+    if (remaining != UINT32_MAX) {
+        for (Frame *p = s->frame; p; p = p->parent) {
+            if (p->limits != limits) continue;
+            remaining = p->depth_left;
+            break;
+        }
+        if (!remaining) return failure(s, limits->depth_reason);
+        --remaining;
+    }
+    if (limits->stack < ceiling - s->stack) ceiling = s->stack + limits->stack;
+    if (size > ceiling - s->stack) return failure(s, P_STACK);
+#ifdef QS_THREADS
+    if (limits->heap != UINT32_MAX && !s->region) drain_heap(s);
+#endif
+    push_frame(s, size, frame, limits, ceiling, remaining);
+    size_t available = available_heap(s);
+    if (limits->heap < available) *heap_limit(s) -= available - limits->heap;
+    return OK;
+}
+
+void rt_enter(Value *frame, Value *args, size_t count, size_t slots) {
+    for (size_t i = 0; i < slots; ++i) frame[i] = (Value){0};
+    for (size_t i = 0; i < count; ++i) frame[i + 1] = retain(args[i]);
+}
+
+void rt_take_arguments(Value *frame, Value *args, size_t count, size_t slots) {
+    *frame = (Value){0};
+    for (size_t i = 0; i < count; ++i) {
+        frame[i + 1] = args[i];
+        args[i] = (Value){0};
+    }
+    for (size_t i = count + 1; i < slots; ++i) frame[i] = (Value){0};
+}
+
+void rt_track(State *s, Value *node, Value *value, Entry cleanup) {
+    *node = (Value){.bits = s->frame->duties, .length = (int64_t)(uintptr_t)value,
+                    .stride = (int64_t)(uintptr_t)cleanup};
+    s->frame->duties = (uintptr_t)node;
+}
+
+void rt_consume(State *s, Value *node) {
+    uint64_t *link = &s->frame->duties;
+    while (*link && *link != (uintptr_t)node) link = &((Value *)(uintptr_t)*link)->bits;
+    if (*link) *link = node->bits;
+    *node = (Value){0};
+}
+
+void cleanup_entry(State *s, Entry run, Value *value) {
+    Diagnostic primary = {s->tag, s->line, s->problem, false, s->reason};
+    Diagnostic secondary = s->secondary;
+    s->tag = OK;
+    s->problem = R_OK;
+    s->reason = (Value){0};
+    s->secondary = (Diagnostic){0};
+    s->stack += CLEANUP_RESERVE;
+    int status = run(s, NULL, value);
+    s->stack -= CLEANUP_RESERVE;
+    if (status) {
+        Diagnostic failure = {s->tag, s->line, s->problem, s->secondary.tag != 0, s->reason};
+        release(s->secondary.reason);
+        if (primary.tag != PANIC && status == PANIC) {
+            Diagnostic cause = primary;
+            primary = failure;
+            failure = cause;
+            failure.more = primary.more;
+        }
+        if (secondary.tag) {
+            secondary.more = true;
+            release(failure.reason);
+        } else secondary = failure;
+    }
+    s->tag = primary.tag;
+    s->line = primary.line;
+    s->problem = primary.problem;
+    s->reason = primary.reason;
+    s->secondary = secondary;
+}
+
+static void cleanup(State *s, uint64_t stop) {
+    while (s->frame->duties != stop) {
+        Value *item = (Value *)(uintptr_t)s->frame->duties;
+        s->frame->duties = item->bits;
+        cleanup_entry(s, (Entry)(uintptr_t)item->stride, (Value *)(uintptr_t)item->length);
+    }
+}
+
+void rt_unwind(State *s, Value *checkpoint) {
+    cleanup(s, checkpoint->bits);
+}
+
+int rt_leave_plain(State *s, Value *frame, size_t slots) {
+    for (size_t i = 0; i < slots; ++i) release(frame[i]);
+    *heap_limit(s) = s->frame->previous_heap;
+    s->stack = s->frame->entry_stack;
+    s->frame = s->frame->parent;
+    return (int)s->tag;
+}
+
+int rt_leave(State *s, Value *frame, size_t slots) {
+    if (s->tag && s->frame->duties) cleanup(s, 0);
+    return rt_leave_plain(s, frame, slots);
+}
+
+int rt_fail(State *s, Value *unused, Value *reason, Value *other, unsigned problem) {
+    (void)unused;
+    (void)other;
+    if (problem != P_CUSTOM && problem != E_CUSTOM) return failure(s, problem);
+    s->problem = problem;
+    s->tag = problem == P_CUSTOM ? PANIC : ERROR;
+    replace(&s->reason, retain(*reason));
+    return (int)s->tag;
+}
+
+void rt_catch(State *s, Value *dst) {
+    if (dst) replace(dst, s->reason);
+    else release(s->reason);
+    s->reason = (Value){0};
+    release(s->secondary.reason);
+    s->secondary = (Diagnostic){0};
+    s->tag = OK;
+    s->problem = R_OK;
+}
+
+void rt_copy(State *s, Value *dst, Value *src) {
+    (void)s;
+    replace(dst, retain(*src));
+}
+
+void rt_move(State *s, Value *dst, Value *src) {
+    (void)s;
+    if (dst == src) return;
+    Value value = *src;
+    *src = (Value){0};
+    replace(dst, value);
+}
+
+void rt_result(State *s, Value *dst, Value *src, unsigned count) {
+    if (!dst) return;
+    for (unsigned i = 0; i < count; ++i) rt_copy(s, dst + i, src + i);
+}
+
+void rt_open_view(State *s, Value *dst, Value *view, Value *unused, unsigned count) {
+    (void)unused;
+    rt_result(s, dst, (Value *)(uintptr_t)view->bits, count);
+}
+
+void rt_text(State *s, Value *dst, const unsigned char *text, Value *unused, uint64_t length) {
+    (void)s;
+    (void)unused;
+    replace(dst, bytes(text, (int64_t)length));
+}
+
+void rt_drop(State *s, Value *dst) {
+    (void)s;
+    replace(dst, (Value){0});
+}
+
+int rt_convert(State *s, Value *dst, Value *value, Value *unused, unsigned info) {
+    (void)unused;
+    uint64_t x;
+    if (convert_bits(info & 255, info >> 8, value->bits, &x)) return failure(s, P_CAST);
+    replace(dst, number(x));
+    return OK;
+}
+
+int rt_math(State *s, Value *dst, Value *a, Value *b, unsigned info) {
+    uint64_t x = 0;
+    Fault fault = calculate(info & 255, info >> 8, a->bits, b->bits, &x);
+    if (fault) {
+        return failure(s, fault == ZERO_DIVISOR ? P_ZERO : fault == SHIFT_RANGE ? P_SHIFT : P_OVERFLOW);
+    }
+    replace(dst, number(x));
+    return OK;
+}
+
+bool write_all(int fd, Value text) {
+    if (text.stride != 1) {
+        unsigned char buffer[256];
+        int64_t pos = 0;
+        while (pos < text.length) {
+            int64_t n = text.length - pos;
+            if (n > 256) n = 256;
+            for (int64_t i = 0; i < n; ++i) buffer[i] = unit(text, pos + i);
+            if (!write_all(fd, bytes(buffer, n))) return false;
+            pos += n;
+        }
+        return true;
+    }
+    return !text.length || rt_output_zf(fd, data(text), (size_t)text.length) > 0;
+}
+
+static void report(unsigned status, unsigned line, Value reason) {
+    char digits[32];
+    size_t n = decimal(digits, line, false);
+    write_all(2, literal(status == PANIC ? "panic" : status == ERROR ? "err" : "none"));
+    write_all(2, literal(" at line "));
+    write_all(2, bytes(digits, (int64_t)n));
+    if (reason.length) {
+        write_all(2, literal(": "));
+        write_all(2, reason);
+    }
+    write_all(2, literal("\n"));
+}
+
+static int launch(Entry entry, const char *test, unsigned return_code, Launch layout, Machine *machine,
+                  uintptr_t *targets, CpuResolver resolve) {
+    State state;
+    launch_state(&state, layout, machine, targets, resolve);
+    Value result = {0};
+    int status = entry(&state, return_code ? &result : NULL, NULL);
+    launch_join(&state);
+    int code = return_code ? (int)(result.bits & 255) : 0;
+    if (status) {
+        report(status, state.line, state.reason);
+        if (state.secondary.tag) {
+            write_all(2, literal("secondary "));
+            report(state.secondary.tag, state.secondary.line, state.secondary.reason);
+            if (state.secondary.more) write_all(2, literal("additional cleanup failures\n"));
+        }
+        code = 1;
+    }
+    if (test) {
+        write_all(1, literal(status ? "FAIL " : "PASS "));
+        write_all(1, literal(test));
+        write_all(1, literal("\n"));
+    }
+    release(result);
+    if (!launch_release(&state)) {
+        write_all(2, literal("qs: runtime storage imbalance\n"));
+        return 125;
+    }
+    return code;
+}
+
+int rt_launch(Entry entry, const char *test, unsigned return_code, Launch layout, uintptr_t *targets) {
+    return launch(entry, test, return_code, layout, NULL, targets, NULL);
+}
+
+static int detected_launch(Entry entry, const char *test, unsigned mode, Launch layout, Machine *machine,
+                           uintptr_t *targets, CpuResolver resolve) {
+    if (test && mode && !(machine->facilities & mode)) {
+        write_all(1, literal("SKIP "));
+        write_all(1, literal(test));
+        write_all(1, literal("\n"));
+        return 0;
+    }
+    return launch(entry, test, !test && mode, layout, machine, targets, resolve);
+}
+
+int rt_dispatch_launch(Entry entry, const char *test, unsigned mode, Launch layout,
+                       uintptr_t *targets, CpuResolver resolve) {
+    Machine machine;
+    machine.facilities = cpu_facilities();
+    return detected_launch(entry, test, mode, layout, &machine, targets, resolve);
+}
+
+int rt_processor_launch(Entry entry, const char *test, unsigned mode, Launch layout,
+                        uintptr_t *targets, CpuResolver resolve) {
+    Machine machine;
+    snapshot_processor(&machine);
+    return detected_launch(entry, test, mode, layout, &machine, targets, resolve);
+}
+
+int rt_machine_launch(Entry entry, const char *test, unsigned mode, Launch layout,
+                      uintptr_t *targets, CpuResolver resolve) {
+    Machine machine;
+    snapshot_machine(&machine);
+    return detected_launch(entry, test, mode, layout, &machine, targets, resolve);
+}
+
+static uint64_t export_result(Entry entry, const int32_t *input, unsigned count,
+                              const unsigned char *order, unsigned outcomes, Machine *machine,
+                              uintptr_t *targets) {
+    State state = {.limit = MAX_HEAP, .work = INT64_MAX, .machine = machine,
+                   .facilities = machine ? machine->facilities : 0, .targets = targets};
+    Value args[6] = {0}, result = {0};
+    for (unsigned i = 0; i < count; ++i) args[i] = number((uint64_t)(int64_t)input[i]);
+    int status = entry(&state, &result, args);
+#ifdef QS_THREADS
+    if (state.parallel) state.stop_parallel(&state);
+#endif
+    uint64_t answer = (uint32_t)result.bits;
+    if (outcomes) answer <<= 32;
+    if (status == NONE) answer = outcomes == NONE ? 1 : 0x4000;
+    if (status == PANIC) {
+        answer = (uint64_t)state.line << 32 | 0xc000 | order[state.problem];
+    }
+    release(state.reason);
+    release(state.secondary.reason);
+    release(result);
+    shutdown_heap(&state);
+    return answer;
+}
+
+bool rt_export_owner(uintptr_t *slot) {
+    uintptr_t current = (uintptr_t)__builtin_thread_pointer();
+    uintptr_t owner = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (!owner && current && __atomic_compare_exchange_n(slot, &owner, current, false,
+                                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return true;
+    return owner && current == owner;
+}
+
+uint64_t rt_export(Entry entry, const int32_t *input, unsigned count,
+                   const unsigned char *order, unsigned outcomes) {
+    return export_result(entry, input, count, order, outcomes, NULL, NULL);
+}
+
+uint64_t rt_dispatch_export(Entry entry, const int32_t *input, unsigned count,
+                            const unsigned char *order, unsigned outcomes, MachineSnapshot *snapshot,
+                            CpuResolver resolve) {
+    Machine machine;
+    library_machine(&machine, snapshot, NULL, resolve);
+    return export_result(entry, input, count, order, outcomes, &machine, snapshot->targets);
+}
+
+uint64_t rt_processor_export(Entry entry, const int32_t *input, unsigned count,
+                             const unsigned char *order, unsigned outcomes, MachineSnapshot *snapshot,
+                             CpuResolver resolve) {
+    Machine machine;
+    library_machine(&machine, snapshot, snapshot_processor, resolve);
+    return export_result(entry, input, count, order, outcomes, &machine, snapshot->targets);
+}
+
+uint64_t rt_machine_export(Entry entry, const int32_t *input, unsigned count,
+                           const unsigned char *order, unsigned outcomes, MachineSnapshot *snapshot,
+                           CpuResolver resolve) {
+    Machine machine;
+    library_machine(&machine, snapshot, snapshot_machine, resolve);
+    return export_result(entry, input, count, order, outcomes, &machine, snapshot->targets);
+}

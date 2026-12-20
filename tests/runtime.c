@@ -1,0 +1,1710 @@
+#include "runtime.h"
+#include "cpu.h"
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int rt_get(State *, Value *, Value *, Value *, unsigned);
+Value *rt_list_path(State *, Value *, Value *, unsigned, Type);
+int rt_set(State *, Value *, Value *, Value *, unsigned);
+int rt_format(State *, Value *, Value *, Value *, unsigned);
+int rt_extend(State *, Value *, Value *, Value *, unsigned);
+int rt_pop(State *, Value *, Value *, Value *, unsigned);
+int rt_input(State *, Value *, Value *, Value *, unsigned);
+void rt_catch(State *, Value *);
+int rt_reverse(State *, Value *, Value *, Value *, unsigned);
+void rt_move(State *, Value *, Value *);
+int rt_reserve_default(State *, size_t, Frame *);
+int rt_reserve(State *, size_t, Frame *, const Limits *);
+int rt_leave(State *, Value *, size_t);
+void foreign_tests(void);
+typedef int Operation(State *, Value *, Value *, Value *, unsigned);
+Operation rt_wrap8, rt_wrap16, rt_wrap32, rt_wrap64;
+Operation rt_narrow8, rt_narrow16, rt_narrow32, rt_narrow64;
+Operation rt_sort8, rt_sort16, rt_sort32, rt_sort64, rt_sort_text;
+Operation rt_view_list, rt_view_at;
+Operation rt_transcode, rt_set16;
+#define SUM_PROTOTYPES(name) Operation rt_split_##name, rt_split4_##name
+SUM_PROTOTYPES(i8);
+SUM_PROTOTYPES(u8);
+SUM_PROTOTYPES(i16);
+SUM_PROTOTYPES(u16);
+SUM_PROTOTYPES(i32);
+SUM_PROTOTYPES(u32);
+SUM_PROTOTYPES(i64);
+SUM_PROTOTYPES(u64);
+SUM_PROTOTYPES(wrap8);
+SUM_PROTOTYPES(wrap16);
+SUM_PROTOTYPES(wrap32);
+SUM_PROTOTYPES(wrap64);
+SUM_PROTOTYPES(f32);
+SUM_PROTOTYPES(f64);
+#undef SUM_PROTOTYPES
+
+static uint64_t seed = 0x91ec17210967ull;
+
+static int switch_frames(State *s, Value *dst, Value *args, Value *exchange) {
+    assert(!args && exchange->bits == 4 && !exchange->length);
+    Frame *parent = s->frame;
+    size_t base = s->stack;
+    assert(base == 128 + tail_bytes(4));
+    for (unsigned step = 0; step < 5000; ++step) {
+        Frame current;
+        Value values[4] = {0};
+        assert(!rt_reserve_default(s, 320, &current));
+        assert(current.parent == parent && current.entry_stack == base);
+        assert(!allocate_value(s, &values[1], 7, STR));
+        data(values[1])[0] = (uint8_t)step;
+        values[2] = (Value){.bits = step};
+        if (step) {
+            assert(exchange->length == 3);
+            assert(data(exchange[1])[0] == (uint8_t)(step - 1));
+            assert(exchange[2].bits == step - 1);
+            if (step & 1) values[3] = retain(exchange[1]);
+            else {
+                Value next[6];
+                rt_tail_enter(next, exchange + 1, 3, 6, exchange);
+                assert(!exchange->length && !next[0].owner && !next[4].bits && !next[5].owner);
+                assert(next[2].bits == step - 1 && exclusive_owner(next[1].owner));
+                values[3] = next[1];
+                release(next[3]);
+            }
+        }
+        if (!step) {
+            assert(rt_tail_leave(s, values, 4, exchange, values + 1, 4) == PANIC);
+            assert(s->problem == P_STACK && s->frame == &current && !exchange->length);
+            rt_catch(s, NULL);
+        }
+        assert(!rt_tail_leave(s, values, 4, exchange, values + 1, 3));
+        assert(!values[1].owner && !values[2].bits && !values[3].owner);
+        assert(s->frame == parent && s->stack == base);
+    }
+    *dst = retain(exchange[3]);
+    return OK;
+}
+
+static void receiver_arguments(void) {
+    State s = {.limit = MAX_HEAP};
+    for (unsigned j = 0; j < 4096; ++j) {
+        Value args[4] = {0}, frame[7];
+        memset(frame, 0xa5, sizeof(frame));
+        assert(!allocate_value(&s, args, 32, LIST | I32));
+        assert(!allocate_value(&s, args + 1, 6, STR));
+        args[0].length = 32;
+        memset(data(args[0]), (int)(j & 255), 32 * sizeof(int32_t));
+        args[2] = (Value){.bits = j};
+        args[3] = retain(args[1]);
+        Value saved = j & 1 ? retain(args[0]) : (Value){0};
+        rt_take_arguments(frame, args, 4, 7);
+        for (size_t k = 0; k < 4; ++k)
+            assert(!args[k].bits && !args[k].length && !args[k].stride && !args[k].owner);
+        assert(!frame[0].owner && !frame[5].bits && !frame[6].owner);
+        assert(frame[1].length == 32 && exclusive_owner(frame[1].owner) == !(j & 1));
+        assert(data(frame[1])[31 * sizeof(int32_t)] == (uint8_t)j);
+        assert(frame[2].owner == frame[4].owner && !exclusive_owner(frame[2].owner));
+        assert(frame[3].bits == j);
+        rt_move(&s, &frame[1], &frame[1]);
+        assert(frame[1].length == 32);
+        release(saved);
+        rt_move(&s, frame + 2, frame + 1);
+        assert(!frame[1].owner && !frame[1].length && !frame[1].bits && !frame[1].stride);
+        assert(frame[2].length == 32 && exclusive_owner(frame[2].owner) && exclusive_owner(frame[4].owner));
+        rt_move(&s, frame + 2, frame + 4);
+        assert(!frame[4].owner && exclusive_owner(frame[2].owner));
+        release(frame[2]);
+        release(frame[4]);
+        assert(!s.heap);
+    }
+    shutdown_heap(&s);
+}
+
+static void tail_limits(void) {
+    State s = {.limit = MAX_HEAP};
+    Frame root;
+    Value result = {0};
+    assert(!rt_reserve_default(&s, 128, &root));
+    assert(rt_tail_begin(&s, NULL, NULL, switch_frames, 0) == PANIC && s.problem == P_STACK);
+    rt_catch(&s, NULL);
+    assert(rt_tail_begin(&s, NULL, NULL, switch_frames, UINT32_MAX) == PANIC && s.problem == P_STACK);
+    rt_catch(&s, NULL);
+    root.stack_limit = 127 + tail_bytes(4);
+    assert(rt_tail_begin(&s, NULL, NULL, switch_frames, 4) == PANIC && s.problem == P_STACK);
+    rt_catch(&s, NULL);
+    root.stack_limit = 128 + tail_bytes(4) + 320;
+    assert(!rt_tail_begin(&s, &result, NULL, switch_frames, 4));
+    assert(s.frame == &root && s.stack == 128 && data(result)[0] == (uint8_t)4998);
+    assert(!rt_leave(&s, &result, 1));
+    assert(!s.stack && !s.heap && !s.frame);
+    shutdown_heap(&s);
+}
+
+static void frame_limits(void) {
+    for (unsigned regional = 0; regional < 2; ++regional) {
+        Region region = {.used = 30, .limit = 500};
+        State s = {.limit = MAX_HEAP, .region = regional ? &region : NULL};
+        size_t previous = *heap_limit(&s);
+        Frame root, child, nested;
+        Limits explicit = {.heap = 22, .stack = 256, .depth = 1, .depth_reason = E_DEEP};
+        assert(!rt_reserve(&s, 64, &root, &explicit));
+        assert(s.frame == &root && s.stack == 64 && available_heap(&s) == 22);
+        assert(!rt_reserve_default(&s, 192, &child));
+        assert(s.frame == &child && child.parent == &root && !child.limits && child.stack_limit == 256);
+        assert(s.stack == 256 && available_heap(&s) == 22 && child.previous_heap == *heap_limit(&s));
+        assert(rt_reserve_default(&s, 1, &nested) == PANIC && s.problem == P_STACK);
+        rt_catch(&s, NULL);
+        assert(rt_reserve_default(&s, SIZE_MAX, &nested) == PANIC && s.problem == P_STACK);
+        rt_catch(&s, NULL);
+        assert(rt_reserve(&s, 1, &nested, &explicit) == ERROR && s.problem == E_DEEP);
+        rt_catch(&s, NULL);
+        assert(rt_reserve(&s, 0, &nested, &explicit) == ERROR && s.problem == E_DEEP);
+        rt_catch(&s, NULL);
+        assert(s.frame == &child && s.stack == 256 && available_heap(&s) == 22);
+        ++s.stack;
+        assert(rt_reserve_default(&s, 1, &nested) == PANIC && s.problem == P_STACK);
+        rt_catch(&s, NULL);
+        assert(rt_reserve(&s, 1, &nested, &explicit) == PANIC && s.problem == P_STACK);
+        rt_catch(&s, NULL);
+        --s.stack;
+        assert(!rt_leave(&s, NULL, 0));
+        assert(s.frame == &root && s.stack == 64 && available_heap(&s) == 22);
+        assert(!rt_leave(&s, NULL, 0));
+        assert(!s.frame && !s.stack && *heap_limit(&s) == previous);
+        assert(s.limit == MAX_HEAP && region.limit == 500);
+        assert(!rt_reserve_default(&s, MAX_STACK, &root));
+        assert(rt_reserve_default(&s, 1, &child) == PANIC && s.problem == P_STACK);
+        rt_catch(&s, NULL);
+        assert(!rt_leave(&s, NULL, 0));
+        assert(!s.frame && !s.stack && *heap_limit(&s) == previous);
+        s.stack_limit = 4096;
+        assert(rt_reserve_default(&s, 4097, &root) == PANIC && s.problem == P_STACK);
+        rt_catch(&s, NULL);
+        assert(!rt_reserve_default(&s, 4095, &root));
+        assert(rt_reserve_default(&s, 2, &child) == PANIC && s.problem == P_STACK);
+        rt_catch(&s, NULL);
+        assert(rt_reserve(&s, 2, &child, &explicit) == PANIC && s.problem == P_STACK);
+        rt_catch(&s, NULL);
+        assert(!rt_leave(&s, NULL, 0));
+        assert(!s.frame && !s.stack && *heap_limit(&s) == previous);
+    }
+}
+
+static uint64_t random_bits(void) {
+    seed ^= seed >> 12;
+    seed ^= seed << 25;
+    seed ^= seed >> 27;
+    return seed * UINT64_C(2685821657736338717);
+}
+
+static void stress(State *state) {
+    enum { N = 5000 };
+    Value live[N] = {0};
+    size_t total = 0;
+    for (size_t i = 0; i < 100000 + N; ++i) {
+        unsigned index = i < N ? (unsigned)i : random_bits() % N;
+        Value *entry = live + index;
+        if (entry->owner) {
+            assert((uintptr_t)entry->owner->data % ALLOCATION_ALIGNMENT == 0);
+            assert(data(*entry) == entry->owner->data + TEXT_PREFIX);
+            assert(managed_count(entry->owner) == (size_t)entry->length);
+            assert(data(*entry)[0] == (unsigned char)index);
+            assert(data(*entry)[entry->length - 1] == (unsigned char)(index + 1));
+            assert(data(*entry)[entry->length] == 0);
+            total -= allocated_bytes(entry->owner);
+            replace(entry, (Value){0});
+        }
+        size_t bytes = 2 + random_bits() % (UINT64_C(1) << (random_bits() % 17));
+        assert(allocate_value(state, entry, bytes, false) == OK);
+        assert(payload_bytes(entry->owner) > bytes + TEXT_PREFIX);
+        assert(entry->owner->references == 1);
+        entry->length = (int64_t)bytes;
+        data(*entry)[0] = (unsigned char)index;
+        data(*entry)[bytes - 1] = (unsigned char)(index + 1);
+        total += allocated_bytes(entry->owner);
+        assert(state->heap == total);
+    }
+    assert(state->mapped > SEGMENT_SIZE);
+    for (int i = N - 1; i >= 0; --i) release(live[i]);
+    assert(!state->heap);
+}
+
+static void refusal(State *s) {
+    Value original = {0};
+    assert(!allocate_value(s, &original, 10, false));
+    Value snapshot = original;
+    size_t live = s->heap;
+    s->limit = live + block_bytes(2) - 1;
+    assert(allocate_value(s, &original, 1, false) == ERROR);
+    assert(s->heap == live && s->tag == ERROR);
+    assert(!compare_value(STR, s->reason, literal("OutOfMemory")));
+    assert(original.owner == snapshot.owner);
+    assert(original.bits == snapshot.bits);
+    rt_catch(s, NULL);
+    s->limit = MAX_HEAP;
+    assert(allocate_value(s, &original, SIZE_MAX, false) == ERROR);
+    assert(acquire(s, SIZE_MAX) == NULL);
+    rt_catch(s, NULL);
+    release(original);
+    assert(!s->heap);
+}
+
+static void pool_churn(State *s) {
+    enum { COUNT = 911, CAPACITY = 65536 + 1024 + 32 };
+    Allocation *blocks[COUNT] = {0};
+    Value node = {0}, meta = {0}, capacity = number(CAPACITY);
+    assert(!rt_enter_scope(s, &node, &capacity, &meta, SCOPE_POOL));
+    size_t total = 0, physical = s->heap;
+    assert(physical > CAPACITY);
+    for (unsigned j = 0; j < 100000; ++j) {
+        unsigned index = (unsigned)(random_bits() % COUNT);
+        Allocation *p = blocks[index];
+        if (p) {
+            assert(p->data[0] == (unsigned char)index);
+            assert(p->data[payload_bytes(p) - 1] == (unsigned char)(index + 1));
+            total -= allocated_bytes(p);
+            reclaim(p);
+        }
+        size_t size = 1 + (random_bits() % (1u << (random_bits() % 12)));
+        blocks[index] = p = acquire(s, size);
+        if (p) {
+            assert((p->extent & SCOPED_ALLOCATION) && !direct_block(p));
+            assert(payload_bytes(p) >= size);
+            assert(!((uintptr_t)p->data % ALLOCATION_ALIGNMENT));
+            p->data[0] = (unsigned char)index;
+            p->data[payload_bytes(p) - 1] = (unsigned char)(index + 1);
+            total += allocated_bytes(p);
+        }
+        assert(s->heap == physical && s->region->used == total && total <= CAPACITY);
+    }
+    for (unsigned j = 0; j < COUNT; ++j) if (blocks[j]) reclaim(blocks[j]);
+    assert(!s->region->used);
+    Allocation *whole = acquire(s, 65536 - ALLOCATION_ALIGNMENT);
+    Allocation *tail = acquire(s, 1024 - ALLOCATION_ALIGNMENT);
+    Allocation *last = acquire(s, 1);
+    assert(whole && tail && last && !acquire(s, 1));
+    assert(!direct_block(whole) && !grow_direct(s, whole, 131072));
+    reclaim(tail);
+    reclaim(last);
+    reclaim(whole);
+    assert(!s->region->used);
+    rt_exit_scope(s, &node);
+    assert(!s->region && !s->heap && !s->frame->duties);
+}
+
+static void arena_lifetime(State *s) {
+    Value node = {0}, meta = {0}, inner = {0}, info = {0};
+    Value zero = {0}, cap = number(1 << 18);
+    assert(!rt_enter_scope(s, &node, &zero, &meta, SCOPE_ARENA));
+    Region *outer = s->region;
+    Value root = {0}, text = {0}, strings = {0};
+    assert(!allocate_value(s, &root, 7, 0));
+    size_t total = s->heap;
+    for (int i = 0; i < 10000; ++i) {
+        size_t used = outer->used;
+        size_t count = random_bits() % 900;
+        Allocation *p = acquire(s, count);
+        assert(p && !((uintptr_t)p->data % ALLOCATION_ALIGNMENT));
+        assert(payload_bytes(p) >= count && outer->used >= used + allocated_bytes(p));
+        memset(p->data, 3, count);
+        reclaim(p);
+    }
+    assert(s->heap > total);
+    assert(!rt_enter_scope(s, &inner, &cap, &info, SCOPE_POOL));
+    assert(!duplicate(s, &text, literal("alive"), 1, 0));
+    for (int k = 0; k < 1400; ++k) assert(!rt_append(s, &strings, &text, NULL, LIST | STR));
+    assert(text.owner->references == 1401);
+    assert(!((uintptr_t)data(strings) % ALLOCATION_ALIGNMENT));
+    release(text);
+    rt_exit_scope(s, &inner);
+    assert(s->region == outer);
+    rt_exit_scope(s, &node);
+    assert(!s->region && s->heap && !s->frame->duties);
+    release(root);
+    assert(!compare_value(STR, *item(strings, 1399), literal("alive")));
+    release(strings);
+    assert(!s->heap);
+}
+
+static void regions(State *s) {
+    Frame frame = {0};
+    s->frame = &frame;
+    pool_churn(s);
+    arena_lifetime(s);
+    Value node = {0}, meta = {0}, cap = number(SIZE_MAX);
+    assert(rt_enter_scope(s, &node, &cap, &meta, SCOPE_POOL) == ERROR);
+    assert(!s->region && !s->heap && !frame.duties);
+    rt_catch(s, NULL);
+    s->limit = 256;
+    cap = number(512);
+    assert(rt_enter_scope(s, &node, &cap, &meta, SCOPE_POOL) == ERROR);
+    assert(!s->region && !s->heap && !frame.duties);
+    rt_catch(s, NULL);
+    s->limit = MAX_HEAP;
+    s->frame = NULL;
+}
+
+static int allowed_key(State *s, Value *dst, Value *args) {
+    (void)s;
+    *dst = number(args[0].bits == 7);
+    return OK;
+}
+
+static int positive_key(State *s, Value *dst, Value *args) {
+    (void)s;
+    *dst = number((int32_t)args[0].bits > 0);
+    return OK;
+}
+
+static int first_order(State *s, Value *dst, Value *args) {
+    (void)s;
+    *dst = number(args[0].bits == 17);
+    return OK;
+}
+
+static void database_regions(State *s) {
+    Frame frame = {.stack_limit = MAX_STACK};
+    s->frame = &frame;
+    Value shop = {0}, tx = {0}, local = {0}, result = {0};
+    Value key = number(7), original = number(11), next = number(16);
+    assert(!rt_db_new(s, &shop));
+    assert(!rt_db_write(s, &key, &shop, &original, 1));
+    assert(!rt_db_begin(s, &tx, &shop));
+    assert(!rt_db_write(s, &key, &tx, &next, 1));
+    Value node = {0}, meta = {0}, size = number(4096);
+    assert(!rt_enter_scope(s, &node, &size, &meta, SCOPE_POOL));
+    assert(!rt_db_read(s, &result, &shop, &key, 1) && result.bits == 11);
+    assert(rt_db_write(s, &key, &shop, &next, 1) == ERROR && s->problem == E_DENIED);
+    rt_catch(s, NULL);
+    assert(rt_db_begin(s, &local, &shop) == ERROR && s->problem == E_DENIED);
+    rt_catch(s, NULL);
+    assert(rt_db_commit(s, NULL, &tx) == ERROR && s->problem == E_DENIED);
+    rt_catch(s, NULL);
+    assert(!rt_db_new(s, &local));
+    assert(!rt_db_write(s, &key, &local, &next, 1));
+    assert(!rt_db_read(s, &result, &local, &key, 1) && result.bits == 16);
+    release(local);
+    rt_exit_scope(s, &node);
+    assert(!rt_db_commit(s, NULL, &tx));
+    Value reader = {0}, filtered = {0}, combined = {0}, invalid = {0};
+    rt_db_only(s, &reader, &shop);
+    s->limit = s->heap;
+    assert(!rt_db_restrict(s, &filtered, &reader, allowed_key, 128));
+    assert(!rt_db_read(s, &result, &filtered, &key, 1) && result.bits == 16);
+    assert(rt_db_restrict(s, &filtered, &filtered, positive_key, 256) == ERROR && s->problem == E_MEMORY);
+    rt_catch(s, NULL);
+    assert(!rt_db_read(s, &result, &filtered, &key, 1) && result.bits == 16);
+    s->limit = MAX_HEAP;
+    assert(!rt_db_restrict(s, &combined, &filtered, positive_key, 256));
+    for (unsigned j = 0; j < 1024; ++j)
+        assert(!rt_db_restrict(s, &combined, &combined, positive_key, 128));
+    assert(!rt_db_read(s, &result, &combined, &key, 1) && result.bits == 16);
+    Value other = number(8);
+    assert(rt_db_read(s, &result, &combined, &other, 1) == ERROR && s->problem == E_DENIED);
+    rt_catch(s, NULL);
+    frame.stack_limit = 255;
+    assert(rt_db_read(s, &result, &combined, &key, 1) == ERROR && s->problem == E_DENIED);
+    rt_catch(s, NULL);
+    frame.stack_limit = MAX_STACK;
+    assert(!rt_db_restrict(s, &invalid, &combined, first_order, 128));
+    assert(rt_db_read(s, &result, &invalid, &key, 1) == ERROR && s->problem == E_DENIED);
+    rt_catch(s, NULL);
+    assert(rt_db_restrict(s, &invalid, &tx, allowed_key, 128) == ERROR && s->problem == E_DENIED);
+    rt_catch(s, NULL);
+    rt_db_only(s, &invalid, &tx);
+    assert(rt_db_write(s, &key, &invalid, &original, 1) == ERROR && s->problem == E_DENIED);
+    rt_catch(s, NULL);
+    release(invalid);
+    release(combined);
+    release(filtered);
+    release(reader);
+    release(tx);
+    release(shop);
+    assert(!s->heap && !s->region && !frame.duties);
+    s->frame = NULL;
+}
+
+static int can_view(State *s, Value *dst, Value *args) {
+    (void)s;
+    bool own = args[0].bits == args[5].bits;
+    bool admin = args[2].bits != 0;
+    *dst = number(own || admin);
+    return OK;
+}
+
+static void denied(State *s, Value *cap, Reason reason) {
+    Value row[4] = {number(71), number(72), number(73), number(74)};
+    assert(rt_db_open(s, row, cap, NULL, 4) == ERROR && s->problem == (unsigned)reason);
+    for (unsigned j = 0; j < 4; ++j) assert(row[j].bits == 71 + j);
+    rt_catch(s, NULL);
+}
+
+static void protected_source(State *s) {
+    Frame frame = {.stack_limit = MAX_STACK};
+    s->frame = &frame;
+    Value shop = {0}, orders = {0}, other = {0}, data[4] = {0};
+    Value a = number(17), b = number(18), absent = number(19);
+    Value first[4] = {a, number(3), number(7), number(222)};
+    Value second[4] = {b, number(3), number(7), number(333)};
+    assert(!rt_db_new(s, &shop) && !rt_db_new(s, &other));
+    assert(!rt_db_write(s, &a, &shop, first, 4));
+    assert(!rt_db_write(s, &b, &shop, second, 4));
+    unsigned layout = db_layout(4, 0, 2, 1, 3);
+    assert(!rt_db_protect(s, &orders, &shop, can_view, layout, 256));
+    assert(rt_db_read(s, data, &shop, &a, 4) == ERROR && s->problem == E_DENIED);
+    rt_catch(s, NULL);
+    assert(rt_db_write(s, &a, &shop, second, 4) == ERROR && s->problem == E_DENIED);
+    rt_catch(s, NULL);
+    assert(rt_db_protect(s, &orders, &shop, can_view, layout, 256) == ERROR && s->problem == E_DENIED);
+    rt_catch(s, NULL);
+    Value one = {0}, two = {0}, missing = {0}, narrowed = {0};
+    rt_db_cap(s, &one, &orders, &a);
+    denied(s, &one, E_DENIED);
+    Value alice[3] = {number(7), number(3), number(0)};
+    Value bob[3] = {number(8), number(3), number(0)};
+    Request request = {shop.owner, alice, 3, 111, 3, false};
+    s->request = &request;
+    denied(s, &one, E_DENIED);
+    rt_db_cap(s, &one, &orders, &a);
+    rt_db_cap(s, &two, &orders, &b);
+    rt_db_cap(s, &missing, &orders, &absent);
+    assert(!rt_db_open(s, data, &one, NULL, 4) && data[3].bits == 222);
+    assert(!rt_db_open(s, data, &two, NULL, 4) && data[3].bits == 333);
+    denied(s, &missing, E_DENIED);
+    Value guard = {0}, meta = {0}, nested = {0}, info = {0};
+    Value reader = {0};
+    rt_db_only(s, &reader, &shop);
+    assert(!rt_db_restrict(s, &reader, &reader, positive_key, 128));
+    assert(!rt_db_restrict(s, &reader, &reader, first_order, 128));
+    rt_db_cap(s, &narrowed, &reader, &a);
+    assert(!rt_db_open(s, data, &narrowed, NULL, 4) && data[3].bits == 222);
+    rt_db_cap(s, &narrowed, &reader, &b);
+    denied(s, &narrowed, E_DENIED);
+    assert(!rt_authority(s, &guard, &reader, &meta));
+    release(reader);
+    assert(!rt_db_open(s, data, &one, NULL, 4));
+    denied(s, &two, E_DENIED);
+    rt_exit_scope(s, &guard);
+    assert(!rt_authority(s, &guard, &one, &meta));
+    assert(!rt_db_open(s, data, &one, NULL, 4));
+    denied(s, &two, E_DENIED);
+    assert(!rt_authority(s, &nested, &shop, &info));
+    rt_db_cap(s, &narrowed, &shop, &b);
+    denied(s, &narrowed, E_DENIED);
+    denied(s, &two, E_DENIED);
+    rt_exit_scope(s, &nested);
+    rt_exit_scope(s, &guard);
+    denied(s, &narrowed, E_DENIED);
+    assert(!rt_db_open(s, data, &two, NULL, 4));
+    request.revoked = true;
+    denied(s, &one, E_REVOKED);
+    request = (Request){shop.owner, bob, 3, 112, 3, false};
+    denied(s, &one, E_DENIED);
+    rt_db_cap(s, &one, &orders, &a);
+    denied(s, &one, E_DENIED);
+    request.grant = 113;
+    bob[2] = number(1);
+    denied(s, &one, E_DENIED);
+    rt_db_cap(s, &one, &orders, &a);
+    assert(!rt_db_open(s, data, &one, NULL, 4) && data[3].bits == 222);
+    request = (Request){shop.owner, bob, 3, 114, 4, false};
+    rt_db_cap(s, &one, &orders, &a);
+    denied(s, &one, E_DENIED);
+    request.source = other.owner;
+    denied(s, &one, E_DENIED);
+    s->request = NULL;
+    release(narrowed);
+    release(missing);
+    release(one);
+    release(two);
+    release(orders);
+    release(shop);
+    release(other);
+    assert(!s->heap && !s->authority && !frame.duties);
+    s->frame = NULL;
+}
+
+static void restricted_input(State *s) {
+    Request request = {0};
+    s->request = &request;
+    unsigned char storage[INPUT_BYTES];
+    s->input = storage;
+    __builtin_memcpy(s->input, "ab\r\noversized\nz\n", 16);
+    s->begin = 0;
+    s->end = 16;
+    Value text = number(53);
+    assert(rt_input(s, &text, NULL, NULL, 2) == ERROR && s->problem == E_DENIED);
+    assert(!s->begin && text.bits == 53 && !s->heap);
+    rt_catch(s, NULL);
+    request.revoked = true;
+    assert(rt_input(s, &text, NULL, NULL, 2) == ERROR && s->problem == E_REVOKED);
+    assert(!s->begin && text.bits == 53 && !s->heap);
+    rt_catch(s, NULL);
+    s->request = NULL;
+    assert(!rt_input(s, &text, NULL, NULL, 2) && text.length == 2 && s->begin == 4);
+    assert(!memcmp(data(text), "ab", 3));
+    Allocation *previous = text.owner;
+    assert(rt_input(s, &text, NULL, NULL, 2) == ERROR && s->problem == E_LONG);
+    assert(text.owner == previous && !memcmp(data(text), "ab", 3) && s->begin == 14);
+    rt_catch(s, NULL);
+    assert(!rt_input(s, &text, NULL, NULL, 1) && text.length == 1 && s->begin == s->end);
+    assert(!memcmp(data(text), "z", 2) && !s->discard_input);
+    release(text);
+    s->input = NULL;
+    text = number(53);
+    assert(rt_input(s, &text, NULL, NULL, 1) == ERROR && s->problem == E_READ && text.bits == 53);
+    rt_catch(s, NULL);
+    assert(!s->heap);
+}
+
+static void size_classes(State *s) {
+    size_t last = 0;
+    unsigned classes = 0;
+    for (size_t n = 0; n < DIRECT_THRESHOLD - sizeof(Allocation) + 1; ++n) {
+        size_t expected = block_bytes(n);
+        assert(expected >= n + sizeof(Allocation));
+        assert(expected >= last && !(expected % ALLOCATION_ALIGNMENT));
+        if (expected == last) continue;
+        Allocation *p = acquire(s, n);
+        assert(p && !direct_block(p) && allocated_bytes(p) == expected);
+        assert((uintptr_t)p->data % ALLOCATION_ALIGNMENT == 0);
+        assert(s->heap == expected && payload_bytes(p) >= n);
+        reclaim(p);
+        assert(!s->heap);
+        if (expected > 64) assert(4 * (expected - last) <= last);
+        last = expected;
+        ++classes;
+    }
+    assert(classes == CLASS_COUNT);
+    assert(last == DIRECT_THRESHOLD);
+    assert(block_bytes(SIZE_MAX) == SIZE_MAX);
+}
+
+static void page_churn(State *s) {
+    enum { N = 513 };
+    Allocation *pages[N];
+    for (int round = 0; round < 6; ++round) {
+        for (size_t i = 0; i < N; ++i) {
+            pages[i] = acquire(s, 1024 + (i % 6) * 128);
+            assert(pages[i] && pages[i]->references == 1);
+            pages[i]->data[1023] = (unsigned char)i;
+        }
+        for (size_t i = 0; i < N; ++i) {
+            size_t j = (i * 121) % N;
+            assert(pages[j]->data[1023] == (unsigned char)j);
+            reclaim(pages[j]);
+        }
+        assert(!s->heap);
+    }
+}
+
+static void direct_growth(State *s) {
+    const size_t initial = DIRECT_THRESHOLD + 200;
+    const size_t wanted = 4 * initial;
+    Allocation *p = acquire(s, initial);
+    assert(p && direct_block(p));
+    size_t before = s->mapped;
+    assert(allocated_bytes(p) == block_bytes(initial));
+    for (size_t i = 0; i < initial; ++i) p->data[i] = (unsigned char)(i >> 4);
+    s->limit = block_bytes(wanted) - 1;
+    assert(!grow_direct(s, p, wanted));
+    assert(s->heap == block_bytes(initial) && s->mapped == before);
+    s->limit = block_bytes(wanted);
+    ++p->references;
+    assert(!grow_direct(s, p, wanted));
+    --p->references;
+    p = grow_direct(s, p, wanted);
+    assert(p && p->references == 1 && payload_bytes(p) >= wanted);
+    assert(s->heap == block_bytes(wanted) && s->mapped == before + s->heap - block_bytes(initial));
+    for (size_t i = 0; i < initial; ++i) assert(p->data[i] == (unsigned char)(i >> 4));
+    p->data[wanted - 1] = 42;
+    reclaim(p);
+    assert(!s->heap);
+    s->limit = MAX_HEAP;
+}
+
+static void stack_packs(State *s) {
+    _Alignas(16) unsigned char storage[64 * SLOT_SIZE + 16];
+    for (Type t = BOOL; t <= F64; ++t) {
+        Value cells[64], packed = {0}, mixed = {0};
+        size_t width = element_bytes(t);
+        uint64_t info = (UINT64_C(64) << 32) | (64 << 8) | t | LIST;
+        for (unsigned i = 0; i < 64; ++i) {
+            uint64_t bits = t == BOOL ? i % 2 : integer(t) ? normalize(t, (uint64_t)((int)i - 32)) :
+                            bits_real((double)i / 4);
+            cells[i] = number(bits);
+        }
+        memset(storage, 0xa5, sizeof(storage));
+        assert(!rt_stack_args(s, &packed, cells, storage, info, 0));
+        assert(!packed.owner && data(packed) == storage && packed.length == 64 && packed.stride == (int64_t)width);
+        for (unsigned i = 0; i < 64; ++i) assert(list_value(packed, i, t).bits == cells[i].bits);
+        assert(storage[64 * width] == 0xa5 && !s->heap);
+        Value view = packed;
+        view.bits += 16 * width;
+        view.stride *= -2;
+        view.length = 8;
+        Value inputs[] = {cells[3], view, cells[2], view};
+        info = (UINT64_C(18) << 32) | (4 << 8) | t | LIST;
+        unsigned char *other = storage + 64 * width;
+        assert(!rt_stack_args(s, &mixed, inputs, other, info, 10));
+        assert(!mixed.owner && mixed.length == 18 && mixed.stride == packed.stride && !s->heap);
+        for (int i = 0; i < 18; ++i) {
+            int index = i % 9 ? 18 - (i % 9) * 2 : i ? 2 : 3;
+            assert(list_value(mixed, i, t).bits == cells[index].bits);
+        }
+        assert(other[18 * width] == 0xa5);
+        Value failed = number(137);
+        assert(rt_stack_args(s, &failed, inputs, other, info - (UINT64_C(1) << 32), 10));
+        assert(s->problem == P_STACK && failed.bits == 137 && other[18 * width] == 0xa5);
+        rt_catch(s, NULL);
+        inputs[1].length = -1;
+        assert(rt_stack_args(s, &failed, inputs, other, info, 10));
+        assert(s->problem == P_STACK && failed.bits == 137);
+        rt_catch(s, NULL);
+    }
+    Value text = {0}, borrowed = {0}, owned = {0};
+    assert(!allocate_value(s, &text, 2, STR));
+    text.length = 2;
+    memcpy(data(text), "ok", 2);
+    Value inputs[] = {text, text, text};
+    uint64_t info = (UINT64_C(3) << 32) | (3 << 8) | STR | LIST;
+    assert(!rt_stack_args(s, &borrowed, inputs, storage, info, 0));
+    assert(!borrowed.owner && item(borrowed, 2)->owner == text.owner);
+    assert(!duplicate(s, &owned, borrowed, 3, STR | LIST));
+    release(borrowed);
+    release(text);
+    memset(storage, 0, sizeof(storage));
+    for (int j = 0; j < 3; ++j) assert(!memcmp(data(*item(owned, j)), "ok", 2));
+    release(owned);
+    assert(!s->heap);
+}
+
+static void fixed_arrays(State *s) {
+    _Alignas(ALLOCATION_ALIGNMENT) unsigned char storage[1024];
+    memset(storage, 0xa5, sizeof(storage));
+    memset(storage, 0, ALLOCATION_ALIGNMENT);
+    Value result = {0}, target = {0};
+    for (Type t = BOOL; t <= F64; ++t) {
+        unsigned width = element_bytes(t);
+        uint64_t info = (UINT64_C(17) << 32) | (ARRAY_ZERO << 8) | LIST | t;
+        size_t end = ALLOCATION_ALIGNMENT + 17 * width;
+        storage[end] = 0xa5;
+        assert(!rt_array(s, &result, NULL, storage, info, NULL));
+        assert(result.owner && result.owner->extent == (STACK_ALLOCATION | (17 * width)));
+        assert(data(result) == storage + ALLOCATION_ALIGNMENT && result.length == 17 && result.stride == width);
+        assert(!allocated_bytes(result.owner) && !direct_block(result.owner) && !allocation_region(result.owner));
+        assert(!s->heap && storage[end] == 0xa5);
+        for (int j = 0; j < 17; ++j) assert(!list_value(result, j, t).bits);
+        assert(rt_array(s, &target, NULL, storage, info, NULL) == PANIC);
+        assert(!target.owner && s->problem == P_STACK);
+        rt_catch(s, NULL);
+#ifdef QS_THREADS
+        assert(!publish_value(result));
+#endif
+        Value prior = retain(result), index = number(16), x = number(floating(t) ? bits_real(1.0) : 1);
+        assert(!rt_set(s, &result, &x, &index, t | LIST));
+        assert(result.owner != prior.owner && s->heap && storage[end] == 0xa5);
+        assert(!list_value(prior, 16, t).bits && list_value(result, 16, t).bits == x.bits);
+        replace(&result, (Value){0});
+        release(prior);
+        assert(!s->heap);
+        Value cells[] = {x, number(0), x};
+        info = (UINT64_C(3) << 32) | (ARRAY_VALUES << 8) | LIST | t;
+        assert(!rt_array(s, &result, cells, storage, info, NULL));
+        assert(!rt_array(s, &target, cells, NULL, info | PACK_OWNED, NULL));
+        assert(result.length == 3 && target.length == 3 && result.stride == width && target.stride == width);
+        assert(!memcmp(data(result), data(target), 3 * width));
+        for (int j = 0; j < 3; ++j) assert(list_value(target, j, t).bits == cells[j].bits);
+        replace(&target, (Value){0});
+        replace(&result, (Value){0});
+        assert(!s->heap);
+    }
+    uint64_t oversized = (UINT64_C(65) << 32) | (ARRAY_VALUES << 8) | LIST | U8;
+    assert(rt_array(s, &result, &target, storage, oversized, NULL) == PANIC);
+    assert(!result.owner && s->problem == P_STACK);
+    rt_catch(s, NULL);
+    Value input = literal("abcdef");
+    uint64_t info = (UINT64_C(4) << 32) | (ARRAY_CHARS << 8) | LIST | U8;
+    assert(rt_array(s, &result, &input, storage, info, NULL) == PANIC);
+    assert(!result.owner && s->problem == P_INDEX);
+    rt_catch(s, NULL);
+    input.bits += 5;
+    input.length = 3;
+    input.stride = -2;
+    assert(!rt_array(s, &result, &input, storage, info, NULL));
+    assert(!memcmp(data(result), "fdb", 4) && result.length == 4);
+    info = (UINT64_C(4) << 32) | (ARRAY_COPY << 8) | LIST | U8 | PACK_OWNED;
+    assert(!rt_array(s, &target, &result, NULL, info, NULL));
+    replace(&result, (Value){0});
+    memset(storage, 0, sizeof(storage));
+    assert(!memcmp(data(target), "fdb", 4) && target.length == 4 && allocated_bytes(target.owner));
+    replace(&target, (Value){0});
+    info = (UINT64_C(6) << 32) | (ARRAY_TEXT << 8) | STR;
+    assert(!rt_array(s, &result, &input, storage, info, NULL));
+    size_t length;
+    memcpy(&length, data(result) - TEXT_PREFIX, TEXT_PREFIX);
+    assert(length == 3 && result.length == 3 && !memcmp(data(result), "fdb", 4));
+    replace(&result, (Value){0});
+    uint16_t units[] = {0x41, 0x1234, 0xd83d, 0xde00};
+    input = (Value){.bits = (uintptr_t)units, .length = 4, .stride = 2};
+    info = (UINT64_C(6) << 32) | (ARRAY_TEXT << 8) | UTF16;
+    assert(!rt_array(s, &result, &input, storage, info, NULL));
+    assert(!memcmp(data(result), units, sizeof(units)) && read_unit16(data(result) + sizeof(units)) == 0);
+    replace(&result, (Value){0});
+    assert(!allocate_value(s, &target, 3, STR));
+    target.length = 3;
+    memcpy(data(target), "abc", 4);
+    info = (UINT64_C(3) << 32) | (ARRAY_ELEMENTS << 8) | LIST | STR;
+    assert(!rt_array(s, &result, NULL, storage, info, NULL));
+    for (int j = 0; j < 3; ++j) assert(!rt_append(s, &result, &target, NULL, LIST | STR));
+    assert(managed_count(result.owner) == 3 && reference_count(target.owner) == 4);
+    replace(&result, (Value){0});
+    assert(reference_count(target.owner) == 1);
+    release(target);
+    assert(!s->heap);
+}
+
+static void packed_lists(State *s) {
+    for (Type t = BOOL; t <= F64; ++t) {
+        Type list = t | LIST;
+        size_t size = element_bytes(t);
+        assert(size == (t <= U8 ? 1 : t <= U16 ? 2 : t <= U32 || t == F32 ? 4 : 8));
+        Value xs = {0};
+        assert(!allocate_value(s, &xs, 0, list));
+        assert(!xs.owner && !xs.length && !s->heap);
+        uint64_t expected[8193];
+        for (size_t i = 0; i < 8193; ++i) {
+            uint64_t bits = random_bits();
+            if (t == BOOL) bits &= 1;
+            else if (integer(t)) bits = normalize(t, bits);
+            else bits = bits_real((double)(float)((int)i - 3000) * 0.25);
+            expected[i] = bits;
+            Value input = number(bits);
+            assert(!rt_append(s, &xs, &input, NULL, list));
+            assert(xs.stride == (int64_t)size && xs.length == (int64_t)i + 1);
+            assert(payload_bytes(xs.owner) >= (i + 1) * size);
+            assert(!(xs.owner->extent & MANAGED_LIST) && s->heap == allocated_bytes(xs.owner));
+        }
+        assert(!rt_extend(s, &xs, &xs, NULL, list));
+        Value alias = retain(xs);
+        assert(!rt_reverse(s, &alias, NULL, NULL, list));
+        assert(alias.owner != xs.owner);
+        for (int64_t i = 0; i < xs.length; ++i) {
+            assert(list_value(xs, i, t).bits == expected[i % 8193]);
+            assert(list_value(alias, i, t).bits == expected[8192 - i % 8193]);
+        }
+        release(alias);
+        release(xs);
+        assert(!s->heap);
+    }
+}
+
+static void nested_lists(State *s) {
+    Type row = LIST | I32, matrix = row + LIST_LEVEL;
+    Value cells = {0}, rows = {0};
+    assert(!allocate_value(s, &cells, 1024, row));
+    assert(!allocate_value(s, &rows, 1, matrix));
+    for (unsigned j = 0; j < 1024; ++j) {
+        Value value = number(j);
+        assert(!rt_append(s, &cells, &value, NULL, row));
+    }
+    assert(!rt_append(s, &rows, &cells, NULL, matrix));
+    Allocation *buffer = cells.owner, *outer = rows.owner;
+    assert(buffer->references == 2 && outer->references == 1);
+    release(cells);
+    assert(buffer->references == 1 && item(rows, 0)->stride == 4 && rows.stride == sizeof(Value));
+    s->limit = s->heap;
+    for (unsigned j = 0; j < 1024; ++j) {
+        Value index = number(j), value = number(2 * j);
+        Value *slot = rt_list_path(s, &rows, &(Value){0}, 1, matrix);
+        assert(slot && slot->owner == buffer);
+        assert(!rt_set(s, slot, &value, &index, row));
+        assert(slot->owner == buffer && rows.owner == outer);
+        assert(list_value(*slot, j, I32).bits == j * 2);
+    }
+    Value alias = retain(rows), last = number(UINT64_MAX);
+    assert(!rt_list_path(s, &rows, &last, 1, matrix) && s->problem == P_INDEX);
+    rt_catch(s, NULL);
+    assert(!rt_list_path(s, &rows, &last, 257, matrix) && s->problem == E_MEMORY);
+    rt_catch(s, NULL);
+    assert(rows.owner == alias.owner && outer->references == 2 && buffer->references == 1);
+    s->limit = MAX_HEAP;
+    Value *slot = rt_list_path(s, &rows, &last, 257, matrix);
+    assert(slot && rows.owner != alias.owner && slot->owner == buffer && buffer->references == 2);
+    s->limit = s->heap;
+    Value other = number(73);
+    assert(rt_set(s, slot, &other, &(Value){0}, row) == ERROR && s->problem == E_MEMORY);
+    rt_catch(s, NULL);
+    assert(list_value(*slot, 0, I32).bits == 0 && !compare_value(matrix, rows, alias));
+    s->limit = MAX_HEAP;
+    assert(!rt_set(s, slot, &other, &(Value){0}, row));
+    assert(slot->owner != buffer && buffer->references == 1);
+    assert(list_value(*item(alias, 0), 0, I32).bits == 0 && list_value(*slot, 0, I32).bits == 73);
+    release(alias);
+    for (unsigned i = 1; i < 4096; ++i) {
+        Value first = *item(rows, 0);
+        assert(!rt_append(s, &rows, &first, NULL, matrix));
+    }
+    assert(item(rows, 0)->owner->references == 4096 && managed_count(rows.owner) == 4096);
+    assert(!rt_extend(s, &rows, &rows, NULL, matrix));
+    assert(item(rows, 0)->owner->references == 8192 && rows.length == 8192);
+    for (unsigned j = 2; j < MAX_LIST_DEPTH; ++j) {
+        matrix += LIST_LEVEL;
+        Value next = {0};
+        assert(!allocate_value(s, &next, 1, matrix));
+        assert(!rt_append(s, &next, &rows, NULL, matrix));
+        release(rows);
+        rows = next;
+    }
+    Value path[MAX_LIST_DEPTH] = {0};
+    assert(list_depth(matrix) == MAX_LIST_DEPTH && list_leaf(matrix) == I32);
+    assert(!rt_list_path(s, &rows, path, MAX_LIST_DEPTH, matrix) && s->problem == P_INDEX);
+    rt_catch(s, NULL);
+    slot = rt_list_path(s, &rows, path, MAX_LIST_DEPTH - 1, matrix);
+    assert(slot && slot->length == 1024 && list_value(*slot, 0, I32).bits == 73);
+    release(rows);
+    assert(!s->heap);
+}
+
+static int64_t simple_find(Value text, Value needle, int64_t start) {
+    for (int64_t at = start; at <= text.length - needle.length; ++at) {
+        int64_t k = 0;
+        while (k < needle.length && unit(text, at + k) == unit(needle, k)) ++k;
+        if (k == needle.length) return at;
+    }
+    return -1;
+}
+
+static Value test_string(unsigned char *base, int64_t length, int64_t stride) {
+    if (stride < 0 && length) base += (length - 1) * -stride;
+    return (Value){.bits = (uintptr_t)base, .length = length, .stride = stride};
+}
+
+static void search_views(State *s) {
+    unsigned facilities = cpu_facilities();
+    unsigned char data_bytes[1024], pattern_bytes[256];
+    int64_t steps[] = {1, 1, 1, 1, 2, -1, -2};
+    for (unsigned trial = 0; trial < 65536; ++trial) {
+        int64_t n = (int64_t)(random_bits() % 513), m = (int64_t)(random_bits() % 129);
+        unsigned alphabet = 1u << (random_bits() % 9);
+        int64_t step = steps[random_bits() % 7], other = steps[random_bits() % 7];
+        Value text = test_string(data_bytes, n, step), needle = test_string(pattern_bytes, m, other);
+        for (int64_t i = 0; i < n; ++i) data(text)[i * step] = (unsigned char)(random_bits() % alphabet);
+        for (int64_t j = 0; j < m; ++j) data(needle)[j * other] = (unsigned char)(random_bits() % alphabet);
+        if (m && n >= m && (trial & 1)) {
+            int64_t pos = (int64_t)(random_bits() % (uint64_t)(n - m + 1));
+            for (int64_t j = 0; j < m; ++j) data(needle)[j * other] = unit(text, pos + j);
+            if (trial & 2) data(needle)[(int64_t)(random_bits() % (uint64_t)m) * other] ^= 1;
+        }
+        s->facilities = trial & 4 ? facilities : 0;
+        Pattern pattern = search_pattern(needle, select_find(s));
+        int64_t start = (int64_t)(random_bits() % (uint64_t)(n + 1));
+        assert(find_pattern(&pattern, text, start) == simple_find(text, needle, start));
+        assert(find_pattern(&pattern, text, 0) == simple_find(text, needle, 0));
+    }
+    s->facilities = 0;
+}
+
+static void vector_tails(State *s) {
+    unsigned cpu = cpu_level();
+    s->facilities = cpu_facilities();
+    Operation *wide[] = {rt_wrap8, rt_wrap16, rt_wrap32, rt_wrap64};
+    Operation *narrow[] = {rt_narrow8, rt_narrow16, rt_narrow32, rt_narrow64};
+    unsigned char bytes[8192];
+    for (size_t i = 0; i < sizeof(bytes); ++i) bytes[i] = (unsigned char)random_bits();
+    for (size_t len = 0; len <= 512; ++len) {
+        unsigned char *p = bytes + sizeof(bytes) - len;
+        unsigned char key = (unsigned char)random_bits();
+        unsigned char *first = memchr(p, key, len);
+        size_t index = first ? (size_t)(first - p) : len;
+        assert(find_byte(1, p, len, key) == index);
+        assert(find_byte(cpu, p, len, key) == index);
+        size_t matches = 0;
+        for (size_t i = 0; i < len; ++i) matches += p[i] == key;
+        assert(count_byte_baseline(p, len, key) == matches);
+        assert(select_count(s)(p, len, key) == matches);
+        int order = memcmp(bytes, p, len);
+        assert(compare_bytes(bytes, p, len) == (order > 0) - (order < 0));
+        assert(select_compare(s)(bytes, p, len) == (order > 0) - (order < 0));
+        assert(!select_compare(s)(p, p, len));
+        size_t ascii = 0;
+        while (ascii < len && p[ascii] < 128) ++ascii;
+        assert(select_ascii(s)(p, len) == ascii);
+        assert(ascii_span(p, len) == ascii);
+        for (Type t = I8; t <= U64; ++t) {
+            size_t step = element_bytes(t);
+            Value v = {.bits = (uintptr_t)(bytes + sizeof(bytes) - len * step),
+                       .length = (int64_t)len, .stride = (int64_t)step};
+            uint64_t expected = 0;
+            for (size_t j = 0; j < len; ++j) expected += list_value(v, (int64_t)j, t).bits;
+            Value result = {0};
+            s->cpu = 1;
+            unsigned index_type = (t - I8) / 2;
+            assert(!narrow[index_type](s, &result, &v, NULL, t | WRAP | LIST));
+            assert(result.bits == normalize(t, expected));
+            s->cpu = cpu;
+            assert(!wide[index_type](s, &result, &v, NULL, t | WRAP | LIST));
+            assert(result.bits == normalize(t, expected));
+        }
+    }
+}
+
+static int obligation(State *s, Value *unused, Value *argument) {
+    (void)unused;
+    unsigned reason = (unsigned)argument->bits;
+    argument->bits = 0;
+    s->line = (unsigned)argument->length;
+    return reason ? failure(s, (Reason)reason) : OK;
+}
+
+static void scoped_unwind(void) {
+    Frame frame = {0};
+    State s = {.frame = &frame, .line = 22};
+    Value root = number(P_INDEX);
+    Value first = {.bits = P_CAST, .length = 33};
+    Value last = {.bits = P_OVERFLOW, .length = 44};
+    Value outer, inner, latest;
+    rt_track(&s, &outer, &root, obligation);
+    Value start = number(frame.duties);
+    rt_track(&s, &inner, &first, obligation);
+    rt_track(&s, &latest, &last, obligation);
+    assert(failure(&s, E_MEMORY) == ERROR);
+    rt_unwind(&s, &start);
+    assert(frame.duties == start.bits && !first.bits && !last.bits && root.bits == P_INDEX);
+    assert(s.tag == PANIC && s.problem == P_OVERFLOW && s.line == 44);
+    assert(s.secondary.tag == ERROR && s.secondary.problem == E_MEMORY && s.secondary.line == 22);
+    assert(s.secondary.more && !s.stack);
+    rt_catch(&s, NULL);
+    assert(!s.tag && !s.secondary.tag);
+    rt_unwind(&s, &start);
+    assert(!s.tag && root.bits == P_INDEX && frame.duties == start.bits);
+    rt_consume(&s, &outer);
+    assert(!frame.duties);
+}
+
+static void linked_nodes(void) {
+    State s = {.limit = MAX_HEAP};
+    for (int region = 0; region < 3; ++region) {
+        for (int fail = 0; fail < 2; ++fail) {
+            Frame frame;
+            Value anchor[2], child[2], guard[2], nodes[1024];
+            assert(!rt_reserve_default(&s, 128, &frame));
+            if (region) {
+                unsigned kind = region == 1 ? SCOPE_ARENA : SCOPE_POOL;
+                assert(!enter_region(&s, guard, guard + 1, kind, 256 * 1024));
+            }
+            uint64_t start = frame.duties;
+            rt_nodes_open(&s, anchor);
+            for (unsigned j = 0; j < 1024; ++j) {
+                assert(!rt_node_new(&s, nodes + j, anchor, NULL, 24));
+                assert(!(nodes[j].bits & 7));
+                uint64_t *payload = (uint64_t *)(uintptr_t)nodes[j].bits;
+                assert(!payload[0] && !payload[1] && !payload[2]);
+                payload[0] = j;
+            }
+            rt_nodes_open(&s, child);
+            for (unsigned j = 0; j < 768; ++j) {
+                unsigned index = j * 67 % 1024;
+                Value replacement;
+                assert(*(uint64_t *)(uintptr_t)nodes[index].bits == index);
+                rt_node_free(&s, NULL, nodes + index);
+                assert(!rt_node_new(&s, &replacement, child, NULL, 16));
+                assert(!*(uint64_t *)(uintptr_t)replacement.bits);
+            }
+            if (fail) {
+                Value missing;
+                size_t prior = *heap_limit(&s);
+                *heap_limit(&s) = 0;
+                assert(rt_node_new(&s, &missing, child, NULL, 64) == ERROR);
+                *heap_limit(&s) = prior;
+                assert(s.problem == E_MEMORY);
+                assert(rt_leave(&s, NULL, 0) == ERROR && s.problem == E_MEMORY);
+                rt_catch(&s, NULL);
+            } else {
+                rt_nodes_close(&s, anchor);
+                assert(frame.duties == (uintptr_t)child);
+                rt_nodes_close(&s, child);
+                assert(frame.duties == start);
+                if (region) rt_exit_scope(&s, guard);
+                assert(!frame.duties && !rt_leave(&s, NULL, 0));
+            }
+            assert(!s.frame && !s.stack && !s.region && !s.heap && !s.tag);
+        }
+    }
+    shutdown_heap(&s);
+    assert(!s.mapped);
+}
+
+static void split_sums(void) {
+#define SUM_PAIR(name) {rt_split_##name, rt_split4_##name}
+    Operation *sums[][2] = {
+        SUM_PAIR(i8), SUM_PAIR(u8), SUM_PAIR(i16), SUM_PAIR(u16),
+        SUM_PAIR(i32), SUM_PAIR(u32), SUM_PAIR(i64), SUM_PAIR(u64),
+        SUM_PAIR(f32), SUM_PAIR(f64)
+    };
+    Operation *modular[][2] = {SUM_PAIR(wrap8), SUM_PAIR(wrap16), SUM_PAIR(wrap32), SUM_PAIR(wrap64)};
+#undef SUM_PAIR
+    State s = {0};
+    unsigned char input[8 * 64 + 1];
+    for (int64_t n = 0; n <= 64; ++n) {
+        for (size_t j = 0; j < sizeof(input); ++j) input[j] = (unsigned char)random_bits();
+        for (Type t = I8; t <= F64; ++t) {
+            int64_t step = element_bytes(t);
+            unsigned char *start = input + sizeof(input) - n * step;
+            for (unsigned count = 1; count <= MAX_SPLIT; ++count) {
+                bool reverse = n && (count & 1);
+                Value v = {.bits = (uintptr_t)(reverse ? start + (n - 1) * step : start),
+                           .length = n, .stride = reverse ? -step : step};
+                unsigned info = t | LIST | (count << 16);
+                uint64_t partial[MAX_SPLIT] = {0}, prefix = 0, expected = 0;
+                bool overflow = false;
+                for (int64_t i = 0; i < n; ++i) {
+                    uint64_t x = list_value(v, i, t).bits;
+                    if (integer(t)) {
+                        overflow |= calculate(t, ADD, prefix, x, &prefix) == OVERFLOW;
+                        expected += x;
+                    } else {
+                        uint64_t *p = partial + i % count;
+                        assert(calculate(t, ADD, *p, x, p) == VALID);
+                    }
+                }
+                if (floating(t)) {
+                    for (unsigned j = 0; j < count; ++j)
+                        assert(calculate(t, ADD, expected, partial[j], &expected) == VALID);
+                } else expected = normalize(t, expected);
+                Value result = number(89);
+                int status = sums[t - I8][count == 4](&s, &result, &v, NULL, info);
+                if (overflow) assert(status == PANIC && s.problem == P_OVERFLOW && result.bits == 89);
+                else if (floating(t) && isnan(real_bits(expected)))
+                    assert(!status && isnan(real_bits(result.bits)));
+                else assert(!status && result.bits == expected);
+                if (integer(t)) {
+                    assert(!modular[(t - I8) / 2][count == 4](&s, &result, &v, NULL, info | WRAP));
+                    assert(result.bits == expected);
+                }
+            }
+        }
+    }
+    Value dst = {0}, empty = {0};
+    assert(rt_split_i32(&s, &dst, &empty, NULL, I32 | LIST) == PANIC && s.problem == P_ASSERT);
+    assert(rt_split_i32(&s, &dst, &empty, NULL, I32 | LIST | ((MAX_SPLIT + 1) << 16)) == PANIC);
+}
+
+static int order_unsigned(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+static int order_signed(const void *a, const void *b) {
+    int64_t x = signed_bits(*(const uint64_t *)a), y = signed_bits(*(const uint64_t *)b);
+    return (x > y) - (x < y);
+}
+
+static int order_real(const void *a, const void *b) {
+    double x = real_bits(*(const uint64_t *)a), y = real_bits(*(const uint64_t *)b);
+    if (x == y) return !!signbit(y) - !!signbit(x);
+    return (x > y) - (x < y);
+}
+
+static void sort_case(State *s, Type t, size_t n, bool tight, unsigned pattern) {
+    uint64_t expected[8193];
+    Value xs = {0};
+    Type list = LIST | t;
+    assert(!allocate_value(s, &xs, n, list));
+    for (size_t i = 0; i < n; ++i) {
+        uint64_t raw = random_bits();
+        switch (pattern) {
+        case 1: raw &= 7; break;
+        case 2: raw = n - i; break;
+        case 3: raw = i < n / 2 ? i : n - i; break;
+        case 4: raw = 0; break;
+        case 5: raw &= 255; break;
+        }
+        uint64_t bits;
+        if (integer(t)) bits = normalize(t, raw);
+        else if (t == BOOL) bits = raw & 1;
+        else {
+            double x = (double)signed_bits(raw);
+            if (i % 31 == 0) x = i % 2 ? -0.0 : 0.0;
+            if (i % 37 == 0) x = i % 2 ? -INFINITY : INFINITY;
+            bits = bits_real(t == F32 ? (double)(float)x : x);
+        }
+        expected[i] = bits;
+        Value element_value = number(bits);
+        assert(!rt_append(s, &xs, &element_value, NULL, list));
+    }
+    qsort(expected, n, sizeof(*expected), floating(t) ? order_real :
+          unsigned_type(t) ? order_unsigned : order_signed);
+    size_t initial = s->heap;
+    s->limit = tight ? initial : MAX_HEAP;
+    for (int pass = 0; pass < 2; ++pass) {
+        Operation *sort[] = {[1] = rt_sort8, [2] = rt_sort16, [4] = rt_sort32, [8] = rt_sort64};
+        assert(!sort[element_bytes(t)](s, &xs, NULL, NULL, list));
+        assert(s->heap == initial && s->tag == OK);
+        for (size_t i = 0; i < n; ++i) assert(list_value(xs, (int64_t)i, t).bits == expected[i]);
+    }
+    release(xs);
+    s->limit = MAX_HEAP;
+    assert(!s->heap);
+}
+
+static void sorting(State *s) {
+    size_t lengths[] = {0, 1, 2, 23, 24, 25, 65, 1023, 1024, 1025, 8193};
+    for (Type type = BOOL; type <= F64; ++type) {
+        for (size_t i = 0; i < sizeof(lengths) / sizeof(*lengths); ++i) {
+            sort_case(s, type, lengths[i], false, 0);
+            sort_case(s, type, lengths[i], true, 0);
+        }
+        for (unsigned pattern = 1; pattern <= 5; ++pattern) {
+            sort_case(s, type, 4096, false, pattern);
+            sort_case(s, type, 4096, true, pattern);
+        }
+    }
+    Value text = {0}, xs = {0};
+    assert(!duplicate(s, &text, literal("abc"), 3, UNKNOWN));
+    for (int i = 0; i < 5000; ++i) {
+        Value x = i % 2 ? text : literal("ab");
+        assert(!rt_append(s, &xs, &x, NULL, LIST | STR));
+    }
+    Value copy = retain(xs);
+    assert(!rt_sort_text(s, &copy, NULL, NULL, LIST | STR));
+    assert(text.owner->references == 5001);
+    for (int i = 0; i < 5000; ++i) {
+        assert(item(copy, i)->length == (i < 2500 ? 2 : 3));
+        assert(item(xs, i)->length == (i % 2 ? 3 : 2));
+    }
+    release(xs);
+    release(copy);
+    assert(text.owner->references == 1);
+    release(text);
+    assert(!s->heap);
+}
+
+static void ownership(State *s) {
+    Value list = {0}, slice = {0}, string_value = {0}, found = {0};
+    assert(!allocate_value(s, &list, 0, LIST | STR));
+    assert(!duplicate(s, &string_value, literal("persistent"), 10, false));
+    for (int i = 0; i < 1024; ++i) assert(!rt_append(s, &list, &string_value, NULL, LIST | STR));
+    assert(string_value.owner->references == 1025);
+    assert(!rt_extend(s, &list, &list, NULL, LIST | STR));
+    assert((uintptr_t)data(list) % ALLOCATION_ALIGNMENT == 0);
+    Value bounds[] = {number(0), number(0), number(-2)};
+    unsigned flags = LIST | STR | OMIT_START | OMIT_END | REL_STEP;
+    assert(!rt_view(s, &slice, &list, bounds, flags));
+    assert(slice.length == 1024 && slice.stride == -2 * (int64_t)sizeof(Value));
+    assert(!rt_get(s, &found, &slice, &(Value){0}, LIST | STR));
+    assert(!compare_value(STR, found, string_value));
+    Value replacement = literal("new");
+    s->limit = s->heap;
+    assert(rt_set(s, &slice, &replacement, &(Value){0}, LIST | STR) == ERROR);
+    assert(!compare_value(STR, *item(slice, 0), found));
+    rt_catch(s, NULL);
+    s->limit = MAX_HEAP;
+    assert(!rt_set(s, &slice, &replacement, &(Value){0}, LIST | STR));
+    assert(!compare_value(STR, *item(list, 2047), found));
+    assert(!compare_value(STR, *item(slice, 0), replacement));
+    release(list);
+    release(string_value);
+    assert(!rt_pop(s, &found, &slice, NULL, LIST | STR));
+    release(slice);
+    assert(!compare_value(STR, found, literal("persistent")));
+    assert(found.owner->references == 1);
+    release(found);
+    assert(!s->heap);
+}
+
+static void text_growth(State *s) {
+    Value text = literal("x"), suffix = literal("yz");
+    for (unsigned i = 0; i < 18; ++i) {
+        assert(rt_text_extend(s, &text, &text, &text) == OK);
+        assert(text.owner && text.owner->references == 1);
+        assert(text.length == (2 << i) && text.stride == 1);
+        assert(managed_count(text.owner) == (size_t)text.length);
+        assert(!data(text)[text.length]);
+        for (int64_t j = 0; j < text.length; ++j) assert(unit(text, j) == 'x');
+    }
+    assert(direct_block(text.owner));
+    size_t live = s->heap;
+    s->limit = live;
+    Value backup = text;
+    assert(rt_text_extend(s, &text, &text, &text) == ERROR);
+    assert(!memcmp(&backup, &text, sizeof(text)) && s->heap == live);
+    rt_catch(s, NULL);
+    Value count = number(5);
+    assert(rt_text_repeat(s, &text, &text, &count, I32) == ERROR);
+    assert(!memcmp(&backup, &text, sizeof(text)) && s->heap == live);
+    rt_catch(s, NULL);
+    assert(rt_text_extend(s, &text, &text, &suffix) == OK);
+    assert(unit(text, text.length - 1) == 'z' && !data(text)[text.length]);
+    assert(text.owner == backup.owner && s->heap == live);
+    s->limit = MAX_HEAP;
+    Value shared = retain(text);
+    assert(rt_text_extend(s, &text, &text, &shared) == OK);
+    assert(text.owner != shared.owner && text.length == shared.length * 2);
+    assert(!memcmp(data(text), data(shared), (size_t)shared.length));
+    assert(!memcmp(data(text) + shared.length, data(shared), (size_t)shared.length));
+    assert(!data(shared)[shared.length] && !data(text)[text.length]);
+    release(text);
+    shared.bits += shared.length - 1;
+    shared.length = 3;
+    shared.stride = -1;
+    assert(rt_text_repeat(s, &shared, &shared, &count, I32) == OK);
+    assert(shared.length == 15 && !memcmp(data(shared), "zyxzyxzyxzyxzyx", 16));
+    assert(managed_count(shared.owner) == 15);
+    release(shared);
+    assert(!s->heap);
+}
+
+static void dynamic_views(State *s) {
+    Value list = {0}, item = {0}, views[128];
+    assert(rt_view_list(s, &list, NULL, NULL, 0) == OK);
+    assert(!list.length && !list.owner && list.stride == 16);
+    assert(rt_view_at(s, &item, &list, &(Value){0}, 0) == PANIC && s->problem == P_INDEX);
+    rt_catch(s, NULL);
+    for (unsigned j = 0; j < 128; ++j)
+        views[j] = (Value){.bits = random_bits(), .length = signed_bits(random_bits())};
+    assert(rt_view_list(s, &list, views, NULL, 128) == OK);
+    assert(list.length == 128 && list.stride == 16 && list.owner->references == 1);
+    assert(payload_bytes(list.owner) >= 128 * 16 && payload_bytes(list.owner) < 128 * sizeof(Value));
+    for (int j = 0; j < 128; ++j) {
+        Value index = number((uint64_t)(j - 128));
+        assert(rt_view_at(s, &item, &list, &index, RELATIVE) == OK);
+        assert(item.bits == views[j].bits && item.length == views[j].length && !item.owner);
+    }
+    Value previous = item;
+    Value bad[] = {number(128), number(UINT64_MAX), number(INT64_MAX), number(UINT64_C(1) << 63)};
+    for (unsigned j = 0; j < sizeof(bad) / sizeof(*bad); ++j) {
+        assert(rt_view_at(s, &item, &list, bad + j, 0) == PANIC && s->problem == P_INDEX);
+        assert(!memcmp(&item, &previous, sizeof(item)));
+        rt_catch(s, NULL);
+    }
+    s->limit = s->heap;
+    Allocation *owner = list.owner;
+    assert(rt_view_list(s, &list, views, NULL, 128) == ERROR && s->problem == E_MEMORY);
+    assert(list.owner == owner && list.length == 128 && owner->references == 1);
+    rt_catch(s, NULL);
+    s->limit = MAX_HEAP;
+    assert(rt_view_list(s, &list, NULL, NULL, UINT32_MAX) == ERROR && s->problem == E_MEMORY);
+    rt_catch(s, NULL);
+    release(list);
+    assert(!s->heap);
+}
+
+static void unicode_scalars(void) {
+    for (uint32_t u = 0; u <= 0x10ffff; ++u) {
+        if (u >= 0xd800 && u <= 0xdfff) continue;
+        unsigned char narrow[6] = {0}, wide[6] = {0}, copy[6] = {0};
+        size_t n = encode_utf8(narrow + 1, u);
+        size_t m = encode_utf16(wide + 1, u);
+        assert(n == 1u + (u >= 128) + (u >= 2048) + (u >= 65536));
+        assert(m == 1u + (u >= 65536));
+        assert(to_utf16(NULL, narrow + 1, n, 1) == m);
+        assert(to_utf16(copy + 1, narrow + 1, n, 1) == m && !memcmp(copy, wide, sizeof(wide)));
+        assert(from_utf16(NULL, wide + 1, m, true) == (u < 128 ? 1 : SIZE_MAX));
+        assert(from_utf16(copy + 1, wide + 1, m, false) == n && !memcmp(copy + 1, narrow + 1, n));
+        uint32_t point;
+        assert(decode_utf8(narrow + 1, n, &point) == n && point == u);
+        assert(decode_utf16(wide + 1, m, &point) == m && point == u);
+        assert(!decode_utf8(narrow + 1, n - 1, &point));
+        assert(!decode_utf16(wide + 1, m - 1, &point));
+        assert(!copy[0] && !copy[5]);
+    }
+    for (unsigned u = 0xd800; u <= 0xdfff; ++u) {
+        uint16_t pair[] = {(uint16_t)u, 0};
+        assert(from_utf16(NULL, (const unsigned char *)pair, 2, false) == SIZE_MAX);
+    }
+}
+
+static void text_edits(State *s) {
+    Value raw = literal("a\xf0\x9f\x98\x80");
+    Value text = {0}, decoded = {0}, index = number(1), next = number('b');
+    assert(!rt_transcode(s, &text, &raw, NULL, UTF16));
+    assert(text.stride == 2 && text.length == 3 && managed_count(text.owner) == 3);
+    assert(read_unit16(data(text) + 2) == 0xd83d && read_unit16(data(text) + 4) == 0xde00);
+    assert(!read_unit16(data(text) + 6));
+    Value shared = retain(text);
+    size_t live = s->heap;
+    s->limit = live;
+    assert(rt_set16(s, &text, &next, &index, UTF16) == ERROR && s->problem == E_ENCODING);
+    rt_catch(s, NULL);
+    index = number(0);
+    assert(rt_set16(s, &text, &next, &index, UTF16) == ERROR && s->problem == E_MEMORY);
+    rt_catch(s, NULL);
+    assert(rt_transcode(s, &decoded, &shared, NULL, STR) == ERROR && s->problem == E_MEMORY);
+    rt_catch(s, NULL);
+    assert(s->heap == live && !memcmp(&text, &shared, sizeof(text)));
+    assert(read_unit16(data(text)) == 'a' && text.owner->references == 2 && !decoded.owner);
+    s->limit = MAX_HEAP;
+    assert(!rt_set16(s, &text, &next, &index, UTF16));
+    assert(text.owner != shared.owner && read_unit16(data(text)) == 'b' && read_unit16(data(shared)) == 'a');
+    assert(!rt_transcode(s, &decoded, &shared, NULL, UTF8));
+    assert(decoded.length == 5 && !memcmp(data(decoded), data(raw), 6));
+    release(text);
+    release(shared);
+    release(decoded);
+    assert(!s->heap);
+    Value a = literal("abc");
+    s->limit = 0;
+    next = number(255);
+    assert(rt_text_set(s, &a, &next, &index, ASCII) == ERROR && s->problem == E_ENCODING);
+    rt_catch(s, NULL);
+    assert(rt_text_set(s, &a, &next, &index, STR) == ERROR && s->problem == E_MEMORY);
+    rt_catch(s, NULL);
+    assert(!s->heap && !a.owner && !memcmp(data(a), "abc", 4));
+    s->limit = MAX_HEAP;
+}
+
+static RowLayout *sample_layout(unsigned block) {
+    RowLayout *layout = calloc(1, row_layout_size(3, 4));
+    assert(layout);
+    unsigned second = block ? (block + 7) & ~7u : 1;
+    unsigned span = block ? block : 1;
+    *layout = (RowLayout){block, second + 48 * span, 3, 4, 8, 1, 0};
+    layout->columns[0] = (RowColumn){0, 1, 0, 1, 1};
+    layout->columns[1] = (RowColumn){second, 16, 1, 2, 8};
+    layout->columns[2] = (RowColumn){second + 16 * span, 32, 3, 1, 8};
+    RowLeaf *leaves = (RowLeaf *)(void *)(layout->columns + 3);
+    leaves[0] = (RowLeaf){U8, 0, 0, 0};
+    leaves[1] = (RowLeaf){I32, 1, 0, 0};
+    leaves[2] = (RowLeaf){F64, 1, 8, 0};
+    leaves[3] = (RowLeaf){STR, 2, 0, 0};
+    return layout;
+}
+
+static void inline_fields(State *s) {
+    RowLayout *layout = calloc(1, row_layout_size(3, 3));
+    assert(layout);
+    *layout = (RowLayout){1, 56, 3, 3, 8, 1, 17};
+    layout->columns[0] = (RowColumn){0, 3, 0, 1, 1};
+    layout->columns[1] = (RowColumn){8, 16, 1, 1, 8};
+    layout->columns[2] = (RowColumn){24, 32, 2, 1, 8};
+    RowLeaf *leaves = (RowLeaf *)(void *)(layout->columns + 3);
+    leaves[0] = (RowLeaf){U8 | LIST, 0, 0, 3};
+    leaves[1] = (RowLeaf){STR, 1, 0, 5};
+    leaves[2] = (RowLeaf){STR, 2, 0, 0};
+    Value list = {0}, row[] = {literal("abc"), literal("xyz"), {0}}, out[3] = {0};
+    assert(!allocate_value(s, &row[2], 1, STR));
+    row[2].length = 1;
+    memcpy(data(row[2]), "k", 2);
+    assert(!rt_rows_new(s, &list, layout, NULL, 2));
+    assert(!rt_rows_append(s, &list, row));
+    row[1] = literal("invalid");
+    assert(rt_rows_append(s, &list, row) == PANIC && s->problem == P_INDEX);
+    assert(list.length == 1 && reference_count(row[2].owner) == 2);
+    rt_catch(s, NULL);
+    row[0] = literal("def");
+    row[1] = literal("other");
+    assert(!rt_rows_append(s, &list, row));
+    Value index = number(0);
+    assert(!rt_rows_get(s, out, &list, &index, 0));
+    assert(out[0].owner == list.owner && out[1].owner == list.owner && reference_count(list.owner) == 3);
+    assert(out[0].length == 3 && !memcmp(data(out[0]), "abc", 3));
+    assert(out[1].length == 3 && !memcmp(data(out[1]), "xyz", 4));
+    for (int j = 0; j < 3; ++j) replace(&out[j], (Value){0});
+    size_t limit = s->limit;
+    s->limit = s->heap;
+    assert(rt_rows_remove(s, out, &list, &index, 0) == ERROR && s->problem == E_MEMORY);
+    assert(!out[0].bits && list.length == 2);
+    rt_catch(s, NULL);
+    s->limit = limit;
+    assert(!rt_rows_remove(s, out, &list, &index, 0));
+    assert(list.length == 1 && out[0].owner == out[1].owner && out[0].owner != list.owner);
+    release(list);
+    release(row[2]);
+    assert(!memcmp(data(out[0]), "abc", 3) && !memcmp(data(out[1]), "xyz", 4));
+    assert(reference_count(out[2].owner) == 1 && data(out[2])[0] == 'k');
+    for (int j = 0; j < 3; ++j) release(out[j]);
+    assert(!s->heap);
+    free(layout);
+}
+
+static void stacked_rows(State *s, unsigned block) {
+    RowLayout *layout = sample_layout(block);
+    RowLayout *other = sample_layout(block ? 0 : 8);
+    _Alignas(16) unsigned char storage[1024], buffer[1024];
+    assert(row_payload(layout, 9) < sizeof(storage));
+    assert(row_payload(other, 7) < sizeof(buffer));
+    memset(storage, 0xa5, sizeof(storage));
+    memset(buffer, 0xa5, sizeof(buffer));
+    memcpy(storage, &layout, sizeof(layout));
+    memcpy(buffer, &other, sizeof(other));
+    Value text = {0}, fields[36], packed = {0}, slice = {0}, mixed = {0};
+    assert(!allocate_value(s, &text, 2, STR));
+    text.length = 2;
+    memcpy(data(text), "ok", 3);
+    for (unsigned j = 0; j < 9; ++j) {
+        fields[4 * j] = number(j);
+        fields[4 * j + 1] = number(9 - j);
+        fields[4 * j + 2] = number(bits_real(j + 0.25));
+        fields[4 * j + 3] = text;
+    }
+    uint64_t info = (UINT64_C(9) << 32) | (9 << 8) | LIST;
+    assert(!rt_stack_rows(s, &packed, fields, storage, info, 0));
+    assert(borrowed_rows(packed) && packed.length == 9 && storage[row_payload(layout, 9)] == 0xa5);
+    Value bounds[] = {number(0), number(0), number((uint64_t)-2)};
+    assert(!rt_view(s, &slice, &packed, bounds, LIST | OMIT_START | OMIT_END | REL_STEP));
+    assert(borrowed_rows(slice) && slice.length == 5 && first_row(slice) == 8 && row_step(slice) == -2);
+    Value inputs[9];
+    memcpy(inputs, fields + 4, 4 * sizeof(Value));
+    inputs[4] = slice;
+    memcpy(inputs + 5, fields + 12, 4 * sizeof(Value));
+    info = (UINT64_C(7) << 32) | (3 << 8) | LIST;
+    assert(rt_stack_rows(s, &mixed, inputs, buffer, info - (UINT64_C(2) << 32), 2));
+    assert(s->problem == P_STACK && !mixed.bits && text.owner->references == 1);
+    rt_catch(s, NULL);
+    assert(!rt_stack_rows(s, &mixed, inputs, buffer, info, 2));
+    assert(borrowed_rows(mixed) && mixed.length == 7 && buffer[row_payload(other, 7)] == 0xa5);
+    assert(text.owner->references == 1);
+    assert(!rt_rows_clone(s, &mixed, &mixed));
+    assert(mixed.owner && text.owner->references == 8);
+    memset(storage, 0, sizeof(storage));
+    memset(buffer, 0, sizeof(buffer));
+    release(packed);
+    release(slice);
+    release(text);
+    Value result[4] = {0};
+    for (unsigned j = 0; j < 7; ++j) {
+        Value index = number(j);
+        unsigned expected = j == 0 ? 1 : j == 6 ? 3 : 10 - 2 * j;
+        assert(!rt_rows_get(s, result, &mixed, &index, 0));
+        assert(result[0].bits == expected && result[1].bits == 9 - expected);
+        assert(real_bits(result[2].bits) == expected + 0.25 && !memcmp(data(result[3]), "ok", 3));
+    }
+    release(result[3]);
+    release(mixed);
+    assert(!s->heap);
+    free(layout);
+    free(other);
+}
+
+static void record_lists(State *s, unsigned block, bool reordered) {
+    enum { N = 4096 };
+    RowLayout *layout = sample_layout(block);
+    if (reordered) {
+        assert(block == 1);
+        layout->columns[0].offset = 48;
+        layout->columns[1].offset = 0;
+        layout->columns[2].offset = 16;
+    }
+    assert(row_payload(layout, SIZE_MAX) == SIZE_MAX);
+    assert(row_payload(layout, MAX_LENGTH) == SIZE_MAX);
+    assert(row_payload(layout, 0) == 0);
+    Value list = {0}, row[4] = {0}, out[4] = {0};
+    assert(!rt_rows_new(s, &list, layout, NULL, 0));
+    assert(!list.owner && !s->heap);
+    assert(!allocate_value(s, row + 3, 3, STR));
+    row[3].length = 3;
+    memcpy(data(row[3]), "row", 4);
+    for (int j = 0; j < N; ++j) {
+        row[0] = number((uint8_t)j);
+        row[1] = number((uint64_t)-j);
+        row[2] = number(bits_real(j + 0.25));
+        assert(!rt_rows_append(s, &list, row));
+        assert(list.length == j + 1 && managed_count(list.owner) == (size_t)list.length);
+        assert(row[3].owner->references == (unsigned)j + 2);
+    }
+    assert(direct_block(list.owner) && managed_layout(list.owner) == layout);
+    size_t capacity = row_capacity(layout, payload_bytes(list.owner));
+    assert(stored_capacity(list.owner) == capacity);
+    assert(capacity >= N && row_payload(layout, capacity) <= payload_bytes(list.owner));
+    for (unsigned j = 0; j < N; ++j) {
+        size_t begin = block ? (j / block) * layout->pitch : 0;
+        size_t lane = block ? j % block : j;
+        size_t first = reordered ? 48 : 0;
+        size_t second = reordered ? 0 : block ? (block + 7) & ~7u : capacity;
+        const unsigned char *p = data(list) + begin;
+        int32_t x;
+        memcpy(&x, p + second + 16 * lane, sizeof(x));
+        assert(p[first + lane] == (uint8_t)j && x == -(int32_t)j);
+        Value index = number(j);
+        assert(!rt_rows_get(s, out, &list, &index, 0));
+        assert(out[0].bits == (uint8_t)j && signed_bits(out[1].bits) == -(int64_t)j);
+        assert(real_bits(out[2].bits) == j + 0.25 && out[3].owner == row[3].owner);
+        replace(out + 3, number(0));
+    }
+    Value bounds[] = {number(0), number(0), number((uint64_t)-2)}, view = {0}, copy = {0};
+    assert(!rt_view(s, &view, &list, bounds, LIST | OMIT_START | OMIT_END | REL_STEP));
+    assert(view.length == N / 2 && view.stride == -2 && view.owner == list.owner);
+    s->limit = s->heap;
+    Value current = view, first = number(0), last = number((uint64_t)-1);
+    assert(rt_rows_set(s, &view, row, &last, RELATIVE) == ERROR && s->problem == E_MEMORY);
+    assert(!memcmp(&current, &view, sizeof(view)) && s->heap == s->limit);
+    rt_catch(s, NULL);
+    s->limit = MAX_HEAP;
+    assert(!rt_rows_clone(s, &copy, &view) && copy.owner != view.owner);
+    assert(!rt_rows_reverse(s, &view) && view.owner != list.owner);
+    assert(row[3].owner->references == 2 * N + 1);
+    assert(!rt_rows_get(s, out, &view, &first, 2 * ROW_COLUMN));
+    assert(signed_bits(out[0].bits) == -1 && real_bits(out[1].bits) == 1.25);
+    assert(!rt_rows_get(s, out, &copy, &last, RELATIVE | 2 * ROW_COLUMN));
+    assert(signed_bits(out[0].bits) == -1);
+    Value index = number(17), change[] = {number(42), number(bits_real(-0.75))};
+    assert(!rt_rows_set(s, &view, change, &index, 2 * ROW_COLUMN));
+    assert(!rt_rows_insert(s, &view, row, &index, 0));
+    assert(!rt_rows_remove(s, out, &view, &index, 0));
+    assert(out[1].bits == row[1].bits && out[3].owner == row[3].owner);
+    assert(!rt_rows_remove(s, out, &view, &index, 0));
+    assert(out[1].bits == 42 && real_bits(out[2].bits) == -0.75);
+    replace(out + 3, number(0));
+    assert(!rt_rows_extend(s, &view, &view));
+    assert(!rt_rows_extend(s, &view, &copy));
+    assert(view.length == 3 * N / 2 - 2);
+    assert(!rt_rows_remove(s, out, &view, NULL, ROW_LAST));
+    assert(signed_bits(out[1].bits) == -1);
+    replace(out + 3, number(0));
+    rt_rows_clear(s, &view);
+    rt_rows_clear(s, &copy);
+    assert(!view.owner && !copy.owner && row[3].owner->references == N + 1);
+    Value order = {0};
+    assert(!rt_rows_order(s, &order, &list, NULL, 1));
+    uint32_t *indices = (uint32_t *)(void *)data(order);
+    assert(order.stride == 4 && order.length == N);
+    for (unsigned i = 0; i < N; ++i) assert(indices[i] == i);
+    indices[2] = N;
+    assert(rt_rows_sort(s, &list, &order) == PANIC && s->problem == P_INDEX);
+    rt_catch(s, NULL);
+    for (unsigned i = 0; i < N; ++i) indices[i] = i;
+    indices[2] = 0;
+    assert(rt_rows_sort(s, &list, &order) == PANIC && s->problem == P_INDEX);
+    rt_catch(s, NULL);
+    for (unsigned i = 0; i < N; ++i) indices[i] = (37 * i + 7) % N;
+    view = retain(list);
+    assert(!rt_rows_sort(s, &list, &order));
+    assert(list.owner != view.owner && row[3].owner->references == 2 * N + 1);
+    for (unsigned i = 0; i < N; ++i) {
+        Value offset = number(i);
+        unsigned source = (37 * i + 7) % N;
+        assert(!rt_rows_get(s, out, &list, &offset, 0));
+        assert(out[0].bits == (uint8_t)source && signed_bits(out[1].bits) == -(int64_t)source);
+        assert(real_bits(out[2].bits) == source + 0.25 && out[3].owner == row[3].owner);
+        assert(!rt_rows_get(s, out, &view, &offset, 0));
+        assert(signed_bits(out[1].bits) == -(int64_t)i && real_bits(out[2].bits) == i + 0.25);
+    }
+    replace(out + 3, number(0));
+    release(order);
+    release(view);
+    RowLayout *other = sample_layout(block ? 0 : 8);
+    assert(!rt_rows_new(s, &copy, other, NULL, 0));
+    assert(!rt_rows_extend(s, &copy, &list));
+    for (unsigned i = 0; i < N; ++i) {
+        Value offset = number(i);
+        unsigned source = (37 * i + 7) % N;
+        assert(!rt_rows_get(s, out, &copy, &offset, 0));
+        assert(out[0].bits == (uint8_t)source && signed_bits(out[1].bits) == -(int64_t)source);
+        assert(real_bits(out[2].bits) == source + 0.25 && out[3].owner == row[3].owner);
+    }
+    replace(out + 3, number(0));
+    release(copy);
+    free(other);
+    release(list);
+    assert(row[3].owner->references == 1);
+    release(row[3]);
+    assert(!s->heap);
+    free(layout);
+}
+
+static void floating_point(State *s) {
+    Value text = {0};
+    for (int i = 0; i < 12000; ++i) {
+        uint64_t bits = random_bits();
+        if (i < 6144) bits = ((uint64_t)(i / 3) << 52) + (i % 3) - 1;
+        double value = real_bits(bits);
+        if (!isfinite(value)) continue;
+        Value n = number(bits);
+        assert(!rt_format(s, &text, &n, NULL, F64));
+        double decoded = strtod((char *)data(text), NULL);
+        assert(bits_real(decoded) == bits);
+        float small;
+        uint32_t low = (uint32_t)bits;
+        if (i < 768) low = ((uint32_t)(i / 3) << 23) + (i % 3) - 1;
+        else if (i < 6144) low = (uint32_t)random_bits();
+        memcpy(&small, &low, sizeof(small));
+        if (!isfinite(small)) continue;
+        n = number(bits_real((double)small));
+        assert(!rt_format(s, &text, &n, NULL, F32));
+        float parsed = strtof((char *)data(text), NULL);
+        assert(!memcmp(&parsed, &small, sizeof(parsed)));
+    }
+    release(text);
+    assert(!s->heap);
+}
+
+void table_tests(State *s);
+void sample_tests(void);
+void trial_tests(void);
+#ifdef QS_THREADS
+void thread_heap_tests(void);
+#endif
+
+static void quotas(void) {
+    assert(quota_bound("max 100000\n", NULL, 8) == 8);
+    assert(quota_bound("150000 100000\n", NULL, 8) == 2);
+    assert(quota_bound("50000 100000", NULL, 16) == 1);
+    assert(quota_bound("100000", "100000\n", 16) == 1);
+    assert(quota_bound("-1\n", "100000", 13) == 13);
+    assert(quota_bound("123 0", NULL, 9) == 9);
+    assert(quota_bound("1 1 2", NULL, 9) == 9);
+    assert(quota_bound("1.5 7", NULL, 9) == 9);
+    assert(quota_bound("1", NULL, 9) == 9);
+    assert(quota_bound("18446744073709551615 18446744073709551614", NULL, 16) == 2);
+    assert(quota_bound("18446744073709551617 10000", NULL, 16) == 16);
+    for (unsigned n = 1; n < 300000; n += 23) {
+        char bytes[48];
+        int length = snprintf(bytes, sizeof(bytes), "%u 1377\n", n);
+        assert(length > 0 && (size_t)length < sizeof(bytes));
+        unsigned needed = (n + 1376) / 1377;
+        assert(quota_bound(bytes, NULL, 24) == (needed < 24 ? needed : 24));
+    }
+}
+
+int main(void) {
+    quotas();
+    foreign_tests();
+    frame_limits();
+    receiver_arguments();
+    tail_limits();
+    State s = {.limit = MAX_HEAP};
+    size_classes(&s);
+    regions(&s);
+    database_regions(&s);
+    protected_source(&s);
+    restricted_input(&s);
+    page_churn(&s);
+    direct_growth(&s);
+    stack_packs(&s);
+    fixed_arrays(&s);
+    packed_lists(&s);
+    nested_lists(&s);
+    table_tests(&s);
+    sample_tests();
+    trial_tests();
+    inline_fields(&s);
+    stacked_rows(&s, 1);
+    stacked_rows(&s, 0);
+    stacked_rows(&s, 8);
+    record_lists(&s, 1, false);
+    record_lists(&s, 1, true);
+    record_lists(&s, 0, false);
+    record_lists(&s, 8, false);
+    dynamic_views(&s);
+    vector_tails(&s);
+    scoped_unwind();
+    linked_nodes();
+    split_sums();
+    search_views(&s);
+    sorting(&s);
+    stress(&s);
+    refusal(&s);
+    ownership(&s);
+    text_growth(&s);
+    unicode_scalars();
+    text_edits(&s);
+    floating_point(&s);
+    shutdown_heap(&s);
+    assert(!s.heap && !s.mapped && !s.stack);
+#ifdef QS_THREADS
+    assert(!s.team_mapped && !s.direct);
+    thread_heap_tests();
+#endif
+    puts("Allocator, ownership, limits and float round trips passed");
+}

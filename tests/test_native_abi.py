@@ -1,0 +1,157 @@
+import os
+import random
+import re
+import shutil
+import struct
+import subprocess
+
+from support import CompilerCase
+
+
+def body(listing, name):
+    return re.split(r"(?m)^\S+:$", listing.split(name + ":\n", 1)[1], 1)[0]
+
+
+def mixed(count):
+    values = [(-j if j % 4 == 0 else j + 0.25 if j % 4 == 1 else j + 0.5 if j % 4 == 2 else j)
+              for j in range(1, count + 1)]
+    types = (["float", "double", "uint64", "int64"] * 16)[:count]
+    params = ", ".join(f"{ty} x{j}" for j, ty in enumerate(types))
+    total = " + ".join(f"(double)x{j} * {j + 1}.0" for j in range(count))
+    args = ", ".join(map(str, values))
+    source = f"kernel({params}) {{return {total}}}\nrelay() {{return kernel({args})}}\nprint(relay())"
+    return source, types, values, sum((j + 1) * v for j, v in enumerate(values))
+
+
+class ScalarCallingConvention(CompilerCase):
+    def listing(self, target="v1"):
+        code = self.command("build", "--asm", "--target=" + target).stdout.decode()
+        file = (self.work / "main").read_bytes()
+        self.assertEqual(struct.unpack_from("<H", file, 56)[0], 2)
+        return code
+
+    def test_mixed_gpr_sse_overflow_and_full_arity(self):
+        for count in [1, 2, 6, 13, 14, 15, 16, 17, 18, 19, 20, 31, 63, 64]:
+            with self.subTest(count=count):
+                source, _, _, expected = mixed(count)
+                self.output(source, f"{expected}\n")
+                relay = body(self.listing(), "relay")
+                self.assertEqual(relay.count("<kernel>"), 1)
+                self.assertNotIn("movsd qword", relay)
+                if count >= 20:
+                    for reg in ["r9", "xmm7", "xmm8"]:
+                        self.assertIn(reg, relay)
+                    self.assertIn("movss dword", relay)
+                self.output(source + "\nprint([1])", f"{expected}\n[1]\n")
+
+    def test_both_directions_with_system_v_c_caller_and_callee(self):
+        if not shutil.which("cc"):
+            self.skipTest("a C compiler is unavailable")
+        source, types, values, expected = mixed(31)
+        self.source(source)
+        code = self.listing()
+        assembly = [".text"]
+        for function, label in [("kernel", "compiled"), ("relay", "relay")]:
+            assembly.extend([f".globl {label}", f"{label}:"])
+            rows = body(code, function).splitlines()
+            for line in rows:
+                _, raw, operation = line.split(None, 2)
+                if operation.startswith("db "):
+                    break
+                if operation.startswith("call "):
+                    self.assertIn("<kernel>", operation)
+                    self.assertEqual(len(raw), 10)
+                    assembly.append("call probe")
+                else:
+                    self.assertNotIn("rip", operation)
+                    assembly.append(".byte " + ",".join(map(str, bytes.fromhex(raw))))
+        assembly.extend(["probe:", "mov %rsp,%rax", "and $15,%eax", "mov %eax,alignment(%rip)", "jmp verify",
+                         '.section .note.GNU-stack,"",@progbits'])
+        (self.work / "code.S").write_text("\n".join(assembly) + "\n")
+        names = {"uint64": "uint64_t", "int64": "int64_t"}
+        params = ", ".join(f"{names.get(t, t)} p{j}" for j, t in enumerate(types))
+        args = ", ".join(map(str, values))
+        constraints = " && ".join(f"p{j} == {v}" for j, v in enumerate(values))
+        (self.work / "call.c").write_text(f"""#include <stdint.h>
+extern double relay(void);
+extern double compiled({params});
+int alignment;
+double verify({params}) {{
+    return {constraints} ? 6.25 : -1.0;
+}}
+int main(void) {{
+    if (compiled({args}) != {expected}) return 1;
+    if (relay() != 6.25) return 2;
+    if (alignment != 8) return 3;
+    return 0;
+}}
+""")
+        subprocess.run(["cc", "-std=c17", "-O2", "-Wall", "-Wextra", "-Werror", "code.S", "call.c", "-o", "probe"],
+                       cwd=self.work, check=True, timeout=15)
+        subprocess.run([self.work / "probe"], check=True, timeout=5)
+
+    def test_cycles_duplicate_sources_and_pinned_stack_base(self):
+        rng = random.Random(91002)
+        order = ["abcabcab", "cabacbca", "abcaabac", "bcacabca", "abcbbaac"]
+        order.extend("".join(rng.choices("abc", k=8)) for _ in range(40))
+        names = "defghijk"
+        params = ", ".join("int " + name for name in names)
+        total = " + ".join(f"{j + 1} * {name}" for j, name in enumerate(names))
+        values = {"a": -6, "b": 10, "c": 2}
+        for start in range(0, len(order), 9):
+            source = [f"calc({params}) {{return {total}}}", "caller(int n) {", "edi int a = n - 11",
+                      "r8d int b = n + 5", "r9d int c = n - 3", "ebx int keep = n + 61"]
+            expected = []
+            for row in order[start:start + 9]:
+                source.append(f"print(calc({', '.join(row)}), a, b, c, keep)")
+                expected.append(f"{sum((j + 1) * values[x] for j, x in enumerate(row))} -6 10 2 66")
+            source.extend(["}", "caller(5)"])
+            self.output("\n".join(source), "\n".join(expected) + "\n")
+            self.assertIn("[rsp", body(self.listing(), "caller"))
+
+    def test_all_widths_boolean_float_results_and_stack_spills(self):
+        cases = [
+            ("int8", "-128"), ("uint8", "255"), ("int16", "-32768"), ("uint16", "65535"),
+            ("int32", "-2147483648"), ("uint32", "4294967295"), ("int64", "-9223372036854775808"),
+            ("uint64", "18446744073709551615"), ("bool", "true"), ("float", "-128.125"), ("double", "-0.25"),
+        ]
+        code, expected = [], []
+        for k, (ty, value) in enumerate(cases):
+            params = ", ".join(f"{ty} x{i}" for i in range(11))
+            args = ", ".join([value] * 11)
+            code += [f"f{k}({params}) {{ return x10 if x0 == x1 else x9 }}",
+                     f"g{k}() {{return f{k}({args})}}", f"print(g{k}())"]
+            expected.append(value)
+        source = "\n".join(code)
+        self.output(source, "\n".join(expected) + "\n")
+        for target in ("v1", "v3"):
+            listing = self.listing(target)
+            self.assertIn("xmm7", body(listing, "g9"))
+            self.assertIn("xmm0", body(listing, "f10"))
+
+    def test_argument_evaluation_order_and_failing_argument(self):
+        decls = """value(int x) {print(x);return x}
+take(int a, int b, int c) {return a*100 + b*10 + c}
+"""
+        self.output(decls + "print(take(value(1), value(2), value(3)))", "1\n2\n3\n123\n")
+        self.listing()
+        self.source(decls + "send(int n) {print(take(value(1), floordiv(value(2), n), value(3)))}\nsend(0)")
+        self.listing()
+        report = self.command("run", status=1)
+        self.assertEqual(report.stdout, b"1\n2\n")
+        self.assertIn(b"DivisionByZero", report.stderr)
+
+    def test_scalar_cache_reentry_and_profile_switch(self):
+        source, _, _, expected = mixed(23)
+        self.source(source)
+        first = self.listing()
+        self.assertEqual(self.listing(), first)
+        self.source(source + "\nprint([3])")
+        self.assertIn(b"\nrt_reserve_default:\n", self.command("build", "--asm", "--target=v1").stdout)
+        self.source(source)
+        self.assertEqual(self.listing(), first)
+        self.assertEqual(self.command("build", "--asm", "--target=v1", "--no-cache").stdout.decode(), first)
+        qemu = os.getenv("QS_QEMU") or shutil.which("qemu-x86_64")
+        if qemu:
+            self.assertEqual(subprocess.check_output([qemu, "-cpu", "qemu64", self.work / "main"], timeout=5),
+                             f"{expected}\n".encode())

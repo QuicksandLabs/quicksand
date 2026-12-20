@@ -1,0 +1,1187 @@
+#include "incremental.h"
+#include "native_ops.h"
+#include "native_pins.h"
+#include "native_target.h"
+#include "context.h"
+#include "generic.h"
+#include "pipeline.h"
+#include "query_trace.h"
+#include "rows.h"
+#include "usage.h"
+#include <limits.h>
+
+enum { STAGE_LIMIT = 90 << 20, PART_FUNCTIONS = 256 };
+
+#define FORMAT_BOUND_REQUEST (UINT64_C(1) << 32)
+
+struct Syntax {
+    Digest key, signature;
+    Buffer tree;
+    Token *deferred;
+    size_t records_size;
+    bool complex, review;
+    struct Saved *saved;
+};
+
+typedef struct Saved {
+    Digest syntax;
+    Buffer tree, instances;
+    struct Saved *next;
+} Saved;
+
+struct Incremental {
+    Saved **buckets;
+    size_t mask;
+    Digest previous, scope;
+    Digest *shapes;
+    Function **functions;
+    CachePart *loaded, *pending;
+    Saved *entries;
+    unsigned count, prior_count;
+    bool simple, querying;
+};
+
+static unsigned prefix(Digest key) {
+    unsigned n;
+    memcpy(&n, &key, sizeof(n));
+    return n;
+}
+
+static Digest get_digest(Reader *r) {
+    Digest key = {0};
+    const unsigned char *data = take_bytes(r, sizeof(key));
+    if (data) memcpy(&key, data, sizeof(key));
+    return key;
+}
+
+static bool read_entries(Reader r, Saved *entries, unsigned count) {
+    for (unsigned j = 0; j < count && !r.invalid; ++j) {
+        entries[j].syntax = get_digest(&r);
+        entries[j].tree = read_blob(&r);
+        entries[j].instances = read_blob(&r);
+    }
+    return finished(&r);
+}
+
+static unsigned part_count(unsigned functions) {
+    return (functions + PART_FUNCTIONS - 1) / PART_FUNCTIONS;
+}
+
+static unsigned part_size(unsigned count, unsigned n) {
+    unsigned left = count - n * PART_FUNCTIONS;
+    return left < PART_FUNCTIONS ? left : PART_FUNCTIONS;
+}
+
+static Digest stage_key(Program *p, unsigned n) {
+    return cache_key(p, format("stages/%u", n));
+}
+
+static void read_part(Program *p, unsigned n) {
+    Incremental *inc = p->incremental;
+    CachePart *part = inc->loaded + n;
+    Saved *entries = inc->entries + n * PART_FUNCTIONS;
+    unsigned count = part_size(inc->prior_count, n);
+    part->key = stage_key(p, n);
+    if (cache_read_part(p, part) && read_entries(reader(part->data), entries, count)) return;
+    part->data = (Buffer){0};
+    memset(entries, 0, count * sizeof(Saved));
+}
+
+void begin_incremental(Program *p) {
+    if (!p->cache && !p->querying && !p->lean_model) return;
+    Incremental *inc = p->incremental = allocate(sizeof(Incremental));
+    if (p->lean_model) return;
+    Reader r = reader(cache_load(p, cache_key(p, "stages")));
+    if (!r.left) return;
+    inc->previous = get_digest(&r);
+    unsigned header = (unsigned)read_number(&r, 2 * MAX_INSTANCES + 1);
+    unsigned count = header >> 1;
+    if (!count || r.invalid) return;
+    inc->entries = allocate(count * sizeof(Saved));
+    if (header & 1) {
+        unsigned parts = part_count(count);
+        inc->loaded = allocate(parts * sizeof(CachePart));
+        size_t limit = STAGE_LIMIT;
+        for (unsigned j = 0; j < parts; ++j) {
+            CachePart *part = inc->loaded + j;
+            part->data.size = read_number(&r, limit);
+            if (part->data.size < part_size(count, j) * (sizeof(Digest) + 2)) return;
+            limit -= part->data.size;
+            part->signature = get_digest(&r);
+        }
+        if (!finished(&r)) return;
+        inc->prior_count = count;
+        parallel_indices(p, parts, read_part);
+    } else if (!read_entries(r, inc->entries, count)) return;
+    size_t cap = 16;
+    while (cap < count * 2) cap *= 2;
+    inc->mask = cap - 1;
+    inc->buckets = allocate(cap * sizeof(*inc->buckets));
+    for (unsigned j = 0; j < count; ++j) {
+        Saved *saved = inc->entries + j;
+        if (!saved->tree.size) continue;
+        unsigned bucket = prefix(saved->syntax) & inc->mask;
+        saved->next = inc->buckets[bucket];
+        inc->buckets[bucket] = saved;
+    }
+}
+
+void hash_tokens(Hash *h, Token *start, Token *end) {
+    _Static_assert(TAIL < 16 && MAX_SOURCE < (1 << 27), "token identity must fit in 32 bits");
+    for (Token *t = start; t < end; ++t) {
+        uint32_t meta = ((uint32_t)t->length << 5) | (unsigned)t->kind |
+                        (t != start && t->newline ? 16u : 0u);
+        hash_bytes(h, &meta, sizeof(meta));
+        hash_bytes(h, t->text, t->length);
+    }
+}
+
+static void identify(Program *p, Function *f) {
+    Syntax *syntax = f->syntax = allocate(sizeof(Syntax));
+    Hash h = hash_start();
+    hash_string(&h, f->module->source.path);
+    hash_type_rules(&h, f->module);
+    if (f->receiver) hash_string(&h, f->receiver->name->text);
+    hash_bytes(&h, &f->implicit, sizeof(f->implicit));
+    hash_tokens(&h, f->start, f->end);
+    syntax->key = hash_end(&h);
+    Incremental *inc = p->incremental;
+    if (!inc->buckets) return;
+    size_t bucket = prefix(syntax->key) & inc->mask;
+    for (Saved *s = inc->buckets[bucket]; s; s = s->next) {
+        if (same_digest(s->syntax, syntax->key)) {
+            syntax->saved = s;
+            break;
+        }
+    }
+}
+
+static bool primitive_scope(Module *m) {
+    if (m->records || m->atomics) return false;
+    for (Import *i = m->imports; i; i = i->next)
+        if (i->module && (i->module->records || i->module->atomics)) return false;
+    return true;
+}
+
+static bool token_ref(Buffer *out, Function *f, Token *t) {
+    if (!t) put_number(out, 0);
+    else if (t == f->name) put_number(out, 1);
+    else {
+        if ((uintptr_t)t < (uintptr_t)f->start || (uintptr_t)t >= (uintptr_t)f->end) return false;
+        put_number(out, (size_t)(t - f->start) + 2);
+    }
+    return true;
+}
+
+static Token *read_token(Reader *r, Function *f) {
+    size_t id = read_number(r, (size_t)(f->end - f->start) + 1);
+    if (id == 1) return f->name;
+    return id ? f->start + (id - 2) : NULL;
+}
+
+static bool syntax_type(Function *f, Node *n) {
+    if (n->type < 256) return true;
+    if (table_type(n->type)) return valid_table_type(n->type);
+    if ((n->type & LIST) && list_leaf(n->type) < 256 && (n->type & 31) < UNION_SLOT) return true;
+    if (!f->scheme || (n->kind != CAST && n->kind != ASSIGN && n->kind != MEASURE)) return false;
+    unsigned id = variable_index(n->type);
+    return id < f->scheme->count && n->type == (variable_type(id) | (n->type & (LIST | LIST_LEVELS)));
+}
+
+static bool encode_nodes(Buffer *b, Function *f, Node *node, int depth) {
+    if (depth > MAX_DEPTH * 4) return false;
+    for (Node *n = node; n; n = n->next) {
+        if (n->kind >= APPLY || !syntax_type(f, n) || !n->token) return false;
+        if (n->kind == GOTO || n->kind == GOTO_LABEL || n->kind == BECOME ||
+            n->kind == HOIST || n->kind == UNSWITCH) f->syntax->complex = true;
+        if (n->kind == ASSERT || n->kind == PRECHECK || n->kind == COALESCE || n->kind == CLAUSE ||
+            n->bound || n->invariants)
+            f->syntax->review = true;
+        if (n->kind == TUPLE || n->kind == DESTRUCT || n->kind == QUANTIFIER || n->kind == CPU_DISPATCH ||
+            ((n->type & 31) >= UNION_SLOT && !vector_type(n->type))) f->syntax->complex = true;
+        put_number(b, n->kind);
+        if (!token_ref(b, f, n->token) || !token_ref(b, f, n->name)) return false;
+        put_number(b, n->type);
+        put_number(b, (unsigned)n->mode);
+        Node *fields[] = {n->a, n->b, n->c, n->d, n->bound, n->invariants};
+        unsigned mask = n->next ? 64 : 0;
+        if (n->alignment || n->preference || n->unroll) mask |= 128;
+        if (n->kind == ASSIGN && (n->row_layout || (n->name && is(n->name, "scalar")))) f->syntax->complex = true;
+        for (unsigned j = 0; j < 6; ++j) if (fields[j]) mask |= 1u << j;
+        put_number(b, mask);
+        if (mask & 128)
+            put_number(b, n->alignment | ((unsigned)(n->preference + 101) << 8) | ((unsigned)n->unroll << 16));
+        for (unsigned j = 0; j < 6; ++j)
+            if (fields[j] && !encode_nodes(b, f, fields[j], depth + 1)) return false;
+    }
+    return true;
+}
+
+static Node *decode_nodes(Reader *r, Function *f, int depth) {
+    if (depth > MAX_DEPTH * 4) {
+        r->invalid = true;
+        return NULL;
+    }
+    Node *head = NULL, **tail = &head;
+    while (!r->invalid) {
+        Node *n = allocate(sizeof(Node));
+        n->kind = (Kind)read_number(r, APPLY - 1);
+        if (n->kind == GOTO || n->kind == GOTO_LABEL || n->kind == BECOME ||
+            n->kind == HOIST || n->kind == UNSWITCH) f->syntax->complex = true;
+        if (n->kind == CPU_DISPATCH) f->cpu_regions = true;
+        n->token = read_token(r, f);
+        n->name = read_token(r, f);
+        if (n->kind == RELEASE && (!n->name || n->name->kind != NAME)) r->invalid = true;
+        if (n->kind == ISEL && !form_name(n->name)) r->invalid = true;
+        if (n->kind == ASSIGN && n->name) {
+            if (is(n->name, "scalar")) f->syntax->complex = true;
+            else if (!register_token(n->name)) r->invalid = true;
+        }
+        n->type = (Type)read_number(r, UINT32_MAX);
+        if (!syntax_type(f, n)) r->invalid = true;
+        if (n->kind == TUPLE || n->kind == DESTRUCT || n->kind == QUANTIFIER || n->kind == CPU_DISPATCH ||
+            ((n->type & 31) >= UNION_SLOT && !vector_type(n->type))) f->syntax->complex = true;
+        n->mode = (int)(unsigned)read_number(r, UINT_MAX);
+        if ((n->kind == EACH || n->kind == WHILE || n->kind == FOR) && (unsigned)n->peel > MAX_UNROLL)
+            r->invalid = true;
+        unsigned mask = (unsigned)read_number(r, 255);
+        if (mask & 128) {
+            unsigned hints = (unsigned)read_number(r, (MAX_UNROLL << 16) | (202u << 8) | 255);
+            n->alignment = (uint8_t)(hints & 255);
+            n->unroll = (uint16_t)(hints >> 16);
+            unsigned probability = (hints >> 8) & 255;
+            if (probability > 202 || (n->unroll && n->kind != EACH && n->kind != WHILE && n->kind != FOR))
+                r->invalid = true;
+            n->preference = (int8_t)((int)probability - 101);
+            if (n->kind == ASSIGN) {
+                if (n->row_layout > ROW_BLOCK + 28) r->invalid = true;
+                if (n->row_layout) f->syntax->complex = true;
+            }
+            if ((n->kind == EACH || n->kind == WHILE || n->kind == FOR) &&
+                n->interleave && (n->interleave != 1 || !n->unroll)) r->invalid = true;
+            if (n->kind == ASSIGN) {
+                if (n->text_access > TEXT_GROW || (n->text_access && !string(n->type))) r->invalid = true;
+            } else if (n->alignment && n->alignment != 16 && n->alignment != 32 && n->alignment != 64)
+                r->invalid = true;
+        }
+        if (!n->token) r->invalid = true;
+        Node **fields[] = {&n->a, &n->b, &n->c, &n->d, &n->bound, &n->invariants};
+        for (unsigned j = 0; j < 6; ++j) {
+            if (mask & (1u << j)) *fields[j] = decode_nodes(r, f, depth + 1);
+        }
+        if (n->kind == ISEL && !n->a) r->invalid = true;
+        if (n->kind == HOIST && (!n->token || !is(n->token, "hoist") || !n->a || n->b || n->name))
+            r->invalid = true;
+        if (n->kind == UNSWITCH && (!n->token || !is(n->token, "unswitch") || !n->a || !n->b ||
+            (n->b->kind != FOR && n->b->kind != EACH && n->b->kind != WHILE) || n->name)) r->invalid = true;
+        if (n->kind == ASSIGN && n->name && (!n->a || n->a->kind != IDENT || !n->b || n->bound ||
+            n->row_layout || !n->a->token || is(n->a->token, "_"))) r->invalid = true;
+        if (n->kind == OBJECTIVE && (!n->a || n->mode || n->name || !n->token || !is(n->token, "target")))
+            r->invalid = true;
+        if (n->kind == BLOCK) {
+            int labels = 0;
+            for (Node *child = n->a; child; child = child->next) labels += child->kind == GOTO_LABEL;
+            if (labels != n->mode) r->invalid = true;
+        }
+        if (n->kind == GOTO_LABEL && (!n->token || n->token->kind != NAME || n->a || n->b || n->name))
+            r->invalid = true;
+        if (n->kind == BECOME && (!n->token || !is(n->token, "become") || !n->a ||
+            (n->a->kind != CALL && n->a->kind != METHOD) || n->b || n->name)) r->invalid = true;
+        if (n->kind == GOTO) {
+            if (!n->token || !is(n->token, "goto") || !n->b || (!n->a && n->b->next)) r->invalid = true;
+            for (Node *entry = n->b; entry; entry = entry->next)
+                if (entry->kind != IDENT || !entry->token || entry->token->kind != NAME) r->invalid = true;
+        }
+        if (n->kind == SPREAD && (!n->a || n->name || n->mode || !n->token || !is(n->token, "...")))
+            r->invalid = true;
+        if (n->kind == SELECTION_BLOCK && (!valid_selection((unsigned)n->mode) || !n->a || n->a->kind != BLOCK))
+            r->invalid = true;
+        if (n->kind == ENCODING_BLOCK && (n->mode < ENCODE_SHORT || n->mode > CAP_YMM ||
+            !n->name || !n->a || n->a->kind != BLOCK)) r->invalid = true;
+        *tail = n;
+        tail = &n->next;
+        if (!(mask & 64)) break;
+    }
+    return head;
+}
+
+static unsigned body_flags(Reader *r, Function *f, bool restore) {
+    unsigned flags = (unsigned)read_number(r, 15);
+    if (flags & 8) {
+        Token *last = NULL;
+        for (Token *t; (t = read_token(r, f)); last = t) {
+            if (t == f->name || (last && t <= last) ||
+                (restore && (!use_type_rule(f->module, t) || !t->type_use))) {
+                r->invalid = true;
+                return 0;
+            }
+        }
+    }
+    return flags;
+}
+
+static Node *decode_body(Function *f, Token *open) {
+    Reader r = reader(f->syntax->tree);
+    unsigned flags = body_flags(&r, f, false);
+    Node *body = decode_nodes(&r, f, 0);
+    if (!finished(&r) || !body || body->kind != BLOCK || body->token != open ||
+        ((flags >> 1) & 1) != f->syntax->complex) return NULL;
+    f->explicit_locals = flags & 1;
+    return body;
+}
+
+bool review_clauses(Function *f) {
+    return !f->syntax || !f->syntax->tree.size || f->syntax->review;
+}
+
+Node *function_body(Program *p, Function *f) {
+    if (f->body) return f->body;
+    Syntax *syntax = f->syntax;
+    if (!syntax || !syntax->deferred) fatal("missing function body");
+    Token *open = syntax->deferred;
+    syntax->deferred = NULL;
+    f->body = decode_body(f, open);
+    if (!f->body) {
+        syntax->tree = (Buffer){0};
+        syntax->saved = NULL;
+        f->explicit_locals = false;
+        f->body = parse_block(p, f, open);
+    }
+    return f->body;
+}
+
+bool restore_body(Program *p, Function *f, Token **at, Token *end) {
+    if (!p->incremental || !p->incremental->buckets || !is(*at, "{") ||
+        p->has_context || f->constraint || !primitive_scope(f->module)) return false;
+    int depth = 1;
+    Token *t = *at + 1;
+    for (; t < end && depth; ++t) {
+        if (is(t, "{")) ++depth;
+        if (is(t, "}")) --depth;
+    }
+    if (depth) return false;
+    f->end = t;
+    identify(p, f);
+    Saved *saved = f->syntax->saved;
+    if (!saved || !saved->tree.size) return false;
+    Reader r = reader(saved->tree);
+    unsigned flags = body_flags(&r, f, true);
+    if (read_number(&r, APPLY - 1) != BLOCK || read_token(&r, f) != *at || r.invalid) return false;
+    f->syntax->review = flags & 4;
+    f->syntax->tree = saved->tree;
+    if (p->querying || (flags & 2) || !saved->instances.size) {
+        f->body = decode_body(f, *at);
+        if (!f->body) {
+            f->syntax->tree = (Buffer){0};
+            f->syntax->saved = NULL;
+            return false;
+        }
+    } else {
+        f->explicit_locals = flags & 1;
+        f->syntax->deferred = *at;
+    }
+    *at = t;
+    ++p->parsed_hits;
+    return true;
+}
+
+static void save_body(Function *f) {
+    Buffer b = {0};
+    put_number(&b, f->explicit_locals);
+    if (f->module->type_rules && f->module->imports) {
+        for (Token *t = f->body->token; t < f->end; ++t) {
+            if (t->type_use && !token_ref(&b, f, t)) return;
+        }
+        if (b.size > 1) {
+            b.data[0] |= 8;
+            put_number(&b, 0);
+        }
+    }
+    if (encode_nodes(&b, f, f->body, 0)) {
+        b.data[0] |= (f->syntax->complex << 1) | (f->syntax->review << 2);
+        f->syntax->tree = b;
+    }
+}
+
+static void signature_key(Program *p, unsigned n) {
+    Function *f = p->incremental->functions[n];
+    if (!f->syntax) identify(p, f);
+    if (p->cache && !f->syntax->tree.size && !p->has_context && !f->constraint && primitive_scope(f->module))
+        save_body(f);
+    if (f->implicit) return;
+    Hash h = hash_start();
+    hash_tokens(&h, f->start, f->body ? f->body->token : f->syntax->deferred);
+    f->syntax->signature = hash_end(&h);
+}
+
+void group_inputs(Program *p) {
+    Incremental *inc = p->incremental;
+    if (!inc) return;
+    inc->simple = p->cache && !p->has_context;
+    inc->querying = p->querying;
+    Hash h = hash_start();
+    for (Module *m = p->modules; m; m = m->next) {
+        if (!primitive_scope(m)) inc->simple = false;
+        hash_string(&h, m->source.path);
+        hash_type_rules(&h, m);
+        for (Import *i = m->imports; i; i = i->next) {
+            hash_string(&h, i->alias->text);
+            hash_string(&h, i->module ? i->module->source.path : i->standard ? i->standard->text : "");
+            hash_bytes(&h, &i->qualified, sizeof(i->qualified));
+        }
+        for (Function *f = m->functions; f; f = f->next) {
+            f->ordinal = inc->count++;
+            hash_string(&h, f->name->text);
+            hash_bytes(&h, &f->test, sizeof(f->test));
+            bool example = f->example != NULL;
+            hash_bytes(&h, &example, sizeof(example));
+            hash_bytes(&h, &f->implicit, sizeof(f->implicit));
+            hash_bytes(&h, &f->name->file_local, sizeof(f->name->file_local));
+        }
+    }
+    inc->scope = hash_end(&h);
+    inc->functions = allocate((size_t)inc->count * sizeof(Function *));
+    for (Module *m = p->modules; m; m = m->next)
+        for (Function *f = m->functions; f; f = f->next)
+            inc->functions[f->ordinal] = f;
+    parallel_indices(p, inc->count, signature_key);
+}
+
+static bool portable(Type t) {
+    if (vector_type(t)) return true;
+    if (table_type(t)) return valid_table_type(t);
+    return t && (t < 256 || ((t & LIST) && list_leaf(t) < 256)) && (t & 31) < UNION_SLOT;
+}
+
+static bool valid_vector(Instruction *op, int slots, unsigned cpu) {
+    Type type = op->imm & 255;
+    if (!vector_type(type) || (op->imm >> 16) || op->target || op->reasons) return false;
+    Type lane = vector_scalar(type);
+    unsigned kind = op->imm >> 8;
+    unsigned inputs = 1;
+    switch (op->op) {
+    case VECTOR_MATH:
+        if (kind == NEG) {
+            if (lane == BOOL) return false;
+        } else if (kind == NOT || kind == INVERT) {
+            if (floating(lane) || (kind == NOT && lane != BOOL)) return false;
+        } else {
+            inputs = 2;
+            if (kind >= BIT_AND && kind <= BIT_XOR) {
+                if (floating(lane)) return false;
+            } else if (lane == BOOL || kind > (floating(lane) ? DIV : MUL)) return false;
+        }
+        break;
+    case VECTOR_COMPARE:
+        if (kind < EQ || kind > (lane == BOOL ? NE : GE)) return false;
+        inputs = 2;
+        break;
+    case VECTOR_REDUCE:
+        if (kind > VECTOR_ALL || (kind != VECTOR_SUM && lane != BOOL)) return false;
+        break;
+    case VECTOR_SQRT:
+        if (kind || !floating(lane)) return false;
+        break;
+    case VECTOR_FMA:
+        if (kind || !floating(lane) || !(profile_features(cpu) & CPU_HAS_FMA)) return false;
+        inputs = 3;
+        break;
+    case VECTOR_SELECT:
+        if (kind) return false;
+        inputs = 3;
+        break;
+    case COPY: case VECTOR_BUILD: case VECTOR_SPLAT:
+        if (kind) return false;
+        break;
+    default: return false;
+    }
+    int ids[] = {op->dst, op->a, op->b, op->c};
+    int outputs = vector_slots(op, 0);
+    for (unsigned k = 0; k < 4; ++k) {
+        int offset = ids[k];
+        if (k > inputs) {
+            if (offset) return false;
+            continue;
+        }
+        int count = vector_slots(op, k);
+        if (offset < 1 || offset > slots - count) return false;
+        if (k && offset < op->dst + outputs && op->dst < offset + count &&
+            (op->op != COPY || offset != op->dst)) return false;
+    }
+    return true;
+}
+
+static bool eligible(Instance *i) {
+    Function *f = i->function;
+    if (i->profile || f->cpu_regions || i->proofs || i->projections || f->trial ||
+        i->pointers || i->borrow_layout || f->addresses) return false;
+    if (!f->syntax || !f->syntax->tree.size || f->syntax->complex || f->contracts ||
+        i->context || i->recursive || i->resources || i->needs_cleanup || i->external_imports) return false;
+    for (int j = 0; j < f->count; ++j)
+        if (!portable(i->args[j])) return false;
+    return true;
+}
+
+static size_t dimension_bytes(Instance *i) {
+    return i->sizes ? i->function->scheme->count * sizeof(*i->sizes) : 0;
+}
+
+static void save_arguments(Buffer *b, Instance *i) {
+    size_t types = (size_t)i->function->count * sizeof(Type);
+    size_t dimensions = dimension_bytes(i);
+    put_number(b, types + dimensions);
+    if (types) append(b, i->args, types);
+    if (dimensions) append(b, i->sizes, dimensions);
+}
+
+static bool matches(Instance *i, Buffer args) {
+    size_t types = (size_t)i->function->count * sizeof(Type);
+    size_t dimensions = dimension_bytes(i);
+    return args.size == types + dimensions && (!types || !memcmp(args.data, i->args, types)) &&
+           (!dimensions || !memcmp(args.data + types, i->sizes, dimensions));
+}
+
+static Instance *callee(Incremental *inc, Reader *r, uint64_t result) {
+    size_t id = read_number(r, inc->count - 1);
+    Digest sig = get_digest(r);
+    Buffer args = read_blob(r);
+    Function *f = inc->functions[id];
+    if (r->invalid || !same_digest(f->syntax->signature, sig)) return NULL;
+    for (Instance *c = f->specializations; c; c = c->sibling) {
+        if (c->active || c->result != result || !matches(c, args)) continue;
+        if (!portable(c->result) || !eligible(c)) return NULL;
+        return c;
+    }
+    return NULL;
+}
+
+static uint8_t *read_access(Reader *r, Instance *i, Instance *caller) {
+    uint8_t *access = NULL;
+    for (int j = 0; j < i->function->count; ++j) {
+        if (!string(i->args[j])) continue;
+        if (!access) access = allocate((size_t)i->function->count);
+        unsigned limit = TEXT_GROW + (caller ? caller->function->count : 0);
+        access[j] = (uint8_t)read_number(r, limit);
+        if (access[j] >= TEXT_FORWARD && (!caller || !string(caller->args[access[j] - TEXT_FORWARD])))
+            r->invalid = true;
+    }
+    return access;
+}
+
+static void write_access(Buffer *b, Instance *i, uint8_t *access) {
+    for (int j = 0; j < i->function->count; ++j)
+        if (string(i->args[j])) put_number(b, access ? access[j] : TEXT_READ);
+}
+
+static bool valid_table_ir(Instruction *op, int slots) {
+    if (op->op < TABLE_NEW || op->op > TABLE_EQUAL) return true;
+    if (!op->dst || op->dst >= slots || op->c) return false;
+    Type info = (Type)op->imm;
+    Type high = (Type)(op->imm >> 32);
+    bool input = op->a && op->a < slots;
+    bool pair = input && op->b && op->b < slots;
+    switch (op->op) {
+    case TABLE_NEW:
+        return input && valid_table_type(info) && (table_item(info) ? pair : !op->b) && high && high <= MAX_SLOTS;
+    case TABLE_CLEAR: return !op->a && !op->b && valid_table_type(info) && !high;
+    case TABLE_PUT: return input && valid_table_type(info) && !high && (!!op->b == !!table_item(info));
+    case TABLE_GET: case TABLE_READ: case TABLE_REMOVE:
+        if (!pair || !portable(high) || table_type(high) || !table_scalar(list_leaf(high))) return false;
+        if (op->op == TABLE_GET) return !info || (info <= LOOKUP_ABSENT && unqualified(high) == BOOL);
+        return info <= 1;
+    case TABLE_STEP: return pair && !op->imm;
+    case TABLE_REPLACE: return pair && !high && valid_table_type(info) && table_item(info);
+    case TABLE_COLLECT:
+        return input && !op->b && !high && (info & LIST) && !(info & ~(LIST_LEVELS | 255u | TABLE_VALUES)) &&
+               table_scalar(list_leaf(instruction_type(info)));
+    case TABLE_UPDATE: return input && !op->b && !high && valid_table_type(info);
+    case TABLE_COMBINE: return pair && valid_table_type(high) && !table_item(high) && info <= TABLE_DIFFERENCE;
+    case TABLE_EQUAL: return pair && op->imm <= 1;
+    default: return false;
+    }
+}
+
+static bool valid_array(Instance *i, Instruction *op, int slots, int arguments) {
+    uint64_t info = op->imm;
+    Type type = instruction_type(info);
+    uint32_t count = (uint32_t)(info >> 32);
+    unsigned mode = array_mode(info);
+    bool owned = (info & PACK_OWNED) != 0;
+    if (!op->dst || op->dst >= slots || op->b || op->c || op->contract || op->pack_layout ||
+        !count || count > MAX_LENGTH || mode > ARRAY_VALUES || !sequence(type) ||
+        !table_scalar(list_leaf(type)) || (mode == ARRAY_TEXT) != string(type) ||
+        info != (array_info(type, count, mode, NULL) | (info & PACK_OWNED)) ||
+        owned != !!(op->reasons & (1u << E_MEMORY)) ||
+        (op->reasons & ~((1u << E_MEMORY) | (1u << P_INDEX)))) return false;
+    size_t bytes = array_payload(NULL, type, count);
+    if (bytes > (owned ? MAX_HEAP : MAX_STACK - ALLOCATION_ALIGNMENT)) return false;
+    if (op->dst <= arguments) {
+        if (owned || op->a != op->dst || mode != (string(type) ? ARRAY_TEXT : ARRAY_COPY)) return false;
+        int slot = 1;
+        for (int j = 0; j < i->function->count; slot += value_slots(i->args[j++]))
+            if (slot == op->dst) return i->args[j] == type && parameter_shape(i, j) == count;
+        return false;
+    }
+    if (!!op->a != (mode >= ARRAY_COPY) || op->a >= op->dst) return false;
+    if (mode == ARRAY_CHARS) return unqualified(element(type)) == U8;
+    if (mode == ARRAY_ZERO || mode == ARRAY_VALUES) {
+        if (sequence(element(type))) return false;
+        if (mode == ARRAY_VALUES && (count > MAX_ARGS || op->a <= arguments ||
+            op->a > op->dst - (int)count)) return false;
+    }
+    return true;
+}
+
+static bool decode_ir(Incremental *inc, Instance *i, Reuse *saved, unsigned cpu) {
+    Reader r = reader(saved->ir);
+    Type result = (Type)read_number(&r, UINT32_MAX);
+    int slots = (int)read_number(&r, MAX_SLOTS);
+    int arguments = (int)read_number(&r, MAX_SLOTS);
+    int results = (int)read_number(&r, MAX_SLOTS);
+    unsigned reasons = (unsigned)read_number(&r, UINT_MAX);
+    uint8_t *access = read_access(&r, i, NULL);
+    size_t count = read_number(&r, MAX_TOKENS);
+    int expected = 0;
+    for (int j = 0; j < i->function->count; ++j) expected += value_slots(i->args[j]);
+    if (r.invalid || !count || count > r.left || slots <= arguments || !portable(result) ||
+        (i->result && result != i->result) || results != value_slots(result) ||
+        arguments != expected) return false;
+    Label **labels = allocate((count + 1) * sizeof(*labels));
+    Instruction *ops = allocate(count * sizeof(*ops));
+    bool single_path = false, arrays = false, stable = true, formats = false;
+    for (size_t pc = 0; pc < count; ++pc) {
+        Instruction *op = ops + pc;
+        _Static_assert(KEEP_ALIVE <= 256, "cached opcode width");
+        unsigned code = (unsigned)read_number(&r, 0x7ff);
+        op->op = (Opcode)(code & 255);
+        op->encoding = (uint8_t)(code >> 8);
+        if (op->op == STACK_ARGS || op->op >= THREAD_START ||
+            (op->encoding && !valid_encoding(op->encoding, cpu))) return false;
+        op->token = read_token(&r, i->function);
+        op->dst = (int)read_number(&r, slots);
+        unsigned max_a = op->op == IF_REASON ? R_COUNT - 1 : op->op == IF_TAG ? PANIC : (unsigned)slots;
+        op->a = (int)read_number(&r, max_a);
+        op->b = (int)read_number(&r, slots - 1);
+        op->c = (int)read_number(&r, slots - 1);
+        op->imm = read_number(&r, UINT64_MAX);
+        if (op->op == IF_COMPARE && (op->imm >> 16) > 2) return false;
+        if (op->op == MATH && (op->imm >> 16)) {
+            if ((op->imm >> 23) || !op->dst || !op->a || !op->b) return false;
+            op->form = (uint8_t)(op->imm >> 16);
+            op->imm &= UINT16_MAX;
+            if (!valid_form(op->form, op->imm >> 8, op->imm & 255)) return false;
+            if (op->form == BMI2_SHIFT && !(profile_features(cpu) & CPU_HAS_BMI2)) return false;
+            if (op->form == CONSTANT_DIVISOR) {
+                op->divisor = read_number(&r, UINT64_MAX);
+                if (!valid_divisor(op)) return false;
+            }
+        }
+        if (op->op == IF_TRUE || op->op == IF_FALSE) {
+            op->direction = (uint8_t)read_number(&r, ONLY_NEXT);
+            single_path |= op->direction != BOTH_PATHS;
+        }
+        op->handled = (unsigned)read_number(&r, UINT_MAX);
+        op->reasons = (unsigned)read_number(&r, UINT_MAX);
+        op->required = (unsigned)read_number(&r, UINT_MAX);
+        if (op->op == INVOKE || (op->reasons & PANIC_MASK)) op->discarded = read_number(&r, 1);
+        size_t target = read_number(&r, count);
+        if (r.invalid || !op->token || (op->op == LABEL && target != pc + 1)) return false;
+        if (!valid_failure_output(op, arguments) || !valid_list_path(op, slots) ||
+            !valid_table_ir(op, slots)) return false;
+        if (op->op == ARRAY_STORAGE) {
+            if (!valid_array(i, op, slots, arguments)) return false;
+            arrays = true;
+        }
+        if (target) {
+            if (!labels[target]) labels[target] = allocate(sizeof(Label));
+            op->target = labels[target];
+            if (op->op == LABEL) {
+                uint64_t alignment = op->imm & 252;
+                if (alignment && alignment != 16 && alignment != 32 && alignment != 64) return false;
+                unsigned unroll = (op->imm >> 8) & 65535;
+                if (unroll > MAX_UNROLL || (op->imm >> 60)) return false;
+                op->target->unroll = (uint16_t)unroll;
+                op->target->interleave = (op->imm >> 58) & 1;
+                op->target->bounded_loop = (op->imm >> 59) & 1;
+                if (op->target->interleave && !unroll) return false;
+                if ((op->imm >> 57) & 1) {
+                    op->target->peel = (uint16_t)read_number(&r, MAX_UNROLL);
+                    if (!op->target->peel) return false;
+                }
+                op->target->counted = (op->imm >> 56) & 1;
+                op->target->first_slot = (uint16_t)(op->imm >> 24);
+                op->target->past_slot = (uint16_t)(op->imm >> 40);
+                if (op->target->past_slot > slots || op->target->first_slot > op->target->past_slot ||
+                    ((unroll || op->target->peel) && op->target->first_slot <= arguments)) return false;
+                op->target->alignment = (uint8_t)alignment;
+                op->target->detached = (op->imm & 1) != 0;
+                op->target->resume = (op->imm & 2) != 0;
+                op->imm = 0;
+            } else if (target <= pc && expand_loop(op->target)) {
+                if (op->target->position || (op->op != JUMP && op->op != IF_COMPARE)) return false;
+                if (op->op == IF_COMPARE) {
+                    uint64_t kind = op->imm >> 8;
+                    if (!op->target->counted || !op->a || !op->b || (op->imm & 255) != I64 ||
+                        (kind != LT && kind != LE && kind != NE)) return false;
+                }
+                op->target->position = pc + 1;
+            }
+        }
+        if (vector_op(op)) {
+            if (!valid_vector(op, slots, cpu)) return false;
+        } else if (op->op == PIN || op->op == UNPIN) {
+            if (op->dst || op->a <= arguments || op->a >= slots || op->b || op->c ||
+                op->target || op->reasons || op->imm > (EXPLICIT_RELEASE | UINT16_MAX) ||
+                pin_index(op) >= PIN_COUNT || !pin_type(op->imm & 255) ||
+                (op->op == PIN && ((op->imm & EXPLICIT_RELEASE) || !register_token(op->token)))) return false;
+        } else if (op->op == CHECK_INDEX) {
+            if (op->dst || !op->a || op->a >= slots || !op->b || op->c ||
+                (op->imm & ~(uint64_t)(RELATIVE | LIST_LEVELS | 255)) ||
+                !sequence(instruction_type(op->imm))) return false;
+        } else if (op->op == SET && (op->imm & STREAM_STORE)) {
+            if (!op->dst || op->dst >= slots || !op->a || op->a >= slots || !op->b ||
+                ((uint32_t)op->imm & ~(STREAM_STORE | RELATIVE | 255u)) ||
+                !stream_type(instruction_type(op->imm))) return false;
+        } else if (op->op == REDUCE) {
+            Type list = op->imm & 255;
+            Type item = element(list);
+            unsigned kind = (op->imm >> 8) & 255;
+            uint64_t split = op->imm >> 16;
+            if (!op->dst || !op->a || op->b || op->c || !(list & LIST) ||
+                kind > MAXIMUM || split > MAX_SPLIT || (split && kind != SUM) ||
+                (!integer(item) && !floating(item) && !(kind != SUM && string(item)))) return false;
+        } else if (op->op >= ITER_BEGIN && op->op <= ITER_NEXT) {
+            if (!op->dst || !op->a || op->c || op->imm > 255) return false;
+            if (op->op == ITER_BEGIN) {
+                if (op->imm || op->b) return false;
+            } else {
+                Type type = element(op->imm);
+                if (!sequence(op->imm) || (!integer(type) && !floating(type) && unqualified(type) != BOOL))
+                    return false;
+                if ((op->op == ITER_END) != !op->b || (op->op == ITER_NEXT && op->b != op->dst)) return false;
+            }
+        } else if (op->op == TEXT || op->op == TEXT16) {
+            unsigned width = op->op == TEXT16 ? 2 : 1;
+            if (op->imm > MAX_SOURCE / width) return false;
+            op->text = (char *)take_bytes(&r, op->imm * width);
+        } else if (op->op == TRANSCODE) {
+            if (op->imm > 255 || !string(op->imm) || !op->a || !op->dst) return false;
+            if (!op->text) return false;
+        } else if (op->op == TEXT_FORMAT) {
+            if (op->imm & FORMAT_BOUND_REQUEST) {
+                op->imm &= ~FORMAT_BOUND_REQUEST;
+                if ((op->imm >> 16) || op->target || op->reasons != (1u << E_MEMORY)) return false;
+                op->scratch = UINT32_MAX;
+                formats = true;
+            }
+            size_t n = op->imm & TEXT_PARTS, blocks = op->imm >> 16;
+            if (!n || blocks > MAX_STACK / 16 || op->b || op->c) return false;
+            op->text = (char *)take_bytes(&r, n);
+            if (!op->text) return false;
+            for (size_t j = 0; j < n; ++j) {
+                Type type = unqualified((unsigned char)op->text[j]);
+                if (type & LIST) {
+                    type = element(type);
+                    if (blocks && !formatted_width(type)) return false;
+                }
+                if (type != BOOL && !integer(type) && !floating(type) && !string(type)) return false;
+            }
+        } else if (op->op == INVOKE) {
+            op->callee = callee(inc, &r, op->imm);
+            if (!op->callee) return false;
+            if (stable && (!op->callee->restored || !op->callee->reuse->stable_dependencies)) {
+                for (int j = 0; j < op->callee->function->count; ++j)
+                    if (sequence(op->callee->args[j])) stable = false;
+            }
+            op->actual_access = read_access(&r, op->callee, i);
+        }
+        if (op->op != IF_REASON && op->op != IF_TAG) {
+            int args = op->callee ? op->callee->arguments : 1;
+            int dst = op->callee ? op->callee->results : 1;
+            if (op->op == TEXT_JOIN || op->op == TEXT_FORMAT) {
+                args = (int)(op->imm & TEXT_PARTS);
+                if (!args || !op->a || !op->dst) return false;
+                if (op->op == TEXT_JOIN && (op->imm > (TEXT_PARTS | GROW_TEXT | WIDE_TEXT) ||
+                    op->b != (op->imm & GROW_TEXT ? op->dst : 0))) return false;
+            }
+            if (op->dst > slots - dst || op->a > slots - args ||
+                (op->op == VIEW && op->b > slots - 3)) return false;
+        }
+        if (pc) ops[pc - 1].next = op;
+    }
+    for (size_t pc = 0; pc < count; ++pc) {
+        if (labels[pc + 1] && ops[pc].op != LABEL) return false;
+        if (ops[pc].op == LABEL && expand_loop(ops[pc].target) && !ops[pc].target->position) return false;
+    }
+    if (!stable) {
+        if (arrays) return false;
+        for (int j = 0; j < i->function->count; ++j)
+            if (i->function->params[j].shape) return false;
+    }
+    Buffer imports = read_blob(&r);
+    if (imports.size && imports.size != import_bytes(i->function->module)) return false;
+    if (imports.size) i->import_uses = imports.data;
+    size_t warnings = read_number(&r, MAX_TOKENS);
+    if (r.invalid || warnings > r.left / 2) return false;
+    for (size_t k = 0; k < warnings; ++k) {
+        Token *name = read_token(&r, i->function);
+        if (!name || name->kind != NAME) return false;
+        local_notice(i, name, read_number(&r, 1));
+    }
+    if (inc->querying && !query_restore_trace(i, &r, slots)) return false;
+    if (!finished(&r)) return false;
+    i->first = ops;
+    i->last = ops + count - 1;
+    i->slots = slots;
+    i->result = result;
+    i->arguments = arguments;
+    i->results = results;
+    i->reason_mask = reasons;
+    i->text_access = access;
+    i->arrays = arrays;
+    i->format_bounds = formats;
+    saved->stable_dependencies = stable;
+    i->restored = true;
+    if (single_path) restore_paths(i);
+    return true;
+}
+
+bool restore_checks(Program *p, Instance *i) {
+    Incremental *inc = p->incremental;
+    if (!inc || !inc->simple || !eligible(i) || !same_digest(inc->previous, inc->scope)) return false;
+    Saved *entry = i->function->syntax->saved;
+    if (!entry) return false;
+    if (p->coverage) {
+        Function *f = i->function;
+        if (!f->start || !f->end) return false;
+        for (Token *t = f->start; t < f->end; ++t)
+            if (is(t, "match")) return false;
+    }
+    Reader r = reader(entry->instances);
+    while (r.left && !r.invalid) {
+        Buffer args = read_blob(&r);
+        Reuse saved;
+        saved.ir = read_blob(&r);
+        saved.machine_key = get_digest(&r);
+        saved.code = read_blob(&r);
+        if (r.invalid || !matches(i, args)) continue;
+        if (!decode_ir(inc, i, &saved, p->cpu)) return false;
+        i->reuse = allocate(sizeof(Reuse));
+        *i->reuse = saved;
+        return true;
+    }
+    return false;
+}
+
+void save_checks(Program *p, Instance *i) {
+    if (!p->incremental || !p->incremental->simple || !eligible(i) || !portable(i->result)) return;
+    size_t count = 0;
+    for (Instruction *op = i->first; op; op = op->next) {
+        if ((op->op == IF_FALSE && op->requirement) || tag_arm(op) || op->op == STACK_ARGS ||
+            op->op >= THREAD_START ||
+            (op->op >= ENTER_SCOPE && op->op < ITER_BEGIN) ||
+            op->dispatch || (op->op != INVOKE && op->receiver) || op->contract ||
+            op->resource || !op->token || ++count > MAX_TOKENS) return;
+        if (op->callee && (!eligible(op->callee) || !portable(op->callee->result))) return;
+        if (vector_op(op) && !valid_vector(op, i->slots, p->cpu)) return;
+        if (op->op == ARRAY_STORAGE && !valid_array(i, op, i->slots, i->arguments)) return;
+    }
+    Buffer b = {0};
+    put_number(&b, i->result);
+    put_number(&b, i->slots);
+    put_number(&b, i->arguments);
+    put_number(&b, i->results);
+    put_number(&b, i->reason_mask);
+    write_access(&b, i, i->text_access);
+    put_number(&b, count);
+    for (Instruction *op = i->first; op; op = op->next) {
+        put_number(&b, op->op | (op->encoding << 8));
+        if (!token_ref(&b, i->function, op->token)) return;
+        put_number(&b, op->dst);
+        put_number(&b, op->a);
+        put_number(&b, op->b);
+        put_number(&b, op->c);
+        if (op->op == LABEL) {
+            Label *l = op->target;
+            uint64_t value = l->alignment | l->detached | (l->resume << 1);
+            if (l->unroll || l->peel)
+                value |= ((uint64_t)l->unroll << 8) | ((uint64_t)l->first_slot << 24) |
+                         ((uint64_t)l->past_slot << 40) | ((uint64_t)l->counted << 56);
+            if (l->peel) value |= UINT64_C(1) << 57;
+            if (l->interleave) value |= UINT64_C(1) << 58;
+            if (l->bounded_loop) value |= UINT64_C(1) << 59;
+            put_number(&b, value);
+            if (l->peel) put_number(&b, l->peel);
+        } else if (pending_format(op)) put_number(&b, op->imm | FORMAT_BOUND_REQUEST);
+        else put_number(&b, op->imm | ((uint64_t)op->form << 16));
+        if (op->form == CONSTANT_DIVISOR) put_number(&b, op->divisor);
+        if (op->op == IF_TRUE || op->op == IF_FALSE) put_number(&b, op->direction);
+        put_number(&b, op->handled);
+        put_number(&b, op->reasons);
+        put_number(&b, op->required);
+        if (op->op == INVOKE || (op->reasons & PANIC_MASK)) put_number(&b, op->discarded);
+        put_number(&b, op->target ? op->target->position : 0);
+        if (op->op == TEXT || op->op == TEXT16) {
+            unsigned width = op->op == TEXT16 ? 2 : 1;
+            if (op->imm > MAX_SOURCE / width) return;
+            append(&b, op->text, op->imm * width);
+        } else if (op->op == TEXT_FORMAT) {
+            append(&b, op->text, op->imm & TEXT_PARTS);
+        } else if (op->op == INVOKE) {
+            Function *f = op->callee->function;
+            put_number(&b, f->ordinal);
+            append(&b, &f->syntax->signature, sizeof(Digest));
+            save_arguments(&b, op->callee);
+            write_access(&b, op->callee, op->actual_access);
+        }
+        if (b.size > (16u << 20)) return;
+    }
+    put_blob(&b, i->import_uses, i->import_uses ? import_bytes(i->function->module) : 0);
+    size_t warnings = 0;
+    for (LocalNotice *n = i->locals; n; n = n->next) ++warnings;
+    put_number(&b, warnings);
+    for (LocalNotice *n = i->locals; n; n = n->next) {
+        if (!token_ref(&b, i->function, n->name)) return;
+        put_number(&b, n->unchanged);
+    }
+    if (p->querying && !query_save_trace(i, &b)) return;
+    i->reuse = allocate(sizeof(Reuse));
+    i->reuse->ir = b;
+}
+
+static void instance_shape(Program *p, Instance *i) {
+    Function *f = i->function;
+    Hash h = hash_start();
+    hash_string(&h, f->module->source.path);
+    hash_string(&h, f->receiver ? f->receiver->name->text : "");
+    hash_string(&h, f->name->text);
+    hash_bytes(&h, &f->syntax->signature, sizeof(Digest));
+    hash_bytes(&h, &f->count, sizeof(f->count));
+    for (int j = 0; j < f->count; ++j) {
+        hash_string(&h, type_string(i->args[j]));
+        if (pointer_type(i->args[j])) {
+            bool indexed = (i->args[j] & INDEX_POINTER) != 0;
+            hash_bytes(&h, &indexed, sizeof(indexed));
+        }
+        if (f->params[j].atomic) hash_bytes(&h, &f->params[j].atomic, sizeof(f->params[j].atomic));
+    }
+    if (i->sizes) hash_bytes(&h, i->sizes, f->scheme->count * sizeof(*i->sizes));
+    if (i->borrow_layout) {
+        hash_string(&h, "projected-fields");
+        hash_bytes(&h, &i->borrow_layout->size, sizeof(i->borrow_layout->size));
+        hash_bytes(&h, i->borrow_layout->bits, i->borrow_layout->size);
+    }
+    hash_string(&h, type_string(i->result));
+    hash_string(&h, context_key(i));
+    hash_bytes(&h, &i->profile, sizeof(i->profile));
+    hash_bytes(&h, &i->reason_mask, sizeof(i->reason_mask));
+    hash_bytes(&h, &i->packed_result, sizeof(i->packed_result));
+    bool writes_receiver = i->receiver_result != UNKNOWN;
+    hash_bytes(&h, &writes_receiver, sizeof(writes_receiver));
+    hash_bytes(&h, &i->tail_slots, sizeof(i->tail_slots));
+    hash_bytes(&h, &i->effects, sizeof(i->effects));
+    p->incremental->shapes[i->ordinal] = hash_end(&h);
+}
+
+static void instance_key(Program *p, Instance *i) {
+    if (!i->reuse && !p->querying && !p->lean_model) return;
+    const Digest *shapes = p->incremental->shapes;
+    Hash h = hash_start();
+    hash_bytes(&h, &shapes[i->ordinal], sizeof(Digest));
+    hash_bytes(&h, &i->function->syntax->key, sizeof(Digest));
+    hash_bytes(&h, &p->arch, sizeof(p->arch));
+    hash_bytes(&h, &p->cpu, sizeof(p->cpu));
+    hash_bytes(&h, &p->explicit_target, sizeof(p->explicit_target));
+    hash_bytes(&h, &p->model, sizeof(p->model));
+    hash_bytes(&h, &p->threaded, sizeof(p->threaded));
+    hash_bytes(&h, &p->numa, sizeof(p->numa));
+    hash_bytes(&h, &i->thread_entry, sizeof(i->thread_entry));
+    hash_bytes(&h, &p->testing, sizeof(p->testing));
+    hash_bytes(&h, &p->examples, sizeof(p->examples));
+    hash_bytes(&h, &p->library, sizeof(p->library));
+    hash_bytes(&h, &p->proof_budget, sizeof(p->proof_budget));
+    unsigned index = 0;
+    for (Instruction *op = i->first; op; op = op->next, ++index) {
+        if (op->op == TEXT_FORMAT) {
+            uint64_t placement[] = {index, op->op, op->imm, op->scratch};
+            hash_bytes(&h, placement, sizeof(placement));
+        }
+        if (op->op == STACK_ARGS || op->op == ARRAY_STORAGE) {
+            uint64_t shape[] = {index, op->op, op->imm, op->spreads};
+            hash_bytes(&h, shape, sizeof(shape));
+            if (op->contract) hash_field(&h, op->pack_layout, row_metadata(op));
+        }
+        if (op->op == ROW_NEW) {
+            hash_bytes(&h, &index, sizeof(index));
+            hash_bytes(&h, &op->op, sizeof(op->op));
+            hash_field(&h, op->text, row_metadata(op));
+        }
+        size_t count = target_count(op);
+        if (!count && !op->discharged && !op->narrow) continue;
+        if (op->op == THREAD_START || op->op == PAR_FOR)
+            hash_bytes(&h, &op->callee->stack_bound, sizeof(op->callee->stack_bound));
+        hash_bytes(&h, &index, sizeof(index));
+        hash_bytes(&h, &op->op, sizeof(op->op));
+        hash_bytes(&h, &op->discharged, sizeof(op->discharged));
+        hash_bytes(&h, &op->narrow, sizeof(op->narrow));
+        hash_bytes(&h, &count, sizeof(count));
+        for (size_t n = 0; n < count; ++n)
+            hash_bytes(&h, &shapes[target_at(op, n)->ordinal], sizeof(Digest));
+    }
+    if (i->lowered) {
+        const uint16_t *pins = i->lowered->body.pin_slots;
+        if (pins) hash_bytes(&h, pins, PIN_COUNT * sizeof(*pins));
+        for (InlineUse *use = i->lowered->calls; use; use = use->next) {
+            Instance *child = use->callee;
+            hash_bytes(&h, &shapes[child->ordinal], sizeof(Digest));
+            hash_bytes(&h, &child->function->syntax->key, sizeof(Digest));
+        }
+        for (Instruction *op = i->lowered->body.first; op; op = op->next) {
+            uint64_t identity[] = {
+                op->op | ((uint64_t)op->profile << 8) | ((uint64_t)op->narrow << 16) |
+                ((uint64_t)op->pins << 17) | ((uint64_t)op->form << 33) | ((uint64_t)op->encoding << 41) |
+                ((uint64_t)op->tail << 44) | ((uint64_t)op->split_result << 46) |
+                ((uint64_t)op->fixed_condition << 47),
+                op->imm, op->discharged, op->target ? op->target->position : 0,
+                (uint64_t)op->dst | ((uint64_t)op->a << 16) | ((uint64_t)op->b << 32) | ((uint64_t)op->c << 48)
+            };
+            hash_bytes(&h, identity, sizeof(identity));
+            if (op->op == ACQUIRE && op->resource->cleanup)
+                hash_bytes(&h, &shapes[op->resource->cleanup->ordinal], sizeof(Digest));
+            if (op->op == ITER_LOAD || op->op == ITER_NEXT)
+                hash_bytes(&h, &op->cursor_bytes, sizeof(op->cursor_bytes));
+            if (op->form == CONSTANT_DIVISOR) hash_bytes(&h, &op->divisor, sizeof(op->divisor));
+            if (op->op == STACK_ARGS || op->op == ARRAY_STORAGE) {
+                hash_bytes(&h, &op->spreads, sizeof(op->spreads));
+                if (op->contract) hash_field(&h, op->pack_layout, row_metadata(op));
+            }
+            if (op->op == TEXT || op->op == TEXT16)
+                hash_bytes(&h, op->text, op->imm * (op->op == TEXT16 ? 2 : 1));
+            if (op->op == TEXT_FORMAT) hash_bytes(&h, op->text, op->imm & TEXT_PARTS);
+            if (op->op == ROW_NEW) hash_field(&h, op->text, row_metadata(op));
+            for (size_t n = 0; n < target_count(op); ++n)
+                hash_bytes(&h, &shapes[target_at(op, n)->ordinal], sizeof(Digest));
+        }
+    }
+    i->key = hash_end(&h);
+    if (!i->reuse) return;
+    h = hash_start();
+    hash_bytes(&h, &i->key, sizeof(Digest));
+    hash_bytes(&h, &i->function->name->line, sizeof(unsigned));
+    Instance *body = native_body(i);
+    for (Instruction *op = body->first; op; op = op->next) {
+        if (op->token) hash_bytes(&h, &op->token->line, sizeof(unsigned));
+        hash_bytes(&h, &op->reasons, sizeof(op->reasons));
+        hash_bytes(&h, &op->inactive, sizeof(op->inactive));
+        if (op->op == INVOKE && op->dst && body->storage[op->dst].inherited_layout) {
+            bool packed = body->storage[op->dst].packed;
+            hash_bytes(&h, &packed, sizeof(packed));
+        }
+    }
+    Digest key = hash_end(&h);
+    if (!same_digest(key, i->reuse->machine_key)) i->reuse->code = (Buffer){0};
+    i->reuse->machine_key = key;
+}
+
+void instance_keys(Program *p) {
+    if (!p->incremental) return;
+    bool needed = p->querying || p->lean_model;
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (!i->function->syntax) identify(p, i->function);
+        if (i->restored) ++p->checked_hits;
+        if (i->reuse) needed = true;
+    }
+    if (!needed) return;
+    p->incremental->shapes = allocate((size_t)p->instance_count * sizeof(Digest));
+    parallel(p, instance_shape);
+    parallel(p, instance_key);
+}
+
+static size_t blob_size(size_t bytes) {
+    size_t total = bytes + 1;
+    while (bytes >= 128) {
+        bytes >>= 7;
+        ++total;
+    }
+    return total;
+}
+
+static size_t encoded_size(Function *f) {
+    size_t records = 0;
+    size_t types = (size_t)f->count * sizeof(Type);
+    for (Instance *i = f->specializations; i; i = i->sibling) {
+        Reuse *r = i->reuse;
+        if (r) records += blob_size(types + dimension_bytes(i)) + sizeof(Digest) +
+                          blob_size(r->ir.size) + blob_size(r->code.size);
+        if (records > STAGE_LIMIT) return records;
+    }
+    f->syntax->records_size = records;
+    return sizeof(Digest) + blob_size(f->syntax->tree.size) + blob_size(records);
+}
+
+static void write_entries(Buffer *b, Function **functions, unsigned count) {
+    for (unsigned n = 0; n < count; ++n) {
+        Function *f = functions[n];
+        Buffer tree = f->syntax->tree;
+        append(b, &f->syntax->key, sizeof(Digest));
+        put_blob(b, tree.data, tree.size);
+        put_number(b, f->syntax->records_size);
+        for (Instance *i = f->specializations; i; i = i->sibling) {
+            Reuse *r = i->reuse;
+            if (!r) continue;
+            save_arguments(b, i);
+            put_blob(b, r->ir.data, r->ir.size);
+            append(b, &r->machine_key, sizeof(Digest));
+            put_blob(b, r->code.data, r->code.size);
+        }
+    }
+}
+
+static void prepare_part(Program *p, unsigned n) {
+    Incremental *inc = p->incremental;
+    CachePart *out = inc->pending + n;
+    size_t size = out->data.capacity;
+    Buffer b = {.data = allocate(size), .capacity = size};
+    write_entries(&b, inc->functions + n * PART_FUNCTIONS, part_size(inc->count, n));
+    if (n < part_count(inc->prior_count)) {
+        CachePart *old = inc->loaded + n;
+        if (old->data.size == b.size && !memcmp(old->data.data, b.data, b.size)) {
+            *out = *old;
+            return;
+        }
+    }
+    cache_prepare_part(p, out, stage_key(p, n), b);
+}
+
+void finish_incremental(Program *p) {
+    Incremental *inc = p->incremental;
+    if (!p->cache || !inc || inc->count > MAX_INSTANCES) return;
+    unsigned parts = part_count(inc->count);
+    bool split = parts >= 4 && cache_local(p);
+    if (split) inc->pending = allocate((parts + 1) * sizeof(CachePart));
+    size_t total = 0;
+    for (unsigned n = 0; n < inc->count; ++n) {
+        size_t size = encoded_size(inc->functions[n]);
+        total += size;
+        if (total > STAGE_LIMIT) return;
+        if (split) inc->pending[n / PART_FUNCTIONS].data.capacity += size;
+    }
+    size_t capacity = sizeof(Digest) + 10 + (split ? parts * (sizeof(Digest) + 10) : total);
+    Buffer b = {.data = allocate(capacity), .capacity = capacity};
+    append(&b, &inc->scope, sizeof(Digest));
+    put_number(&b, 2 * inc->count + split);
+    Digest root = cache_key(p, "stages");
+    if (!split) {
+        write_entries(&b, inc->functions, inc->count);
+        cache_store(p, root, b);
+        return;
+    }
+    parallel_indices(p, parts, prepare_part);
+    for (unsigned j = 0; j < parts; ++j) {
+        CachePart *part = inc->pending + j;
+        put_number(&b, part->data.size);
+        append(&b, &part->signature, sizeof(Digest));
+    }
+    cache_prepare_part(p, inc->pending + parts, root, b);
+    cache_publish_parts(p, inc->pending, parts + 1);
+}

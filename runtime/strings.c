@@ -1,0 +1,415 @@
+#include "runtime.h"
+
+static void transfer(unsigned char *out, Value text) {
+    copy_elements(out, text, 1);
+}
+
+bool reserve_units(State *s, Value *text, size_t needed, size_t max, size_t width) {
+    if (needed > max || needed > MAX_LENGTH || needed < (size_t)text->length) return false;
+    Allocation *old = text->owner;
+    bool exclusive = old && exclusive_owner(old) && text->stride == (int64_t)width &&
+                     data(*text) == old->data + TEXT_PREFIX &&
+                     ((old->extent & STACK_ALLOCATION) || allocation_region(old) == s->region);
+    size_t required = TEXT_PREFIX + (needed + 1) * width;
+    if (exclusive && required <= payload_bytes(old)) return true;
+    size_t units = 2 * (size_t)text->length;
+    size_t capacity = TEXT_PREFIX + ((units > max ? max : units) + 1) * width;
+    bool remap = exclusive && direct_block(old);
+    size_t available = available_heap(s) + (remap ? allocated_bytes(old) : 0);
+    if (capacity < required || block_bytes(capacity) > available) capacity = required;
+    Allocation *fresh = remap ? grow_direct(s, old, capacity) : acquire(s, capacity);
+    if (!fresh && capacity > required)
+        fresh = remap ? grow_direct(s, old, required) : acquire(s, required);
+    if (!fresh) return false;
+    if (!remap) {
+        copy_elements(fresh->data + TEXT_PREFIX, *text, width);
+        release(*text);
+    }
+    text->owner = fresh;
+    text->bits = (uintptr_t)(fresh->data + TEXT_PREFIX);
+    text->stride = (int64_t)width;
+    return true;
+}
+
+bool reserve_text(State *s, Value *text, size_t needed, size_t max) {
+    return reserve_units(s, text, needed, max, 1);
+}
+
+int rt_text_extend(State *s, Value *dst, Value *source, Value *suffix) {
+    (void)source;
+    if (!suffix->length) return OK;
+    size_t length = (size_t)dst->length + (size_t)suffix->length;
+    if (!reserve_text(s, dst, length, MAX_LENGTH)) return failure(s, E_MEMORY);
+    transfer(data(*dst) + dst->length, *suffix);
+    dst->length = (int64_t)length;
+    terminate_text(*dst);
+    return OK;
+}
+
+int rt_text_join(State *s, Value *dst, Value *items, Value *prefix, unsigned info) {
+    bool grow = info & GROW_TEXT;
+    size_t width = info & WIDE_TEXT ? 2 : 1;
+    unsigned count = info & TEXT_PARTS;
+    size_t start = grow ? (size_t)prefix->length : 0;
+    size_t n = start;
+    for (unsigned i = 0; i < count; ++i) {
+        n += (size_t)items[i].length;
+        if (n > MAX_LENGTH) return failure(s, E_MEMORY);
+    }
+    Value out = {0};
+    if (grow) {
+        if (n == start) return OK;
+        if (!reserve_units(s, dst, n, MAX_LENGTH, width)) return failure(s, E_MEMORY);
+        out = *dst;
+    } else if (allocate_value(s, &out, n, width == 2 ? UTF16 : STR)) return ERROR;
+    unsigned char *p = data(out) + start * width;
+    for (unsigned i = 0; i < count; ++i) {
+        copy_elements(p, items[i], width);
+        p += items[i].length * width;
+    }
+    out.length = (int64_t)n;
+    terminate_units(out, width);
+    if (grow) *dst = out;
+    else replace(dst, out);
+    return OK;
+}
+
+int rt_text_repeat(State *s, Value *dst, Value *text, Value *count, unsigned type) {
+    size_t width = type & WIDE_TEXT ? 2 : 1;
+    type &= 255;
+    uint64_t times = count->bits;
+    if (!times || negative(type, times) || !text->length) {
+        Value empty = bytes("\0", 0);
+        empty.stride = (int64_t)width;
+        replace(dst, empty);
+        return OK;
+    }
+    if (times == 1) {
+        if (dst != text) replace(dst, retain(*text));
+        return OK;
+    }
+    size_t filled = (size_t)text->length;
+    if (times > MAX_LENGTH / filled) return failure(s, E_MEMORY);
+    size_t length = filled * times;
+    Value out = {0};
+    if (dst == text) {
+        if (!reserve_units(s, dst, length, MAX_LENGTH, width)) return failure(s, E_MEMORY);
+        out = *dst;
+    } else {
+        if (allocate_value(s, &out, length, width == 2 ? UTF16 : STR)) return ERROR;
+        copy_elements(data(out), *text, width);
+    }
+    while (filled < length) {
+        size_t n = length - filled < filled ? length - filled : filled;
+        move_bytes(data(out) + filled * width, data(out), n * width);
+        filled += n;
+    }
+    out.length = (int64_t)length;
+    terminate_units(out, width);
+    if (dst == text) *dst = out;
+    else replace(dst, out);
+    return OK;
+}
+
+static Value substring(Value v, int64_t start, int64_t length) {
+    if (length) v.bits = (uintptr_t)(data(v) + start * v.stride);
+    v.length = length;
+    return v;
+}
+
+int rt_concat(State *s, Value *dst, Value *a, Value *b) {
+    Value out = {0};
+    int64_t size = a->length + b->length;
+    if (allocate_value(s, &out, (size_t)size, false)) return ERROR;
+    transfer(data(out), *a);
+    transfer(data(out) + a->length, *b);
+    out.length = size;
+    replace(dst, out);
+    return OK;
+}
+
+static int text_order(Value a, Value b, CompareBytes compare) {
+    int64_t common = a.length < b.length ? a.length : b.length;
+    int result = 0;
+    if (common && a.stride == 1 && b.stride == 1) {
+        result = compare(data(a), data(b), (size_t)common);
+    } else {
+        for (int64_t j = 0; j < common; ++j) {
+            unsigned x = unit(a, j), y = unit(b, j);
+            if (x != y) return x < y ? -1 : 1;
+        }
+    }
+    if (result) return result;
+    return (a.length > b.length) - (a.length < b.length);
+}
+
+static bool affix(Value text, Value pattern, unsigned info, CompareBytes compare) {
+    if (pattern.length > text.length) return false;
+    int64_t at = (info & 255) == STARTS ? 0 : text.length - pattern.length;
+    return !text_order(substring(text, at, pattern.length), pattern, compare);
+}
+
+static TextSpan span_of(Value text) {
+    return (TextSpan){data(text), text.length, text.stride};
+}
+
+Pattern search_pattern(Value needle, FindByte find) {
+    return prepare_pattern(span_of(needle), find, false);
+}
+
+int64_t find_pattern(const Pattern *pattern, Value text, int64_t start) {
+    return find_span(pattern, span_of(text), start, pattern->wide);
+}
+
+static int64_t occurrences(Value text, const Pattern *pattern) {
+    if (!pattern->needle.length) return text.length + 1;
+    int64_t count = 0, start = 0;
+    while ((start = find_pattern(pattern, text, start)) >= 0) {
+        ++count;
+        start += pattern->needle.length;
+    }
+    return count;
+}
+
+int rt_find_number(State *s, Value *dst, Value *v, Value *pattern, Type type) {
+    Type t = element(type);
+    for (int64_t i = 0; i < v->length; ++i) {
+        if (!compare_numbers(t, list_value(*v, i, t).bits, pattern->bits)) {
+            replace(dst, number((uint64_t)i));
+            return OK;
+        }
+    }
+    return failure(s, R_ABSENT);
+}
+
+int rt_count_number(State *s, Value *dst, Value *v, Value *pattern, Type type) {
+    (void)s;
+    Type t = element(type);
+    uint64_t hits = 0;
+    for (int64_t i = 0; i < v->length; ++i)
+        hits += !compare_numbers(t, list_value(*v, i, t).bits, pattern->bits);
+    replace(dst, number(hits));
+    return OK;
+}
+
+int rt_find(State *s, Value *dst, Value *v, Value *pattern, unsigned type) {
+    for (int64_t i = 0; i < v->length; ++i) {
+        if (!compare_value(element(type), list_value(*v, i, element(type)), *pattern)) {
+            replace(dst, number((uint64_t)i));
+            return OK;
+        }
+    }
+    return failure(s, R_ABSENT);
+}
+
+int rt_count(State *s, Value *dst, Value *v, Value *pattern, unsigned type) {
+    (void)s;
+    uint64_t count = 0;
+    for (int64_t i = 0; i < v->length; ++i)
+        count += !compare_value(element(type), list_value(*v, i, element(type)), *pattern);
+    replace(dst, number(count));
+    return OK;
+}
+
+static bool whitespace(unsigned c) {
+    return c == ' ' || (c >= 9 && c <= 13);
+}
+
+static int split(State *s, Value *dst, Value source, const Pattern *pattern, int64_t limit, bool wide) {
+    int64_t start = 0;
+    Value out = {0};
+    Type list = LIST | (wide ? UTF16 : STR);
+    if (allocate_value(s, &out, 0, list)) return ERROR;
+    while (limit && start < source.length) {
+        int64_t at = start;
+        if (pattern) {
+            at = find_pattern(pattern, source, start);
+            if (at < 0) break;
+        } else {
+            while (at < source.length && span_unit(wide, span_of(source), at) != '\n' && span_unit(wide, span_of(source), at) != '\r') ++at;
+            if (at == source.length) break;
+        }
+        Value part = substring(source, start, at - start);
+        if (rt_append(s, &out, &part, NULL, list)) {
+            release(out);
+            return ERROR;
+        }
+        if (limit > 0) --limit;
+        start = at + (pattern ? pattern->needle.length : 1);
+        if (!pattern && span_unit(wide, span_of(source), at) == '\r' && start < source.length && span_unit(wide, span_of(source), start) == '\n') ++start;
+    }
+    Value tail = substring(source, start, source.length - start);
+    if ((pattern || tail.length) && rt_append(s, &out, &tail, NULL, list)) {
+        release(out);
+        return ERROR;
+    }
+    replace(dst, out);
+    return OK;
+}
+
+int rt_lines(State *s, Value *dst, Value *v) {
+    return split(s, dst, *v, NULL, -1, false);
+}
+
+static int substitute(State *s, Value *dst, Value text, const Pattern *pattern, Value replacement) {
+    int64_t change = replacement.length - pattern->needle.length;
+    int64_t length = text.length;
+    if (change) length += change * occurrences(text, pattern);
+    Value out = {0};
+    size_t width = pattern->wide ? 2 : 1;
+    if (allocate_value(s, &out, (size_t)length, pattern->wide ? UTF16 : STR)) return ERROR;
+    int64_t start = 0, at;
+    while ((at = find_pattern(pattern, text, start)) >= 0) {
+        copy_elements(data(out) + out.length * width, substring(text, start, at - start), width);
+        out.length += at - start;
+        copy_elements(data(out) + out.length * width, replacement, width);
+        out.length += replacement.length;
+        start = at + pattern->needle.length;
+    }
+    copy_elements(data(out) + out.length * width, substring(text, start, text.length - start), width);
+    out.length = length;
+    replace(dst, out);
+    return OK;
+}
+
+static int join(State *s, Value *dst, Value parts, Value sep, Type type) {
+    size_t length = 0;
+    for (int64_t i = 0; i < parts.length; ++i) {
+        length += (size_t)item(parts, i)->length;
+        if (i) length += (size_t)sep.length;
+        if (length > MAX_LENGTH) return failure(s, E_MEMORY);
+    }
+    Value out = {0};
+    size_t width = text_width(type);
+    if (allocate_value(s, &out, length, type)) return ERROR;
+    for (int64_t i = 0; i < parts.length; ++i) {
+        if (i) {
+            copy_elements(data(out) + out.length * width, sep, width);
+            out.length += sep.length;
+        }
+        Value part = *item(parts, i);
+        copy_elements(data(out) + out.length * width, part, width);
+        out.length += part.length;
+    }
+    replace(dst, out);
+    return OK;
+}
+
+static int validate(State *s, Value *dst, Value source, Type type, AsciiSpan span) {
+    for (int64_t i = 0; i < source.length;) {
+        if (source.stride == 1 && unit(source, i) < 128) {
+            i += (int64_t)span(data(source) + i, (size_t)(source.length - i));
+            if (i == source.length) break;
+        }
+        unsigned char buf[4] = {0};
+        size_t left = (size_t)(source.length - i);
+        size_t n = left < 4 ? left : 4;
+        for (size_t j = 0; j < n; ++j) buf[j] = unit(source, i + (int64_t)j);
+        size_t width = scalar_width(buf, n);
+        if (!width || (unqualified(type) == ASCII && width > 1)) return failure(s, E_ENCODING);
+        i += (int64_t)width;
+    }
+    replace(dst, retain(source));
+    return OK;
+}
+
+int rt_join(State *s, Value *dst, Value *v, Value *arg) {
+    return join(s, dst, *v, *arg, STR);
+}
+
+int rt_join16(State *s, Value *dst, Value *v, Value *arg) {
+    return join(s, dst, *v, *arg, UTF16);
+}
+
+int rt_lines16(State *s, Value *dst, Value *v) {
+    return split(s, dst, *v, NULL, -1, true);
+}
+
+void rt_affix16(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
+    (void)s;
+    int64_t at = (info & 255) == STARTS ? 0 : v->length - arg->length;
+    bool result = v->length >= arg->length && !compare_bytes(data(*v) + at * 2, data(*arg), (size_t)arg->length * 2);
+    replace(dst, number(result));
+}
+
+#define SEARCH_HELPERS(suffix, scan, wide, counter) \
+int rt_find_text##suffix(State *s, Value *dst, Value *v, Value *arg) { \
+    (void)s; \
+    Pattern pattern = prepare_pattern(span_of(*arg), scan, wide); \
+    int64_t found = find_pattern(&pattern, *v, 0); \
+    if (found < 0) return failure(s, R_ABSENT); \
+    replace(dst, number((uint64_t)found)); \
+    return OK; \
+} \
+void rt_count_text##suffix(State *s, Value *dst, Value *v, Value *arg) { \
+    (void)s; \
+    if (arg->length == 1 && v->stride == 1 && !wide) { \
+        CountByte count = counter; \
+        replace(dst, number(count(data(*v), (size_t)v->length, *data(*arg)))); \
+    } else { \
+        Pattern pattern = prepare_pattern(span_of(*arg), scan, wide); \
+        replace(dst, number((uint64_t)occurrences(*v, &pattern))); \
+    } \
+} \
+void rt_substring##suffix(State *s, Value *dst, Value *needle, Value *text, unsigned invert) { \
+    (void)s; \
+    Pattern pattern = prepare_pattern(span_of(*needle), scan, wide); \
+    bool found = find_pattern(&pattern, *text, 0) >= 0; \
+    replace(dst, number(found != ((invert & 1) != 0))); \
+} \
+int rt_split##suffix(State *s, Value *dst, Value *v, Value *arg, unsigned info, Value *extra) { \
+    (void)info; \
+    if (!arg->length) return failure(s, E_SEPARATOR); \
+    Pattern pattern = prepare_pattern(span_of(*arg), scan, wide); \
+    return split(s, dst, *v, &pattern, signed_bits(extra->bits), wide); \
+} \
+int rt_replace##suffix(State *s, Value *dst, Value *v, Value *arg, unsigned info, Value *extra) { \
+    (void)info; \
+    if (!arg->length) return failure(s, E_SEPARATOR); \
+    Pattern pattern = prepare_pattern(span_of(*arg), scan, wide); \
+    return substitute(s, dst, *v, &pattern, *extra); \
+}
+
+#define TEXT_HELPERS(suffix, scan, compare, span, counter) \
+SEARCH_HELPERS(suffix, scan, false, counter) \
+void rt_affix##suffix(State *s, Value *dst, Value *v, Value *arg, unsigned info) { \
+    (void)s; \
+    replace(dst, number(affix(*v, *arg, info, compare))); \
+} \
+void rt_compare_text##suffix(State *s, Value *dst, Value *a, Value *b, unsigned info) { \
+    (void)s; \
+    replace(dst, number(relation((info >> 8) & 255, text_order(*a, *b, compare)))); \
+} \
+int rt_validate##suffix(State *s, Value *dst, Value *v, Value *arg, unsigned info) { \
+    (void)arg; \
+    return validate(s, dst, *v, info >> 8, span); \
+}
+
+SEARCH_HELPERS(16, NULL, true, NULL)
+TEXT_HELPERS(, find_byte_baseline, compare_bytes, ascii_span, count_byte_baseline)
+TEXT_HELPERS(_target, find_byte_target, compare_bytes_target, ascii_span_target, count_byte_target)
+TEXT_HELPERS(_auto, select_find(s), select_compare(s), select_ascii(s), select_count(s))
+
+int rt_case(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
+    (void)arg;
+    if (duplicate(s, dst, *v, (size_t)v->length, false)) return ERROR;
+    unsigned char *out = data(*dst);
+    bool upper = (info & 255) == UPPER;
+    unsigned char first = upper ? 'a' : 'A';
+    for (int64_t i = 0; i < dst->length; ++i) {
+        if ((unsigned)(out[i] - first) < 26) out[i] ^= 32;
+    }
+    return OK;
+}
+
+int rt_strip(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
+    (void)s;
+    (void)arg;
+    unsigned op = info & 255;
+    bool wide = wide_string(info >> 8);
+    int64_t start = 0, end = v->length;
+    if (op != RSTRIP) while (start < end && whitespace(span_unit(wide, span_of(*v), start))) ++start;
+    if (op != LSTRIP) while (start < end && whitespace(span_unit(wide, span_of(*v), end - 1))) --end;
+    replace(dst, retain(substring(*v, start, end - start)));
+    return OK;
+}

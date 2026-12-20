@@ -1,0 +1,544 @@
+import random
+from support import CompilerCase
+
+
+LAYOUTS = ("aos", "soa", "aosoa(1)", "aosoa(8)", "aosoa(simd)", "aosoa(line)")
+POINT = "dataclass Point { int x; int y }\n"
+
+
+class RecordLists(CompilerCase):
+    def test_machine_field_access_across_targets(self):
+        source = """
+dataclass Cell {
+    int8 a; uint8 b; int16 c; uint16 d; int e; uint32 f; int64 g; uint64 h
+    float i; double j; bool k
+}
+LAYOUT xs = [Cell(-3, 255, -15000, 50000, -200000, 4000000000, -9, 9, 3.25, 0.25, true) for p in 1..513]
+other = xs[1::2]
+for v in xs {
+    v.a--
+    v.b--
+    v.c += 1
+    v.d += 1
+    v.e--
+    v.f--
+    v.g--
+    v.h++
+    v.i += 0.5
+    v.j += 1.5
+    v.k = !v.k
+}
+print(xs[-1].a, xs[-1].b, xs[-1].c, xs[-1].d, xs[-1].e, xs[-1].f, xs[-1].g, xs[-1].h, xs[-1].i, xs[-1].j, xs[-1].k)
+print(other[0].a, other[-1].k, xs[256])
+"""
+        expected = ("-4 254 -14999 50001 -200001 3999999999 -10 10 3.75 1.75 false\n"
+                    "-3 true Cell(a=-4, b=254, c=-14999, d=50001, e=-200001, f=3999999999, "
+                    "g=-10, h=10, i=3.75, j=1.75, k=false)\n")
+        for layout in ("aos", "soa", "aosoa(8)", "aosoa(256)"):
+            with self.subTest(layout=layout):
+                self.source(source.replace("LAYOUT", layout))
+                lower = self.command("lower").stdout
+                self.assertEqual(lower.count(b"indexed field store"), 11)
+                self.assertEqual(lower.count(b"indexed field load"), 22)
+                self.assertIn(b"rt_rows_get", lower)
+                for target in ("v1", "v2", "v3"):
+                    result = self.command("run", "--target=" + target)
+                    self.assertEqual(result.stdout.decode(), expected)
+
+    def test_reordered_struct_move_copy_and_nested_storage(self):
+        source = """
+reorder struct _Small { int8 tag; int64 total; int8 status }
+dataclass Cell { _Small data; bool active }
+LAYOUT rows = [_Small(1, 111, 9), _Small(2, 222, 8)]
+rows.insert(1, _Small(3, 333, 7))
+rows.reverse()
+source = rows[1:]
+other = copy(source)
+print(other[0].tag, other[1].total, rows.pop().status)
+rows[0].tag++
+print(rows[0], source[0])
+LAYOUT wrapper = [Cell(_Small(4, 888, 2), true)]
+wrapper[0].data.status++
+print(wrapper[0])
+"""
+        expected = ("3 111 9\n_Small(tag=3, total=222, status=8) _Small(tag=3, total=333, status=7)\n"
+                    "Cell(data=_Small(tag=4, total=888, status=3), active=true)\n")
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.output(source.replace("LAYOUT", layout), expected)
+
+    def test_reassignment_preserves_explicit_layout(self):
+        self.output("""
+dataclass Point { int x; int y }
+soa xs = [Point(1,2)]
+print(xs[0].x)
+xs = [Point(i,2*i) for i in 1..10]
+print(xs[-1].x)
+aosoa(4) ys = [Point(9,4)]
+xs = ys
+xs[0].x++
+print(ys[0].x,xs[0].x)
+""", "1\n10\n9 10\n")
+        self.assertEqual(self.command("layout").stdout.count(b"soa   8 bytes per row"), 3)
+
+    def test_layout_reports_capacity_offsets_and_target_width(self):
+        self.source("""
+dataclass Entry { int8 a; int b; int8 c }
+aos rows = [Entry(1,2,3)]
+soa columns = rows
+aosoa(simd) vectors = rows
+aosoa(line) lines = rows
+print(vectors[0], columns[0], lines[0])
+""")
+        for target, lanes in [("v1", 4), ("v2", 4), ("v3", 8), ("v4", 16)]:
+            with self.subTest(target=target):
+                report = self.command("layout", "--target=" + target).stdout.decode()
+                self.assertIn("aos   stride 12", report)
+                self.assertIn("soa   6 bytes per row   capacity multiple 4", report)
+                self.assertIn("b int   offset 1 * capacity   stride 4", report)
+                self.assertIn(f"aosoa({lanes})   block stride {lanes * 6}", report)
+                self.assertIn(f"b int   offset {lanes}   stride 4", report)
+                self.assertIn("aosoa(16)   block stride 96", report)
+
+    def test_layout_hints_report_used_fields_without_changing_layout(self):
+        prefix = "dataclass P { int x; int y; int z; int w }\n"
+        body = "ps = [P(i, 2*i, 3, 4) for i in 1..3]\nfor p in ps { p.y += p.x"
+        self.source(prefix + body + " }")
+        report = self.command("hints", "mem").stdout
+        self.assertIn(b"list(P) loop uses only x, y, consider soa or aosoa(simd)", report)
+        self.assertIn(b"aos   stride 16", self.command("layout").stdout)
+        for source in ["soa " + body + " }", "aosoa(8) " + body + " }",
+                       body + "; print(p) }", body + "; print(p.z, p.w) }"]:
+            self.source(prefix + source)
+            self.assertNotIn(b"consider soa", self.command("hints", "mem").stdout)
+
+    def test_particle_example(self):
+        self.output("""
+dataclass Particle {
+    double x
+    double y
+    double vx
+    double vy
+    int id
+}
+soa particles = []
+aosoa(8) cells = []
+particles.append(Particle(0.0, 0.0, 1.0, 2.0, 7))
+dt = 2.0
+for p in particles {
+    p.x += p.vx * dt
+    p.y += p.vy * dt
+}
+cells.append(particles[0])
+print(cells[0], cells == particles)
+""", "Particle(x=2.0, y=4.0, vx=1.0, vy=2.0, id=7) true\n")
+
+    def test_declarations_and_class_defaults(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.output(f"""
+{layout} dataclass Item {{ int x; int y }}
+source = [Item(1, 4), Item(2, 5)]
+soa selected = source
+aos contiguous = selected[::-1]
+selected[0].x++
+print(source[0].x, selected[0].x, contiguous[0].y, source[::-1] == contiguous)
+""", "1 2 5 true\n")
+
+    def test_typed_empty_list_and_implicit_loop_inference(self):
+        self.output(POINT + """
+aosoa(4) list(Point) xs = []
+soa ys = []
+for i in 0..99 {
+    xs.append(Point(i, 2*i))
+    ys.append(Point(i, 2*i))
+}
+print(xs == ys, xs.len(), ys[-1])
+""", "true 100 Point(x=99, y=198)\n")
+
+    def test_positional_tuple_projections_and_swap(self):
+        self.output("""
+soa xs = [(1, 2), (3, 4)]
+for x, y in xs { x, y = y, x }
+xs[0].1 += xs[1].0
+print(xs, [a + b for a, b in xs])
+""", "[(2, 5), (4, 3)] [7, 7]\n")
+
+    def test_named_tuple_projections_and_discard(self):
+        self.output("""
+aosoa(line) xs = [(a=1,b=2,c=9), (a=3,b=4,c=10)]
+for x, _, z in xs { x += z }
+print(xs)
+print([(x,y) for y,x,_ in xs])
+print({k:v for k,_,v in xs})
+""", "[(a=10, b=2, c=9), (a=13, b=4, c=10)]\n[(2, 10), (4, 13)]\n{10: 9, 13: 10}\n")
+
+    def test_empty_tuple_list_infers_from_append(self):
+        self.output("""
+soa xs = []
+for i in 1..4 { xs.append((i, "a")) }
+print(xs)
+""", "[(1, a), (2, a), (3, a), (4, a)]\n")
+
+    def test_index_evaluated_once_before_operand(self):
+        self.output(POINT + """
+where() { print("index"); return 0 }
+amount() { print("value"); return 8 }
+soa xs = [Point(1, 2)]
+xs[where()].x += amount()
+print(xs[0].x)
+""", "index\nvalue\n9\n")
+
+    def test_out_of_range_store_stops_before_operand(self):
+        self.source(POINT + """
+amount() { print("value"); return 8 }
+aosoa(2) xs = [Point(1, 2)]
+xs[3].x = amount()
+print("late")
+""")
+        result = self.command("run", status=1)
+        self.assertIn(b"OutOfBounds", result.stderr)
+        self.assertEqual(result.stdout, b"")
+
+    def test_reverse_insert_remove_pop_and_duplicate(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.output(POINT + layout + """ xs = [Point(1, 2), Point(3, 4)]
+xs.insert(1, Point(5, 6))
+xs.extend(xs)
+xs.reverse()
+print(xs.pop(), xs.remove(-1), xs.pop(0), xs)
+xs.clear()
+xs.append(Point(7, 8))
+print(xs)
+""", "Point(x=1, y=2) Point(x=5, y=6) Point(x=3, y=4) "
+                     "[Point(x=5, y=6), Point(x=1, y=2), Point(x=3, y=4)]\n[Point(x=7, y=8)]\n")
+
+    def test_gather_scatter_and_copy(self):
+        self.output(POINT + """
+soa xs = [Point(1, 2), Point(3, 4)]
+copy_xs = copy(xs)
+p = xs[0]
+p.y = 17
+print(xs[0].y)
+xs[1] = p
+for x in copy_xs { x = Point(x.x + 100, x.y) }
+print(xs, copy_xs)
+""", "2\n[Point(x=1, y=2), Point(x=1, y=17)] [Point(x=101, y=2), Point(x=103, y=4)]\n")
+
+    def test_tuple_writes_project_only_modified_columns(self):
+        source = """
+struct P { int x; int y; int id }
+LAYOUT xs = [P(2,4,7), P(1,8,3)]
+for p in xs { p.x, p.y = p.y, p.x }
+i = 0
+xs[i].x, xs[i].y = xs[i].y, xs[i].x
+xs[0].x, xs[1].y = xs[1].y, xs[0].x
+print(xs[0].x, xs[0].y, xs[1].x, xs[1].y)
+"""
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.output(source.replace("LAYOUT", layout), "1 4 8 2\n")
+                report = self.command("lower").stdout
+                self.assertEqual(report.count(b"indexed field store"), 6)
+                self.assertNotIn(b"rt_rows_get", report)
+
+    def test_tuple_updates_nested_row_constraints_once(self):
+        prefix = """
+struct Span { int start; int end; invariant start < end }
+dataclass Cell { Span span; int id; str name }
+soa rows = [Cell(Span(1,2), 7, "abc")]
+"""
+        self.output(prefix + """
+rows[0].span.start, rows[0].span.end, rows[0].name = 5, 6, "def"
+for p in rows { p.span.start, p.span.end = 10, 12 }
+print(rows)
+""", "[Cell(span=Span(start=10, end=12), id=7, name=def)]\n")
+        self.fails(prefix + "rows[0].span.start, rows[0].span.end = 6, 5", "InvariantFailed")
+
+    def test_tuple_updates_containing_object_at_single_boundary(self):
+        prefix = """
+struct Span { int a; int b; invariant a < b }
+dataclass Box { list(Span) rows; int limit; invariant rows[0].b <= limit }
+box = Box([Span(1,2)], 4)
+box.rows[0].a, box.rows[0].b, box.limit = 5, 6, """
+        self.output(prefix + "8\nprint(box)", "Box(rows=[Span(a=5, b=6)], limit=8)\n")
+        self.fails(prefix + "5", "InvariantFailed")
+
+    def test_tuple_writes_snapshot_managed_cells(self):
+        self.output("""
+struct P { str label; list(int) values; int id }
+aosoa(4) ps = [P("x",[1,2],1), P("y",[3,4],2)]
+ps[1].label, ps[1].values, ps[0].label, ps[0].values = ps[0].label, ps[0].values, ps[1].label, ps[1].values
+ps[0].values.append(5)
+print(ps)
+""", "[P(label=y, values=[3, 4, 5], id=1), P(label=x, values=[1, 2], id=2)]\n")
+
+    def test_tuple_writes_on_distinct_record_columns(self):
+        self.output(POINT + """
+soa pairs = [(Point(2,4), Point(1,8))]
+for p, q in pairs { p.x, q.y = q.y, p.x }
+print(pairs)
+""", "[(Point(x=8, y=4), Point(x=1, y=2))]\n")
+
+    def test_overlapping_tuple_row_writes_are_rejected(self):
+        prefix = POINT + "soa ps = [Point(1, 2), Point(3, 4)]\n"
+        for statement in [
+            "ps[0].x, ps[0].x = 5, 7",
+            "ps[0].x, ps = 5, [Point(1,2)]",
+            "for p in ps { p.x, p = 4, Point(5,6) }",
+            "i = 0\nps[i].x, ps[1].x = 4, 7",
+            "i = 1\nps[i].x, i = 7, 0",
+            "ps[0].x, ps[-1].x = 4, 7",
+        ]:
+            with self.subTest(statement=statement):
+                self.reject(prefix + statement, "overlapping tuple assignment")
+
+    def test_tuple_row_indices_follow_rhs_once(self):
+        self.output(POINT + """
+coordinate() { print("value"); return 42 }
+offset() { print("index"); return 0 }
+soa ps = [Point(1,2)]
+ps[offset()].x, value = coordinate(), 7
+print(ps, value)
+""", "value\nindex\n[Point(x=42, y=2)] 7\n")
+
+    def test_destructure_into_complete_rows(self):
+        prefix = POINT + "soa ps = [Point(1,2), Point(3,4)]\n"
+        self.output(prefix + "ps[0], ps[1] = ps[1], ps[0]\nprint(ps)",
+                    "[Point(x=3, y=4), Point(x=1, y=2)]\n")
+        for body in ["ps[0], ps[0].x = ps[1], 1", "ps[0].x, ps[0] = 1, ps[1]"]:
+            with self.subTest(body=body):
+                self.reject(prefix + body, "overlapping tuple assignment")
+
+    def test_sliced_and_filtered_results_outlive_source(self):
+        self.output(POINT + """
+build(int n) {
+    aosoa(8) xs = [Point(i, i*i) for i in 1..n]
+    return xs[::-2]
+}
+xs = build(9)
+soa ys = [p for p in xs if p.x > 3]
+xs[0].y = 0
+print(xs.len(), ys, xs[1].y)
+""", "5 [Point(x=9, y=81), Point(x=7, y=49), Point(x=5, y=25)] 49\n")
+
+    def test_functions_read_different_layouts_and_steps(self):
+        self.output(POINT + """
+sum_x(list(Point) items) {
+    result = 0
+    for p in items { result += p.x }
+    return result
+}
+aos xs = [Point(i, -i) for i in 0..9]
+soa ys = xs
+aosoa(4) zs = ys
+print(sum_x(xs), sum_x(ys[::2]), sum_x(zs[::-1]))
+""", "45 20 45\n")
+
+    def test_property_setter_and_nested_record(self):
+        self.output("""
+dataclass Child {
+    int x
+    get a() { return x }
+    set a(int n) { x = n }
+}
+dataclass Parent { Child child; int y }
+soa xs = [Parent(Child(1), 5)]
+xs[0].child.a++
+for p in xs { p.child.a += p.y }
+print(xs[0].child.x)
+""", "7\n")
+
+    def test_nested_list_methods_indexing_and_iteration(self):
+        self.output("""
+dataclass R { list(list(int)) grid }
+soa ps = [R([[1,2],[3,4]])]
+for p in ps { p.grid[0][1]++; p.grid[1].append(9) }
+for line in ps[0].grid { line.append(77) }
+print(ps)
+""", "[R(grid=[[1, 3, 77], [3, 4, 9, 77]])]\n")
+
+    def test_destructured_list_fields_are_mutable_borrows(self):
+        self.output("""
+xs = [(1, [2, 3]), (4, [5, 6])]
+for value, cells in xs {
+    for c in cells { c += value }
+    cells.append(value)
+}
+print(xs)
+""", "[(1, [3, 4, 1]), (4, [9, 10, 4])]\n")
+
+    def test_nested_and_container_invariants(self):
+        for source in [
+            "dataclass R { int x; invariant x < 5 }\nsoa xs=[R(4)]\nxs[0].x++",
+            "dataclass R { int x; invariant x < 5 }\naosoa(8) xs=[R(4)]\nfor r in xs { r.x++ }",
+            "dataclass R { list(int) a; invariant a.len()<3 }\nsoa xs=[R([1,2])]\nxs[0].a.append(3)",
+            POINT + "dataclass Box { list(Point) items; invariant items.len()<2 }\n"
+            "box=Box([Point(1,2)])\nbox.items.append(Point(3,4))",
+            "dataclass C { int x; invariant x > 0 }\ndataclass R { C c }\n"
+            "soa xs=[R(C(1))]\nxs[0].c.x--",
+        ]:
+            with self.subTest(source=source):
+                self.fails(source, "InvariantFailed")
+
+    def test_clear_and_remove_invalidate_index_proofs(self):
+        for change in ["xs.clear()", "_=xs.pop()", "_=xs.remove(0)"]:
+            with self.subTest(change=change):
+                self.fails(POINT + "soa xs=[Point(1,2)]\n" + change + "\nprint(xs[0].x)", "OutOfBounds")
+
+    def test_bad_index_diagnostics_and_recovery(self):
+        self.output(POINT + """
+aosoa(4) xs = [Point(1, 2)]
+idx = -1
+match xs[idx].x { ok(v) => print(v) panic(e) => print(e) }
+match xs[-2] { ok(v) => print(v) panic(e) => print(e) }
+print(xs[-1])
+""", "OutOfBounds\nOutOfBounds\nPoint(x=1, y=2)\n")
+
+    def test_cross_layout_equality_membership_and_search(self):
+        self.output("""
+dataclass P { int x; int y; operator ==(P r) { return x == r.x } }
+aosoa(line) xs = [P(1, 2), P(2, 3), P(1, 9)]
+soa ys = [P(1, 0), P(2, 0), P(1, 0)]
+print(P(1, 999) in xs, P(8, 3) not in xs, xs.count(P(1, 0)), xs.index(P(1, 0)))
+print(xs == ys, xs != ys, xs.index(P(9, 0)) ?? 42)
+""", "true true 2 0\ntrue false 42\n")
+
+    def test_growth_with_mixed_numeric_and_managed_fields(self):
+        source = """
+dataclass R { int8 x; float y; str s }
+LAYOUT list(R) xs = []
+for i in 0..4000 { xs.append(R((int8)(i%100), (float)i, "v"+str(i))) }
+ys = xs[1::2]
+ys.reverse()
+ys.insert(0, R(7, 1.0, "first"))
+print(ys[0], ys[1], ys[-1])
+ys.clear()
+print(xs[-1])
+"""
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.output(source.replace("LAYOUT", layout),
+                            "R(x=7, y=1.0, s=first) R(x=99, y=3999.0, s=v3999) R(x=1, y=1.0, s=v1)\n"
+                            "R(x=0, y=4000.0, s=v4000)\n")
+
+    def test_stable_permutation_preserves_columns(self):
+        source = """
+dataclass Pair {
+    int key
+    str label
+    operator <(Pair next) { return key < next.key }
+}
+LAYOUT ps = [Pair(5, "a"), Pair(1, "b"), Pair(9, "c"), Pair(1, "d"), Pair(2, "e")]
+other = ps.sorted()
+print([p.label for p in other], [p.label for p in ps])
+ps.sort()
+print(ps == other)
+"""
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.output(source.replace("LAYOUT", layout), "[b, d, e, a, c] [a, b, c, d, e]\ntrue\n")
+
+    def test_order_failure_keeps_original(self):
+        self.output("""
+dataclass N {
+    int x
+    operator <(N n) { if x == 9 { err("stop") }; return x < n.x }
+}
+soa ps = [N(6), N(4), N(3), N(9), N(2)]
+match ps.sort() { err(e) => print(e) }
+print([p.x for p in ps])
+""", "stop\n[6, 4, 3, 9, 2]\n")
+
+    def test_inconsistent_comparator_permutation(self):
+        self.source("""
+dataclass N { int x; operator <(N n) { return true } }
+soa ps = [N(i) for i in 1..211]
+ps.sort()
+for p in ps { print(p.x) }
+""")
+        result = self.command("run")
+        self.assertEqual(sorted(map(int, result.stdout.split())), list(range(1, 212)))
+
+    def test_lexicographic_tuple_sort_against_python(self):
+        rng = random.Random(17403)
+        for n in (0, 1, 2, 3, 7, 8, 15, 19, 31, 32, 33, 63):
+            with self.subTest(n=n):
+                pairs = [(rng.randrange(5), rng.randrange(-50, 51)) for _ in range(n)]
+                self.output(f"aosoa(8) list((int, int)) ps = {pairs}\nps.sort()\nprint(ps)",
+                            f"{sorted(pairs)}\n")
+
+    def test_memory_bound_includes_shape_and_block_padding(self):
+        for layout, size in [("aos", 48), ("soa", 48), ("aosoa(8)", 80), ("aosoa(line)", 128)]:
+            source = f"""
+dataclass Entry {{ int8 x; int y; int8 z }}
+sample() heap({size}, static) {{
+    {layout} xs = [Entry(1, 2, 3), Entry(4, 5, 6)]
+    return xs
+}}
+print(sample()[1].z)
+"""
+            with self.subTest(layout=layout):
+                self.output(source, "6\n")
+                self.assertIn(f"heap: at most {size} bytes".encode(), self.command("bounds").stdout)
+                self.reject(source.replace(f"heap({size},", f"heap({size-1},"), "exceeds heap")
+
+    def test_allocation_failure_before_use(self):
+        self.output(POINT + """
+denied() heap(0) {
+    soa list(Point) xs = []
+    xs.append(Point(1, 2))
+    print("late")
+}
+match denied() { err(OutOfMemory e) => print(e) }
+""", "OutOfMemory\n")
+
+    def test_incremental_layout_change_and_regeneration(self):
+        for layout in ["aos", "soa", "aosoa(8)", "soa", "aosoa(line)", "aos"]:
+            self.source(POINT + layout + """ xs=[Point(i, 2*i) for i in 1..200]
+for p in xs { p.y += p.x }
+print(xs[-1].y)
+""")
+            self.assertEqual(self.command("run").stdout, b"600\n")
+            self.assertEqual(self.command("run", "--no-cache").stdout, b"600\n")
+
+    def test_unsupported_annotations_and_ambiguous_bindings(self):
+        for source, message in [
+            ("soa xs=[1,2]", "requires a list of records"),
+            ('aos xs="x"', "requires a list of records"),
+            ("aosoa(3) xs=[Point(1,2)]", "power of two"),
+            ("aosoa(0) xs=[Point(1,2)]", "power of two"),
+            ("soa xs=[Point(1,2)]\naos xs=[Point(3,4)]", "requires a new binding"),
+            ("soa _=[Point(1,2)]", "requires one named"),
+            ("xs=[(1,2)]\nfor a,b,c in xs { print(a) }", "expected 2 loop variables"),
+            ("xs=[Point(1,2)]\nxs.sort()", "requires a total order"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(POINT + source, message)
+
+    def test_no_subclass_truncation(self):
+        prefix = "dataclass A { int x }\ndataclass B extends A { int y }\n"
+        for body in [
+            "list(A) xs=[B(1,2)]",
+            "xs=[A(1), B(1,2)]",
+            "xs=[B(1,2), A(1)]",
+            "xs=[A(1)]\nxs.append(B(2,3))",
+            "xs=[A(1)]\nxs[0]=B(1,2)",
+            "xs=[A(1)]\nxs[0], _ = B(1,2), 3",
+            "xs=[A(1)]\nfor a in xs { a, _ = B(1,2), 3 }",
+            "xs=[A(1)]\nfor a in xs { a=B(1,2) }",
+        ]:
+            with self.subTest(body=body):
+                self.reject(prefix + body, "dynamic view")
+
+    def test_immutable_and_borrowed_targets(self):
+        for source, message in [
+            ("let xs=[Point(1,2)]\nfor p in xs {p.x++}", "immutable"),
+            ("xs=[Point(1,2)]\nfor p in xs {xs.append(p)}", "borrowed"),
+            ("xs=[Point(1,2)]\nys=xs\nys[0].x++\nprint(xs)", "moved"),
+            ("xs=[Point(1,2)]\nfor p in xs {xs.clear()}", "borrowed"),
+            ("dataclass R { list(int) a }\nxs=[R([3,4])]\nfor x in xs[0].a {xs[0]=R([8])}", "borrowed"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(POINT + source, message)

@@ -1,0 +1,67 @@
+import Std
+
+namespace Quicksand
+
+theorem writeWindow (offset size : Nat) :
+    4 ≤ size ∧ offset ≤ size - 4 ↔ offset + 4 ≤ size := by
+  omega
+
+theorem displacementRange (origin target : Nat) :
+    (if target ≥ origin then target - origin ≤ 2147483647 else origin - target ≤ 2147483648) ↔
+      -2147483648 ≤ (target : Int) - origin ∧ (target : Int) - origin ≤ 2147483647 := by
+  split <;> omega
+
+def encode32 (delta : Int) : Int :=
+  if delta < 0 then delta + 4294967296 else delta
+
+def decode32 (bits : Int) : Int :=
+  if bits > 2147483647 then bits - 4294967296 else bits
+
+def littleEndian32 (bits : Int) : Int :=
+  bits % 256 + 256 * (bits / 256 % 256) + 65536 * (bits / 65536 % 256) +
+    16777216 * (bits / 16777216 % 256)
+
+theorem bytesRoundTrip (bits : Int) (lo : 0 ≤ bits) (hi : bits < 4294967296) :
+    littleEndian32 bits = bits := by
+  unfold littleEndian32
+  omega
+
+theorem relativeRoundTrip (origin target : Int)
+    (lo : -2147483648 ≤ target - origin) (hi : target - origin ≤ 2147483647) :
+    origin + decode32 (littleEndian32 (encode32 (target - origin))) = target := by
+  have range : 0 ≤ encode32 (target - origin) ∧ encode32 (target - origin) < 4294967296 := by
+    unfold encode32
+    split <;> omega
+  rw [bytesRoundTrip _ range.1 range.2]
+  unfold decode32 encode32
+  split <;> split <;> omega
+
+theorem pageRoundUp (n : Nat) :
+    n ≤ (n + 4095) / 4096 * 4096 ∧ (n + 4095) / 4096 * 4096 < n + 4096 := by
+  omega
+
+theorem directAllocation (payload header : Nat) (hp : payload ≤ 268435456)
+    (hh : header = 8 ∨ header = 24) :
+    let bytes := payload + 8 + header
+    let capacity := (bytes + 4095) / 4096 * 4096
+    bytes ≤ capacity ∧ capacity < bytes + 4096 ∧ capacity ≤ 268439552 ∧ capacity % 4096 = 0 := by
+  dsimp
+  omega
+
+abbrev correction (a b r : Int) : Prop :=
+  r ≠ 0 ∧ ((a < 0 ∧ b > 0) ∨ (a ≥ 0 ∧ b < 0))
+
+theorem floordiv (a b q r : Int) (quotient : a = b * q + r)
+    (magnitude : (-b < r ∧ r < b) ∨ (b < r ∧ r < -b))
+    (sign : (a < 0 ∧ r ≤ 0) ∨ (a ≥ 0 ∧ r ≥ 0)) :
+    let result := if correction a b r then q - 1 else q
+    let rest := if correction a b r then r + b else r
+    a = b * result + rest ∧ ((0 ≤ rest ∧ rest < b) ∨ (b < rest ∧ rest ≤ 0)) := by
+  dsimp
+  unfold correction
+  split
+  · rw [Int.mul_sub, Int.mul_one]
+    omega
+  · omega
+
+end Quicksand

@@ -1,0 +1,940 @@
+#include "check.h"
+#include "links.h"
+#include "unit.h"
+#include "coverage_requirements.h"
+#include "trial_check.h"
+#include "context.h"
+#include "native_ops.h"
+#include "native_target.h"
+#include "query.h"
+#include "usage.h"
+#include <ctype.h>
+#include <string.h>
+
+int slots(Check *s, Token *t, int count) {
+    int slot = s->instance->slots;
+    if (count > MAX_SLOTS - slot) error(t, "function is too large, split it into smaller functions");
+    s->instance->slots += count;
+    return slot;
+}
+
+Instruction *emit(Check *s, Token *t, Opcode op, int dst, int a, int b, uint64_t imm) {
+    if (op == COPY && dst && a && imm >= 256 && s->instance->pointers)
+        copy_pointers(s, t, dst, a, (Type)imm);
+    if (s->receiver && !s->instance->function->member) {
+        Ref receiver = s->receiver->ref;
+        if ((op == MUTATE_BINDING || op == WRITE_BINDING) && dst >= receiver.slot &&
+            dst - receiver.slot < value_slots(receiver.type)) {
+            if (s->receiver->immutable) error(t, "cannot change immutable binding 'this'");
+            s->receiver->changed = true;
+        }
+        if (op == FINISH) {
+            observe_receiver(s, t);
+            if (s->guards && s->receiver->changed) check_escape(s, t, receiver.type, receiver.slot);
+        }
+    }
+    if (op == FINISH && s->guards) leave_context(s, t, false);
+    Instruction *i = allocate(sizeof(Instruction));
+    i->op = op;
+    i->profile = s->profile;
+    i->encoding = s->encoding;
+    i->token = t;
+    i->dst = dst;
+    i->a = a;
+    i->b = b;
+    i->imm = imm;
+    if (s->exclusive && op < KEEP_ALIVE && !row_operation(i)) observe_access(s, i);
+    if (s->encoding) check_encoding(s, i);
+    if (s->guards && (op == INVOKE || op == DB_WRITE || op == DB_BEGIN))
+        i->region_boundary = region_boundary(s);
+    Instance *f = s->instance;
+    if (s->program->has_tasks && op == INVOKE) task_call_site(f, task_owner(s), i);
+    if (f->last) f->last->next = i;
+    else f->first = i;
+    f->last = i;
+    if (s->program->querying) query_flow(s->program, f, i);
+    if (s->loans && dst < s->loans->view->ref.slot &&
+        (op == WRITE_BINDING || op == MUTATE_BINDING || op == MOVE_BINDING)) {
+        for (Loan *loan = s->loans; loan; loan = loan->next) {
+            for (int j = 0; j < loan->owners->count; ++j) {
+                if (loan->owners->items[j].slot != dst) continue;
+                emit(s, t, MOVE_BINDING, loan->view->ref.slot, 0, 0, 0);
+                break;
+            }
+        }
+    }
+    return i;
+}
+
+void fallible(Check *s, Instruction *i, unsigned outcomes) {
+    if (outcomes & NONE) i->reasons |= ABSENT_MASK;
+    if ((outcomes & PANIC) && !(i->reasons & PANIC_MASK)) {
+        switch (i->op) {
+        case CONVERT: i->reasons |= 1u << P_CAST; break;
+        case VIEW: i->reasons |= (1u << P_STRIDE) | (1u << P_INDEX); break;
+        case SET: case GET: case CHECK_INDEX: case VIEW_AT: case PREFETCH: case POP: case INSERT: case REMOVE:
+        case ROW_SET: case ROW_GET: case ROW_INSERT: case ROW_REMOVE: case POINTER_VIEW:
+            i->reasons |= 1u << P_INDEX;
+            break;
+        case FAIL: i->reasons |= 1u << P_CUSTOM; break;
+        default: fatal("missing panic type for instruction");
+        }
+    }
+    if ((outcomes & ERROR) && !(i->reasons & ERROR_MASK)) {
+        switch (i->op) {
+        case FAIL: i->reasons |= 1u << E_CUSTOM; break;
+        case PRINT: case DISPLAY: i->reasons |= 1u << E_WRITE; break;
+        case VIEW: i->reasons |= 1u << E_ENCODING; break;
+        case STRING_OP: {
+            unsigned op = i->imm & 255;
+            if (op == VALIDATE) i->reasons |= 1u << E_ENCODING;
+            else {
+                if (op == SPLIT || op == REPLACE) i->reasons |= 1u << E_SEPARATOR;
+                if (op != STRIP && op != LSTRIP && op != RSTRIP) i->reasons |= 1u << E_MEMORY;
+            }
+            break;
+        }
+        default: i->reasons |= 1u << E_MEMORY; break;
+        }
+    }
+    if (i->op == FAIL) i->imm = (unsigned)__builtin_ctz(i->reasons);
+    if (s->program->contexts && (i->reasons & (1u << E_MEMORY)))
+        context_binding(s, ALLOC_SLOT);
+    i->target = s->handler;
+    i->handled = s->handled;
+    s->instance->reason_mask |= i->reasons & ~i->handled;
+}
+
+Label *label(void) {
+    return allocate(sizeof(Label));
+}
+
+void bind_label(Check *s, Label *l) {
+    emit(s, s->instance->function->name, LABEL, 0, 0, 0, 0)->target = l;
+}
+
+void jump(Check *s, Token *t, Opcode op, int value, Label *target) {
+    emit(s, t, op, 0, value, 0, 0)->target = target;
+}
+
+bool constant_name(Token *name) {
+    bool upper = false;
+    for (const char *p = name->text; *p; ++p) {
+        if (islower((unsigned char)*p)) return false;
+        if (isupper((unsigned char)*p)) upper = true;
+    }
+    return upper;
+}
+
+Variable *lookup(Check *s, Token *name, bool required) {
+    for (Variable *v = s->vars; v; v = v->next) {
+        if (is(name, v->name->text)) {
+            if (required) {
+                if (v->atomic) error(name, "use an atomic operation on '%s'", name->text);
+                if (v->fuel) error(name, "a work allowance can only be used with apply (budget = ...)");
+                v->used = true;
+                if (v->payload) emit(s, name, READ_BINDING, 0, v->payload, 0, PAYLOAD_USE);
+                if (s->program->querying) query_local(s->instance, name, v->name, v->ref.type, v->ref.shape);
+                if (v == s->receiver) observe_receiver(s, name);
+                else if (v->owner && v->owner == s->receiver) read_field(s, name, v->ref);
+                else {
+                    int root = v->owner ? v->owner->ref.slot : v->ref.slot;
+                    if (v->collection) root = v->path ? v->path->base : v->collection;
+                    Instruction *read = emit(s, name, READ_BINDING, 0, root, 0, 0);
+                    if (v->parameter && !v->output && !v->collection && root <= s->instance->arguments &&
+                        named_result(s->instance->function))
+                        read->imm = ((uint64_t)root << 32) | value_slots(v->ref.type);
+                }
+            }
+            return v;
+        }
+    }
+    if (required && s->module->atomics && global_atomic(s->module, name))
+        error(name, "use an atomic operation on '%s'", name->text);
+    if (required) error(name, "undefined name '%s' in this scope", name->text);
+    return NULL;
+}
+
+static Variable *bind_variable(Check *s, Token *name, Ref v, bool immutable, Token *pin) {
+    if (s->module->atomics && global_atomic(s->module, name))
+        error(name, "cannot shadow atomic '%s'", name->text);
+    Variable *previous = lookup(s, name, false);
+    if (previous && (!pin || !previous->released)) error(name, "cannot shadow '%s'", name->text);
+    if (name->text[name->length - 1] == '_' || strstr(name->text, "___") || dimension_index(s->bindings, name) >= 0 ||
+        is(name, "err") || is(name, "panic") || type_name(name->text) || find_record(s->module, name) ||
+        (s->module->type_rules && find_type_rule(s->module, name)))
+        error(name, "reserved binding name '%s'", name->text);
+    Variable *var = allocate(sizeof(Variable));
+    var->name = name;
+    var->ref = v;
+    var->immutable = immutable || constant_name(name);
+    if (!s->mutable_records && !var->immutable && record(v.type)) s->mutable_records = true;
+    if (!var->immutable) var->ref.known = false;
+    var->next = s->vars;
+    s->vars = var;
+    if (pin) bind_pin(s, var, pin);
+    return var;
+}
+
+Variable *declare_argument(Check *s, Token *name, Ref value) {
+    return bind_variable(s, name, value, true, NULL);
+}
+
+Variable *declare_local(Check *s, Token *name, Ref v, bool immutable, Token *pin) {
+    Variable *var = bind_variable(s, name, v, immutable, pin);
+    if (s->program->querying) query_local(s->instance, name, name, v.type, v.shape);
+    return var;
+}
+
+Variable *declare(Check *s, Token *name, Ref v, bool immutable) {
+    return declare_local(s, name, v, immutable, NULL);
+}
+
+void writable(Check *s, Variable *v, Token *t, bool resize) {
+    if (v->payload) emit(s, t, READ_BINDING, 0, v->payload, 0, PAYLOAD_USE);
+    if (v->owner) writable(s, v->owner, t, true);
+    if (v->immutable && (resize || !string(v->ref.type) || v->ref.access == TEXT_READ))
+        error(t, "cannot change immutable binding '%s'", v->name->text);
+    if (record(v->ref.type) && record(v->ref.type)->capability)
+        error(t, "a scoped capability cannot be replaced");
+    if (s->guards) check_region_write(s, t, v->collection ? v->collection_type : v->ref.type,
+                                      v->path ? v->path->base : v->collection ? v->collection : v->ref.slot);
+    if (resize && v->borrowed) error(t, "cannot resize or replace '%s' while borrowed for iteration", v->name->text);
+    v->changed = true;
+    if (s->program->querying && is(t, v->name->text))
+        query_local(s->instance, t, v->name, v->ref.type, v->ref.shape);
+}
+
+void leave(Check *s, Variable *outer) {
+    while (s->vars != outer) {
+        Variable *v = s->vars;
+        if (!v->parameter && (!v->used || (v->explicit_mut && !v->changed)))
+            local_notice(s->usage, v->name, v->used);
+        if (v->pin) release_pin(s, v, v->name, false);
+        v->expired = true;
+        if (!v->payload) emit(s, v->name, END_BINDING, v->ref.slot, 0, 0, 0);
+        if (s->loans && s->loans->view == v) s->loans = s->loans->next;
+        s->vars = v->next;
+    }
+}
+
+static void check_expression(Check *s, Node *n) {
+    if (s->comptime_budget) comptime_step(s, n);
+    if (s->proving && !s->proof_remaining--)
+        error(n->token, "proof budget exhausted, unresolved proof-only clause");
+    if (pure_clause(s)) {
+        if (n->kind == CALL && !is(n->a->token, "floordiv") && !is(n->a->token, "old") &&
+            !math_member(n->a->token))
+            error(n->token, "contract requires a pure expression");
+        if (n->kind == METHOD && !is(n->name, "len") && !is(n->name, "count") &&
+            !is(n->name, "startswith") && !is(n->name, "endswith") && !math_member(n->name))
+            error(n->name, "contract requires a pure method");
+        if (n->kind == ARRAY || n->kind == TABLE_LITERAL || n->kind == COMPREHENSION || n->kind == INTERPOLATE ||
+            n->kind == MATCH || n->kind == COALESCE || is(n->token, "none"))
+            error(n->token, "contract requires a pure predicate");
+    }
+    if (s->program->analysis_depth >= MAX_DEPTH * 4)
+        error(n->token, "combined call and expression nesting too deep");
+    if (s->depth >= MAX_DEPTH * 2) error(n->token, "expression nesting too deep");
+}
+
+static Ref infer(Check *s, Node *n, Type expected, Type adjacent);
+
+typedef struct JoinArm {
+    Instruction *store;
+    Node *literal;
+    Ref value;
+    struct JoinArm *next;
+} JoinArm;
+
+static void merge_value(Instruction *i, Type result) {
+    if (pointer_type(result)) {
+        i->imm = result;
+        return;
+    }
+    if (unqualified(i->imm) == unqualified(result) || string(result)) return;
+    if (record(result)) {
+        if (!record(result)->count) {
+            i->op = CONSTANT;
+            i->a = 0;
+            i->imm = 0;
+        } else i->imm = result;
+        return;
+    }
+    i->op = CONVERT;
+    i->imm |= result << 8;
+}
+
+void join_arm(Check *s, Join *join, Token *t, Node *n) {
+    JoinArm *arm = allocate(sizeof(JoinArm));
+    if (!join->expected && literal(n) && !is(n->token, "none")) {
+        check_expression(s, n);
+        arm->literal = n;
+        arm->store = emit(s, n->token, CONSTANT, 0, 0, 0, 0);
+    } else {
+        Ref value = expression(s, n, join->expected);
+        arm->value = value;
+        join->type = common(join->type, value.type, t);
+        if (value.type == NEVER || value.type == VOID) return;
+        move_resource(s, t, value);
+        arm->store = emit(s, t, COPY, 0, value.slot, 0, value.type);
+    }
+    if (join->last) join->last->next = arm;
+    else join->first = arm;
+    join->last = arm;
+}
+
+Ref join_result(Check *s, Join *join, Token *t, Type taint) {
+    Type type = join->type;
+    for (JoinArm *arm = join->first; arm; arm = arm->next) {
+        if (!arm->literal) continue;
+        Literal value = parse_literal(arm->literal, UNKNOWN, join->type);
+        type = common(type, value.type, arm->literal->token);
+        arm->value.type = value.type;
+        arm->store->imm = value.bits;
+        if (string(value.type)) {
+            arm->store->op = wide_string(value.type) ? TEXT16 : TEXT;
+            arm->store->text = encoded_literal(s, arm->literal->token, value.type, &arm->store->imm);
+        }
+    }
+    if (type != NEVER && type != VOID) type |= taint;
+    if (join->condition && !integer(type) && !floating(type) && unqualified(type) != BOOL)
+        error(t, "isel(cmov) requires two scalar numeric or boolean arms");
+    int dst = slots(s, t, value_slots(type));
+    Ref result = reference(dst, type);
+    for (JoinArm *arm = join->first; arm; arm = arm->next) {
+        if (pointer_type(type)) join_pointer(t, &result, arm->value);
+        else if (borrowed_record(type)) join_borrowed(s, t, result, arm->value);
+        Instruction *store = arm->store;
+        store->dst = join->condition ? slots(s, t, 1) : dst;
+        if (!arm->literal) merge_value(store, type);
+        else {
+            if (unqualified(type) != arm->value.type && !string(type) &&
+                convert_bits(arm->value.type, type, store->imm, &store->imm) != VALID)
+                error(arm->literal->token, "literal does not fit %s", type_string(type));
+            if (s->program->querying)
+                query_expression(s->program, s->instance, arm->literal, arm->value.type, store->dst);
+        }
+        if (join->selected == arm && (arm->literal || arm->value.known)) {
+            result.known = true;
+            if (string(type)) result.text = arm->literal ? store : arm->value.text;
+            else if (arm->literal) result.bits = store->imm;
+            else if (store->op == CONVERT) {
+                if (convert_bits(arm->value.type, type, arm->value.bits, &result.bits) != VALID)
+                    constant_failure(s, t, P_CAST);
+            } else result.bits = arm->value.bits;
+        }
+    }
+    if (join->condition) {
+        JoinArm *a = join->first, *b = join->last;
+        if (result.known && (a->literal || a->value.known) && (b->literal || b->value.known))
+            emit(s, t, CONSTANT, dst, 0, 0, result.bits);
+        else {
+            Instruction *op = emit(s, t, INTRINSIC, dst, join->condition, a->store->dst,
+                                   type | (SELECT_VALUE << 8));
+            op->c = b->store->dst;
+        }
+    }
+    return result;
+}
+
+static Ref conditional_move(Check *s, Node *n, Type expected);
+
+static bool scalar_arm(Check *s, Node *n) {
+    if (literal(n)) return n->token->kind != STRING && !is(n->token, "none");
+    if (n->kind != IDENT) return false;
+    Variable *v = lookup(s, n->token, false);
+    if (!v || v->owner || v->collection) return false;
+    Type type = v->ref.type;
+    return integer(type) || floating(type) || unqualified(type) == BOOL;
+}
+
+static Ref choice(Check *s, Node *n, Type expected) {
+    if (n->kind == COALESCE && n->a->kind == FIELD && n->a->a->kind == IDENT) {
+        Token *name = n->a->a->token;
+        Variable *base = lookup(s, name, false);
+        if (base && base->keywords) {
+            if (lookup_field(record(base->ref.type), n->a->name) >= 0) return value(s, n->a, expected);
+            lookup(s, name, true);
+            Node *other = n->b;
+            if (other->kind != RETURN && other->kind != BREAK && other->kind != CONTINUE)
+                return value(s, other, expected);
+            statement(s, other);
+            return reference(0, NEVER);
+        }
+    }
+    if ((s->rules & PREFER_CMOV) && n->kind == CONDITIONAL && scalar_arm(s, n->a) && scalar_arm(s, n->c))
+        return conditional_move(s, n, expected);
+    Token *t = n->token;
+    Label *alternate = label(), *done = label();
+    Join join = {.type = NEVER, .expected = expected};
+    Type taint = 0;
+    bool select_other = false;
+    LinkGuard *outer = s->link_guards;
+    Node *other;
+    if (n->kind == COALESCE) {
+        Label *handler = s->handler;
+        unsigned handled = s->handled;
+        s->handler = alternate;
+        s->handled |= ABSENT_MASK;
+        join_arm(s, &join, t, n->a);
+        jump(s, t, JUMP, 0, done);
+        bind_label(s, alternate);
+        s->handler = handler;
+        s->handled = handled;
+        Label *fallback = label();
+        jump(s, t, IF_TAG, NONE, fallback);
+        jump(s, t, PROPAGATE, 0, handler);
+        bind_label(s, fallback);
+        emit(s, t, CATCH, 0, 0, 0, 0);
+        other = n->b;
+    } else {
+        Ref condition = branch_condition(s, t, IF_FALSE, n->b, alternate, 0);
+        taint = condition.type & TAINT;
+        link_refinement(s, n->b, true);
+        join_arm(s, &join, t, n->a);
+        s->link_guards = outer;
+        if (condition.known && condition.bits) join.selected = join.last;
+        select_other = condition.known && !condition.bits;
+        jump(s, t, JUMP, 0, done);
+        bind_label(s, alternate);
+        other = n->c;
+        link_refinement(s, n->b, false);
+    }
+    if (other->kind == RETURN || other->kind == BREAK || other->kind == CONTINUE)
+        statement(s, other);
+    else {
+        JoinArm *before = join.last;
+        join_arm(s, &join, t, other);
+        if (select_other && join.last != before) join.selected = join.last;
+    }
+    s->link_guards = outer;
+    bind_label(s, done);
+    return join_result(s, &join, t, taint);
+}
+
+static void branch_value(Instruction *branch, Ref condition) {
+    if (!condition.known) return;
+    bool jump_taken = (branch->op == IF_TRUE) == (condition.bits != 0);
+    branch->direction = jump_taken ? ONLY_JUMP : ONLY_NEXT;
+}
+
+static Ref binary(Check *s, Node *n, Type expected) {
+    Token *t = n->token;
+    if (is(t, "+") && (s->chain || (n->a->kind == BINARY && is(n->a->token, "+"))))
+        return text_addition(s, n, expected);
+    if (is(t, "&&") || is(t, "||")) {
+        Label *done = label();
+        Ref a = predicate(s, n->a);
+        int dst = slots(s, t, 1);
+        emit(s, t, COPY, dst, a.slot, 0, BOOL);
+        jump(s, t, is(t, "&&") ? IF_FALSE : IF_TRUE, dst, done);
+        branch_value(s->instance->last, a);
+        LinkGuard *outer = s->link_guards;
+        link_refinement(s, n->a, is(t, "&&"));
+        Ref b = predicate(s, n->b);
+        s->link_guards = outer;
+        emit(s, t, COPY, dst, b.slot, 0, BOOL);
+        bind_label(s, done);
+        bool known = a.known && (b.known || (a.bits != 0) == is(t, "||"));
+        bool result = is(t, "&&") ? a.bits && b.bits : a.bits || b.bits;
+        return (Ref){dst, BOOL | ((a.type | b.type) & TAINT), known, .bits = result};
+    }
+    return arithmetic(s, t, n->mode, n->a, n->b, expected);
+}
+
+static Ref require_value(Node *n, Ref ref) {
+    if (ref.type == VOID) error(n->token, "operation produces no value");
+    if (ref.type == NEVER) error(n->token, "outcome has no success value");
+    return ref;
+}
+
+static Ref operand(Check *s, Node *n, Type adjacent) {
+    Type expected = vector_type(adjacent) && literal(n) ? vector_scalar(adjacent) : UNKNOWN;
+    return require_value(n, infer(s, n, expected, adjacent));
+}
+
+Ref text_operand(Check *s, Node *n, Type expected) {
+    if (n->kind == LITERAL && n->token->kind == STRING) return value(s, n, expected);
+    return operand(s, n, n->kind == BINARY ? expected : UNKNOWN);
+}
+
+Ref arithmetic_operand(Check *s, Operator op, Node *n, Type peer, bool left, Type context) {
+    if (peer >= 256 && literal(n)) return operand(s, n, operation_hint(s, op, peer, left));
+    if (context) return text_operand(s, n, context);
+    return operand(s, n, peer);
+}
+
+static bool selected_factor(Token *form, Ref value) {
+    if (!value.known) return false;
+    if (is(form, "lea")) return lea_factor(value.bits);
+    return value.bits > 1 && !negative(value.type, value.bits) && !(value.bits & (value.bits - 1));
+}
+
+static Ref arithmetic_form(Check *s, Token *t, Operator op, Node *left, Node *right, Type expected, Token *form) {
+    Ref a, b;
+    Type context = string(expected) && (op == ADD || op == MUL) ? expected : UNKNOWN;
+    if (literal(left) && !literal(right)) {
+        b = context ? text_operand(s, right, context) : value(s, right, UNKNOWN);
+        a = arithmetic_operand(s, op, left, b.type, true, context);
+    } else {
+        a = context ? text_operand(s, left, context) : value(s, left, UNKNOWN);
+        if ((a.type & LIST) && !literal(right)) a = snapshot(s, t, a, false);
+        else if (record(a.type) || table_type(a.type)) a = preserve_operand(s, t, a, right);
+        b = arithmetic_operand(s, op, right, literal(left) ? UNKNOWN : a.type, false, context);
+    }
+    if (!form) return math_op(s, t, op, a, b);
+    if (!integer(a.type) || !integer(b.type))
+        error(form, "isel(%s) needs integer operands", form->text);
+    unsigned selection = LEA_ADD;
+    if (op == LEFT || op == RIGHT) {
+        if (!(profile_features(lowering_profile(s)) & CPU_HAS_BMI2))
+            error(form, "isel(bmi2) requires a BMI2 target or dispatch variant");
+        selection = BMI2_SHIFT;
+    }
+    if (op == MUL) {
+        if (!selected_factor(form, b)) {
+            if (!selected_factor(form, a)) {
+                if (is(form, "lea")) error(form, "isel(lea) needs a constant factor of 2, 3, 4, 5, 8 or 9");
+                error(form, "isel(shift) needs a constant power of two greater than one");
+            }
+            Ref tmp = a;
+            a = b;
+            b = tmp;
+        }
+        selection = is(form, "lea") ? (unsigned)b.bits : SHIFT_FORM + (unsigned)__builtin_ctzll(b.bits);
+    }
+    Ref result = math_op(s, t, op, a, b);
+    if (!valid_form(selection, op, result.type))
+        error(form, "isel(%s) is unavailable for %s", form->text, type_string(result.type));
+    if (!result.known) s->instance->last->form = (uint8_t)selection;
+    return result;
+}
+
+Ref arithmetic(Check *s, Token *t, Operator op, Node *left, Node *right, Type expected) {
+    return arithmetic_form(s, t, op, left, right, expected, NULL);
+}
+
+bool movable(Instruction *op) {
+    if (op->target || op->reasons) return false;
+    Type type = op->imm & 255;
+    bool scalar = integer(type) || floating(type) || unqualified(type) == BOOL;
+    switch (op->op) {
+    case CONSTANT: case READ_BINDING: case CONVERT: case LENGTH: return true;
+    case MATH: return scalar;
+    case COPY: return op->imm < 256 && scalar;
+    case COMPARE: return (op->imm >> 8) <= GE && scalar;
+    case INTRINSIC: return (op->imm >> 8) == SELECT_VALUE;
+    default: return false;
+    }
+}
+
+static Ref conditional_move(Check *s, Node *n, Type expected) {
+    Ref test = predicate(s, n->b);
+    Join join = {.type = NEVER, .expected = expected, .condition = test.slot};
+    Instruction *before = s->instance->last;
+    join_arm(s, &join, n->token, n->a);
+    join_arm(s, &join, n->token, n->c);
+    for (Instruction *op = before ? before->next : s->instance->first; op; op = op->next)
+        if (!movable(op)) error(op->token, "isel(cmov) needs arms without effects, branches or possible failures");
+    if (test.known) join.selected = test.bits ? join.first : join.last;
+    return join_result(s, &join, n->token, test.type & TAINT);
+}
+
+static Ref selected_form(Check *s, Node *n, Type expected) {
+    Token *form = n->name;
+    Node *body = n->a;
+    check_expression(s, body);
+    Ref result;
+    if (is(form, "cmov")) {
+        if (body->kind != CONDITIONAL) error(form, "isel(cmov) needs a conditional expression");
+        result = conditional_move(s, body, expected);
+    } else {
+        bool shift = is(body->token, "<<") || is(body->token, ">>");
+        bool matches = is(form, "bmi2") ? shift : is(body->token, "*") || (is(form, "lea") && is(body->token, "+"));
+        if (body->kind != BINARY || !matches)
+            error(form, "isel(%s) is unavailable for this expression", form->text);
+        result = arithmetic_form(s, body->token, body->mode, body->a, body->b, expected, form);
+    }
+    if (s->program->querying) query_expression(s->program, s->instance, body, result.type, result.slot);
+    return result;
+}
+
+static Ref chain(Check *s, Node *n, Label *target, Opcode branch, int preference) {
+    if (s->coverage_member) {
+        Ref observed = coverage_comparison(s, n);
+        if (observed.type) {
+            if (target) jump_predicate(s, n->b->token, branch, n, observed, target, preference);
+            return observed;
+        }
+    }
+    Label *done = target && branch == IF_FALSE ? target : n->b->next ? label() : NULL;
+    int dst = done && !target ? slots(s, n->token, 1) : 0;
+    Ref a, right = {0};
+    if (literal(n->a) && (!literal(n->b->a) || n->b->mode == CONTAINS)) {
+        right = value(s, n->b->a, UNKNOWN);
+        Type type = right.type;
+        if (n->b->mode == CONTAINS && table_type(type)) type = table_key(type);
+        else if (n->b->mode == CONTAINS && sequence(type) &&
+            !(string(type) && n->a->token->kind == STRING)) type = element(type);
+        if (type >= 256 && !pointer_type(type)) type = operation_hint(s, n->b->mode, type, true);
+        a = operand(s, n->a, type);
+    } else a = value(s, n->a, UNKNOWN);
+    bool known = true, truth = true;
+    Type qualifier = 0;
+    Node *previous = n->a;
+    for (Node *part = n->b; part; part = part->next) {
+        Type hint = part->mode == CONTAINS ? UNKNOWN : a.type;
+        if (hint >= 256 && !pointer_type(hint) && literal(part->a)) hint = operation_hint(s, part->mode, hint, false);
+        if (!right.type || part != n->b) a = preserve_operand(s, part->token, a, part->a);
+        Ref b = part == n->b && right.type ? right : operand(s, part->a, hint);
+        if ((vector_type(a.type) || vector_type(b.type)) && a.type < 256 && b.type < 256) {
+            if (part != n->b || part->next) error(part->token, "vector comparisons cannot be chained");
+            return vector_binary(s, part->token, part->mode, a, b);
+        }
+        if (part != n->b && literal(previous) && !literal(part->a) && a.known &&
+            integer(a.type) && integer(b.type) &&
+            convert_bits(a.type, b.type & ~WRAP, a.bits, &a.bits) == VALID)
+            a.type = unqualified(b.type);
+        Ref result = compare(s, part->token, part->mode, a, b);
+        if (!done) return result;
+        if (result.type == NEVER) error(part->token, "comparison has no success value");
+        qualifier |= result.type & TAINT;
+        if (truth) {
+            known &= result.known;
+            truth &= result.bits != 0;
+        }
+        if (target) {
+            jump_predicate(s, part->token, part->next ? IF_FALSE : branch, n, result,
+                           part->next ? done : target, part->next ? 0 : preference);
+        } else {
+            emit(s, part->token, COPY, dst, result.slot, 0, BOOL);
+            if (part->next) {
+                jump(s, part->token, IF_FALSE, dst, done);
+                branch_value(s->instance->last, result);
+            }
+        }
+        a = b;
+        previous = part->a;
+    }
+    if (done != target) bind_label(s, done);
+    return (Ref){dst, BOOL | qualifier, known, .bits = truth};
+}
+
+static Ref lower(Check *s, Node *n, Type expected) {
+    Token *t = n->token;
+    switch (n->kind) {
+    case PROPERTY: return trial_default(s, n);
+    case ADDRESS_OF: return take_address(s, n);
+    case NEW_NODE: return allocate_node(s, n);
+    case DEREFERENCE: return dereference(s, n);
+    case IDENT: {
+        if (s->contract == P_POST && is(t, "result")) return s->result;
+        int dimension = dimension_index(s->bindings, t);
+        if (dimension >= 0) {
+            uint32_t units = s->bindings.args[dimension] & ~SIZE_ARGUMENT;
+            if (!units) error(t, "generic size is not yet bound");
+            return constant(s, t, I32, units);
+        }
+        Variable *v = lookup(s, t, true);
+        if (v->ref.merged && s->variant_source != n && record(v->ref.type) && record(v->ref.type)->tag_type)
+            error(t, "a merged union has no standalone storage, use copy or a separate variant");
+        if (record(list_leaf(v->ref.type)) && record(list_leaf(v->ref.type))->view_of)
+            error(t, "dynamic borrow cannot escape, call a method or forward to a dyn parameter");
+        if (v->collection) return iteration_item(s, t, v);
+        Ref result = v->ref;
+        if ((result.type & OPTIONAL_POINTER) && linked_pointer(result.type) && link_present(s, result))
+            result.type &= ~OPTIONAL_POINTER;
+        return result;
+    }
+    case UNARY: {
+        Ref a = value(s, n->a, UNKNOWN);
+        return math_op(s, t, n->mode, a, (Ref){0});
+    }
+    case BINARY: return binary(s, n, expected);
+    case CHAIN: {
+        if (s->comptime_budget) {
+            Ref condition = system_comparison(s, n);
+            if (condition.type) return condition;
+        }
+        return chain(s, n, NULL, IF_FALSE, 0);
+    }
+    case SPAWN: case AWAIT: return task_expression(s, n);
+    case CALL: return call(s, n, expected);
+    case SPREAD: error(t, "this operation does not accept spread arguments");
+    case METHOD: return method(s, n, expected);
+    case DESTRUCT: return destruct(s, n);
+    case MEASURE: return measure_value(s, n);
+    case COMPTIME: return comptime_value(s, n->a, expected);
+    case HOIST: return hoist_expression(s, n, expected);
+    case ISEL: return selected_form(s, n, expected);
+    case CPU_DISPATCH: return cpu_region(s, n, expected, NULL);
+    case FIELD: {
+        if (indirect_field(n)) return dereference(s, n);
+        Ref field = machine_field(s, n);
+        if (field.type) return field;
+        field = read_member(s, n);
+        Instruction *read = s->instance->last;
+        if (field.slot && field.slot <= s->instance->arguments && read && read->op == READ_BINDING &&
+            named_result(s->instance->function))
+            read->imm = ((uint64_t)field.slot << 32) | value_slots(field.type);
+        return field;
+    }
+    case TUPLE: {
+        Record *r = record(expected);
+        return aggregate(s, n, r && r->tuple ? r : NULL);
+    }
+    case CONDITIONAL: case COALESCE: return choice(s, n, expected);
+    case CAST: return convert(s, t, value(s, n->a, UNKNOWN), concrete_type(s, t, n->type), true);
+    case TABLE_LITERAL: return table_literal(s, n, expected);
+    case INDEX: case SLICE: case ARRAY: return collection(s, n, expected);
+    case COMPREHENSION: case QUANTIFIER: return each(s, n, expected);
+    case INTERPOLATE: return interpolate(s, n);
+    case MATCH: return match(s, n, expected, NULL);
+    case RANGE: unsupported(t, "range outside iteration");
+    default: error(t, "expected a value expression");
+    }
+}
+
+static Ref read_literal(Check *s, Node *n, Type expected, Type adjacent) {
+    Literal value = parse_literal(n, expected, adjacent);
+    Token *t = n->kind == UNARY ? n->a->token : n->token;
+    if (value.type == NEVER) {
+        Type type = expected ? expected : adjacent;
+        if (linked_pointer(type)) {
+            if (expected && !(expected & OPTIONAL_POINTER))
+                error(t, "none requires a nullable node pointer");
+            return empty_link(s, t, type);
+        }
+        fallible(s, emit(s, t, FAIL, 0, 0, 0, NONE), NONE);
+        return reference(0, NEVER);
+    }
+    if (string(value.type)) {
+        char *encoded = encoded_literal(s, t, value.type, &value.bits);
+        return text_value(s, t, value.type, encoded, value.bits);
+    }
+    Ref ref = constant(s, t, value.type, value.bits);
+    ref.zero_literal = n->kind == LITERAL && !n->name && t->kind == NUMBER && !value.bits;
+    ref.unit_literal = !expected && quantity(value.type);
+    return ref;
+}
+
+static Ref infer(Check *s, Node *n, Type expected, Type adjacent) {
+    check_expression(s, n);
+    bool outer = !s->receivers.expression;
+    if (outer) s->receivers = (ReceiverRange){.expression = n};
+    ++s->program->analysis_depth;
+    ++s->depth;
+    Type context = !expected && string(adjacent) && n->kind == BINARY &&
+                   (n->mode == ADD || n->mode == MUL) ? adjacent : expected;
+    Ref ref = literal(n) ? read_literal(s, n, expected, adjacent) : lower(s, n, context);
+    --s->depth;
+    --s->program->analysis_depth;
+    if (n->kind == TUPLE && open_type(expected)) expected = UNKNOWN;
+    if (n->kind != LITERAL) ref.zero_literal = false;
+    if (n->kind != LITERAL && n->kind != UNARY && n->kind != BINARY) ref.unit_literal = false;
+    ref = convert(s, n->token, ref, expected, false);
+    if (pointer_type(ref.type)) {
+        ref = pointer_value(s, ref);
+        check_pointer(s, n->token, ref);
+    } else if (borrowed_record(ref.type)) check_borrowed(s, n->token, ref);
+    if (!outer && (n->kind == FIELD || (n->kind == IDENT && (s->receiver || s->instance->function->addresses))) &&
+        (integer(ref.type) || floating(ref.type) || string(ref.type) ||
+         unqualified(ref.type) == BOOL || vector_type(ref.type)))
+        ref = preserve_operand(s, n->token, ref, NULL);
+    if (outer) s->receivers.expression = NULL;
+    if (s->program->querying && n->kind != PROPERTY)
+        query_expression(s->program, s->instance, n, ref.type, ref.slot);
+    if (n->kind != IDENT && n->kind != CAST) acquire_resource(s, n->token, ref, false);
+    return ref;
+}
+
+Ref expression(Check *s, Node *n, Type expected) {
+    return infer(s, n, expected, UNKNOWN);
+}
+
+Ref value(Check *s, Node *n, Type expected) {
+    return require_value(n, expression(s, n, expected));
+}
+
+Ref predicate(Check *s, Node *n) {
+    Ref ref = value(s, n, UNKNOWN);
+    if (unqualified(ref.type) != BOOL) error(n->token, "condition requires bool");
+    return ref;
+}
+
+void jump_predicate(Check *s, Token *t, Opcode op, Node *n, Ref cond, Label *target, int preference) {
+    Instruction *test = s->instance->last;
+    unsigned hint = preference > 0 ? 1 : preference < 0 ? 2 : 0;
+    if (n->kind == CHAIN && test && test->op == COMPARE && test->dst == cond.slot) {
+        Type type = test->imm & 255;
+        unsigned relation = (test->imm >> 8) & 255;
+        if ((integer(type) || unqualified(type) == BOOL) && relation >= EQ && relation <= GE) {
+            static const unsigned char inverse[] = {NE, EQ, GE, GT, LE, LT};
+            if (op == IF_FALSE) relation = inverse[relation - EQ];
+            test->op = IF_COMPARE;
+            test->dst = 0;
+            test->imm = type | (relation << 8) | (hint << 16);
+            test->target = target;
+            return;
+        }
+    }
+    jump(s, t, op, cond.slot, target);
+    branch_value(s->instance->last, cond);
+    s->instance->last->imm = hint;
+}
+
+bool compound_condition(Node *n) {
+    return (n->kind == BINARY && (is(n->token, "&&") || is(n->token, "||"))) ||
+           (n->kind == CHAIN && n->b->next);
+}
+
+Ref branch_condition(Check *s, Token *site, Opcode op, Node *n, Label *target, int preference) {
+    Ref lifted;
+    if (s->loop && s->loop->motion && switched_condition(s, n, &lifted)) {
+        jump(s, site, op, lifted.slot, target);
+        branch_value(s->instance->last, lifted);
+        s->instance->last->imm = preference > 0 ? 1 : preference < 0 ? 2 : 0;
+        s->instance->last->fixed_condition = true;
+        return lifted;
+    }
+    if (!compound_condition(n)) {
+        Ref test = predicate(s, n);
+        jump_predicate(s, site, op, n, test, target, preference);
+        return test;
+    }
+    check_expression(s, n);
+    ++s->program->analysis_depth;
+    ++s->depth;
+    Ref result;
+    if (n->kind == CHAIN) result = chain(s, n, target, op, preference);
+    else {
+        bool either = is(n->token, "||");
+        Opcode first = either ? IF_TRUE : IF_FALSE;
+        Label *skip = first == op ? target : label();
+        Ref a = branch_condition(s, n->token, first, n->a, skip, 0);
+        LinkGuard *outer = s->link_guards;
+        link_refinement(s, n->a, !either);
+        Ref b = branch_condition(s, site, op, n->b, target, preference);
+        s->link_guards = outer;
+        if (skip != target) bind_label(s, skip);
+        bool known = a.known && (b.known || (a.bits != 0) == either);
+        bool truth = either ? a.bits || b.bits : a.bits && b.bits;
+        result = (Ref){0, BOOL | ((a.type | b.type) & TAINT), known, .bits = truth};
+    }
+    --s->depth;
+    --s->program->analysis_depth;
+    if (s->program->querying) query_expression(s->program, s->instance, n, result.type, 0);
+    return result;
+}
+
+Ref match(Check *s, Node *n, Type expected, bool *exits) {
+    if (n->type) return match_value(s, n, expected, exits);
+    Label *outer = s->handler, *done = label();
+    unsigned handled = s->handled;
+    s->handler = label();
+    unsigned covered = 0;
+    bool wildcard = false;
+    Label *arms[R_COUNT + 8] = {0};
+    for (Node *arm = n->b; arm; arm = arm->next) {
+        if (arm->mode == OTHERWISE) wildcard = true;
+        covered |= arm->type ? 1u << arm->type : family_mask(arm->mode);
+        int key = arm->type ? 8 + (int)arm->type : arm->mode;
+        arms[key] = label();
+    }
+    s->handled |= covered | (wildcard ? ERROR_MASK : 0);
+    Instruction *previous = s->instance->last;
+    ReceiverWrite *start = s->writes;
+    Ref subject = expression(s, n->a, UNKNOWN);
+    ReceiverWrite *writes = s->writes;
+    if (!(handled & PANIC_MASK & ~covered)) s->writes = start;
+    Label *dispatch = s->handler;
+    if (wildcard) {
+        for (Instruction *op = previous ? previous->next : s->instance->first; op; op = op->next) {
+            if (op->target == dispatch) op->required = (PANIC_MASK | ABSENT_MASK) & ~covered;
+        }
+    }
+    s->handler = outer;
+    s->handled = handled;
+    Variable *target = NULL;
+    if (n->name) {
+        target = lookup(s, n->name, false);
+        if (!target) error(n->name, "undefined assignment target '%s'", n->name->text);
+        writable(s, target, n->name, true);
+        Ref success = convert(s, n->name, subject, target->ref.type, false);
+        if (success.type != NEVER) {
+            if (success.type >= 256) protect_results(s, previous, success, target->ref);
+            store_value(s, target, n->name, target->row_layout ? NULL : n->a, success);
+            if (instrument_match(s)) observe_success(s, n, target->ref);
+            Label *accepted = arms[OK] ? arms[OK] : wildcard ? arms[OTHERWISE] : done;
+            jump(s, n->token, JUMP, 0, accepted);
+        }
+    } else if (instrument_match(s)) observe_success(s, n, subject);
+    bool separate = target || writes != start;
+    if (!target && separate && subject.type != NEVER) {
+        Label *accepted = arms[OK] ? arms[OK] : wildcard ? arms[OTHERWISE] : done;
+        jump(s, n->token, JUMP, 0, accepted);
+    }
+    bind_label(s, dispatch);
+    int hottest = 0;
+    for (Node *arm = n->b; arm; arm = arm->next) {
+        if (arm->preference > hottest) hottest = arm->preference;
+        int key = arm->type ? 8 + (int)arm->type : arm->mode;
+        if (arm->mode == OTHERWISE) {
+            if (!separate) jump(s, arm->token, IF_TAG, OK, arms[key]);
+            jump(s, arm->token, IF_TAG, ERROR, arms[key]);
+        } else if (arm->type) jump(s, arm->token, IF_REASON, arm->type, arms[key]);
+        else if (!separate || arm->mode != OK) jump(s, arm->token, IF_TAG, arm->mode, arms[key]);
+    }
+    if (!arms[OK] && !wildcard) {
+        if (!n->mode && subject.type != NEVER) error(n->token, "match expression needs an ok arm");
+        if (!separate) jump(s, n->token, IF_TAG, OK, done);
+    }
+    jump(s, n->token, PROPAGATE, 0, outer);
+    Join join = {.type = NEVER, .expected = expected};
+    bool all_exit = wildcard || arms[OK] || subject.type == NEVER;
+    for (Node *arm = n->b; arm; arm = arm->next) {
+        int key = arm->type ? 8 + (int)arm->type : arm->mode;
+        arms[key]->detached = arm->preference < hottest;
+        bind_label(s, arms[key]);
+        if (arms[key]->detached) s->instance->last->token = arm->token;
+        if (instrument_match(s)) emit(s, arm->token, COV_MATCH, 0, 0, 0, MATCH_ARM_SITE);
+        Variable *scope = s->vars;
+        Ref payload = subject;
+        if (arm->mode) {
+            if (arm->mode == PANIC) {
+                if (target)
+                    emit(s, arm->token, MOVE_BINDING, target->collection ? target->collection : target->ref.slot, 0, 0, 1);
+                for (ReceiverWrite *write = writes; write != start; write = write->next)
+                    emit(s, arm->token, MOVE_BINDING, write->slot, 0, 0, 1);
+            }
+            int slot = slots(s, arm->token, 1);
+            emit(s, arm->token, CATCH, slot, 0, 0, 0);
+            payload = reference(slot, STR);
+        }
+        if (arm->b) unpack(s, arm->b, payload, 1);
+        if (arm->name && !is(arm->name, "_")) {
+            if (payload.type == NEVER || payload.type == VOID) error(arm->name, "no payload to bind");
+            move_resource(s, arm->name, payload);
+            int slot = slots(s, arm->name, value_slots(payload.type));
+            emit(s, arm->name, COPY, slot, payload.slot, 0, payload.type);
+            Ref binding = reference(slot, payload.type);
+            if (pointer_type(payload.type)) binding.pointer = payload.pointer;
+            declare(s, arm->name, binding, true);
+            acquire_resource(s, arm->name, reference(slot, payload.type), false);
+        }
+        if (n->mode) {
+            if (!statement(s, arm->a)) all_exit = false;
+        } else join_arm(s, &join, arm->token, arm->a);
+        leave(s, scope);
+        jump(s, arm->token, JUMP, 0, done);
+        if (arms[key]->detached) {
+            Label *resume = label();
+            resume->resume = true;
+            bind_label(s, resume);
+        }
+    }
+    bind_label(s, done);
+    if (exits) *exits = all_exit;
+    return n->mode ? reference(0, NEVER) : join_result(s, &join, n->token, 0);
+}

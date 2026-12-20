@@ -1,0 +1,1064 @@
+#include "check.h"
+#include "links.h"
+#include "arguments.h"
+#include "query.h"
+#include "trial_check.h"
+#include "sim_actions.h"
+#include "quantity.h"
+#include "context.h"
+#include "context_db.h"
+#include "usage.h"
+#include <string.h>
+
+static Type aggregate_context(Check *s, Function *f, Node *arg, int first, int at, int position) {
+    Type variable = f->scheme->parameters[at].variable;
+    unsigned id = variable_index(variable);
+    for (Node *other = arg->next; other; other = other->next, ++position) {
+        Node *expr = other->a;
+        if (expr->kind == SPREAD) break;
+        if (expr->kind != IDENT && expr->kind != CAST) continue;
+        int j = parameter_index(f, other->name, other->token, first, position);
+        if (f->params[j].rest) continue;
+        Type peer = f->scheme->parameters[j].variable;
+        if (!peer || variable_index(peer) != id) continue;
+        Type type;
+        if (expr->kind == CAST) type = concrete_type(s, expr->token, expr->type);
+        else {
+            Variable *v = lookup(s, expr->token, false);
+            if (!v) continue;
+            type = v->ref.type;
+        }
+        if (list_depth(peer) > list_depth(type)) continue;
+        Type hints[MAX_ARGS] = {0};
+        hints[id] = match_parameter(peer, type);
+        return argument_context(f, at, hints, arg->a);
+    }
+    return UNKNOWN;
+}
+
+typedef struct BorrowedArgument {
+    Receivers *owners;
+    Token *site;
+    struct BorrowedArgument *next;
+} BorrowedArgument;
+
+static void borrow(BorrowedArgument **head, Receivers *owners, Token *site) {
+    if (!owners) return;
+    BorrowedArgument *arg = allocate(sizeof(BorrowedArgument));
+    *arg = (BorrowedArgument){owners, site, *head};
+    *head = arg;
+}
+
+static void retain_receivers(Check *s, BorrowedArgument *head, bool after) {
+    for (BorrowedArgument *b = head; b; b = b->next) {
+        for (int j = 0; j < b->owners->count; ++j) {
+            Ref owner = b->owners->items[j];
+            if (after) emit(s, b->site, KEEP_ALIVE, 0, owner.slot, 0, owner.type);
+            else emit(s, b->site, READ_BINDING, 0, owner.slot, 0, 0);
+        }
+    }
+}
+
+static bool direct_receiver(Check *s, Node *n, Function *f) {
+    if (s->tuple_targets || f->contracts || f->member || f->rest || f->keywords || n->kind != METHOD)
+        return false;
+    int count = 1;
+    for (Node *arg = n->b; arg; arg = arg->next) {
+        if (arg->name || (arg->a->kind != IDENT && !literal(arg->a))) return false;
+        ++count;
+    }
+    return count == f->count;
+}
+
+Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first, Node *thread) {
+    Ref actual = receiver;
+    Instruction *address = s->instance->last;
+    Function *original = f;
+    if (s->context) f = context_function(s, f);
+    if (trial_generator(f)) {
+        Function *caller = s->instance->function;
+        if (thread || (!caller->test && !trial_generator(caller)))
+            error(n->token, "property generator '%s' requires a test or generator", f->name->text);
+        if (s->handler || s->handled) error(n->token, "generator choices cannot be intercepted by a handler");
+        if (caller->test && (!caller->trial || !caller->trial->draws))
+            error(n->token, "draw a property before using a generator");
+    }
+    Type *types = allocate(sizeof(Type) * (size_t)f->count);
+    Ref *args = allocate(sizeof(Ref) * (size_t)f->count);
+    bool named_outputs = named_result(f) != NULL;
+    bool pointers = s->instance->function->addresses || s->instance->pointers;
+    bool track = named_outputs || pointers || (receiver.type && !f->member && f->count > 1);
+    uint16_t *origins = f->count && track ? allocate((size_t)f->count * sizeof(uint16_t)) : NULL;
+    BorrowedArgument *borrowed = NULL;
+    Type *bindings = f->scheme && f->scheme->count ? allocate(f->scheme->count * sizeof(Type)) : NULL;
+    bool constructing = is_constructor(f) && generic_record(f->receiver);
+    if (constructing && n->type) {
+        Record *target = record(n->type);
+        if (!target || record_model(target) != f->receiver || target->application->open)
+            error(n->token, "invalid constructor type");
+        memcpy(bindings, target->application->arguments, f->scheme->count * sizeof(Type));
+    }
+    Node **pending = NULL;
+    Record *view = record(receiver.type);
+    int pos = 0;
+    if (receiver.type) {
+        if (s->instance->scalar_locals) check_scalar_argument(s, n->token, receiver, true);
+        if (generic_record(f->receiver))
+            check_argument(s, f, 0, receiver.type, bindings, n->token);
+        else if (!view->view_of)
+            receiver = convert(s, n->token, receiver, f->receiver->type | (receiver.type & TAINT), false);
+        else if (s->loans) {
+            Node *root = n->a->kind == INDEX ? n->a->a : n->a;
+            borrow(&borrowed, view_owners(s, lookup(s, root->token, false)), root->token);
+        }
+        if ((named_outputs || pointers) && !view->view_of && large_value(receiver.type)) origins[0] = receiver.slot;
+        bool direct = !first && !linear(receiver.type) && direct_receiver(s, n, f);
+        args[0] = view->view_of || direct ? receiver : snapshot(s, n->token, receiver, false);
+        types[0] = receiver.type;
+        pos = 1;
+    }
+    if (first && !n->b) {
+        for (int index = pos; index < f->count; ++index) {
+            Type target = member_parameter(f, receiver.type, index);
+            Ref v = convert(s, n->token, first[index - pos], target, false);
+            if (s->instance->scalar_locals && !f->params[index].copy) check_scalar_argument(s, n->token, v, false);
+            if (f->scheme) check_argument(s, f, index, v.type, bindings, n->token);
+            if (origins && !f->params[index].copy && large_value(v.type)) origins[index] = v.slot;
+            args[index] = v;
+            types[index] = v.type;
+        }
+    }
+    Arguments arguments = {.next = n->b};
+    Extras rest[2] = {0};
+    Token **provided = NULL;
+    const Param *typed = f->rest && f->params[f->rest - 1].rest == TYPED_REST ? f->params + f->rest - 1 : NULL;
+    while (next_argument(s, &arguments, pos >= f->rest - 1 ? typed : NULL)) {
+        Node *arg = arguments.arg;
+        if (arg->mode) error(arg->token, "split annotation requires the built-in sum");
+        int index = parameter_index(f, arguments.name, arg->token, receiver.type != UNKNOWN, pos++);
+        unsigned kind = f->params[index].rest;
+        if (arguments.list && kind != TYPED_REST)
+            error(arg->token, "a list or slice can spread only into a typed rest parameter");
+        if (kind) {
+            collect_extra(s, f, &arguments, &rest[kind == KEYWORD_REST], index, bindings);
+            continue;
+        }
+        if (types[index] || (pending && pending[index]))
+            error(arg->token, "parameter '%s' supplied twice", f->params[index].name->text);
+        if (origins) origins[index] = 0;
+        if (f->params[index].atomic) {
+            if (arguments.value.type || (first && arg == n->b))
+                error(arg->token, "expected an atomic address");
+            args[index] = atomic_argument(s, arg->a, f->params[index].atomic);
+            types[index] = ATOMIC_REF;
+            continue;
+        }
+        if (arguments.value.type && arguments.name) {
+            if (!provided) provided = allocate((size_t)f->count * sizeof(*provided));
+            provided[index] = arg->token;
+            Ref field = arguments.value;
+            if (s->instance->scalar_locals && !f->params[index].copy) check_scalar_argument(s, arg->token, field, false);
+            if (origins && !f->params[index].copy && large_value(field.type)) origins[index] = field.slot;
+            if (owned_type(field.type) || record(field.type)) field = snapshot(s, arg->token, field, false);
+            args[index] = field;
+            continue;
+        }
+        if (provided) provided[index] = NULL;
+        Type expected = f->params[index].type;
+        Type variable = bindings ? f->scheme->parameters[index].variable : UNKNOWN;
+        if (bindings && f->scheme->parameters[index].application && !arguments.value.type &&
+            (arg->a->kind == CALL || arg->a->kind == ARRAY || arg->a->kind == TUPLE ||
+             arg->a->kind == TABLE_LITERAL))
+            expected = argument_context(f, index, bindings, arg->a);
+        if (!expected && bindings && !arguments.value.type && empty_table(arg->a) &&
+            (variable || f->scheme->parameters[index].application)) {
+            if (!pending) pending = allocate((size_t)f->count * sizeof(Node *));
+            pending[index] = arg;
+            continue;
+        }
+        if (variable && !arguments.value.type && !(first && arg == n->b)) {
+            expected = argument_context(f, index, bindings, arg->a);
+            if (!expected && f->scheme->formals[variable_index(variable)].shared) {
+                if ((literal(arg->a) && !is(arg->a->token, "none")) ||
+                    (arg->a->kind == ARRAY && !arg->a->a)) {
+                    if (!pending) pending = allocate((size_t)f->count * sizeof(Node *));
+                    pending[index] = arg;
+                    continue;
+                }
+                if (arg->a->kind == ARRAY || arg->a->kind == TUPLE)
+                    expected = aggregate_context(s, f, arg, receiver.type != UNKNOWN, index, pos);
+            }
+        }
+        Record *r = record(list_leaf(f->params[index].type));
+        Ref v;
+        if (arguments.value.type) v = convert(s, arg->token, arguments.value, expected, false);
+        else if (first && arg == n->b) v = convert(s, arg->token, *first, f->params[index].type, false);
+        else if (r && r->view_of) {
+            Receivers *owners = NULL;
+            v = view_argument(s, arg->a, f->params[index].type, &owners);
+            borrow(&borrowed, owners, arg->a->token);
+        } else v = parameter_value(s, arg->a, expected, f->params[index].shape);
+        if (s->instance->scalar_locals && !f->params[index].copy) check_scalar_argument(s, arg->token, v, false);
+        if (f->scheme) check_argument(s, f, index, v.type, bindings, arg->token);
+        if (origins && !f->params[index].copy && large_value(v.type)) origins[index] = v.slot;
+        Record *object = record(v.type);
+        if ((owned_type(v.type) && !literal(arg->a) && arg->a->kind != ARRAY) ||
+            (object && !object->view_of && !linear(v.type)))
+            v = snapshot(s, arg->token, v, false);
+        args[index] = v;
+        types[index] = v.type;
+    }
+    if (provided) {
+        for (int j = 0; j < f->count; ++j) {
+            Token *site = provided[j];
+            if (!site) continue;
+            args[j] = convert(s, site, args[j], f->params[j].type, false);
+            if (f->scheme) check_argument(s, f, j, args[j].type, bindings, site);
+            types[j] = args[j].type;
+        }
+    }
+    if (pending || rest[0].pending) literal_arguments(s, f, pending, rest, bindings, args, types);
+    if (f->rest || f->keywords) {
+        for (int k = 0; k < 2; ++k) {
+            int index = (k ? f->keywords : f->rest) - 1;
+            if (index < 0) continue;
+            args[index] = finish_arguments(s, f, n->token, rest + k, index, bindings);
+            types[index] = args[index].type;
+        }
+    }
+    Variable *scope = s->vars;
+    ReceiverRange range = s->receivers;
+    s->receivers.expression = NULL;
+    Module *module = s->module;
+    TypeBindings caller_types = s->bindings;
+    s->module = original->module;
+    s->vars = NULL;
+    s->bindings = (TypeBindings){f->scheme, bindings};
+    int total = 0;
+    bool pointer_args = false;
+    for (int i = 0; i < f->count; ++i) {
+        Param param = f->params[i];
+        if (!types[i]) {
+            if (!param.value) error(n->token, "missing argument '%s'", param.name->text);
+            Type expected = bindings ? argument_context(f, i, bindings, param.value) : param.type;
+            Ref v = parameter_value(s, param.value, expected, param.shape);
+            if (linear(v.type)) error(param.name, "a linear parameter cannot have a default");
+            if (f->scheme) check_argument(s, f, i, v.type, bindings, param.name);
+            args[i] = v;
+            types[i] = v.type;
+        }
+        if (bindings && pointer_type(f->scheme->parameters[i].application)) {
+            Type expected = concrete_type(s, param.name, f->scheme->parameters[i].application);
+            args[i] = convert(s, n->token, args[i], expected, false);
+            types[i] = args[i].type;
+        }
+        if (record(types[i]) && record(types[i])->scoped_worker)
+            error(n->token, "a thread borrowing a stack atomic must be joined by its owner");
+        if (record(types[i]) && record(types[i])->task)
+            error(n->token, "a task must be awaited by its owner");
+        if (param.shape) require_shape(s, n->token, param, args + i, bindings);
+        else args[i].shape = 0;
+        pointer_args |= pointer_type(types[i]) || borrowed_record(types[i]);
+        if (param.copy) args[i] = snapshot(s, n->token, args[i], true);
+        if (param.text_access && view && view->view_of)
+            require_text_access(s, n->token, args[i], param.text_access);
+        Variable *argument = declare_argument(s, param.name, args[i]);
+        argument->atomic = param.atomic;
+        argument->keywords = param.rest == KEYWORD_REST;
+        total += value_slots(types[i]);
+    }
+    if (s->tuple_targets) tuple_addresses(s, n, scope, module, caller_types);
+    if (constructing) {
+        for (unsigned j = 0; j < f->scheme->count; ++j)
+            if (!bindings[j]) error(n->token, "cannot infer type argument '%s' for %s",
+                                    f->scheme->formals[j].name->text, f->name->text);
+    }
+    if (f->contracts && instance_method(f)) bind_fields(s, f);
+    check_preconditions(s, f, n->token);
+    if (n->kind == PROPERTY && is_constructor(f)) trial_preconditions(s, n, f);
+    s->module = module;
+    s->vars = scope;
+    s->receivers = range;
+    s->bindings = caller_types;
+    int base = total ? slots(s, n->token, total) : 0;
+    int at = base;
+    uint16_t *inputs = NULL;
+    for (int j = 0; j < f->count; ++j) {
+        if (!receiver.type || j) move_resource(s, n->token, args[j]);
+        emit(s, n->token, COPY, at, args[j].slot, 0, types[j]);
+        int width = value_slots(types[j]);
+        uint16_t *fields = f->params[j].rest ? rest[f->params[j].rest == KEYWORD_REST].origins : NULL;
+        if (fields || (origins && origins[j])) {
+            if (!inputs) inputs = allocate((size_t)(total + 1) * sizeof(uint16_t));
+            for (int k = 0; k < width; ++k) inputs[at - base + k + 1] = fields ? fields[k] : origins[j] + k;
+        }
+        at += width;
+    }
+    if (borrowed) retain_receivers(s, borrowed, false);
+    Dispatch *virtual_call = NULL;
+    Record *base_view = view ? view->view_of : NULL;
+    if (s->becoming == n && f == s->instance->function && !s->instance->result)
+        s->instance->result = NEVER;
+    Instance *instance;
+    if (base_view && base_view->interface)
+        instance = interface_call(s, base_view, f, types, &virtual_call);
+    else instance = cpu_callee(s, f, types, &virtual_call, bindings,
+                               pointer_args ? borrow_layout(s, f, args, total) : NULL);
+    if (base_view && !base_view->interface) {
+        if (virtual_call) error(f->name, "a dynamic method cannot also select a target at startup");
+        virtual_call = dispatch(s, f, view, types);
+    }
+    if (s->program->contexts) {
+        if (!virtual_call) remember_call(s, original, instance);
+        else if (base_view && base_view->interface) remember_view_call(s, virtual_call);
+        else for (size_t j = 0; j < virtual_call->count; ++j)
+            remember_call(s, virtual_call->base ? virtual_call->targets[j]->function : original, virtual_call->targets[j]);
+    }
+    struct Pointer *returned = NULL;
+    if (pointer_args || pointer_type(instance->result) || borrowed_record(instance->result))
+        returned = pointer_call(s, n, instance, args, origins, thread || virtual_call || s->becoming == n);
+    if (thread) {
+        if (virtual_call || borrowed) error(n->token, "worker requires a concrete entry without borrowed views");
+        if (thread->kind == SPAWN) return begin_task(s, n->token, instance, base, args);
+        return begin_thread(s, n->token, instance, base, thread->next, args);
+    }
+    Type transfer = transfer_type(instance);
+    int dst = slots(s, n->token, value_slots(transfer));
+    Instruction *i = emit(s, n->token, INVOKE, dst, base, 0, transfer);
+    if (rest[0].stack) rest[0].stack->call = i;
+    i->callee = instance;
+    i->dispatch = virtual_call;
+    i->writes_receiver = instance->receiver_result != 0;
+    if (inputs && named_outputs) {
+        s->tuple_call = i;
+        s->tuple_inputs = inputs;
+    }
+    fallible(s, i, 0);
+    for (int j = 0; j < f->count; ++j) {
+        if (pointer_type(types[j]) || borrowed_record(types[j])) keep_pointer(s, n->token, args[j]);
+        if (!string(types[j])) continue;
+        if (!i->actual_access) i->actual_access = allocate((size_t)f->count);
+        i->actual_access[j] = args[j].access;
+    }
+    if (i->writes_receiver) {
+        update_receiver(s, n, actual, address, i, inputs);
+        if (borrowed) retain_receivers(s, borrowed, false);
+    }
+    if (borrowed) retain_receivers(s, borrowed, true);
+    Ref result = reference(dst, instance->result);
+    if (pointer_type(result.type)) result.pointer = returned;
+    else if (borrowed_record(result.type)) returned_fields(s, n->token, result, returned);
+    result.access = f->result_access;
+    return result;
+}
+
+static Ref invoke(Check *s, Node *n, Function *f, Ref receiver) {
+    return invoke_bound(s, n, f, receiver, NULL, NULL);
+}
+
+Ref construct(Check *s, Node *n, Record *r) {
+    if (pure_clause(s))
+        error(n->token, "contract requires a pure expression");
+    if (!r->constructor) {
+        Ref result = aggregate(s, n, r);
+        if (s->program->querying && !r->tuple && r->name) {
+            Token *name = n->kind == METHOD ? n->name : n->a->token;
+            if (is(name, r->name->text)) query_reference(s->program, s->instance, name, r->name, result.type);
+        }
+        return result;
+    }
+    Function *f = r->constructor;
+    if (private_name(f->name) && s->module != f->module)
+        error(n->token, "private constructor for %s", r->name->text);
+    if (r->application && !r->application->open) {
+        Node call_node = *n;
+        call_node.type = r->type;
+        return invoke(s, &call_node, f, (Ref){0});
+    }
+    return invoke(s, n, f, (Ref){0});
+}
+
+Ref initialize_base(Check *s, Token *site, Record *base) {
+    Node call_node = {.token = site};
+    return invoke(s, &call_node, base->constructor, (Ref){0});
+}
+
+Ref invoke_values(Check *s, Node *n, Function *f, Ref receiver, const Ref *values) {
+    if (pure_clause(s))
+        error(n->token, "contract requires a pure expression");
+    Node call_node = {.token = n->token, .a = n->a};
+    return invoke_bound(s, &call_node, f, receiver, values, NULL);
+}
+
+static void print_value(Check *s, Token *t, int display, Ref v) {
+    if (pointer_type(v.type)) error(t, "cannot print a safe pointer, dereference it first");
+    Quantity *q = quantity(v.type);
+    if (q) {
+        if (display) print_value(s, t, display, quantity_format(s, t, v));
+        else {
+            const char *symbol = unit_name(q->unit);
+            output_part(s, t, quantity_scalar(v), false);
+            output_part(s, t, text_value(s, t, ASCII, (char *)symbol, strlen(symbol)), false);
+        }
+        return;
+    }
+    if (row_record(v.type)) {
+        print_value(s, t, display, text_value(s, t, STR, "[", 1));
+        int length = slots(s, t, 1);
+        emit(s, t, LENGTH, length, v.slot, 0, 0);
+        int index = constant(s, t, I64, 0).slot;
+        Label *done = label(), *loop = label();
+        jump(s, t, IF_FALSE, length, done);
+        bind_label(s, loop);
+        print_value(s, t, display, row_get(s, t, v, index, 0, false));
+        int one = constant(s, t, I64, 1).slot;
+        emit(s, t, MATH, index, index, one, I64 | (ADD << 8));
+        emit(s, t, IF_COMPARE, 0, index, length, I64 | (GE << 8))->target = done;
+        print_value(s, t, display, text_value(s, t, STR, ", ", 2));
+        jump(s, t, JUMP, 0, loop);
+        bind_label(s, done);
+        print_value(s, t, display, text_value(s, t, STR, "]", 1));
+        return;
+    }
+    Record *r = record(v.type);
+    if (r && r->capability) error(t, "cannot print an opaque capability");
+    if (display && r && r->view_of) error(t, "cannot display a dynamic view");
+    if (!r) {
+        if (display) {
+            Type leaf = list_leaf(v.type);
+            if (!integer(leaf) && !floating(leaf) && !string(leaf) && unqualified(leaf) != BOOL)
+                error(t, "notebook.show requires a plain value");
+            fallible(s, emit(s, t, DISPLAY, display, v.slot, display, v.type), ERROR);
+        } else output_part(s, t, v, false);
+        return;
+    }
+    if (r->tag_type) {
+        Label *done = label();
+        for (int j = 0; j < r->count; ++j) {
+            if (r->module != s->module && (private_name(r->name) || private_name(r->fields[j].name)))
+                error(t, "cannot print a private variant");
+            Label *next = label();
+            jump(s, t, IF_FALSE, variant_test(s, t, v, j).slot, next);
+            print_value(s, t, display, variant_payload(s, t, v, j));
+            jump(s, t, JUMP, 0, done);
+            bind_label(s, next);
+        }
+        bind_label(s, done);
+        return;
+    }
+    if (!r->tuple) print_value(s, t, display, text_value(s, t, STR, r->name->text, r->name->length));
+    print_value(s, t, display, text_value(s, t, STR, "(", 1));
+    for (int j = 0; j < r->count; ++j) {
+        Field f = r->fields[j];
+        if (j) print_value(s, t, display, text_value(s, t, STR, ", ", 2));
+        if (f.name && !vector_type(v.type)) {
+            if (!r->tuple && f.scope != s->module && private_name(f.name))
+                error(t, "cannot print a private field");
+            print_value(s, t, display, text_value(s, t, STR, f.name->text, f.name->length));
+            print_value(s, t, display, text_value(s, t, STR, "=", 1));
+        }
+        print_value(s, t, display, reference(v.slot + f.offset, f.type));
+    }
+    if (r->tuple && r->count == 1) print_value(s, t, display, text_value(s, t, STR, ",", 1));
+    print_value(s, t, display, text_value(s, t, STR, ")", 1));
+}
+
+static Ref display_call(Check *s, Node *n) {
+    if (!n->b || n->b->next || n->b->name || n->b->mode)
+        error(n->token, "notebook.show expects one positional argument");
+    if (s->contract) error(n->token, "notebook.show is not a pure expression");
+    Binding *io = context_binding(s, IO_SLOT);
+    if (io && io->source) error(n->token, "notebook.show cannot bypass an I/O provider");
+    Ref v = temporary_value(s, n->b->a, UNKNOWN);
+    if (linear(v.type)) error(n->token, "cannot display a linear value");
+    if (s->context) charge_work(s, n->token);
+    int budget = constant(s, n->token, U64, 0).slot;
+    print_value(s, n->token, budget, v);
+    fallible(s, emit(s, n->token, DISPLAY, budget, 0, budget, VOID), ERROR);
+    return reference(0, VOID);
+}
+
+static Ref random_value(Check *s, Node *n) {
+    if (n->b) error(n->token, "rand takes no arguments");
+    Binding *b = context_binding(s, RANDOM_SLOT);
+    if (b) {
+        if (b->provider == s->instance->function)
+            error(n->token, "rand provider calls its own slot");
+        Ref x = invoke(s, n, b->provider, (Ref){0});
+        if (x.type != I32) error(b->slot, "rand provider must return int");
+        return x;
+    }
+    if (s->context) charge_work(s, n->token);
+    if (simulation_active(s)) return simulation_random(s, n);
+    int dst = slots(s, n->token, 1);
+    Instruction *op = emit(s, n->token, RANDOM_VALUE, dst, 0, 0, 0);
+    op->reasons = 1u << E_RANDOM;
+    fallible(s, op, ERROR);
+    return reference(dst, I32);
+}
+
+static Ref print_call(Check *s, Node *n) {
+    Binding *b = context_binding(s, IO_SLOT);
+    if (b && b->source) {
+        Token *name = n->kind == METHOD ? n->name : n->a->token;
+        Function *f = resolve_public(b->source, name);
+        if (!f) error(b->slot, "io provider requires print");
+        if (f == s->instance->function) error(n->token, "io provider calls its own slot");
+        Ref result = invoke(s, n, f, (Ref){0});
+        if (result.type != VOID) error(b->slot, "io print must return void");
+        return result;
+    }
+    Ref values[MAX_ARGS], separator = {0}, end = {0};
+    int count = 0;
+    unsigned spread = 0;
+    Arguments args = {.next = n->b};
+    while (next_argument(s, &args, NULL)) {
+        Node *arg = args.arg;
+        if (args.list) error(arg->token, "a list or slice can spread only into a typed rest parameter");
+        if (args.name) {
+            Ref *option = is(args.name, "sep") ? &separator : is(args.name, "end") ? &end : NULL;
+            if (!option) error(arg->token, "unknown print option, use sep or end");
+            unsigned bit = option == &separator ? 1 : 2;
+            if (option->type && !(spread & bit)) error(arg->token, "duplicate print option");
+            if (args.value.type) spread |= bit;
+            else spread &= ~bit;
+            *option = args.value.type ? convert(s, arg->token, args.value, STR, false) : temporary_value(s, arg->a, STR);
+        } else {
+            if (count == MAX_ARGS) error(arg->token, "too many arguments after spreading");
+            Ref v = args.value.type ? args.value : temporary_value(s, arg->a, UNKNOWN);
+            if (record(v.type) && record(v.type)->capability) error(arg->token, "cannot print an opaque capability");
+            if (linear(v.type)) error(arg->token, "print a field instead of a linear value");
+            if ((v.type & LIST) || table_type(v.type) || record(v.type)) v = snapshot(s, arg->token, v, false);
+            values[count++] = v;
+        }
+    }
+    if (!separator.type && count > 1) separator = text_value(s, n->token, STR, " ", 1);
+    if (!end.type) end = text_value(s, n->token, STR, "\n", 1);
+    if (s->context) charge_work(s, n->token);
+    for (int i = 0; i < count; ++i) {
+        if (i) output_part(s, n->token, separator, false);
+        print_value(s, n->token, 0, values[i]);
+    }
+    output_part(s, n->token, end, true);
+    return reference(0, VOID);
+}
+
+static Ref single_argument(Check *s, Node *n, Type expected) {
+    Arguments args = {.next = n->b};
+    if (!next_argument(s, &args, NULL) || args.name) error(n->token, "expected one positional argument");
+    if (args.list) error(args.arg->token, "a list or slice can spread only into a typed rest parameter");
+    Ref v = args.value.type ? convert(s, args.arg->token, args.value, expected, false) :
+            n->kind == CALL && is(n->a->token, "copy") ? variant_source(s, args.expression, expected) :
+            value(s, args.expression, expected);
+    if (next_argument(s, &args, NULL)) error(n->token, "expected one positional argument");
+    return v;
+}
+
+static Ref floor_division(Check *s, Token *name, Node *arg) {
+    if (arg && arg->next && !arg->next->next && !arg->name && !arg->next->name &&
+        arg->a->kind != SPREAD && arg->next->a->kind != SPREAD)
+        return arithmetic(s, name, FLOOR_DIV, arg->a, arg->next->a, UNKNOWN);
+    Ref values[2] = {0};
+    Node *pending[2] = {0};
+    int count = 0;
+    Arguments args = {.next = arg};
+    while (next_argument(s, &args, NULL)) {
+        if (args.list) error(args.arg->token, "a list or slice can spread only into a typed rest parameter");
+        if (args.name || count == 2) error(name, "floordiv(a, b) requires two positional arguments");
+        if (args.value.type) values[count] = args.value;
+        else if (literal(args.expression)) pending[count] = args.expression;
+        else values[count] = value(s, args.expression, UNKNOWN);
+        ++count;
+    }
+    if (count != 2) error(name, "floordiv(a, b) requires two positional arguments");
+    if (pending[0] && pending[1]) return arithmetic(s, name, FLOOR_DIV, pending[0], pending[1], UNKNOWN);
+    for (int j = 0; j < 2; ++j) {
+        if (!pending[j]) continue;
+        values[j] = arithmetic_operand(s, FLOOR_DIV, pending[j], values[1 - j].type, !j, UNKNOWN);
+    }
+    return math_op(s, name, FLOOR_DIV, values[0], values[1]);
+}
+
+static Ref input_call(Check *s, Node *n) {
+    Binding *b = context_binding(s, IO_SLOT);
+    Node *stream = n->b;
+    if (!stream || stream->name || stream->a->kind != IDENT || !is(stream->a->token, "stdin") ||
+        lookup(s, stream->a->token, false))
+        error(n->token, "read_line requires stdin and an optional max byte count");
+    for (Import *i = s->module->imports; i; i = i->next)
+        if (!i->qualified && i->standard && is(i->standard, "stdio") && is(i->alias, "stdin"))
+            use_import(s, i);
+    uint64_t max = 1u << 20;
+    Ref cap = {0};
+    Node *limit = stream->next;
+    if (limit) {
+        if (limit->next || !limit->name || !is(limit->name, "max"))
+            error(limit->token, "expected max byte count");
+        cap = value(s, limit->a, I32);
+        if (!cap.known || cap.bits > INT32_MAX) error(limit->token, "max must be a nonnegative constant");
+        max = cap.bits;
+    }
+    if (b && b->source) {
+        Token *name = n->kind == METHOD ? n->name : n->a->token;
+        Function *f = resolve_public(b->source, name);
+        if (!f) error(b->slot, "io provider requires read_line");
+        if (f == s->instance->function) error(n->token, "io provider calls its own slot");
+        Node call_node = *n;
+        call_node.b = limit;
+        Ref result = invoke_bound(s, &call_node, f, (Ref){0}, limit ? &cap : NULL, NULL);
+        if (!byte_string(result.type)) error(b->slot, "io read_line must return a byte string");
+        if (max < INT32_MAX) {
+            if (!limit) cap = constant(s, name, I32, max);
+            Ref length = reference(slots(s, name, 1), I32);
+            emit(s, name, LENGTH, length.slot, result.slot, 0, 0);
+            Ref within = compare(s, name, LE, length, cap);
+            Label *accepted = label();
+            jump(s, name, IF_TRUE, within.slot, accepted);
+            Instruction *fail = emit(s, name, FAIL, 0, 0, 0, 0);
+            fail->reasons = 1u << E_LONG;
+            fallible(s, fail, ERROR);
+            bind_label(s, accepted);
+        }
+        return reference(result.slot, STR | TAINT);
+    }
+    int dst = slots(s, n->token, 1);
+    if (s->context) charge_work(s, n->token);
+    Instruction *i = emit(s, n->token, INPUT, dst, 0, 0, max);
+    i->reasons = (1u << E_MEMORY) | (1u << E_READ) | (1u << E_LONG);
+    fallible(s, i, NONE | ERROR);
+    return reference(dst, STR | TAINT);
+}
+
+static unsigned reduction_width(Check *s, Token *site, Type type, Node *options) {
+    Token *reassociate = NULL;
+    unsigned width = 0;
+    for (Node *arg = options; arg; arg = arg->next) {
+        Node *option = arg->a;
+        if (arg->name) error(arg->name, "sum accepts split(n) and reassociate");
+        if (option->kind == IDENT && is(option->token, "reassociate")) {
+            if (reassociate) error(arg->token, "duplicate reassociate");
+            reassociate = arg->token;
+            continue;
+        }
+        Node *factor = NULL;
+        if (arg->mode) factor = option;
+        else if (option->kind == CALL && option->a->kind == IDENT && is(option->a->token, "split") &&
+                 option->b && !option->b->name && !option->b->next) factor = option->b->a;
+        if (!factor) error(arg->token, "sum accepts split(n) and reassociate");
+        if (width) error(arg->token, "duplicate split directive");
+        Ref value_ref = comptime_value(s, factor, UNKNOWN);
+        if (!integer(value_ref.type) || (value_ref.type & TAINT) ||
+            !value_ref.bits || value_ref.bits > MAX_SPLIT)
+            error(factor->token, "split requires a constant integer from 1 to %u", MAX_SPLIT);
+        width = (unsigned)value_ref.bits;
+    }
+    if (reassociate && !width) error(reassociate, "reassociate requires split(n)");
+    if (width && floating(type) && !reassociate)
+        error(site, "a split floating reduction requires reassociate");
+    return width;
+}
+
+static Ref reduction(Check *s, Token *site, Ref list, Node *options) {
+    if (!sequence(list.type) || string(list.type)) error(site, "%s requires a list", site->text);
+    Type type = element(list.type);
+    unsigned op = is(site, "sum") ? SUM : is(site, "min") ? MINIMUM : MAXIMUM;
+    if (!integer(type) && !floating(type) && !(op != SUM && string(type)))
+        error(site, "cannot compute %s of %s", site->text, type_string(list.type));
+    if (op != SUM && options) error(site, "%s takes no arguments", site->text);
+    unsigned split = options ? reduction_width(s, site, type, options) : 0;
+    int dst = slots(s, site, 1);
+    Instruction *i = emit(s, site, REDUCE, dst, list.slot, 0, list.type | (op << 8) | (split << 16));
+    if (op != SUM) fallible(s, i, NONE);
+    else if (integer(type) && !(type & WRAP)) {
+        i->reasons = 1u << P_OVERFLOW;
+        fallible(s, i, PANIC);
+    }
+    return reference(dst, type);
+}
+
+Ref call(Check *s, Node *n, Type expected) {
+    Token *name = n->a->token;
+    if (n->a->kind != IDENT) unsupported(name, "indirect calls");
+    if (is(name, "old") && s->contract) return old_value(s, n);
+    if (is(name, "disjoint")) return disjoint_pointers(s, n);
+    if (is(name, "free") && !resolve(s->module, name)) return free_node(s, n);
+    Type constructor = n->a->type ? concrete_type(s, name, n->a->type) : type_name(name->text);
+    if (!constructor && (s->bindings.scheme || s->module->type_rules)) constructor = bound_type(s, name);
+    if (vector_type(constructor)) return vector_constructor(s, n, constructor);
+    if (quantity(constructor)) {
+        Ref value = single_argument(s, n, UNKNOWN);
+        return convert(s, name, value, constructor, false);
+    }
+    Record *r = constructor ? record(constructor) : find_record(s->module, name);
+    if (r) {
+        if (generic_record(r) && expected && record_model(record(expected)) == r)
+            r = record(expected);
+        if (r->capability || r->view_of) error(name, "cannot construct an opaque or borrowed type");
+        if (r->module && r->module != s->module && private_name(r->name))
+            error(name, "cannot construct a private type");
+        Ref result = construct(s, n, r);
+        result.type |= constructor & TAINT;
+        return result;
+    }
+    int index;
+    r = find_variant(s->module, name, &index);
+    if (r) return variant_value(s, n, r, index, expected);
+    Function *f = resolve(s->module, name);
+    if (pure_clause(s)) {
+        if (f) error(name, "contract requires a pure expression");
+        for (Import *i = s->module->imports; i; i = i->next)
+            if (!i->qualified && i->module && is(name, i->alias->text)) error(name, "contract requires a pure expression");
+    }
+    if (f && operator_function(f) && !is(name, "floordiv")) return named_operation(s, n, (Ref){0}, f);
+    if (f && !operator_function(f)) return invoke(s, n, f, (Ref){0});
+    for (Import *i = s->module->imports; i; i = i->next) {
+        if (i->qualified || !is(name, i->alias->text)) continue;
+        use_import(s, i);
+        if (i->standard && is(i->standard, "thread")) return thread_call(s, n, name);
+        if (i->standard && is(i->standard, "db")) return memory_database(s, n);
+        if (i->standard && is(i->standard, "notebook")) return display_call(s, n);
+        if (i->module) {
+            r = find_variant(i->module, name, &index);
+            if (r) return variant_value(s, n, r, index, expected);
+            Function *imported = resolve_public(i->module, name);
+            if (imported && operator_function(imported)) return named_operation(s, n, (Ref){0}, imported);
+            if (imported) return invoke(s, n, imported, (Ref){0});
+        }
+    }
+    if (is(name, "join")) return thread_call(s, n, name);
+    if (math_member(name)) return native_call(s, n, expected);
+    if (is(name, "sum")) {
+        if (!n->b || n->b->name || n->b->mode) error(name, "sum requires a list");
+        if (n->b->a->kind == SPREAD) return reduction(s, name, single_argument(s, n, UNKNOWN), NULL);
+        Ref list = value(s, n->b->a, UNKNOWN);
+        return reduction(s, name, list, n->b->next);
+    }
+    if (is(name, "prefetch")) return prefetch(s, n);
+    if (is(name, "stream")) return stream_store(s, n);
+    if (is(name, "floordiv")) return floor_division(s, name, n->b);
+    if (is(name, "rand")) return random_value(s, n);
+    if (is(name, "chaos")) return simulation_fault(s, n);
+    if (is(name, "sleep")) return time_call(s, n, name);
+    if (is(name, "print")) return print_call(s, n);
+    if (is(name, "read_line")) return input_call(s, n);
+    if (is(name, "panic") || is(name, "err")) {
+        Ref msg = single_argument(s, n, STR);
+        if (s->guards) check_escape(s, name, msg.type, msg.slot);
+        unsigned outcome = is(name, "panic") ? PANIC : ERROR;
+        fallible(s, emit(s, name, FAIL, 0, msg.slot, 0, outcome), outcome);
+        return reference(0, NEVER);
+    }
+    if (unqualified(constructor) == STR) {
+        Ref v = single_argument(s, n, UNKNOWN);
+        if (wide_string(v.type)) return transcode(s, name, v, STR);
+        if (!string(v.type)) v = format_value(s, name, v);
+        if (unqualified(v.type) != STR) v.access = TEXT_READ;
+        v.type = constructor | (v.type & TAINT);
+        return v;
+    }
+    if (string(constructor)) {
+        Ref v = single_argument(s, n, UNKNOWN);
+        if (!string(v.type)) error(name, "expected a string");
+        if (wide_string(v.type) || wide_string(constructor)) return transcode(s, name, v, constructor);
+        int dst = slots(s, name, 1);
+        Type type = constructor | (v.type & TAINT);
+        if (implicit(v.type, type)) return convert(s, name, v, type, false);
+        fallible(s, emit(s, name, STRING_OP, dst, v.slot, 0, VALIDATE | (type << 8)), ERROR);
+        return reference(dst, type);
+    }
+    if (is(name, "copy")) {
+        Ref v = single_argument(s, n, expected);
+        return snapshot(s, name, v, true);
+    }
+    if (is(name, "len")) error(name, "use value.len() to measure a sequence");
+    if (constructor) error(name, "use (%s) value for a cast", name->text);
+    error(name, "undefined function '%s'", name->text);
+}
+
+static Ref string_method(Check *s, Node *n, Ref v) {
+    Token *t = n->name;
+    static const char *const names[] = {
+        "upper", "lower", "strip", "lstrip", "rstrip", "startswith", "endswith",
+        "split", "join", "replace", "lines"
+    };
+    int op = 0;
+    while (op <= LINES && !is(t, names[op])) ++op;
+    if (op > LINES) error(t, "unknown method '%s' on %s", t->text, type_string(v.type));
+    if (op == JOIN ? !string(element(v.type)) || !(v.type & LIST) : !string(v.type))
+        error(t, "invalid receiver for '%s'", t->text);
+    Type result = op == JOIN ? element(v.type) : v.type;
+    if ((unqualified(v.type) == UTF8 || wide_string(v.type)) && (op == UPPER || op == LOWER))
+        unsupported(t, "Unicode case conversion");
+    Ref arg = {0}, extra = {0};
+    if (op <= RSTRIP || op == LINES) {
+        if (n->b) error(t, "expected no arguments");
+        if (op == LINES) result |= LIST;
+    } else if (op == JOIN && !n->b) {
+        arg = text_value(s, t, result, "", 0);
+    } else if (op == REPLACE || op == SPLIT) {
+        if (!n->b || n->b->name || (n->b->next && (n->b->next->next ||
+            (n->b->next->name && (op != SPLIT || !is(n->b->next->name, "maxsplit"))))))
+            error(t, "invalid arguments to '%s'", t->text);
+        arg = value(s, n->b->a, v.type);
+        if (n->b->next) extra = value(s, n->b->next->a, op == SPLIT ? I32 : v.type);
+        else if (op == REPLACE) error(t, "replace requires a replacement");
+        else extra = constant(s, t, I32, UINT64_MAX);
+        if (op == SPLIT) result |= LIST;
+    } else {
+        arg = single_argument(s, n, result);
+        if (op == STARTS || op == ENDS) {
+            result = BOOL | (v.type & TAINT);
+            if (v.known && arg.known && !s->unevaluated) {
+                size_t len = arg.text->imm;
+                if (len > v.text->imm) return constant(s, t, result, false);
+                size_t width = text_width(v.type);
+                constant_work(s, t, len * width);
+                size_t offset = op == STARTS ? 0 : v.text->imm - len;
+                return constant(s, t, result, !len || !memcmp(v.text->text + offset * width, arg.text->text, len * width));
+            }
+        }
+    }
+    int dst = slots(s, t, 1);
+    Instruction *i = emit(s, t, STRING_OP, dst, v.slot, arg.slot, op | (v.type << 8));
+    i->c = extra.slot;
+    if (unqualified(result) != BOOL) fallible(s, i, ERROR);
+    return reference(dst, result);
+}
+
+static bool list_mutator(Token *t) {
+    return is(t, "append") || is(t, "extend") || is(t, "clear") || is(t, "sort") ||
+           is(t, "reverse") || is(t, "insert") || is(t, "remove") || is(t, "pop");
+}
+
+static Ref change_list(Check *s, Node *n) {
+    Token *t = n->name;
+    ListPlace place = list_place(s, n->a, LIST_RESIZE);
+    Ref v = place.target;
+    if (v.shape && !is(t, "sort") && !is(t, "reverse")) error(t, "a fixed array cannot change size");
+    if (is(t, "clear")) {
+        if (n->b) error(t, "clear takes no arguments");
+        mutate_list(s, t, &place, NEW_LIST, 0, 0, 0, 0);
+    } else if (is(t, "append") || is(t, "extend")) {
+        bool extend = is(t, "extend");
+        Ref item;
+        if (!extend && row_record(v.type)) {
+            if (!n->b || n->b->next || n->b->name) error(t, "expected one positional argument");
+            item = row_value(s, n->b->a, element(v.type));
+        } else item = single_argument(s, n, extend ? v.type : element(v.type));
+        mutate_list(s, t, &place, extend ? EXTEND : APPEND, item.slot, 0, 0, ERROR);
+    } else if (is(t, "sort") || is(t, "reverse")) {
+        if (n->b) error(t, "expected no arguments");
+        if (is(t, "sort") && list_depth(v.type) > 1)
+            error(t, "ordering is not defined for %s", type_string(element(v.type)));
+        mutate_list(s, t, &place, is(t, "sort") ? SORT : REVERSE, 0, 0, 0, ERROR);
+    } else if (is(t, "insert") || is(t, "remove") || (is(t, "pop") && n->b)) {
+        bool insert = is(t, "insert");
+        if (!n->b || n->b->name || (insert ? !n->b->next || n->b->next->name || n->b->next->next : n->b->next != NULL))
+            error(t, "expected %s for %s", insert ? "an index and a value" : "one index", t->text);
+        place.root->borrowed = true;
+        bool relative;
+        Ref index = index_value(s, n->b->a, &relative);
+        unsigned flags = relative ? RELATIVE : 0;
+        if (insert) {
+            Ref item = row_record(v.type) ? row_value(s, n->b->next->a, element(v.type)) :
+                       value(s, n->b->next->a, element(v.type));
+            mutate_list(s, t, &place, INSERT, index.slot, item.slot, flags, ERROR | PANIC);
+        } else {
+            int dst = slots(s, t, value_slots(element(v.type)));
+            mutate_list(s, t, &place, REMOVE, dst, index.slot, flags, ERROR | PANIC);
+            return reference(dst, element(v.type));
+        }
+    } else {
+        int dst = slots(s, t, value_slots(element(v.type)));
+        mutate_list(s, t, &place, POP, dst, 0, 0, ERROR | PANIC);
+        return reference(dst, element(v.type));
+    }
+    return reference(0, VOID);
+}
+
+static Ref integer_parser(Check *s, Node *n, Type type) {
+    Token *t = n->name;
+    Quantity *q = quantity(type);
+    if (q && (!is(t, "parse") || !integer(q->scalar))) error(t, "expected an integer quantity parser");
+    Ref source = single_argument(s, n, STR | TAINT);
+    int suffix = 0;
+    if (q) {
+        const char *name = unit_name(q->unit);
+        suffix = text_value(s, t, ASCII, (char *)name, strlen(name)).slot;
+    }
+    int dst = slots(s, t, 1);
+    Instruction *op = emit(s, t, PARSE_INT, dst, source.slot, suffix, q ? q->scalar : type);
+    op->reasons = 1u << E_INTEGER;
+    fallible(s, op, ERROR);
+    return reference(dst, type);
+}
+
+Ref method(Check *s, Node *n, Type expected) {
+    Token *t = n->name;
+    bool named = n->a->kind == IDENT;
+    if (named && quantity(n->a->type)) return integer_parser(s, n, n->a->type);
+    Variable *list = n->a->kind == INDEX ? named_view_list(s, n->a->a) : NULL;
+    if (named || list) {
+        Variable *v = named ? lookup(s, n->a->token, false) : list;
+        if (v && v->atomic) return atomic_method(s, n, v, NULL);
+        if (!v && named && s->module->atomics) {
+            AtomicCell *cell = global_atomic(s->module, n->a->token);
+            if (cell) return atomic_method(s, n, NULL, cell);
+        }
+        if (is(n->token, "->")) error(n->token, "expected an atomic pointer");
+        Ref dynamic = list ? read_view(s, n->a, list) : dynamic_receiver(s, v);
+        if (dynamic.type) {
+            Record *base = record(dynamic.type)->view_of;
+            Function *f = base->interface ? interface_method(base, t) : find_method(base, t);
+            if (f && !operator_function(f) && !updates_receiver(f) && !private_name(f->name)) {
+                if (pure_clause(s))
+                    error(t, "contract requires a pure method");
+                if (!list) lookup(s, n->a->token, true);
+                return invoke(s, n, f, dynamic);
+            }
+            if (list || v->ref.type == dynamic.type) error(t, "unknown or private dynamic method '%s'", t->text);
+        }
+        if (v && view_list(v->ref.type)) {
+            if (!is(t, "len")) error(t, "a dynamic view list only supports read-only access");
+            if (n->b) error(t, "len takes no arguments");
+            lookup(s, n->a->token, true);
+            int dst = slots(s, t, 1);
+            emit(s, t, LENGTH, dst, v->ref.slot, 0, 0);
+            return reference(dst, I32);
+        }
+        if (!v && is(n->a->token, "clock")) {
+            bool imported = false;
+            for (Import *i = s->module->imports; i; i = i->next)
+                if (i->qualified && is(i->alias, "clock")) imported = true;
+            if (!imported) return time_call(s, n, t);
+        }
+        if (!v && is(n->a->token, "thread")) {
+            bool imported = false;
+            for (Import *i = s->module->imports; i; i = i->next)
+                if (i->qualified && is(i->alias, "thread")) imported = true;
+            if (!imported) return thread_call(s, n, t);
+        }
+        Type type = type_name(n->a->token->text);
+        if (!type && is(t, "parse")) type = bound_type(s, n->a->token);
+        if (is(t, "parse") && (integer(type) || quantity(type))) return integer_parser(s, n, type);
+        for (Import *i = s->module->imports; i; i = i->next) {
+            if (!i->qualified || !is(n->a->token, i->alias->text)) continue;
+            use_import(s, i);
+            if (i->standard && is(i->standard, "math")) return native_call(s, n, expected);
+            if (pure_clause(s))
+                error(t, "contract requires a pure method");
+            if (i->standard && is(i->standard, "thread")) return thread_call(s, n, t);
+            if (i->standard && is(i->standard, "stdlib")) {
+                if (is(t, "rand")) return random_value(s, n);
+                unsupported(t, "stdlib member");
+            }
+            if (i->standard && is(i->standard, "db")) {
+                if (is(t, "memory")) return memory_database(s, n);
+                unsupported(t, "db member");
+            }
+            if (i->standard && is(i->standard, "notebook")) {
+                if (is(t, "show")) return display_call(s, n);
+                unsupported(t, "notebook member");
+            }
+            if (!i->module && is(t, "print")) return print_call(s, n);
+            if (!i->module && is(t, "read_line")) return input_call(s, n);
+            if (i->module) {
+                for (Record *r = i->module->records; r; r = r->next)
+                    if (is(t, r->name->text) && !private_name(r->name)) return construct(s, n, r);
+                int index;
+                Record *variant = find_variant(i->module, t, &index);
+                if (variant && !private_name(variant->name) && !private_name(variant->fields[index].name))
+                    return variant_value(s, n, variant, index, expected);
+            }
+            Function *f = i->module ? resolve_public(i->module, t) : NULL;
+            if (!f) error(t, "unknown or private member '%s'", t->text);
+            if (operator_function(f)) return named_operation(s, n, (Ref){0}, f);
+            return invoke(s, n, f, (Ref){0});
+        }
+    }
+    if (list_mutator(t)) {
+        Node *base = n->a;
+        while (base->kind == INDEX) base = base->a;
+        Type type = stored_type(s, base);
+        if ((type & LIST) || (base != n->a && table_type(type) && (table_item(type) & LIST)))
+            return change_list(s, n);
+    }
+    bool temporary = is(t, "len") || is(t, "count") || is(t, "index") ||
+                     is(t, "startswith") || is(t, "endswith");
+    Ref v = temporary ? temporary_value(s, n->a, UNKNOWN) :
+            is(t, "tag") && !n->b ? variant_source(s, n->a, UNKNOWN) : value(s, n->a, UNKNOWN);
+    if (quantity(v.type)) return quantity_method(s, n, v);
+    if (table_type(v.type)) {
+        if (is(t, "join")) {
+            Type item = table_item(v.type);
+            if (!string(item ? item : table_key(v.type))) error(t, "join requires a collection of strings");
+            return string_method(s, n, table_column_list(s, t, v, item != 0));
+        }
+        return table_method(s, n, v);
+    }
+    if (vector_type(v.type)) return vector_method(s, n, v);
+    Record *r = record(v.type);
+    if (r) {
+        if (r->tag_type && is(t, "tag") && !n->b) return variant_key(s, t, v);
+        if (r->tuple && is(t, "len") && !n->b) return constant(s, t, I32, r->count);
+        if (pure_clause(s))
+            error(t, "contract requires a pure method");
+        if (r->capability) return database_method(s, n, v);
+        Function *f = find_method(r, t);
+        if (f && operator_function(f) && !updates_receiver(f) &&
+            (f->member->overload || r->base || (n->b && !n->b->name)))
+            return named_operation(s, n, v, f);
+        if (f && (f->module == s->module || !private_name(f->name))) {
+            if (updates_receiver(f)) error(t, "a mutating member requires assignment syntax");
+            return invoke(s, n, f, v);
+        }
+        error(t, "unknown or private method '%s' on %s", t->text, record_name(r));
+    }
+    if (!sequence(v.type)) error(t, "cannot call '%s' on %s", t->text, type_string(v.type));
+    if (is(t, "len")) {
+        if (n->b) error(t, "len takes no arguments");
+        if ((v.type & LIST) && v.shape) return constant(s, t, I32 | (v.type & TAINT), v.shape);
+        if (string(v.type) && v.known) return constant(s, t, I32 | (v.type & TAINT), v.text->imm);
+        int dst = slots(s, t, 1);
+        emit(s, t, LENGTH, dst, v.slot, 0, 0);
+        return reference(dst, I32 | (v.type & TAINT));
+    }
+    if (is(t, "index") || is(t, "count")) {
+        if (is(t, "count") && byte_string(v.type) && !v.known && n->b && !n->b->next && !n->b->name &&
+            n->b->a && n->b->a->kind == LITERAL && n->b->a->token->kind == STRING && n->b->a->token->length == 1) {
+            int dst = slots(s, t, 1);
+            unsigned byte_value = (unsigned char)n->b->a->token->text[0];
+            emit(s, t, COUNT, dst, v.slot, 0, v.type | (byte_value << 8));
+            return reference(dst, I32 | (v.type & TAINT));
+        }
+        Type type = byte_string(v.type) ? STR | (v.type & TAINT) : wide_string(v.type) ? v.type : element(v.type);
+        Ref needle = single_argument(s, n, type);
+        if (row_record(v.type)) return row_search(s, t, v, needle, is(t, "index") ? FIND : COUNT);
+        if (string(v.type) && v.known && needle.known && !s->unevaluated)
+            return constant_search(s, t, v, needle, is(t, "index") ? FIND : COUNT);
+        int dst = slots(s, t, 1);
+        Instruction *i = emit(s, t, is(t, "index") ? FIND : COUNT, dst, v.slot, needle.slot, v.type);
+        if (i->op == FIND) fallible(s, i, NONE);
+        return reference(dst, I32 | (v.type & TAINT));
+    }
+    if (string(v.type) || is(t, "join")) return string_method(s, n, v);
+    if (is(t, "sum") || is(t, "min") || is(t, "max")) return reduction(s, t, v, n->b);
+    int dst = slots(s, t, 1);
+    if (list_depth(v.type) > 1 && (is(t, "sorted") || is(t, "sort")))
+        error(t, "ordering is not defined for %s", type_string(element(v.type)));
+    if (is(t, "sorted")) {
+        if (n->b) error(t, "sorted takes no arguments");
+        Record *row = row_record(v.type);
+        if (row) {
+            Ref result = reference(dst, v.type);
+            fallible(s, row_instruction(s, t, row, ROW_CLONE, dst, v.slot, 0, 0), ERROR);
+            fallible(s, row_update(s, t, result, SORT, 0, 0, 0), ERROR);
+            return result;
+        }
+        fallible(s, emit(s, t, CLONE, dst, v.slot, 0, v.type), ERROR);
+        fallible(s, emit(s, t, SORT, dst, 0, 0, v.type), ERROR);
+        return reference(dst, v.type);
+    }
+    if (list_mutator(t)) error(t, "mutating method requires a named list");
+    error(t, "unknown list method '%s'", t->text);
+}

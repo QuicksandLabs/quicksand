@@ -1,0 +1,68 @@
+#ifndef QS_RISC_FRAME_H
+#define QS_RISC_FRAME_H
+
+#include "risc.h"
+
+typedef struct {
+    uint64_t bits;
+    unsigned offset, uses;
+    uint8_t reg;
+    bool constant, written, pair, addressed;
+} RSlot;
+
+typedef struct RFunction {
+    Instance *instance;
+    Instruction *first;
+    Label entry, success, leave;
+    RSlot *slots;
+    unsigned *args;
+    unsigned incoming, outgoing, saved, frame;
+    bool calls, decimal, handlers;
+} RFunction;
+
+typedef struct RFailure {
+    Label label;
+    Label *landing;
+    Token *token;
+    Reason reason;
+    struct RFailure *next;
+} RFailure;
+
+static inline RFunction *r_callee(Risc *e, Instance *instance) {
+    if (!instance || !instance->retained || instance->ordinal >= (unsigned)e->program->instance_count)
+        fatal("invalid native call target");
+    return e->functions + instance->ordinal;
+}
+
+static inline RRegister r_reg(RSlot slot, unsigned part) {
+    return (RRegister)(slot.reg - 1 + part);
+}
+
+static inline RRegister r_destination(RFunction *f, int slot, RRegister scratch) {
+    RSlot dst = f->slots[slot];
+    return dst.reg ? r_reg(dst, 0) : scratch;
+}
+
+_Noreturn void r_unsupported(Risc *e, Token *site, const char *feature);
+Label *r_failure(Risc *e, Token *site, Reason reason);
+void r_prepare(Risc *e);
+void r_success(Risc *e);
+void r_prologue(Risc *e, RFunction *f);
+void r_epilogue(Risc *e, RFunction *f);
+void r_invoke(Risc *e, RFunction *f, Instruction *op);
+void r_result(Risc *e, RFunction *f, Instruction *op);
+RRegister r_read(Risc *e, RFunction *f, int slot, unsigned part, RRegister scratch);
+void r_write(Risc *e, RFunction *f, int slot, unsigned part, RRegister source);
+void r_math(Risc *e, RFunction *f, Instruction *op);
+void r_comparison(Risc *e, RFunction *f, Instruction *op);
+void r_convert(Risc *e, RFunction *f, Instruction *op);
+void r_intrinsic(Risc *e, RFunction *f, Instruction *op);
+void r_integer(Risc *e, Instruction *op, RRegister a, RRegister b);
+void r_power(Risc *e, RFunction *f, Instruction *op);
+void r_scale(Risc *e, RFunction *f, Instruction *op);
+void r_product(Risc *e);
+void r_function(Risc *e, RFunction *f);
+void r_startup(Risc *e);
+void r_runtime(Risc *e);
+
+#endif

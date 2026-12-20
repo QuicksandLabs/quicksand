@@ -1,0 +1,519 @@
+from support import CompilerCase
+
+
+class VariableArguments(CompilerCase):
+    def test_heterogeneous_and_empty_shapes(self):
+        self.output("""
+show(...args) { print(args, args.len(), ...args) }
+show(1, 2, "hello")
+show()
+show(false)
+""", "(1, 2, hello) 3 1 2 hello\n() 0\n(false,) 1 false\n")
+        hints = self.command("hints").stdout
+        for shape in [b"show((int, int, str))", b"show((bool))", b"show(())"]:
+            self.assertIn(shape, hints)
+
+    def test_positional_spreads_mix_in_source_order(self):
+        self.output("""
+value(int x) { print(x); return x }
+make() { print("pair"); return 2, 3 }
+show(int a, int b, int c, int d) { print(a, b, c, d) }
+show(value(1), ...make(), value(4))
+""", "1\npair\n4\n1 2 3 4\n")
+
+    def test_forward_heterogeneous_tuple(self):
+        self.output("""
+pack(...args) { return args }
+relay(...args) { return pack(...args) }
+print(relay(), relay(8), relay(1, "x", [2]))
+""", "() (8,) (1, x, [2])\n")
+
+    def test_spread_to_fixed_parameters_and_fields(self):
+        self.output("""
+struct Point { int x; int y }
+show(int x, int y) { print(x, y) }
+pair = (x=3, y=4)
+show(...pair)
+show(...pair, x=7)
+show(...(5, 6))
+print(Point(...pair, y=9), Point(...(1,2)))
+""", "3 4\n7 4\n5 6\nPoint(x=3, y=9) Point(x=1, y=2)\n")
+
+    def test_keyword_rest_absence_and_override(self):
+        self.output("""
+get(str url, ..kw opts) {
+    print(url, opts, opts.timeout ?? 30, opts.retries ?? 1)
+}
+get("a", timeout=5, retries=2)
+get("b")
+get("c", retries=4)
+defaults = (timeout=3, retries=0)
+get("d", ...defaults, timeout=9)
+""", "a (timeout=5, retries=2) 5 2\nb () 30 1\nc (retries=4,) 30 4\nd (timeout=9, retries=0) 9 0\n")
+
+    def test_keyword_defaults_only_run_when_missing(self):
+        self.output("""
+fallback() { print("fallback"); return 3 }
+get(..kw opts) { return opts.value ?? fallback() }
+print(get(value=1))
+print(get())
+""", "1\nfallback\n3\n")
+        self.reject("get(..kw opts) { return opts.timeout }\nprint(get(timeot=5))", "no field 'timeout'")
+
+    def test_fixed_generic_override_specializes_only_winning_value(self):
+        self.output("""
+generic T
+show(T x) { print(x) }
+a = (x=1,)
+b = (x="hi",)
+show(...a, x=false)
+show(...a, ...b)
+""", "false\nhi\n")
+
+    def test_positional_keyword_and_keyword_only(self):
+        self.output("""
+show(...rest, bool flag=false, ..kw opts) { print(rest, flag, opts) }
+a = (2, 3)
+b = (width=5, height=9)
+show(1, ...a, flag=true, ...b, width=10)
+show(5)
+""", "(1, 2, 3) true (width=10, height=9)\n(5,) false ()\n")
+
+    def test_print_spreads(self):
+        self.output("""
+relay(...args, ..kw opts) { print(...args, ...opts) }
+relay("hi", 2, sep="-")
+relay()
+print(...(1,2), ...(sep="-", end="!"), sep="+")
+""", "hi-2\n\n1+2!")
+
+    def test_floordiv_and_scalar_builtin_spreads(self):
+        self.output("""
+quotient(...args) { return floordiv(...args) }
+pair = (10, 5)
+uint64 n = 7
+print(floordiv(...pair), quotient(-7, 3), floordiv(...(n,), 2), floordiv(29,...(n,)))
+print(str(...(5,)), sum(...([1,2,3],)), copy(...([7],)))
+""", "2 -3 3 4\n5 6 [7]\n")
+        self.reject("print(floordiv(...[1,2]))", "only into a typed rest")
+        self.reject("print(floordiv(...(1,2,3)))", "two positional arguments")
+        self.reject("print(floordiv(...(x=1,y=2)))", "two positional arguments")
+
+    def test_method_shapes(self):
+        self.output("""
+class C {
+    int id
+    show(...args, ..kw opts) { print(this.id, args, opts.value ?? 0) }
+}
+c = C(4)
+c.show(1, 2, value=3)
+c.show()
+""", "4 (1, 2) 3\n4 () 0\n")
+
+    def test_invalid_rest_declarations(self):
+        for params, message in [
+            ("int ...xs=[1]", "rest parameter cannot have a default"),
+            ("...a, ...b", "only one positional rest"),
+            ("int ...a, str ...b", "only one positional rest"),
+            ("..kw opts, int x", "keyword rest must be the last"),
+            ("int ..kw opts", "keyword rest cannot have a declared type"),
+            ("copy int ...xs", "invalid rest parameter qualifier"),
+            ("...args, ..kw args", "duplicate parameter"),
+        ]:
+            with self.subTest(params=params):
+                self.reject(f"f({params}) {{}}", message)
+
+    def test_invalid_arguments(self):
+        for params, args, message in [
+            ("int a, int b", "...[1,2]", "only into a typed rest"),
+            ("int a, int ...xs", "...[1,2]", "only into a typed rest"),
+            ("...args", "...[1,2]", "only into a typed rest"),
+            ("...args", '...{"x":1}', "dictionary and set keys"),
+            ("...args", "...1", "a spread requires"),
+            ("...args", "...(x=1,y=2)", "unknown argument"),
+            ("int ...xs", "xs=[1,2]", "unknown argument"),
+            ("int ...xs", '"a"', "cannot convert str to int"),
+            ("..kw opts", "x=2, x=7", "supplied twice"),
+            ("int x", "x=2, ...(x=7,)", "supplied twice"),
+            ("int ...xs, bool flag=true", "flag=false, ...(1,2)", "positional argument after named"),
+        ]:
+            with self.subTest(params=params, args=args):
+                self.reject(f"f({params}) {{}}\nf({args})", message)
+
+
+class StackArguments(CompilerCase):
+    def test_all_primitive_representations(self):
+        cases = [
+            ("bool", "true, false, true"),
+            ("int8", "3, -2, 7"),
+            ("uint8", "0, 128, 255"),
+            ("int16", "300, -257, 740"),
+            ("uint16", "0, 32768, 65535"),
+            ("int", "1, -2147483648, 2147483647"),
+            ("uint32", "0, 2147483648, 4294967295"),
+            ("int64", "7, -9223372036854775808, 9223372036854775807"),
+            ("uint64", "0, 9223372036854775808, 18446744073709551615"),
+            ("float", "1.25, 2.5, 0.125"),
+            ("double", "1.25, 2.5, 0.125"),
+        ]
+        for ty, args in cases:
+            with self.subTest(ty=ty):
+                self.output(f"show({ty} ...xs) {{print(xs, xs.len())}}\nshow({args})\nshow()",
+                            f"[{args}] 3\n[] 0\n")
+                lower = self.command("lower").stdout
+                self.assertIn(b"arguments on stack, at most 3 elements", lower)
+                self.assertNotIn(b"rt_stack_args", lower)
+
+    def test_scalar_no_heap_even_with_literal_spreads(self):
+        self.output("""
+sum(int ...xs) { return xs.sum() }
+work() heap(0, static) {
+    return sum(...(1, 2), 3, ...(4, 5), ...[6, 7]) + sum(...[]) + sum()
+}
+print(work())
+""", "28\n")
+
+    def test_generic_element_type_and_empty_bound(self):
+        self.output("""
+generic T
+show(T a, T ...xs) { print(a, xs) }
+show(3)
+show(4, 5, 6)
+show("first", "next")
+""", "3 []\n4 [5, 6]\nfirst [next]\n")
+        self.reject("generic T\nf(T ...xs) {print(xs)}\nf()", "cannot infer the element type")
+
+    def test_generic_literals_defer_to_stronger_evidence(self):
+        self.output("""
+generic T
+show(T ...xs) { print(xs) }
+generic T
+pair(T first, T ...xs) { print(first, xs) }
+uint8 n = 3
+show(1, n, 2)
+show(1, 2.5)
+show(2.5, 1)
+show([], [1,2])
+pair(1, 2.5)
+pair(n, ...[])
+""", "[1, 3, 2]\n[1.0, 2.5]\n[2.5, 1.0]\n[[], [1, 2]]\n1.0 [2.5]\n3 []\n")
+        self.reject("generic T\nshow(T ...xs) {print(xs)}\nuint8 n=5\nshow(1000,n)", "literal does not fit uint8")
+
+    def test_generic_list_literal_spread_has_no_heap_cost(self):
+        self.output("""
+generic T
+show(T ...xs) { print(xs) }
+work() heap(0, static) { show(...[1, 2]); show(3, ...[4, 5]); show(...[], 7) }
+work()
+""", "[1, 2]\n[3, 4, 5]\n[7]\n")
+
+    def test_single_spread_borrows_strided_view(self):
+        self.output("""
+pack(int ...xs) { return xs.sum() }
+work(list(int) ys) heap(0) { return pack(...ys[::-1]) }
+print(work([1, 2, 3]))
+""", "6\n")
+        self.assertNotIn(b"arguments on stack", self.command("lower").stdout)
+
+    def test_single_spread_mutation_and_escape_are_isolated(self):
+        self.output("""
+show(int ...xs) { xs[0] = 99; print(xs) }
+forward(int ...xs) { return xs }
+ys = [1, 2, 3]
+show(...ys)
+zs = forward(...ys)
+zs[0] = 5
+print(ys, zs)
+""", "[99, 2, 3]\n[1, 2, 3] [5, 2, 3]\n")
+
+    def test_mixed_spread_range_proofs(self):
+        self.output("""
+sum(int ...xs) { return xs.sum() }
+sample(list(int) ys) heap(0) {
+    return sum(3, ...ys[:3], 4, ...ys[-2:], ...ys[:-3:-1], ...ys[3::-1])
+}
+print(sample([1, 2, 3, 4]))
+""", "37\n")
+        self.assertIn(b"rt_stack_args pack int", self.command("lower").stdout)
+
+    def test_unbounded_or_oversized_mixed_spread(self):
+        prefix = "count(int ...xs) {return xs.len()}\n"
+        self.reject(prefix + "measure(list(int) xs) {return count(1, ...xs)}", "build a list first")
+        self.reject(prefix + "measure(list(int) xs) {return count(1, ...xs[:500000])}", "stack limit")
+        self.reject(prefix + "xs = [1, 2]\nfor i in 1..12 { print(count(i,...xs)); xs.append(i) }",
+                    "mixed spread length is unbounded")
+
+    def test_managed_elements_and_lists(self):
+        self.output("""
+show(str ...xs) { print(xs, xs.len()) }
+rows(list(int) ...xs) { print(xs, xs.len()) }
+labels = ["a", "b"]
+show("first", ...labels, "last", ...labels[::-1])
+rows([1, 2], [3, 4])
+""", "[first, a, b, last, b, a] 6\n[[1, 2], [3, 4]] 2\n")
+
+    def test_managed_alias_outlives_call(self):
+        self.output("""
+keep(str ...xs) { return xs }
+exercise() heap(2048) {
+    for i in 1..1000 {
+        a = keep("test" + str(i), "b" + str(i))
+        b = keep("other", "row")
+        assert a[0] == "test" + str(i) && a[1] == "b" + str(i)
+        assert b[0] == "other"
+    }
+}
+exercise()
+""", "")
+
+    def test_escape_requires_storage_even_through_aliases(self):
+        prefix = """
+id(list(int) values) { return values }
+nested(list(int) ...rows) { return rows[0] }
+first(...args) { return args.0 }
+"""
+        for result in ["xs", "xs[::-1]", "(name=\"row\", data=xs)", "id(xs)", "nested(xs)", "first(xs, 42)"]:
+            with self.subTest(result=result):
+                self.fails(prefix + f"""
+get(int ...xs) {{ return {result} }}
+exercise() heap(0) {{ print(get(1, 2, 3)) }}
+exercise()
+""", "OutOfMemory", "err")
+
+    def test_read_only_forwarding_uses_no_heap(self):
+        self.output("""
+count(list(int) values) { return values.len() }
+size(int ...xs) { return count(xs) }
+exercise() heap(0) { print(size(1, 2, 3)) }
+exercise()
+""", "3\n")
+
+    def test_escape_changed_with_identical_signature(self):
+        source = """
+list(int) keep(list(int) old, int ...xs) { return old }
+use(list(int) old) heap(0) { return keep(old, 1, 2, 3) }
+print(use([8]))
+"""
+        self.output(source, "[8]\n")
+        self.output(source, "[8]\n")
+        self.fails(source.replace("return old", "return xs"), "OutOfMemory", "err")
+        self.output(source, "[8]\n")
+
+    def test_inlining_unrolling_and_register_pins(self):
+        self.output("""
+inline pack(int ...xs) { return xs.sum() }
+inline work(int a) { return pack(1, a, 3) }
+check(int a) {
+    saved1 int x = a
+    saved2 int y = a + 1
+    z = pack(x, y, a)
+    release x
+    release y
+    unroll(4) for i in 1..12 { z += work(i) }
+    return z
+}
+print(check(5))
+""", "142\n")
+
+    def test_stack_limit_and_pack_limit(self):
+        self.fails("pack(int ...xs){return xs.sum()}\nwork() stack(256) {return pack(1,2,3)}\nprint(work())",
+                   "StackOverflow")
+        args = ",".join(map(str, range(64)))
+        self.output(f"pack(int ...xs) {{return xs.sum()}}\nprint(pack({args}))", "2016\n")
+        self.reject(f"pack(...xs) {{return xs.len()}}\nprint(pack(...({args}), 3))",
+                    "too many arguments after spreading")
+
+
+class StackedRecords(CompilerCase):
+    layouts = ("aos", "soa", "aosoa(8)", "aosoa(simd)", "aosoa(line)")
+
+    def test_layout_and_strided_mixed_spread(self):
+        source = """
+LAYOUT dataclass R { int x; str name; list(int) values }
+show(R ...rows) {
+    print(rows.len(), rows[0].name, rows[-1].x)
+    for item in rows[::-1][1::2] { print(item.x, item.values[0]) }
+}
+work(list(R) table) heap(0) {
+    show(table[0], ...table[:-3:-1], table[-1], ...table[:3], table[1])
+}
+soa table = [R(k, "n" + str(k), [k + 10]) for k in 1..8]
+work(table)
+"""
+        for layout in self.layouts:
+            with self.subTest(layout=layout):
+                self.output(source.replace("LAYOUT", layout), "8 n1 2\n3 13\n1 11\n7 17\n1 11\n")
+                self.assertIn(b"rt_stack_rows pack R arguments on stack", self.command("lower").stdout)
+
+    def test_snapshot_and_copy_on_write(self):
+        source = """
+LAYOUT dataclass R { int x; str name; list(int) values }
+show(R ...rows) {
+    saved = rows[::-1]
+    rows[0].values[0] = 101
+    rows[-1].name = "new"
+    print(rows[0].values, rows[-1].name, saved[-1].values, saved[0].name)
+}
+aosoa(4) table = [R(k, "n" + str(k), [k + 10]) for k in 1..8]
+show(table[0], ...table[:3], table[1])
+print(table[0].values, table[1].name)
+"""
+        for layout in self.layouts:
+            with self.subTest(layout=layout):
+                self.output(source.replace("LAYOUT", layout), "[101] new [11] n2\n[11] n2\n")
+
+    def test_escape_through_returned_view_and_helper(self):
+        source = """
+LAYOUT dataclass R { int x; str name; list(int) values }
+take(list(R) items) { return items }
+reverse(R ...rows) { return take(rows[::-1]) }
+make(int n) {
+    a = R(n, "first" + str(n), [n])
+    b = R(n, "last" + str(n), [n + 1])
+    return reverse(a, b)
+}
+for i in 1..100 {
+    a = make(i)
+    b = make(i + 1)
+    assert a[0].values[0] == i + 1 && a[1].name == "first" + str(i)
+    assert b[0].values[0] == i + 2 && b[1].name == "first" + str(i + 1)
+}
+"""
+        for layout in self.layouts:
+            with self.subTest(layout=layout):
+                self.output(source.replace("LAYOUT", layout), "")
+
+    def test_tuple_and_generic_records(self):
+        self.output("""
+f((int, str) ...xs) { print(xs) }
+generic T
+show(T ...xs) { print(xs) }
+struct R { int x }
+f(...[(1,"a"), (2,"b")])
+show(R(2), R(5))
+""", "[(1, a), (2, b)]\n[R(x=2), R(x=5)]\n")
+
+    def test_exact_row_type(self):
+        source = """
+dataclass A { int x }
+dataclass B extends A { int y }
+show(A ...xs) { print(xs) }
+"""
+        for arg in ("B(1, 2)", "...(B(1, 2),)", "...[B(1, 2)]"):
+            with self.subTest(arg=arg):
+                self.reject(source + f"show({arg})", "collection element must be exactly A")
+
+
+class WorkerArguments(CompilerCase):
+    def test_bounded_mixed_spread_with_handle_transfers(self):
+        self.output("""
+worker(int ...xs) { return xs.sum() }
+run_one(list(int) ys) {
+    for i in 0..25 {
+        t=thread.start(worker, i, ...ys[:2], i + 1)
+        moved=t
+        value=join(moved)
+        assert value == i + i + 8
+    }
+}
+run_one([3,4,5])
+""", "")
+
+    def test_direct_worker_mixed_spreads(self):
+        self.output("""
+worker(int ...xs){return xs.sum()}
+x=[1,2]
+t=thread.start(worker,3,...x[::-1])
+print(join(t))
+""", "6\n")
+        self.output("""
+dataclass R { int value; str name }
+worker(R ...xs) { return xs[::-1] }
+soa ys = [R(1,"one"), R(2,"two"), R(3,"three")]
+t = thread.start(worker, R(4,"four"), ...ys[::-1], R(5,"five"))
+print(join(t))
+""", "[R(value=5, name=five), R(value=1, name=one), R(value=2, name=two), "
+            "R(value=3, name=three), R(value=4, name=four)]\n")
+
+    def test_unknown_worker_lengths_and_growth_are_rejected(self):
+        self.reject("""
+worker(int ...xs){ return xs.sum() }
+run_one(list(int) items) {
+    h = thread.start(worker, 1, ...items)
+    return join(h)
+}
+print(run_one([1,2]))
+""", "mixed spread length is unbounded")
+        self.reject("""
+worker(int ...xs) { return xs.sum() }
+x=[1,2]
+for i in 0..3 { t=thread.start(worker, 3, ...x); print(join(t)); x.append(i) }
+""", "mixed spread length is unbounded")
+
+    def test_join_bounds_and_worker_outcomes_stay_checked(self):
+        self.fails("""
+worker(int ...xs){ return xs }
+run_one(list(int) ys, int n) {
+    t=thread.start(worker,3,...ys[:3], 7)
+    moved=t
+    return join(moved)[n]
+}
+print(run_one([5],3))
+""", "OutOfBounds")
+        self.fails("""
+worker(int ...xs) { return xs[4] }
+x=[1,2]
+t=thread.start(worker,3,...x[::-1])
+print(join(t))
+""", "Panicked", "err")
+
+    def test_direct_typed_worker(self):
+        self.output("""
+worker(int ...inputs) { return inputs.sum() }
+h = thread.start(worker, 1,2,3)
+print(join(h))
+""", "6\n")
+
+    def test_borrowed_slice_through_multiple_frames(self):
+        self.output("""
+worker(list(int) items) { return items }
+start(list(int) rows) { return thread.start(worker, rows[::-1]) }
+helper(list(int) rows) { return start(rows[1:]) }
+fork_worker(int ...inputs) { return helper(inputs) }
+run_one(int i) { return fork_worker(i, i+1, i+2, i+3, i+4) }
+for i in 1..25 {
+    a = run_one(i)
+    b = run_one(i + 10)
+    y = join(b)
+    x = join(a)
+    assert y == [i+14, i+13, i+12, i+11]
+    assert x == [i+4, i+3, i+2, i+1]
+}
+""", "")
+
+    def test_worker_spread_after_reversed_row_views(self):
+        self.output("""
+soa dataclass R { int x; str name; list(int) data }
+worker(R ...inputs) { return inputs[::-1] }
+send(list(R) xs) { return thread.start(worker, ...xs[1:]) }
+start(R ...inputs) { return send(inputs[::-1]) }
+fork_worker(int n) {
+    return start(R(n,"first"+str(n),[n]), R(n+1, "last"+str(n), [n+1]))
+}
+for i in 1..25 {
+    a = fork_worker(i)
+    b = fork_worker(i+1)
+    x = join(a)
+    y = join(b)
+    assert x[0].name == "first" + str(i) && x[0].data[0] == i
+    assert y[0].name == "first" + str(i+1) && y[0].data[0] == i + 1
+}
+""", "")
+
+    def test_direct_record_worker(self):
+        self.output("""
+aosoa(4) dataclass R { str x; list(int) n }
+worker(R ...rows) { return rows[0].n[0], rows[-1].x }
+a = thread.start(worker, R("ok", [7]), R("end", [9]))
+print(join(a))
+""", "(7, end)\n")

@@ -1,0 +1,490 @@
+#include "check.h"
+#include "unicode.h"
+
+Ref index_value(Check *s, Node *n, bool *relative) {
+    if (n->next) error(n->next->token, "built-in indexing requires exactly one index");
+    Ref index = value(s, n, UNKNOWN);
+    if (!integer(index.type) || (index.type & WRAP)) error(n->token, "expected a checked integer index");
+    if (unqualified(index.type) == U64) index = convert(s, n->token, index, I64, true);
+    *relative = n->kind == UNARY && literal(n) && n->a->token->kind == NUMBER;
+    if (*relative && !index.bits) error(n->token, "negative zero is not a valid index");
+    if (s->exclusive) observe_index(s, n, index, *relative);
+    return index;
+}
+
+Ref prefetch(Check *s, Node *n) {
+    Token *name = n->a->token;
+    Node *arg = n->b;
+    if (!arg || arg->name || (arg->next && (arg->next->next ||
+        (arg->next->name && !is(arg->next->name, "locality")))))
+        error(name, "prefetch takes a list or string and an optional locality");
+    Node *address = arg->a;
+    bool indexed = address->kind == INDEX;
+    Ref base = value(s, indexed ? address->a : address, UNKNOWN);
+    if (!sequence(base.type)) error(address->token, "prefetch requires a list or string");
+    if (row_record(base.type)) unsupported(address->token, "prefetch of a row list");
+    bool relative = false;
+    Ref index = indexed ? index_value(s, address->b, &relative) : (Ref){0};
+    unsigned locality = 3;
+    if (arg->next) {
+        Ref level = value(s, arg->next->a, UNKNOWN);
+        if (!integer(level.type) || !level.known || level.bits > 3)
+            error(arg->next->token, "prefetch locality must be a constant integer from 0 to 3");
+        locality = (unsigned)level.bits;
+    }
+    unsigned flags = base.type | (relative ? RELATIVE : 0) | (locality << 24);
+    Instruction *op = emit(s, address->token, PREFETCH, 0, base.slot, index.slot, flags);
+    if (indexed) fallible(s, op, PANIC);
+    return reference(0, VOID);
+}
+
+static int scalar_items(Check *s, Token *site, Type type, Ref *items, int count) {
+    if (count > MAX_ARGS || (!integer(type) && !floating(type) && unqualified(type) != BOOL)) return 0;
+    int first = items[0].slot;
+    bool dense = first > s->instance->arguments;
+    for (int j = 0; j < count; ++j) {
+        if (items[j].type != type) return 0;
+        if (items[j].slot != first + j) dense = false;
+    }
+    if (dense) return first;
+    if (count + 1 > MAX_SLOTS - s->instance->slots) return 0;
+    first = slots(s, site, count);
+    for (int j = 0; j < count; ++j) emit(s, site, COPY, first + j, items[j].slot, 0, type);
+    return first;
+}
+
+Ref literal_list(Check *s, Node *n, Type expected, uint32_t shape, uint8_t policy) {
+    _Static_assert(MAX_SLOTS < (LIST_LEVEL >> 8), "literal length must fit below the list depth");
+    Type ty = expected & LIST ? element(expected) : UNKNOWN;
+    int count = 0;
+    for (Node *item = n->a; item; item = item->next) ++count;
+    if (shape && (unsigned)count != shape)
+        error(n->token, "fixed array requires %u elements, got %d", shape, count);
+    if (!count && !ty) error(n->token, "empty list needs an element type, use list(int) or another annotation");
+    Ref *items = allocate((size_t)count * sizeof(Ref));
+    int index = 0;
+    for (Node *item = n->a; item; item = item->next) {
+        if (!(expected & LIST) && item->kind == ARRAY && !item->a) {
+            ++index;
+            continue;
+        }
+        Ref v = row_record(expected) ? row_value(s, item, ty) : value(s, item, expected & LIST ? ty : UNKNOWN);
+        if (item->next && ((v.type & LIST) || record(v.type)) && (item->kind == IDENT || item->kind == FIELD))
+            v = snapshot(s, item->token, v, false);
+        if (ty && record(ty) && !record(ty)->tuple && record(v.type) != record(ty))
+            error(item->token, "collection elements need the same concrete type, use a dynamic view for subclasses");
+        ty = common(ty, v.type, item->token);
+        items[index++] = v;
+    }
+    index = 0;
+    for (Node *item = n->a; item; item = item->next, ++index)
+        if (!items[index].type) items[index] = value(s, item, ty);
+    Type list = list_type(n->token, ty);
+    Record *row = row_record(list);
+    if (shape && !row) {
+        int first = scalar_items(s, n->token, ty, items, count);
+        if (first) return fixed_storage(s, n->token, reference(first, ty), list, shape, policy, ARRAY_VALUES);
+    }
+    Ref result;
+    if (shape) result = fixed_storage(s, n->token, (Ref){0}, list, shape, policy, ARRAY_ELEMENTS);
+    else {
+        result = reference(slots(s, n->token, 1), list);
+        Instruction *make = emit(s, n->token, NEW_LIST, result.slot, 0, 0, ((unsigned)count << 8) | list);
+        if (row) row_creation(s, make, row, policy, (unsigned)count);
+        if (count) fallible(s, make, ERROR);
+    }
+    for (int i = 0; i < count; ++i) {
+        Ref item = convert(s, n->token, items[i], ty, false);
+        if (row) row_instruction(s, n->token, row, ROW_APPEND, result.slot, item.slot, 0, 0);
+        else {
+            Instruction *add = emit(s, n->token, APPEND, result.slot, item.slot, 0, list);
+            if (!shape) fallible(s, add, ERROR);
+        }
+    }
+    return result;
+}
+
+Ref collection(Check *s, Node *n, Type expected) {
+    if (n->kind == ARRAY) return literal_list(s, n, expected, 0, n == s->row_source ? s->row_layout : 0);
+    Ref base = value(s, n->a, UNKNOWN);
+    if (n->b && !literal(n->b) && !row_record(base.type))
+        base = preserve_operand(s, n->token, base, n->b);
+    if (table_type(base.type)) {
+        if (n->kind != INDEX || n->b->next) error(n->token, "a dictionary takes one key");
+        int cursor = existing_entry(s, base, n->b);
+        if (cursor && table_item(base.type)) {
+            lookup(s, n->b->token, true);
+            return table_projection(s, n->token, base, cursor, true);
+        }
+        Ref key = value(s, n->b, literal(n->b) ? table_key(base.type) : UNKNOWN);
+        return table_lookup(s, n->token, base, key, LOOKUP_VALUE);
+    }
+    if (n->kind == INDEX && record(base.type) && !vector_type(base.type))
+        return read_indices(s, n, base);
+    if (!sequence(base.type)) error(n->token, "indexing requires a list or string");
+    bool relative;
+    if (n->kind == INDEX) {
+        Ref index = index_value(s, n->b, &relative);
+        if (row_record(base.type)) return row_get(s, n->token, base, index.slot, relative ? RELATIVE : 0, true);
+        if (string(base.type) && base.known && index.known && !s->unevaluated) {
+            uint64_t at = index.bits + (relative ? base.text->imm : 0);
+            if (at >= base.text->imm) constant_failure(s, n->token, P_INDEX);
+            if (wide_string(base.type))
+                return constant(s, n->token, element(base.type), read_unit16(base.text->text + at * 2));
+            return constant(s, n->token, element(base.type), (unsigned char)base.text->text[at]);
+        }
+        int dst = slots(s, n->token, 1);
+        unsigned flags = base.type | (relative ? RELATIVE : 0);
+        fallible(s, emit(s, n->token, GET, dst, base.slot, index.slot, flags), PANIC);
+        return reference(dst, element(base.type));
+    }
+    int dst = slots(s, n->token, 1);
+    int args = slots(s, n->token, 3);
+    Node *bounds[] = {n->b, n->c, n->d};
+    unsigned flags = row_record(base.type) ? LIST : base.type;
+    unsigned negative[] = {RELATIVE, REL_END, REL_STEP};
+    for (int i = 0; i < 3; ++i) {
+        if (!bounds[i]) {
+            if (i == 0) flags |= OMIT_START;
+            if (i == 1) flags |= OMIT_END;
+            emit(s, n->token, CONSTANT, args + i, 0, 0, i == 2);
+            continue;
+        }
+        Ref bound = index_value(s, bounds[i], &relative);
+        if (relative) flags |= negative[i];
+        if (i == 2) {
+            if (bound.known && !bound.bits) error(bounds[i]->token, "slice step cannot be zero");
+            if ((unqualified(base.type) == UTF8 || wide_string(base.type)) && (!bound.known || bound.bits != 1))
+                error(bounds[i]->token, "%s slices require a step of one", type_string(base.type));
+        }
+        emit(s, bounds[i]->token, COPY, args + i, bound.slot, 0, bound.type);
+    }
+    bool encoded = unqualified(base.type) == UTF8 || wide_string(base.type);
+    fallible(s, emit(s, n->token, VIEW, dst, base.slot, args, flags), PANIC | (encoded ? ERROR : 0));
+    return reference(dst, base.type);
+}
+
+static void branch_if(Check *s, Token *t, Operator op, Ref a, Ref b, Label *target) {
+    emit(s, t, IF_COMPARE, 0, a.slot, b.slot, a.type | (op << 8))->target = target;
+}
+
+static bool read_only_iteration(Instruction *first, Instruction *entry, Ref base, Ref index) {
+    Type item = element(base.type);
+    if (!integer(item) && !floating(item) && unqualified(item) != BOOL) return false;
+    for (Instruction *op = first; op; op = op->next) {
+        if (op == entry || op->op == IF_TAG || op->op == IF_REASON) continue;
+        if (op->dst == base.slot) return false;
+        if (op->a == base.slot && (op->op == POP || op->op == REMOVE)) return false;
+        if ((op->a == index.slot || op->b == index.slot || op->c == index.slot) &&
+            !(op->op == GET && op->a == base.slot && op->b == index.slot && !op->reasons)) return false;
+    }
+    return true;
+}
+
+Ref iteration_item(Check *s, Token *t, Variable *v) {
+    int base = v->collection;
+    if (table_type(v->collection_type))
+        return table_projection(s, t, reference(base, v->collection_type), v->index, true);
+    if (row_record(v->collection_type))
+        return row_get(s, t, reference(base, v->collection_type), v->index, v->column * ROW_COLUMN, false);
+    ListPlace *path = v->path;
+    if (path) {
+        base = path->base;
+        Type type = v->collection_type + path->count * LIST_LEVEL;
+        for (unsigned j = 0; j < path->count; ++j) {
+            int dst = slots(s, t, 1);
+            unsigned flags = type | (path->relative & (1u << j) ? RELATIVE : 0);
+            fallible(s, emit(s, t, GET, dst, base, path->indices + (int)j, flags), PANIC);
+            base = dst;
+            type = element(type);
+        }
+    }
+    int dst = slots(s, t, 1);
+    Instruction *op = emit(s, t, GET, dst, base, v->index, v->collection_type);
+    if (path && path->count) fallible(s, op, PANIC);
+    return reference(dst, v->ref.type);
+}
+
+static ListPlace *iteration_path(Check *s, Node *receiver) {
+    Node *root = receiver;
+    unsigned count = 0;
+    while (root->kind == INDEX) {
+        ++count;
+        root = root->a;
+    }
+    if (!count && root->kind == IDENT) {
+        Variable *var = lookup(s, root->token, false);
+        if (!var || (!var->collection && !row_record(var->ref.type))) return NULL;
+    }
+    Type type = stored_type(s, root);
+    if (table_type(type) && count) {
+        --count;
+        type = table_item(type);
+    }
+    if (list_depth(type) <= count || view_list(type)) return NULL;
+    ListPlace *path = allocate(sizeof(*path));
+    *path = list_place(s, receiver, LIST_ITERATE);
+    return path;
+}
+
+static bool stable_path(Instruction *entry, ListPlace *path, Ref base, Ref index) {
+    for (Instruction *op = entry->next; op; op = op->next) {
+        if (op->dst == path->base || ((op->op == POP || op->op == REMOVE) && op->a == path->base)) return false;
+    }
+    for (Instruction **link = &entry->next; *link; link = &(*link)->next) {
+        Instruction *op = *link;
+        int slot = path->base;
+        unsigned j = 0;
+        for (; j < path->count; ++j) {
+            if (!op || op->op != GET || op->a != slot || op->b != path->indices + (int)j) break;
+            slot = op->dst;
+            op = op->next;
+        }
+        if (j == path->count && op && op->op == GET && op->a == slot && op->b == index.slot) {
+            op->a = base.slot;
+            op->target = NULL;
+            op->reasons = 0;
+            op->handled = 0;
+            *link = op;
+        }
+    }
+    return true;
+}
+
+static void borrow_table_value(Check *s, Token *name, Ref table, Ref cursor, bool readonly) {
+    if (is(name, "_")) return;
+    Type type = table_item(table.type) | table_taint(table.type);
+    Ref ref = reference(slots(s, name, 1), type);
+    Variable *var = declare(s, name, ref, readonly);
+    var->parameter = true;
+    var->collection = table.slot;
+    var->index = cursor.slot;
+    var->collection_type = table.type;
+}
+
+static void table_bindings(Check *s, Loop *loop, Node *receiver, Node *second, Ref base, Ref index, Variable *source) {
+    Node *n = loop->node;
+    bool values = receiver != n->b && is(n->b->name, "values");
+    bool pairs = receiver != n->b && is(n->b->name, "items");
+    if (pairs != (second != NULL) || (second && second->next))
+        error(n->token, "dictionary items() requires a key and a value binding");
+    if (receiver != n->b && !table_item(base.type)) error(n->token, "expected a dictionary");
+    if (source && receiver->kind == FIELD) {
+        loop->object = source;
+        loop->field = receiver;
+    }
+    loop->table = base.slot;
+    loop->cursor = index.slot;
+    bool readonly = source && source->immutable;
+    if (values) borrow_table_value(s, n->name, base, index, readonly);
+    else if (!is(n->name, "_")) {
+        Ref key = table_projection(s, n->name, base, index.slot, false);
+        loop->key = declare(s, n->name, key, true);
+        loop->key->parameter = true;
+    }
+    if (second) borrow_table_value(s, second->token, base, index, readonly);
+}
+
+static void tuple_bindings(Check *s, Node *n, Node *second, Ref base, int index, Variable *source) {
+    Record *r = row_record(base.type);
+    if (!r || !r->tuple) error(second->token, "multiple loop variables require a collection of pairs or tuples");
+    int count = 1;
+    for (Node *extra = second; extra; extra = extra->next) ++count;
+    if (r->count != count) error(second->token, "expected %d loop variables for this tuple", r->count);
+    for (int j = 0; j < count; ++j) {
+        Token *name = j ? second->token : n->name;
+        if (j) second = second->next;
+        if (is(name, "_")) continue;
+        Ref ref = reference(slots(s, name, 1), r->fields[j].type | (base.type & TAINT));
+        Variable *var = declare(s, name, ref, source && source->immutable);
+        var->parameter = true;
+        var->path = s->loop->path;
+        var->collection = base.slot;
+        var->index = index;
+        var->collection_type = base.type;
+        var->column = (uint16_t)(j + 1);
+    }
+}
+
+Ref each(Check *s, Node *n, Type expected) {
+    Token *t = n->token;
+    bool range = n->b->kind == RANGE;
+    bool collect = n->kind == COMPREHENSION;
+    bool quantify = n->kind == QUANTIFIER;
+    bool universal = is(t, "every");
+    bool table = false;
+    Node *second = collect ? n->d : n->kind == EACH ? n->a : NULL;
+    Node *receiver = n->b;
+    if (receiver->kind == METHOD && !receiver->b &&
+        (is(receiver->name, "items") || is(receiver->name, "keys") || is(receiver->name, "values")) &&
+        (table_type(stored_type(s, receiver->a)) || (second && is(receiver->name, "items"))))
+        receiver = receiver->a;
+    Variable *scope = s->vars, *source = NULL;
+    bool was_borrowed = false;
+    ListPlace *path = NULL;
+    Ref index, limit, base = {0}, result = {0};
+    bool bounded = false;
+    Instruction *begin = NULL, *end = NULL;
+    Type item;
+    if (range) {
+        Ref lo = value(s, n->b->a, UNKNOWN);
+        Ref hi = value(s, n->b->b, UNKNOWN);
+        item = common(lo.type, hi.type, t);
+        if (item & TAINT) error(t, "tainted range endpoints must be parsed or bounded");
+        if (!integer(item)) error(t, "range endpoints must be integers");
+        lo = convert(s, t, lo, item, false);
+        hi = convert(s, t, hi, item, false);
+        bounded = lo.known && hi.known;
+        Type counter = width(item) < 64 ? I64 : item;
+        index = reference(slots(s, t, 1), counter);
+        limit = reference(slots(s, t, 1), counter);
+        emit(s, t, COPY, index.slot, lo.slot, 0, counter);
+        emit(s, t, COPY, limit.slot, hi.slot, 0, counter);
+    } else {
+        Variable *views = named_view_list(s, receiver);
+        if (!views) path = iteration_path(s, receiver);
+        base = path ? path->target : views ? views->ref : value(s, receiver, UNKNOWN);
+        table = table_type(base.type);
+        if (!table && !sequence(base.type)) error(t, "expected a range, list or string, dictionary or set");
+        if (table && (n->unroll || (n->kind == EACH && (n->peel || n->interleave))))
+            error(t, "loop directives require a counted range or a sequential collection");
+        item = table ? table_key(base.type) | table_taint(base.type) : element(base.type);
+        Node *root = receiver;
+        while (root->kind == FIELD) root = root->a;
+        if (path) {
+            source = path->root;
+            was_borrowed = path->borrowed;
+        } else if (root->kind == IDENT) {
+            source = lookup(s, root->token, true);
+            was_borrowed = source->borrowed;
+            source->borrowed = true;
+        }
+        index = reference(slots(s, t, 1), I64);
+        begin = emit(s, t, CONSTANT, index.slot, 0, 0, 0);
+        limit = reference(slots(s, t, 1), table ? BOOL : I64);
+        if (!table) end = emit(s, t, LENGTH, limit.slot, base.slot, 0, 0);
+    }
+    Instruction *make = NULL;
+    if (collect) {
+        result.slot = slots(s, t, 1);
+        make = emit(s, t, n->mode == BUILD_LIST ? NEW_LIST : TABLE_CLEAR, result.slot, 0, 0, 0);
+    }
+    if (quantify) {
+        result = constant(s, t, BOOL, universal);
+        result.known = false;
+    }
+    bounded |= base.shape != 0;
+    Ref remaining = loop_limit(s, n->bound, &bounded);
+    Loop loop = {.step = label(), .end = label(), .node = n, .outer = s->loop, .scope = s->vars, .path = path};
+    s->loop = &loop;
+    Label *start = label();
+    start->alignment = n->alignment;
+    invariants(s, n);
+    if (table) {
+        emit(s, t, TABLE_STEP, limit.slot, base.slot, index.slot, 0);
+        jump(s, t, IF_FALSE, limit.slot, loop.end);
+    } else branch_if(s, t, range ? GT : GE, index, limit, loop.end);
+    Instruction *entry = s->instance->last;
+    unsigned previous_index = s->instance->reason_mask & (1u << P_INDEX);
+    loop_header(s, &loop, start);
+    start->unroll = n->unroll;
+    if (n->kind == EACH) {
+        start->peel = (uint16_t)n->peel;
+        start->interleave = n->interleave;
+    }
+    start->counted = !table;
+    start->bounded_loop = bounded;
+    start->first_slot = (uint16_t)s->instance->slots;
+    if (loop_directive(start)) s->instance->last->token = t;
+    charge_iteration(s, n->bound, remaining);
+    if (table) table_bindings(s, &loop, receiver, second, base, index, source);
+    else if (second) tuple_bindings(s, n, second, base, index.slot, source);
+    else if (!is(n->name, "_")) {
+        int dst = slots(s, t, 1);
+        bool readonly = string(base.type) ? base.access == TEXT_READ : source && source->immutable;
+        readonly = s->instance->function->parallel || (!range && readonly);
+        Variable *var = declare(s, n->name, reference(dst, item), readonly);
+        var->parameter = true;
+        if (range) emit(s, t, COPY, dst, index.slot, 0, item);
+        else if (view_list(base.type)) {
+            emit(s, n->b->token, READ_BINDING, 0, base.slot, 0, 0);
+            emit(s, t, VIEW_AT, dst, base.slot, index.slot, 0);
+            emit(s, n->name, WRITE_BINDING, dst, 0, 0, 0);
+            track_view(s, var, view_owners(s, source));
+        } else {
+            var->path = path;
+            var->collection = base.slot;
+            var->index = index.slot;
+            var->collection_type = base.type;
+            var->collection_access = base.access;
+        }
+    }
+    if (quantify) {
+        Reason previous = s->contract;
+        if (!previous || previous == P_ASSERT) s->contract = P_INVARIANT;
+        Ref test = predicate(s, n->a);
+        s->contract = previous;
+        result.type |= (test.type | item) & TAINT;
+        emit(s, t, COPY, result.slot, test.slot, 0, BOOL);
+        jump(s, t, universal ? IF_FALSE : IF_TRUE, result.slot, loop.end);
+    } else if (collect) {
+        if (n->c) branch_condition(s, t, IF_FALSE, n->c, loop.step, 0);
+        if (n->mode == BUILD_LIST) {
+            Ref v = row_record(expected) ? row_value(s, n->a, element(expected)) :
+                    value(s, n->a, expected & LIST ? element(expected) : UNKNOWN);
+            result.type = list_type(t, v.type) | (item & TAINT);
+            Record *row = row_record(result.type);
+            if (row) {
+                row_creation(s, make, row, n == s->row_source ? s->row_layout : 0, 0);
+                fallible(s, row_instruction(s, t, row, ROW_APPEND, result.slot, v.slot, 0, 0), ERROR);
+            } else {
+                make->imm = result.type;
+                fallible(s, emit(s, t, APPEND, result.slot, v.slot, 0, result.type), ERROR);
+            }
+        } else {
+            collect_table(s, n, expected, &result);
+            result.type |= item & TAINT;
+            make->imm = result.type;
+        }
+    } else {
+        statement(s, n->d);
+    }
+    bind_label(s, loop.step);
+    invariants(s, n);
+    bool stable = !path || !path->count || stable_path(entry, path, base, index);
+    if (path && path->count && stable && !previous_index) {
+        unsigned index_failure = 0;
+        for (Instruction *op = entry->next; op; op = op->next)
+            index_failure |= op->reasons & ~op->handled;
+        if (!(index_failure & (1u << P_INDEX))) s->instance->reason_mask &= ~(1u << P_INDEX);
+    }
+    if (table) {
+        emit(s, t, TABLE_STEP, limit.slot, base.slot, index.slot, 0);
+        jump(s, t, IF_TRUE, limit.slot, start);
+    } else if (!range && stable && read_only_iteration(end->next, entry, base, index)) {
+        begin->op = ITER_BEGIN;
+        begin->a = base.slot;
+        end->op = ITER_END;
+        end->imm = base.type;
+        entry->imm = I64 | (EQ << 8);
+        for (Instruction *op = entry->next; op; op = op->next)
+            if (op->op == GET && op->b == index.slot) op->op = ITER_LOAD;
+        emit(s, t, ITER_NEXT, index.slot, base.slot, index.slot, base.type);
+        branch_if(s, t, NE, index, limit, start);
+    } else {
+        bool full = range && width(item) == 64;
+        if (full) branch_if(s, t, EQ, index, limit, loop.end);
+        Ref one = constant(s, t, index.type, 1);
+        emit(s, t, MATH, index.slot, index.slot, one.slot, index.type | (ADD << 8));
+        if (full) jump(s, t, JUMP, 0, start);
+        else branch_if(s, t, range ? LE : LT, index, limit, start);
+    }
+    start->past_slot = (uint16_t)s->instance->slots;
+    if (loop.motion) check_motion(s, &loop);
+    bind_label(s, loop.end);
+    s->loop = loop.outer;
+    if (source) source->borrowed = was_borrowed;
+    if (path && path->row) leave_row_list(path);
+    leave(s, scope);
+    return result;
+}

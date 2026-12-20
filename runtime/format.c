@@ -1,0 +1,324 @@
+#include "swiss.h"
+
+typedef size_t (*RealText)(char *, double, bool);
+
+typedef struct {
+    unsigned char *out;
+    size_t length, capacity;
+    bool print;
+    RealText real;
+} Writer;
+
+typedef bool (*Render)(Writer *, Value, Type);
+
+enum { PRINT_BYTES = 1024 };
+
+static size_t format_real(char *dest, double value, bool single) {
+    return real_text(dest, value, single);
+}
+
+int rt_print_integer(uint64_t bits, unsigned is_signed) {
+    bool sign = is_signed && bits >> 63;
+    char text[21];
+    size_t length = decimal(text, sign ? -bits : bits, sign);
+    return rt_output_zf(1, (const unsigned char *)text, length);
+}
+
+int rt_print_real(uint64_t bits, unsigned single) {
+    char text[48];
+    size_t length = real_text(text, real_bits(bits), single);
+    return rt_output_zf(1, (const unsigned char *)text, length);
+}
+
+int rt_print_bool(uint64_t value) {
+    const char *text = value ? "true" : "false";
+    return rt_output_zf(1, (const unsigned char *)text, value ? 4 : 5);
+}
+
+static bool flush(Writer *w) {
+    bool ok = !w->length || rt_output_zf(1, w->out, w->length) > 0;
+    w->length = 0;
+    return ok;
+}
+
+static bool add(Writer *w, Value text) {
+    if (w->print && (size_t)text.length > w->capacity - w->length) {
+        if (!flush(w)) return false;
+        if ((size_t)text.length >= w->capacity) return write_all(1, text);
+    }
+    size_t limit = w->out ? w->capacity : MAX_LENGTH;
+    if ((size_t)text.length > limit - w->length) return false;
+    if (w->out) copy_elements(w->out + w->length, text, 1);
+    w->length += text.length;
+    return true;
+}
+
+static bool render(Writer *w, Value v, Type t) {
+    t = unqualified(t);
+    if (string(t)) return add(w, v);
+    if (t == BOOL) return add(w, literal(v.bits ? "true" : "false"));
+    if (t & LIST) {
+        if (!add(w, literal("["))) return false;
+        for (int64_t i = 0; i < v.length; ++i) {
+            if (i && !add(w, literal(", "))) return false;
+            if (!render(w, list_value(v, i, element(t)), element(t))) return false;
+        }
+        return add(w, literal("]"));
+    }
+    char buf[48];
+    size_t length;
+    if (floating(t)) {
+        if (!w->real) return false;
+        length = w->real(buf, real_bits(v.bits), t == F32);
+    } else {
+        bool sign = negative(t, v.bits);
+        length = decimal(buf, sign ? -v.bits : v.bits, sign);
+    }
+    return add(w, bytes(buf, (int64_t)length));
+}
+
+static int format_value(State *s, Value *dst, Value v, Type type, Render body, RealText real) {
+    Writer w = {0};
+    w.real = real;
+    if (!body(&w, v, type)) return failure(s, E_MEMORY);
+    Value fresh = {0};
+    if (allocate_value(s, &fresh, w.length, STR)) return ERROR;
+    fresh.length = (int64_t)w.length;
+    w.capacity = w.length;
+    w.length = 0;
+    w.out = data(fresh);
+    if (!body(&w, v, type) || w.length != w.capacity) {
+        release(fresh);
+        return failure(s, E_MEMORY);
+    }
+    replace(dst, fresh);
+    return OK;
+}
+
+int rt_format(State *s, Value *dst, Value *v, Value *unused, Type type) {
+    (void)unused;
+    return format_value(s, dst, *v, type, render, format_real);
+}
+
+int rt_format_plain(State *s, Value *dst, Value *v, Value *unused, Type type) {
+    (void)unused;
+    return format_value(s, dst, *v, type, render, NULL);
+}
+
+static bool render_parts(Writer *w, Value *parts, unsigned info, const unsigned char *types) {
+    for (unsigned i = 0; i < (info & TEXT_PARTS); ++i)
+        if (!render(w, parts[i], types[i])) return false;
+    return true;
+}
+
+static int fixed_parts(State *s, Value *dst, Value *parts, unsigned char *scratch,
+                       unsigned info, const unsigned char *types, RealText real) {
+    Writer w = {.out = scratch + TEXT_PREFIX, .capacity = (info >> 16) * 16 - TEXT_PREFIX - 1, .real = real};
+    if (!render_parts(&w, parts, info, types)) return failure(s, P_STACK);
+    Value result = bytes(w.out, (int64_t)w.length);
+    terminate_text(result);
+    replace(dst, result);
+    return OK;
+}
+
+int rt_format_fixed(State *s, Value *dst, Value *parts, unsigned char *scratch,
+                    unsigned info, const unsigned char *types) {
+    return fixed_parts(s, dst, parts, scratch, info, types, format_real);
+}
+
+int rt_format_fixed_plain(State *s, Value *dst, Value *parts, unsigned char *scratch,
+                          unsigned info, const unsigned char *types) {
+    return fixed_parts(s, dst, parts, scratch, info, types, NULL);
+}
+
+static int allocated_parts(State *s, Value *dst, Value *parts, unsigned info,
+                           const unsigned char *types, RealText real) {
+    Writer w = {0};
+    w.real = real;
+    if (!render_parts(&w, parts, info, types)) return failure(s, E_MEMORY);
+    Value fresh = {0};
+    if (allocate_value(s, &fresh, w.length, STR)) return ERROR;
+    fresh.length = (int64_t)w.length;
+    w.capacity = w.length;
+    w.length = 0;
+    w.out = data(fresh);
+    if (!render_parts(&w, parts, info, types) || w.length != w.capacity) {
+        release(fresh);
+        return failure(s, E_MEMORY);
+    }
+    replace(dst, fresh);
+    return OK;
+}
+
+int rt_format_parts(State *s, Value *dst, Value *parts, Value *unused,
+                    unsigned info, const unsigned char *types) {
+    (void)unused;
+    return allocated_parts(s, dst, parts, info, types, format_real);
+}
+
+int rt_format_parts_plain(State *s, Value *dst, Value *parts, Value *unused,
+                          unsigned info, const unsigned char *types) {
+    (void)unused;
+    return allocated_parts(s, dst, parts, info, types, NULL);
+}
+
+#ifdef QS_THREADS
+void start_output(State *s) {
+    if (!s->writing) {
+        stream_lock(&heap_root(s)->output_lock);
+        s->writing = true;
+    }
+}
+
+static void finish_output(State *s) {
+    s->writing = false;
+    stream_unlock(&heap_root(s)->output_lock);
+}
+
+int print_result(State *s, bool ok) {
+    if (ok) return OK;
+    finish_output(s);
+    return failure(s, E_WRITE);
+}
+
+int rt_thread_print_end(State *s, Value *dst, Value *v) {
+    (void)dst;
+    start_output(s);
+    bool ok = write_all(1, *v);
+    finish_output(s);
+    return ok ? OK : failure(s, E_WRITE);
+}
+#else
+static void start_output(State *s) {
+    (void)s;
+}
+
+static int print_result(State *s, bool ok) {
+    return ok ? OK : failure(s, E_WRITE);
+}
+#endif
+
+int rt_print_text(State *s, Value *dst, Value *v) {
+    (void)dst;
+    start_output(s);
+    return print_result(s, write_all(1, *v));
+}
+
+int rt_print_flag(State *s, Value *dst, Value *v) {
+    (void)dst;
+    start_output(s);
+    return print_result(s, rt_print_bool(v->bits) > 0);
+}
+
+int rt_print_word(State *s, Value *dst, Value *v, Value *unused, Type type) {
+    (void)dst;
+    (void)unused;
+    start_output(s);
+    return print_result(s, rt_print_integer(v->bits, !unsigned_type(type)) > 0);
+}
+
+int rt_print_float(State *s, Value *dst, Value *v, Value *unused, Type type) {
+    (void)dst;
+    (void)unused;
+    start_output(s);
+    return print_result(s, rt_print_real(v->bits, unqualified(type) == F32) > 0);
+}
+
+static int print_list(State *s, Value v, Type type, RealText real) {
+    unsigned char buffer[PRINT_BYTES];
+    Writer output = {.out = buffer, .capacity = sizeof(buffer), .print = true, .real = real};
+    start_output(s);
+    return print_result(s, render(&output, v, type) && flush(&output));
+}
+
+int rt_print_list(State *s, Value *dst, Value *v, Value *unused, Type type) {
+    (void)dst;
+    (void)unused;
+    return print_list(s, *v, type, NULL);
+}
+
+int rt_print_reals(State *s, Value *dst, Value *v, Value *unused, Type type) {
+    (void)dst;
+    (void)unused;
+    return print_list(s, *v, type, format_real);
+}
+
+static bool render_cell(Writer *w, Value cell, Type type) {
+    if (!wide_string(list_leaf(type))) return render(w, cell, type);
+    if (w->print) return flush(w) && print_wide(cell, type);
+    return format_wide(w->out, &w->length, cell, type) == R_OK;
+}
+
+static bool render_table(Writer *w, Value v, Type type, Render cell) {
+    Type item = table_item(type);
+    if (!v.length) return add(w, literal(item ? "{}" : "set()"));
+    Swiss *t = swiss(v);
+    if (!add(w, literal("{"))) return false;
+    bool first = true;
+    for (uint32_t i = table_next(t, 0); i < t->used; i = table_next(t, i + 1)) {
+        if (!first && !add(w, literal(", "))) return false;
+        first = false;
+        if (!cell(w, table_read(v, i, false), table_key(type))) return false;
+        if (item && (!add(w, literal(": ")) || !cell(w, table_read(v, i, true), item))) return false;
+    }
+    return add(w, literal("}"));
+}
+
+static int print_table(State *s, Value v, Type type, Render cell, RealText real) {
+    unsigned char buffer[PRINT_BYTES];
+    Writer output = {.out = buffer, .capacity = sizeof(buffer), .print = true, .real = real};
+    start_output(s);
+    return print_result(s, render_table(&output, v, type, cell) && flush(&output));
+}
+
+int rt_print_table(State *s, Value *dst, Value *v, Value *unused, Type type) {
+    (void)dst;
+    (void)unused;
+    return print_table(s, *v, type, render, NULL);
+}
+
+int rt_print_table_wide(State *s, Value *dst, Value *v, Value *unused, Type type) {
+    (void)dst;
+    (void)unused;
+    return print_table(s, *v, type, render_cell, NULL);
+}
+
+int rt_print_table_mixed(State *s, Value *dst, Value *v, Value *unused, Type type) {
+    (void)dst;
+    (void)unused;
+    return print_table(s, *v, type, render_cell, format_real);
+}
+
+int rt_print_table_real(State *s, Value *dst, Value *v, Value *unused, Type type) {
+    (void)dst;
+    (void)unused;
+    return print_table(s, *v, type, render, format_real);
+}
+
+static bool narrow_table(Writer *w, Value v, Type type) {
+    return render_table(w, v, type, render);
+}
+
+static bool wide_table(Writer *w, Value v, Type type) {
+    return render_table(w, v, type, render_cell);
+}
+
+int rt_format_table(State *s, Value *dst, Value *v, Value *unused, Type type) {
+    (void)unused;
+    return format_value(s, dst, *v, type, narrow_table, NULL);
+}
+
+int rt_format_table_real(State *s, Value *dst, Value *v, Value *unused, Type type) {
+    (void)unused;
+    return format_value(s, dst, *v, type, narrow_table, format_real);
+}
+
+int rt_format_table_wide(State *s, Value *dst, Value *v, Value *unused, Type type) {
+    (void)unused;
+    return format_value(s, dst, *v, type, wide_table, NULL);
+}
+
+int rt_format_table_mixed(State *s, Value *dst, Value *v, Value *unused, Type type) {
+    (void)unused;
+    return format_value(s, dst, *v, type, wide_table, format_real);
+}

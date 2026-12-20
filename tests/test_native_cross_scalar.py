@@ -1,0 +1,234 @@
+import random
+
+import test_native
+import test_native_integer
+import test_native_intrinsics
+import test_units
+from test_native_cross import CrossCase, TARGETS
+
+
+class CrossInteger(CrossCase):
+    variants = CrossCase.output
+    test_integer_conversions = test_native.Native.test_integer_conversions
+    test_inclusive_endpoints = test_native.Native.test_inclusive_endpoints
+    test_register_affinity_and_exceptions = test_native.Native.test_register_affinity_and_exceptions
+    test_register_pressure = test_native.Native.test_register_pressure
+    test_immediate_encodings = test_native.Native.test_immediate_encodings
+    test_arithmetic_modes = test_native_integer.IntegerHelpers.test_arithmetic_modes
+    test_bit_count_and_high_product = test_native_intrinsics.Intrinsics.test_bit_count_and_high_product
+    test_wrapped_and_constant_operands = test_native_intrinsics.Intrinsics.test_wrapped_and_constant_operands
+    test_integer_roots_near_squares = test_native_integer.IntegerHelpers.test_integer_roots_near_squares
+    test_gcd_absolute_value_and_powers = test_native_integer.IntegerHelpers.test_gcd_absolute_value_and_powers
+    test_domains_and_wrap = test_native_integer.IntegerHelpers.test_domains_and_wrap
+    test_dynamic_floor_and_nearest_ties_to_even = test_units.Units.test_dynamic_floor_and_nearest_ties_to_even
+    test_wide_exact_rational_rounding_against_python = test_units.Units.test_wide_exact_rational_rounding_against_python
+
+    def test_quantity_abi_and_shared_product_kernel(self):
+        self.output("""
+int64(ms) panic relay(int64(ms) wait) { return wait + 1ms }
+check(int64(ms) wait, uint64 base) {
+    x = relay(wait)
+    print(x, x.to(s, floor), x.to(s, round))
+    print(pow_mod(base, 2, 18446744073709551615))
+}
+check(1499ms, 18446744073709551614)
+check(-2501ms, 11)
+""", "1500ms 1s 2s\n1\n-2500ms -3s -2s\n121\n")
+
+    def test_constant_absence_has_no_success_path(self):
+        source = """
+inline absent(int n) { return ilog2(0) ?? n }
+for i in 1..4 {
+    print(absent(i), isqrt(-1) ?? i, "abc".index("z") ?? i)
+}
+match checked_mul(2147483647, 2) {
+    ok(x) => print(x)
+    none => print("absent")
+}
+"""
+        expected = b"1 1 1\n2 2 2\n3 3 3\n4 4 4\nabsent\n"
+        self.source(source)
+        self.assertEqual(self.command("run").stdout, expected)
+        for target in TARGETS:
+            with self.subTest(target=target):
+                image, _ = self.build(target, "--no-cache")
+                self.command("check", "--target=" + target)
+                self.assertEqual(self.build(target, "--asm")[0], image)
+                self.expect(target, expected)
+
+    def test_integer_helpers_preserve_source_order(self):
+        self.output("""
+mark(int x) { print(x); return x }
+print(pow_mod(mark(2), mark(5), mark(7)))
+print(checked_add(mark(8), mark(9)))
+""", "2\n5\n7\n4\n8\n9\n17\n")
+        for source, message in [
+            ("x = 2147483647\nprint(checked_add(x, 1))", b"none at line 2\n"),
+            ("x = -2147483648\nprint(abs(x))", b"panic at line 2: IntegerOverflow\n"),
+            ("n = 0\nprint(pow_mod(-5, 3, n))", b"panic at line 2: DivisionByZero\n"),
+        ]:
+            self.source(source)
+            for target in TARGETS:
+                with self.subTest(target=target, source=source):
+                    self.build(target)
+                    self.expect(target, b"", 1, message)
+
+    def test_checked_divisions_shifts_and_comparisons(self):
+        rng = random.Random(4739)
+        for width in [8, 16, 32, 64]:
+            for signed in [True, False]:
+                ty = f"{'' if signed else 'u'}int{width}"
+                low = -(1 << (width - 1)) if signed else 0
+                high = low + (1 << width) - 1
+                edges = [low, high, width, width - 1, 0, 1, 2, high - 1]
+                if signed:
+                    edges.extend([-2, -1, low + 1])
+                cases = [(x, y) for x in edges for y in edges]
+                cases.extend((rng.randint(low, high), rng.randint(0, width + 4)) for _ in range(18))
+                code = [f"check({ty} x, {ty} y) {{"]
+                for op in ("floordiv(x,y)", "x % y", "x << y", "x >> y", "-x", "x * y", "x + y", "x - y"):
+                    code.append(f"match {op} {{ ok(v) => print(v) panic(e) => print(e) }}")
+                code.append("print(x == y, x != y, x > y, x >= y, x < y, x <= y, ~x, mulhi(x,y))")
+                code.append("}")
+                code.append(f"wraps(wrap {ty} x, wrap {ty} y) {{ print(x << y, x >> y, -x, x*y) }}")
+                expected = []
+
+                def normalized(x):
+                    return (x - low) % (1 << width) + low
+
+                for a, b in cases:
+                    code += [f"check({a}, {b})", f"wraps({a}, {b})"]
+                    divide = [a // b, a % b] if b else ["DivisionByZero"] * 2
+                    shifts = [a << b, a >> b] if 0 <= b < width else ["InvalidShift"] * 2
+                    for n in [*divide, *shifts, -a, a * b, a + b, a - b]:
+                        expected.append(str(n) if isinstance(n, str) or low <= n <= high else "IntegerOverflow")
+                    relations = [a == b, a != b, a > b, a >= b, a < b, a <= b]
+                    expected.append(" ".join(map(str, [*relations, normalized(~a), a * b >> width])).lower())
+                    sh = b & (width - 1)
+                    expected.append(" ".join(str(normalized(n)) for n in [a << sh, a >> sh, -a, a * b]))
+                with self.subTest(kind=ty):
+                    self.output("\n".join(code), "\n".join(expected) + "\n")
+
+    def test_eight_register_boundary_and_stack_arguments(self):
+        for position in [0, 5, 6, 7, 8, 17]:
+            args = [f"int64 a{i}" for i in range(23)]
+            values = [str((1 << 48) + i) for i in range(len(args))]
+            args.insert(position, "str text")
+            values.insert(position, '"hello"')
+            source = f"noinline check({', '.join(args)}) {{\n"
+            source += "print(" + ", ".join(a.split(" ")[1] for a in args) + ")\n"
+            source += "return text\n}\n"
+            source += f"print(check({', '.join(values)}))\n"
+            with self.subTest(at=position):
+                self.output(source, " ".join(values).replace('"', '') + "\nhello\n")
+
+    def test_no_calls_in_text_kernel(self):
+        self.source(r'''
+int lines(str text) { return text.count("\n") }
+int scan(str text) {
+    n = 0
+    for c in text { if c == '\n' { n += 1 } }
+    return n
+}
+print(lines("\n\n\n"), lines(""), scan("abc"), scan("a\nb\nc"))
+''')
+        for target in TARGETS:
+            with self.subTest(target=target):
+                image, assembly = self.build(target, "--asm")
+                stack = self.command("stack", "--target=" + target).stdout
+                self.assertIn(b"lines: frame 0 bytes, peak 0 bytes", stack)
+                for name in ["lines", "scan"]:
+                    code = assembly.decode().split("\n" + name + ":\n", 1)[1].split("  ret\n", 1)[0]
+                    self.assertNotRegex(code, r"\b(call|bl|jal|jalr|sp)\b")
+                    self.assertRegex(code, r"\b(ldrb|lbu)\b")
+                self.assertLess(len(image), 4096)
+                self.expect(target, b"3 0 0 2\n")
+
+    def test_count_across_vector_and_page_boundaries(self):
+        rng = random.Random(4041)
+        code = ['count(str s) { print(s.count("a"), s.count("\\0")) }']
+        expected = []
+        for size in [*range(66), 127, 128, 129, 4095, 4096, 4097, 65535, 65536, 65537, 262144]:
+            text = ''.join(rng.choices("abbc\0a", k=size)) if size != 262144 else "a" * size
+            code.append('count("' + text.replace("\0", "\\0") + '")')
+            expected.append(f"{text.count('a')} {text.count(chr(0))}\n")
+        self.source("\n".join(code))
+        for target in TARGETS:
+            with self.subTest(target=target):
+                image, listing = self.build(target, "--asm")
+                self.assertEqual(image, self.build(target, "--no-cache")[0])
+                for instruction in (b"cmeq ", b"saddlp ", b"sadalp ", b"addv "):
+                    self.assertEqual(instruction in listing, target == "aarch64")
+                self.assertNotIn(b"rt_count", listing)
+                self.expect(target, "".join(expected).encode())
+        self.source('count(str s) { return s.count("a") }\nprint(count("aaa"))')
+        self.assertNotIn(b"cmeq ", self.build("aarch64", "--asm")[1])
+        self.expect("aarch64", b"3\n")
+
+    def test_handler_payloads_and_restoration(self):
+        self.output(r'''
+choose(int i, str text) {
+    if i == 0 { return none }
+    if i == 1 { return err(text) }
+    if i == 2 { panic(text) }
+    return i * i
+}
+visit(int i, str text) {
+    match choose(i,text) {
+        ok(value) => print("ok",value)
+        panic(e) => print("panic",e)
+        err(e) => print("err",e)
+        none => print("none")
+    }
+    print(checked_mul(i,i) ?? -1)
+}
+for i in 0..3 { visit(i,"message") }
+visit(100000,"ignored")
+''', "none\n0\nerr message\n1\npanic message\n4\nok 9\n9\npanic IntegerOverflow\n-1\n")
+
+    def test_early_return_recursion_and_stack_exhaustion(self):
+        self.source("""
+int panic sum(int n) {
+    if n == 0 { return 0 }
+    return n + sum(n - 1)
+}
+print(sum(20))
+match sum(200000) { ok(v) => print(v) panic(e) => print(e) }
+print(sum(10))
+""")
+        for target in TARGETS:
+            with self.subTest(target=target):
+                self.build(target, "--asm")
+                self.expect(target, b"210\nStackOverflow\n55\n")
+                stack = self.command("stack", "--target=" + target).stdout
+                self.assertRegex(stack, rb"sum: frame \d+ bytes, peak unknown, unknown call sum at line 4")
+
+    def test_unhandled_error_after_catching_previous_failure(self):
+        self.source('''
+stop(str reason) { panic(reason) }
+match stop("caught") { panic(e) => print(e) }
+stop("uncaught")
+''')
+        for target in TARGETS:
+            with self.subTest(target=target):
+                self.build(target, "--asm")
+                self.expect(target, b"caught\n", 1, b"panic at line 2: uncaught\n")
+
+    def test_long_conditional_jump_relaxation(self):
+        statements = "\n".join(f"x += {n}" for n in range(721))
+        self.source(f"""
+grow(bool skip, wrap int x) {{
+    if !skip {{
+        {statements}
+    }}
+    return x
+}}
+print(grow(true,3), grow(false,7))
+""")
+        for target in TARGETS:
+            with self.subTest(target=target):
+                image, listing = self.build(target, "--asm")
+                self.assertEqual(image, self.build(target, "--no-cache")[0])
+                if target == "riscv64":
+                    self.assertRegex(listing, rb"b(?:eq|ne) .*\n[^\n]*  j 0x[0-9a-f]+")
+                self.expect(target, f"3 {sum(range(721)) + 7}\n".encode())

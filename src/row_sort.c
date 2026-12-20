@@ -1,0 +1,98 @@
+#include "check.h"
+
+static Ref before(Check *s, Token *site, Ref a, Ref b) {
+    Record *r = record(a.type);
+    if (!r || !r->tuple) return compare(s, site, LT, a, b);
+    Label *done = label();
+    int result = slots(s, site, 1);
+    Type type = BOOL;
+    for (int j = 0; j < r->count; ++j) {
+        Ref left = field_ref(a, r->fields[j]), right = field_ref(b, r->fields[j]);
+        Label *next = NULL;
+        if (j + 1 < r->count) {
+            next = label();
+            Ref same = compare(s, site, EQ, left, right);
+            type |= same.type & TAINT;
+            jump(s, site, IF_TRUE, same.slot, next);
+        }
+        Ref less = before(s, site, left, right);
+        type |= less.type & TAINT;
+        emit(s, site, COPY, result, less.slot, 0, BOOL);
+        if (next) {
+            jump(s, site, JUMP, 0, done);
+            bind_label(s, next);
+        }
+    }
+    bind_label(s, done);
+    return reference(result, type);
+}
+
+static void test(Check *s, Token *site, int a, Operator op, int b, Label *target) {
+    emit(s, site, IF_COMPARE, 0, a, b, I64 | (op << 8))->target = target;
+}
+
+static int order_buffer(Check *s, Token *site, Record *r, int source, bool initialize) {
+    int dst = slots(s, site, 1);
+    fallible(s, row_instruction(s, site, r, ROW_ORDER, dst, source, 0, initialize), ERROR);
+    return dst;
+}
+
+static Ref read_position(Check *s, Token *site, Ref list, int order, int index) {
+    int at = slots(s, site, 1);
+    emit(s, site, GET, at, order, index, LIST | I32);
+    return row_get(s, site, list, at, 0, false);
+}
+
+int row_order(Check *s, Token *site, Type type, int source) {
+    Record *r = row_record(type);
+    Ref list = reference(source, type);
+    int order = order_buffer(s, site, r, source, true);
+    int scratch = order_buffer(s, site, r, source, false);
+    int length = slots(s, site, 1);
+    emit(s, site, LENGTH, length, source, 0, 0);
+    int one = constant(s, site, I64, 1).slot;
+    int run = constant(s, site, I64, 1).slot;
+    Label *done = label(), *pass = label(), *pair = label(), *merge = label();
+    Label *bounded = label(), *take_left = label(), *take_right = label(), *store = label();
+    test(s, site, run, GE, length, done);
+    bind_label(s, pass);
+    int target = constant(s, site, I64, 0).slot;
+    bind_label(s, pair);
+    int left = slots(s, site, 1), right = slots(s, site, 1);
+    int middle = slots(s, site, 1), end = slots(s, site, 1);
+    emit(s, site, COPY, left, target, 0, I64);
+    emit(s, site, MATH, middle, target, run, I64 | (ADD << 8));
+    emit(s, site, COPY, right, middle, 0, I64);
+    emit(s, site, MATH, end, middle, run, I64 | (ADD << 8));
+    test(s, site, end, LE, length, bounded);
+    emit(s, site, COPY, end, length, 0, I64);
+    bind_label(s, bounded);
+    bind_label(s, merge);
+    test(s, site, left, GE, middle, take_right);
+    test(s, site, right, GE, end, take_left);
+    Ref a = read_position(s, site, list, order, right);
+    Ref b = read_position(s, site, list, order, left);
+    Ref less = before(s, site, a, b);
+    jump(s, site, IF_TRUE, less.slot, take_right);
+    int index = slots(s, site, 1);
+    bind_label(s, take_left);
+    emit(s, site, GET, index, order, left, LIST | I32);
+    emit(s, site, MATH, left, left, one, I64 | (ADD << 8));
+    jump(s, site, JUMP, 0, store);
+    bind_label(s, take_right);
+    emit(s, site, GET, index, order, right, LIST | I32);
+    emit(s, site, MATH, right, right, one, I64 | (ADD << 8));
+    bind_label(s, store);
+    fallible(s, emit(s, site, SET, scratch, index, target, LIST | I32), ERROR);
+    emit(s, site, MATH, target, target, one, I64 | (ADD << 8));
+    test(s, site, target, LT, end, merge);
+    test(s, site, target, LT, length, pair);
+    int temp = slots(s, site, 1);
+    emit(s, site, COPY, temp, order, 0, LIST | I32);
+    emit(s, site, COPY, order, scratch, 0, LIST | I32);
+    emit(s, site, COPY, scratch, temp, 0, LIST | I32);
+    emit(s, site, MATH, run, run, run, I64 | (ADD << 8));
+    test(s, site, run, LT, length, pass);
+    bind_label(s, done);
+    return order;
+}

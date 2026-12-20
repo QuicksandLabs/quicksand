@@ -1,0 +1,404 @@
+import math
+import operator
+import random
+import struct
+
+from support import CompilerCase
+
+
+class Native(CompilerCase):
+    def test_integer_conversions(self):
+        kinds = [(bits, signed) for bits in (8, 16, 32, 64) for signed in (True, False)]
+        for width, source_signed in kinds:
+            source = f"{'' if source_signed else 'u'}int{width}"
+            low = -(1 << (width - 1)) if source_signed else 0
+            high = low + (1 << width) - 1
+            values = {low, low + 1, high, high - 1, 0, 1}
+            for bits, signed in kinds:
+                limit = 1 << (bits - int(signed))
+                for value in [limit - 1, limit, limit + 1, -limit, -limit - 1, -1]:
+                    if low <= value <= high:
+                        values.add(value)
+            code = [f"check({source} x) {{"]
+            expected = []
+            for bits, signed in kinds:
+                ty = f"{'' if signed else 'u'}int{bits}"
+                code.append(f"match ({ty}) x {{ ok(v) => print(v) panic(e) => print(e) }}")
+                code.append(f"print((wrap {ty}) x)")
+            code.append("}")
+            for value in sorted(values):
+                code.append(f"check({value})")
+                for bits, signed in kinds:
+                    start = -(1 << (bits - 1)) if signed else 0
+                    reduced = (value - start) % (1 << bits) + start
+                    expected.append(str(value) if value == reduced else "CastOutOfRange")
+                    expected.append(str(reduced))
+            with self.subTest(source=source):
+                self.output("\n".join(code), "\n".join(expected) + "\n")
+
+    def test_double_to_integer(self):
+        values = [-math.inf, math.inf, math.nan, 0.0, -0.0, -1.5, -0.5, 0.25, 1.5, 7e300]
+        kinds = [(bits, signed) for bits in (8, 16, 32, 64) for signed in (True, False)]
+        code = ["check(double x) {"]
+        for bits, signed in kinds:
+            ty = f"{'' if signed else 'u'}int{bits}"
+            edge = float(1 << (bits - int(signed)))
+            for boundary in [edge, -edge]:
+                values.extend([boundary, math.nextafter(boundary, math.inf), math.nextafter(boundary, -math.inf)])
+            for target in [ty, f"wrap {ty}"]:
+                code.append(f"match ({target}) x {{ ok(v) => print(v) panic(e) => print(e) }}")
+        code.extend(["}", "z = 0.0", "check(-1.0 / z)", "check(1.0 / z)", "check(z / z)"])
+        expected = []
+        for value in values:
+            if math.isfinite(value):
+                code.append(f"check({value!r})")
+            for bits, signed in kinds:
+                start = -(1 << (bits - 1)) if signed else 0
+                if -(2**63) <= value < 2**64:
+                    reduced = (int(value) - start) % (1 << bits) + start
+                    expected.append(str(reduced) if int(value) == reduced else "CastOutOfRange")
+                    expected.append(str(reduced))
+                else:
+                    expected.extend(["CastOutOfRange", "CastOutOfRange"])
+        self.output("\n".join(code), "\n".join(expected) + "\n")
+
+    def test_floating_conversions(self):
+        rng = random.Random(8300131)
+        code = ["check(uint64 x) { print((float) x, (double) x) }"]
+        values = [0, 1, 2**53 + 1, 2**63, 2**63 + 1, 2**64 - 1]
+        values.extend(rng.randrange(2**64) for _ in range(150))
+        for value in values:
+            code.append(f"check({value})")
+        self.source("\n".join(code))
+        lines = self.command("run").stdout.splitlines()
+        self.assertEqual(len(lines), len(values))
+        for value, line in zip(values, lines):
+            single, double = map(float, line.split())
+            self.assertEqual(struct.pack("f", single), struct.pack("f", value))
+            self.assertEqual(double, float(value))
+
+    def test_floating_comparisons(self):
+        values = [0.0, -0.0, -1.0, 2.0, math.inf, -math.inf, math.nan]
+        code = ["""
+z = 0.0
+values = [0.0, -0.0, -1.0, 2.0, 1.0 / z, -1.0 / z, z / z]
+for a in values {
+    for b in values {
+        print(a == b, a != b, a < b, a > b, a <= b, a >= b)
+    }
+}
+"""]
+        expected = []
+        for a in values:
+            for b in values:
+                expected.append(" ".join(str(x).lower() for x in [a == b, a != b, a < b, a > b, a <= b, a >= b]))
+        self.output("".join(code), "\n".join(expected) + "\n")
+
+    def test_integer_fraction(self):
+        for ty, top in [("int16", 32767), ("uint16", 65535), ("int", 2147483647), ("uint32", 4294967295)]:
+            code = [f"check({ty} x, {ty} y) {{ print(x / y) }}"]
+            values = [0, 1, 3, top, top // 2]
+            expected = []
+            for x in values:
+                for y in values[1:]:
+                    code.append(f"check({x}, {y})")
+                    expected.append(x / y)
+            self.source("\n".join(code))
+            actual = list(map(float, self.command("run").stdout.splitlines()))
+            precision = "f" if top < 65536 else "d"
+            self.assertEqual([struct.pack(precision, x) for x in expected],
+                             [struct.pack(precision, x) for x in actual])
+
+    def test_inclusive_endpoints(self):
+        cases = []
+        expected = []
+        for width in [8, 16, 32, 64]:
+            for sign in ["", "u"]:
+                ty = f"{sign}int{width}"
+                low = 0 if sign else -(1 << (width - 1))
+                high = low + (1 << width) - 1
+                cases.append(f"""
+visit_{ty}({ty} lo, {ty} hi) {{
+    for value in lo..hi {{
+        print(value)
+        value = 0
+        continue
+    }}
+}}
+""")
+                for start, stop in [(low, low + 2), (high - 2, high), (high, high), (high, low)]:
+                    cases.append(f"visit_{ty}({start}, {stop})")
+                    expected.extend(str(x) for x in range(start, stop + 1))
+        self.output("\n".join(cases), "\n".join(expected) + "\n")
+
+    def test_unboxed_lists(self):
+        for ty, values in [
+            ("bool", [True, False, True, False]),
+            ("int8", [-128, -101, -7, 127]),
+            ("uint8", [255, 254, 253, 252]),
+            ("int16", [-32768, -456, 789, 32767]),
+            ("uint16", [65535, 0, 65432, 321]),
+            ("int32", [-2147483648, -123456, 65536, 2147483647]),
+            ("uint32", [4294967295, 123456, 123, 321]),
+            ("int64", [-9223372036854775808, 123456789, -65432, 9223372036854775807]),
+            ("uint64", [18446744073709551615, 0, 1, 9223372036854775808]),
+            ("float", [-1.5, -0.0, 1.25, 12.625]),
+            ("double", [-1.5, -0.0, 1.25, 12.625]),
+        ]:
+            with self.subTest(ty=ty):
+                self.output(f"""
+transfer(list({ty}) source) {{
+    list({ty}) dest = []
+    for i in 1..33 {{
+        for element in source {{
+            dest.append(element)
+        }}
+    }}
+    for element in dest[3:12:2] {{ print(element) }}
+    for element in dest[::-1] {{
+        if element == source[0] {{ break }}
+        print(element)
+    }}
+    print(dest[-1])
+}}
+list({ty}) items = {str(values).lower()}
+transfer(items)
+""", "".join(str(x).lower() + "\n" for x in (values * 33)[3:12:2] + self.tail(values) + [values[-1]]))
+
+    @staticmethod
+    def tail(values):
+        out = []
+        for element in reversed(values):
+            if element == values[0]:
+                break
+            out.append(element)
+        return out
+
+    def test_caller_saved_values(self):
+        self.output("""
+f(wrap int seed, int count) {
+    list(wrap int) ys = []
+    for i in 1..count {
+        seed = seed * 1664525 + 1013904223
+        ys.append(seed)
+    }
+    wrap int sum = 0
+    for y in ys { sum += y }
+    print(sum == ys.sum(), sum, (int64) sum)
+    return seed
+}
+print(f(12345, 60000))
+""", self.lcg(12345, 60000))
+
+    def test_mutable_views(self):
+        self.output("""
+items = [0, 1, 2, 3, 4, 5, 6, 7, 8]
+back = items[::-2]
+back[-1] += 4
+for x in back { x += 3 }
+print(items, back)
+values = [1.5, 2.25, 4.0]
+values[-1] = values[-2]
+for x in values { x *= 2.0 }
+print(values)
+list(float) single = [1.5, 2.25, 4.0]
+view = single[1:]
+view[0] = -1.25
+view.append(7.0)
+print(single, view)
+""", "[0, 1, 2, 3, 4, 5, 6, 7, 8] [11, 9, 7, 5, 7]\n[3.0, 4.5, 4.5]\n[1.5, 2.25, 4.0] [-1.25, 4.0, 7.0]\n")
+        self.fails("xs = [1, 2, 3]\nx = -1\nxs[x] = 0", "OutOfBounds")
+        self.fails("xs = [1, 2, 3]\nxs[-4] = 0", "OutOfBounds")
+
+    def test_append_cached_length_across_growth_and_detach(self):
+        self.output("""
+for seed in 1..3 {
+    items = [seed, 2]
+    before = items[::-1]
+    for i in 1..50000 {
+        items.append(i)
+        if i % 3 == 0 { items.append(-i) }
+    }
+    print(items.len(), items[0], items[1], items[-1], before)
+}
+""", "".join(f"66668 {i} 2 50000 [2, {i}]\n" for i in range(1, 4)))
+        self.assertIn(b"cached length", self.command("lower").stdout)
+
+    def test_append_cached_length_survives_failure(self):
+        self.output("""
+small() heap(1024) {
+    list(int) items = []
+    for i in 1..2000 {
+        match items.append(i) {
+            err(e) => { print(e, items.len() == i - 1, items[-1] == i - 1); break }
+        }
+    }
+}
+small()
+""", "OutOfMemory true true\n")
+
+    def test_append_uncertain_layout(self):
+        self.output("""
+items = [0, 1, 2, 3]
+for i in 1..4 {
+    items.append(i)
+    if i == 2 { items = items[::-2] }
+}
+print(items)
+other = [1, 2]
+for i in 1..4 {
+    other.append(i)
+    if i == 2 { print(other.pop()) }
+}
+print(other)
+""", "[2, 3, 1, 3, 4]\n2\n[1, 2, 1, 3, 4]\n")
+        self.assertNotIn(b"cached length", self.command("lower").stdout)
+
+    def test_checked_conversion_failure_order(self):
+        self.output("""
+f(int x) {
+    match (uint8) x {
+        ok(v) => print(v)
+        panic(CastOutOfRange _) => print("out")
+    }
+    match floordiv(x, -1) {
+        ok(v) => print(v)
+        panic(IntegerOverflow _) => print("overflow")
+    }
+    print(x % -1)
+}
+f(-2147483648)
+f(42)
+""", "out\noverflow\n0\n42\n-42\n0\n")
+
+    def test_cursor_boundaries_and_spills(self):
+        self.output("""
+keep(int x) { return x }
+items = [0, 1, 2, 3, 4, 5, 6]
+for x in items[::-2][1:] {
+    if x == 2 { continue }
+    print(keep(x))
+}
+for x in items[4:4] { print(x) }
+for x in items[1::9223372036854775807] { print(x) }
+for x in items[::-9223372036854775808] { print(x) }
+for b in "abc"[::-1] { print(b) }
+print(some x in items[::-1]: x == 4, every x in items[::2]: x % 2 == 0)
+total = 0
+for a in items[1:3] {
+    for b in items[::-3] {
+        for c in items[::3] {
+            for d in items[4:2:-1] { total += keep(a + b + c + d) }
+        }
+    }
+}
+print(total)
+""", "4\n0\n1\n6\n99\n98\n97\ntrue true\n396\n")
+
+    def test_cursor_rejects_mutation_and_nested_detach(self):
+        self.output("""
+original = [1, 2, 3, 4]
+items = original[::-1]
+for a in items {
+    for b in items { b += 1 }
+    print(a)
+}
+print(original, items)
+forward = original[1:]
+for a in forward {
+    forward[1] += 5
+    print(a)
+}
+print(forward, original)
+""", "5\n5\n5\n5\n[1, 2, 3, 4] [8, 7, 6, 5]\n2\n13\n4\n[2, 18, 4] [1, 2, 3, 4]\n")
+        self.source("xs = [1, 2, 3]\nfor x in xs { x += 1 }")
+        self.assertNotIn(b"cursor load", self.command("lower").stdout)
+        self.source("xs = [1, 2, 3]\nfor x in xs { print(x) }")
+        self.assertIn(b"cursor load", self.command("lower").stdout)
+
+    def test_register_affinity_and_exceptions(self):
+        self.output("""
+wrap int x = -2
+wrap int y = 5
+for i in 0..5 {
+    x = x * 3 + x
+    y = x * 2 + y
+    y = select(x < y, x, y)
+    x ^= y
+    print(x, y)
+}
+count = 2147483646
+for i in 0..2 {
+    match count + 1 {
+        ok(n) => { count = n }
+        panic(e) => print(count, e)
+    }
+}
+""", "13 -11\n0 52\n0 0\n0 0\n0 0\n0 0\n2147483647 IntegerOverflow\n2147483647 IntegerOverflow\n")
+
+    def test_register_pressure(self):
+        rng = random.Random(88103)
+        operations = {"+": operator.add, "-": operator.sub, "*": operator.mul,
+                      "^": operator.xor, "&": operator.and_, "|": operator.or_}
+        for bits in [32, 64]:
+            start = -(1 << (bits - 1))
+            limit = 1 << bits
+            values = {name: rng.randrange(start, start + limit) for name in "abcdefghijk"}
+            names = list(values)
+            program = [f"wrap int{bits} {k} = {v}" for k, v in values.items()]
+            body = []
+            program.append("for n in 0..15 {")
+            for _ in range(32):
+                a, b, c = rng.choices(names, k=3)
+                x, y = rng.choices(list(operations), k=2)
+                expr = f"({a} {x} {b}) {y} {c}"
+                name = rng.choice([a, b, c])
+                body.append((name, a, operations[x], b, operations[y], c))
+                program.append(f"{name} = {expr}")
+            program.append(f"print({', '.join(names)})")
+            program.append("}")
+            expected = []
+            for _ in range(16):
+                for name, a, first, b, second, c in body:
+                    result = second(first(values[a], values[b]), values[c])
+                    values[name] = (result - start) % limit + start
+                expected.append(" ".join(str(x) for x in values.values()))
+            with self.subTest(bits=bits):
+                self.output("\n".join(program), "\n".join(expected) + "\n")
+
+    @staticmethod
+    def lcg(seed, n):
+        total = 0
+        for _ in range(n):
+            seed = (seed * 1664525 + 1013904223 + 2**31) % 2**32 - 2**31
+            total = (total + seed + 2**31) % 2**32 - 2**31
+        return f"true {total} {total}\n{seed}\n"
+
+    def test_immediate_encodings(self):
+        rng = random.Random(729)
+        for width, signed in [(32, True), (32, False), (64, True), (64, False)]:
+            ty = f"wrap {'' if signed else 'u'}int{width}"
+            low = -(1 << (width - 1)) if signed else 0
+            high = low + (1 << width) - 1
+            values = [low, high, 0, 1, 127, 128, 129, 2**31 - 1]
+            if signed:
+                values.extend([-1, -127, -128, -129, -(2**31)])
+            if width == 64:
+                values.extend([2**31, 2**32 - 1, 2**32, 2**32 + 1])
+            statements = [f"check({ty} x) {{"]
+            for value in values:
+                rhs = str(value)
+                if value > 2**63 - 1:
+                    statements.append(f"{ty} bound = {value}")
+                    rhs = "bound"
+                statements.append(f"print(x + {value}, x - {value}, x * {value}, x ^ {value}, x < {rhs})")
+            statements.append("}")
+            expected = []
+            for x in [low, high] + [rng.randint(low, high) for _ in range(14)]:
+                statements.append(f"check({x})")
+                for value in values:
+                    results = (x + value, x - value, x * value, x ^ value)
+                    row = [str((n - low) % (1 << width) + low) for n in results]
+                    expected.append(" ".join(row + [str(x < value).lower()]))
+            with self.subTest(ty=ty):
+                self.output("\n".join(statements), "\n".join(expected) + "\n")

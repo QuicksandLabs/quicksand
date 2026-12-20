@@ -1,0 +1,258 @@
+import json
+import re
+import shutil
+import subprocess
+
+from support import CompilerCase, ROOT
+
+
+class LeafFrames(CompilerCase):
+    def code(self, name, *args):
+        asm = self.command("build", "--asm", *args).stdout.decode()
+        return re.split(r"(?m)^\S+:$", asm.split(name + ":\n", 1)[1], 1)[0]
+
+    def leaf(self, name):
+        text = self.code(name)
+        self.assertIn("<rt_stack_probe>", text)
+        self.assertNotRegex(text, r"\bcall\b")
+        self.assertNotRegex(text, r"<rt_(?:enter|leave|reserve|drop|copy)")
+        return text
+
+    def test_native_stack_guards_and_tail_failures(self):
+        if not shutil.which("cc"):
+            self.skipTest("a C compiler is unavailable")
+        source = """kernel(list(int) xs, int k) { return xs[k] }
+pinned(list(int) xs, int k) {
+    r12d int i = k
+    r13d int n = 0
+    return xs[i] + n
+}
+staged(list(int) xs, int k) {
+    ebx int i = k
+    return xs[i]
+}
+xs = [37]
+for i in -1..2 {
+    match kernel(xs,i) { ok(x) => print(x) panic(e) => print(e) }
+    match pinned(xs,i) { ok(x) => print(x) panic(e) => print(e) }
+    match staged(xs,i) { ok(x) => print(x) panic(e) => print(e) }
+}
+"""
+        names = ["kernel", "pinned", "staged"]
+        for threaded in (False, True):
+            with self.subTest(threaded=threaded):
+                trigger = "t = thread.start(kernel,xs,0,stack=64KiB)\nprint(join(t))\n"
+                self.source(source + (trigger if threaded else ""))
+                report = self.command("stack").stdout.decode()
+                sizes = dict(re.findall(r"(?m)^(\w+): frame (\d+) bytes", report))
+                budgets = ", ".join(sizes[name] for name in names)
+                self.native_entries({name: int(self.leaf(name).split()[0], 16) for name in names})
+                (self.work / "guards.c").write_text("""
+#include "runtime.h"
+#include <assert.h>
+extern int kernel(State *, Value *, Value *);
+extern int pinned(State *, Value *, Value *);
+extern int staged(State *, Value *, Value *);
+int main(void) {
+    Entry entries[] = {kernel, pinned, staged};
+    size_t sizes[] = {""" + budgets + """};
+    unsigned lines[] = {1, 5, 9};
+    int32_t data[] = {37};
+    for (unsigned j = 0; j < 3; ++j) {
+        size_t size = sizes[j];
+        size_t bounds[] = {0, 1, size-1, size, size+1, MAX_STACK, UINT64_MAX};
+        for (unsigned framed = 0; framed < 2; ++framed)
+        for (unsigned k = 0; k < sizeof(bounds) / sizeof(*bounds); ++k) {
+            size_t limit = bounds[k];
+            size_t ceiling = framed || limit ? limit : MAX_STACK;
+            size_t used[] = {0, 1, ceiling, ceiling+1, ceiling-size, ceiling-size+1, UINT64_MAX};
+            for (unsigned n = 0; n < sizeof(used) / sizeof(*used); ++n)
+            for (unsigned index = 0; index < 2; ++index) {
+                Frame f = {.stack_limit = limit};
+                State s = {.stack = used[n], .stack_limit = framed ? 1 : limit, .frame = framed ? &f : 0};
+                Value out = {0}, args[2] = {
+                    {.bits = (uintptr_t)data, .length = 1, .stride = sizeof(*data)}, {.bits = index}
+                };
+                size_t total;
+                bool exhausted = __builtin_add_overflow(used[n], size, &total) || total > ceiling;
+                int status = entries[j](&s, &out, args);
+                if (exhausted) assert(status == PANIC && s.problem == P_STACK && !out.bits);
+                else if (index) assert(status == PANIC && s.problem == P_INDEX && s.line == lines[j] && !out.bits);
+                else assert(status == OK && !s.problem && out.bits == 37);
+                assert(s.stack == used[n] && s.frame == (framed ? &f : 0) && f.stack_limit == limit);
+                assert(!s.heap && data[0] == 37 && args[1].bits == index);
+            }
+        }
+    }
+    return 0;
+}
+""")
+                flags = ["-DQS_THREADS"] if threaded else []
+                subprocess.run(["cc", "-std=c17", "-O2", "-Wall", "-Wextra", "-Werror", *flags,
+                                "-I", ROOT / "src", "-I", ROOT / "runtime", "code.S", "guards.c", "-o", "guards"],
+                               cwd=self.work, check=True, timeout=15)
+                subprocess.run([self.work / "guards"], check=True, timeout=5)
+
+    def test_borrowed_storage_and_view_strides(self):
+        self.output("""first(list(int) xs, int k) { return xs[k] }
+walk(list(int) xs) {
+    total = 0
+    for x in xs { total += x }
+    return total
+}
+read(str name, int k) { return name[k] }
+xs = [2, 6, 8, 11, 18]
+saved = xs[:]
+print(first(xs[::-1], 2), walk(xs[::-2]), read("fast", 3))
+match first(xs[1:3], 2) { panic(e) => print(e) }
+xs[0] = 900
+print(first(xs, 0), walk(saved), xs, saved)
+""", "8 28 116\nOutOfBounds\n900 45 [900, 6, 8, 11, 18] [2, 6, 8, 11, 18]\n")
+        for name in ("first", "walk", "read"):
+            text = self.leaf(name)
+            self.assertIn("[rbx", text)
+            self.assertNotIn("rep movs", text)
+
+    def test_pins_spills_and_error_continuation(self):
+        self.output("""offset(list(int) xs, int k) {
+    r12d int index = k + 1
+    r13d int delta = k + 2
+    return xs[index] + delta
+}
+local(list(int) xs, int k) {
+    r12d int index = k
+    ebx int delta = k + 2
+    r13d int extra = 10
+    return xs[index] + delta + extra
+}
+xs = [3, 10, 19]
+for k in -1..3 {
+    match offset(xs, k) { ok(n) => print(n) panic(e) => print(e) }
+    match local(xs, k) { ok(n) => print(n) panic(e) => print(e) }
+}
+print(xs)
+""", "4\nOutOfBounds\n12\n15\n22\n23\nOutOfBounds\n33\nOutOfBounds\nOutOfBounds\n[3, 10, 19]\n")
+        self.assertNotIn("rep movs", self.leaf("offset"))
+        self.assertIn("rep movsq", self.leaf("local"))
+
+    def test_stack_budget_just_below_and_at_each_call(self):
+        source = """sum2(int a, int b) { return a+b }
+run(int b) stack(LIMIT) { return sum2(5,b) }
+match run(11) { ok(x) => print(x) panic(e) => print(e) }
+print(sum2(11,1))
+"""
+        self.source(source.replace("LIMIT", "4096"))
+        report = self.command("stack").stdout.decode()
+        sizes = {name: int(n) for name, n in re.findall(r"(?m)^(\w+): frame (\d+) bytes", report)}
+        boundary = sizes["sum2"] + sizes["run"]
+        for extra in (0, -1, 1, -16):
+            with self.subTest(extra=extra):
+                result = "StackOverflow" if extra < 0 else "16"
+                self.output(source.replace("LIMIT", str(boundary + extra)), result + "\n12\n")
+                self.leaf("sum2")
+                self.assertIn("<rt_reserve>", self.code("run"))
+
+    def test_argument_drops_keep_volatile_counters_only_in_leaf_frames(self):
+        source = """lines(str text) {
+    total = 0
+    for c in text { if c == 10 { total += 1 } }
+    return total
+}
+limited(str text) stack(4096) {
+    total = 0
+    for c in text { if c == 10 { total += 1 } }
+    return total
+}
+guarded(list(int) xs, int k) {
+    assert k != 1
+    return xs[k]
+}
+protected(list(int) xs, int k) {
+    match guarded(xs,k) { ok(x) => return x panic(_) => return -1 }
+}
+test "count input" {
+    assert lines("a\\nb\\nc") == 2
+    assert limited("a\\nb\\nc") == 2
+    assert protected([1,2],1) == -1
+}
+text = "a\\nb\\nc"
+print(lines(text), limited(text), lines(""), limited(""))
+for k in 0..2 {
+    match guarded([7,8],k) { ok(n) => print(n) panic(e) => print(e) }
+    print(protected([7,8],k))
+}
+"""
+        self.output(source, "2 2 0 0\n7\n7\nAssertionFailed\n-1\nOutOfBounds\n-1\n")
+        code = self.leaf("lines")
+        self.assertNotRegex(code, r"push (?:rbp|r14|r15)\b")
+        self.assertIn("<rt_fail>", self.leaf("guarded"))
+        self.assertIn("<rt_reserve>", self.code("limited"))
+        self.assertIn("<rt_catch>", self.code("protected"))
+        self.command("test")
+        self.command("cover", "--format=json")
+        self.assertEqual(code, self.leaf("lines"))
+
+    def test_mutable_value_arguments_do_not_change_caller(self):
+        names = "abcdefghijklmnop"
+        params = ", ".join("int " + name for name in names)
+        args = ", ".join(map(str, range(len(names))))
+        updates = "\n".join(f"{name} += {n}" for n, name in enumerate(names))
+        source = f"""work({params}) {{
+{updates}
+return {" + ".join(names)}
+}}
+x = [1]
+print(work({args}), work({args}), x)
+"""
+        self.output(source, "240 240 [1]\n")
+        self.assertIn("rep movsq", self.leaf("work"))
+
+    def test_custom_limits_allocating_and_modifying_bodies_keep_frames(self):
+        self.output("""bounded(list(int) xs) heap(0) { return xs[0] }
+edit(list(int) xs) { xs[0] += 2; return xs[0] }
+grow(list(int) xs) { xs.append(7); return xs.len() }
+box(list(int) xs) { return xs }
+xs = [5]
+print(bounded(xs), edit(xs), grow(xs), box(xs), xs)
+""", "5 7 2 [5] [5]\n")
+        for name in ("bounded", "edit", "grow", "box"):
+            text = self.code(name)
+            self.assertIn("<rt_leave_plain>", text)
+            self.assertNotIn("<rt_leave>", text)
+            self.assertIn("<rt_enter>", text)
+            self.assertNotIn("<rt_stack_probe>", text)
+
+    def test_workers_keep_owned_arguments_alive(self):
+        source = """entry(list(int) xs, int i) {
+    return xs[i] * 10 + xs.len()
+}
+for i in 0..32 {
+    src = [i, i+1, i+2, i+3]
+    t = thread.start(entry, src[::-1], 2, stack = 64KiB)
+    src[1] = 40
+    print(join(t), src[1])
+}
+"""
+        self.output(source, "".join(f"{(i+1)*10+4} 40\n" for i in range(33)))
+        self.leaf("entry")
+
+    def test_coverage_and_profile_cache_with_borrowed_arguments(self):
+        source = """item(list(int) xs) target(v3,default) { return xs[0] }
+test "singleton" { assert item([13]) == 13 }
+test "empty" {
+    match item([]) { ok(x) => assert false panic(e) => print(e) }
+}
+print(item([9]))
+"""
+        self.source(source)
+        self.command("build", "-j1")
+        path = self.work / "main"
+        raw = path.read_bytes()
+        before = self.code("item", "-j4")
+        self.assertIn("<rt_stack_probe>", before)
+        report = json.loads(self.command("cover", "--format=json").stdout)
+        entries = [r for r in report["coverage"] if r["kind"] == "instance" and r["name"] == "item"]
+        self.assertEqual(sum(r["hits"] for r in entries), 2)
+        self.assertEqual(self.code("item", "-j2", "--no-cache"), before)
+        self.assertEqual(path.read_bytes(), raw)
+        self.assertEqual(subprocess.check_output([path], timeout=5), b"9\n")

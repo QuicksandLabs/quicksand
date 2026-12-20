@@ -1,0 +1,410 @@
+import os
+import random
+import subprocess
+
+from support import CompilerCase
+
+
+class TableTests(CompilerCase):
+    def test_literal_order_overwrite_pop_and_reinsert(self):
+        self.output("""d = {
+    "red": 1, "blue": 2,
+    "red": 3, "green": 4,
+}
+print(d, d.keys(), d.values())
+d["blue"] = 99
+old = d.pop("red")
+d["red"] = old + 1
+print(d.len(), d, d.get("gone") ?? -10, d["gone"] ?? 5)
+""", "{red: 3, blue: 2, green: 4} [red, blue, green] [3, 2, 4]\n3 {blue: 99, green: 4, red: 4} -10 5\n")
+
+    def test_empty_types_and_constructors(self):
+        self.output("""dict(str,int) d = {}
+set(str) s = set()
+f = FlatDict(str, int)()
+g = FlatSet(uint64)()
+print(d, s, f, g, d.len(), s.len(), f.len(), g.len())
+d["hi"] = 8
+s.add("yes")
+f["hi"] = 5
+g.add(18446744073709551615)
+print(d.get("hi"), "yes" in s, f["hi"], 18446744073709551615 in g)
+d.clear()
+s.clear()
+print(d, s)
+""", "{} set() {} set() 0 0 0 0\n8 true 5 true\n{} set()\n")
+
+    def test_empty_bindings_infer_from_insertions(self):
+        self.output("""d = {}
+s = set()
+f = FlatDict()
+g = FlatSet()
+a = []
+d["a"] = 1
+s.add(10)
+f[7] = "ok"
+g.add(22)
+a.append(3)
+print(d, s, f.get(7), 22 in g, a)
+d2 = {}
+for i in 1..3 { d2[i] = i }
+print(d2)
+""", "{a: 1} {10} ok true [3]\n{1: 1, 2: 2, 3: 3}\n")
+
+    def test_membership_equality_and_set_operations(self):
+        self.output("""a = {1, 2, 1, 3}
+b = {2, 4}
+print(3 in a, 7 not in a, 1 in b, 4 not in b)
+print(a.union(b), a.intersection(b), a.difference(b))
+print(a == {3,2,1}, a != b, a == b)
+a.add(1)
+a.remove(2)
+a.discard(42)
+a.add(2)
+print(a, b, a.len())
+d = {"a":1,"b":2}
+print("a" in d, "c" not in d, d == {"b":2,"a":1}, d != {"a":2,"b":2})
+""", "true true false false\n{1, 2, 3, 4} {2} {1, 3}\ntrue true false\n"
+     "{1, 3, 2} {2, 4} 3\ntrue true true true\n")
+
+    def test_update_is_ordered_and_does_not_alias(self):
+        self.output("""a = {"x":1,"y":2}
+b = copy(a)
+a.update({"z":0,"y":3,"w":5})
+a.update(a)
+print(a, b)
+s = {"one", "two"}
+t = copy(s)
+s.update({"two","three"})
+print(s.join(":"), t.join(""))
+""", "{x: 1, y: 3, z: 0, w: 5} {x: 1, y: 2}\none:two:three onetwo\n")
+
+    def test_checked_lookup_and_pop_outcomes(self):
+        self.output("""fallback() { print(77); return 5 }
+d = {"a":1}
+print(d.get("a") ?? fallback())
+print(d["x"] ?? fallback())
+print(d.pop("x") ?? -1, d)
+match d.pop("a") { ok(v) => print(v) none => print("missing") err(e) => print(e) }
+print(d)
+""", "1\n77\n5\n-1 {a: 1}\n1\n{}\n")
+        self.reject("""int get_x(dict(str,int) d) { return d.get("x") }
+print(get_x({"x":1}))
+""", "undeclared outcome")
+
+    def test_iteration_writes_through_and_preserves_copy(self):
+        self.output("""a = {"x":1, "y":2}
+b = copy(a)
+for k,v in a.items() {
+    a[k] += 3
+    print(k,v)
+    v++
+}
+for v in a.values() { v *= 2 }
+for k in a { a[k] = 1 + a[k] }
+print(a, b)
+print([k for k in a.keys()], [v for v in a.values()])
+""", "x 4\ny 5\n{x: 11, y: 13} {x: 1, y: 2}\n[x, y] [11, 13]\n")
+
+    def test_iteration_exit_paths(self):
+        self.output("""d = {1:1,2:4,3:9,4:16}
+for k,v in d.items() {
+    if k == 2 { continue }
+    if k == 4 { break }
+    v++
+}
+d[5] = 25
+print(d)
+xs = {3,4,5}
+print(every x in xs: x>2, some k in d: k==3)
+""", "{1: 2, 2: 4, 3: 10, 4: 16, 5: 25}\ntrue true\n")
+
+    def test_comprehensions_and_projection(self):
+        self.output("""nums = [1,2,3,4,5]
+s = {i % 3 for i in nums}
+d = {i: i*i for i in nums if i % 2 == 1}
+print(s, d)
+print({v:k for k,v in d.items()}, [k + v for k,v in d.items()])
+print({k for k,_ in d.items() if k > 1}, {i: i + 1 for i in s})
+print({i:i for i in 1..0}, {i for i in 1..0})
+""", "{1, 2, 0} {1: 1, 3: 9, 5: 25}\n{1: 1, 9: 3, 25: 5} [2, 12, 30]\n"
+     "{3, 5} {1: 2, 2: 3, 0: 1}\n{} set()\n")
+
+    def test_slices_and_reversed_text_are_equal_keys(self):
+        self.output("""d = {"alpha":1, "beta":2}
+x = "ahpla"
+print(d.get(x[::-1]) ?? -1, d["__beta!"[2:6]] ?? -1)
+d["axbxe" [::2]] = 3
+print(d["abe"], d)
+""", "1 2\n3 {alpha: 1, beta: 2, abe: 3}\n")
+
+    def test_text_encodings_and_nested_values(self):
+        self.output("""dict(utf16,utf16) d = {"汉字":"🐾", "a":"α"}
+print(d, d.get("汉字"), f"{d}", "汉字" in d)
+rows = {"a":[1,2], "z":[3]}
+saved = copy(rows)
+row = rows.get("a")
+row.append(9)
+rows["a"] = row
+print(rows, saved, rows.values(), rows == saved)
+""", "{汉字: 🐾, a: α} 🐾 {汉字: 🐾, a: α} true\n"
+     "{a: [1, 2, 9], z: [3]} {a: [1, 2], z: [3]} [[1, 2, 9], [3]] false\n")
+
+    def test_keys_must_be_stable_and_homogeneous(self):
+        for text, message in [
+            ("d = {[1]: 1}", "table key"),
+            ("d = {1, 2: 3}", "cannot mix"),
+            ("d = {1: 2, 3}", "cannot mix"),
+            ("d = {1: 2, 3: true}", "incompatible types"),
+            ('d = {"a":1,2:2}', "incompatible types"),
+            ("d = {}\nprint(d)", "empty table needs"),
+            ("s = set()\nprint(s)", "empty table needs"),
+            ("set(int) s = {}", "different types"),
+            ("dict(int,int) d = set()", "different types"),
+            ("a = {1,2}\na[1] = 3", "sets require add"),
+            ("a = {1,2}\nprint(a[1])", "sets have no indexed values"),
+            ('d = {"x": 1}\nd[1] = 3', "cannot convert"),
+            ('d = {"x": 1}\nprint(d[1])', "cannot convert"),
+            ("a = {1:2}\nprint(a[0,1])", "one key"),
+            ("a = {1:2}\nprint(a[0:1])", "one key"),
+            ("a = {1:2}\nprint(a < a)", "incompatible comparison"),
+            ("a = {1:2}\nprint(a + a)", "invalid arithmetic"),
+            ("a = {1,2}\nprint(a.join())", "strings"),
+        ]:
+            with self.subTest(text=text):
+                self.reject(text, message)
+
+    def test_iteration_guards(self):
+        for code in ["d.clear()", "d.pop(k)", "d[4] = v", "d.update({4:5})", "d = {4:5}"]:
+            with self.subTest(code=code):
+                self.reject("d = {1:2}\nfor k,v in d.items() { " + code + "; print(k,v) }", "borrowed")
+        for code in ["s.add(3)", "s.remove(k)", "s.discard(k)", "s.clear()"]:
+            with self.subTest(code=code):
+                self.reject("s = {1,2}\nfor k in s { " + code + "; print(k) }", "borrowed")
+        self.reject('d = {"a":1}\nfor k,v in d.items() { k="b"; print(v) }', "immutable")
+        self.reject('let d = {"a":1}\nfor k,v in d.items() { v++; print(k) }', "immutable")
+        self.reject('d = {1:2}\nfor k,v in d { print(k,v) }', "key and a value")
+        self.reject('d = {1:2}\nfor k in d.items() { print(k) }', "key and a value")
+
+    def test_owners_moves_and_allocator_scope(self):
+        self.reject('d = {1:2}\na = d\na[2] = 4\nprint(d)', "moved")
+        self.reject('x = {1,2}\ny = x\ny.add(5)\nprint(x)', "moved")
+        self.reject('s = {1,2}\napply (alloc = arena) { s.add(3) }\nprint(s)', "may escape")
+        self.reject("d = {1:2}\napply (alloc = arena) { d[1] = 4 }\nprint(d)", "may escape")
+        self.reject("d = {1:2}\nfor v in d.values() { apply (alloc = arena) { v++ } }", "may escape")
+        self.reject("make() { apply (alloc = arena) { return {1:2} } }\nprint(make())", "cannot outlive")
+        self.output("""apply (alloc = arena) {
+    d = {k:k for k in 0..400}
+    print(d.len(), d[300])
+}
+""", "401 300\n")
+
+    def test_allocation_failure_is_atomic(self):
+        self.output("""change(dict(int,str) table) heap(0) {
+    match table.pop(2) { ok(v) => print(v) none=>print("missing") err(e)=>print(e) }
+    print(table)
+}
+d = {1:"one",2:"two"}
+change(d)
+print(d)
+""", "OutOfMemory\n{1: one, 2: two}\n{1: one, 2: two}\n")
+        self.output("""change(dict(int,str) table) heap(0) {
+    match table.update({3:"three"}) { err(e) => print(e, table) }
+}
+change({1:"one",2:"two"})
+""", "OutOfMemory {1: one, 2: two}\n")
+
+    def test_invariant_checks_at_mutation(self):
+        head = """struct Bag { dict(str,int) data; invariant data.len()<=2 && data.len()>0 }
+b = Bag({"x":1,"y":2})
+"""
+        for statement in ['b.data["z"] = 1', 'b.data.clear()', 'b.data.update({"y":1,"z":2})']:
+            with self.subTest(statement=statement):
+                self.fails(head + statement, "InvariantFailed")
+        self.output(head + 'b.data["y"]++\nprint(b.data)', "{x: 1, y: 3}\n")
+
+    def test_integer_and_floating_point_layouts(self):
+        for key_type, low, high in [("int8", -128, 127), ("uint8", 0, 255),
+                                    ("int16", -32768, 32767), ("uint16", 0, 65535),
+                                    ("int32", -2147483648, 2147483647), ("uint32", 0, 4294967295),
+                                    ("int64", -(2**63), 2**63-1), ("uint64", 0, 2**64-1)]:
+            with self.subTest(key_type=key_type):
+                self.output(f"""dict({key_type},{key_type}) d = {{{low}:{high},{high}:{low}}}
+print(d.get({low}), d[{high}], {high} in d, {low} in d)
+""", f"{high} {low} true true\n")
+        self.output("""dict(float, double) d = {0.0:2.0,-0.0:3.0}
+print(d.len(), d[-0.0], d.get(0.0))
+s = {true:false, false:true}
+print(s[true], s[false])
+""", "1 3.0 3.0\nfalse true\n")
+
+    def test_large_growth_order_and_reinsert(self):
+        self.output("""dict(int,int) d = {}
+for i in 0..40000 { d[i] = i }
+for i in 0..40000 { if i % 2 == 0 { _ = d.pop(i) } }
+for i in 0..40000 { d[i] = i }
+keys = d.keys()
+print(d.len(), d[20555], keys[0], keys[19999], keys[20000], keys[-1])
+""", "40001 20555 1 39999 0 40000\n")
+
+    def test_flat_types(self):
+        self.output("""FlatDict(str,int) f = FlatDict()
+f["first"] = 1
+f["second"] = 2
+f["first"] = 3
+g = copy(f)
+_ = g.pop("first")
+print(f.len(), g.len(), f.get("first"), g.get("first") ?? -1)
+s = FlatSet(int)()
+for i in 1..2000 { s.add(i) }
+for i in 1..1000 { s.remove(i) }
+total = 0
+for x in s { total += x }
+print(s.len(), total)
+""", "2 1 3 -1\n1000 1500500\n")
+
+    def test_lists_in_dictionaries_preserve_the_whole_owner_chain(self):
+        self.output("""d = {1: [[2,3],[4]], 2:[[5]]}
+b = copy(d)
+for k,v in d.items() { for row in v { row.append(k); for x in row { x++ } } }
+d[1][1].extend([13,14])
+d[2][0][0] *= 3
+print(d,b,d[99].pop() ?? [77])
+""", "{1: [[3, 4, 2], [5, 2, 13, 14]], 2: [[18, 3]]} {1: [[2, 3], [4]], 2: [[5]]} [77]\n")
+        self.output("""struct Box { dict(str,list(int)) x }
+b = Box({"a":[3], "b":[4]})
+for k in b.x { b.x[k].append(7) }
+for n in b.x["a"] { n++ }
+print(b.x)
+""", "{a: [4, 8], b: [4, 7]}\n")
+        self.reject("""d={1:[2,3],2:[4]}
+for k,v in d.items() { for cell in v { d[k] = [1]; print(cell) } }
+print(d)
+""", "borrowed")
+        self.reject("d = {1:[1]}\nfor x in d[1] { d[1].append(x) }", "borrowed")
+
+    def test_table_write_back_checks_original_allocator(self):
+        for body in ["for x in d[1] { x++ }", "for row in d.values() { for x in row { x++ } }",
+                     "for k,row in d.items() { row.append(k) }", "d[1].append(3)", "d[1][0] = 9"]:
+            with self.subTest(body=body):
+                self.reject("d = {1:[1]}\napply (alloc = arena) { " + body + " }\nprint(d)", "may escape")
+        self.reject("""struct Bag { dict(int,list(int)) data }
+b = Bag({1:[2]})
+apply (alloc=arena) { for cell in b.data[1] { cell++ } }
+print(b)
+""", "may escape")
+
+    def test_tainted_lookups_preserve_taint(self):
+        self.source("""line = read_line(stdin)
+d = {"alpha":42}
+print(d.get(line[2:7]) ?? 0, line[2:7] in d, d[line[2:7]])
+""")
+        self.assertEqual(self.command("run", stdin=b"xxalpha\n").stdout, b"42 true 42\n")
+        self.reject('d = {"a":1}\nint v = d.get(read_line(stdin)) ?? 0\nprint(v)', "tainted")
+        self.reject('d = {"a":1}\nd[read_line(stdin)] = 5', "tainted")
+
+    def test_cache_all_worker_counts_and_edits(self):
+        for kind in ["dict", "FlatDict", "dict"]:
+            for item in ["int", "int64", "int8"]:
+                self.source(f"""{kind}(int,{item}) err panic make() {{
+    {kind}(int,{item}) d = {{}}
+    for k in 0..50 {{ d[k] = ({item}) k }}
+    return d
+}}
+d = make()
+print(d[40],d.len())
+""")
+                self.command("build", "-j4")
+                binary = (self.work / "main").read_bytes()
+                self.command("build", "--no-cache", "-j1")
+                self.assertEqual((self.work / "main").read_bytes(), binary)
+                self.assertEqual(self.command("run").stdout, b"40 51\n")
+
+    def test_width_and_guard_follow_emitted_code(self):
+        self.source('d={"x":1}\nprint(d["x"])')
+        for level in (1, 2, 3, 4):
+            target = f"--target=v{level}"
+            asm = self.command("build", "--asm", target).stdout
+            if level == 4:
+                self.assertIn(b"rt_probe64:", asm)
+                self.assertIn(b"zmm", asm)
+                self.assertIn(b"cpuid", asm)
+                self.assertNotIn(b"rt_probe32:", asm)
+            elif level == 3:
+                self.assertIn(b"rt_probe32:", asm)
+                self.assertIn(b"vpcmpeqb", asm)
+                self.assertIn(b"cpuid", asm)
+            else:
+                self.assertIn(b"rt_probe16:", asm)
+                self.assertNotIn(b"rt_probe32:", asm)
+                self.assertNotIn(b"cpuid", asm)
+            if os.getenv("QS_QEMU"):
+                run = subprocess.run([os.environ["QS_QEMU"], "-cpu", "qemu64", self.work / "main"],
+                                     capture_output=True, timeout=5)
+                if level >= 3:
+                    self.assertEqual(run.returncode, 1)
+                    self.assertIn(b"UnsupportedCpu", run.stderr)
+                else:
+                    self.assertEqual(run.returncode, 0)
+                    self.assertEqual(run.stdout, b"1\n")
+        self.source("dict(int,int) d = {}\nprint(d.len())")
+        asm = self.command("build", "--asm").stdout
+        self.assertNotIn(b"rt_probe", asm)
+        self.assertNotIn(b"cpuid", asm)
+
+    def test_first_literal_insertion_never_needs_a_probe(self):
+        for value, expected in [('{"hi":1}', b"{hi: 1}\n"), ("{3}", b"{3}\n")]:
+            self.source(f"d = {value}\nprint(d)")
+            for level in (1, 3, 4):
+                asm = self.command("build", "--asm", f"--target=v{level}").stdout
+                self.assertIn(b"rt_table_first:", asm)
+                self.assertNotIn(b"rt_probe", asm)
+                self.assertNotIn(b"cpuid", asm)
+                self.assertNotIn(b"xgetbv", asm)
+                run = subprocess.run([self.work / "main"], capture_output=True, timeout=5)
+                self.assertEqual(run.returncode, 0)
+                self.assertEqual(run.stdout, expected)
+
+    def test_proven_empty_calls_skip_wide_probes(self):
+        self.source("""dict(int,int) d = {}
+dict(int,int) other = {}
+d.update(other)
+print(d == other, 20 in d, d.get(8) ?? -1, d.pop(4) ?? 2)""")
+        for level in (3, 4):
+            asm = self.command("build", "--asm", f"--target=v{level}").stdout
+            self.assertNotIn(b"rt_probe32:", asm)
+            self.assertNotIn(b"rt_probe64:", asm)
+            self.assertNotIn(b"cpuid", asm)
+            self.assertNotIn(b"xgetbv", asm)
+            result = subprocess.run([self.work / "main"], capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b"true false -1 2\n")
+
+    def test_randomized_dictionary_against_reference(self):
+        rng = random.Random(29726)
+        for _ in range(10):
+            d = {}
+            out = []
+            code = ["dict(int,int) d = {}"]
+            for _ in range(180):
+                op = rng.randrange(8)
+                key = rng.randrange(-20, 21)
+                n = rng.randrange(1000)
+                if op < 4:
+                    d[key] = n
+                    code.append(f"d[{key}] = {n}")
+                elif op == 4:
+                    code.append(f"print(d.pop({key}) ?? -2)")
+                    out.append(str(d.pop(key, -2)))
+                elif op == 5:
+                    code.append(f"print(d.get({key}) ?? -1)")
+                    out.append(str(d.get(key, -1)))
+                elif op == 6:
+                    code.append(f"print({key} in d)")
+                    out.append(str(key in d).lower())
+                else:
+                    code.append(f"d.update({{{key}:{n},{key+2}:{n-1}}})")
+                    d.update({key: n, key+2: n-1})
+            code.append("print(d)")
+            out.append(str(d))
+            self.output("\n".join(code), "\n".join(out) + "\n")

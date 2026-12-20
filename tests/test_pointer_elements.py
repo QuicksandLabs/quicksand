@@ -1,0 +1,338 @@
+import json
+
+from support import CompilerCase
+
+
+PAIR = """
+struct Pair { int x; int y }
+"""
+
+INC = """
+inc(int *p) { *p += 1; return *p }
+"""
+
+CHOOSE = """
+int *choose(int *x, int *y, bool pick) {
+    if pick { return x }
+    return y
+}
+"""
+
+
+class PointerElements(CompilerCase):
+    def test_last_index_and_identity(self):
+        self.output("""
+xs = [2, 5, 7]
+p = &xs[-1]
+q = &xs[2]
+*p += 1
+print(p == q, p != &xs[0], *p, *q, xs)
+value = 8
+print(p == &value, &value != q, sizeof(p))
+""", "true true 8 8 [2, 5, 8]\nfalse true 8\n")
+
+    def test_index_captured_once(self):
+        self.output("""
+xs = [2, 5, 7]
+i = 0
+p = &xs[i]
+i = 2
+*p = xs[i]
+print(*p, xs)
+""", "7 [7, 5, 7]\n")
+
+    def test_borrow_formation_checks_bounds(self):
+        for source in (
+            "list(int) xs=[]\np=&xs[0]",
+            "xs=[1]\np=&xs[-2]",
+            "xs=[1,2]\ni=-1\np=&xs[i]",
+            "xs=[1,2]\np=&xs[2]",
+            PAIR + "xs=[Pair(0,0)]\np=&xs[1].x",
+        ):
+            with self.subTest(source=source):
+                self.fails(source + "\nprint(*p)", "OutOfBounds")
+
+    def test_packed_scalars(self):
+        self.output("""
+list(bool) flags = [true, false]
+list(int8) small = [-3, 5]
+list(uint8) bytes = [255, 9]
+xs = [2.5, 3.5]
+*(&flags[1]) = !flags[1]
+*(&small[0]) += 1
+*(&bytes[-1]) *= 2
+*(&xs[1]) *= 2.0
+print(flags, small, bytes, xs)
+""", "[true, true] [-2, 5] [255, 18] [2.5, 7.0]\n")
+
+    def test_alias_survives_copy_on_write(self):
+        self.output(INC + """
+xs = [1, 2]
+p = &xs[0]
+q = &xs[0]
+old = xs[:]
+xs[1] = 7
+*q = 8
+print(inc(p), *q, xs, old)
+old = xs[:]
+print(inc(q), *p, xs, old)
+""", "9 9 [9, 7] [1, 2]\n10 10 [10, 7] [9, 7]\n")
+
+    def test_sort_reverse_keep_logical_position(self):
+        self.output("""
+xs = [3, 2, 1]
+p = &xs[0]
+xs.sort()
+print(*p)
+xs.reverse()
+print(*p)
+""", "1\n3\n")
+
+    def test_indirect_group_choice(self):
+        self.output(CHOOSE + """
+xs = [2, 5, 7]
+p = &xs[0]
+q = &xs[-1]
+r = q if xs[0] > 0 else p
+*r += 4
+s = choose(p, q, true)
+*s = *r
+print(xs)
+""", "[11, 5, 11]\n")
+
+    def test_reject_invalidating_one_of_possible_groups(self):
+        self.reject(CHOOSE + """
+xs = [2, 5]
+ys = [1, 3]
+p = choose(&xs[0], &ys[1], true)
+ys.append(7)
+print(*p)
+""", "borrowed element may have moved")
+
+    def test_assignment_and_resize_invalidations(self):
+        for action in (
+            "xs = [3, 7]", "xs.append(1)", "xs.extend([4])", "xs.clear()",
+            "xs.insert(1, 3)", "xs.remove(1)", "_ = xs.pop()",
+            "if xs[0] == 9 { xs.append(5) }",
+        ):
+            with self.subTest(action=action):
+                self.reject(f"xs=[1,2]\np=&xs[0]\n{action}\nprint(*p)", "borrowed element may have moved")
+
+    def test_borrow_lifetime_crosses_backedge(self):
+        self.reject("""
+xs = [2]
+p = &xs[0]
+for i in 0..3 { print(*p); xs.append(i) }
+""", "borrowed element may have moved")
+
+    def test_borrow_ends_at_last_use(self):
+        self.output("""
+xs = [2]
+for i in 0..2 { p=&xs[0]; print(*p); xs.append(i) }
+print(xs)
+""", "2\n2\n2\n[2, 0, 1, 2]\n")
+
+    def test_structural_owner_moves(self):
+        for action in ("a.players.append(7)", "a.players=[1,2]", "a=Team(0,[6])"):
+            with self.subTest(action=action):
+                self.reject(f"""
+struct Team {{ int score; list(int) players }}
+a=Team(1,[2,3])
+p=&a.players[0]
+{action}
+print(*p)
+""", "borrowed element may have moved")
+
+    def test_parent_and_child_owners(self):
+        self.output("""
+struct Team { int score; list(int) players }
+a = Team(1, [2, 3])
+p = &a.players[0]
+q = &a.score
+*q += 1
+*p = 6
+a.players.append(7)
+*q += 1
+print(a)
+""", "Team(score=3, players=[6, 3, 7])\n")
+
+    def test_row_layouts_and_returned_leaf(self):
+        for layout in ("aos", "soa", "aosoa(4)", "aosoa(simd)"):
+            with self.subTest(layout=layout):
+                self.output(PAIR + INC + f"""
+int *pass(int *p) {{ return p }}
+{layout} xs = [Pair(2, 3), Pair(4, 5)]
+a = &xs[1].x
+b = &xs[1].y
+c = pass(b)
+old = xs[:]
+*c = 6
+*a += *b
+print(c == b, c == a, xs[1], old)
+xs[1] = xs[0]
+print(inc(c), xs)
+""", "true false Pair(x=10, y=6) [Pair(x=2, y=3), Pair(x=4, y=5)]\n"
+     "4 [Pair(x=2, y=3), Pair(x=2, y=4)]\n")
+
+    def test_whole_row_and_returned_leaf(self):
+        for layout in ("", "aos"):
+            with self.subTest(layout=layout):
+                self.output(PAIR + f"""
+int *part(Pair *p) {{ return &p->y }}
+adjust(Pair *p) {{ p->x += p->y }}
+{layout} xs = [Pair(2, 3), Pair(4, 5)]
+a = &xs[1]
+b = &xs[1].y
+c = part(a)
+old = xs[:]
+*c = 6
+adjust(a)
+print(c == b, c == &a->y, *a, old)
+*a = xs[0]
+print(*c, xs)
+""", "true true Pair(x=10, y=6) [Pair(x=2, y=3), Pair(x=4, y=5)]\n"
+     "3 [Pair(x=2, y=3), Pair(x=2, y=3)]\n")
+
+    def test_whole_split_row(self):
+        for layout in ("soa", "aosoa(1)", "aosoa(4)", "aosoa(simd)"):
+            with self.subTest(layout=layout):
+                self.reject(PAIR + f"""
+{layout} xs = [Pair(2, 3)]
+p = &xs[0]
+print(*p)
+""", "cannot borrow a whole split row")
+
+    def test_whole_split_row_through_aliases(self):
+        for statement in (
+            "ys = xs",
+            "ys = xs[:]",
+            "ys = copy(xs)",
+            "ys = [Pair(3,4)]\nif ys[0].x==3 { ys=xs }",
+            "ys = [Pair(3,4)]\nfor i in 0..1 { print(*(&ys[0])); ys=xs }",
+        ):
+            with self.subTest(statement=statement):
+                self.reject(PAIR + f"""
+soa xs = [Pair(2, 3)]
+{statement}
+print(*(&ys[0]))
+""", "cannot borrow a whole split row")
+
+    def test_aos_gather_for_contiguous_borrow(self):
+        self.output(PAIR + """
+soa xs = [Pair(2,3)]
+aos ys = xs
+p = &ys[0]
+p->x += p->y
+print(*p, xs)
+""", "Pair(x=5, y=3) [Pair(x=2, y=3)]\n")
+
+    def test_projected_nested_row(self):
+        self.output(PAIR + """
+struct Outer { int id; Pair pos; int z }
+update(Pair *p) { p->y += p->x }
+soa xs = [Outer(1, Pair(3, 4), 5)]
+p = &xs[0].pos
+update(p)
+p->y += 2
+print(*p, xs)
+""", "Pair(x=3, y=9) [Outer(id=1, pos=Pair(x=3, y=9), z=5)]\n")
+
+    def test_managed_row_sibling(self):
+        self.output("""
+struct Row { str text; int a }
+soa xs = [Row("a", 1), Row("b", 2)]
+p = &xs[0].a
+xs[1].text = "c"
+*p += 7
+print(*p, xs)
+""", "8 [Row(text=a, a=8), Row(text=c, a=2)]\n")
+
+    def test_row_resize(self):
+        self.reject(PAIR + """
+xs = [Pair(1,2)]
+p = &xs[0].x
+xs.append(Pair(2,3))
+print(*p)
+""", "borrowed element may have moved")
+
+    def test_row_repeated_update(self):
+        self.output(PAIR + """
+update(Pair *p) { *p = Pair(9, 8) }
+xs = [Pair(2, 3)]
+old = xs[:]
+update(&xs[0])
+print(xs, old)
+""", "[Pair(x=9, y=8)] [Pair(x=2, y=3)]\n")
+
+    def test_projected_return_keeps_group(self):
+        self.reject(PAIR + """
+int *part(Pair *p) { return &p->y }
+xs = [Pair(1, 2)]
+p = part(&xs[0])
+xs.clear()
+print(*p)
+""", "borrowed element may have moved")
+
+    def test_mixed_instance_identity(self):
+        source = INC + """
+x = 3
+xs = [2, 5]
+print(inc(&x), inc(&xs[1]), x, xs)
+"""
+        self.output(source, "4 6 4 [2, 6]\n")
+        query = "select key from instances where function='inc'"
+        keys = json.loads(self.command("query", "--format=json", query).stdout)
+        self.assertEqual(len({row["key"] for row in keys}), 2)
+        self.assertEqual(keys, json.loads(self.command("query", "--format=json", query).stdout))
+        self.assertEqual(self.command("run", "--no-cache").stdout, b"4 6 4 [2, 6]\n")
+
+    def test_fixed_arrays(self):
+        self.output(PAIR + """
+int xs[3] = [2, 4, 6]
+Pair rows[2] = [Pair(1, 3), Pair(5, 7)]
+p = &xs[1]
+q = &rows[-1]
+*p = 7
+q->x += 3
+print(xs, *p, rows, *q)
+""", "[2, 7, 6] 7 [Pair(x=1, y=3), Pair(x=8, y=7)] Pair(x=8, y=7)\n")
+
+    def test_worker_local_array(self):
+        self.output("""
+#import <thread>
+work(n) { int xs[2]=[3, 4]; p=&xs[n]; *p+=1; return xs }
+h = thread.start(work, 1)
+print(join(h))
+""", "[3, 5]\n")
+
+    def test_worker_borrow_escape(self):
+        self.reject("""
+#import <thread>
+read(int *p) { return *p }
+xs = [1, 2]
+h = thread.start(read, &xs[1])
+print(join(h))
+""", "borrowed pointer cannot escape")
+
+    def test_inline_call(self):
+        self.output("""
+inline advance(int *p) { *p += 1; return *p }
+xs = [2, 4]
+p = &xs[1]
+print(advance(p), *p, advance(&xs[0]), xs)
+""", "5 5 3 [3, 5]\n")
+
+    def test_local_collection_escape(self):
+        self.reject("""
+int *first() { xs=[1,2]; return &xs[0] }
+print(*first())
+""", "cannot return a pointer into local value")
+
+    def test_moved_collection_alias(self):
+        self.reject("""
+xs = [1, 2]
+p = &xs[0]
+ys = xs
+ys[0] += 1
+print(*p)
+""", "use of moved value")

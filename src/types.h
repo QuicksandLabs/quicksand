@@ -1,0 +1,357 @@
+#ifndef QS_TYPES_H
+#define QS_TYPES_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef unsigned Type;
+
+typedef struct {
+    uint32_t heap, stack, depth, depth_reason;
+} Limits;
+
+enum {
+    SLOT_SIZE = 32, FRAME_HEADER = 48, FRAME_DUTIES = 32, FRAME_RESERVE = 128, MAX_STACK = 512 << 10,
+    STACK_RECOVERY = 16384, CLEANUP_RESERVE = 1024, THREAD_CORES = 8192,
+    STACK_GRANULE = 4096, INPUT_BYTES = 4096, START_CPU_MASK = 7, START_READER = 8,
+    TASK_RESERVE = 2048, TASK_STATE = 1 << 30
+};
+
+static inline size_t tail_bytes(unsigned slots) {
+    return (size_t)slots * SLOT_SIZE + 2 * FRAME_RESERVE;
+}
+
+enum {
+    UNKNOWN, VOID, BOOL, I8, U8, I16, U16, I32, U32, I64, U64,
+    F32, F64, ASCII, UTF8, STR, NEVER, UNION_SLOT,
+    VF2, VF3, VF4, VF8, VD2, VD3, VD4, VI2, VI3, VI4, VM2, VM3, VM4, VM8,
+    VF16 = 50, VD8, VM16, ATOMIC_REF,
+    WRAP = 32, UTF16 = WRAP | STR, LIST = 64, TAINT = 128
+};
+
+enum {
+    OK = 0, NONE = 1, ERROR = 2, PANIC = 4, OTHERWISE = 8
+};
+
+enum { TEXT_PARTS = 65535, GROW_TEXT = 65536, WIDE_TEXT = 131072 };
+enum { HOST_NOW, HOST_MONOTONIC, HOST_SLEEP };
+
+enum {
+    ARRAY_ELEMENTS, ARRAY_ZERO, ARRAY_COPY, ARRAY_CHARS, ARRAY_TEXT, ARRAY_VALUES,
+    PACK_OWNED = 1 << 16, PACK_LAZY = 1 << 17
+};
+
+typedef enum {
+    R_OK, P_OVERFLOW, P_ZERO, P_SHIFT, P_CAST, P_ASSERT, P_LOOP, P_STACK, P_INDEX, P_STRIDE,
+    P_DEPTH, P_PRE, P_POST, P_INVARIANT, P_PRECHECK, P_CUSTOM, P_COUNT,
+    E_MEMORY = P_COUNT, E_ENCODING, E_SEPARATOR, E_WRITE, E_READ, E_DEEP, E_LONG, E_INTEGER,
+    E_RANDOM, E_BUDGET, E_DENIED, E_REVOKED, E_PANICKED, E_BAD_VALUE, E_CUSTOM,
+    R_ABSENT, R_COUNT
+} Reason;
+
+enum {
+    PANIC_MASK = (1u << P_COUNT) - 2,
+    ERROR_MASK = (1u << R_ABSENT) - (1u << E_MEMORY)
+};
+
+#define ABSENT_MASK (1u << R_ABSENT)
+
+_Static_assert(R_COUNT <= 32, "outcome masks fit 32 bits");
+
+static inline unsigned families(unsigned reasons) {
+    return (reasons & PANIC_MASK ? PANIC : 0) | (reasons & ERROR_MASK ? ERROR : 0) |
+           (reasons & ABSENT_MASK ? NONE : 0);
+}
+
+static inline unsigned family_mask(unsigned tag) {
+    return tag == PANIC ? PANIC_MASK : tag == ERROR ? ERROR_MASK : tag == NONE ? ABSENT_MASK : 0;
+}
+
+static inline const char *reason_name(Reason p) {
+    switch (p) {
+    case P_OVERFLOW: return "IntegerOverflow";
+    case P_ZERO: return "DivisionByZero";
+    case P_SHIFT: return "InvalidShift";
+    case P_CAST: return "CastOutOfRange";
+    case P_ASSERT: return "AssertionFailed";
+    case P_LOOP: return "LoopBoundExceeded";
+    case P_STACK: return "StackOverflow";
+    case P_INDEX: return "OutOfBounds";
+    case P_STRIDE: return "InvalidStride";
+    case P_DEPTH: return "RecursionLimitExceeded";
+    case P_PRE: return "PreconditionFailed";
+    case P_POST: return "PostconditionFailed";
+    case P_INVARIANT: return "InvariantFailed";
+    case P_PRECHECK: return "PrecheckFailed";
+    case E_MEMORY: return "OutOfMemory";
+    case E_ENCODING: return "InvalidEncoding";
+    case E_SEPARATOR: return "EmptySeparator";
+    case E_WRITE: return "WriteFailed";
+    case E_READ: return "ReadFailed";
+    case E_DEEP: return "TooDeep";
+    case E_LONG: return "TooLong";
+    case E_INTEGER: return "InvalidInteger";
+    case E_RANDOM: return "RandomFailed";
+    case E_BUDGET: return "OverBudget";
+    case E_DENIED: return "Denied";
+    case E_REVOKED: return "Revoked";
+    case E_PANICKED: return "Panicked";
+    case E_BAD_VALUE: return "BadValue";
+    case R_ABSENT: return "";
+    default: return "str";
+    }
+}
+
+typedef enum {
+    ADD, SUB, MUL, DIV, FLOOR_DIV, MOD, LEFT, RIGHT, BIT_AND, BIT_OR, BIT_XOR,
+    EQ, NE, LT, LE, GT, GE, NEG, INVERT, NOT, POS, CONTAINS
+} Operator;
+
+enum {
+    UPPER, LOWER, STRIP, LSTRIP, RSTRIP, STARTS, ENDS, SPLIT, JOIN, REPLACE, LINES, VALIDATE
+};
+
+enum { SUM, MINIMUM, MAXIMUM };
+enum { MAX_SPLIT = 16 };
+enum { MAX_VECTOR_LANES = 16 };
+enum { WIDE_SUM_BYTES = 128, WIDE_FIND_BYTES = 64, WIDE_COMPARE_BYTES = 32, WIDE_VALIDATE_BYTES = 64 };
+enum { SCOPE_FUEL, SCOPE_ARENA, SCOPE_POOL, SCOPE_AUTHORITY, SCOPE_NODE, SCOPE_INTERLEAVE, SCOPE_SCHEDULER };
+enum { NUMA_LOCAL, NUMA_INTERLEAVE, NUMA_BIND, NUMA_NODES = 1024 };
+
+static inline bool placed_scope(unsigned kind) {
+    return kind == SCOPE_NODE || kind == SCOPE_INTERLEAVE;
+}
+
+enum { DB_FULL, DB_TX, DB_READER, DB_FILTERED, DB_HANDLE, DB_ROWS, DB_VIEW, DB_KINDS };
+
+enum { DB_MAX_FIELDS = 64 };
+
+static inline unsigned db_layout(unsigned width, unsigned key, unsigned owner, unsigned tenant, unsigned viewer) {
+    return (width - 1) | (key << 6) | (owner << 12) | (tenant << 18) | ((viewer - 1) << 24);
+}
+
+enum {
+    RELATIVE = 1 << 8, OMIT_START = 1 << 9, OMIT_END = 1 << 10,
+    REL_END = 1 << 11, REL_STEP = 1 << 12, STREAM_STORE = 1 << 13
+};
+
+enum {
+    LIST_LEVEL = 1u << 26, MAX_LIST_DEPTH = 16, LIST_LEVELS = (MAX_LIST_DEPTH - 1) * LIST_LEVEL
+};
+
+enum {
+    TABLE_TYPE = 1u << 30, FLAT_TABLE = 1u << 25, TABLE_FIXED = 1
+};
+
+enum {
+    POINTER_TYPE = 1u << 21, CONST_POINTER = 1u << 22, RESTRICT_POINTER = 1u << 23,
+    TYPE_VARIABLE = 1u << 24, INDEX_POINTER = 1u << 25, OPTIONAL_POINTER = 1u << 26
+};
+
+static inline bool pointer_type(Type type) {
+    return (type & ~(OPTIONAL_POINTER | INDEX_POINTER | TYPE_VARIABLE | RESTRICT_POINTER |
+                     CONST_POINTER | (POINTER_TYPE - 1))) == POINTER_TYPE;
+}
+
+static inline Type pointee(Type type) {
+    return type & (TYPE_VARIABLE | (POINTER_TYPE - 1));
+}
+
+static inline unsigned projected_width(uint64_t info) {
+    return (unsigned)(info >> 16) & 32767;
+}
+
+static inline int projected_slots(uint64_t info) {
+    unsigned width = projected_width(info);
+    return 1 + (width ? (int)width : 1);
+}
+
+enum { LOOKUP_VALUE, LOOKUP_MEMBER, LOOKUP_ABSENT };
+enum { TABLE_UNION, TABLE_INTERSECTION, TABLE_DIFFERENCE, TABLE_VALUES = 1 << 8 };
+
+static inline bool table_type(Type t) {
+    return (t & TABLE_TYPE) != 0;
+}
+
+static inline Type table_key(Type t) {
+    return ((t >> 8) & 255) | (t & TAINT);
+}
+
+static inline Type table_item(Type t) {
+    Type value = (t >> 16) & 255;
+    return value ? value | (t & (LIST_LEVELS | TAINT)) : UNKNOWN;
+}
+
+static inline Type table_taint(Type t) {
+    return (t | (t >> 8) | (t >> 16)) & TAINT;
+}
+
+static inline bool table_scalar(Type type) {
+    return (type & ~(Type)TAINT) == BOOL || (type & ~(Type)TAINT) == UTF16 ||
+           ((type & ~(Type)(WRAP | TAINT)) >= I8 && (type & ~(Type)(WRAP | TAINT)) <= U64) ||
+           ((type & ~(Type)TAINT) >= F32 && (type & ~(Type)TAINT) <= STR);
+}
+
+static inline Type table_layout(Type key, Type value, bool flat) {
+    return TABLE_TYPE | (flat ? FLAT_TABLE : 0) | (key << 8) | ((value & 255) << 16) | (value & LIST_LEVELS);
+}
+
+static inline unsigned list_depth(Type t) {
+    return (t & LIST) ? 1 + (t & LIST_LEVELS) / LIST_LEVEL : 0;
+}
+
+static inline Type list_leaf(Type t) {
+    return t & ~(LIST | LIST_LEVELS);
+}
+
+static inline bool valid_table_type(Type type) {
+    Type t = type & ~TAINT;
+    Type key = table_key(t), value = table_item(t);
+    if (!table_scalar(key) || (value && !table_scalar(list_leaf(value)))) return false;
+    if (!(value & LIST) && (value & LIST_LEVELS)) return false;
+    return t == table_layout(key, value, (t & FLAT_TABLE) != 0);
+}
+
+static inline Type instruction_type(uint64_t info) {
+    return (Type)info & (255 | LIST_LEVELS);
+}
+
+static inline unsigned stack_count(uint64_t info) {
+    return (unsigned)(info >> 8) & 255;
+}
+
+static inline unsigned array_mode(uint64_t info) {
+    return (unsigned)(info >> 8) & 255;
+}
+
+static inline unsigned list_reserve(unsigned info) {
+    return (info & ~LIST_LEVELS) >> 8;
+}
+
+static inline Type unqualified(Type t) {
+    return t & ~TAINT;
+}
+
+static inline bool vector_type(Type t) {
+    Type base = unqualified(t);
+    return (base >= VF2 && base <= VM8) || (base >= VF16 && base <= VM16);
+}
+
+static inline bool mask_type(Type t) {
+    Type base = unqualified(t);
+    return (base >= VM2 && base <= VM8) || base == VM16;
+}
+
+static inline Type vector_scalar(Type t) {
+    Type base = unqualified(t);
+    if (base >= VF16) return base == VF16 ? F32 : base == VD8 ? F64 : BOOL;
+    return base <= VF8 ? F32 : base <= VD4 ? F64 : base <= VI4 ? I32 : BOOL;
+}
+
+static inline int vector_lanes(Type t) {
+    static const int lanes[] = {2, 3, 4, 8, 2, 3, 4, 2, 3, 4, 2, 3, 4, 8};
+    Type base = unqualified(t);
+    if (base >= VF16) return base == VD8 ? 8 : 16;
+    return lanes[base - VF2];
+}
+
+static inline unsigned vector_bytes(Type t) {
+    unsigned lanes = (unsigned)vector_lanes(t);
+    return (lanes == 3 ? 4 : lanes) * (vector_scalar(t) == F64 ? 8 : 4);
+}
+
+static inline Type vector_mask(Type t) {
+    int lanes = vector_lanes(t);
+    return lanes == 16 ? VM16 : lanes == 8 ? VM8 : VM2 + (Type)(lanes - 2);
+}
+
+static inline bool integer(Type t) {
+    return (unqualified(t) & ~WRAP) >= I8 && (unqualified(t) & ~WRAP) <= U64;
+}
+
+static inline bool floating(Type t) {
+    return unqualified(t) == F32 || unqualified(t) == F64;
+}
+
+static inline bool byte_string(Type t) {
+    return unqualified(t) >= ASCII && unqualified(t) <= STR;
+}
+
+static inline bool wide_string(Type t) {
+    return unqualified(t) == UTF16;
+}
+
+static inline bool string(Type t) {
+    return byte_string(t) || wide_string(t);
+}
+
+static inline size_t text_width(Type t) {
+    return wide_string(t) ? 2 : 1;
+}
+
+static inline bool sequence(Type t) {
+    return string(t) || (t & LIST);
+}
+
+static inline bool owned_type(Type t) {
+    return sequence(t) || table_type(t);
+}
+
+static inline bool unsigned_type(Type t) {
+    return integer(t) && (t & 1) == 0;
+}
+
+static inline unsigned width(Type t) {
+    return 8u << (((unqualified(t) & ~WRAP) - I8) / 2);
+}
+
+static inline unsigned formatted_width(Type t) {
+    static const unsigned char maximums[] = {5, 4, 3, 6, 5, 11, 10, 20, 20, 21, 24};
+    Type scalar = unqualified(t) & ~WRAP;
+    return scalar >= BOOL && scalar <= F64 ? maximums[scalar - BOOL] : 0;
+}
+
+static inline unsigned element_bytes(Type element_type) {
+    Type type = unqualified(element_type) & ~WRAP;
+    if (type == BOOL) return 1;
+    if (type >= I8 && type <= U64) return width(type) / 8;
+    if (type == F32) return 4;
+    if (type == F64) return 8;
+    return SLOT_SIZE;
+}
+
+static inline Type element(Type t) {
+    if ((t & LIST) && (t & LIST_LEVELS)) return t - LIST_LEVEL;
+    if (wide_string(t)) return U16 | (t & TAINT);
+    return string(t) ? U8 | (t & TAINT) : t & ~LIST;
+}
+
+static inline bool stream_type(Type type) {
+    Type item = element(type);
+    return (type & LIST) && (floating(item) || (integer(item) && width(item) >= 32));
+}
+
+static inline uint64_t maximum(Type t) {
+    return UINT64_MAX >> (64 - width(t) + !unsigned_type(t));
+}
+
+static inline uint64_t negative_limit(Type t) {
+    return unsigned_type(t) ? 0 : maximum(t) + 1;
+}
+
+static inline size_t scalar_width(const unsigned char *p, size_t length) {
+    if (!length) return 0;
+    if (*p < 128) return 1;
+    if (*p < 194 || *p > 244) return 0;
+    size_t n = *p < 224 ? 2 : *p < 240 ? 3 : 4;
+    if (length < n) return 0;
+    for (size_t i = 1; i < n; ++i) {
+        if ((p[i] & 192) != 128) return 0;
+    }
+    if ((*p == 224 && p[1] < 160) || (*p == 237 && p[1] >= 160) ||
+        (*p == 240 && p[1] < 144) || (*p == 244 && p[1] >= 144)) return 0;
+    return n;
+}
+
+#endif

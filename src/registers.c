@@ -1,0 +1,794 @@
+#include "amd64.h"
+#include "native_machine.h"
+#include "native_ops.h"
+#include "native_pins.h"
+#include "native_target.h"
+#include "rows.h"
+#include <stdlib.h>
+
+typedef struct {
+    int first, last, block, writes;
+    uint64_t weight;
+    int affinity, origin, available;
+    int group;
+    uint8_t second, third, vector;
+    bool pinned : 1, constant : 1, home : 1, narrow : 1, scalar : 1, loaded : 1, shared : 1;
+} Range;
+
+typedef struct {
+    union {
+        int depth_change;
+        int first;
+    };
+    int last;
+} LoopWindow;
+
+typedef struct {
+    int first, last, slot;
+} Candidate;
+
+static bool scalar(Type t) {
+    return t == ATOMIC_REF || integer(t) || floating(t) || unqualified(t) == BOOL;
+}
+
+static bool direct(Instruction *i) {
+    if (path_indices(i)) return false;
+    if (vector_op(i)) return true;
+    Type type = instruction_type(i->imm);
+    unsigned op = (unsigned)(i->imm >> 8);
+    switch (i->op) {
+    case CONSTANT: case IF_FALSE: case IF_TRUE: case IF_COMPARE: case LENGTH: case PREFETCH: case CHECK_INDEX: return true;
+    case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT: return true;
+    case ATOMIC_ADDRESS: case ATOMIC_OP: case CPU_VALUE: return true;
+    case POINTER_ADDRESS: case POINTER_OFFSET: case POINTER_LOAD: case POINTER_STORE: return true;
+    case NODE_LOAD: case NODE_STORE: case NODE_LINK: return true;
+    case STACK_ARGS: return !i->contract && !(i->imm & PACK_OWNED) && !i->spreads && scalar(element(type));
+    case ARRAY_STORAGE:
+        return !i->contract && !(i->imm & (PACK_OWNED | PACK_LAZY)) && scalar(element(type)) &&
+               (array_mode(i->imm) == ARRAY_ZERO || array_mode(i->imm) == ARRAY_VALUES);
+    case INTRINSIC: return op != SOFTWARE_MULTIPLY_ADD;
+    case COPY: return scalar(type) || pointer_type(i->imm);
+    case FINISH: return i->split_result || scalar(type) || pointer_type(i->imm) || (i->a && plain_result(i->imm));
+    case COMPARE: return scalar(type) && (op & 255) != CONTAINS;
+    case MATH:
+        if (unqualified(type) == BOOL) return op == NOT;
+        if (floating(type)) return op <= DIV || op == NEG || op == POS;
+        return integer(type);
+    case CONVERT: return (integer(type) || floating(type)) && (integer(op) || floating(op));
+    case PAR_STORE: return true;
+    case SET: return !string(type) && scalar(element(type));
+    case COUNT: return !i->b && byte_string(type);
+    case GET: case APPEND: return scalar(element(type));
+    case ROW_GET: case ROW_SET: return i->text && row_column(i) >= 0 && scalar(row_operand(i));
+    default: return false;
+    }
+}
+
+static bool frame_independent(Instruction *op) {
+    if (op->op == JUMP || op->op == LABEL || op->op == CHECK_SCOPE || op->op == IF_CPU) return true;
+    if (op->op == FAIL && !op->a && !op->target && op->imm && op->imm < R_COUNT &&
+        op->imm != P_CUSTOM && op->imm != E_CUSTOM)
+        return true;
+    if (op->op == FINISH) return !op->a || op->native;
+    if (!op->native || (op->target && op->reasons)) return false;
+    if (vector_op(op)) return true;
+    switch (op->op) {
+    case ATOMIC_ADDRESS: case ATOMIC_OP: case CONSTANT: case COPY: case CONVERT: case MATH: case COMPARE: case INTRINSIC:
+    case IF_TRUE: case IF_FALSE: case IF_COMPARE: case CHECK_INDEX: case LENGTH: case COUNT: case CPU_VALUE:
+    case GET: case ROW_GET: case PREFETCH: case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT:
+        return true;
+    default: return false;
+    }
+}
+
+static bool drops_argument(Instance *i, Instruction *op) {
+    return op->op == DROP && op->dst && op->dst <= i->arguments;
+}
+
+FrameMode native_frame(Instance *i) {
+    Function *f = i->function;
+    if (i->tail_slots || i->recursive || i->needs_cleanup || i->resources || i->has_handlers ||
+        f->stack || f->heap || f->recursion) return FULL_FRAME;
+    bool borrow = !uses_pin(i, PIN_BX);
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (drops_argument(i, op)) continue;
+        if (!frame_independent(op)) return FULL_FRAME;
+        if (op->dst && op->dst <= i->arguments && (!i->storage[op->dst].reg || vector_op(op)))
+            borrow = false;
+    }
+    if (!borrow) return LEAF_SPILLS;
+    if (i->pin_slots) return BORROWED_SPILLS;
+    for (int j = i->arguments + 1; j < i->slots; ++j)
+        if (i->storage[j].offset && !i->storage[j].reg) return BORROWED_SPILLS;
+    return BORROWED_ARGUMENTS;
+}
+
+static void pin(Range *ranges, int start, int count) {
+    for (int j = 0; j < count; ++j) ranges[start + j].pinned = true;
+}
+
+static void fixed(Range *ranges, Instruction *op) {
+    if (op->op == IF_TAG || op->op == IF_REASON) return;
+    int src = 1, dst = 1;
+    if (op->op == INVOKE || thread_edge(op)) {
+        src = call_inputs(op);
+        dst = call_outputs(op);
+    } else if (row_operation(op)) {
+        src = row_slots(op, 1);
+        dst = row_slots(op, 0);
+    } else if (op->op == DB_READ || op->op == DB_OPEN) dst = (int)op->imm;
+    else if (op->op == FAIL) dst = 0;
+    else if (op->op == OPEN_VIEW) dst = value_slots(op->imm);
+    else if (op->op == TRIAL && op->dst) dst = 2;
+    else if (op->op == POINTER_VIEW) dst = projected_slots(op->imm);
+    else if (op->op == OPEN_NODES || op->op == CLOSE_NODES) dst = 2;
+    else if (op->op == NODE_NEW) src = 2;
+    else if (op->op == VIEW_LIST || op->op == COV_SAMPLE) src = (int)op->imm;
+    else if (op->op == STACK_ARGS) src = stack_slots(op);
+    else if (op->op == ARRAY_STORAGE && array_mode(op->imm) == ARRAY_VALUES) src = (int)(op->imm >> 32);
+    else if (op->op == TEXT_JOIN || op->op == TEXT_FORMAT) src = (int)(op->imm & TEXT_PARTS);
+    else if (op->op == BORROW_VIEW || op->op == ACQUIRE || (op->op == FINISH && op->a))
+        src = value_slots(op->imm);
+    pin(ranges, op->dst, dst);
+    pin(ranges, op->a, src);
+    pin(ranges, op->b, op->op == DB_WRITE ? (int)op->imm : (op->op == VIEW || (op->op == THREAD_START && op->b)) ? 3 : 1);
+    pin(ranges, op->c, path_indices(op) ? (int)path_indices(op) : 1);
+}
+
+static void extend_range(Range *r, int pc, int block, uint64_t weight, bool write) {
+    if (!r->first) {
+        r->first = pc;
+        r->block = write ? block : -1;
+    } else if (r->block != block) r->block = -1;
+    if (write) ++r->writes;
+    r->last = pc;
+    r->weight += weight;
+}
+
+static void touch(Range *r, int pc, int block, uint64_t weight, bool write) {
+    r->scalar = true;
+    extend_range(r, pc, block, weight, write);
+}
+
+enum { RETURNED_LIST = -3, CREATED_LIST = -2, UNKNOWN_LAYOUT = -1 };
+
+static void vector_ranges(Range *ranges, Instruction *op, int pc, int block, uint64_t weight) {
+    int slots[] = {op->dst, op->a, op->b, op->c};
+    for (unsigned k = 0; k < 4; ++k) {
+        int slot = slots[k];
+        if (!slot) continue;
+        Type type = unqualified(vector_operand(op, k));
+        int count = vector_slots(op, k);
+        Range *base = ranges + slot;
+        if (!type) {
+            for (int j = 0; j < count; ++j) touch(base + j, pc, block, weight, !k);
+            continue;
+        }
+        if (base->vector && base->vector != type) {
+            pin(ranges, slot, vector_lanes(base->vector));
+            pin(ranges, slot, count);
+        }
+        base->vector = (uint8_t)type;
+        for (int j = 0; j < count; ++j) {
+            Range *r = base + j;
+            if (r->group && r->group != slot) r->pinned = true;
+            if (!k) r->origin = UNKNOWN_LAYOUT;
+            r->group = slot;
+        }
+        extend_range(base, pc, block, weight, !k);
+    }
+}
+
+static bool narrow_result(Instruction *i) {
+    if (i->op == COPY && pointer_type(i->imm)) return false;
+    Type type = instruction_type(i->imm);
+    switch (i->op) {
+    case COPY: break;
+    case MATH:
+        if ((i->imm >> 8) == DIV) return false;
+        break;
+    case CONVERT: type = i->imm >> 8; break;
+    case GET: case ITER_LOAD: type = element(type); break;
+    case ROW_GET: type = row_operand(i); break;
+    default: return false;
+    }
+    return (unqualified(type) & ~WRAP) == I32;
+}
+
+static void list_layout(Range *ranges, Instruction *op, uint64_t weight) {
+    if (op->op == POP || op->op == REMOVE || op->op == TABLE_REMOVE || op->op == ROW_REMOVE)
+        ranges[op->a].origin = UNKNOWN_LAYOUT;
+    if (path_indices(op)) {
+        ranges[op->dst].origin = UNKNOWN_LAYOUT;
+        return;
+    }
+    if (!op->dst || op->op == DROP) return;
+    Range *dst = &ranges[op->dst];
+    if (row_operation(op)) {
+        for (int j = row_slots(op, 0); j; --j) dst[j - 1].origin = UNKNOWN_LAYOUT;
+        return;
+    }
+    if (op->op == APPEND && op->native) {
+        if (weight > 1) dst->weight += weight * 2;
+        return;
+    }
+    if (op->op == SORT || op->op == REVERSE || op->op == SET || op->op == PAR_STORE ||
+        op->op == EXTEND || op->op == INSERT || op->op == PAR_UNIQUE) return;
+    if (op->op == INVOKE || thread_edge(op) || op->op == OPEN_VIEW || op->op == DB_READ || op->op == DB_OPEN) {
+        int outputs = op->op == INVOKE || thread_edge(op) ? call_outputs(op) :
+                      op->op == OPEN_VIEW ? value_slots(op->imm) : (int)op->imm;
+        if (op->op == INVOKE && !op->dispatch && outputs == 1 && !dst->origin &&
+            (op->callee->result & LIST) && scalar(element(op->callee->result))) {
+            dst->origin = RETURNED_LIST;
+            return;
+        }
+        for (int j = 0; j < outputs; ++j) dst[j].origin = UNKNOWN_LAYOUT;
+        return;
+    }
+    Type type = instruction_type(op->imm);
+    if (dst->origin || !(type & LIST) || !scalar(element(type))) dst->origin = UNKNOWN_LAYOUT;
+    else if (op->op == NEW_LIST || op->op == CLONE || op->op == ARRAY_STORAGE) dst->origin = CREATED_LIST;
+    else if (op->op == COPY) dst->origin = op->a;
+    else dst->origin = UNKNOWN_LAYOUT;
+}
+
+static void loop_branch(Range *ranges, Instruction *op) {
+    switch (op->op) {
+    case GET: case ITER_LOAD: case ROW_GET: ranges[op->dst].loaded = true; break;
+    case COPY: case CONVERT: case MATH: case COMPARE: case INTRINSIC: case POWER_MOD:
+        ranges[op->dst].loaded = ranges[op->a].loaded || ranges[op->b].loaded || ranges[op->c].loaded;
+        break;
+    case IF_TRUE: case IF_FALSE:
+        op->loaded_branch = !op->imm && ranges[op->a].loaded;
+        break;
+    case IF_COMPARE:
+        op->loaded_branch = !(op->imm >> 16) && (ranges[op->a].loaded || ranges[op->b].loaded);
+        break;
+    default: break;
+    }
+}
+
+static unsigned entry_cpu(Instance *fn) {
+    return (fn->function->all_variants && profile_filter(fn->profile)) || fn->entry_dispatch ? DETECT_DISPATCH : 0;
+}
+
+static unsigned operation_cpu(Instruction *op) {
+    if (op->inactive) return 0;
+    if (op->op == IF_CPU || (op->dispatch && !op->dispatch->base)) return DETECT_DISPATCH;
+    if (op->op != CPU_VALUE && op->op != CPU_HERE) return 0;
+    if (op->imm >= MACHINE_FIELDS) fatal("invalid CPU field");
+    return op->imm >= PERFORMANCE_CORES ? DETECT_TOPOLOGY : DETECT_PROCESSOR;
+}
+
+void refresh_cpu_reads(Instance *fn) {
+    fn->reads_cpu = entry_cpu(fn);
+    for (Instruction *op = fn->first; op; op = op->next) fn->reads_cpu |= operation_cpu(op);
+}
+
+static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf, bool *drops) {
+    bool vectors = false;
+    int n = 0;
+    bool rows = false;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++n;
+        if (op->op == ROW_GET || op->op == ROW_SET) rows = true;
+        if (op->op == LABEL) {
+            op->target->position = (size_t)n;
+            if (op->target->detached) fn->has_cold = true;
+            if (expand_loop(op->target)) fn->directives = true;
+        } else if (op->target) op->target->incoming = true;
+        if (inline_call(op) || op->op == PIN || op->tail) fn->directives = true;
+        if (op->op == INVOKE && op->dispatch && op->dispatch->base)
+            for (size_t j = 0; j < op->dispatch->count; ++j)
+                if (op->dispatch->targets[j]->function->inlining == INLINE_CALL)
+                    error(op->token, "cannot inline a dynamically dispatched call");
+    }
+    if (rows) plan_rows(fn);
+    LoopWindow *loops = NULL;
+    int pc = 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        if ((op->op == JUMP || op->op == IF_COMPARE) && op->target->position < (size_t)pc) {
+            if (!loops) loops = allocate(sizeof(*loops) * (size_t)(n + 2));
+            ++loops[op->target->position].depth_change;
+            --loops[pc + 1].depth_change;
+            loops[op->target->position].last = pc;
+        }
+    }
+    *windows = loops;
+    int level = 0, block = 1, start = 0, end = 0;
+    unsigned profile = fn->profile;
+    bool capped = false;
+    fn->reads_cpu |= entry_cpu(fn);
+    pc = 0;
+    ranges[0].pinned = true;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        if (loops) {
+            level += loops[pc].depth_change;
+            if (pc > end) start = end = pc;
+            if (end < loops[pc].last) end = loops[pc].last;
+            loops[pc] = (LoopWindow){.first = start, .last = end};
+        }
+        if (profile != op->profile || capped != capped_vector(op->encoding)) ++block;
+        profile = op->profile;
+        capped = capped_vector(op->encoding);
+        uint64_t weight = UINT64_C(1) << (level < 5 ? level * 3 : 15);
+        op->native = direct(op);
+        if (op->profile != fn->profile) *leaf = false;
+        if (drops_argument(fn, op)) *drops = true;
+        else if (op->op != LABEL && op->op != JUMP && op->op != CHECK_SCOPE && op->op != FINISH &&
+                 op->tail != TAIL_CALL && (!op->native || op->op == APPEND || op->op == SET ||
+                                          op->op == ROW_SET || (op->target && op->reasons)))
+            *leaf = false;
+        fn->reads_cpu |= operation_cpu(op);
+        if (op->native && op->op == FINISH && !op->split_result && record(op->imm)) {
+            fixed(ranges, op);
+            ++block;
+            continue;
+        }
+        if (op->split_result) {
+            int count = value_slots(op->imm);
+            for (int j = 0; j < count; ++j) touch(&ranges[op->a + j], pc, block, weight, false);
+            ++block;
+            continue;
+        }
+        if (vector_op(op)) {
+            vectors = true;
+            vector_ranges(ranges, op, pc, block, weight);
+            continue;
+        }
+        list_layout(ranges, op, weight);
+        if (op->dst && op->op != DROP) {
+            Range *dst = ranges + op->dst;
+            if (dst->origin == CREATED_LIST || dst->origin > 0) {
+                if (!dst->first) dst->first = pc;
+                dst->last = pc;
+            }
+        }
+        if (level) loop_branch(ranges, op);
+        if (!op->native) {
+            if (op->op == LABEL && !branch_label(op->target)) continue;
+            if (op->op == PRINT && scalar(op->imm)) {
+                ranges[op->a].home = true;
+                touch(&ranges[op->a], pc, block, weight, false);
+            } else fixed(ranges, op);
+            ++block;
+            continue;
+        }
+        if (op->op == STACK_ARGS || op->op == ARRAY_STORAGE) {
+            ranges[op->dst].pinned = true;
+            unsigned count = op->op == STACK_ARGS ? stack_count(op->imm) :
+                             array_mode(op->imm) == ARRAY_VALUES ? (unsigned)(op->imm >> 32) : 0;
+            for (unsigned j = 0; j < count; ++j)
+                touch(&ranges[op->a + (int)j], pc, block, weight, false);
+            continue;
+        }
+        if (op->op == POINTER_ADDRESS) pin(ranges, op->a, value_slots(op->imm));
+        else if (op->op == LENGTH || op->op == COUNT || op->op == GET || op->op == ROW_GET || op->op == CHECK_INDEX || op->op == PREFETCH ||
+            op->op == ITER_BEGIN || op->op == ITER_END || op->op == ITER_LOAD || op->op == ITER_NEXT)
+            ranges[op->a].pinned = true;
+        else if (op->a) touch(&ranges[op->a], pc, block, weight, false);
+        if (op->b) touch(&ranges[op->b], pc, block, weight, false);
+        if (op->c && (op->op == ATOMIC_ADDRESS || (op->op == ATOMIC_OP && !(op->imm & ATOMIC_INDIRECT))))
+            ranges[op->c].pinned = true;
+        else if (op->c) touch(&ranges[op->c], pc, block, weight, false);
+        if (op->op == APPEND || op->op == SET || op->op == PAR_STORE || op->op == ROW_SET) ranges[op->dst].pinned = true;
+        else if (op->dst) {
+            Range *dst = &ranges[op->dst];
+            dst->narrow = (!dst->writes || dst->narrow) && narrow_result(op);
+            if (op->op == COPY && !op->target && !op->reasons) dst->affinity = op->a;
+            touch(dst, pc, block, weight, true);
+        }
+        if (op->op == CONSTANT) {
+            ranges[op->dst].constant = true;
+            fn->storage[op->dst].immediate = op->imm;
+        }
+        if (op->op == APPEND || op->op == SET || op->op == ROW_SET || op->op == IF_TRUE || op->op == IF_FALSE ||
+            op->op == IF_COMPARE || op->op == FINISH) ++block;
+    }
+    if (loops) {
+        for (int j = n; j > 0; --j)
+            loops[j].last = loops[loops[j].last].last;
+    }
+    for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+        int origin = ranges[j].origin;
+        bool local = origin > fn->arguments && origin < j;
+        fn->storage[j].packed = origin == CREATED_LIST || (local && fn->storage[origin].packed);
+        fn->storage[j].inherited_layout = origin == RETURNED_LIST ||
+                                         (local && fn->storage[origin].inherited_layout);
+    }
+    return vectors;
+}
+
+void inherit_layout(Instance *fn) {
+    bool any = false, packed = (fn->result & LIST) && scalar(element(fn->result));
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->op == FINISH) {
+            any = true;
+            packed &= op->a && fn->storage[op->a].packed;
+        } else if (op->dst && fn->storage[op->dst].inherited_layout) {
+            Storage *dst = fn->storage + op->dst;
+            if (op->op == INVOKE && !op->dispatch) dst->packed = op->callee->packed_result;
+            else if (op->op == COPY) dst->packed = fn->storage[op->a].packed;
+        }
+    }
+    fn->packed_result = any && packed;
+}
+
+static int vector_count(Type type, unsigned profile, bool capped) {
+    unsigned features = profile_features(profile);
+    unsigned width = (features & CPU_HAS_AVX512F) && !capped ? 64 : features & CPU_HAS_AVX ? 32 : 16;
+    return (int)((vector_bytes(type) + width - 1) / width);
+}
+
+static void vector_registers(Instance *fn, Range *ranges, bool leaf, unsigned cpu) {
+    for (int j = 1; j < fn->slots; ++j) {
+        if (!ranges[j].vector) continue;
+        int count = vector_lanes(ranges[j].vector);
+        bool separate = j <= fn->arguments;
+        for (int k = 0; k < count; ++k) separate |= ranges[j + k].pinned || ranges[j + k].scalar;
+        fn->storage[j].vector = !separate;
+    }
+    int pc = 0, fixed = 0, last[8] = {0};
+    bool capped = false, seen = false;
+    if (leaf) {
+        for (Instruction *op = fn->first; op; op = op->next) {
+            if (!vector_op(op)) continue;
+            if (seen && capped_vector(op->encoding) != capped) {
+                leaf = false;
+                break;
+            }
+            seen = true;
+            capped = capped_vector(op->encoding);
+        }
+    }
+    if (leaf) {
+        unsigned profile = fn->profile ? fn->profile : cpu;
+        while (fixed < 6) {
+            int best = 0;
+            for (int j = 1; j < fn->slots; ++j) {
+                Storage loc = fn->storage[j];
+                Range *r = &ranges[j];
+                if (!loc.vector || loc.vector_reg || r->block >= 0 || r->weight < 3) continue;
+                if (fixed + vector_count(r->vector, profile, capped) > 6) continue;
+                if (!best || r->weight > ranges[best].weight) best = j;
+            }
+            if (!best) break;
+            fn->storage[best].vector_reg = (uint8_t)(8 + fixed);
+            int count = vector_count(ranges[best].vector, profile, capped);
+            if (vector_bytes(ranges[best].vector) > 16) fn->preserve_ymm = true;
+            fixed += count;
+        }
+    }
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        if (op->op == VECTOR_REDUCE) op->narrow = !fn->storage[op->a].vector;
+        int j = op->dst;
+        if (!fn->storage[j].vector) continue;
+        Range *r = &ranges[j];
+        if (r->first != pc || r->block < 0) continue;
+        int count = vector_count(r->vector, op->profile ? op->profile : cpu, capped_vector(op->encoding));
+        for (int k = fixed; k + count <= 8; ++k) {
+            bool busy = false;
+            for (int n = 0; n < count; ++n) busy |= last[k + n] >= pc;
+            if (busy) continue;
+            for (int n = 0; n < count; ++n) last[k + n] = r->last;
+            fn->storage[j].vector_reg = (uint8_t)(8 + k);
+            break;
+        }
+    }
+    if (!fixed) return;
+    pc = 0;
+    for (Instruction *op = fn->first; op && op->next; op = op->next) {
+        ++pc;
+        Instruction *copy = op->next;
+        if (!vector_op(op) || copy->op != COPY || !vector_type(copy->imm) || copy->a != op->dst) continue;
+        Range *r = &ranges[op->dst];
+        if (r->first != pc || r->last != pc + 1 || r->writes != 1 || !fn->storage[op->dst].vector) continue;
+        unsigned reg = fn->storage[copy->dst].vector_reg;
+        if (reg && ranges[copy->dst].block < 0) fn->storage[op->dst].vector_reg = (uint8_t)reg;
+    }
+}
+
+static bool memory_operand(Instruction *load, Range *r, int pc) {
+    Instruction *op = load->next;
+    if (!op || op->form || load->op != ITER_LOAD || r->last != pc + 1 || r->writes != 1 ||
+        load->target || load->reasons || op->profile != load->profile || op->a == op->b ||
+        (op->a != load->dst && op->b != load->dst)) return false;
+    Type type = unqualified(element(instruction_type(load->imm))) & ~WRAP;
+    if (!integer(type) || width(type) < 32 || type != (unqualified(op->imm & 255) & ~WRAP)) return false;
+    unsigned kind = op->imm >> 8;
+    if (op->op == INTRINSIC && kind >= CHECKED_ADD && kind <= CHECKED_MUL) kind -= CHECKED_ADD;
+    else if (op->op != MATH) return false;
+    return kind == ADD || kind == MUL || (kind == SUB && op->b == load->dst) ||
+           kind == BIT_AND || kind == BIT_OR || kind == BIT_XOR;
+}
+
+enum { LOCAL_FIRST = DI, LOCAL_LAST = 11, LEAF_FIRST = 8, LEAF_COUNT = LOCAL_LAST - LEAF_FIRST + 1 };
+
+static void callee_saved(Instance *fn, unsigned reg) {
+    unsigned count = reg == BP ? 1 : reg == 14 ? 2 : reg == 15 ? 3 : 0;
+    if (fn->saved < count) fn->saved = count;
+}
+
+static unsigned fixed_registers(Instance *fn, Range *ranges) {
+    unsigned mask = 0;
+    if (!fn->pin_slots) return 0;
+    for (unsigned k = 0; k < PIN_COUNT; ++k) {
+        int slot = fn->pin_slots[k];
+        if (!slot) continue;
+        unsigned reg = physical_register(k);
+        ranges[slot].pinned = true;
+        ranges[slot].shared = true;
+        ranges[slot].narrow = false;
+        fn->storage[slot].reg = (uint8_t)reg;
+        mask |= 1u << reg;
+        callee_saved(fn, reg);
+    }
+    return mask;
+}
+
+static void local_registers(Instance *fn, Range *ranges, unsigned blocked) {
+    int last[LOCAL_LAST + 1] = {0};
+    int pc = 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        int j = op->dst;
+        Range *r = &ranges[j];
+        if (r->group || r->pinned || r->first != pc || j <= fn->arguments) continue;
+        if (memory_operand(op, r, pc)) {
+            fn->storage[j].memory_operand = true;
+            fn->storage[j].address.base = op->b;
+            fn->storage[j].address.displacement = op->cursor_bytes;
+            continue;
+        }
+        if (r->constant && r->writes == 1) {
+            fn->storage[j].reg = IMMEDIATE;
+            continue;
+        }
+        if (r->block < 0) continue;
+        if (op->op == COPY || op->op == MATH || op->op == CONVERT ||
+            op->op == COMPARE || op->op == INTRINSIC) {
+            unsigned left = fn->storage[op->a].reg;
+            if (left >= LOCAL_FIRST && left <= LOCAL_LAST && last[left] == pc) {
+                fn->storage[j].reg = left;
+                last[left] = r->last;
+                continue;
+            }
+        }
+        for (unsigned reg = LOCAL_FIRST; reg <= LOCAL_LAST; ++reg) {
+            if ((blocked & (1u << reg)) || last[reg] >= pc) continue;
+            last[reg] = r->last;
+            fn->storage[j].reg = reg;
+            break;
+        }
+    }
+}
+
+static int first_use(const void *a, const void *b) {
+    const Candidate *x = a, *y = b;
+    return x->first == y->first ? x->slot - y->slot : x->first - y->first;
+}
+
+static bool reusable(Candidate active, int pc, int source) {
+    return !active.slot || active.last < pc || (active.slot == source && active.last == pc);
+}
+
+static void persistent_registers(Instance *fn, Range *ranges, LoopWindow *loops, bool leaf, unsigned blocked) {
+    static const unsigned saved[] = {BP, 14, 15};
+    enum { SAVED = sizeof(saved) / sizeof(*saved), LIMIT = LEAF_COUNT + SAVED };
+    Candidate small[16], *items = small;
+    size_t count = 0;
+    unsigned used = blocked;
+    for (int j = 1; j < fn->slots; ++j) {
+        Range *r = &ranges[j];
+        Storage slot = fn->storage[j];
+        if (slot.reg >= LEAF_FIRST && slot.reg <= LOCAL_LAST) used |= 1u << slot.reg;
+        if (r->group || (r->pinned && !slot.packed) || slot.reg || slot.memory_operand ||
+            (r->weight < 3 && (!leaf || j > fn->arguments)) || !r->first) continue;
+        if (count == sizeof(small) / sizeof(*small)) {
+            items = allocate(sizeof(*items) * (size_t)fn->slots);
+            memcpy(items, small, sizeof(small));
+        }
+        int first = j <= fn->arguments ? 0 : loops ? loops[r->first].first : r->first;
+        int last = loops ? loops[r->last].last : r->last;
+        items[count++] = (Candidate){first, last, j};
+    }
+    if (!count) return;
+    if (count > 1) qsort(items, count, sizeof(*items), first_use);
+    unsigned registers[LIMIT], scratch = 0;
+    if (leaf) {
+        for (unsigned reg = LEAF_FIRST; reg <= LOCAL_LAST; ++reg)
+            if (!(used & (1u << reg))) registers[scratch++] = reg;
+    }
+    unsigned total = scratch;
+    for (unsigned k = 0; k < SAVED; ++k)
+        if (!(blocked & (1u << saved[k]))) registers[total++] = saved[k];
+    Candidate active[LIMIT] = {0};
+    for (size_t n = 0; n < count; ++n) {
+        Candidate item = items[n];
+        Range *r = ranges + item.slot;
+        unsigned limit = r->weight >= 3 ? total : scratch;
+        if (!limit) continue;
+        int source = r->writes == 1 && item.first == r->first ? r->affinity : 0;
+        unsigned best = 0;
+        for (unsigned k = 0; k < limit; ++k) {
+            if (reusable(active[k], item.first, source)) {
+                best = k;
+                break;
+            }
+            if (ranges[active[k].slot].weight < ranges[active[best].slot].weight) best = k;
+        }
+        Candidate prior = active[best];
+        if (!reusable(prior, item.first, source)) {
+            if (ranges[prior.slot].weight >= r->weight) continue;
+            fn->storage[prior.slot].reg = fn->storage[prior.slot].length_reg = 0;
+            ranges[prior.slot].shared = false;
+            r->available = ranges[prior.slot].available;
+        } else r->available = prior.last;
+        if (fn->storage[item.slot].packed) fn->storage[item.slot].length_reg = registers[best];
+        else fn->storage[item.slot].reg = registers[best];
+        r->shared = true;
+        active[best] = item;
+        callee_saved(fn, registers[best]);
+    }
+}
+
+static void coalesce_copies(Instance *fn, Range *ranges) {
+    Storage *slots = fn->storage;
+    int pc = 0, prior = 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        int dst = op->dst;
+        if (op->op == CONSTANT && slots[dst].reg == IMMEDIATE) continue;
+        unsigned reg = slots[dst].reg;
+        if (prior && op->op == COPY && op->native && !op->target && !op->reasons && op->a != prior &&
+            reg >= LOCAL_FIRST && reg <= LOCAL_LAST && reg == slots[op->a].reg) continue;
+        int source = prior && op->a == prior && ranges[prior].last == pc ? prior : 0;
+        prior = 0;
+        if (!op->native || !dst || op->target || op->reasons) continue;
+        if (op->op == COPY && reg && ranges[dst].shared) {
+            while (source && ranges[source].first > ranges[dst].available) {
+                slots[source].reg = reg;
+                Range *r = &ranges[source];
+                if (r->second == reg || r->third == reg) break;
+                source = r->affinity;
+            }
+        } else if (!ranges[dst].shared && reg >= LOCAL_FIRST && reg <= LOCAL_LAST &&
+                   ranges[dst].writes == 1 && ranges[dst].block >= 0) {
+            ranges[dst].second = slots[op->b].reg;
+            ranges[dst].third = slots[op->c].reg;
+            ranges[dst].affinity = source;
+            prior = dst;
+        }
+    }
+}
+
+static void coalesce_tail(Instance *fn, Range *ranges) {
+    if (!fn->tail_loop || fn->pin_slots || !fn->arguments) return;
+    Storage *slots = fn->storage;
+    Instruction **definition = allocate((size_t)fn->slots * sizeof(*definition));
+    int last[IMMEDIATE + 1] = {0}, barrier = 0, pc = 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        if (!op->native || op->target || op->form ||
+            (op->op != CONSTANT && ((op->op != MATH && op->op != COPY) || !integer(op->imm & 255))) ||
+            slots[op->a].memory_operand || slots[op->b].memory_operand) {
+            barrier = pc;
+            continue;
+        }
+        unsigned reg = slots[op->dst].reg;
+        if (op->op == COPY && op->dst <= fn->arguments && reg && ranges[op->dst].shared) {
+            int at = pc;
+            for (int source = op->a; source > fn->arguments;) {
+                Range *r = ranges + source;
+                unsigned old = slots[source].reg;
+                if (r->first <= barrier || r->first < last[reg] || r->last != at || r->writes != 1 ||
+                    r->block < 0 || r->shared || old < LOCAL_FIRST || old > LOCAL_LAST) break;
+                slots[source].reg = reg;
+                if (definition[source]->op != COPY) break;
+                at = r->first;
+                source = definition[source]->a;
+            }
+        }
+        last[slots[op->a].reg] = pc;
+        last[slots[op->b].reg] = pc;
+        last[reg] = pc;
+        definition[op->dst] = op;
+    }
+}
+
+void argument_storage(Instance *fn) {
+    unsigned tail = uses_pin(fn, PIN_STATE) || uses_pin(fn, PIN_RESULT) ? 16 : 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        bool fixed = op->op == ARRAY_STORAGE;
+        if (op->op != STACK_ARGS && !fixed) continue;
+        if (fixed && (op->imm & PACK_OWNED)) continue;
+        size_t capacity = op->imm >> 32;
+        if (capacity >= INT32_MAX)
+            error(op->token, "mixed spread length is unbounded, build a list first");
+        const RowLayout *layout = (const RowLayout *)op->pack_layout;
+        size_t bytes = fixed ? array_payload(layout, stack_type(op), capacity) :
+                       layout ? row_payload(layout, capacity) : capacity * element_bytes(element(stack_type(op)));
+        if (fixed) {
+            if (bytes > MAX_STACK - ALLOCATION_ALIGNMENT) error(op->token, "fixed storage exceeds the stack limit");
+            fn->arrays = true;
+            bytes += ALLOCATION_ALIGNMENT;
+        }
+        if (!capacity && op->contract) bytes = MANAGED_PREFIX;
+        if (bytes <= MAX_STACK) bytes = (bytes + 15) & ~(size_t)15;
+        if (bytes > MAX_STACK || fn->frame_bytes > MAX_STACK - bytes) {
+            if (fixed) error(op->token, "fixed storage exceeds the stack limit");
+            error(op->token, "argument pack exceeds the stack limit, build a list first");
+        }
+        op->scratch = fn->frame_bytes - tail;
+        fn->frame_bytes += (unsigned)bytes;
+    }
+    if (!fn->format_bounds) return;
+    Function *f = fn->function;
+    unsigned limit = f->stack && f->stack_limit < MAX_STACK ? f->stack_limit : MAX_STACK;
+    unsigned reasons = 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (pending_format(op)) {
+            unsigned blocks = op->scratch;
+            op->scratch = 0;
+            if (frame_size(fn) < limit && blocks <= (limit - frame_size(fn)) / 16) {
+                op->imm |= (uint64_t)blocks << 16;
+                op->scratch = fn->frame_bytes - tail;
+                fn->frame_bytes += blocks * 16;
+                op->discharged |= 1u << E_MEMORY;
+                op->reasons &= ~(1u << E_MEMORY);
+            }
+        }
+        reasons |= op->reasons & ~op->handled;
+    }
+    if (!(reasons & (1u << E_MEMORY))) fn->reason_mask &= ~(1u << E_MEMORY);
+}
+
+void assign_storage(Instance *fn, Program *program) {
+    size_t size = (size_t)fn->slots;
+    Range *ranges = allocate(size * sizeof(Range));
+    fn->storage = allocate(size * sizeof(Storage));
+    LoopWindow *loops;
+    bool leaf = true, drops = false;
+    bool vectors = usage(fn, ranges, &loops, &leaf, &drops);
+    if (leaf && drops) leaf = !program->testing && !program->coverage && native_frame(fn) != FULL_FRAME;
+    if (vectors) vector_registers(fn, ranges, leaf && !drops, program->cpu);
+    unsigned blocked = fixed_registers(fn, ranges);
+    local_registers(fn, ranges, blocked);
+    persistent_registers(fn, ranges, loops, leaf, blocked);
+    coalesce_copies(fn, ranges);
+    coalesce_tail(fn, ranges);
+    for (int j = 0; j < fn->slots; ++j) {
+        if (j <= fn->arguments || ranges[j].pinned || ranges[j].home)
+            fn->storage[j].offset = fn->full_slots++ * SLOT_SIZE;
+        if (fn->storage[j].reg && fn->storage[j].reg != IMMEDIATE)
+            fn->storage[j].narrow = ranges[j].narrow;
+    }
+    unsigned size_bytes = fn->full_slots * SLOT_SIZE;
+    for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+        if (fn->storage[j].vector && !fn->storage[j].vector_reg) {
+            fn->storage[j].offset = size_bytes;
+            size_bytes += vector_bytes(ranges[j].vector);
+        } else if (!ranges[j].pinned && !ranges[j].home && !fn->storage[j].reg && !fn->storage[j].memory_operand &&
+                   (ranges[j].group ? !fn->storage[ranges[j].group].vector : ranges[j].first != 0)) {
+            fn->storage[j].offset = size_bytes;
+            size_bytes += 8;
+        }
+    }
+    fn->frame_bytes = (size_bytes + 15) & ~15u;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->op != TEXT_FORMAT || !(op->imm >> 16)) continue;
+        size_t n = (op->imm >> 16) * 16;
+        if (n > MAX_STACK || fn->frame_bytes > MAX_STACK - n)
+            error(op->token, "fixed interpolation exceeds the stack limit");
+        op->scratch = fn->frame_bytes;
+        fn->frame_bytes += (unsigned)n;
+    }
+    if (uses_pin(fn, PIN_STATE) || uses_pin(fn, PIN_RESULT)) {
+        if (fn->frame_bytes > MAX_STACK - 16)
+            error(fn->function->name, "register bindings exceed the stack limit");
+        fn->frame_bytes += 16;
+    }
+}

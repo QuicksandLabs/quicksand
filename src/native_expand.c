@@ -1,0 +1,583 @@
+#include "pipeline.h"
+#include "native_pins.h"
+#include "coverage.h"
+
+enum { MAX_EXPANSION = 131072, MAX_ENTRY_LANES = 16 };
+
+typedef struct {
+    Lowering *output;
+    CoverPlan *coverage;
+    unsigned work, depth;
+    bool pins;
+    int checkpoints[MAX_DEPTH + 1];
+} Expansion;
+
+typedef struct Invocation {
+    struct Invocation *parent;
+    Expansion *expansion;
+    Instance *source;
+    Instruction **code;
+    int *managed;
+    int arguments, offset, destination, checkpoint;
+    Label *success, *failure, *resume, *repeat;
+    bool inactive;
+} Invocation;
+
+typedef struct {
+    int slot;
+    unsigned stride;
+} Cursor;
+
+typedef struct Region {
+    struct Region *parent;
+    Label **labels;
+    size_t first, past, skip;
+    int first_slot, past_slot, offset;
+    int condition;
+    bool truth;
+    int cursor, staged;
+    unsigned displacement, step;
+} Region;
+
+static void charge(Expansion *e, Token *site, size_t cost) {
+    if (cost > MAX_EXPANSION - e->work)
+        error(site, "native expansion limit exceeded");
+    e->work += (unsigned)cost;
+}
+
+static int reserve(Expansion *e, Token *site, int count) {
+    Instance *body = &e->output->body;
+    if (count > MAX_SLOTS - body->slots)
+        error(site, "native expansion exceeds the frame slot limit");
+    int first = body->slots;
+    body->slots += count;
+    return first;
+}
+
+static int remap_slot(Invocation *call, Region *region, int slot) {
+    if (!slot) return 0;
+    for (Region *r = region; r; r = r->parent)
+        if (slot >= r->first_slot && slot < r->past_slot) return slot + r->offset;
+    if (call->arguments && slot <= call->source->arguments) return call->arguments + slot - 1;
+    return call->offset + slot;
+}
+
+static Label *remap_label(Region *region, Label *source) {
+    size_t pc = source->position;
+    for (Region *r = region; r; r = r->parent) {
+        if (pc < r->first || pc >= r->past) continue;
+        Label **entry = r->labels + (pc - r->first);
+        if (!*entry) {
+            *entry = allocate(sizeof(Label));
+            (*entry)->alignment = source->alignment;
+            (*entry)->detached = source->detached;
+            (*entry)->resume = source->resume;
+        }
+        return *entry;
+    }
+    fatal("branch outside native lowering region");
+}
+
+static Label *failure(Invocation *call) {
+    if (!call->parent || (!call->managed && !call->checkpoint)) return call->resume;
+    if (!call->failure) call->failure = allocate(sizeof(Label));
+    return call->failure;
+}
+
+static Instruction *append_op(Invocation *call, Instruction op) {
+    Expansion *e = call->expansion;
+    charge(e, op.token, 1);
+    Instance *body = &e->output->body;
+    Instruction *next = allocate(sizeof(Instruction));
+    *next = op;
+    next->next = NULL;
+    next->inactive |= call->inactive;
+    if (op.op == PIN) e->pins = true;
+    if (body->last) body->last->next = next;
+    else body->first = next;
+    body->last = next;
+    ++e->output->count;
+    return next;
+}
+
+static Instruction *insert(Invocation *call, Instruction *site, Opcode code, Label *label) {
+    return append_op(call, (Instruction){.op = code, .token = site->token, .profile = site->profile,
+                                         .encoding = site->encoding, .inactive = site->inactive, .target = label});
+}
+
+static void transfer(Invocation *call, Instruction *site, Type type, int dst, int src) {
+    Record *r = vector_type(type) ? NULL : record(type);
+    int count = r ? value_slots(type) : 1;
+    for (int j = 0; j < count; ++j) {
+        Instruction *copy = insert(call, site, COPY, NULL);
+        copy->dst = dst + j;
+        copy->a = src + j;
+        copy->imm = r ? r->flat[j] : type;
+    }
+}
+
+static void release_slots(Invocation *call, Instruction *site) {
+    if (!call->managed) return;
+    for (int j = 1; j < call->source->slots; ++j)
+        if (call->managed[j]) insert(call, site, DROP, NULL)->dst = remap_slot(call, NULL, j);
+}
+
+static void expand_region(Invocation *call, Region *region);
+
+static void expand_body(Invocation *call, Instruction *site) {
+    Expansion *e = call->expansion;
+    Instance *source = call->source;
+    size_t count = 0;
+    for (Instruction *i = source->first; i; i = i->next) ++count;
+    charge(e, site->token, count);
+    call->code = allocate(sizeof(*call->code) * (count + 1));
+    size_t pc = 0;
+    for (Instruction *i = source->first; i; i = i->next) {
+        if (call->parent && !call->checkpoint &&
+            (i->op == ENTER_SCOPE || i->op == OPEN_NODES || i->op == ACQUIRE)) {
+            int *slot = &e->checkpoints[e->depth];
+            if (!*slot) *slot = reserve(e, site->token, 1);
+            call->checkpoint = *slot;
+            insert(call, site, SAVE_DUTIES, NULL)->dst = *slot;
+        }
+        call->code[++pc] = i;
+    }
+    Region all = {.first = 1, .past = count + 1, .labels = allocate(count * sizeof(Label *))};
+    if (source->tail_loop) {
+        call->repeat = allocate(sizeof(Label));
+        insert(call, site, LABEL, call->repeat);
+    }
+    expand_region(call, &all);
+}
+
+static void expand_call(Invocation *outer, Instruction *op) {
+    Expansion *e = outer->expansion;
+    Instance *callee = op->callee;
+    if (op->dispatch) error(op->token, "cannot inline a dynamically dispatched call");
+    for (Invocation *c = outer; c; c = c->parent)
+        if (c->source == callee) error(op->token, "cannot inline a recursive call");
+    if (++e->depth > MAX_DEPTH) error(op->token, "native expansion nesting limit exceeded");
+    InlineUse *use = allocate(sizeof(InlineUse));
+    use->callee = callee;
+    use->next = e->output->calls;
+    e->output->calls = use;
+    Invocation call = {.expansion = e, .parent = outer, .source = callee, .destination = op->dst,
+                       .inactive = outer->inactive || op->inactive, .resume = op->target};
+    call.managed = managed_slots(callee);
+    if (!call.managed || callee->receiver_result) call.arguments = op->a;
+    int start = 1 + (call.arguments ? callee->arguments : 0);
+    call.offset = reserve(e, op->token, callee->slots - start) - start;
+    if (call.managed && !call.arguments) {
+        int slot = 1;
+        for (int j = 0; j < callee->function->count; ++j) {
+            Type type = callee->args[j];
+            transfer(&call, op, type, call.offset + slot, op->a + slot - 1);
+            slot += value_slots(type);
+        }
+    }
+    expand_body(&call, op);
+    if (call.failure) {
+        insert(&call, op, LABEL, call.failure);
+        if (call.checkpoint) insert(&call, op, UNWIND_DUTIES, NULL)->dst = call.checkpoint;
+        release_slots(&call, op);
+        insert(&call, op, PROPAGATE, call.resume);
+    }
+    if (call.success) insert(&call, op, LABEL, call.success);
+    release_slots(&call, op);
+    --e->depth;
+}
+
+static Instruction remap(Invocation *call, Region *region, Instruction *op) {
+    Instruction copy = *op;
+    if (op->target) copy.target = remap_label(region, op->target);
+    else if (op->reasons || op->callee || op->op == FAIL || op->op == PROPAGATE)
+        copy.target = failure(call);
+    copy.dst = remap_slot(call, region, op->dst);
+    if (op->op != IF_TAG && op->op != IF_REASON) copy.a = remap_slot(call, region, op->a);
+    copy.b = remap_slot(call, region, op->b);
+    copy.c = remap_slot(call, region, op->c);
+    if (op->op == ITER_LOAD || op->op == ITER_NEXT) {
+        for (Region *r = region; r; r = r->parent) {
+            if (!r->cursor || r->cursor != op->b) continue;
+            if (r->staged && op->op == ITER_LOAD) {
+                copy.op = COPY;
+                copy.imm = element(op->imm & 255);
+                copy.a = r->staged;
+                copy.b = 0;
+                copy.cursor_bytes = 0;
+                break;
+            }
+            copy.cursor_bytes = op->op == ITER_LOAD ? r->displacement : r->step;
+            break;
+        }
+    }
+    return copy;
+}
+
+static int temporary(Invocation *call, Instruction *site, Opcode code, int a, int b, uint64_t imm) {
+    Instruction *op = insert(call, site, code, NULL);
+    op->dst = reserve(call->expansion, site->token, 1);
+    op->a = a;
+    op->b = b;
+    op->imm = imm;
+    return op->dst;
+}
+
+static int lane_index(Invocation *call, Instruction *header, int position, int *divisor) {
+    unsigned n = header->target->unroll;
+    bool power = !(n & (n - 1));
+    *divisor = temporary(call, header, CONSTANT, 0, 0, power ? n - 1 : n);
+    return temporary(call, header, MATH, position, *divisor, U64 | WRAP | ((power ? BIT_AND : MOD) << 8));
+}
+
+static bool counted_entries(Invocation *call, Region *parent, size_t pc, size_t latch,
+                            Label **entries, size_t *skip, Cursor *cursor) {
+    Instruction *header = call->code[pc];
+    unsigned n = header->target->unroll;
+    if (!header->target->counted || n > MAX_ENTRY_LANES) return false;
+    Instruction *test = call->code[latch];
+    if (test->op == JUMP) {
+        if (latch <= pc + 3) return false;
+        test = call->code[latch - 3];
+        if (test->op != IF_COMPARE || ((test->imm >> 8) & 255) != EQ) return false;
+        *skip = latch - 3;
+    }
+    unsigned relation = (test->imm >> 8) & 255;
+    int last;
+    if (relation == LT || relation == NE) {
+        if (relation == NE) {
+            Instruction *advance = call->code[latch - 1];
+            if (advance->op != ITER_NEXT) return false;
+            if (call->source->storage[advance->a].packed) {
+                cursor->slot = advance->b;
+                cursor->stride = element_bytes(element(advance->imm & 255));
+                *skip = latch - 1;
+            }
+            int base = remap_slot(call, parent, advance->a);
+            last = temporary(call, header, LENGTH, base, 0, 0);
+        } else last = remap_slot(call, parent, test->b);
+        int consumed = temporary(call, header, CONSTANT, 0, 0, header->target->peel + 1);
+        last = temporary(call, header, MATH, last, consumed, U64 | WRAP | (SUB << 8));
+    } else {
+        int end = remap_slot(call, parent, test->b);
+        int begin = remap_slot(call, parent, test->a);
+        last = temporary(call, header, MATH, end, begin, U64 | WRAP | (SUB << 8));
+    }
+    int divisor;
+    int residual = lane_index(call, header, last, &divisor);
+    if (cursor->slot) {
+        int index = remap_slot(call, parent, cursor->slot);
+        int maximum_lane = n & (n - 1) ? temporary(call, header, CONSTANT, 0, 0, n - 1) : divisor;
+        int skipped = temporary(call, header, MATH, maximum_lane, residual, U64 | WRAP | (SUB << 8));
+        int stride = temporary(call, header, CONSTANT, 0, 0, cursor->stride);
+        int bytes = temporary(call, header, MATH, skipped, stride, U64 | WRAP | (MUL << 8));
+        Instruction *bias = insert(call, header, MATH, NULL);
+        bias->dst = bias->a = index;
+        bias->b = bytes;
+        bias->imm = U64 | WRAP | (SUB << 8);
+    }
+    for (unsigned lane = 1; lane < n; ++lane) {
+        int value = temporary(call, header, CONSTANT, 0, 0, n - 1 - lane);
+        entries[lane] = allocate(sizeof(Label));
+        Instruction *branch = insert(call, header, IF_COMPARE, entries[lane]);
+        branch->a = residual;
+        branch->b = value;
+        branch->imm = U64 | (EQ << 8);
+    }
+    return true;
+}
+
+static Instruction *test_jump(Invocation *call, Instruction *site, int a, int b, Operator test, Label *target) {
+    Instruction *branch = insert(call, site, IF_COMPARE, target);
+    branch->a = a;
+    branch->b = b;
+    branch->imm = U64 | (test << 8);
+    return branch;
+}
+
+static int interleave(Invocation *call, Region *parent, size_t pc, size_t latch,
+                      Label **end, Cursor *cursor) {
+    Instruction *header = call->code[pc], *branch = call->code[latch];
+    Instruction *advance = call->code[latch - 1];
+    Label *start = header->target;
+    if (!start->counted || branch->op != IF_COMPARE || ((branch->imm >> 8) & 255) != NE ||
+        advance->op != ITER_NEXT || branch->a != advance->b || advance->dst != advance->b)
+        error(header->token, "interleave requires read-only iteration over a scalar list or string");
+    bool loaded = false;
+    for (size_t at = pc + 1; at + 1 < latch; ++at) {
+        Instruction *op = call->code[at];
+        if (op->op != ITER_LOAD || op->b != advance->b) continue;
+        if (op->a != advance->a || op->imm != advance->imm || op->reasons)
+            error(op->token, "interleave requires a proven in-bounds read from the iteration source");
+        loaded = true;
+    }
+    if (!loaded) error(header->token, "interleave requires a load of the iteration element");
+    int base = remap_slot(call, parent, advance->a);
+    int index = remap_slot(call, parent, advance->b);
+    unsigned n = start->unroll;
+    if (n > 1) {
+        int remaining = temporary(call, header, LENGTH, base, 0, 0);
+        if (start->peel) {
+            int consumed = temporary(call, header, CONSTANT, 0, 0, start->peel);
+            remaining = temporary(call, header, MATH, remaining, consumed, U64 | WRAP | (SUB << 8));
+        }
+        int divisor;
+        int residual = lane_index(call, header, remaining, &divisor);
+        int zero = temporary(call, header, CONSTANT, 0, 0, 0);
+        int one = temporary(call, header, CONSTANT, 0, 0, 1);
+        test_jump(call, header, residual, zero, EQ, remap_label(parent, start));
+        Label *tail = allocate(sizeof(Label));
+        insert(call, header, LABEL, tail);
+        Region single = {.parent = parent, .first = pc + 1, .past = latch,
+                         .labels = allocate((latch - pc - 1) * sizeof(Label *))};
+        expand_region(call, &single);
+        Instruction *step = insert(call, header, MATH, NULL);
+        step->dst = step->a = residual;
+        step->b = one;
+        step->imm = U64 | WRAP | (SUB << 8);
+        Instruction *more = test_jump(call, header, residual, zero, NE, tail);
+        if (!*end) *end = allocate(sizeof(Label));
+        Instruction *done = test_jump(call, header, index, remap_slot(call, parent, branch->b), EQ, *end);
+        CoverPlan *plan = call->expansion->coverage;
+        if (plan) {
+            cover_taken(plan, more, branch);
+            cover_copy(plan, done, branch);
+        }
+    }
+    append_op(call, remap(call, parent, header));
+    cursor->slot = advance->b;
+    if (call->source->storage[advance->a].packed)
+        cursor->stride = element_bytes(element(advance->imm & 255));
+    int staged = reserve(call->expansion, header->token, (int)n);
+    for (unsigned j = 0; j < n; ++j) {
+        Instruction *load = insert(call, header, ITER_LOAD, NULL);
+        load->dst = staged + (int)j;
+        load->a = base;
+        load->b = index;
+        load->imm = advance->imm;
+        load->cursor_bytes = j * cursor->stride;
+        if (!cursor->stride) append_op(call, remap(call, parent, advance));
+    }
+    return staged;
+}
+
+static size_t unroll(Invocation *call, Region *parent, size_t pc) {
+    Expansion *e = call->expansion;
+    Instruction *header = call->code[pc];
+    Label *start = header->target;
+    if (++e->depth > MAX_DEPTH) error(header->token, "native expansion nesting limit exceeded");
+    size_t latch = pc + 1;
+    while (latch < parent->past && call->code[latch]->target != start) ++latch;
+    if (latch == parent->past) fatal("missing loop back edge");
+    Instruction *branch = call->code[latch];
+    if (branch->op != IF_COMPARE && branch->op != JUMP) fatal("invalid loop back edge");
+    Label *entries[MAX_ENTRY_LANES];
+    size_t skip = 0;
+    Cursor cursor = {0};
+    int staged = 0;
+    bool counted = false;
+    Label *end = NULL;
+    bool private_slots = !call->source->resources && !start->hoist;
+    if (call->managed) {
+        for (int j = start->first_slot; j < start->past_slot; ++j)
+            if (call->managed[j]) private_slots = false;
+    }
+    size_t count = latch - pc - 1;
+    unsigned lanes = start->unroll ? start->unroll : 1;
+    unsigned copies = start->peel + lanes;
+    charge(e, header->token, (count + 1) * copies);
+    for (unsigned copy = 0; copy < copies; ++copy) {
+        if (copy == start->peel) {
+            if (start->interleave) staged = interleave(call, parent, pc, latch, &end, &cursor);
+            else {
+                counted = lanes > 1 && counted_entries(call, parent, pc, latch, entries, &skip, &cursor);
+                append_op(call, remap(call, parent, header));
+            }
+        }
+        unsigned lane = copy > start->peel ? copy - start->peel : 0;
+        Region r = {.parent = parent, .first = pc + 1, .past = latch,
+                    .cursor = cursor.slot, .displacement = lane * cursor.stride,
+                    .step = lanes * cursor.stride,
+                    .labels = allocate(count * sizeof(Label *))};
+        if (counted && lane) insert(call, header, LABEL, entries[lane]);
+        if (counted && lane + 1 != lanes) r.skip = skip;
+        if (staged) {
+            r.staged = staged + (int)lane;
+            if (!cursor.stride || lane + 1 != lanes) r.skip = latch - 1;
+        }
+        if ((copy || (staged && lanes > 1)) && private_slots) {
+            r.first_slot = start->first_slot;
+            r.past_slot = start->past_slot;
+            r.offset = reserve(e, header->token, r.past_slot - r.first_slot) - r.first_slot;
+        }
+        expand_region(call, &r);
+        if (copy + 1 == copies) {
+            Instruction *test = append_op(call, remap(call, &r, branch));
+            if (e->coverage) cover_copy(e->coverage, test, branch);
+        } else if (!counted && !staged && branch->op == IF_COMPARE) {
+            if (!end) end = allocate(sizeof(Label));
+            Instruction guard = remap(call, &r, branch);
+            unsigned test = (guard.imm >> 8) & 255;
+            static const unsigned inverse[] = {[EQ] = NE, [NE] = EQ, [LT] = GE, [LE] = GT, [GT] = LE, [GE] = LT};
+            if (test >= sizeof(inverse) / sizeof(*inverse)) fatal("invalid loop comparison");
+            guard.imm = (guard.imm & ~UINT64_C(0xff00)) | (inverse[test] << 8);
+            guard.target = end;
+            Instruction *test_op = append_op(call, guard);
+            if (e->coverage) cover_copy(e->coverage, test_op, branch);
+        } else if (e->coverage && branch->op == IF_COMPARE) {
+            Instruction *site = insert(call, branch, LABEL, allocate(sizeof(Label)));
+            cover_copy(e->coverage, site, branch);
+        }
+    }
+    if (end) insert(call, header, LABEL, end);
+    --e->depth;
+    return latch;
+}
+
+static Instruction *tail(Invocation *call, Instruction op) {
+    Instance *i = call->source;
+    if (call->parent || op.target || op.dispatch) fatal("invalid tail call context");
+    if (op.tail == TAIL_CALL) return append_op(call, op);
+    if (op.tail != TAIL_LOOP || op.callee != i || !call->repeat) fatal("invalid tail loop");
+    if (i->function->recursion) {
+        unsigned mask = i->function->reason_mask & (1u << E_DEEP);
+        insert(call, &op, TAIL_DEPTH, NULL)->reasons = mask ? mask : 1u << P_DEPTH;
+    }
+    int slot = 1;
+    for (int j = 0; j < i->function->count; ++j) {
+        Type type = i->args[j];
+        transfer(call, &op, type, slot, op.a + slot - 1);
+        slot += value_slots(type);
+    }
+    if (call->managed) {
+        for (int j = i->arguments + 1; j < i->slots; ++j)
+            if (call->managed[j]) insert(call, &op, DROP, NULL)->dst = j;
+    }
+    return insert(call, &op, JUMP, call->repeat);
+}
+
+static size_t unswitch(Invocation *call, Region *parent, size_t pc) {
+    Expansion *e = call->expansion;
+    Instruction *header = call->code[pc];
+    Label *start = header->target;
+    if (++e->depth > MAX_DEPTH) error(header->token, "native expansion nesting limit exceeded");
+    size_t latch = pc + 1;
+    while (latch < parent->past && call->code[latch]->target != start) ++latch;
+    if (latch == parent->past) fatal("missing unswitch back edge");
+    size_t count = latch - pc + 1;
+    charge(e, header->token, count * 2);
+    Label *other = allocate(sizeof(Label)), *done = allocate(sizeof(Label));
+    Instruction *branch = insert(call, header, IF_FALSE, other);
+    branch->a = remap_slot(call, parent, start->switch_slot);
+    for (int side = 0; side < 2; ++side) {
+        Region copy = {.parent = parent, .first = pc, .past = latch + 1,
+                       .condition = start->switch_slot, .truth = !side,
+                       .labels = allocate(count * sizeof(Label *))};
+        expand_region(call, &copy);
+        if (!side) {
+            insert(call, header, JUMP, done);
+            insert(call, header, LABEL, other);
+        }
+    }
+    insert(call, header, LABEL, done);
+    --e->depth;
+    return latch;
+}
+
+static void expand_region(Invocation *call, Region *region) {
+    for (size_t pc = region->first; pc < region->past; ++pc) {
+        Instruction *original = call->code[pc];
+        if (pc == region->skip) {
+            if (call->expansion->coverage) {
+                Instruction *site = insert(call, original, LABEL, allocate(sizeof(Label)));
+                cover_copy(call->expansion->coverage, site, original);
+            }
+            continue;
+        }
+        if (original->op == LABEL && expand_loop(original->target)) {
+            Label *start = original->target;
+            if (start->switch_slot && !call->expansion->coverage && (!region->condition || pc != region->first)) {
+                pc = unswitch(call, region, pc);
+                continue;
+            }
+            if (start->unroll > 1 || start->peel || start->interleave) {
+                pc = unroll(call, region, pc);
+                continue;
+            }
+        }
+        if (original->fixed_condition && !call->expansion->coverage) {
+            Instruction *test = original->op == JUMP ? original->paired_branch : original;
+            Region *at = region;
+            while (at && at->condition != test->a) at = at->parent;
+            if (!at || (test->op != IF_TRUE && test->op != IF_FALSE)) fatal("invalid unswitch branch");
+            if (original->paired_branch) {
+                if (original->op == JUMP || !at->truth) {
+                    size_t destination = original->target->position;
+                    if (destination <= pc || destination >= region->past) fatal("invalid unswitch destination");
+                    pc = destination - 1;
+                }
+            } else if (at->truth == (original->op == IF_TRUE))
+                insert(call, original, JUMP, remap_label(region, original->target));
+            continue;
+        }
+        Instruction op = remap(call, region, original);
+        CoverPlan *plan = call->expansion->coverage;
+        if (plan && (inline_call(&op) || (op.op == FINISH && call->parent))) {
+            Instruction *site = insert(call, &op, LABEL, allocate(sizeof(Label)));
+            cover_copy(plan, site, original);
+        }
+        if (op.tail) {
+            Instruction *transfer = tail(call, op);
+            if (plan) cover_copy(plan, transfer, original);
+            while (pc + 1 < region->past && call->code[pc + 1]->op == DROP) ++pc;
+            if (op.imm != NEVER && (++pc == region->past || call->code[pc]->tail != TAIL_RESULT))
+                fatal("missing tail result");
+        } else if (inline_call(&op)) expand_call(call, &op);
+        else if (op.op == FINISH && call->parent) {
+            if (op.a) transfer(call, &op, op.imm, call->destination, op.a);
+            if (original->next || call->managed || call->checkpoint) {
+                if (!call->success) call->success = allocate(sizeof(Label));
+                insert(call, &op, JUMP, call->success)->imm = 1;
+            }
+        } else {
+            Instruction *copy = append_op(call, op);
+            if (plan) cover_copy(plan, copy, original);
+        }
+    }
+}
+
+static void expand_instance(Program *program, Instance *instance) {
+    if (!instance->directives) return;
+    uint64_t started = program->timings ? nanos() : 0;
+    Lowering *output = allocate(sizeof(Lowering));
+    Instance *body = &output->body;
+    body->function = instance->function;
+    body->args = instance->args;
+    body->result = instance->result;
+    body->receiver_result = instance->receiver_result;
+    body->slots = instance->slots;
+    body->arguments = instance->arguments;
+    body->results = instance->results;
+    body->tail_loop = instance->tail_loop;
+    body->tail_slots = instance->tail_slots;
+    body->profile = instance->profile;
+    Expansion e = {.output = output};
+    if (program->coverage) e.coverage = cover_plan(program->coverage, instance);
+    Invocation call = {.source = instance, .expansion = &e, .managed = managed_slots(instance)};
+    expand_body(&call, instance->first);
+    if (e.pins) output->count = lower_pins(body);
+    assign_storage(body, program);
+    argument_storage(body);
+    inherit_layout(body);
+    instance->reads_cpu |= body->reads_cpu;
+    instance->lowered = output;
+    if (started) instance->checking_ns += nanos() - started;
+}
+
+void expand_directives(Program *program) {
+    for (Instance *i = program->instances; i; i = i->next) {
+        if (!i->directives) continue;
+        parallel(program, expand_instance);
+        return;
+    }
+}

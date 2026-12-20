@@ -1,0 +1,317 @@
+#include "check.h"
+#include "quantity.h"
+#include "number_text.h"
+#include "unicode.h"
+
+typedef struct TextChain {
+    Node *left;
+    Token *operator;
+    Ref *values;
+    size_t count, capacity;
+} TextChain;
+
+static void add_part(TextChain *chain, Ref value) {
+    if (chain->count == chain->capacity) {
+        size_t n = chain->capacity ? chain->capacity * 2 : 8;
+        Ref *next = allocate(n * sizeof(Ref));
+        if (chain->count) memcpy(next, chain->values, chain->count * sizeof(Ref));
+        chain->values = next;
+        chain->capacity = n;
+    }
+    chain->values[chain->count++] = value;
+}
+
+static char *fold_buffer(Check *s, Token *t, size_t n) {
+    if (n > MAX_SOURCE) error(t, "constant string exceeds size limit");
+    constant_work(s, t, n + 2);
+    return allocate(n + 2);
+}
+
+char *encoded_literal(Check *s, Token *t, Type type, uint64_t *length) {
+    if (!wide_string(type)) return t->text;
+    const unsigned char *input = (const unsigned char *)t->text;
+    size_t count = to_utf16(NULL, input, t->length, 1);
+    if (count == SIZE_MAX) error(t, "literal is not valid utf16");
+    char *data = fold_buffer(s, t, count * 2);
+    *length = to_utf16((unsigned char *)data, input, t->length, 1);
+    return data;
+}
+
+static void allocation(Check *s, Token *t) {
+    if (s->contract && s->contract != P_ASSERT) error(t, "contract cannot allocate a string");
+}
+
+Ref transcode(Check *s, Token *t, Ref v, Type type) {
+    type |= v.type & TAINT;
+    if (type == v.type) return v;
+    bool wide = wide_string(type);
+    bool ascii = unqualified(type) == ASCII;
+    if (v.known && !s->unevaluated) {
+        const unsigned char *p = (const unsigned char *)v.text->text;
+        size_t n = v.text->imm;
+        constant_work(s, t, n * text_width(v.type));
+        size_t length = wide ? to_utf16(NULL, p, n, 1) : from_utf16(NULL, p, n, ascii);
+        if (length != SIZE_MAX) {
+            char *data = fold_buffer(s, t, length * text_width(type));
+            if (wide) to_utf16((unsigned char *)data, p, n, 1);
+            else from_utf16((unsigned char *)data, p, n, ascii);
+            return text_value(s, t, type, data, length);
+        }
+    }
+    allocation(s, t);
+    int dst = slots(s, t, 1);
+    Instruction *op = emit(s, t, TRANSCODE, dst, v.slot, 0, type);
+    op->reasons = 1u << E_MEMORY;
+    if (ascii || unqualified(v.type) == STR) op->reasons |= 1u << E_ENCODING;
+    fallible(s, op, ERROR);
+    Ref result = reference(dst, type);
+    result.access = TEXT_GROW;
+    return result;
+}
+
+static int arguments(Check *s, Token *t, Ref *parts, int count) {
+    int base = slots(s, t, count);
+    for (int i = 0; i < count; ++i)
+        emit(s, t, COPY, base + i, parts[i].slot, 0, parts[i].type);
+    return base;
+}
+
+static Ref concatenate(Check *s, Token *t, Ref *parts, int count, Type type, bool grow) {
+    size_t width = text_width(type);
+    size_t total = 0;
+    bool known = !s->unevaluated;
+    for (int j = 0; j < count && known; ++j) {
+        known = parts[j].known;
+        if (known) total += parts[j].text->imm;
+    }
+    if (known) {
+        char *data = fold_buffer(s, t, total * width);
+        size_t offset = 0;
+        for (int j = 0; j < count; ++j) {
+            Instruction *part = parts[j].text;
+            if (part->imm) memcpy(data + offset, part->text, part->imm * width);
+            offset += part->imm * width;
+        }
+        return text_value(s, t, type, data, total);
+    }
+    allocation(s, t);
+    int dst = grow ? parts[0].slot : slots(s, t, 1);
+    int base = arguments(s, t, parts + grow, count - grow);
+    unsigned info = (unsigned)(count - grow) | (grow ? GROW_TEXT : 0);
+    if (width == 2) info |= WIDE_TEXT;
+    fallible(s, emit(s, t, TEXT_JOIN, dst, base, grow ? dst : 0, info), ERROR);
+    return reference(dst, type);
+}
+
+Ref text_addition(Check *s, Node *n, Type expected) {
+    TextChain *prev = s->chain, local = {0};
+    bool nested = prev && prev->left == n;
+    TextChain *chain = nested ? prev : &local;
+    Node *saved = chain->left;
+    Token *parent = chain->operator;
+    chain->left = n->a;
+    chain->operator = n->token;
+    s->chain = chain;
+    Ref result = arithmetic(s, n->token, ADD, n->a, n->b, expected);
+    chain->left = saved;
+    chain->operator = parent;
+    s->chain = prev;
+    if (nested || !chain->count) return result;
+    return concatenate(s, n->token, chain->values, (int)chain->count, result.type, s->growing == n);
+}
+
+Ref materialize_text(Check *s, Token *t, Ref a) {
+    TextChain *chain = s->chain;
+    if (!chain || chain->operator != t || !chain->count) return a;
+    Ref result = concatenate(s, t, chain->values, (int)chain->count, a.type, false);
+    chain->count = 0;
+    return result;
+}
+
+Ref temporary_value(Check *s, Node *n, Type expected) {
+    Node *outer = s->temporary;
+    s->temporary = n;
+    Ref result = value(s, n, expected);
+    s->temporary = outer;
+    return result;
+}
+
+Ref format_value(Check *s, Token *t, Ref v) {
+    if (quantity(v.type)) return quantity_format(s, t, v);
+    if (pointer_type(v.type)) error(t, "cannot format a safe pointer, dereference it first");
+    Type type = unqualified(v.type), taint = v.type & TAINT;
+    if (record(type) || vector_type(type) || row_record(type)) unsupported(t, "aggregate to string conversion");
+    if (v.known) {
+        if (type == BOOL) return text_value(s, t, ASCII | taint, v.bits ? "true" : "false", v.bits ? 4 : 5);
+        char *data = allocate(48);
+        size_t n;
+        if (floating(type)) n = real_text(data, real_bits(v.bits), type == F32);
+        else {
+            bool sign = negative(type, v.bits);
+            n = decimal(data, sign ? -v.bits : v.bits, sign);
+        }
+        return text_value(s, t, ASCII | taint, data, n);
+    }
+    int dst = slots(s, t, 1);
+    fallible(s, emit(s, t, FORMAT, dst, v.slot, 0, v.type), ERROR);
+    if (table_type(type)) return reference(dst, STR | table_taint(v.type));
+    return reference(dst, (type & LIST ? STR : ASCII) | taint);
+}
+
+Ref interpolate(Check *s, Node *n) {
+    TextChain parts = {0};
+    Type type = UNKNOWN, taint = 0;
+    bool known = true, bounded = true;
+    size_t capacity = sizeof(size_t) + 1;
+    for (Node *part = n->a; part; part = part->next) {
+        Ref v = temporary_value(s, part, UNKNOWN);
+        if (pointer_type(v.type)) error(part->token, "cannot interpolate a safe pointer, dereference it first");
+        Quantity *q = quantity(v.type);
+        if (q) v = quantity_scalar(v);
+        if (record(v.type) || vector_type(v.type) || row_record(v.type))
+            unsupported(part->token, "interpolating an aggregate");
+        if ((v.known && !string(v.type)) || unqualified(v.type) == (LIST | UTF16) || list_depth(v.type) > 1 || table_type(v.type))
+            v = format_value(s, part->token, v);
+        Type output = string(v.type) ? v.type : (v.type & LIST ? STR : ASCII) | (v.type & TAINT);
+        taint |= output & TAINT;
+        if (v.known && !v.text->imm) continue;
+        if (type && wide_string(type) != wide_string(output))
+            error(part->token, "mixing utf16 and byte strings requires an explicit conversion");
+        type = common(type, output, part->token);
+        if (v.known) {
+            capacity += v.text->imm;
+        } else {
+            known = false;
+            if (string(v.type) && v.shape) capacity += (size_t)v.shape * text_width(v.type);
+            else if ((v.type & LIST) && v.shape && formatted_width(element(v.type)))
+                capacity += (size_t)v.shape * (formatted_width(element(v.type)) + 2);
+            else if (string(v.type) || (v.type & LIST)) bounded = false;
+            else capacity += formatted_width(v.type);
+        }
+        add_part(&parts, v);
+        if (q) {
+            const char *symbol = unit_name(q->unit);
+            size_t bytes = strlen(symbol);
+            add_part(&parts, text_value(s, part->token, ASCII, (char *)symbol, bytes));
+            capacity += bytes;
+        }
+    }
+    if (!type) return text_value(s, n->token, ASCII | taint, "", 0);
+    type |= taint;
+    if (known || wide_string(type)) return concatenate(s, n->token, parts.values, (int)parts.count, type, false);
+    bool fixed = bounded && s->temporary == n;
+    if (fixed && capacity > MAX_STACK) error(n->token, "fixed interpolation exceeds the stack limit");
+    int count = (int)parts.count;
+    int base = arguments(s, n->token, parts.values, count);
+    char *types = allocate(parts.count);
+    for (int j = 0; j < count; ++j) types[j] = (char)parts.values[j].type;
+    int dst = slots(s, n->token, 1);
+    size_t blocks = fixed ? (capacity + 15) / 16 : 0;
+    Instruction *op = emit(s, n->token, TEXT_FORMAT, dst, base, 0, parts.count | (blocks << 16));
+    op->text = types;
+    if (!fixed) {
+        if (!s->handler) {
+            if (!bounded) op->scratch = UINT32_MAX;
+            else if (capacity <= MAX_STACK) op->scratch = (unsigned)((capacity + 15) / 16);
+        }
+        fallible(s, op, ERROR);
+    }
+    return reference(dst, type);
+}
+
+Ref text_sum(Check *s, Token *t, Ref a, Ref b, Type type) {
+    if (s->chain && s->chain->operator == t) {
+        if (!s->chain->count) add_part(s->chain, a);
+        add_part(s->chain, b);
+        return reference(a.slot, type);
+    }
+    if (wide_string(type) || (a.known && b.known && !s->unevaluated)) {
+        return concatenate(s, t, (Ref[]){a, b}, 2, type, false);
+    }
+    allocation(s, t);
+    int dst = slots(s, t, 1);
+    fallible(s, emit(s, t, CONCAT, dst, a.slot, b.slot, 0), ERROR);
+    return reference(dst, type);
+}
+
+Ref text_product(Check *s, Token *t, Ref a, Ref b, bool grow) {
+    Ref text = string(a.type) ? a : b;
+    Ref count = string(a.type) ? b : a;
+    if (!integer(count.type)) error(t, "string repetition requires an integer count");
+    Type type = text.type | (count.type & TAINT);
+    if (grow && type != text.type) error(t, "tainted count cannot grow an untainted string");
+    if (text.known && count.known && !s->unevaluated) {
+        size_t width = text_width(type);
+        size_t size = text.text->imm * width;
+        if (!size || !count.bits || negative(count.type, count.bits)) return text_value(s, t, type, "", 0);
+        if (count.bits <= MAX_SOURCE / size) {
+            size_t length = size * count.bits;
+            char *data = fold_buffer(s, t, length);
+            memcpy(data, text.text->text, size);
+            while (size < length) {
+                size_t n = length - size < size ? length - size : size;
+                memcpy(data + size, data, n);
+                size += n;
+            }
+            return text_value(s, t, type, data, length / width);
+        }
+    }
+    allocation(s, t);
+    int dst = grow ? text.slot : slots(s, t, 1);
+    unsigned info = count.type | (wide_string(type) ? WIDE_TEXT : 0);
+    fallible(s, emit(s, t, TEXT_REPEAT, dst, text.slot, count.slot, info), ERROR);
+    return reference(dst, type);
+}
+
+void require_text_access(Check *s, Token *at, Ref text, unsigned access) {
+    if (s->unevaluated) return;
+    if (text.access >= TEXT_FORWARD) {
+        uint8_t *need = s->instance->text_access + (text.access - TEXT_FORWARD);
+        if (*need < access) *need = (uint8_t)access;
+    } else if (text.access < access) {
+        error(at, "operation requires a %s string", access == TEXT_GROW ? "growable" : "mutable");
+    }
+}
+
+bool text_update(Check *s, Node *n, Variable *var) {
+    if (!n->b) return false;
+    Node *op = n->kind == UPDATE ? n : n->b;
+    if (op != n) {
+        if (op->kind != BINARY || (!is(op->token, "+") && !is(op->token, "*"))) return false;
+        Node *first = op->a;
+        if (op->mode == ADD)
+            while (first->kind == BINARY && is(first->token, "+")) first = first->a;
+        if (first->kind != IDENT || !is(first->token, var->name->text)) return false;
+        if (first != op->a) {
+            require_text_access(s, n->token, var->ref, TEXT_GROW);
+            Node *outer = s->growing;
+            s->growing = op;
+            Ref value_ref = value(s, op, var->ref.type);
+            s->growing = outer;
+            if (value_ref.slot != var->ref.slot)
+                emit(s, n->token, COPY, var->ref.slot, value_ref.slot, 0, value_ref.type);
+            emit(s, n->a->token, WRITE_BINDING, var->ref.slot, 0, 0, 0);
+            return true;
+        }
+    }
+    if (op->mode != ADD && op->mode != MUL) return false;
+    require_text_access(s, n->token, var->ref, TEXT_GROW);
+    Ref base = op == n ? var->ref : value(s, op->a, UNKNOWN);
+    Ref suffix;
+    if (op->mode != ADD) suffix = value(s, op->b, UNKNOWN);
+    else if (op->b->kind == CONDITIONAL) suffix = value(s, op->b, base.type);
+    else suffix = text_operand(s, op->b, base.type);
+    if (record(suffix.type)) {
+        Ref v = math_op(s, op->token, op->mode, base, suffix);
+        if (v.type == NEVER) error(op->token, "compound assignment has no success value");
+        v = convert(s, op->token, v, base.type, false);
+        emit(s, op->token, COPY, base.slot, v.slot, 0, base.type);
+    } else if (op->mode == MUL) text_product(s, op->token, base, suffix, true);
+    else {
+        suffix = convert(s, op->token, suffix, base.type, false);
+        unsigned info = wide_string(base.type) ? WIDE_TEXT : 0;
+        fallible(s, emit(s, op->token, TEXT_EXTEND, base.slot, base.slot, suffix.slot, info), ERROR);
+    }
+    emit(s, n->a->token, WRITE_BINDING, base.slot, 0, 0, 0);
+    return true;
+}

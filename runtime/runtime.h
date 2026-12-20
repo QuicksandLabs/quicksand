@@ -1,0 +1,493 @@
+#ifndef QS_RUNTIME_H
+#define QS_RUNTIME_H
+
+#include "numeric.h"
+#include "heap_layout.h"
+#include "row_layout.h"
+#include "search.h"
+#include "number_text.h"
+
+typedef struct Allocation Allocation;
+typedef struct Segment Segment;
+typedef struct Page Page;
+typedef struct Frame Frame;
+typedef struct Region Region;
+typedef struct State State;
+typedef struct Direct Direct;
+
+struct Frame {
+    Frame *parent;
+    const Limits *limits;
+    size_t stack_limit, previous_heap;
+    uint64_t duties;
+    uint32_t entry_stack, depth_left;
+};
+
+enum {
+    SEGMENT_SIZE = 4 << 20,
+#ifdef QS_THREADS
+    METADATA = 8192,
+#else
+    METADATA = 4096,
+#endif
+    PAGES = (SEGMENT_SIZE - METADATA) / PAGE_SIZE,
+    SEGMENT_BYTES = METADATA + PAGES * PAGE_SIZE
+};
+
+typedef struct {
+    uint64_t bits;
+    Allocation *owner;
+    int64_t length;
+    int64_t stride;
+} Value;
+
+static inline bool borrowed_rows(Value v) {
+    return !v.owner && v.stride > UINT32_MAX;
+}
+
+static inline int64_t row_cursor(int64_t first, int64_t step) {
+    return (first + 1) << 32 | (uint32_t)step;
+}
+
+static inline int64_t first_row(Value v) {
+    return (v.stride >> 32) - 1;
+}
+
+static inline int64_t row_step(Value v) {
+    return (int32_t)v.stride;
+}
+
+typedef struct {
+    unsigned tag, line, problem;
+    bool more;
+    Value reason;
+} Diagnostic;
+
+typedef struct {
+    const Allocation *source;
+    const Value *principal;
+    unsigned count;
+    uint64_t grant;
+    int32_t tenant;
+    bool revoked;
+} Request;
+
+typedef int (*Entry)(State *, Value *, Value *);
+typedef int (*TailEntry)(State *, Value *, Value *, Value *);
+
+#ifdef QS_THREADS
+typedef int (*ThreadSpawn)(State *, Value *, Value *, Entry, uint64_t, const Value *);
+int rt_thread_start(State *s, Value *handle, Value *args, Entry fn, uint64_t layout, const Value *options)
+    __attribute__((visibility("hidden")));
+int rt_thread_join(State *s, Value *out, Value *handle) __attribute__((visibility("hidden")));
+#endif
+
+typedef struct PageCache {
+    Page *pool, *available[CLASS_COUNT], *vacant[CLASS_COUNT][2];
+    struct PageCache *next;
+    unsigned policy;
+    bool local_only;
+} PageCache;
+
+struct State {
+    unsigned tag, line;
+    unsigned problem, facilities;
+    struct Machine *machine;
+    uintptr_t *targets;
+#ifdef QS_THREADS
+    ThreadSpawn spawn;
+    Entry join;
+#endif
+    size_t stack, heap, limit, stack_limit;
+    uint64_t work;
+    Frame *frame;
+    Region *region;
+    Value *authority;
+    const Request *request;
+    Segment *segments;
+    PageCache pages, *placement;
+    size_t mapped;
+    uint64_t hash_source;
+    Value reason;
+    Diagnostic secondary;
+    unsigned cpu, begin, end;
+    bool discard_input, local_direct;
+    unsigned char *input;
+    union {
+        struct TaskScope *tasks;
+        struct Simulation *simulation;
+    };
+#ifdef QS_THREADS
+    State *root;
+    struct ParallelPool *parallel;
+    void (*stop_parallel)(State *);
+    Page *owned, *ready[CLASS_COUNT];
+    Direct *direct;
+    Allocation *pending;
+    size_t team_mapped, thread_bytes;
+    unsigned pool_lock, input_lock, output_lock, parallelism;
+    bool writing;
+#endif
+};
+
+struct Region {
+    size_t used, limit;
+    Allocation *(*take)(State *, size_t);
+    void (*drop)(Region *, Allocation *);
+};
+
+static inline size_t *heap_limit(State *s) {
+    return s->region ? &s->region->limit : &s->limit;
+}
+
+static inline size_t available_heap(State *s) {
+    size_t used = s->region ? s->region->used : s->heap;
+    size_t limit = *heap_limit(s);
+    return used < limit ? limit - used : 0;
+}
+
+struct Allocation {
+    uint32_t references, extent;
+    unsigned char data[];
+};
+
+_Static_assert(sizeof(Value) == SLOT_SIZE && sizeof(Frame) == FRAME_HEADER, "frame layout");
+_Static_assert(offsetof(Frame, duties) == FRAME_DUTIES, "cleanup chain offset");
+_Static_assert(offsetof(State, line) == 4 && offsetof(State, problem) == 8, "outcome layout");
+_Static_assert(offsetof(Value, length) == 16, "dynamic table offset");
+_Static_assert(sizeof(Allocation) == ALLOCATION_HEADER, "allocation metadata size");
+
+#define MANAGED_LIST UINT32_C(0x80000000)
+#define SCOPED_ALLOCATION UINT32_C(0x40000000)
+
+_Static_assert(MAX_HEAP <= ALLOCATION_PAYLOAD && MAX_STACK <= ALLOCATION_PAYLOAD, "allocation flags");
+
+static inline Region *allocation_region(const Allocation *p) {
+    if (!(p->extent & SCOPED_ALLOCATION)) return NULL;
+    Region *region;
+    __builtin_memcpy(&region, (const unsigned char *)(const void *)p - sizeof(region), sizeof(region));
+    return region;
+}
+
+static inline size_t payload_bytes(const Allocation *p) {
+    return p->extent & ALLOCATION_PAYLOAD;
+}
+
+static inline bool direct_block(const Allocation *p) {
+    return !(p->extent & (SCOPED_ALLOCATION | STACK_ALLOCATION)) &&
+           payload_bytes(p) > DIRECT_THRESHOLD - sizeof(Allocation);
+}
+
+static inline size_t allocated_bytes(const Allocation *p) {
+    if (p->extent & STACK_ALLOCATION) return 0;
+    if (p->extent & SCOPED_ALLOCATION) return payload_bytes(p) + ALLOCATION_ALIGNMENT;
+    return payload_bytes(p) + sizeof(Allocation) + (direct_block(p) ? DIRECT_PREFIX : 0);
+}
+
+static inline size_t managed_count(const Allocation *p) {
+    uint32_t result;
+    __builtin_memcpy(&result, p->data, sizeof(result));
+    return result;
+}
+
+static inline void set_managed_count(Allocation *p, size_t count) {
+    _Static_assert(MAX_LENGTH <= UINT32_MAX && MAX_HEAP <= UINT32_MAX, "managed count");
+    uint32_t length = (uint32_t)count;
+    __builtin_memcpy(p->data, &length, sizeof(length));
+}
+
+static inline uint32_t stored_capacity(const Allocation *p) {
+    uint32_t capacity;
+    __builtin_memcpy(&capacity, p->data + ROW_CAPACITY_OFFSET, sizeof(capacity));
+    return capacity;
+}
+
+static inline void set_stored_capacity(Allocation *p, size_t count) {
+    uint32_t capacity = (uint32_t)count;
+    __builtin_memcpy(p->data + ROW_CAPACITY_OFFSET, &capacity, sizeof(capacity));
+}
+
+static inline const RowLayout *managed_layout(const Allocation *p) {
+    const RowLayout *layout;
+    __builtin_memcpy(&layout, p->data + sizeof(size_t), sizeof(layout));
+    return layout;
+}
+
+static inline void set_managed_layout(Allocation *p, const RowLayout *layout) {
+    _Static_assert(MANAGED_PREFIX >= sizeof(size_t) + sizeof(layout), "managed collection layout");
+    __builtin_memcpy(p->data + sizeof(size_t), &layout, sizeof(layout));
+}
+
+static inline unsigned char *data(Value v) {
+    return (unsigned char *)(uintptr_t)v.bits;
+}
+
+static inline void terminate_units(Value v, size_t width) {
+    __builtin_memcpy(data(v) - TEXT_PREFIX, &v.length, TEXT_PREFIX);
+    unsigned char *end = data(v) + (size_t)v.length * width;
+    if (width == 2) store_unit16(end, 0);
+    else *end = 0;
+}
+
+static inline void terminate_text(Value v) {
+    terminate_units(v, 1);
+}
+
+static inline Value number(uint64_t bits) {
+    return (Value){.bits = bits};
+}
+
+static inline Value bytes(const void *p, int64_t len) {
+    return (Value){.bits = (uintptr_t)p, .length = len, .stride = 1};
+}
+
+static inline Value *item(Value v, int64_t i) {
+    return (Value *)(void *)(data(v) + i * v.stride);
+}
+
+static inline unsigned char unit(Value v, int64_t i) {
+    return data(v)[i * v.stride];
+}
+
+#ifdef QS_THREADS
+#define SHARED_REFERENCES UINT32_C(0x80000000)
+#endif
+
+static inline uint32_t reference_count(const Allocation *p) {
+#ifdef QS_THREADS
+    return __atomic_load_n(&p->references, __ATOMIC_RELAXED);
+#else
+    return p->references;
+#endif
+}
+
+static inline bool exclusive_owner(const Allocation *p) {
+    return reference_count(p) == 1;
+}
+
+static inline Value retain(Value v) {
+    Allocation *p = v.owner;
+    if (!p) return v;
+    uint32_t count = reference_count(p);
+#ifdef QS_THREADS
+    if (count & SHARED_REFERENCES) {
+        __atomic_fetch_add(&p->references, 1, __ATOMIC_RELAXED);
+        return v;
+    }
+#endif
+    p->references = count + 1;
+    return v;
+}
+
+static inline bool drop_reference(Allocation *p) {
+    uint32_t count = reference_count(p);
+#ifdef QS_THREADS
+    if (count & SHARED_REFERENCES)
+        return __atomic_fetch_sub(&p->references, 1, __ATOMIC_ACQ_REL) == (SHARED_REFERENCES | 1);
+#endif
+    p->references = count - 1;
+    return count == 1;
+}
+
+static inline void move_bytes(void *dest, const void *src, size_t n) {
+    if (!n) return;
+#if __STDC_HOSTED__
+    __builtin_memmove(dest, src, n);
+#else
+    if (__builtin_constant_p(n) && n <= 32) __builtin_memcpy(dest, src, n);
+    else __asm__ volatile("rep movsb" : "+D"(dest), "+S"(src), "+c"(n) : : "memory");
+#endif
+}
+
+static inline Value load_cell(const unsigned char *p, Type type) {
+    switch (unqualified(type) & ~WRAP) {
+    case BOOL: case U8: return number(*p);
+    case I8: return number((uint64_t)(int8_t)*p);
+    case I16: {
+        int16_t n;
+        __builtin_memcpy(&n, p, sizeof(n));
+        return number((uint64_t)n);
+    }
+    case U16: {
+        uint16_t n;
+        __builtin_memcpy(&n, p, sizeof(n));
+        return number(n);
+    }
+    case I32: {
+        int32_t n;
+        __builtin_memcpy(&n, p, sizeof(n));
+        return number((uint64_t)n);
+    }
+    case U32: {
+        uint32_t n;
+        __builtin_memcpy(&n, p, sizeof(n));
+        return number(n);
+    }
+    case I64: case U64: case F64: {
+        uint64_t n;
+        __builtin_memcpy(&n, p, sizeof(n));
+        return number(n);
+    }
+    case F32: {
+        float n;
+        __builtin_memcpy(&n, p, sizeof(n));
+        return number(bits_real(n));
+    }
+    default: return *(const Value *)(const void *)p;
+    }
+}
+
+static inline Value list_value(Value v, int64_t i, Type type) {
+    return load_cell(data(v) + i * v.stride, type);
+}
+
+static inline void store_cell(unsigned char *p, Value value, Type type) {
+    switch (unqualified(type) & ~WRAP) {
+    case BOOL: case I8: case U8: *p = (unsigned char)value.bits; break;
+    case I16: case U16: __builtin_memcpy(p, &value.bits, 2); break;
+    case I32: case U32: __builtin_memcpy(p, &value.bits, 4); break;
+    case I64: case U64: case F64: __builtin_memcpy(p, &value.bits, 8); break;
+    case F32: {
+        float n = (float)real_bits(value.bits);
+        __builtin_memcpy(p, &n, sizeof(n));
+        break;
+    }
+    default:
+        value = retain(value);
+        __builtin_memcpy(p, &value, sizeof(value));
+        break;
+    }
+}
+
+static inline void store_element(Value *dst, int64_t i, Value value, Type type) {
+    store_cell(data(*dst) + i * dst->stride, value, type);
+}
+
+static inline Value literal(const char *message) {
+    size_t len = 0;
+    while (message[len]) ++len;
+    return bytes(message, (int64_t)len);
+}
+
+unsigned quota_bound(const char *quota, const char *period, unsigned limit);
+long linux_call(long id, long a, long b, long c, long d, long e, long f);
+Allocation *acquire(State *s, size_t size);
+Allocation *grow_direct(State *s, Allocation *p, size_t size);
+size_t block_bytes(size_t size);
+void reclaim(Allocation *p);
+void shutdown_heap(State *s);
+int rt_stack_probe(State *s, size_t size);
+int rt_scheduler_open(State *s, Value *handle, Value *count, Value *node, unsigned stack);
+int rt_scheduler_close(State *s, Value *handle, Value *node);
+int rt_task_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned layout);
+int rt_task_await(State *s, Value *out, Value *handle);
+#ifdef QS_THREADS
+int rt_thread_parallel(State *s, Value *dst, Value *args, Entry fn, uint64_t layout, uint64_t plan);
+bool publish_value(Value value);
+void rt_available(State *s, Value *dst);
+void *worker_map(State *s, size_t bytes);
+void worker_unmap(State *s, void *ptr, size_t bytes);
+bool publish_rows(Allocation *p, const RowLayout *layout);
+void stream_lock(unsigned *word);
+void stream_unlock(unsigned *word);
+void start_output(State *s);
+int print_result(State *s, bool ok);
+void drain_heap(State *s);
+bool adopt_heap(State *dst, State *src);
+static inline State *heap_root(State *s) {
+    return s->root ? s->root : s;
+}
+#endif
+void release(Value v);
+void release_rows(Allocation *p, const RowLayout *layout);
+void replace(Value *slot, Value v);
+int failure(State *s, Reason problem);
+void rt_enter(Value *frame, Value *args, size_t count, size_t slots);
+void rt_take_arguments(Value *frame, Value *args, size_t count, size_t slots);
+void rt_tail_enter(Value *frame, Value *args, size_t count, size_t slots, Value *exchange);
+int rt_tail_depth(State *s);
+int rt_leave_plain(State *s, Value *frame, size_t slots);
+int rt_tail_begin(State *s, Value *dst, Value *args, TailEntry fn, unsigned slots);
+int rt_tail_leave(State *s, Value *frame, size_t slots, Value *exchange, Value *args, unsigned count);
+void cleanup_entry(State *s, Entry run, Value *value);
+void rt_track(State *s, Value *node, Value *value, Entry cleanup);
+void rt_unwind(State *s, Value *checkpoint);
+void rt_consume(State *s, Value *node);
+int enter_region(State *s, Value *node, Value *meta, unsigned kind, uint64_t capacity);
+int rt_enter_scope(State *s, Value *node, Value *arg, Value *meta, unsigned kind);
+void rt_exit_scope(State *s, Value *node);
+int rt_charge_work(State *s);
+int rt_authority(State *s, Value *node, Value *handle, Value *meta);
+int rt_db_new(State *s, Value *dst);
+int rt_db_begin(State *s, Value *dst, Value *source);
+int rt_db_commit(State *s, Value *unused, Value *tx);
+void rt_db_only(State *s, Value *dst, Value *source);
+int rt_db_restrict(State *s, Value *dst, Value *source, Entry condition, unsigned stack);
+int rt_db_protect(State *s, Value *dst, Value *source, Entry rule, unsigned layout, unsigned stack);
+void rt_db_cap(State *s, Value *dst, Value *source, Value *key);
+int rt_db_open(State *s, Value *dst, Value *handle, Value *unused, unsigned count);
+int rt_db_read(State *s, Value *dst, Value *receiver, Value *key, unsigned count);
+int rt_db_write(State *s, Value *key, Value *receiver, Value *values, unsigned count);
+int allocate_value(State *s, Value *dst, size_t length, Type type);
+bool reserve_units(State *s, Value *text, size_t needed, size_t max, size_t width);
+bool reserve_text(State *s, Value *text, size_t needed, size_t max);
+int rt_text_extend(State *s, Value *dst, Value *source, Value *suffix);
+int rt_text_set(State *s, Value *base, Value *value, Value *index, unsigned flags);
+int rt_text_repeat(State *s, Value *dst, Value *text, Value *count, unsigned type);
+void copy_elements(unsigned char *dst, Value source, size_t width);
+int duplicate(State *s, Value *dst, Value source, size_t capacity, Type list);
+int compare_value(Type type, Value a, Value b);
+void reverse_elements(Value v);
+int unique(State *s, Value *v, size_t extra, Type type);
+typedef size_t (*CountByte)(const unsigned char *, size_t, unsigned char);
+typedef int (*CompareBytes)(const unsigned char *, const unsigned char *, size_t);
+typedef size_t (*AsciiSpan)(const unsigned char *, size_t);
+Pattern search_pattern(Value needle, FindByte find);
+int64_t find_pattern(const Pattern *pattern, Value text, int64_t start);
+FindByte select_find(State *s);
+CountByte select_count(State *s);
+size_t count_byte_baseline(const unsigned char *p, size_t n, unsigned char byte);
+size_t count_byte_target(const unsigned char *p, size_t n, unsigned char byte);
+CompareBytes select_compare(State *s);
+AsciiSpan select_ascii(State *s);
+size_t find_byte_target(const unsigned char *p, size_t n, unsigned char byte) __attribute__((visibility("hidden")));
+int compare_bytes_target(const unsigned char *a, const unsigned char *b, size_t n) __attribute__((visibility("hidden")));
+size_t ascii_span_target(const unsigned char *p, size_t n) __attribute__((visibility("hidden")));
+size_t ascii_span(const unsigned char *p, size_t n) __attribute__((visibility("hidden")));
+size_t find_byte(unsigned cpu, const unsigned char *p, size_t n, unsigned char byte);
+size_t find_byte_baseline(const unsigned char *p, size_t n, unsigned char byte) __attribute__((visibility("hidden")));
+int compare_bytes(const unsigned char *a, const unsigned char *b, size_t n) __attribute__((visibility("hidden")));
+bool print_wide(Value v, Type type);
+Reason format_wide(unsigned char *out, size_t *pos, Value v, Type type);
+bool write_all(int fd, Value text);
+int rt_output_zf(int fd, const unsigned char *data, size_t length);
+int rt_append(State *s, Value *dst, Value *v, Value *unused, unsigned type);
+int rt_extend(State *s, Value *dst, Value *src, Value *unused, unsigned type);
+int rt_stack_args(State *s, Value *dst, Value *inputs, unsigned char *data, uint64_t info, uint64_t spreads);
+int rt_array(State *s, Value *dst, Value *source, unsigned char *storage, uint64_t info, const RowLayout *layout);
+int rt_stack_rows(State *s, Value *dst, Value *inputs, unsigned char *storage, uint64_t info, uint64_t spreads);
+int rt_rows_new(State *s, Value *dst, const RowLayout *layout, Value *unused, unsigned capacity);
+void rt_rows_clear(State *s, Value *dst);
+int rt_rows_clone(State *s, Value *dst, Value *source);
+int rt_rows_get(State *s, Value *dst, Value *base, Value *index, unsigned flags);
+int rt_rows_set(State *s, Value *base, Value *src, Value *index, unsigned flags);
+int rt_rows_set_bits(State *s, Value *base, uint64_t bits, uint64_t index, unsigned flags);
+int row_projection(State *s, Value *base, Value *value, int64_t index, unsigned slot, bool write);
+int rt_project_address(State *s, Value *dst, Value *base, Value *index, unsigned flags);
+void rt_nodes_open(State *s, Value *anchor);
+void rt_nodes_close(State *s, Value *anchor);
+int rt_node_new(State *s, Value *dst, Value *anchor, Value *unused, unsigned bytes);
+void rt_node_free(State *s, Value *unused, Value *address);
+int rt_project_get(State *s, Value *dst, Value *address, Value *ignored, unsigned offset);
+int rt_project_set(State *s, Value *address, Value *src, Value *ignored, unsigned offset);
+void rt_project_equal(State *s, Value *dst, Value *a, Value *b, unsigned invert);
+int rt_rows_append(State *s, Value *base, Value *src);
+int rt_rows_extend(State *s, Value *base, Value *src);
+int rt_rows_insert(State *s, Value *base, Value *src, Value *index, unsigned flags);
+int rt_rows_remove(State *s, Value *dst, Value *base, Value *index, unsigned flags);
+int rt_rows_reverse(State *s, Value *base);
+int rt_rows_order(State *s, Value *dst, Value *base, Value *unused, unsigned initialize);
+int rt_rows_sort(State *s, Value *base, Value *order);
+int rt_view(State *s, Value *dst, Value *base, Value *bounds, unsigned flags);
+
+#endif

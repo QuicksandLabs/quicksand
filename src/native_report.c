@@ -1,0 +1,469 @@
+#include "compiler.h"
+#include "parallel.h"
+#include "cpu.h"
+#include "native_ops.h"
+#include "native_pins.h"
+#include "native_placement.h"
+#include "native_target.h"
+#include "rows.h"
+
+void native_forms(Program *p) {
+    if (p->arch != ARCH_AMD64) {
+        puts(target_label(p));
+        if (p->arch == ARCH_AARCH64)
+            puts("integer x + y    add\ninteger x - y    sub\nbranch           b.cond, cbz, cbnz\ncall             bl");
+        else
+            puts("integer x + y    add\ninteger x - y    sub\nbranch           beq, bne, blt, bge, bltu, bgeu\ncall             jal, auipc + jalr");
+        return;
+    }
+    unsigned cpu = p->explicit_target ? p->cpu : 0;
+    if (cpu) printf("x86-64-v%u\n", cpu);
+    else puts("x86-64-v1  x86-64-v2  x86-64-v3  x86-64-v4");
+    puts("integer x + y     add       isel(lea)\n"
+         "integer x * k     imul/mul  isel(lea) for k in 2, 3, 4, 5, 8, 9\n"
+         "                            isel(shift) for powers of two above one\n"
+         "a if c else b     branch    isel(cmov) for scalar arms without effects or possible failures\n"
+         "x / k                       avoid div for exact reciprocal powers of two\n"
+         "floordiv(x,k), x % k        avoid div for nonzero integer constants");
+    if (!cpu || cpu >= 3)
+        puts("integer shifts    shl/sar/shr  isel(bmi2) on x86-64-v3 and x86-64-v4");
+    puts("encoding(short)  encoding(ymm)");
+    if (!cpu || cpu >= 3) puts("encoding(vex)    x86-64-v3 and x86-64-v4");
+    if (!cpu || cpu >= 4) puts("encoding(evex)   x86-64-v4");
+}
+
+static const char *simd_instruction(Program *p, Instruction *op) {
+    Type type = instruction_type(op->imm);
+    Type lane = vector_scalar(type);
+    unsigned profile = op->profile ? op->profile : p->cpu;
+    unsigned level = profile_level(profile);
+    unsigned kind = op->imm >> 8;
+    unsigned bytes = vector_bytes(type), features = profile_features(profile);
+    bool full = bytes == 64 && !capped_vector(op->encoding) && (features & CPU_HAS_AVX512F);
+    bool extended = full || evex_only(op->encoding);
+    bool wide = bytes >= 32 && level >= 3 && !(lane == F64 && (op->op == VECTOR_COMPARE || op->op == VECTOR_SELECT));
+    if (wide_integer(op, lane) && !(features & CPU_HAS_AVX2)) wide = false;
+    const char *short_prefix = vex_only(op->encoding) ? "v" : "";
+    const char *prefix = extended ? "v" : bytes == 64 ? wide ? "2 x v" : format("4 x %s", short_prefix) :
+                         wide ? "v" : bytes == 32 ? format("2 x %s", short_prefix) : short_prefix;
+    const char *suffix = lane == F64 ? "pd" : "ps";
+    const char *width = full ? " zmm" : extended ? (bytes >= 32 ? " ymm" : " xmm") : "";
+    const char *name = NULL;
+    switch (op->op) {
+    case VECTOR_BUILD: return format("pack %s", type_string(type));
+    case VECTOR_SPLAT:
+        if (extended) return format("%s%s", lane == F64 ? bytes == 16 ? "vshufpd" : "vbroadcastsd" :
+                                     "vbroadcastss", width);
+        return format("broadcast %s", type_string(type));
+    case VECTOR_SELECT:
+        if (extended) return format("%svpternlogd%s", lane == F64 ? "vpmovsxdq, " : "", width);
+        return format("%sandps, %sandnps, %sorps", prefix, prefix, prefix);
+    case VECTOR_REDUCE:
+        if (lane == BOOL) {
+            const char *extract = evex_only(op->encoding) ? "vptestmd, kmovw" :
+                                  op->narrow || !wide ? format("%smovmskps", short_prefix) : full ? "vptestmd, kmovw" :
+                                  bytes == 64 ? "2 x vmovmskps" : "vmovmskps";
+            const char *finish = kind == VECTOR_ANY ? "test" : kind == VECTOR_ALL ? "cmp" :
+                                 features & CPU_HAS_POPCNT ? "popcnt" : "scalar bit count";
+            return format("%s, %s", extract, finish);
+        }
+        if ((!op->narrow || evex_only(op->encoding)) && wide && unqualified(type) != VD3)
+            return format("%s fixed tree sum, vshuf%s, vadd%s %s", type_string(type), suffix, suffix,
+                          full ? "zmm" : "ymm");
+        return format("%s fixed tree sum", type_string(type));
+    case VECTOR_SQRT: name = "sqrt"; break;
+    case VECTOR_FMA: return format("%svfmadd213%s%s", bytes == 64 && !extended ? "2 x " : "", suffix, width);
+    case VECTOR_COMPARE:
+        if (extended) {
+            if (lane == BOOL) return format("vpternlogd%s", width);
+            if (integer(lane)) return format("vpcmpd k1, vpternlogd%s", width);
+            return format("vcmp%s k1, vpternlogd%s", suffix, width);
+        }
+        if (floating(lane)) name = "cmp";
+        else return format("%s%s", prefix, kind == EQ || kind == NE ? "pcmpeqd" : "pcmpgtd");
+        break;
+    case VECTOR_MATH:
+        if (extended && kind == NEG) {
+            if (integer(lane)) return format("vpxord, vpsubd%s", width);
+            return format("vpternlogd, vpsll%s, vpxord%s", lane == F64 ? "q" : "d", width);
+        }
+        if (extended && !floating(lane)) {
+            name = kind == ADD ? "paddd" : kind == SUB ? "psubd" : kind == MUL ? "pmulld" :
+                   kind == BIT_AND ? "pandd" : kind == BIT_OR ? "pord" : kind == BIT_XOR ? "pxord" : "pternlogd";
+            return format("v%s%s", name, width);
+        }
+        if (floating(lane)) {
+            if (kind == NEG) return format("%spxor", prefix);
+            name = kind == ADD ? "add" : kind == SUB ? "sub" : kind == MUL ? "mul" : "div";
+        } else {
+            if (kind == MUL) return level >= 3 ? "vpmulld" : "pmuludq, shuffle";
+            name = kind == ADD ? "paddd" : kind == SUB || kind == NEG ? "psubd" :
+                   kind == BIT_AND ? "pand" : kind == BIT_OR ? "por" : "pxor";
+            return format("%s%s", prefix, name);
+        }
+        break;
+    default: return NULL;
+    }
+    return format("%s%s%s%s", prefix, name, suffix, width);
+}
+
+static const char *instruction(Program *p, Instruction *op) {
+    if (vector_op(op)) return simd_instruction(p, op);
+    if (path_indices(op)) {
+        const char *action = op->op == SET && (op->imm & STREAM_STORE) ? "movnti, sfence" : "list mutation";
+        return format("%s through %u indices, copy on write", action, path_indices(op));
+    }
+    bool narrow = p->library || op->inactive || op->narrow ||
+                  !(profile_features(op->profile ? op->profile : p->cpu) & CPU_HAS_AVX2);
+    if (probes_table(op->op)) {
+        unsigned width = table_group(p->cpu, op->profile, p->library || op->inactive || op->narrow,
+                                     capped_vector(op->encoding));
+        const char *group = width == 64 ? "64 byte AVX512BW" : width == 32 ? "32 byte AVX2" :
+                            width == 16 ? "16 byte SSE2" : "8 byte scalar";
+        const char *action = op->op == TABLE_PUT ? "insert" : op->op == TABLE_GET ? "lookup" :
+                             op->op == TABLE_EQUAL ? "compare" : op->op == TABLE_REMOVE ? "delete" :
+                             op->op == TABLE_UPDATE ? "update" : "combine";
+        return format("Swiss table %s, %s groups", action, group);
+    }
+    TextKernel kernel = text_kernel(op);
+    if (kernel == TEXT_COUNT && !op->b) {
+        if (narrow) return "scalar byte count";
+        return p->explicit_target || op->profile ? "AVX2 byte count" : "AVX2 byte count with scalar fallback";
+    }
+    if (kernel) {
+        static const char *const names[] = {
+            "", "index", "count", "substring", "comparison", "affix", "split", "replace", "validation"
+        };
+        const char *variant = narrow ? "SSE2" : p->explicit_target || op->profile ? "AVX2" :
+                              "AVX2 with SSE2 fallback";
+        return format("text %s, %s", names[kernel], variant);
+    }
+    Type type = instruction_type(op->imm);
+    switch (op->op) {
+    case PIN: return format("pin %s to %s", op->token->text, pin_name(op));
+    case UNPIN: return op->imm & EXPLICIT_RELEASE ? format("release %s from %s", op->token->text, pin_name(op)) : NULL;
+    case CONVERT: return format("convert %s to %s", type_string(type), type_string(op->imm >> 8));
+    case TABLE_NEW: return "allocate Swiss table, 7/8 maximum load";
+    case TABLE_CLEAR: return "clear Swiss table";
+    case TABLE_STEP: return "advance table cursor";
+    case TABLE_READ: return "read table entry";
+    case TABLE_REPLACE: return "replace table value";
+    case TABLE_COLLECT: return "collect table column";
+    case POWER_MOD: return "rt_pow_mod";
+    case CPU_VALUE: return "load startup CPU data";
+    case CPU_HERE: return "query current core";
+    case THREAD_AVAILABLE: return "processor affinity and CPU quota";
+    case PAR_FOR: {
+        unsigned flags = parallel_flags(op->imm);
+        if (flags & PAR_ADAPTIVE) return "parallel counted loop, adaptive grain";
+        return format("parallel counted loop, %sgrain %u%s%s",
+                      flags & PAR_DETERMINISTIC ? "deterministic " : "",
+                      parallel_grain(op->imm) ? parallel_grain(op->imm) : PAR_DEFAULT_GRAIN,
+                      flags & PAR_FIRST_TOUCH ? ", first touch" : "", flags & PAR_REDUCE ? ", reduce(+)" : "");
+    }
+    case PAR_STORE: return "disjoint indexed store";
+    case PAR_UNIQUE: return "prepare unique output";
+    case ATOMIC_ADDRESS: return "borrow atomic storage";
+    case ATOMIC_OP: return "atomic memory operation";
+    case POINTER_ADDRESS: return "borrow storage";
+    case OPEN_NODES: return "track linked nodes";
+    case CLOSE_NODES: return "release remaining nodes";
+    case NODE_NEW: return "allocate linked node";
+    case NODE_LOAD: return "read node field";
+    case NODE_STORE: return "write node field";
+    case NODE_LINK: return "update reciprocal links";
+    case NODE_FREE: return "free linked node";
+    case POINTER_OFFSET: return "borrow field";
+    case POINTER_LOAD: return "read through pointer";
+    case POINTER_STORE: return "write through pointer";
+    case POINTER_VIEW: return "borrow indexed storage";
+    case POINTER_GET: return "read borrowed element";
+    case POINTER_SET: return "write borrowed element";
+    case POINTER_EQUAL: return "compare borrowed elements";
+    case SCHED_OPEN: return "open scheduler";
+    case SCHED_CLOSE: return "finish scheduler";
+    case TASK_SPAWN: return "spawn task";
+    case TASK_AWAIT: return "await task";
+    case THREAD_START: return "start OS thread";
+    case THREAD_JOIN: return "join OS thread";
+    case IF_CPU: return "CPU dispatch test";
+    case INVOKE:
+        if (op->tail == TAIL_LOOP) return format("tail loop %s", op->callee->function->name->text);
+        if (op->tail == TAIL_CALL) return format("tail jump %s", op->callee->function->name->text);
+        if (op->callee->function->parallel) return "parallel counted loop, single chunk on caller";
+        if (inline_call(op)) return format("inline %s", op->callee->function->name->text);
+        if (op->callee->function->inlining == NOINLINE_CALL)
+            return format("noinline %s", op->callee->function->name->text);
+        return NULL;
+    case INTRINSIC:
+        switch ((Intrinsic)(op->imm >> 8)) {
+        case BIT_COUNT: return "popcnt";
+        case LEADING_ZEROS: return "lzcnt";
+        case TRAILING_ZEROS: return "tzcnt";
+        case SCALAR_BIT_COUNT: return "scalar bit count";
+        case SCALAR_LEADING_ZEROS: return "bsr with zero case";
+        case SCALAR_TRAILING_ZEROS: return "bsf with zero case";
+        case MULTIPLY_HIGH: return unsigned_type(type) ? "mul high" : "imul high";
+        case SELECT_VALUE: return "cmovne";
+        case SQUARE_ROOT: return unqualified(type) == F32 ? "sqrtss" : "sqrtsd";
+        case FUSED_MULTIPLY_ADD: return unqualified(type) == F32 ? "vfmadd213ss" : "vfmadd213sd";
+        case SOFTWARE_MULTIPLY_ADD: return "software fma";
+        case ABSOLUTE_VALUE: return floating(type) ? "btr sign" : "cqo, xor, sub";
+        case GREATEST_DIVISOR: return "gcd by unsigned div";
+        case INTEGER_LOG2: return "bsr";
+        case INTEGER_SQRT: return floating(type) || width(type) == 64 ? "sqrtsd, exact integer correction" : "sqrtsd";
+        case CHECKED_ADD: return "checked add";
+        case CHECKED_SUB: return "checked sub";
+        case CHECKED_MUL: return unsigned_type(type) && width(type) >= 32 ? "checked mul" : "checked imul";
+        case SATURATING_ADD: return "saturating add, cmov";
+        case SATURATING_SUB: return "saturating sub, cmov";
+        case SATURATING_MUL: return "saturating multiply, cmov";
+        default: return NULL;
+        }
+    case MATH: {
+        Operator kind = op->imm >> 8;
+        if (op->form == BMI2_SHIFT) return kind == LEFT ? "shlx" : unsigned_type(type) ? "shrx" : "sarx";
+        if (op->form == CONSTANT_DIVISOR) {
+            if (kind == DIV) return unqualified(type) == F32 ? "mulss" : "mulsd";
+            bool neg = !unsigned_type(type) && (op->divisor >> 63);
+            uint64_t divisor = neg ? -op->divisor : op->divisor;
+            if (divisor == 1) return kind == MOD ? "xor" : neg ? "neg" : "copy";
+            if (!(divisor & (divisor - 1))) {
+                if (kind == MOD) return neg ? "neg, and, neg" : "and";
+                return neg ? "neg, shr, xor" : unsigned_type(type) ? "shr" : "sar";
+            }
+            if (divisor > INT64_MAX) return kind == MOD ? "sub, cmovb" : "cmp, setae";
+            return width(type) == 64 ? "mul high with remainder correction" : "mul high";
+        }
+        if (op->form) return op->form >= SHIFT_FORM ? "shl" : "lea";
+        if (floating(type)) {
+            bool single = unqualified(type) == F32;
+            switch (kind) {
+            case ADD: return single ? "addss" : "addsd";
+            case SUB: return single ? "subss" : "subsd";
+            case MUL: return single ? "mulss" : "mulsd";
+            case DIV: return single ? "divss" : "divsd";
+            case MOD: case FLOOR_DIV: return "rt_math";
+            case NEG: return "btc";
+            default: return NULL;
+            }
+        }
+        switch (kind) {
+        case ADD: return "add";
+        case SUB: return "sub";
+        case MUL:
+            return unsigned_type(type) && (op->reasons & (1u << P_OVERFLOW)) && width(type) >= 32 ?
+                   "mul" : "imul";
+        case DIV: return "cvtsi2sd, divsd";
+        case MOD: case FLOOR_DIV: return unsigned_type(type) ? "div" : "idiv with floor correction";
+        case NEG: return "neg";
+        case LEFT: return "shl";
+        case RIGHT: return unsigned_type(type) ? "shr" : "sar";
+        case BIT_AND: return "and";
+        case BIT_OR: return "or";
+        case BIT_XOR: case NOT: return "xor";
+        case INVERT: return "not";
+        default: return NULL;
+        }
+    }
+    case IF_COMPARE:
+        if (index_table(op)) return "indexed jump table";
+        if (tag_arm(op)) return op->imm & TAG_FIRST ? "checked tag jump table" : NULL;
+        if ((op->imm >> 16) == 1) return "cmp, jcc likely";
+        if ((op->imm >> 16) == 2) return "cmp, jcc unlikely";
+        return "cmp, jcc";
+    case JUMP: return op->imm == GOTO_DIRECT ? "direct goto" : NULL;
+    case FINISH:
+        if (op->split_result) return "return scalar fields directly";
+        return op->native && record(op->imm) ? "return contiguous fields directly" : NULL;
+    case FAIL: return op->imm == P_PRECHECK ? "precheck" : NULL;
+    case IF_TRUE: case IF_FALSE: return op->imm == 1 ? "likely" : op->imm == 2 ? "unlikely" : NULL;
+    case LABEL:
+        if (loop_directive(op->target)) {
+            Label *l = op->target;
+            const char *text = l->peel ? format("peel(%u)", l->peel) : "";
+            if (l->unroll)
+                text = format("%s%s%s(%u)", text, *text ? ", " : "",
+                              l->interleave ? "interleave" : "unroll", l->unroll);
+            if (l->alignment) text = format("%s%salign_loop(%u)", text, *text ? ", " : "", l->alignment);
+            if (l->hoist) text = format("%s%shoist", text, *text ? ", " : "");
+            if (l->switch_slot) text = format("%s%sunswitch", text, *text ? ", " : "");
+            return text;
+        }
+        return op->target->detached ? "out-of-line path" : NULL;
+    case GET: return op->native ? "indexed load" : "rt_get";
+    case ROW_GET: return op->native ? "indexed field load" : "rt_rows_get";
+    case ROW_SET: return op->native ? "indexed field store, copy on write" : "rt_rows_set";
+    case ROW_SORT: return "stable row permutation";
+    case CHECK_INDEX: return "index before assignment";
+    case TEXT_FORMAT:
+        return op->imm >> 16 ? format("interpolate, %u stack bytes", (unsigned)(op->imm >> 16) * 16) :
+                               "interpolate, dynamic allocation";
+    case ARRAY_STORAGE:
+        return format("fixed %s, %u units, %s storage%s", type_string(stack_type(op)), (unsigned)(op->imm >> 32),
+                      op->imm & PACK_OWNED ? "escaping heap" : "inline stack",
+                      op->imm & PACK_LAZY ? ", lazy zero" : !op->native ? "" :
+                      array_mode(op->imm) == ARRAY_ZERO ? ", zero fill" : ", packed stores");
+    case STACK_ARGS:
+        return format("%s %s arguments on stack, at most %u elements",
+                      op->native ? "pack" : op->contract ? "rt_stack_rows pack" : "rt_stack_args pack",
+                      type_string(element(stack_type(op))),
+                      (unsigned)(op->imm >> 32));
+    case PREFETCH: {
+        static const char *names[] = {"prefetchnta", "prefetcht2", "prefetcht1", "prefetcht0"};
+        return names[(op->imm >> 24) & 3];
+    }
+    case ITER_LOAD: return "cursor load";
+    case ITER_NEXT: return "advance cursor by stride";
+    case SET:
+        if (op->imm & STREAM_STORE) return "movnti, sfence, copy on write";
+        return op->native ? "indexed store, copy on write" : "rt_set";
+    case APPEND: return op->native ? "append, checked growth" : "rt_append";
+    case REDUCE:
+        if (op->imm >> 16)
+            return format("sum %s, split(%u)%s", type_string(element(type)), (unsigned)(op->imm >> 16),
+                          floating(element(type)) ? ", reassociate" : "");
+        if ((op->imm >> 8) == SUM && (op->imm & WRAP))
+            return !narrow ? "AVX2 or SSE2 sum for contiguous data" :
+                   "SSE2 sum for contiguous data";
+        if ((op->imm >> 8) == SUM) return format("sum %s", type_string(element(type)));
+        return (op->imm >> 8) == MINIMUM ? "min" : "max";
+    default: return NULL;
+    }
+}
+
+const char *native_decision(Program *p, Instruction *op) {
+    if (p->arch != ARCH_AMD64) {
+        switch (op->op) {
+        case INVOKE: return inline_call(op) ? "inline" : p->arch == ARCH_AARCH64 ? "bl" : "jal or jalr";
+        case COUNT:
+            if (op->b || !byte_string(instruction_type(op->imm))) return NULL;
+            return p->arch == ARCH_AARCH64 && !op->inactive && !op->narrow ?
+                   "NEON cmeq, saddlp, sadalp and scalar tail" : "scalar byte count";
+        case FINISH: return "ret";
+        case IF_TRUE: return p->arch == ARCH_AARCH64 ? "cbnz" : "bne";
+        case IF_FALSE: return p->arch == ARCH_AARCH64 ? "cbz" : "beq";
+        default: return NULL;
+        }
+    }
+    const char *name = instruction(p, op);
+    if (!name || !op->encoding) return name;
+    static const char *const encodings[] = {
+        "", "short", "vex", "evex", "ymm", "ymm, short", "ymm, vex", "ymm, evex"
+    };
+    bool scalar = (op->op == MATH && (op->imm >> 8) <= DIV && floating(op->imm & 255)) ||
+                  (op->op == INTRINSIC && (op->imm >> 8) == SQUARE_ROOT);
+    const char *prefix = scalar && (vex_only(op->encoding) || evex_only(op->encoding)) ? "v" : "";
+    if (evex_only(op->encoding) && capped_vector(op->encoding) && vector_op(op) &&
+        vector_bytes(op->imm & 255) == 64) prefix = "2 x ";
+    return format("%s%s  encoding(%s)", prefix, name, encodings[op->encoding]);
+}
+
+void native_report(Program *p, Instance *i) {
+    const char *placement = placement_text(i->function);
+    if (placement) printf("  line %u  %s\n", i->function->name->line, placement);
+    ScalarLocals *locals = i->scalar_locals;
+    for (unsigned j = 0; locals && j < locals->count; ++j) {
+        ScalarLocal *local = locals->items + j;
+        printf("  line %u  %s\n", local->name->line, scalar_description(local));
+    }
+    if (i->lowered) printf("  expanded to %u operations\n", i->lowered->count);
+    for (Instruction *op = i->first; op; op = op->next) {
+        const char *name = native_decision(p, op);
+        if (!name) continue;
+        printf("  line %u  %s", op->token->line, name);
+        if (inline_call(op)) {
+            Token *definition = op->callee->function->name;
+            printf("  %s:%u", definition->source->path, definition->line);
+        }
+        if (op->op == APPEND && i->storage && i->storage[op->dst].length_reg)
+            printf("  cached length");
+        if (op->op == ITER_LOAD && i->storage && i->storage[op->dst].memory_operand)
+            printf("  arithmetic memory operand");
+        Instruction *condition = op;
+        if (index_table(op)) {
+            while (condition && tag_arm(condition)) condition = condition->next;
+            while (condition && condition->op == DROP) condition = condition->next;
+            if (!condition || condition->op != FAIL || condition->imm != P_INDEX)
+                fatal("missing checked index dispatch failure");
+        }
+        if (condition->reasons & ABSENT_MASK) printf("  check none");
+        for (Reason reason = P_OVERFLOW; reason < P_CUSTOM; ++reason)
+            if (condition->reasons & (1u << reason)) printf("  check %s", reason_name(reason));
+        for (Reason reason = P_OVERFLOW; reason < P_CUSTOM; ++reason)
+            if (condition->discharged & (1u << reason)) printf("  proved %s", reason_name(reason));
+        putchar('\n');
+    }
+    if (p->arch == ARCH_AMD64) upper_report(p, i);
+}
+
+static bool small_call(Instruction *op) {
+    if (op->op != INVOKE || op->dispatch || op->inactive) return false;
+    Instance *callee = op->callee;
+    Function *f = callee->function;
+    if (callee->recursive || callee->resources || callee->needs_cleanup || f->inlining ||
+        f->stack || f->recursion || (f->heap && !f->heap_static)) return false;
+    unsigned count = 0;
+    for (Instruction *i = callee->first; i; i = i->next)
+        if (++count > 8 || (!i->native && i->op != FINISH)) return false;
+    return true;
+}
+
+static void loop_hint(Instance *i, Instruction *start) {
+    if (start->inactive) return;
+    unsigned count = 0;
+    Instruction *candidate = NULL;
+    for (Instruction *op = start->next; op && count < 24; op = op->next) {
+        if (op->target == start->target && (op->op == IF_COMPARE || op->op == JUMP)) {
+            if (!start->target->unroll && count && !candidate)
+                printf("  %s line %u  Short loop with %u operations. Measure unroll(4) if this loop runs often.\n",
+                       i->function->name->text, op->token->line, count);
+            if (candidate)
+                printf("  %s line %u  Small loop call to %s. Measure inline on that function if the loop is hot.\n",
+                       i->function->name->text, candidate->token->line, candidate->callee->function->name->text);
+            return;
+        }
+        if (op->op == INVOKE) {
+            if (!small_call(op)) return;
+            candidate = op;
+        } else if (op->op != LABEL && !op->native) return;
+        ++count;
+    }
+}
+
+void cpu_hints(Program *p) {
+    unsigned facilities = cpu_facilities();
+    unsigned host = facility_level(facilities);
+    static const char *const features[] = {
+        "", "SSE2", "SSE4.2, POPCNT", "AVX2, FMA, BMI1/2, LZCNT, MOVBE", "AVX-512F, BW, CD, DQ, VL"
+    };
+    printf("Host x86-64-v%u", host);
+    for (unsigned i = 1; i <= host; ++i) printf("%s%s", i == 1 ? "  " : ", ", features[i]);
+    printf("\nTarget %s  %u-byte vectors\n", target_label(p), target_width(p));
+    if (p->cpu_regions) variant_hints(p, facilities);
+    printf("Machine constants use the %s profile, with conservative defaults for unknown sizes.\n",
+           machine_name(p->model));
+    if (p->cpu > host) printf("Use --target=v%u to limit all generated code to this host's CPU tier.\n", host);
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (!i->reachable) continue;
+        for (Instruction *op = i->first; op; op = op->next) {
+            if (op->inactive) continue;
+            const char *name = NULL;
+            if (op->op == LABEL) loop_hint(i, op);
+            if (op->op == CONSTANT && op->token && op->token->kind == NUMBER) {
+                const char *field = machine_hint(p, op->imm);
+                if (field) printf("  %s line %u  If %s is a machine size, consider %s.\n",
+                                  i->function->name->text, op->token->line, op->token->text, field);
+            }
+            if (op->loaded_branch)
+                printf("  %s line %u  Loop branch depends on loaded data. Consider select when both alternatives are safe to evaluate, or likely or unlikely for a known bias.\n",
+                       i->function->name->text, op->token->line);
+            if (op->op == CPU_VALUE || op->op == CPU_HERE || op->op == INTRINSIC ||
+                op->op == REDUCE || op->op == POWER_MOD || op->op == PREFETCH ||
+                (op->op == LABEL && loop_directive(op->target)) ||
+                (op->op == INVOKE && op->callee->function->inlining) || vector_op(op))
+                name = native_decision(p, op);
+            if (name) printf("  %s line %u  %s\n", i->function->name->text, op->token->line, name);
+        }
+    }
+}
