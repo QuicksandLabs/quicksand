@@ -1728,3 +1728,71 @@ class PointerFunctionTypes(CompilerCase):
             images.append((self.work / "main").read_bytes())
         self.assertEqual(images[0], images[1])
         self.assertEqual(images[0], images[2])
+
+
+CAPTURED_VALUES = """
+inc(int v) {
+    return v + 1
+}
+
+dbl(int v) {
+    return v * 2
+}
+
+apply_all(list(int) xs, fn(int) -> int panic f) {
+    mut list(int) out = []
+    for x in xs {
+        out.append(f(x))
+    }
+    return out
+}
+
+twice(fn(int) -> int panic f, int x) {
+    return f(f(x))
+}
+
+let fn(int) -> int panic step = inc
+let h = (x) { return step(x) * 10 }
+print(h(1), apply_all([1, 2], (x) { return step(x) + 100 }), twice((x) { return step(x) }, 5))
+let fn(int) -> int panic other = dbl
+let k = (x) { return other(step(x)) }
+let fn(int) -> int panic boxed = k
+let outer = (x) { return k(x) + h(x) }
+print(k(3), boxed(1), outer(1))
+"""
+
+
+class CapturedFunctionValues(CompilerCase):
+    def test_lambdas_capture_function_values_chosen_at_run_time(self):
+        self.output(CAPTURED_VALUES, "20 [102, 103] 7\n8 4 24\n")
+
+    def test_the_capture_stays_inside_the_function_value_scope(self):
+        head = "inc(int v) { return v + 1 }\n"
+        bound = head + "let fn(int) -> int panic g = inc\nlet h = (x) { return g(x) }\n"
+        for source, message in [
+            (head + "make() {\n    let fn(int) -> int panic g = inc\n    return (x) { return g(x) }\n}\nprint(make()(1))",
+             "a lambda that captures a function value borrows it, so it cannot be returned"),
+            (head + "fn(int) -> int panic make() {\n    let fn(int) -> int panic g = inc\n"
+             "    return (x) { return g(x) }\n}\nprint(make()(1))",
+             "a lambda that captures a function value borrows it, so it cannot be returned"),
+            (head + "same(f) { return f }\nlet fn(int) -> int panic g = inc\nprint(same((x) { return g(x) })(1))",
+             "a lambda that captures a function value borrows it, so it cannot be returned"),
+            (bound + "let hs = [h]\nprint(hs[0](1))", "lists of borrowed, linear, vector or union values"),
+            (bound + "let t = (h, 1)\nprint(t.1)", "storing a lambda that captures a function value"),
+            (head + "mut fn(int) -> int panic f = inc\nif true {\n    let fn(int) -> int panic g = inc\n"
+             "    let h = (x) { return g(x) }\n    f = h\n}\nprint(f(1))",
+             "'h' ends with its block while 'f' still borrows it"),
+            (head + "dbl(int v) { return v * 2 }\nmut fn(int) -> int panic g = inc\nlet h = (x) { return g(x) }\n"
+             "g = dbl\nprint(h(1))", "changing 'g' after a lambda captured it"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
+
+    def test_builds_are_deterministic(self):
+        self.source(CAPTURED_VALUES)
+        images = []
+        for options in (["--no-cache", "-j1"], ["-j4"], []):
+            self.command("build", *options)
+            images.append((self.work / "main").read_bytes())
+        self.assertEqual(images[0], images[1])
+        self.assertEqual(images[0], images[2])

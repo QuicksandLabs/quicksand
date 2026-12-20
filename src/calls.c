@@ -751,6 +751,7 @@ static bool lambda_parameter(Function *f, Token *t) {
 
 static bool capturable(Type type) {
     if (integer(type) || floating(type) || unqualified(type) == BOOL || string(type) || table_type(type)) return true;
+    if (callable_view_rule(type)) return true;
     if (pointer_type(type)) return true;
     if (type & LIST) return capturable(list_leaf(type));
     Record *r = record(type);
@@ -842,8 +843,12 @@ static Record *capture_record(Check *s, Function *f, const Ref *values) {
     r->callable_context = s->context;
     if (f->captures) {
         r->fields = allocate((size_t)f->captures * sizeof(Field));
-        for (int j = 0; j < f->captures; ++j)
-            r->fields[j] = (Field){.name = f->params[f->count - f->captures + j].name, .type = values[j].type};
+        for (int j = 0; j < f->captures; ++j) {
+            Type type = values[j].type;
+            r->fields[j] = (Field){.name = f->params[f->count - f->captures + j].name, .type = type};
+            Record *inner = record(list_leaf(type));
+            r->view_capture |= callable_view_rule(type) != NULL || (inner && inner->view_capture);
+        }
         r->count = f->captures;
     }
     r->next = f->value_type;
@@ -869,7 +874,10 @@ Ref function_value(Check *s, Token *site, Function *f) {
             *address = (Node){.kind = ADDRESS_OF, .token = name, .a = read, .name = name};
             read = address;
         }
-        values[j] = value(s, read, UNKNOWN);
+        if (callable_view_rule(v->ref.type) && !param->reference) {
+            lookup(s, name, true);
+            values[j] = v->ref;
+        } else values[j] = value(s, read, UNKNOWN);
         if (param->reference) continue;
         if (!capturable(values[j].type))
             unsupported(name, format("capturing a %s variable in a lambda", type_string(values[j].type)));

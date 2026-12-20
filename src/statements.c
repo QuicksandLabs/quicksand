@@ -492,6 +492,8 @@ static bool return_statement(Check *s, Node *n) {
         error(n->token, "a thread borrowing a stack atomic cannot escape its owner");
     if (record(result.type) && record(result.type)->task)
         error(n->token, "a task cannot escape its scheduler");
+    if (record(result.type) && record(result.type)->view_capture)
+        error(n->token, "a lambda that captures a function value borrows it, so it cannot be returned");
     if (named_result(f)) {
         if (n->a && result.type == VOID) error(n->token, "missing return value");
         finish_results(s, n->token, n->a ? result : (Ref){0});
