@@ -1572,3 +1572,79 @@ class NestedFunctionTypes(CompilerCase):
             images.append((self.work / "main").read_bytes())
         self.assertEqual(images[0], images[1])
         self.assertEqual(images[0], images[2])
+
+
+GENERIC_TYPES = """
+generic T, U
+map_all(list(T) xs, fn(T) -> U panic f) {
+    mut list(U) out = []
+    for x in xs {
+        out.append(f(x))
+    }
+    return out
+}
+
+generic T
+keep(list(T) xs, fn(T) -> bool panic wanted) {
+    mut list(T) out = []
+    for x in xs {
+        if wanted(x) {
+            out.append(x)
+        }
+    }
+    return out
+}
+
+generic T
+run(fn(T) -> T panic f, T x) {
+    return f(x)
+}
+
+half(int v) {
+    return v / 2.0
+}
+
+inc(int v) {
+    return v + 1
+}
+
+let nums = [1, 2, 3, 4]
+let floor = 2
+print(map_all(nums, (v) { return v * v }), map_all(nums, half), keep(nums, (v) { return v % 2 == 0 }))
+print(keep(map_all(nums, (v) { return v + floor }), (v) { return v > 4 }), map_all(["ab", "c"], (s) { return s.len() }))
+let fn(int) -> int panic h = inc
+let id = (v) { return v }
+print(map_all(nums, h), map_all([1], id), map_all(["x"], id), run(inc, 3))
+"""
+
+
+class GenericFunctionTypes(CompilerCase):
+    def test_function_types_use_the_generics_of_their_function(self):
+        self.output(GENERIC_TYPES, "[1, 4, 9, 16] [0.5, 1.0, 1.5, 2.0] [2, 4]\n[5, 6] [2, 1]\n"
+                                   "[2, 3, 4, 5] [1] [x] 4\n")
+
+    def test_rejections(self):
+        run = "generic T\nrun(fn(T) -> T panic f, T x) { return f(x) }\n"
+        each = "generic T, U\neach(list(T) xs, fn(T) -> U panic f) { return f(xs[0]) }\n"
+        for source, message in [
+            (run + "print(run((v) { return v }, 3))",
+             "fn(T) -> T panic needs the type of its argument 1 from an earlier argument or a typed parameter"),
+            (each + "print(each([1, 2], (str s) { return s }))",
+             "parameter 's' of the lambda at 3:20 takes str, but fn(T) -> U panic passes int"),
+            ("generic T\nf(list(T) xs) {\n    let fn(T) -> T panic g = (v) { return v }\n    return g(xs[0])\n}\nprint(f([1]))",
+             "a generic type in a nested or run-time function type"),
+            ("generic T\nf(T x, fn(fn(T) -> T panic) -> T panic g) { return 1 }\nprint(1)",
+             "a generic type in a nested or run-time function type"),
+            ("generic T, U\nf(fn(T) -> T panic g) { return 1 }\nprint(1)", "generic parameter must occur in the argument types"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
+
+    def test_builds_are_deterministic(self):
+        self.source(GENERIC_TYPES)
+        images = []
+        for options in (["--no-cache", "-j1"], ["-j4"], []):
+            self.command("build", *options)
+            images.append((self.work / "main").read_bytes())
+        self.assertEqual(images[0], images[1])
+        self.assertEqual(images[0], images[2])

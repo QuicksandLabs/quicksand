@@ -44,6 +44,7 @@ static bool begins_view_list(Parser *p);
 static Type parse_view_list(Parser *p);
 static TypeRule *parameter_rule(Parser *p);
 static TypeRule *callable_rule(Parser *p);
+static void callable_formals(Scheme *scheme, Function *signature);
 static Type function_view(Parser *p);
 static bool function_type_ahead(Parser *p, Token *t);
 static Token *after_parentheses(Token *open, Token *end);
@@ -1235,7 +1236,10 @@ static Type parse_view(Parser *p) {
 
 static Type function_view(Parser *p) {
     p->program->has_views = true;
-    return callable_view(p->program, callable_rule(p));
+    Token *start = p->at;
+    TypeRule *rule = callable_rule(p);
+    if (rule->open) unsupported(start, "a generic type in a nested or run-time function type");
+    return callable_view(p->program, rule);
 }
 
 static bool begins_view_list(Parser *p) {
@@ -2097,6 +2101,7 @@ static void parameters(Parser *p, Function *f) {
         TypePattern pattern = {.rule = parameter_rule(p)};
         if (pattern.rule) {
             if (!f->scheme) f->scheme = allocate(sizeof(Scheme));
+            if (pattern.rule->open) callable_formals(f->scheme, pattern.rule->members->signature);
         } else if (is(p->at, "atomic")) {
             if (param.copy || f->receiver) error(p->at, "atomic pointers require an ordinary borrowed parameter");
             param.atomic = atomic_type(p);
@@ -2182,7 +2187,7 @@ static void parameters(Parser *p, Function *f) {
         if ((scheme->result & TYPE_VARIABLE) && scheme->formals[variable_index(scheme->result)].dimension)
             error(f->name, "a generic size cannot be used as a result type");
         for (unsigned j = 0; j < scheme->count; ++j)
-            if (scheme->formals[j].anchor < 0 && !is_constructor(f))
+            if (scheme->formals[j].anchor < 0 && !scheme->formals[j].callable && !is_constructor(f))
                 error(scheme->formals[j].name, "generic parameter must occur in the argument types");
         size_t size = (size_t)f->count * sizeof(TypePattern);
         scheme->parameters = allocate(size);
@@ -2418,6 +2423,15 @@ static TypeRule *inline_rule(Parser *p, bool group) {
     return rule;
 }
 
+static void callable_formal(Scheme *scheme, Type type) {
+    if ((type & TYPE_VARIABLE) && !pointer_type(type)) scheme->formals[variable_index(type)].callable = true;
+}
+
+static void callable_formals(Scheme *scheme, Function *signature) {
+    for (int j = 0; j < signature->count; ++j) callable_formal(scheme, signature->params[j].type);
+    callable_formal(scheme, signature->result);
+}
+
 static TypeRule *callable_rule(Parser *p) {
     Token *start = p->at;
     TypeRule *rule = allocate(sizeof(TypeRule));
@@ -2429,6 +2443,7 @@ static TypeRule *callable_rule(Parser *p) {
     f->start = start;
     f->name = start;
     p->function = f;
+    f->scheme = owner ? owner->scheme : NULL;
     p->at += 2;
     enter(p);
     ++p->group;
@@ -2439,8 +2454,8 @@ static TypeRule *callable_rule(Parser *p) {
         Token *site = p->at;
         Type type = function_type_ahead(p, site) ? function_view(p) : parse_type(p);
         if (type == VOID) error(site, "parameter cannot have type void");
-        if (open_type(type)) unsupported(site, "a generic parameter in a function type");
         if (pointer_type(type)) unsupported(site, "a pointer parameter in a function type");
+        rule->open |= open_type(type);
         params[count++] = (Param){.type = type, .name = site};
         if (!take(p, ",")) {
             expect(p, ")");
@@ -2451,8 +2466,9 @@ static TypeRule *callable_rule(Parser *p) {
     --p->depth;
     expect(p, "->");
     result_type(p, f);
-    if (open_type(f->result)) unsupported(start, "a generic result in a function type");
     if (pointer_type(f->result)) unsupported(start, "a pointer result in a function type");
+    rule->open |= open_type(f->result);
+    f->scheme = NULL;
     if (count) {
         f->params = allocate((size_t)count * sizeof(Param));
         memcpy(f->params, params, (size_t)count * sizeof(Param));

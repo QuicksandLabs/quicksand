@@ -309,6 +309,14 @@ Instance *specialize_layout(Program *program, Function *f, Type *args, int depth
         }
         instance->sizes = sizes;
     }
+    if (bindings && f->scheme) {
+        for (unsigned j = 0; j < f->scheme->count && !instance->callable_types; ++j) {
+            if (f->scheme->formals[j].anchor >= 0) continue;
+            Type *types = allocate(f->scheme->count * sizeof(Type));
+            memcpy(types, bindings, f->scheme->count * sizeof(Type));
+            instance->callable_types = types;
+        }
+    }
     instance->result = constructed ? constructed : declared_result(instance);
     if (!restore_checks(program, instance)) lower_body(program, instance, depth);
     return instance;

@@ -557,6 +557,7 @@ struct Instance {
     uint64_t inference_ns, checking_ns, encoding_ns;
     Type *args;
     const uint32_t *sizes;
+    const Type *callable_types;
     uint8_t *text_access;
     Type result, receiver_result;
     unsigned outcomes, reason_mask;
