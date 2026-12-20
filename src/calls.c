@@ -184,6 +184,7 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
         }
         if (provided) provided[index] = NULL;
         Type expected = bound && !actual.type ? bound->params[index].type : f->params[index].type;
+        if (bound && !actual.type && open_type(expected)) expected = instantiate_type(arg->token, expected, s->bindings);
         Type variable = bindings ? f->scheme->parameters[index].variable : UNKNOWN;
         if (bindings && f->scheme->parameters[index].application && !arguments.value.type &&
             (arg->a->kind == CALL || arg->a->kind == ARRAY || arg->a->kind == TUPLE ||

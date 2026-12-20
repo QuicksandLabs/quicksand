@@ -259,7 +259,7 @@ static void require_view(TypeRule *rule, TypeRule *view, Token *site) {
         if (f->params[j].text_access > signature->params[j].text_access)
             error(site, "%s requires stronger access to argument %d than %s permits", name, j + 1, bound);
     }
-    if (f->result != signature->result)
+    if (signature->result && f->result != signature->result)
         error(site, "%s returns %s but %s requires %s", name, type_string(f->result), bound,
               type_string(signature->result));
     if (f->result_access < signature->result_access)
@@ -293,11 +293,11 @@ static Type callable_default_type(Function *f, int index, const Type *args, Type
     return UNKNOWN;
 }
 
-static void require_callable(Check *s, TypeRule *rule, Type type, Token *site) {
+static Type require_callable(Check *s, TypeRule *rule, Type type, Token *site) {
     TypeRule *view = callable_view_rule(type);
     if (view) {
         require_view(rule, view, site);
-        return;
+        return view->members->signature->result;
     }
     Record *r = record(type);
     const char *bound = rule->name->text;
@@ -341,7 +341,8 @@ static void require_callable(Check *s, TypeRule *rule, Type type, Token *site) {
     Dispatch *table = NULL;
     Instance *target = cpu_callee(s, f, args, &table, bindings, NULL);
     s->context = context;
-    if (target->result && target->result != NEVER && returns_function_value(target->result, signature->result))
+    if (!signature->result) {
+    } else if (target->result && target->result != NEVER && returns_function_value(target->result, signature->result))
         require_callable(s, callable_view_rule(signature->result), target->result, site);
     else if (target->result && target->result != NEVER && target->result != signature->result)
         error(site, "%s returns %s but %s requires %s", name, type_string(target->result), bound,
@@ -349,6 +350,53 @@ static void require_callable(Check *s, TypeRule *rule, Type type, Token *site) {
     size_t count = table ? table->count : 1;
     for (size_t j = 0; j < count; ++j)
         check_interface_method(s->program, rule, site, signature, table ? table->targets[j] : target);
+    return target->result;
+}
+
+static Type declared_argument(Type type, int index) {
+    TypeRule *view = callable_view_rule(type);
+    if (view) return index < view->members->signature->count ? view->members->signature->params[index].type : UNKNOWN;
+    Record *r = record(type);
+    if (!r || !r->callable || index >= r->callable->count - r->callable->captures) return UNKNOWN;
+    return r->callable->params[index].type;
+}
+
+static void require_open_callable(Check *s, TypeRule *rule, Type type, Token *site, TypeBindings outer) {
+    Function *signature = rule->members->signature;
+    Function *concrete = allocate(sizeof(Function));
+    *concrete = *signature;
+    if (signature->count) {
+        concrete->params = allocate((size_t)signature->count * sizeof(Param));
+        memcpy(concrete->params, signature->params, (size_t)signature->count * sizeof(Param));
+    }
+    for (int j = 0; j < signature->count; ++j) {
+        Type pattern = signature->params[j].type;
+        Type t = instantiate_type(site, pattern, outer);
+        Type declared = t ? UNKNOWN : declared_argument(type, j);
+        if (declared) {
+            bind_pattern(s, site, outer, pattern, declared);
+            t = instantiate_type(site, pattern, outer);
+        }
+        if (!t)
+            error(site, "%s needs the type of its argument %d from an earlier argument or a typed parameter",
+                  rule->name->text, j + 1);
+        concrete->params[j].type = t;
+    }
+    concrete->result = instantiate_type(site, signature->result, outer);
+    TypeMember *member = allocate(sizeof(TypeMember));
+    *member = *rule->members;
+    member->signature = concrete;
+    TypeRule *fixed = allocate(sizeof(TypeRule));
+    *fixed = *rule;
+    fixed->members = member;
+    fixed->open = false;
+    fixed->matches = NULL;
+    Type result = require_callable(s, fixed, type, site);
+    if (!concrete->result) {
+        if (!result || result == NEVER) error(site, "%s needs a result type to fix its generic result", rule->name->text);
+        bind_pattern(s, site, outer, signature->result, result);
+        concrete->result = instantiate_type(site, signature->result, outer);
+    }
 }
 
 Function *callable_bound(Function *f, int index) {
@@ -480,6 +528,7 @@ static Type argument_type(Instance *i, unsigned index) {
     Scheme *scheme = i->function->scheme;
     if (scheme->formals[index].dimension && i->sizes) return SIZE_ARGUMENT | i->sizes[index];
     int at = scheme->formals[index].anchor;
+    if (at < 0) return i->callable_types ? i->callable_types[index] : UNKNOWN;
     Type actual = i->args[at];
     if (!at && generic_record(i->function->receiver)) {
         Record *receiver = record(actual);
@@ -551,6 +600,10 @@ void check_argument(Check *s, Function *f, int index, Type actual, Type *binding
     TypePattern param = f->scheme->parameters[index];
     if (param.application) {
         bind_pattern(s, site, (TypeBindings){f->scheme, bindings}, param.application, actual);
+        return;
+    }
+    if (!param.variable && param.rule && param.rule->open) {
+        require_open_callable(s, param.rule, actual, site, (TypeBindings){f->scheme, bindings});
         return;
     }
     if (!param.variable) {

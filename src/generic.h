@@ -22,7 +22,7 @@ typedef struct TypeRule {
     Module *module;
     Token *name, *end;
     RuleKind kind;
-    bool resolving;
+    bool resolving, open;
     Type *types;
     unsigned count;
     TypeMember *members;
@@ -35,7 +35,7 @@ typedef struct {
     Token *name;
     TypeRule *bound;
     int anchor;
-    bool shared, dimension, by_type;
+    bool shared, dimension, by_type, callable;
 } Formal;
 
 typedef struct {
