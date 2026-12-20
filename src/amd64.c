@@ -534,9 +534,10 @@ static size_t select_helper(Encoder *e, Instruction *op, size_t fallback) {
             default: fatal("invalid utf16 string method");
             }
         }
+        if (type == LINES) return unqualified(op->imm >> 8) == UTF8 ? rt_lines8 : rt_lines;
         static const size_t methods[] = {
             [UPPER] = rt_case, [LOWER] = rt_case,
-            [JOIN] = rt_join, [LINES] = rt_lines
+            [JOIN] = rt_join
         };
         if (type > LINES || !methods[type]) fatal("invalid string method");
         return methods[type];

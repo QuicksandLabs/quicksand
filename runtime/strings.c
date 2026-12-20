@@ -1,6 +1,7 @@
 #include "runtime.h"
 #include "case_tables.h"
 #include "unicode_space.h"
+#include <emmintrin.h>
 
 static void transfer(unsigned char *out, Value text) {
     copy_elements(out, text, 1);
@@ -217,40 +218,126 @@ static bool whitespace(unsigned c) {
     return c == ' ' || (c >= 9 && c <= 13);
 }
 
+static bool append_slice(State *s, Value *out, Value source, int64_t start, int64_t length, Type list) {
+    Value part = substring(source, start, length);
+    if (!rt_append(s, out, &part, NULL, list)) return true;
+    release(*out);
+    return false;
+}
+
 static int split(State *s, Value *dst, Value source, const Pattern *pattern, int64_t limit, bool wide) {
     int64_t start = 0;
     Value out = {0};
     Type list = LIST | (wide ? UTF16 : STR);
     if (allocate_value(s, &out, 0, list)) return ERROR;
     while (limit && start < source.length) {
-        int64_t at = start;
-        if (pattern) {
-            at = find_pattern(pattern, source, start);
-            if (at < 0) break;
-        } else {
-            while (at < source.length && span_unit(wide, span_of(source), at) != '\n' && span_unit(wide, span_of(source), at) != '\r') ++at;
-            if (at == source.length) break;
-        }
-        Value part = substring(source, start, at - start);
-        if (rt_append(s, &out, &part, NULL, list)) {
-            release(out);
-            return ERROR;
-        }
+        int64_t at = find_pattern(pattern, source, start);
+        if (at < 0) break;
+        if (!append_slice(s, &out, source, start, at - start, list)) return ERROR;
         if (limit > 0) --limit;
-        start = at + (pattern ? pattern->needle.length : 1);
-        if (!pattern && span_unit(wide, span_of(source), at) == '\r' && start < source.length && span_unit(wide, span_of(source), start) == '\n') ++start;
+        start = at + pattern->needle.length;
     }
-    Value tail = substring(source, start, source.length - start);
-    if ((pattern || tail.length) && rt_append(s, &out, &tail, NULL, list)) {
-        release(out);
-        return ERROR;
+    if (!append_slice(s, &out, source, start, source.length - start, list)) return ERROR;
+    replace(dst, out);
+    return OK;
+}
+
+typedef unsigned (*LineBreak)(TextSpan text, int64_t *at);
+
+static unsigned byte_line(TextSpan text, int64_t *at) {
+    int64_t i = *at;
+    if (text.stride == 1) {
+        __m128i newline = _mm_set1_epi8('\n'), carriage = _mm_set1_epi8('\r');
+        for (; text.length - i >= 16; i += 16) {
+            __m128i chunk = _mm_loadu_si128((const __m128i_u *)(const void *)(text.base + i));
+            __m128i hits = _mm_or_si128(_mm_cmpeq_epi8(chunk, newline), _mm_cmpeq_epi8(chunk, carriage));
+            unsigned mask = (unsigned)_mm_movemask_epi8(hits);
+            if (mask) {
+                *at = i + __builtin_ctz(mask);
+                return 1;
+            }
+        }
+    }
+    for (int64_t offset = i * text.stride; i < text.length; ++i, offset += text.stride) {
+        unsigned byte = text.base[offset];
+        if (byte == '\r' || byte == '\n') break;
+    }
+    *at = i;
+    return i < text.length;
+}
+
+static inline bool ascii_line_break(unsigned c) {
+    return (c - 0x0a <= 3) || (c - 0x1c <= 2);
+}
+
+static int64_t ordinary_ascii_prefix(TextSpan text, int64_t at, bool wide) {
+    unsigned width = wide ? 2 : 1;
+    int64_t lanes = 16 / width;
+    if (text.stride != width) return at;
+    __m128i floor = wide ? _mm_set1_epi16(31) : _mm_set1_epi8(31);
+    __m128i ceiling = _mm_set1_epi16(128);
+    for (; text.length - at >= lanes; at += lanes) {
+        const unsigned char *start = text.base + at * width;
+        __m128i chunk = _mm_loadu_si128((const __m128i_u *)(const void *)start);
+        __m128i plain = wide ? _mm_and_si128(_mm_cmpgt_epi16(chunk, floor), _mm_cmpgt_epi16(ceiling, chunk)) :
+                             _mm_cmpgt_epi8(chunk, floor);
+        if (_mm_movemask_epi8(plain) != 0xffff) break;
+    }
+    return at;
+}
+
+static unsigned utf8_line(TextSpan text, int64_t *at) {
+    int64_t i = ordinary_ascii_prefix(text, *at, false), offset = i * text.stride;
+    unsigned width = 0;
+    for (; i < text.length; ++i, offset += text.stride) {
+        unsigned byte = text.base[offset];
+        if (byte < 0x20) {
+            if (ascii_line_break(byte)) width = 1;
+        } else if (byte == 0xc2 && text.length - i >= 2 && text.base[offset + text.stride] == 0x85) {
+            width = 2;
+        } else if (byte == 0xe2 && text.length - i >= 3 && text.base[offset + text.stride] == 0x80 &&
+                   (unsigned)text.base[offset + 2 * text.stride] - 0xa8 <= 1) {
+            width = 3;
+        }
+        if (width) break;
+    }
+    *at = i;
+    return width;
+}
+
+static unsigned utf16_line(TextSpan text, int64_t *at) {
+    int64_t i = ordinary_ascii_prefix(text, *at, true), offset = i * text.stride;
+    for (; i < text.length; ++i, offset += text.stride) {
+        unsigned code = read_unit16(text.base + offset);
+        if (code < 0x80 ? ascii_line_break(code) : code == 0x85 || code - 0x2028 <= 1) break;
+    }
+    *at = i;
+    return i < text.length;
+}
+
+static int lines(State *s, Value *dst, Value source, bool wide, LineBreak find) {
+    Value out = {0};
+    Type list = LIST | (wide ? UTF16 : STR);
+    if (allocate_value(s, &out, 0, list)) return ERROR;
+    TextSpan text = span_of(source);
+    for (int64_t start = 0; start < text.length;) {
+        int64_t at = start;
+        unsigned width = find(text, &at);
+        if (!append_slice(s, &out, source, start, at - start, list)) return ERROR;
+        start = at + width;
+        if (start < text.length && width == 1 && span_unit(wide, text, at) == '\r' &&
+            span_unit(wide, text, start) == '\n') ++start;
     }
     replace(dst, out);
     return OK;
 }
 
 int rt_lines(State *s, Value *dst, Value *v) {
-    return split(s, dst, *v, NULL, -1, false);
+    return lines(s, dst, *v, false, byte_line);
+}
+
+int rt_lines8(State *s, Value *dst, Value *v) {
+    return lines(s, dst, *v, false, utf8_line);
 }
 
 static int substitute(State *s, Value *dst, Value text, const Pattern *pattern, Value replacement) {
@@ -324,7 +411,7 @@ int rt_join16(State *s, Value *dst, Value *v, Value *arg) {
 }
 
 int rt_lines16(State *s, Value *dst, Value *v) {
-    return split(s, dst, *v, NULL, -1, true);
+    return lines(s, dst, *v, true, utf16_line);
 }
 
 void rt_affix16(State *s, Value *dst, Value *v, Value *arg, unsigned info) {

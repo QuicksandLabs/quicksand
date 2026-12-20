@@ -50,6 +50,63 @@ class Utf16Tests(CompilerCase):
         source, expected = unicode_trim_case()
         self.output(source, expected.decode())
 
+    def test_unicode_lines_boundaries(self):
+        breaks = ["\n", "\r", "\r\n", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]
+        neighbors = "\t\x1b\x1f\x84\x86\u00a0\u2008\u2027\u202a\0"
+        cases = ["", neighbors, "😀𐀀", "".join(breaks), "λ\r\x85中\r\n😀\r\r\n",
+                 "🐻" + neighbors + "𝔘\u2028", "x\r\u2028\n", "a\r\r", "c\u2029\r"]
+        cases.extend(part for separator in breaks for part in
+                     (separator, separator + "α" + separator, "a" + separator + separator + "b"))
+        cases.extend("x" * offset + separator + "z" * 19 + "😀" for offset in
+                     (7, 8, 9, 15, 16, 17, 31, 32, 33) for separator in ("", "\r\n", "\u2028"))
+        source = ["""
+narrow(utf8 text) { print(text.lines().len(), text.lines().join("|")) }
+wide(utf16 text) { print(text.lines().len(), text.lines().join("|")) }
+view8(utf8 text) { narrow(text[1:]) }
+view16(utf16 text) { wide(text[1:]) }
+raw(str text) { print(text.lines().len(), text.lines().join("|")) }
+ascii ascii_text = "a\\x0b\\x0c\\x1c\\r\\nb"
+print(ascii_text.lines().len(), ascii_text.lines().join("|"))
+raw("b\\na"[::-1])
+raw("a\\xc2\\x85b\\xe2\\x80\\xa8c\\nd")
+"""]
+        want = ["2 a\v\f\x1c|b\n", "2 a|b\n", "2 a\x85b\u2028c|d\n"]
+        for offset in (1, 15, 16, 17, 31, 32, 33):
+            text = "x" * offset + "\r\n" + "z" * 19 + "\u0085"
+            source.append(f"raw({literal(text)})")
+            want.append("2 " + text.replace("\r\n", "|") + "\n")
+        for text in cases:
+            parts = text.splitlines()
+            line = f"{len(parts)} " + "|".join(parts) + "\n"
+            for kind in ("narrow", "wide"):
+                source.append(f"{kind}({literal(text)})")
+                want.append(line)
+            if len(text) > 16:
+                for kind in ("view8", "view16"):
+                    source.append(f"{kind}({literal('a' + text)})")
+                    want.append(line)
+        source = "\n".join(source)
+        self.output(source, "".join(want))
+        self.source(source)
+        self.command("build", "--no-cache", "-j1")
+        cold = (self.work / "main").read_bytes()
+        self.command("build", "-j4")
+        self.assertEqual((self.work / "main").read_bytes(), cold)
+
+    def test_unicode_lines_ownership_and_failure(self):
+        self.output("""
+mut growable(utf8) text = "a\u0085b\u2028c"
+let parts = text.lines()
+text[0] = 'X'
+text += "!"
+print(parts.join("|"), text)
+""", "a|b|c X\x85b\u2028c!\n")
+        self.reject('utf8 text = "a"\nprint(text.lines("|"))', "expected no arguments")
+        self.fails("""
+check(utf16 text) heap(0) { print(text.lines().len()) }
+check("a\u2028b")
+""", "OutOfMemory", "err")
+
     def test_literal_and_dynamic_length_and_units(self):
         value = "Aé日🧪\0"
         code = units(value)
