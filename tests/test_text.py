@@ -378,3 +378,54 @@ print(saved.len(), word.len(), word[0], word[-1])
                 data = b"a" * length + b"z\n"
                 self.assertEqual(self.command("run", stdin=data).stdout,
                                  f"{length + 1} {4 * (length + 1)} 97 122\n".encode())
+
+    def test_utf8_case_conversion(self):
+        cases = [
+            "Hello",
+            "café façade",
+            "ß ﬀ ǰ ΐ",
+            "ſı ſ",
+            "ΛΟΓΟΣ ΣΑ ΟΣ ΣΣ",
+            "ΑΣ\u2027Β ΑΣ\u055fΒ ΑΣ\ufe55Β ΑΣ\u05f3Β ΑΣ\ufe50Β",
+            "ǆen ǅ ǈ ǉ Ǉ",
+            "ªµº",
+            "straße",
+            "",
+            "ßßß",
+        ]
+        for text in cases:
+            with self.subTest(text=text):
+                literal = '"' + "".join(f"\\u{{{ord(c):x}}}" for c in text) + '"'
+                self.output(f"""
+utf8 s = {literal}
+print(s.upper())
+print(s.lower())
+print(s.upper().len(), s.lower().len())
+""", f"{text.upper()}\n{text.lower()}\n{len(text.upper().encode())} {len(text.lower().encode())}\n")
+        self.output(r'utf8 s = "K\u{212a}\u{212b}"' + "\nprint(s.upper())\nprint(s.lower())",
+                    "K\u212a\u212b\nkk\u00e5\n")
+        self.output("""
+let utf8 s = "café"
+mut growable(utf8) t = s
+t += " ß"
+mut u = t.upper()
+u += "!"
+print(u, t)
+""", "CAFÉ SS! café ß\n")
+        self.source("s = utf8(read_line(stdin))\nprint(s.upper(), s.lower())")
+        self.assertEqual(self.command("run", stdin="ßAς\n".encode()).stdout,
+                         "SSAΣ ßaς\n".encode())
+        self.output("""
+f() heap(4096, static) {
+    utf8 s = "ß"
+    return s.upper()
+}
+print(f())
+""", "SS\n")
+        self.reject('utf16 x = "a"\nprint(x.upper())', "Unicode case conversion")
+        self.reject('utf16 x = "a"\nprint(x.lower())', "Unicode case conversion")
+        self.source('utf8 s = "é"\nprint(s.upper())')
+        result = self.command("build", "--target=rv64gc", status=1)
+        self.assertIn(b"unavailable on riscv64", result.stderr)
+        result = self.command("build", "--target=armv8.2-a", status=1)
+        self.assertIn(b"unavailable on aarch64", result.stderr)
