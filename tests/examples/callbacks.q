@@ -18,3 +18,5 @@ count_matching(list(int) values, keep) {
 readings = [3, -4, 12, 7]
 print(apply_twice((v) { return v * 2 }, 5))
 print(count_matching(readings, (v) { return v > 0 }))
+limit = 5
+print(count_matching(readings, (v) { return v > limit }))

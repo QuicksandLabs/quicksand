@@ -40,7 +40,8 @@ typedef struct Variable {
     Ref ref, entry;
     bool immutable, used, borrowed, parameter, fuel, explicit_mut, changed, output;
     uint8_t collection_access, pin, row_layout;
-    bool released : 1, keywords : 1, expired : 1, pattern_copy : 1;
+    bool released : 1, keywords : 1, expired : 1, pattern_copy : 1, captured : 1, capture : 1;
+    unsigned written_at;
     uint8_t atomic;
     uint16_t collection, index, column, payload;
     Type collection_type;
@@ -88,6 +89,7 @@ typedef struct Loop {
     struct Motion *motion;
     ListPlace *path;
     bool breaks;
+    unsigned entry_clock;
 } Loop;
 
 typedef struct RowEdit RowEdit;
@@ -112,6 +114,8 @@ struct Check {
     Instance *instance, *usage;
     Context *context;
     Record *callee_value;
+    Ref callee_ref;
+    unsigned write_clock;
     struct ContextPath *path;
     struct Guard *guards;
     Variable *vars, *parameters, *receiver;

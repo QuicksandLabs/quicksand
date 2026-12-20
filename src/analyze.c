@@ -98,6 +98,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
         Variable *var = declare(&state, f->params[i].name, reference(slot, instance->args[i]),
                                 shared || view_list(instance->args[i]));
         var->parameter = true;
+        var->capture = f->params[i].captured;
         if (pointer_type(var->ref.type) || borrowed_record(var->ref.type)) pointer_parameter(&state, var, i);
         if (f->params[i].atomic) {
             var->atomic = f->params[i].atomic;

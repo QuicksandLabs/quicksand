@@ -160,8 +160,6 @@ match (x) {
 
     def test_rejections(self):
         for source, message in [
-            ("make(int k) {\n    add = (v) { return v + k }\n    return add(1)\n}\nprint(make(2))",
-             "capturing an enclosing variable in a lambda"),
             ("fact = (n) { return 1 if n <= 1 else n * fact(n - 1) }\nprint(fact(5))",
              "capturing an enclosing variable in a lambda"),
             ("f = (v) { return v + y }\nprint(f(1))", "undefined name 'y'"),
@@ -196,3 +194,137 @@ apply (alloc = arena) {
     print(g().len())
 }
 """, "3\n")
+
+
+CAPTURES = """
+make_adder(k) {
+    return (v) { return v + k }
+}
+
+count_above(list(int) xs, limit) {
+    keep = (v) { return v > limit }
+    total = 0
+    for x in xs {
+        if keep(x) { total += 1 }
+    }
+    return total
+}
+
+apply_twice(f, x) { return f(f(x)) }
+
+add5 = make_adder(5)
+print(add5(1), make_adder(10)(1), make_adder(1.5)(2.0))
+print(count_above([1, 5, 9, 12], 4))
+scale = 2.5
+print(apply_twice((v) { return v * scale }, 2.0))
+offset = 7
+shifted = (v) { return add5(v) + offset }
+print(apply_twice(shifted, 0))
+"""
+
+
+class Captures(CompilerCase):
+    def test_captured_values_travel_with_the_function_value(self):
+        self.output(CAPTURES, "6 11 3.5\n3\n12.5\n24\n")
+        lowered = self.command("lower").stdout.decode()
+        self.assertIn("lambda(int v, int k)", lowered)
+        self.assertIn("lambda(double v, double k)", lowered)
+        self.assertIn("apply_twice(lambda 21:19 f, double x)", lowered)
+        self.assertIn("lambda(int v, lambda 3:12 add5, int offset)", lowered)
+
+    def test_nested_lambdas_defaults_and_contexts(self):
+        self.output("""
+a = 3
+b = 4
+outer = () {
+    inner = (x) { return x * a + b }
+    return inner(10)
+}
+v = 1
+shadowed = (n) {
+    g = (v) { return v * 2 }
+    return g(n) + v
+}
+run(int k, f = (v) { return v + k }) { return f(1) }
+fixed() { return 4 }
+call(f) { return f() }
+apply (rand = fixed) {
+    base = 10
+    print(call(() { return rand() + base }))
+}
+flag = false
+print(outer(), shadowed(10), run(5), run(5, (v) { return v }), (() { return a if flag else b })())
+""", "14\n34 21 6 1 4\n")
+
+    def test_capture_happens_at_creation_and_keeps_checks(self):
+        self.output("""
+n = 1
+n = 2
+f = () { return n }
+for x in [1, 2, 3] {
+    g = (v) { return v + x }
+    print(g(10))
+}
+print(f())
+""", "11\n12\n13\n2\n")
+        self.fails("""
+big(int k) {
+    h = (v) { return v + k }
+    return h(1)
+}
+print(big(5))
+print(big(2147483647))
+""", "IntegerOverflow")
+
+    def test_rejections(self):
+        for source, message in [
+            ("n = 1\nf = () { return n }\nn = 2\nprint(f())", "changing 'n' after a lambda captured it"),
+            ("n = 1\nf = () { return n }\nn++\nprint(f())", "changing 'n' after a lambda captured it"),
+            ("n = 0\nwhile n < 3 {\n    f = () { return n }\n    print(f())\n    n += 1\n}",
+             "changing 'n' after a lambda captured it"),
+            ("n = 0\nwhile n < 3 {\n    n += 1\n    f = () { return n }\n    print(f())\n}",
+             "changing 'n' after a lambda captured it"),
+            ("n = 1\nf = () {\n    n = 5\n    return n\n}\nprint(f())",
+             "assigning to a captured variable inside a lambda"),
+            ("n = 1\nf = () {\n    n += 1\n    return n\n}\nprint(f())",
+             "assigning to a captured variable inside a lambda"),
+            ("xs = [1, 2]\nf = () { return xs.len() }\nprint(f())", "capturing a list(int) variable in a lambda"),
+            ("s = \"hi\"\nf = () { return s }\nprint(f())", "capturing a str variable in a lambda"),
+            ("k = 3\nf = (v) { return v + k }\nprint(f(1, 2))", "too many arguments to 'lambda'"),
+            ("k = 3\nf = (v) { return v + k }\nprint(f(1, k = 2))", "unknown argument 'k'"),
+            ("make() {\n    apply (alloc = arena) {\n        k = 2\n        return (v) { return v * k }\n    }\n}\n"
+             "print(make()(3))", "a function value cannot leave the apply block that created it"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
+
+    def test_builds_are_deterministic(self):
+        self.source(CAPTURES)
+        images = []
+        for options in (["--no-cache", "-j1"], ["-j4"], []):
+            self.command("build", *options)
+            images.append((self.work / "main").read_bytes())
+        self.assertEqual(images[0], images[1])
+        self.assertEqual(images[0], images[2])
+        self.path.write_text(CAPTURES.replace("offset = 7", "offset = 8"))
+        self.command("build")
+        cached = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache")
+        self.assertEqual(cached, (self.work / "main").read_bytes())
+        self.assertEqual(self.command("run").stdout, b"6 11 3.5\n3\n12.5\n26\n")
+
+    def test_cross_targets(self):
+        local = "k = 3\nf = (v) { return v + k }\nprint(f(1))\n"
+        self.source(local)
+        for target in ("armv8.2-a", "rv64gc"):
+            with self.subTest(target=target):
+                self.command("build", "--target=" + target)
+                qemu = emulator("aarch64" if target.startswith("arm") else "riscv64")
+                if qemu:
+                    result = subprocess.run([qemu, self.work / "main"], cwd=self.work, capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, b"4\n")
+                self.source("call(f) { return f(1) }\nk = 3\nprint(call((v) { return v + k }))")
+                result = self.command("build", "--target=" + target, status=1)
+                self.assertIn("this argument type is unavailable", result.stderr.decode())
+                self.source(local)

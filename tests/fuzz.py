@@ -30,6 +30,7 @@ SEEDS += [
     b'xs = [utf16("a"), utf16("b")]\nxs.sort()\nprint(xs.join(""))',
     b'int panic f(int x) { return x * x }\nprint(f(1))',
     b'twice(f, x) { return f(f(x)) }\ng = (int v) { return v * 2 }\nprint(twice(g, 3), (() { return 1 })())',
+    b'adder(k) { return (v) { return v + k } }\nstep = 2\nprint(adder(3)(4), (() { return step * 5 })())',
     b'let x = [1,2,3]\nprint(x[-1::2], x[:])',
     b'match none ?? 3 { ok(x) => print(x) none => return }',
     b'print(f"hi {1 + 2} {{ }} {f"{3}"}")',
