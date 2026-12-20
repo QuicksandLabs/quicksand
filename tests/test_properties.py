@@ -60,6 +60,53 @@ class Properties(CompilerCase):
         self.assertEqual(result.stdout, b"PASS fixed\n  event once: 1\n")
         self.assertEqual(result.stderr, b"")
 
+    def test_formatter_preserves_grouped_property_statements_and_adjacent_calls(self):
+        self.source("""assume(bool ok) { assert ok }
+note(str label) { print(label) }
+property(int n) { print(n) }
+test "grouped spacing" (cases=4) {
+    property  (bool,int) tuple
+    assume   (tuple.0)
+    note (f"only shown on failure: {tuple.1}")
+    note("call")
+    property(7)
+    assume(true)
+    event "accepted"
+}
+""")
+        before = self.command("test", "--seed", "11", "--no-cache", "-j1")
+        self.assertIn(b"event accepted: 4", before.stdout)
+        self.command("fmt", "--check", status=1)
+        self.command("fmt")
+        self.command("fmt", "--check")
+        formatted = self.path.read_text()
+        for spelling in ("property (bool, int)", "assume (tuple.0)", 'note (f"only', 'note("call")',
+                         "property(7)", "assume(true)"):
+            self.assertIn(spelling, formatted)
+        after = self.command("test", "--seed", "11", "-j4")
+        self.assertEqual((after.stdout, after.stderr), (before.stdout, before.stderr))
+        warm = self.command("test", "--seed", "11", "-j4")
+        self.assertEqual((warm.stdout, warm.stderr), (after.stdout, after.stderr))
+
+    def test_formatter_keeps_grouped_notes_on_failing_tests(self):
+        self.source("""test "failed note" {
+    note  ("final note")
+    note /* preserve */ ("with comment")
+    assert false
+}
+""")
+        before = self.command("test", "--seed", "11", "--no-cache", status=1)
+        self.command("fmt")
+        self.command("fmt", "--check")
+        self.assertIn('note ("final note")', self.path.read_text())
+        self.assertIn('note /* preserve */ ("with comment")', self.path.read_text())
+        after = self.command("test", "--seed", "11", "--no-cache", status=1)
+        self.assertEqual(after.stdout, before.stdout)
+        for result in (before, after):
+            self.assertIn(b"final note\n", result.stderr)
+            self.assertIn(b"with comment\n", result.stderr)
+            self.assertIn(b"failed note", result.stdout)
+
     def test_failed_addition_shows_a_minimal_overflow_and_continues(self):
         self.source("""test "add" {
     property int a
