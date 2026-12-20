@@ -773,8 +773,8 @@ print(keep((v) { return v * 2 }))
              "add 'err' to its result"),
             ("dataclass Box {\n    fn(int) -> int f\n}\nprint(1)",
              "a function type outside a parameter, result, local binding or list element"),
-            ("fn(int) -> int make(int k) { return (v) { return v + k } }\nprint(make(1)(1))",
-             "returning a function value that captures variables"),
+            ("fn(int) -> int make(int k) { return (v) { return v * 1.5 + k } }\nprint(make(1)(1))",
+             "the lambda at 1:37 returns double but fn(int) -> int requires int"),
             ("run((int, fn(int) -> int) pair) { return 1 }\nprint(1)",
              "a function type outside a parameter, result, local binding or list element"),
             ("run(fn(int) -> int * f) { return 1 }\nprint(1)", "a pointer result in a function type"),
@@ -1381,14 +1381,45 @@ class FunctionResults(CompilerCase):
     def test_functions_return_function_values(self):
         self.output(FUNCTION_RESULTS, "10 6 2 1\n-7\n49\n8\n-3 81 8\n")
 
+    def test_functions_return_lambdas_that_own_their_captures(self):
+        self.output("""
+fn(int) -> int panic adder(int k) {
+    return (v) { return v + k }
+}
+
+fn() -> str err greet(str name) {
+    let line = () { return "hi " + name }
+    return line
+}
+
+fn(int) -> int panic same(fn(int) -> int panic f) {
+    return f
+}
+
+fn(int) -> int panic shifted(int k) {
+    return same(adder(k))
+}
+
+let g = greet("ed")
+mut fn(int) -> int panic f = adder(0)
+for i in 0..2 {
+    f = adder(i * 10)
+}
+let base = 4
+print(adder(1)(2), g(), greet("al")(), shifted(3)(1), f(1), same((v) { return v + base })(1))
+""", "3 hi ed hi al 4 21 5\n")
+
     def test_rejections(self):
         inc = "inc(int v) { return v + 1 }\n"
         for source, message in [
-            ("fn(int) -> int panic make(int k) {\n    return (v) { return v + k }\n}\nprint(make(3)(1))",
-             "returning a function value that captures variables"),
-            ("fn(int) -> int panic same(fn(int) -> int panic f) { return f }\nlet k = 4\n"
-             "let fn(int) -> int panic h = same((v) { return v + k })\nprint(h(1))",
-             "returning a function value that captures variables"),
+            (inc + "fn(int) -> int panic make(int k) {\n    if k > 0 {\n        return (v) { return v + k }\n    }\n"
+             "    return inc\n}\nprint(make(2)(1))",
+             "a function that returns a lambda with captures must return that lambda on every path"),
+            ("fn(int) -> int panic make(int k) {\n    if k > 0 {\n        return (v) { return v + k }\n    }\n"
+             "    return (v) { return v - k }\n}\nprint(make(2)(1))",
+             "a function that returns a lambda with captures must return that lambda on every path"),
+            ("fn() -> int panic counter() {\n    mut n = 0\n    return () {\n        n += 1\n        return n\n    }\n}\n"
+             "print(counter()())", "cannot return a pointer into local value 'n'"),
             ("fn(int) -> int panic make() { return 5 }\nprint(make()(1))", "cannot convert int to fn(int) -> int panic"),
             (inc + "fn(int) -> int make() { return inc }\nprint(make()(1))",
              "'inc' can propagate an outcome that fn(int) -> int does not declare, add 'panic' to its result"),
@@ -1481,7 +1512,7 @@ class WritingFunctionValues(CompilerCase):
              "    f = g\n}\nprint(f())",
              "'g' ends with its block while 'f' still borrows it"),
             ("fn() -> void panic make() {\n    mut c = 0\n    return () { c += 1 }\n}\nmake()()",
-             "returning a function value that captures variables"),
+             "cannot return a pointer into local value 'c'"),
         ]:
             with self.subTest(source=source):
                 self.reject(source, message)
