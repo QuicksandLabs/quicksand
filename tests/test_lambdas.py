@@ -1909,3 +1909,43 @@ class FunctionListRebinding(CompilerCase):
             images.append((self.work / "main").read_bytes())
         self.assertEqual(images[0], images[1])
         self.assertEqual(images[0], images[2])
+
+
+CALLABLE_FIELDS = """
+generic T
+dataclass Handler {
+    str name
+    T run
+}
+
+inc(int v) {
+    return v + 1
+}
+
+let k = 10
+let h = Handler("add", (v) { return v + k })
+let g = Handler("inc", inc)
+let pair = (inc, (int v) { return v * 3 })
+mut count = 0
+let steps = (() { count += 1 }, 2)
+steps.0()
+steps.0()
+print(h.name, h.run(1), g.run(g.run(1)), pair.0(pair.1(2)), count)
+"""
+
+
+class CallableFields(CompilerCase):
+    def test_fields_holding_function_values_can_be_called(self):
+        self.output(CALLABLE_FIELDS, "add 11 3 7 2\n")
+
+    def test_a_field_that_holds_no_function_value(self):
+        self.reject("let t = (1, 2)\nprint(t.0(1))", "field '0' of (int, int) holds int, not a function value")
+
+    def test_builds_are_deterministic(self):
+        self.source(CALLABLE_FIELDS)
+        images = []
+        for options in (["--no-cache", "-j1"], ["-j4"], []):
+            self.command("build", *options)
+            images.append((self.work / "main").read_bytes())
+        self.assertEqual(images[0], images[1])
+        self.assertEqual(images[0], images[2])
