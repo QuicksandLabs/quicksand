@@ -269,6 +269,25 @@ static void require_view(TypeRule *rule, TypeRule *view, Token *site) {
         error(site, "%s exceeds the failure types listed by %s", name, bound);
 }
 
+static Type callable_default_type(Function *f, int index, const Type *args, Type *bindings) {
+    Node *expr = f->params[index].value;
+    if (literal(expr) && !is(expr->token, "none")) {
+        Type expected = bindings ? argument_context(f, index, bindings, expr) : UNKNOWN;
+        return parse_literal(expr, expected, UNKNOWN).type;
+    }
+    if (expr->kind != IDENT) return UNKNOWN;
+    int visible = f->count - f->captures;
+    for (int j = 0; j < f->count; ++j) {
+        if (j >= index && j < visible) continue;
+        if (!is(expr->token, f->params[j].name->text)) continue;
+        Type type = args[j];
+        if (!(integer(type) || floating(type) || unqualified(type) == BOOL || string(type))) return UNKNOWN;
+        Type expected = bindings ? argument_context(f, index, bindings, expr) : UNKNOWN;
+        return !expected || type == expected ? type : UNKNOWN;
+    }
+    return UNKNOWN;
+}
+
 static void require_callable(Check *s, TypeRule *rule, Type type, Token *site) {
     TypeRule *view = callable_view_rule(type);
     if (view) {
@@ -285,6 +304,7 @@ static void require_callable(Check *s, TypeRule *rule, Type type, Token *site) {
         error(site, "%s takes %d argument%s but %s passes %d", name, visible, visible == 1 ? "" : "s",
               bound, signature->count);
     Type args[MAX_ARGS];
+    for (int j = 0; j < f->captures; ++j) args[visible + j] = r->fields[j].type;
     Type *bindings = f->scheme && f->scheme->count ? allocate(f->scheme->count * sizeof(Type)) : NULL;
     for (int j = 0; j < visible; ++j) {
         Param param = f->params[j];
@@ -295,10 +315,9 @@ static void require_callable(Check *s, TypeRule *rule, Type type, Token *site) {
             if (!param.value)
                 error(site, "%s needs an argument for '%s' that %s does not pass", name, param.name->text, bound);
             args[j] = param.type;
-            if (!args[j] && literal(param.value) && !is(param.value->token, "none")) {
-                Type expected = bindings ? argument_context(f, j, bindings, param.value) : UNKNOWN;
-                args[j] = parse_literal(param.value, expected, UNKNOWN).type;
-                if (f->scheme) check_argument(s, f, j, args[j], bindings, param.value->token);
+            if (!args[j]) {
+                args[j] = callable_default_type(f, j, args, bindings);
+                if (args[j] && f->scheme) check_argument(s, f, j, args[j], bindings, param.value->token);
             }
             if (!args[j])
                 unsupported(site, format("an untyped default for '%s' beyond the arguments of %s",
@@ -312,7 +331,6 @@ static void require_callable(Check *s, TypeRule *rule, Type type, Token *site) {
         args[j] = param.type ? param.type : declared;
         if (f->scheme) check_argument(s, f, j, args[j], bindings, site);
     }
-    for (int j = 0; j < f->captures; ++j) args[visible + j] = r->fields[j].type;
     Context *context = s->context;
     s->context = r->callable_context;
     Dispatch *table = NULL;

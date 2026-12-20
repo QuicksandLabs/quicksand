@@ -534,6 +534,57 @@ call(fn(uint8) -> int g, uint8 x) { return g(x) }
 print(call(step, 0))
 """, "literal does not fit uint8")
 
+    def test_function_bounds_infer_defaults_from_bindings(self):
+        source = """
+call(fn(int) -> int f, int value) { return f(value) }
+call_text(fn() -> utf16 f) { return f() }
+make(int offset) {
+    return (x, by=offset, again=by) { return again }
+}
+make_text(utf16 initial) {
+    return (label=initial) { return label }
+}
+f = make(17)
+offset = -1
+print(call(f, 4), call((x, by=x) { return by }, 9), f(4, by=6))
+print(call_text(make_text("😀")))
+fn(int) -> int view = make(12)
+print(view(8))
+generic T
+T first(T x, T y=x) { return y }
+small(fn(uint8) -> uint8 g, uint8 x) { return g(x) }
+print(small(first, 255))
+"""
+        expected = "17 9 6\n😀\n12\n255\n"
+        self.output(source, expected)
+        self.command("build", "--no-cache", "-j1")
+        cold = (self.work / "main").read_bytes()
+        self.command("build", "-j4")
+        self.assertEqual((self.work / "main").read_bytes(), cold)
+        self.source(source.replace("make(12)", "make(21)"))
+        self.command("build", "-j4")
+        warm = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache", "-j1")
+        self.assertEqual((self.work / "main").read_bytes(), warm)
+        self.assertEqual(self.command("run").stdout, expected.replace("\n12\n", "\n21\n").encode())
+        self.source(source.replace("by=offset", "by=again"))
+        result = self.command("build", "-j4", status=1)
+        self.assertIn(b"an untyped default for 'by'", result.stderr)
+        self.assertEqual((self.work / "main").read_bytes(), warm)
+
+    def test_function_bound_checks_the_type_of_a_referenced_default(self):
+        self.reject("""
+call(fn(int) -> int f) { return f(0) }
+make(double initial) { return (x, n=initial) { return n } }
+print(call(make(1.5)))
+""", "returns double")
+        self.reject("""
+generic T, U
+int chosen(T x, U choice, T last=choice) { return (int) last }
+call(fn(uint8, int) -> int f, uint8 x) { return f(x, 256) }
+print(call(chosen, 0))
+""", "generic 'T' requires the same type")
+
     def test_function_types_on_lambda_parameters(self):
         self.output("""
 call = (fn(long) -> long f) { return f(2) }
