@@ -1305,6 +1305,12 @@ Ref method(Check *s, Node *n, Type expected) {
             if (updates_receiver(f)) error(t, "a mutating member requires assignment syntax");
             return invoke(s, n, f, v);
         }
+        int index = r->tag_type || r->capability ? -1 : lookup_field(r, t);
+        Record *stored = index < 0 ? NULL : record(r->fields[index].type);
+        if (stored && stored->callable) return invoke_value(s, n, field_value(s, v, t), NULL);
+        if (index >= 0 && !f)
+            error(t, "field '%s' of %s holds %s, not a function value", t->text, record_name(r),
+                  type_string(r->fields[index].type));
         error(t, "unknown or private method '%s' on %s", t->text, record_name(r));
     }
     if (!sequence(v.type)) error(t, "cannot call '%s' on %s", t->text, type_string(v.type));
