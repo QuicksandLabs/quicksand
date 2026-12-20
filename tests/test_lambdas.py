@@ -1766,6 +1766,25 @@ class CapturedFunctionValues(CompilerCase):
     def test_lambdas_capture_function_values_chosen_at_run_time(self):
         self.output(CAPTURED_VALUES, "20 [102, 103] 7\n8 4 24\n")
 
+    def test_lambdas_capture_lists_of_function_values(self):
+        self.output("""
+inc(int v) { return v + 1 }
+dbl(int v) { return v * 2 }
+let list(fn(int) -> int panic) stages = [inc, dbl]
+let run_all = (x) {
+    mut v = x
+    for s in stages {
+        v = s(v)
+    }
+    return v
+}
+let first = (x) { return stages[0](x) + stages.len() }
+print(run_all(3), first(3))
+""", "8 6\n")
+        self.reject("inc(int v) { return v + 1 }\nmake() {\n    let list(fn(int) -> int panic) fs = [inc]\n"
+                    "    return (x) { return fs[0](x) }\n}\nprint(make()(1))",
+                    "a lambda that captures a function value borrows it, so it cannot be returned")
+
     def test_the_capture_stays_inside_the_function_value_scope(self):
         head = "inc(int v) { return v + 1 }\n"
         bound = head + "let fn(int) -> int panic g = inc\nlet h = (x) { return g(x) }\n"
