@@ -306,20 +306,27 @@ static void tuple_bindings(Check *s, Node *n, Node *second, Ref base, int index,
     }
 }
 
-static void consume_generator(Check *s, Node *consumer, Node *element, Type taint, Variable *scope) {
+static Type generator_binding(Check *s, Token *name, Node *element, Type taint, Variable *scope) {
     Ref yielded = value(s, element, UNKNOWN);
     if (!(integer(yielded.type) || floating(yielded.type) || unqualified(yielded.type) == BOOL))
         unsupported(element->token, "iteration over a generator of non-scalar values");
-    Token *name = consumer->name;
     Ref binding = {0};
+    Type type = yielded.type | taint;
     if (!is(name, "_")) {
-        binding = reference(slots(s, name, 1), yielded.type | taint);
-        emit(s, name, COPY, binding.slot, yielded.slot, 0, binding.type);
+        binding = reference(slots(s, name, 1), type);
+        emit(s, name, COPY, binding.slot, yielded.slot, 0, type);
     }
     leave(s, scope);
     if (binding.slot) declare(s, name, binding, false)->parameter = true;
-    statement(s, consumer->d);
-    leave(s, scope);
+    return type;
+}
+
+static Type generator_chain(Check *s, Node *output, Node *first, Type taint, Variable *scope, Label *step) {
+    if (output == first) return taint;
+    Node *input = output->b;
+    taint = generator_chain(s, input, first, taint, scope, step);
+    if (input->c) taint |= branch_condition(s, input->token, IF_FALSE, input->c, step, 0).type & TAINT;
+    return generator_binding(s, output->name, input->a, taint, scope) & TAINT;
 }
 
 static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
@@ -331,6 +338,13 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
             consumer->alignment || consumer->interleave || (s->switching && s->switching->b == consumer))
             unsupported(consumer->token, "loop directives on immediate generator iteration");
         n = consumer->b;
+    }
+    Node *output = n;
+    unsigned stages = 0;
+    while (n->kind == GENERATOR && n->b->kind == GENERATOR) {
+        if (++stages >= MAX_DEPTH) error(n->token, "generator chain too deep");
+        if (n->d) unsupported(n->token, "destructuring an intermediate generator result");
+        n = n->b;
     }
     Token *t = n->token;
     bool range = n->b->kind == RANGE;
@@ -402,7 +416,7 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     }
     bounded |= base.shape != 0;
     Ref remaining = loop_limit(s, n->bound, &bounded);
-    Loop loop = {.step = label(), .end = label(), .node = consumer ? consumer : n, .outer = s->loop,
+    Loop loop = {.step = label(), .end = label(), .node = consumer ? consumer : output, .outer = s->loop,
                  .scope = s->vars, .path = path,
                  .entry_clock = s->write_clock};
     s->loop = &loop;
@@ -457,27 +471,33 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
         emit(s, t, COPY, result.slot, test.slot, 0, BOOL);
         jump(s, t, universal ? IF_FALSE : IF_TRUE, result.slot, loop.end);
     } else if (collect || sum || consumer) {
-        Type filter = n->c ? branch_condition(s, t, IF_FALSE, n->c, loop.step, 0).type : UNKNOWN;
+        Type taint = generator_chain(s, output, n, item & TAINT, scope, loop.step);
+        if (output->c) {
+            Ref filter = branch_condition(s, output->token, IF_FALSE, output->c, loop.step, 0);
+            if (output->kind == GENERATOR) taint |= filter.type & TAINT;
+        }
         if (consumer) {
-            consume_generator(s, consumer, n->a, (item | filter) & TAINT, scope);
+            generator_binding(s, consumer->name, output->a, taint, scope);
+            statement(s, consumer->d);
+            leave(s, scope);
         } else if (sum) {
-            Ref yielded = value(s, n->a, UNKNOWN);
+            Ref yielded = value(s, output->a, UNKNOWN);
             if (!integer(yielded.type) && !floating(yielded.type))
-                error(n->a->token, "sum over a generator requires numeric values");
-            result.type = yielded.type | ((item | filter) & TAINT);
-            Ref added = math_op(s, t, ADD, result, yielded);
-            emit(s, t, COPY, result.slot, added.slot, 0, result.type);
+                error(output->a->token, "sum over a generator requires numeric values");
+            result.type = yielded.type | taint;
+            Ref added = math_op(s, output->token, ADD, result, yielded);
+            emit(s, output->token, COPY, result.slot, added.slot, 0, result.type);
         } else if (list) {
-            Ref v = row_record(expected) ? row_value(s, n->a, element(expected)) :
-                    value(s, n->a, expected & LIST ? element(expected) : UNKNOWN);
-            result.type = list_type(t, v.type) | ((item | (materialize ? filter : 0)) & TAINT);
+            Ref v = row_record(expected) ? row_value(s, output->a, element(expected)) :
+                    value(s, output->a, expected & LIST ? element(expected) : UNKNOWN);
+            result.type = list_type(output->token, v.type) | taint;
             Record *row = row_record(result.type);
             if (row) {
-                row_creation(s, make, row, n == s->row_source ? s->row_layout : 0, 0);
-                fallible(s, row_instruction(s, t, row, ROW_APPEND, result.slot, v.slot, 0, 0), ERROR);
+                row_creation(s, make, row, output == s->row_source ? s->row_layout : 0, 0);
+                fallible(s, row_instruction(s, output->token, row, ROW_APPEND, result.slot, v.slot, 0, 0), ERROR);
             } else {
                 make->imm = result.type;
-                fallible(s, emit(s, t, APPEND, result.slot, v.slot, 0, result.type), ERROR);
+                fallible(s, emit(s, output->token, APPEND, result.slot, v.slot, 0, result.type), ERROR);
             }
         } else {
             collect_table(s, n, expected, &result);

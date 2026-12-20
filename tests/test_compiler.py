@@ -689,6 +689,67 @@ print(xs)
             with self.subTest(src=src):
                 self.reject(src, message)
 
+    def test_generator_chain_keeps_each_stage_lazy_without_allocating(self):
+        source = """
+read(int x) { print("read", x); return x }
+middle(int x) { print("middle", x); return x + 10 }
+last(int x) { print("last", x); return x }
+chain(int top) heap(0, static) {
+    value = sum(last(z) for z in (middle(y) for y in (read(x) for x in 1..top if x != 2) if y < 4))
+    print("sum", value)
+    for y in (middle(y) for y in (read(y) for y in 1..top) if y > 1) {
+        print("loop", y)
+        break
+    }
+}
+chain(5)
+chain(0)
+print(list("item" for _ in (x for x in 1..3 if x != 2)))
+"""
+        expected = ("read 1\nmiddle 1\nlast 11\nread 3\nmiddle 3\nlast 13\nread 4\nread 5\nsum 24\n"
+                    "read 1\nread 2\nmiddle 2\nloop 12\nsum 0\n[item, item]\n")
+        self.output(source, expected)
+        self.command("fmt")
+        self.command("fmt", "--check")
+        self.assertEqual(self.command("run").stdout, expected.encode())
+        self.command("build", "--no-cache", "-j1")
+        cold = (self.work / "main").read_bytes()
+        self.command("build", "-j4")
+        self.assertEqual((self.work / "main").read_bytes(), cold)
+        self.source(source.replace("if y < 4", "if y < 3"))
+        self.command("build", "-j4")
+        warm = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache", "-j1")
+        self.assertEqual((self.work / "main").read_bytes(), warm)
+        changed = expected.replace("middle 3\nlast 13\n", "").replace("sum 24", "sum 11")
+        self.assertEqual(self.command("run").stdout, changed.encode())
+        self.source(source.replace("last(z)", "last(y)"))
+        result = self.command("build", "-j4", status=1)
+        self.assertIn(b"undefined name 'y'", result.stderr)
+        self.assertEqual((self.work / "main").read_bytes(), warm)
+
+    def test_generator_chain_preserves_early_outcomes_and_taint(self):
+        self.output("""
+read(int x) {
+    print("read", x)
+    if x == 2 { return err("stop") }
+    return x
+}
+match sum(y for y in (read(x) for x in 1..3) if y > 9) {
+    ok(v) => print(v)
+    err(e) => print(e)
+    panic(e) => print(e)
+}
+""", "read 1\nread 2\nstop\n")
+        for source, message in [
+            ("print(sum(a for a, b in (x for x in 1..3)))", "destructuring an intermediate generator result"),
+            ('print(list(1 for y in ("text" for x in 1..3)))', "non-scalar values"),
+            ("tainted bool yes = true\nint n = sum(1 for y in (x for x in 1..3 if yes))", "tainted input"),
+            ("xs = [1,2]\nfor z in (y for y in (x for x in xs)) { xs.append(z) }", "while borrowed for iteration"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
+
     def test_unsupported_generator_uses_are_diagnosed(self):
         for source, message in [
             ("g = (x for x in 1..3)\nprint(g)", "a generator outside immediate consumption by sum, list or for"),
