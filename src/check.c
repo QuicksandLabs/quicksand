@@ -126,6 +126,17 @@ bool constant_name(Token *name) {
     return upper;
 }
 
+bool captured_name(Check *s, Token *name) {
+    Function *f = s->instance ? s->instance->function : NULL;
+    if (!f || !f->owner) return false;
+    for (Function *owner = f->owner; owner; f = owner, owner = owner->owner) {
+        Token *first = owner->start ? owner->start : s->module->tokens.data;
+        for (Token *t = f->start; t-- > first;)
+            if (t->kind == NAME && is(t, name->text)) return true;
+    }
+    return false;
+}
+
 Variable *lookup(Check *s, Token *name, bool required) {
     for (Variable *v = s->vars; v; v = v->next) {
         if (is(name, v->name->text)) {
@@ -151,6 +162,7 @@ Variable *lookup(Check *s, Token *name, bool required) {
     }
     if (required && s->module->atomics && global_atomic(s->module, name))
         error(name, "use an atomic operation on '%s'", name->text);
+    if (required && captured_name(s, name)) unsupported(name, "capturing an enclosing variable in a lambda");
     if (required) error(name, "undefined name '%s' in this scope", name->text);
     return NULL;
 }
@@ -637,6 +649,10 @@ static Ref lower(Check *s, Node *n, Type expected) {
             if (!units) error(t, "generic size is not yet bound");
             return constant(s, t, I32, units);
         }
+        if (!lookup(s, t, false)) {
+            Function *f = named_function(s, t);
+            if (f) return function_value(s, t, f);
+        }
         Variable *v = lookup(s, t, true);
         if (pool_layout(v->ref.type)) error(t, "a pool owner cannot be copied, borrow its address");
         if (v->ref.merged && s->variant_source != n && record(v->ref.type) && record(v->ref.type)->tag_type)
@@ -663,6 +679,7 @@ static Ref lower(Check *s, Node *n, Type expected) {
     }
     case SPAWN: case AWAIT: return task_expression(s, n);
     case CALL: return call(s, n, expected);
+    case LAMBDA: return function_value(s, t, lambda_function(s->module, t));
     case SPREAD: error(t, "this operation does not accept spread arguments");
     case METHOD: return method(s, n, expected);
     case DESTRUCT: return destruct(s, n);

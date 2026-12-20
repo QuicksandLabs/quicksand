@@ -29,6 +29,15 @@ static void type_origin(Hash *hash, Type type) {
     NUMBERS(hash, type);
     Record *r = record(type);
     if (!r) return;
+    if (r->callable) {
+        Function *f = r->callable;
+        hash_string(hash, f->module->source.path);
+        hash_string(hash, f->owner ? "lambda" : f->name->text);
+        uint64_t ordinal = 0;
+        for (Function *at = f->module->lambdas; f->owner && at && at != f; at = at->next) ++ordinal;
+        NUMBERS(hash, ordinal);
+        return;
+    }
     hash_string(hash, type_string(type));
     if (r->module) hash_string(hash, r->module->source.path);
     if (r->capability) {

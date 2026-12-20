@@ -71,10 +71,12 @@ static bool direct_receiver(Check *s, Node *n, Function *f) {
 }
 
 Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first, Node *thread) {
+    Record *value = s->callee_value;
+    s->callee_value = NULL;
     Ref actual = receiver;
     Instruction *address = s->instance->last;
     Function *original = f;
-    if (s->context) f = context_function(s, f);
+    if (s->context && !value) f = context_function(s, f);
     if (trial_generator(f)) {
         Function *caller = s->instance->function;
         if (thread || (!caller->test && !trial_generator(caller)))
@@ -300,10 +302,13 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
     if (s->becoming == n && f == s->instance->function && !s->instance->result)
         s->instance->result = NEVER;
     Instance *instance;
+    Context *caller_context = s->context;
+    if (value) s->context = value->callable_context;
     if (base_view && base_view->interface)
         instance = interface_call(s, base_view, f, types, &virtual_call);
     else instance = cpu_callee(s, f, types, &virtual_call, bindings,
                                pointer_args ? borrow_layout(s, f, args, total) : NULL);
+    s->context = caller_context;
     if (base_view && !base_view->interface) {
         if (virtual_call) error(f->name, "a dynamic method cannot also select a target at startup");
         virtual_call = dispatch(s, f, view, types);
@@ -391,6 +396,7 @@ Ref invoke_values(Check *s, Node *n, Function *f, Ref receiver, const Ref *value
 }
 
 static void print_value(Check *s, Token *t, int display, Ref v) {
+    if (record(list_leaf(v.type)) && record(list_leaf(v.type))->callable) error(t, "cannot print a function value");
     if (pointer_type(v.type)) error(t, "cannot print a safe pointer, dereference it first");
     Quantity *q = quantity(v.type);
     if (q) {
@@ -676,9 +682,62 @@ static Ref reduction(Check *s, Token *site, Ref list, Node *options) {
     return reference(dst, type);
 }
 
+static Record *callable_record(Type type) {
+    Record *r = record(type);
+    return r && r->callable ? r : NULL;
+}
+
+bool captures_block_context(Check *s, Type type) {
+    Record *r = record(list_leaf(type));
+    if (!r || r->view_of) return false;
+    if (r->callable) return r->callable_context != s->instance->context;
+    for (int j = 0; j < r->count; ++j)
+        if (r->fields[j].type != type && captures_block_context(s, r->fields[j].type)) return true;
+    return false;
+}
+
+Ref function_value(Check *s, Token *site, Function *f) {
+    if (pure_clause(s)) error(site, "contract requires a pure expression");
+    if (s->context) f = context_function(s, f);
+    Record *r = f->value_type;
+    while (r && r->callable_context != s->context) r = r->next;
+    if (!r) {
+        r = new_record(NULL, f->name);
+        r->defined = true;
+        r->callable = f;
+        r->callable_context = s->context;
+        r->next = f->value_type;
+        f->value_type = r;
+    }
+    Node empty = {.kind = CALL, .token = site};
+    return aggregate(s, &empty, r);
+}
+
+Function *named_function(Check *s, Token *name) {
+    Function *f = resolve(s->module, name);
+    for (Import *i = s->module->imports; !f && i; i = i->next) {
+        if (i->qualified || !i->module || !is(name, i->alias->text)) continue;
+        use_import(s, i);
+        f = resolve_public(i->module, name);
+    }
+    if (!f) return NULL;
+    if (f->member || f->receiver || f->test || f->lemma || f->implicit)
+        error(name, "'%s' cannot be used as a function value", name->text);
+    return f;
+}
+
+static Ref invoke_value(Check *s, Node *n, Ref callee) {
+    Record *r = callable_record(callee.type);
+    if (!r) error(n->token, "cannot call a value of type %s", type_string(callee.type));
+    s->callee_value = r;
+    return invoke(s, n, r->callable, (Ref){0});
+}
+
 Ref call(Check *s, Node *n, Type expected) {
     Token *name = n->a->token;
-    if (n->a->kind != IDENT) unsupported(name, "indirect calls");
+    if (n->a->kind != IDENT) return invoke_value(s, n, value(s, n->a, UNKNOWN));
+    Variable *local = lookup(s, name, false);
+    if (local && callable_record(local->ref.type)) return invoke_value(s, n, value(s, n->a, UNKNOWN));
     if (is(name, "old") && s->contract) return old_value(s, n);
     if (is(name, "disjoint")) return disjoint_pointers(s, n);
     if (is(name, "free") && !resolve(s->module, name)) return free_node(s, n);
@@ -772,6 +831,7 @@ Ref call(Check *s, Node *n, Type expected) {
     }
     if (is(name, "len")) error(name, "use value.len() to measure a sequence");
     if (constructor) error(name, "use (%s) value for a cast", name->text);
+    if (captured_name(s, name)) unsupported(name, "capturing an enclosing variable in a lambda");
     error(name, "undefined function '%s'", name->text);
 }
 

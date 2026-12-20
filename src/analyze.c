@@ -518,6 +518,17 @@ void analyze(Program *program) {
         }
         retain_entries(program, checked);
     }
+    for (Module *m = program->modules; m; m = m->next) {
+        for (Function *f = m->lambdas; f; f = f->next) {
+            Type types[MAX_ARGS];
+            int j = 0;
+            while (j < f->count && f->params[j].type) {
+                types[j] = f->params[j].type;
+                ++j;
+            }
+            if (!f->specializations && j == f->count) cpu_entry(program, f, types, false);
+        }
+    }
     stabilize_results(program);
     if (program->has_invariants) validate_invariants(program);
     if (program->contexts) resolve_view_calls(program);

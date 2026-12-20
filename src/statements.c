@@ -476,6 +476,8 @@ static bool return_statement(Check *s, Node *n) {
     }
     if (record(result.type) && record(result.type)->capability)
         error(n->token, "a scoped capability cannot escape its owner");
+    if (captures_block_context(s, result.type))
+        error(n->token, "a function value cannot leave the apply block that created it");
     if (s->guards) check_escape(s, n->token, result.type, result.slot);
     if (result.type == VOID) {
         if (expected && expected != VOID) error(n->token, "missing return value");

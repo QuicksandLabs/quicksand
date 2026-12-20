@@ -1,0 +1,198 @@
+import subprocess
+
+from example_runner import emulator
+from support import CompilerCase
+
+
+HIGHER_ORDER = """
+apply_twice(f, x) {
+    return f(f(x))
+}
+
+compose(f, g, x) {
+    return g(f(x))
+}
+
+triple(int v) {
+    return v * 3
+}
+
+print(apply_twice(triple, 5))
+print(apply_twice((v) { return v + 1 }, 5))
+print(compose(triple, (int v) { return v - 1 }, 4))
+"""
+
+
+class Lambdas(CompilerCase):
+    def test_immediate_call_from_the_specification(self):
+        self.output("""
+x = (() {
+  return 1
+})()
+print(x)
+""", "1\n")
+
+    def test_bound_and_named_function_values(self):
+        self.output("""
+twice(int v) { return v * 2 }
+inc = (v) { return v + 1 }
+typed = (int v, int step = 10) { return v + step }
+g = twice
+print(inc(4), g(4), typed(1), typed(1, step = 2))
+""", "5 8 11 3\n")
+
+    def test_higher_order_calls_specialize_per_callback(self):
+        self.output(HIGHER_ORDER, "45\n7\n11\n")
+        lowered = self.command("lower").stdout.decode()
+        self.assertIn("apply_twice(fn triple f, int x)", lowered)
+        self.assertIn("apply_twice(lambda 15:19 f, int x)", lowered)
+        self.assertIn("compose(fn triple f, lambda 16:23 g, int x)", lowered)
+
+    def test_nested_returned_and_default_callbacks(self):
+        self.output("""
+adder() { return (v) { return v + 1 } }
+run(f = (v) { return v * 2 }) { return f(21) }
+outer = () {
+    inner = (v) { return v * 2 }
+    return inner(21)
+}
+dataclass Box {
+    int n
+    map(f) { return Box(f(this.n)) }
+}
+print(adder()(1), run(), run((v) { return v }), outer(), Box(1).map((v) { return v + 41 }).n)
+""", "2 42 21 42 42\n")
+
+    def test_generic_and_imported_functions_as_values(self):
+        (self.work / "shapes.q").write_text("square(int v) { return v * v }\n")
+        self.output("""
+#from "shapes.q" import square
+generic T
+T ident(T v) { return v }
+each(xs, f) {
+    for x in xs { print(f(x)) }
+}
+g = ident
+print(g(3), g("x"))
+each([2, 3], square)
+""", "3 x\n4\n9\n")
+
+    def test_callback_effects_and_outcomes_reach_the_caller(self):
+        self.output("""
+safe(f, int x) {
+    match f(x) {
+        ok(v) => print(v)
+        panic(r) => print("caught", r)
+    }
+}
+safe((v) { return floordiv(10, v) }, 2)
+safe((v) { return floordiv(10, v) }, 0)
+each(xs, f) {
+    for x in xs { f(x) }
+}
+each([1, 2], (v) { print(v * 10) })
+""", "5\ncaught DivisionByZero\n10\n20\n")
+        explicit = self.command("explicit", "--level", "3").stdout.decode()
+        self.assertIn("each inferred effects(panic, io.write)", explicit)
+
+    def test_function_values_keep_the_context_where_they_were_created(self):
+        self.output("""
+fixed() { return 4 }
+call(f) { return f() }
+outside = () { return rand() }
+apply (rand = fixed) {
+    print(call(outside) == 4 || call(outside) != 4)
+    print(call(() { return rand() }))
+    inside = () { return rand() % 6 + 1 }
+    print(inside())
+}
+""", "true\n4\n5\n")
+        lowered = self.command("lower").stdout.decode()
+        self.assertEqual(lowered.count("int err lambda()"), 1)
+        self.assertEqual(lowered.count("int lambda()"), 2)
+
+    def test_control_flow_headers_stay_conditions(self):
+        self.output("""
+ready = true
+x = 3
+if (ready) { print("yes") }
+while (x > 0) { x -= 1 }
+match (x) {
+    0 => print("zero")
+    _ => print("other")
+}
+""", "yes\nzero\n")
+
+    def test_formatting_round_trips(self):
+        self.source(HIGHER_ORDER)
+        self.command("fmt", "main.q")
+        formatted = self.path.read_text()
+        self.assertIn("apply_twice((v) {\n    return v + 1\n}, 5)", formatted)
+        self.command("fmt", "--check", "main.q")
+        self.assertEqual(self.command("run").stdout, b"45\n7\n11\n")
+
+    def test_builds_are_deterministic(self):
+        self.source(HIGHER_ORDER)
+        images = []
+        for options in (["--no-cache", "-j1"], ["-j4"], []):
+            self.command("build", *options)
+            images.append((self.work / "main").read_bytes())
+        self.assertEqual(images[0], images[1])
+        self.assertEqual(images[0], images[2])
+        self.path.write_text(HIGHER_ORDER.replace("v + 1", "v + 2"))
+        self.command("build")
+        cached = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache")
+        self.assertEqual(cached, (self.work / "main").read_bytes())
+        self.assertEqual(self.command("run").stdout, b"45\n9\n11\n")
+
+    def test_cross_targets(self):
+        self.source(HIGHER_ORDER)
+        for target in ("armv8.2-a", "rv64gc"):
+            with self.subTest(target=target):
+                self.command("build", "--target=" + target)
+                qemu = emulator("aarch64" if target.startswith("arm") else "riscv64")
+                if not qemu:
+                    continue
+                result = subprocess.run([qemu, self.work / "main"], cwd=self.work, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, b"45\n7\n11\n")
+
+    def test_rejections(self):
+        for source, message in [
+            ("make(int k) {\n    add = (v) { return v + k }\n    return add(1)\n}\nprint(make(2))",
+             "capturing an enclosing variable in a lambda"),
+            ("fact = (n) { return 1 if n <= 1 else n * fact(n - 1) }\nprint(fact(5))",
+             "capturing an enclosing variable in a lambda"),
+            ("f = (v) { return v + y }\nprint(f(1))", "undefined name 'y'"),
+            ("g = (int x) { return x + y }\nprint(1)", "undefined name 'y'"),
+            ("f = (v) { return v }\nprint(f)", "cannot print a function value"),
+            ("f = (v) { return v }\nprint(f == f)", "function values cannot be compared"),
+            ("a = (v) { return v }\nb = (v) { return v + 1 }\nf = a if true else b\nprint(f(1))",
+             "choosing between function values at run time"),
+            ("g = () { return 1 }\napply (rand = () { return 2 }) {\n    g = () { return 2 }\n}\nprint(g())",
+             "rebinding a function value to a different function"),
+            ("print([1][0](2))", "cannot call a value of type int"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
+
+    def test_a_lambda_cannot_outlive_the_apply_block_that_created_it(self):
+        self.reject("""
+make_counter() {
+    apply (alloc = arena) {
+        return () {
+            v = [1, 2, 3]
+            return v.len()
+        }
+    }
+}
+print(make_counter()())
+""", "a function value cannot leave the apply block that created it")
+        self.output("""
+make() { return () { return [1, 2, 3] } }
+apply (alloc = arena) {
+    g = make()
+    print(g().len())
+}
+""", "3\n")
