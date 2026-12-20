@@ -968,8 +968,6 @@ print(read("zz") ?? -1)
             (inc + "mut list(fn(int) -> int panic) gs = [inc]\nprint(gs[0](1))",
              "changing a list with a declared function type"),
             (inc + "fn(int) -> int panic g = inc\ng = inc\nprint(g(1))", "cannot change immutable binding 'g'"),
-            ("k = 1\nfn(int) -> int panic g = (v) { return v + k }\nk = 5\nprint(g(1))",
-             "a function type for a lambda that changes a captured variable or captures a pointer"),
             ("run(fn(int) -> int panic f) { return f(1) }\n" + inc + "fn(int) -> int err g = inc\nprint(run(g))",
              "fn(int) -> int err can propagate an outcome that fn(int) -> int panic does not declare"),
             ("run(fn(long) -> int f) { return f(1) }\nfn(int) -> int g = (v) { return v }\nprint(run(g))",
@@ -1225,8 +1223,6 @@ class CaptureWrites(CompilerCase):
             ("make() {\n    c = 0\n    return () { c += 1 }\n}\nmake()()", "cannot return a pointer into local value 'c'"),
             ("make() {\n    c = 0\n    g = () { return c }\n    c = 5\n    return g\n}\nprint(make()())",
              "cannot return a pointer into local value 'c'"),
-            ("n = 0\nfn() -> void g = () { n += 1 }\ng()",
-             "a function type for a lambda that changes a captured variable or captures a pointer"),
             ("xs = [1]\nf = () {\n    xs = [2]\n    return xs.len()\n}\nprint(f())",
              "assigning to a captured variable inside a lambda"),
         ]:
@@ -1426,3 +1422,77 @@ class FunctionResults(CompilerCase):
             with self.subTest(target=target):
                 result = self.command("build", "--target=" + target, status=1)
                 self.assertIn(f"calling a fn(int) -> int panic value is unavailable on {arch}", result.stderr.decode())
+
+
+WRITING_VALUES = """
+run(fn() -> void panic f, int n) {
+    for i in 0..n {
+        f()
+    }
+}
+
+inc_at(int *p) {
+    let fn() -> void panic f = () { *p += 1 }
+    f()
+    f()
+}
+
+tally(int start) {
+    mut n = start
+    run(() { n += 1 }, 0)
+    run(() { n *= 10 }, 1)
+    return n
+}
+
+mut count = 0
+let bump = () { count += 1 }
+run(bump, 2)
+let fn() -> void panic g = bump
+g()
+print(count)
+mut total = 0
+mut fn(int) -> void panic add = (v) { total += v }
+add(5)
+add = (v) { total += v * 10 }
+add(2)
+print(total)
+let list(fn() -> void panic) steps = [() { count += 100 }, bump]
+for s in steps {
+    s()
+}
+mut x = 1
+inc_at(&x)
+mut offset = 1
+let fn(int) -> int panic shift = (v) { return v + offset }
+offset = 5
+print(count, x, tally(4), shift(1))
+"""
+
+
+class WritingFunctionValues(CompilerCase):
+    def test_function_types_accept_lambdas_that_change_captures(self):
+        self.output(WRITING_VALUES, "4\n25\n105 3 500 6\n")
+
+    def test_the_captured_binding_must_outlive_the_function_value(self):
+        for source, message in [
+            ("mut fn() -> void panic f = () { return }\nfor i in 0..2 {\n    mut c = i\n    f = () { c += 1 }\n}\nf()",
+             "'c' is declared again in each pass of the loop, so 'f' cannot keep borrowing it after the pass"),
+            ("mut fn() -> void panic f = () { return }\nif true {\n    mut c = 7\n    f = () { c += 1 }\n}\nf()",
+             "'c' ends with its block while 'f' still borrows it"),
+            ("mut fn() -> int panic f = () { return 0 }\nif true {\n    let k = 7\n    let g = () { return k }\n"
+             "    f = g\n}\nprint(f())",
+             "'g' ends with its block while 'f' still borrows it"),
+            ("fn() -> void panic make() {\n    mut c = 0\n    return () { c += 1 }\n}\nmake()()",
+             "returning a function value that captures variables"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
+
+    def test_builds_are_deterministic(self):
+        self.source(WRITING_VALUES)
+        images = []
+        for options in (["--no-cache", "-j1"], ["-j4"], []):
+            self.command("build", *options)
+            images.append((self.work / "main").read_bytes())
+        self.assertEqual(images[0], images[1])
+        self.assertEqual(images[0], images[2])

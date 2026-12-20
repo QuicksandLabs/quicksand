@@ -1,4 +1,5 @@
 #include "check.h"
+#include "pointers.h"
 #include "links.h"
 #include "proof.h"
 #include "quartz.h"
@@ -140,6 +141,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
             emit(&state, f->name, OPEN_VIEW, start, self->ref.slot, 0, receiver->type);
         else emit(&state, f->name, CONSTANT, start, 0, 0, 0);
         self->ref = reference(start, receiver->type);
+        if (borrowed_record(receiver->type)) borrow_parameter(&state, self, 0);
     }
     if (instance_method(f)) {
         state.receiver = lookup(&state, f->params[0].name, false);
