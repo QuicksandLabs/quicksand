@@ -288,8 +288,9 @@ print(big(2147483647))
              "assigning to a captured variable inside a lambda"),
             ("n = 1\nf = () {\n    n += 1\n    return n\n}\nprint(f())",
              "assigning to a captured variable inside a lambda"),
-            ("xs = [1, 2]\nf = () { return xs.len() }\nprint(f())", "capturing a list(int) variable in a lambda"),
-            ("s = \"hi\"\nf = () { return s }\nprint(f())", "capturing a str variable in a lambda"),
+            ("linear(fail=end) struct X { str name }\nend(X x) { _ = destruct x }\nx = X(\"a\")\n"
+             "f = () { return x.name }\nprint(f())\nend(x)", "capturing a X variable in a lambda"),
+            ("n = 1\np = &n\nf = () { return *p }\nprint(f())", "capturing a int * variable in a lambda"),
             ("k = 3\nf = (v) { return v + k }\nprint(f(1, 2))", "too many arguments to 'lambda'"),
             ("k = 3\nf = (v) { return v + k }\nprint(f(1, k = 2))", "unknown argument 'k'"),
             ("make() {\n    apply (alloc = arena) {\n        k = 2\n        return (v) { return v * k }\n    }\n}\n"
@@ -790,3 +791,133 @@ print(read("zz") ?? -1)
                     result = self.command("build", "--target=" + target, status=1)
                     self.assertIn(f"calling a fn(int) -> int panic value is unavailable on {arch}",
                                   result.stderr.decode())
+
+
+AGGREGATE_CAPTURES = """
+dataclass Item {
+    str name
+    int qty
+}
+
+union Shape { Circle(int r); Square(int s) }
+
+make_lookup(list(int) allowed) {
+    return (v) { return v in allowed }
+}
+
+label(str prefix) {
+    tag = (str s) { return prefix + ":" + s }
+    return tag("x")
+}
+
+count(f, list(int) xs) {
+    n = 0
+    for x in xs {
+        if f(x) {
+            n += 1
+        }
+    }
+    return n
+}
+
+limits = [2, 4, 8]
+name = "box"
+item = Item("pen", 3)
+stock = {"pen": 3, "ink": 0}
+seen = {"a"}
+pair = (5, "five")
+shape = Square(4)
+grid = [[1, 2], [3]]
+has = make_lookup(limits)
+describe = (int i) { return name + " " + item.name + " " + str(limits[i] + item.qty) }
+lookup = (str k) { return stock.get(k) ?? -1 }
+size = () { return match shape { Circle(r) => r Square(s) => s * s } }
+print(has(4), has(5), count(has, [1, 2, 3, 4]), label("p"))
+print(describe(1), lookup("pen"), lookup("cap"), "a" in seen, (() { return "a" in seen })())
+print(pair.1, (() { return pair.1 + "!" })(), size(), (() { return grid[1][0] + grid[0].len() })())
+list(fn(int) -> bool panic) checks = [has, (v) { return v > limits[1] }]
+print(checks[1](9), count(checks[0], [8, 9]))
+"""
+
+
+class AggregateCaptures(CompilerCase):
+    def test_strings_lists_tables_and_records_are_captured(self):
+        self.output(AGGREGATE_CAPTURES, "true false 2 p:x\nbox pen 7 3 -1 true true\nfive five! 16 5\ntrue 1\n")
+        lowered = self.command("lower").stdout.decode()
+        self.assertIn("lambda(int v, list(int) allowed)", lowered)
+        self.assertIn("lambda(str s, str prefix)", lowered)
+        self.assertIn("lambda(str k, dict(str, int) stock)", lowered)
+
+    def test_captures_keep_their_value_and_release_storage(self):
+        self.source("""
+long total = 0
+for i in 0..200000 {
+    xs = [i, i + 1, i + 2]
+    s = "n" + str(i)
+    d = {"k": i}
+    f = (int k) { return xs[k] + s.len() + (d.get("k") ?? 0) }
+    total += f(1)
+}
+print(total)
+make() {
+    ys = [4, 5]
+    return (int i) { return ys[i] }
+}
+h = make()
+print(h(1))
+""")
+        self.command("build")
+        result = subprocess.run([self.work / "main"], capture_output=True, timeout=10)
+        expected = sum(i + 1 + len("n" + str(i)) + i for i in range(200001))
+        self.assertEqual(result.stdout, f"{expected}\n5\n".encode())
+
+    def test_rejections(self):
+        for source, message in [
+            ("xs = [1, 2]\nf = () {\n    xs.append(3)\n    return xs.len()\n}\nprint(f())",
+             "assigning to a captured variable inside a lambda"),
+            ("xs = [1, 2]\nf = () {\n    xs[0] = 5\n    return xs[0]\n}\nprint(f())",
+             "assigning to a captured variable inside a lambda"),
+            ("s = \"ab\"\nf = () {\n    s += \"c\"\n    return s\n}\nprint(f())",
+             "assigning to a captured variable inside a lambda"),
+            ("d = {\"a\": 1}\nh = () { d[\"c\"] = 3 }\nh()", "assigning to a captured variable inside a lambda"),
+            ("dataclass P {\n    int x\n}\np = P(1)\nf = () {\n    p.x = 3\n    return p.x\n}\nprint(f())",
+             "assigning to a captured variable inside a lambda"),
+            ("xs = [1, 2]\nf = () { return xs.len() }\nxs.append(3)\nprint(f())", "changing 'xs' after a lambda captured it"),
+            ("d = {\"a\": 1}\nh = () { return d.len() }\nd.clear()\nprint(h())", "changing 'd' after a lambda captured it"),
+            ("dataclass P {\n    int x\n}\np = P(1)\nf = () { return p.x }\np.x = 4\nprint(f())",
+             "changing 'p' after a lambda captured it"),
+            ("make(list(int) xs) { return () { return xs.len() } }\nouter() {\n    apply (alloc = arena) {\n"
+             "        ys = [7, 2, 3]\n        return make(ys)\n    }\n}\nprint(outer()())",
+             "a function value cannot leave the apply block that created it"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
+
+    def test_builds_are_deterministic(self):
+        self.source(AGGREGATE_CAPTURES)
+        images = []
+        for options in (["--no-cache", "-j1"], ["-j4"], []):
+            self.command("build", *options)
+            images.append((self.work / "main").read_bytes())
+        self.assertEqual(images[0], images[1])
+        self.assertEqual(images[0], images[2])
+        self.path.write_text(AGGREGATE_CAPTURES.replace('name = "box"', 'name = "crate"'))
+        self.command("build")
+        cached = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache")
+        self.assertEqual(cached, (self.work / "main").read_bytes())
+        self.assertIn(b"crate pen 7", self.command("run").stdout)
+
+    def test_cross_targets(self):
+        self.source("name = \"ab\"\nf = () { return name.len() }\nprint(f())\n")
+        for target in ("armv8.2-a", "rv64gc"):
+            with self.subTest(target=target):
+                self.command("build", "--target=" + target)
+                qemu = emulator("aarch64" if target.startswith("arm") else "riscv64")
+                if qemu:
+                    result = subprocess.run([qemu, self.work / "main"], cwd=self.work, capture_output=True, timeout=10)
+                    self.assertEqual(result.stdout, b"2\n")
+                self.source("xs = [1]\nf = () { return xs.len() }\nprint(f())\n")
+                result = self.command("build", "--target=" + target, status=1)
+                self.assertIn("this argument type is unavailable", result.stderr.decode())
+                self.source("name = \"ab\"\nf = () { return name.len() }\nprint(f())\n")
