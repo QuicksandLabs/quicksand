@@ -328,3 +328,205 @@ print(big(2147483647))
                 result = self.command("build", "--target=" + target, status=1)
                 self.assertIn("this argument type is unavailable", result.stderr.decode())
                 self.source(local)
+
+
+FUNCTION_TYPES = """
+apply_twice(fn(int) -> int panic f, int x) {
+    return f(f(x))
+}
+
+combine(fn(int, int) -> int op, int a, int b) {
+    return op(a, b)
+}
+
+each(fn(int) -> void err visit, list(int) xs) {
+    for x in xs {
+        visit(x)
+    }
+}
+
+first_small(fn(int) -> int? pick) {
+    return pick(2) ?? -1
+}
+
+widen(fn(int) -> long f) {
+    return f(7)
+}
+
+generic T = fn(int) -> int panic
+both(T f, T g) {
+    return f(1) + g(2)
+}
+
+twice(v) {
+    return v * 2
+}
+
+generic N
+N same(N v) {
+    return v
+}
+
+run(fn(int) -> int panic f = (v) { return v * 2 }) {
+    return f(21)
+}
+
+dataclass Counter {
+    int n
+
+    bump(fn(int) -> int panic step) {
+        return step(n)
+    }
+}
+
+k = 7
+print(apply_twice((v) { return v + 1 }, 5), apply_twice(twice, 5), apply_twice((v) { return v + k }, 5))
+print(combine((x, y) { return x * y }, 6, 7), widen((long v) { return v * 3 }), first_small((v) { return none if v > 1 else v }))
+each((v) { print(v) }, [1, 2])
+triple = (v) { return v * 3 }
+print(both(triple, triple), run(), run(same), Counter(4).bump((v) { return v * 10 }))
+print(combine((x, y, int scale = 10) { return x * scale + y }, 1, 2))
+"""
+
+
+class FunctionTypes(CompilerCase):
+    def test_declared_function_types_accept_fitting_callables(self):
+        self.output(FUNCTION_TYPES, "7 20 19\n42 21 -1\n1\n2\n9 42 21 40\n12\n")
+        lowered = self.command("lower").stdout.decode()
+        self.assertIn("apply_twice(lambda 51:19 f, int x)", lowered)
+        self.assertIn("apply_twice(fn twice f, int x)", lowered)
+        self.assertIn("both(lambda 54:10 f, lambda 54:10 g)", lowered)
+        self.assertIn("int64 lambda(int64 v)", lowered)
+
+    def test_calls_through_the_parameter_use_the_declared_types(self):
+        self.output("""
+run(fn(long) -> long f) {
+    return f(1)
+}
+narrow(fn(double) -> double f) {
+    return f(2)
+}
+print(run((v) { return v }), narrow((v) { return v / 4 }))
+""", "1 0.5\n")
+        lowered = self.command("lower").stdout.decode()
+        self.assertIn("int64 lambda(int64 v)", lowered)
+        self.assertIn("double lambda(double v)", lowered)
+        self.assertNotIn("lambda(int v)", lowered)
+
+    def test_failure_alternatives_follow_the_declared_result(self):
+        self.output("""
+check(fn(int) -> int err f, int x) {
+    return f(x)
+}
+positive = (v) {
+    if v < 0 { err("negative") }
+    return v
+}
+match check(positive, -1) {
+    ok(v) => print(v)
+    err(_) => print("failed")
+}
+print(check(positive, 2))
+""", "failed\n2\n")
+        self.reject("""
+run(fn(int) -> int f, int x) {
+    return f(x)
+}
+print(run((v) { return v * v }, 2147483647))
+""", "the lambda at 5:11 can propagate an outcome that fn(int) -> int does not declare, add 'panic' to its result")
+        self.output("""
+run(fn(int) -> int panic f, int x) {
+    return f(x)
+}
+match run((v) { return v * v }, 2147483647) {
+    ok(v) => print(v)
+    panic(_) => print("overflow")
+}
+""", "overflow\n")
+
+    def test_a_bound_is_checked_even_when_the_parameter_is_unused(self):
+        self.reject("""
+keep(fn(int) -> double f) {
+    return 1
+}
+print(keep((v) { return v * 2 }))
+""", "the lambda at 5:12 returns int but fn(int) -> double requires double")
+
+    def test_rejections(self):
+        for source, message in [
+            ("run(fn(int) -> int f) { return f(1) }\nprint(run(5))", "fn(int) -> int requires a function value, got int"),
+            ("run(fn(int) -> int f) { return f(1) }\nprint(run((v) { return v * 1.5 }))",
+             "the lambda at 2:11 returns double but fn(int) -> int requires int"),
+            ("run(fn(int) -> int f) { return f(1) }\nprint(run((a, b) { return a + b }))",
+             "the lambda at 2:11 needs an argument for 'b' that fn(int) -> int does not pass"),
+            ("run(fn(int) -> int f) { return f(1) }\nprint(run(() { return 1 }))",
+             "the lambda at 2:11 takes 0 arguments but fn(int) -> int passes 1"),
+            ("run(fn(int) -> int f) { return f(1) }\nprint(run((str s) { return 1 }))",
+             "parameter 's' of the lambda at 2:11 takes str, but fn(int) -> int passes int"),
+            ("run(fn(int) -> int f) { return f(1) }\nprint(run((v, step = 1) { return v + step }))",
+             "an untyped default for 'step' beyond the arguments of fn(int) -> int"),
+            ("run(fn(int) -> int f) { return f(1, 2) }\nprint(run((v) { return v }))",
+             "a call through fn(int) -> int takes 1 argument, got 2"),
+            ("run(fn(int) -> int f) { return f(v = 1) }\nprint(run((v) { return v }))",
+             "a call through fn(int) -> int takes positional arguments"),
+            ("run(fn(int) -> int f) { return f(1.5) }\nprint(run((v) { return v }))",
+             "cannot convert double to int implicitly"),
+            ("run(fn(str) -> str f) { return f(\"a\") }\nprint(run((s) { return s * 2 }))",
+             "add 'err' to its result"),
+            ("g = (fn(int) -> int f) { return f(1) }\nprint(1)", "a function type on a lambda parameter"),
+            ("fn(int) -> int h = (v) { return v }\nprint(h(1))", "a function type outside a parameter declaration"),
+            ("dataclass Box {\n    fn(int) -> int f\n}\nprint(1)", "a function type outside a parameter declaration"),
+            ("fn(int) -> int make() { return (v) { return v } }\nprint(make()(1))",
+             "a function type outside a parameter declaration"),
+            ("run(list(fn(int) -> int) fs) { return 1 }\nprint(1)", "a function type outside a parameter declaration"),
+            ("run(fn(fn(int) -> int) -> int f) { return 1 }\nprint(1)", "a function type inside a function type"),
+            ("run(fn(int) -> fn(int) -> int f) { return 1 }\nprint(1)", "a function type inside a function type"),
+            ("run(fn(int *) -> int f) { return 1 }\nprint(1)", "a pointer parameter in a function type"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
+
+    def test_formatting_writes_the_arrow_with_spaces(self):
+        self.source("run(fn(int,int)->int panic f) {\n    return f(1, 2)\n}\nprint(run((a, b) { return a + b }))\n")
+        self.command("fmt", "main.q")
+        formatted = self.path.read_text()
+        self.assertIn("run(fn(int, int) -> int panic f) {", formatted)
+        self.command("fmt", "--check", "main.q")
+        self.assertEqual(self.command("run").stdout, b"3\n")
+
+    def test_builds_are_deterministic_and_cached_builds_recheck_the_bound(self):
+        self.source(FUNCTION_TYPES)
+        images = []
+        for options in (["--no-cache", "-j1"], ["-j4"], []):
+            self.command("build", *options)
+            images.append((self.work / "main").read_bytes())
+        self.assertEqual(images[0], images[1])
+        self.assertEqual(images[0], images[2])
+        changed = FUNCTION_TYPES.replace("widen(fn(int) -> long f)", "widen(fn(int) -> int f)")
+        self.path.write_text(changed)
+        result = self.command("build", status=1)
+        self.assertIn("returns int64 but fn(int) -> int requires int", result.stderr.decode())
+        self.path.write_text(FUNCTION_TYPES.replace("v + k", "v + k + 1"))
+        self.command("build")
+        cached = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache")
+        self.assertEqual(cached, (self.work / "main").read_bytes())
+        self.assertEqual(self.command("run").stdout, b"7 20 21\n42 21 -1\n1\n2\n9 42 21 40\n12\n")
+
+    def test_cross_targets(self):
+        self.source("""
+apply_twice(fn(int) -> int panic f, int x) {
+    return f(f(x))
+}
+triple(int v) { return v * 3 }
+print(apply_twice(triple, 5), apply_twice((v) { return v + 1 }, 5))
+""")
+        for target in ("armv8.2-a", "rv64gc"):
+            with self.subTest(target=target):
+                self.command("build", "--target=" + target)
+                qemu = emulator("aarch64" if target.startswith("arm") else "riscv64")
+                if not qemu:
+                    continue
+                result = subprocess.run([qemu, self.work / "main"], cwd=self.work, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, b"45 7\n")

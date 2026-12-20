@@ -99,6 +99,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
                                 shared || view_list(instance->args[i]));
         var->parameter = true;
         var->capture = f->params[i].captured;
+        var->bound = callable_bound(f, i);
         if (pointer_type(var->ref.type) || borrowed_record(var->ref.type)) pointer_parameter(&state, var, i);
         if (f->params[i].atomic) {
             var->atomic = f->params[i].atomic;

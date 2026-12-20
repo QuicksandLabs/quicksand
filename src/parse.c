@@ -43,6 +43,8 @@ static Type parse_view(Parser *p);
 static bool begins_view_list(Parser *p);
 static Type parse_view_list(Parser *p);
 static TypeRule *parameter_rule(Parser *p);
+static Token *after_parentheses(Token *open, Token *end);
+static void result_type(Parser *p, Function *f);
 static unsigned resource_size(Parser *p, Token *kind, bool bytes);
 
 static Node *node(Kind kind, Token *token) {
@@ -187,7 +189,14 @@ static int table_kind(Token *t) {
     return 0;
 }
 
+static bool function_type_ahead(Parser *p, Token *t) {
+    if (!is(t, "fn") || t >= p->end || !is(t + 1, "(") || find_record(p->module, t)) return false;
+    Token *after = after_parentheses(t + 1, p->end);
+    return after && after < p->end && is(after, "->");
+}
+
 static bool type_word(Parser *p, Token *t) {
+    if (function_type_ahead(p, t)) return true;
     if (is(t, "pool") && t < p->end && is(t + 1, "(") && t + 1 < p->end)
         return (t + 2)->kind == NAME && find_record(p->module, t + 2);
     if (one_of(t, "const restrict") && t < p->end && (t + 1)->kind == NAME) {
@@ -261,6 +270,7 @@ static bool type_application(Parser *p) {
 }
 
 static bool begins_binding_type(Parser *p) {
+    if (function_type_ahead(p, p->at)) return true;
     if (!begins_type(p)) return false;
     if (table_kind(p->at) || one_of(p->at, "( list mutable growable pool") || !one_of(ahead(p, 1), "( .")) return true;
     Token *after = after_application(p);
@@ -271,6 +281,7 @@ static bool begins_binding_type(Parser *p) {
 
 static Type base_type(Parser *p) {
     Token *t = p->at;
+    if (function_type_ahead(p, t)) unsupported(t, "a function type outside a parameter declaration");
     if (is(t, "pool") && is(ahead(p, 1), "(")) {
         p->at += 2;
         Token *node_type = name(p, false);
@@ -2030,7 +2041,10 @@ static void parameters(Parser *p, Function *f) {
         if (f->keywords) error(p->at, "keyword rest must be the last parameter");
         Param param = {0};
         param.copy = take(p, "copy");
+        Token *declared = p->at;
         TypePattern pattern = {.rule = parameter_rule(p)};
+        if (pattern.rule && pattern.rule->kind == CALLABLE && f->owner)
+            unsupported(declared, "a function type on a lambda parameter");
         if (pattern.rule) {
             if (!f->scheme) f->scheme = allocate(sizeof(Scheme));
         } else if (is(p->at, "atomic")) {
@@ -2350,7 +2364,66 @@ static TypeRule *inline_rule(Parser *p, bool group) {
     return rule;
 }
 
+static TypeRule *callable_rule(Parser *p) {
+    Token *start = p->at;
+    TypeRule *rule = allocate(sizeof(TypeRule));
+    rule->module = p->module;
+    rule->kind = CALLABLE;
+    Function *owner = p->function;
+    Function *f = allocate(sizeof(Function));
+    f->module = p->module;
+    f->start = start;
+    f->name = start;
+    p->function = f;
+    p->at += 2;
+    enter(p);
+    ++p->group;
+    Param params[MAX_ARGS];
+    int count = 0;
+    while (!take(p, ")")) {
+        if (count == MAX_ARGS) error(p->at, "too many parameters");
+        Token *site = p->at;
+        if (function_type_ahead(p, site)) unsupported(site, "a function type inside a function type");
+        Type type = parse_type(p);
+        if (type == VOID) error(site, "parameter cannot have type void");
+        if (open_type(type)) unsupported(site, "a generic parameter in a function type");
+        if (pointer_type(type)) unsupported(site, "a pointer parameter in a function type");
+        params[count++] = (Param){.type = type, .name = site};
+        if (!take(p, ",")) {
+            expect(p, ")");
+            break;
+        }
+    }
+    --p->group;
+    --p->depth;
+    expect(p, "->");
+    if (function_type_ahead(p, p->at)) unsupported(p->at, "a function type inside a function type");
+    result_type(p, f);
+    if (open_type(f->result)) unsupported(start, "a generic result in a function type");
+    if (pointer_type(f->result)) unsupported(start, "a pointer result in a function type");
+    if (count) {
+        f->params = allocate((size_t)count * sizeof(Param));
+        memcpy(f->params, params, (size_t)count * sizeof(Param));
+    }
+    f->count = count;
+    f->end = p->at;
+    p->function = owner;
+    rule->name = allocate(sizeof(Token));
+    *rule->name = *start;
+    size_t length = p->at[-1].end - start->start;
+    rule->name->text = length < 160 ? slice(start->source->bytes + start->start, length) : "function type";
+    rule->name->length = (uint32_t)strlen(rule->name->text);
+    f->name = rule->name;
+    rule->members = allocate(sizeof(TypeMember));
+    rule->members->signature = f;
+    rule->members->method = true;
+    rule->count = 1;
+    rule->end = p->at;
+    return rule;
+}
+
 static TypeRule *parameter_rule(Parser *p) {
+    if (function_type_ahead(p, p->at)) return callable_rule(p);
     if (is(p->at, "{")) return inline_rule(p, false);
     if (type_list_group(p)) return inline_rule(p, true);
     if (!p->module->type_rules || formal_type(p, p->at)) return NULL;
@@ -2374,8 +2447,8 @@ static void generic_header(Parser *p, Function *f, bool model) {
             if (is(identifier, formals[j].name->text)) error(identifier, "duplicate generic parameter");
         TypeRule *bound = NULL;
         if (take(p, "=")) {
-            bound = use_type_rule(p->module, p->at);
-            if (bound) ++p->at;
+            if (function_type_ahead(p, p->at)) bound = callable_rule(p);
+            else if ((bound = use_type_rule(p->module, p->at))) ++p->at;
             else bound = inline_rule(p, type_list_group(p));
         }
         formals[count++] = (Formal){.name = identifier, .bound = bound, .anchor = -1};

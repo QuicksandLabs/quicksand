@@ -85,6 +85,16 @@ static bool after_label(Token *first, Token *t) {
     return t - first == 2 || t[-2].newline || is(t - 3, "{") || is(t - 3, ";");
 }
 
+static bool function_arrow(Token *first, Token *arrow) {
+    if (arrow - first < 3 || !is(arrow, "->") || !is(arrow - 1, ")")) return false;
+    unsigned depth = 0;
+    for (Token *t = arrow - 1; t > first && arrow - t <= MAX_ARGS * 64; --t) {
+        if (is(t, ")")) ++depth;
+        if (is(t, "(") && !--depth) return is(t - 1, "fn");
+    }
+    return false;
+}
+
 static Buffer format_range(Source *source, Token *first, Token *end, unsigned start, unsigned limit) {
     Buffer out = {0};
     unsigned level = 0;
@@ -98,7 +108,8 @@ static Buffer format_range(Source *source, Token *first, Token *end, unsigned st
             bool empty = is(previous, "{") && is(t, "}");
             bool line = t->newline || (!empty && (is(previous, "{") || is(t, "}")));
             if (line) whitespace(&out, source->bytes, from, t->start, level, true);
-            else if (space(previous, t, unary) || after_label(first, t)) append(&out, " ", 1);
+            else if (space(previous, t, unary) || after_label(first, t) || function_arrow(first, t) ||
+                     function_arrow(first, previous)) append(&out, " ", 1);
         }
         append(&out, source->bytes + t->start, t->end - t->start);
         if (is(t, "{")) ++level;
