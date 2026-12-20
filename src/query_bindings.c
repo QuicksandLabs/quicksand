@@ -256,13 +256,13 @@ static void scopes(QNames *names, QFile *file, Node *node, unsigned outer, unsig
         case QUANTIFIER:
             expose(names, n->name, "quantifier", expression_range(file, n->a));
             break;
-        case COMPREHENSION: {
+        case COMPREHENSION: case GENERATOR: {
             Interval body = expression_range(file, n->a), condition = expression_range(file, n->c);
             expose(names, n->name, "iterator", body);
             expose(names, n->name, "iterator", condition);
-            if (n->d) {
-                expose(names, n->d->token, "iterator", body);
-                expose(names, n->d->token, "iterator", condition);
+            for (Node *part = n->d; part; part = part->next) {
+                expose(names, part->token, "iterator", body);
+                expose(names, part->token, "iterator", condition);
             }
             break;
         }

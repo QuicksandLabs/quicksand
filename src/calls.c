@@ -930,7 +930,11 @@ Ref call(Check *s, Node *n, Type expected) {
     if (is(name, "join")) return thread_call(s, n, name);
     if (math_member(name)) return native_call(s, n, expected);
     if (is(name, "sum")) {
-        if (!n->b || n->b->name || n->b->mode) error(name, "sum requires a list");
+        if (!n->b || n->b->name || n->b->mode) error(name, "sum requires a list or a generator");
+        if (n->b->a->kind == GENERATOR) {
+            if (n->b->next) error(n->b->next->token, "sum over a generator does not accept reduction options");
+            return each(s, n->b->a, UNKNOWN);
+        }
         if (n->b->a->kind == SPREAD) return reduction(s, name, single_argument(s, n, UNKNOWN), NULL);
         Ref list = value(s, n->b->a, UNKNOWN);
         return reduction(s, name, list, n->b->next);

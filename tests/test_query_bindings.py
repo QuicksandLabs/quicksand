@@ -108,6 +108,20 @@ class BindingQueries(CompilerCase):
         self.check_at(13, 7, "xs ys")
         self.assertEqual(self.rows("select source(scope) from bindings where name='v'"), [["v+1"], ["v > 2"]])
 
+    def test_generator_bindings_are_local_to_element_and_filter(self):
+        self.source("""pairs = [(1, 2, 3)]
+total = sum(x+y+z for x, y, z in pairs if z > x)
+print(total)
+""")
+        self.check_at(2, 13, "pairs x y z")
+        self.check_at(2, 34, "pairs")
+        self.check_at(2, 43, "pairs x y z")
+        self.check_at(3, 7, "pairs total")
+        sql = "select name,source(scope) from bindings where name in ('x', 'y', 'z') order by name,2"
+        expected = [[name, scope] for name in ("x", "y", "z") for scope in ("x+y+z", "z > x")]
+        for flags in ((), ("--no-update",), ("--no-cache",)):
+            self.assertEqual(self.rows(sql, flags=flags), expected)
+
     def test_shadowed_register_and_restored_outer_binding(self):
         self.source("""ebx int x = 1
 release x

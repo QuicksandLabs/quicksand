@@ -462,6 +462,32 @@ static Node *transaction_body(Parser *p, Token *name_token) {
     return &body->node;
 }
 
+static Node *iteration_names(Parser *p) {
+    Node *head = NULL, **tail = &head;
+    unsigned count = 1;
+    while (take(p, ",")) {
+        if (count++ == MAX_ARGS) error(p->at, "too many loop variables");
+        *tail = node(IDENT, name(p, true));
+        tail = &(*tail)->next;
+    }
+    return head;
+}
+
+static void comprehension_tail(Parser *p, Node *n) {
+    n->name = name(p, true);
+    n->d = iteration_names(p);
+    expect(p, "in");
+    n->b = expression(p, 2);
+    if (take(p, "if")) n->c = expression(p, 1);
+}
+
+static Node *generator(Parser *p, Token *site, Node *value) {
+    Node *n = node(GENERATOR, site);
+    n->a = value;
+    comprehension_tail(p, n);
+    return n;
+}
+
 static Node *argument_list(Parser *p, bool reduction, bool braces) {
     const char *close = braces ? "}" : ")";
     expect(p, braces ? "{" : "(");
@@ -491,6 +517,12 @@ static Node *argument_list(Parser *p, bool reduction, bool braces) {
             arg->a = transaction_body(p, arg->name);
         else {
             arg->a = expression(p, 1);
+            if (reduction && count == 1 && !arg->name && take(p, "for")) {
+                arg->a = generator(p, p->at - 1, arg->a);
+                expect(p, close);
+                *tail = arg;
+                break;
+            }
             if (arg->name && is(arg->name, "stack") && arg->a->kind == LITERAL)
                 arg->mode = take(p, "KiB") ? 1024 : take(p, "MiB") ? 1048576 : 0;
         }
@@ -509,17 +541,6 @@ static Node *arguments(Parser *p, bool reduction) {
     return argument_list(p, reduction, false);
 }
 
-static Node *iteration_names(Parser *p) {
-    Node *head = NULL, **tail = &head;
-    unsigned count = 1;
-    while (take(p, ",")) {
-        if (count++ == MAX_ARGS) error(p->at, "too many loop variables");
-        *tail = node(IDENT, name(p, true));
-        tail = &(*tail)->next;
-    }
-    return head;
-}
-
 static Node *table(Parser *p, Token *t) {
     Node *n = node(TABLE_LITERAL, t);
     n->mode = BUILD_DICT;
@@ -535,11 +556,7 @@ static Node *table(Parser *p, Token *t) {
         *tail = entry;
         if (tail == &n->a && take(p, "for")) {
             n->kind = COMPREHENSION;
-            n->name = name(p, true);
-            n->d = iteration_names(p);
-            expect(p, "in");
-            n->b = expression(p, 2);
-            if (take(p, "if")) n->c = expression(p, 1);
+            comprehension_tail(p, n);
             expect(p, "}");
             break;
         }
@@ -572,11 +589,7 @@ static Node *array(Parser *p, Token *t) {
         *tail = expression(p, 1);
         if (tail == &n->a && take(p, "for")) {
             n->kind = COMPREHENSION;
-            n->name = name(p, true);
-            n->d = iteration_names(p);
-            expect(p, "in");
-            n->b = expression(p, 2);
-            if (take(p, "if")) n->c = expression(p, 1);
+            comprehension_tail(p, n);
             expect(p, "]");
             break;
         }
@@ -978,7 +991,8 @@ static Node *primary(Parser *p) {
         }
         ++p->group;
         Node *n = expression(p, 1);
-        if (is(p->at, ",")) n = tuple(p, n, true);
+        if (take(p, "for")) n = generator(p, p->at - 1, n);
+        else if (is(p->at, ",")) n = tuple(p, n, true);
         expect(p, ")");
         --p->group;
         return n;

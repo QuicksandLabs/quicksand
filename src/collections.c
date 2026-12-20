@@ -310,10 +310,11 @@ Ref each(Check *s, Node *n, Type expected) {
     Token *t = n->token;
     bool range = n->b->kind == RANGE;
     bool collect = n->kind == COMPREHENSION;
+    bool sum = n->kind == GENERATOR;
     bool quantify = n->kind == QUANTIFIER;
     bool universal = is(t, "every");
     bool table = false;
-    Node *second = collect ? n->d : n->kind == EACH ? n->a : NULL;
+    Node *second = collect || sum ? n->d : n->kind == EACH ? n->a : NULL;
     Node *receiver = n->b;
     if (receiver->kind == METHOD && !receiver->b &&
         (is(receiver->name, "items") || is(receiver->name, "keys") || is(receiver->name, "values")) &&
@@ -369,8 +370,8 @@ Ref each(Check *s, Node *n, Type expected) {
         result.slot = slots(s, t, 1);
         make = emit(s, t, n->mode == BUILD_LIST ? NEW_LIST : TABLE_CLEAR, result.slot, 0, 0, 0);
     }
-    if (quantify) {
-        result = constant(s, t, BOOL, universal);
+    if (quantify || sum) {
+        result = constant(s, t, quantify ? BOOL : UNKNOWN, quantify && universal);
         result.known = false;
     }
     bounded |= base.shape != 0;
@@ -428,9 +429,16 @@ Ref each(Check *s, Node *n, Type expected) {
         result.type |= (test.type | item) & TAINT;
         emit(s, t, COPY, result.slot, test.slot, 0, BOOL);
         jump(s, t, universal ? IF_FALSE : IF_TRUE, result.slot, loop.end);
-    } else if (collect) {
-        if (n->c) branch_condition(s, t, IF_FALSE, n->c, loop.step, 0);
-        if (n->mode == BUILD_LIST) {
+    } else if (collect || sum) {
+        Type filter = n->c ? branch_condition(s, t, IF_FALSE, n->c, loop.step, 0).type : UNKNOWN;
+        if (sum) {
+            Ref yielded = value(s, n->a, UNKNOWN);
+            if (!integer(yielded.type) && !floating(yielded.type))
+                error(n->a->token, "sum over a generator requires numeric values");
+            result.type = yielded.type | ((item | filter) & TAINT);
+            Ref added = math_op(s, t, ADD, result, yielded);
+            emit(s, t, COPY, result.slot, added.slot, 0, result.type);
+        } else if (n->mode == BUILD_LIST) {
             Ref v = row_record(expected) ? row_value(s, n->a, element(expected)) :
                     value(s, n->a, expected & LIST ? element(expected) : UNKNOWN);
             result.type = list_type(t, v.type) | (item & TAINT);

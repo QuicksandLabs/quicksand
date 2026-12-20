@@ -486,6 +486,85 @@ print([x if x % 2 == 0 else 0 for x in 0..4])
         self.reject("a = [1]\nprint(a[-0])", "negative zero")
         self.reject("a = [1]\nprint(a[::0])", "step cannot be zero")
 
+    def test_sum_generator_streams_without_allocating(self):
+        source = """
+show(int value) { print(value); return value }
+input() { print("source"); return [0, 1, 2, 3] }
+squares(list(int) xs) heap(0, static) {
+    return sum(show(x * x) for x in xs if x > 0)
+}
+ints(int low, int high) heap(0, static) {
+    return sum((x for x in low..high if x >= 0))
+}
+print(squares(input()))
+print(ints(-5, 3), ints(2, 1), ints(-5, -1))
+pairs = [(1, 2), (3, 4), (5, 6)]
+print(sum(x + y for x, y in pairs if x < 5))
+print(sum(x for x in 1..3) + sum(x for x in 4..5))
+"""
+        expected = "source\n1\n4\n9\n14\n6 0 0\n10\n15\n"
+        self.output(source, expected)
+        self.command("fmt")
+        self.command("fmt", "--check")
+        self.assertEqual(self.command("run").stdout, expected.encode())
+        self.command("build", "--no-cache", "-j1")
+        cold = (self.work / "main").read_bytes()
+        self.command("build", "-j4")
+        self.assertEqual((self.work / "main").read_bytes(), cold)
+        self.source(source.replace("x < 5", "x <= 5"))
+        self.command("build", "-j4")
+        warm = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache", "-j1")
+        self.assertEqual((self.work / "main").read_bytes(), warm)
+        self.assertEqual(self.command("run").stdout, expected.replace("\n10\n", "\n21\n").encode())
+        self.source(source.replace("sum(x + y", 'sum("not numeric"'))
+        result = self.command("build", "-j4", status=1)
+        self.assertIn(b"requires numeric values", result.stderr)
+        self.assertEqual((self.work / "main").read_bytes(), warm)
+
+    def test_sum_generator_range_boundaries_and_outcomes(self):
+        self.output("""
+wrap_value(int x) { return (wrap int8) x }
+double_value(int x) { return (double) x }
+print(sum(wrap_value(127) for x in 1..2))
+print(sum(double_value(x) / 2.0 for x in 1..4))
+print(sum(double_value(x) / 2.0 for x in 1..0))
+uint64 low = 18446744073709551614
+uint64 high = 18446744073709551615
+print(sum(1 for x in low..high))
+print(sum(x for x in -9223372036854775808..-9223372036854775808))
+""", "-2\n5.0\n0.0\n2\n-9223372036854775808\n")
+        self.output("""
+item(int x) { print(x); return 100 }
+match sum((int8) item(x) for x in 1..3) {
+    ok(total) => print(total)
+    panic(e) => print(e)
+}
+""", "1\n2\nIntegerOverflow\n")
+        self.output("""
+item(int x) {
+    print(x)
+    if x == 2 { return err("stop") }
+    return x
+}
+match sum(item(x) for x in 1..3) {
+    ok(total) => print(total)
+    err(e) => print(e)
+    panic(e) => print(e)
+}
+""", "1\n2\nstop\n")
+
+    def test_unsupported_generator_uses_are_diagnosed(self):
+        for source, message in [
+            ("g = (x for x in 1..3)\nprint(g)", "a generator outside immediate consumption by sum"),
+            ("print(sum((x for x in 1..3), split(2)))", "does not accept reduction options"),
+            ("print(sum(x for x in 1..3 if x))", "condition requires bool"),
+            ("print(sum(missing for x in 1..3))", "undefined name 'missing'"),
+            ("tainted bool allowed = true\nint n = sum(1 for x in 1..3 if allowed)", "tainted input"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
+
     def test_random_slices(self):
         rng = random.Random(5463)
         for length in [0, 1, 2, 7, 17]:

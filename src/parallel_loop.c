@@ -133,7 +133,7 @@ static void scan(Captures *c, Node *list, bool reads, unsigned depth) {
         case RETURN: case BREAK: case BECOME:
             error(n->token, "cannot exit a parallel loop early");
         case ATOMIC_DECL: case SPAWN: case AWAIT: case THREAD_SCOPE: case APPLY: case TRANSACTION_BODY: case PARALLEL_LOOP:
-        case WHILE: case FOR: case EACH: case COMPREHENSION: case QUANTIFIER:
+        case WHILE: case FOR: case EACH: case COMPREHENSION: case QUANTIFIER: case GENERATOR:
             unsupported(n->token, "nested loop or scope in a parallel kernel");
         default: break;
         }
