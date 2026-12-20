@@ -421,6 +421,7 @@ static void assignment(Check *s, Node *n) {
         return;
     }
     if (!update && n->mode) error(name, "cannot redeclare '%s'", name->text);
+    if (s->program->has_views && rebind_view(s, n, var)) return;
     if (declared && (declared != var->ref.type || shape != var->ref.shape ||
                      (string(declared) && n->text_access != var->ref.access)))
         error(name, "reassignment changes the binding type");

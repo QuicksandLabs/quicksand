@@ -965,7 +965,8 @@ print(read("zz") ?? -1)
              "a function value of type fn(int) -> int panic borrows its captures, so call it or pass it as an argument"),
             (inc + "fn(int) -> int panic g = inc\nxs = [g]\nprint(xs.len())", "borrows its captures"),
             (inc + "fn(int) -> int panic g = inc\nprint(g)", "borrows its captures"),
-            (inc + "mut fn(int) -> int panic g = inc\nprint(g(1))", "rebinding a variable with a declared function type"),
+            (inc + "mut list(fn(int) -> int panic) gs = [inc]\nprint(gs[0](1))",
+             "changing a list with a declared function type"),
             (inc + "fn(int) -> int panic g = inc\ng = inc\nprint(g(1))", "cannot change immutable binding 'g'"),
             ("k = 1\nfn(int) -> int panic g = (v) { return v + k }\nk = 5\nprint(g(1))",
              "a function type for a lambda that changes a captured variable or captures a pointer"),
@@ -1256,3 +1257,77 @@ class CaptureWrites(CompilerCase):
                 if qemu:
                     result = subprocess.run([qemu, self.work / "main"], cwd=self.work, capture_output=True, timeout=10)
                     self.assertEqual(result.stdout, b"2\n")
+
+
+REBINDING = """
+inc(int v) {
+    return v + 1
+}
+
+double_it(int v) {
+    return v * 2
+}
+
+last_step(int n) {
+    mut fn(int) -> int panic f = inc
+    for i in 0..n {
+        if i % 2 == 1 {
+            f = double_it
+        } else {
+            f = inc
+        }
+    }
+    return f(10)
+}
+
+run(fn(int) -> int panic g) {
+    return g(3)
+}
+
+mut fn(int) -> int panic f = inc
+let before = run(f)
+f = double_it
+let middle = f(5)
+let k = 10
+f = (v) { return v + k }
+print(before, middle, f(5), run(f))
+print(last_step(0), last_step(1), last_step(2))
+f = double_it if f(1) > 5 else inc
+print(f(4))
+mut fn() -> int panic later = () { return -1 }
+for i in 0..3 {
+    if i == 1 {
+        later = () { return i * 100 }
+    }
+}
+print(later())
+"""
+
+
+class FunctionRebinding(CompilerCase):
+    def test_a_mut_binding_can_switch_function_values(self):
+        self.output(REBINDING, "4 10 15 13\n11 20 11\n8\n100\n")
+
+    def test_rejections(self):
+        inc = "inc(int v) { return v + 1 }\n"
+        for source, message in [
+            ("mut fn() -> int panic f = () { return -1 }\nfor i in 0..3 {\n    let g = () { return i }\n"
+             "    if i == 0 {\n        f = g\n    }\n}\nprint(f())",
+             "'g' is declared again in each pass of the loop, so 'f' cannot keep borrowing it after the pass"),
+            (inc + "mut fn(int) -> int panic f = inc\nf += 1", "a function value can only be replaced with '='"),
+            (inc + "fn(int) -> int panic f = inc\nf = inc", "cannot change immutable binding 'f'"),
+            (inc + "mut fn(int) -> int panic f = inc\nf = 3", "cannot borrow int as fn(int) -> int panic"),
+            (inc + "mut fn(int) -> int f = inc\nf = (v) { return v * 1.5 }",
+             "the lambda at 3:5 returns double but fn(int) -> int requires int"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
+
+    def test_builds_are_deterministic(self):
+        self.source(REBINDING)
+        images = []
+        for options in (["--no-cache", "-j1"], ["-j4"], []):
+            self.command("build", *options)
+            images.append((self.work / "main").read_bytes())
+        self.assertEqual(images[0], images[1])
+        self.assertEqual(images[0], images[2])

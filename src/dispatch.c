@@ -295,16 +295,48 @@ bool bind_view(Check *s, Node *n, Type declared) {
     Record *view = record(list_leaf(declared));
     if (!view || !view->view_of) return false;
     Token *name = n->a->token;
-    if (n->mode == 2 && callable_view_rule(list_leaf(declared)))
-        unsupported(name, "rebinding a variable with a declared function type");
-    if (n->mode == 2 || n->mode == 3) error(name, "a dynamic view is a read-only borrow");
+    bool rebind = n->mode == 2 && callable_view_rule(declared);
+    if (n->mode == 2 && !rebind && callable_view_rule(list_leaf(declared)))
+        unsupported(name, "changing a list with a declared function type");
+    if ((n->mode == 2 && !rebind) || n->mode == 3) error(name, "a dynamic view is a read-only borrow");
     Receivers *owners = NULL;
     int dst = slots(s, name, 1);
     Ref input = declared & LIST ? borrow_list(s, source, declared, &owners, true) :
                                 borrow_object(s, source, declared, &owners, dst, true);
-    Variable *v = declare(s, name, reference(dst, declared), true);
+    Variable *v = declare(s, name, reference(dst, declared), !rebind);
+    v->explicit_mut = rebind;
     if (dst != input.slot) emit(s, name, COPY, dst, input.slot, 0, declared);
     emit(s, name, WRITE_BINDING, dst, 0, 0, 0);
+    track_view(s, v, owners);
+    return true;
+}
+
+bool rebind_view(Check *s, Node *n, Variable *v) {
+    Type type = v->ref.type;
+    if (!callable_view_rule(type)) return false;
+    Token *name = n->a->token;
+    if (n->kind != ASSIGN || n->mode || n->type) error(name, "a function value can only be replaced with '='");
+    writable(s, v, name, false);
+    Receivers *roots[2] = {view_owners(s, v), NULL};
+    Ref input = borrow_object(s, n->b, type, roots + 1, v->ref.slot, true);
+    if (input.slot != v->ref.slot) emit(s, name, COPY, v->ref.slot, input.slot, 0, type);
+    emit(s, name, WRITE_BINDING, v->ref.slot, 0, 0, 0);
+    for (Loop *loop = s->loop; loop && roots[1]; loop = loop->outer) {
+        bool outside = false;
+        for (Variable *at = loop->scope; at && !outside; at = at->next) outside = at == v;
+        if (!outside) continue;
+        for (Variable *at = s->vars; at && at != loop->scope; at = at->next)
+            for (int j = 0; j < roots[1]->count; ++j)
+                if (at->ref.slot == roots[1]->items[j].slot)
+                    error(n->b->token, "'%s' is declared again in each pass of the loop, so '%s' cannot keep "
+                          "borrowing it after the pass", at->name->text, name->text);
+    }
+    Receivers *owners = merge_receivers(s, roots, 2);
+    for (Loan *loan = s->loans; loan; loan = loan->next)
+        if (loan->view == v) {
+            loan->owners = owners;
+            return true;
+        }
     track_view(s, v, owners);
     return true;
 }
