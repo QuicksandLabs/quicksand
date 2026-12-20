@@ -233,8 +233,74 @@ static void require_method(Check *s, TypeRule *rule, Function *signature, Type t
     }
 }
 
+static const char *callable_name(Function *f) {
+    if (f->owner) return format("the lambda at %u:%u", f->name->line, f->name->column);
+    return format("'%s'", f->name->text);
+}
+
+static void require_callable(Check *s, TypeRule *rule, Type type, Token *site) {
+    Record *r = record(type);
+    const char *bound = rule->name->text;
+    if (!r || !r->callable) error(site, "%s requires a function value, got %s", bound, type_string(type));
+    Function *f = r->callable, *signature = rule->members->signature;
+    const char *name = callable_name(f);
+    int visible = f->count - f->captures;
+    if (visible < signature->count)
+        error(site, "%s takes %d argument%s but %s passes %d", name, visible, visible == 1 ? "" : "s",
+              bound, signature->count);
+    Type args[MAX_ARGS];
+    Type *bindings = f->scheme && f->scheme->count ? allocate(f->scheme->count * sizeof(Type)) : NULL;
+    for (int j = 0; j < visible; ++j) {
+        Param param = f->params[j];
+        if (param.rest || param.atomic || param.shape)
+            unsupported(site, format("passing %s with a %s parameter through a function type", name,
+                                     param.rest ? "rest" : param.atomic ? "atomic" : "fixed-size"));
+        if (j >= signature->count) {
+            if (!param.value)
+                error(site, "%s needs an argument for '%s' that %s does not pass", name, param.name->text, bound);
+            if (!param.type)
+                unsupported(site, format("an untyped default for '%s' beyond the arguments of %s",
+                                         param.name->text, bound));
+            args[j] = param.type;
+            continue;
+        }
+        Type declared = signature->params[j].type;
+        if (param.type && param.type != declared && !implicit(declared, param.type))
+            error(site, "parameter '%s' of %s takes %s, but %s passes %s", param.name->text, name,
+                  type_string(param.type), bound, type_string(declared));
+        args[j] = param.type ? param.type : declared;
+        if (f->scheme) check_argument(s, f, j, args[j], bindings, site);
+    }
+    for (int j = 0; j < f->captures; ++j) args[visible + j] = r->fields[j].type;
+    Context *context = s->context;
+    s->context = r->callable_context;
+    Dispatch *table = NULL;
+    Instance *target = cpu_callee(s, f, args, &table, bindings, NULL);
+    s->context = context;
+    if (target->result && target->result != NEVER && target->result != signature->result)
+        error(site, "%s returns %s but %s requires %s", name, type_string(target->result), bound,
+              type_string(signature->result));
+    size_t count = table ? table->count : 1;
+    for (size_t j = 0; j < count; ++j)
+        check_interface_method(s->program, rule, site, signature, table ? table->targets[j] : target);
+}
+
+Function *callable_bound(Function *f, int index) {
+    Scheme *scheme = f->scheme;
+    if (!scheme || !scheme->parameters) return NULL;
+    TypePattern pattern = scheme->parameters[index];
+    TypeRule *rule = pattern.rule;
+    if (!rule && pattern.variable && !list_depth(pattern.variable))
+        rule = scheme->formals[variable_index(pattern.variable)].bound;
+    return rule && rule->kind == CALLABLE ? rule->members->signature : NULL;
+}
+
 void require_type(Check *s, TypeRule *rule, Type type, Token *site) {
     if (!rule) return;
+    if (rule->kind == CALLABLE) {
+        if (!verified(rule, (Match){type, s->profile, s->context})) require_callable(s, rule, type, site);
+        return;
+    }
     if (rule->kind == TYPE_LIST) {
         unsigned lo = 0, hi = rule->count;
         while (lo < hi) {
@@ -269,8 +335,42 @@ void check_implementations(Program *p) {
     }
 }
 
+static unsigned declared_outcomes(Function *f) {
+    unsigned declared = f->reason_mask;
+    if ((f->outcomes & ERROR) && !(declared & ERROR_MASK)) declared |= ERROR_MASK;
+    if ((f->outcomes & PANIC) && !(declared & PANIC_MASK)) declared |= PANIC_MASK;
+    return declared;
+}
+
+static void validate_callable(TypeCheck *check) {
+    Instance *i = check->method;
+    Function *signature = check->signature, *f = i->function;
+    const char *name = callable_name(f), *bound = check->rule->name->text;
+    if (i->result != signature->result)
+        error(check->site, "%s returns %s but %s requires %s", name, type_string(i->result), bound,
+              type_string(signature->result));
+    if (f->result_access < signature->result_access)
+        error(check->site, "%s weakens the result access required by %s", name, bound);
+    for (int j = 0; i->text_access && j < signature->count; ++j)
+        if (i->text_access[j] > signature->params[j].text_access)
+            error(check->site, "%s requires stronger access to '%s' than %s permits", name,
+                  f->params[j].name->text, bound);
+    unsigned missing = (f->outcomes | i->outcomes) & ~signature->outcomes;
+    if (missing)
+        error(check->site, "%s can propagate an outcome that %s does not declare, add '%s' to its result", name,
+              bound, missing & PANIC ? "panic" : missing & ERROR ? "err" : "?");
+    unsigned typed = (signature->reason_mask & ERROR_MASK ? ERROR_MASK : 0) |
+                     (signature->reason_mask & PANIC_MASK ? PANIC_MASK : 0);
+    if ((i->reason_mask | declared_outcomes(f)) & typed & ~signature->reason_mask)
+        error(check->site, "%s exceeds the failure types listed by %s", name, bound);
+}
+
 void validate_interfaces(Program *p) {
     for (TypeCheck *check = p->type_checks; check; check = check->next) {
+        if (check->rule->kind == CALLABLE) {
+            validate_callable(check);
+            continue;
+        }
         Instance *i = check->method;
         Function *sig = check->signature;
         const char *name = sig->name->text;
@@ -291,9 +391,7 @@ void validate_interfaces(Program *p) {
                           name, formal.name->text, rule);
             }
         }
-        unsigned declared = f->reason_mask;
-        if ((f->outcomes & ERROR) && !(declared & ERROR_MASK)) declared |= ERROR_MASK;
-        if ((f->outcomes & PANIC) && !(declared & PANIC_MASK)) declared |= PANIC_MASK;
+        unsigned declared = declared_outcomes(f);
         if (((f->outcomes | i->outcomes) & ~sig->outcomes) ||
             ((i->reason_mask | declared) & typed & ~sig->reason_mask))
             error(check->site, "method '%s' exceeds the failure alternatives of %s", name, rule);

@@ -59,6 +59,18 @@ static void retain_receivers(Check *s, BorrowedArgument *head, bool after) {
     }
 }
 
+static void bound_arguments(Node *n, Function *bound) {
+    int count = 0;
+    for (Node *arg = n->b; arg; arg = arg->next) {
+        if (arg->name || arg->a->kind == SPREAD)
+            error(arg->token, "a call through %s takes positional arguments", bound->name->text);
+        ++count;
+    }
+    if (count != bound->count)
+        error(n->token, "a call through %s takes %d argument%s, got %d", bound->name->text, bound->count,
+              bound->count == 1 ? "" : "s", count);
+}
+
 static bool direct_receiver(Check *s, Node *n, Function *f) {
     if (s->tuple_targets || f->contracts || f->member || f->rest || f->keywords || n->kind != METHOD)
         return false;
@@ -73,8 +85,11 @@ static bool direct_receiver(Check *s, Node *n, Function *f) {
 Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first, Node *thread) {
     Record *value = s->callee_value;
     Ref callee = s->callee_ref;
+    Function *bound = s->callee_bound;
     s->callee_value = NULL;
     s->callee_ref = (Ref){0};
+    s->callee_bound = NULL;
+    if (bound) bound_arguments(n, bound);
     Ref actual = receiver;
     Instruction *address = s->instance->last;
     Function *original = f;
@@ -168,7 +183,7 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
             continue;
         }
         if (provided) provided[index] = NULL;
-        Type expected = f->params[index].type;
+        Type expected = bound ? bound->params[index].type : f->params[index].type;
         Type variable = bindings ? f->scheme->parameters[index].variable : UNKNOWN;
         if (bindings && f->scheme->parameters[index].application && !arguments.value.type &&
             (arg->a->kind == CALL || arg->a->kind == ARRAY || arg->a->kind == TUPLE ||
@@ -202,6 +217,10 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
             v = view_argument(s, arg->a, f->params[index].type, &owners);
             borrow(&borrowed, owners, arg->a->token);
         } else v = parameter_value(s, arg->a, expected, f->params[index].shape);
+        if (bound) {
+            v = convert(s, arg->token, v, expected, false);
+            if (f->params[index].type) v = convert(s, arg->token, v, f->params[index].type, false);
+        }
         if (s->instance->scalar_locals && !f->params[index].copy) check_scalar_argument(s, arg->token, v, false);
         if (f->scheme) check_argument(s, f, index, v.type, bindings, arg->token);
         if (origins && !f->params[index].copy && large_value(v.type)) origins[index] = v.slot;
@@ -817,19 +836,21 @@ Function *named_function(Check *s, Token *name) {
     return f;
 }
 
-static Ref invoke_value(Check *s, Node *n, Ref callee) {
+static Ref invoke_value(Check *s, Node *n, Ref callee, Function *bound) {
     Record *r = callable_record(callee.type);
     if (!r) error(n->token, "cannot call a value of type %s", type_string(callee.type));
     s->callee_value = r;
     s->callee_ref = callee;
+    s->callee_bound = bound;
     return invoke(s, n, r->callable, (Ref){0});
 }
 
 Ref call(Check *s, Node *n, Type expected) {
     Token *name = n->a->token;
-    if (n->a->kind != IDENT) return invoke_value(s, n, value(s, n->a, UNKNOWN));
+    if (n->a->kind != IDENT) return invoke_value(s, n, value(s, n->a, UNKNOWN), NULL);
     Variable *local = lookup(s, name, false);
-    if (local && callable_record(local->ref.type)) return invoke_value(s, n, value(s, n->a, UNKNOWN));
+    if (local && callable_record(local->ref.type))
+        return invoke_value(s, n, value(s, n->a, UNKNOWN), local->bound);
     if (is(name, "old") && s->contract) return old_value(s, n);
     if (is(name, "disjoint")) return disjoint_pointers(s, n);
     if (is(name, "free") && !resolve(s->module, name)) return free_node(s, n);

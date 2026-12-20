@@ -47,6 +47,7 @@ typedef struct Variable {
     Type collection_type;
     struct Variable *next, *owner;
     struct ListPlace *path;
+    Function *bound;
 } Variable;
 
 typedef enum { LIST_ITERATE, LIST_ASSIGN, LIST_RESIZE } ListUse;
@@ -114,6 +115,7 @@ struct Check {
     Instance *instance, *usage;
     Context *context;
     Record *callee_value;
+    Function *callee_bound;
     Ref callee_ref;
     unsigned write_clock;
     struct ContextPath *path;

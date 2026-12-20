@@ -9,7 +9,7 @@ enum { TABLE_KEY_VARIABLE = 1 << 3, TABLE_ITEM_VARIABLE = 1 << 4 };
 #define SIZE_ARGUMENT UINT32_C(0x80000000)
 
 typedef enum {
-    TYPE_LIST, STRUCTURAL, EXPLICIT_INTERFACE, SEALED_INTERFACE
+    TYPE_LIST, STRUCTURAL, EXPLICIT_INTERFACE, SEALED_INTERFACE, CALLABLE
 } RuleKind;
 
 typedef struct TypeMember {
@@ -137,6 +137,7 @@ void check_implementations(Program *p);
 void check_implementation(Program *p, Record *r);
 void validate_interfaces(Program *p);
 void require_type(Check *s, TypeRule *rule, Type type, Token *site);
+Function *callable_bound(Function *f, int index);
 void check_interface_method(Program *p, TypeRule *rule, Token *site, Function *signature, Instance *method);
 Type interface_view(TypeRule *rule);
 Function *interface_method(Record *base, Token *name);
