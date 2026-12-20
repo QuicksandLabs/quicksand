@@ -847,7 +847,7 @@ static Record *capture_record(Check *s, Function *f, const Ref *values) {
             Type type = values[j].type;
             r->fields[j] = (Field){.name = f->params[f->count - f->captures + j].name, .type = type};
             Record *inner = record(list_leaf(type));
-            r->view_capture |= callable_view_rule(type) != NULL || (inner && inner->view_capture);
+            r->view_capture |= callable_view_rule(list_leaf(type)) != NULL || (inner && inner->view_capture);
         }
         r->count = f->captures;
     }
@@ -874,7 +874,7 @@ Ref function_value(Check *s, Token *site, Function *f) {
             *address = (Node){.kind = ADDRESS_OF, .token = name, .a = read, .name = name};
             read = address;
         }
-        if (callable_view_rule(v->ref.type) && !param->reference) {
+        if (callable_view_rule(list_leaf(v->ref.type)) && !param->reference) {
             lookup(s, name, true);
             values[j] = v->ref;
         } else values[j] = value(s, read, UNKNOWN);
