@@ -777,8 +777,6 @@ print(keep((v) { return v * 2 }))
              "returning a function value that captures variables"),
             ("run((int, fn(int) -> int) pair) { return 1 }\nprint(1)",
              "a function type outside a parameter, result, local binding or list element"),
-            ("run(fn(fn(int) -> int) -> int f) { return 1 }\nprint(1)", "a function type inside a function type"),
-            ("run(fn(int) -> fn(int) -> int f) { return 1 }\nprint(1)", "a function type inside a function type"),
             ("run(fn(int *) -> int f) { return 1 }\nprint(1)", "a pointer parameter in a function type"),
         ]:
             with self.subTest(source=source):
@@ -1490,6 +1488,84 @@ class WritingFunctionValues(CompilerCase):
 
     def test_builds_are_deterministic(self):
         self.source(WRITING_VALUES)
+        images = []
+        for options in (["--no-cache", "-j1"], ["-j4"], []):
+            self.command("build", *options)
+            images.append((self.work / "main").read_bytes())
+        self.assertEqual(images[0], images[1])
+        self.assertEqual(images[0], images[2])
+
+
+NESTED_TYPES = """
+inc(int v) {
+    return v + 1
+}
+
+dbl(int v) {
+    return v * 2
+}
+
+apply_twice(fn(int) -> int panic g, int x) {
+    return g(g(x))
+}
+
+run(fn(fn(int) -> int panic, int) -> int panic h, int x) {
+    return h(inc, x) + h(dbl, x)
+}
+
+fn(int) -> int panic pick(bool c) {
+    if c {
+        return dbl
+    }
+    return inc
+}
+
+use(fn(bool) -> fn(int) -> int panic chooser) {
+    return chooser(true)(10) + chooser(false)(10)
+}
+
+let k = 7
+print(run(apply_twice, 3), run((g, x) { return g(x) * 100 }, 3), run((g, x) { return g(x + k) }, 1))
+print(use(pick), use((c) { return inc }), use((c) { return (v) { return v - k } }))
+let fn(bool) -> fn(int) -> int panic p = pick
+let fn(int) -> int panic q = p(false)
+let fn(fn(int) -> int panic, int) -> int panic h = (g, x) { return g(g(g(x))) }
+let fn(bool) -> fn(int) -> int panic flip = (c) { return (v) { return -v } }
+print(q(1), p(true)(4), h(dbl, 1), h(p(false), 1), flip(true)(3))
+"""
+
+
+class NestedFunctionTypes(CompilerCase):
+    def test_function_types_take_and_return_function_values(self):
+        self.output(NESTED_TYPES, "17 1000 25\n31 22 6\n2 8 8 4 -3\n")
+
+    def test_rejections(self):
+        use = "use(fn(bool) -> fn(int) -> int panic c) { return c(true)(1) }\n"
+        for source, message in [
+            (use + "print(use((b) { return 5 }))",
+             "the lambda at 2:11 returns int but fn(bool) -> fn(int) -> int panic requires fn(int) -> int panic"),
+            (use + "print(use((b) { return (v) { return v * 1.5 } }))",
+             "the lambda at 2:24 returns double but fn(int) -> int panic requires int"),
+            ("dbl(double v) { return v * 2 }\n" + use + "print(use((b) { return dbl }))",
+             "'dbl' returns double but fn(int) -> int panic requires int"),
+            ("let k = 2\nlet fn(bool) -> fn(int) -> int panic d = (b) { return (v) { return v + k } }\nprint(d(true)(4))",
+             "returning a function value that captures variables"),
+            ("inc(int v) { return v + 1 }\nrun(fn(fn(int) -> int, int) -> int h) { return h(inc, 1) }\n"
+             "print(run((g, x) { return g(x) }))",
+             "'inc' can propagate an outcome that fn(int) -> int does not declare, add 'panic' to its result"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
+
+    def test_formatting_round_trips(self):
+        self.source("let fn(bool)->fn(int)->int panic c = (b) { return (v) { return v * 2 } }\nprint(c(true)(4))\n")
+        self.command("fmt", "main.q")
+        self.assertIn("let fn(bool) -> fn(int) -> int panic c = (b) {", self.path.read_text())
+        self.command("fmt", "--check", "main.q")
+        self.assertEqual(self.command("run").stdout, b"8\n")
+
+    def test_builds_are_deterministic(self):
+        self.source(NESTED_TYPES)
         images = []
         for options in (["--no-cache", "-j1"], ["-j4"], []):
             self.command("build", *options)
