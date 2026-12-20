@@ -27,7 +27,11 @@
 
 - **[Control your dependencies.](SPEC.md#build-and-dependencies)** The spec requires signed packages, pinned versions, and explicit permissions.
 
-Quicksand is in development. Some features in the [spec](SPEC.md) are still being built. Our [performance goals](SPEC.md#performance-and-deployment-goals) are faster builds than Go and faster programs than Rust, Zig, or C.
+> [!NOTE]
+> Quicksand is in development. Some features in the [spec](SPEC.md) are still being built.
+> Our [performance goals](SPEC.md#performance-and-deployment-goals) are faster builds than Go and faster programs than Rust, Zig, or C.
+
+---
 
 ## How Quicksand compares
 
@@ -51,6 +55,8 @@ Quicksand is in development. Some features in the [spec](SPEC.md) are still bein
 
 - ✅ Start concurrent work with a single keyword `spawn task()`.
 - 🔁 Quicksand's algebraic effect handlers support Rust-like "zero cost abstraction" and stackless coroutines.
+
+---
 
 ## Build and install
 
