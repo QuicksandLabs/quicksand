@@ -294,10 +294,15 @@ static void require_callable(Check *s, TypeRule *rule, Type type, Token *site) {
         if (j >= signature->count) {
             if (!param.value)
                 error(site, "%s needs an argument for '%s' that %s does not pass", name, param.name->text, bound);
-            if (!param.type)
+            args[j] = param.type;
+            if (!args[j] && literal(param.value) && !is(param.value->token, "none")) {
+                Type expected = bindings ? argument_context(f, j, bindings, param.value) : UNKNOWN;
+                args[j] = parse_literal(param.value, expected, UNKNOWN).type;
+                if (f->scheme) check_argument(s, f, j, args[j], bindings, param.value->token);
+            }
+            if (!args[j])
                 unsupported(site, format("an untyped default for '%s' beyond the arguments of %s",
                                          param.name->text, bound));
-            args[j] = param.type;
             continue;
         }
         Type declared = signature->params[j].type;

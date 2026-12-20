@@ -484,6 +484,56 @@ class FunctionTypes(CompilerCase):
         self.assertIn("both(lambda 54:10 f, lambda 54:10 g)", lowered)
         self.assertIn("int64 lambda(int64 v)", lowered)
 
+    def test_function_bounds_infer_literal_defaults(self):
+        source = """
+call(fn(int) -> int panic f, int x) { return f(x) }
+flag(fn(int) -> bool f) { return f(0) }
+word(fn(int) -> str f) { return f(1) }
+apply_long(fn(int) -> long f) { return f(0) }
+f = (v, step=2) { return v + step }
+print(call(f, 5), f(5, 4))
+print(flag((x, ok=true) { return ok }), word((x, label="hello") { return label }))
+print(apply_long((x, n=-9223372036854775808) { return n }))
+generic T
+int bump(T x, T y=2) { return (int) x + (int) y }
+call_small(fn(uint8) -> int panic g, uint8 p) { return g(p) }
+print(call_small(bump, 10))
+fn(int) -> int panic runtime_value = (v, step=3) { return v + step }
+print(runtime_value(5))
+"""
+        expected = "7 9\ntrue hello\n-9223372036854775808\n12\n8\n"
+        self.output(source, expected)
+        self.command("build", "--no-cache", "-j1")
+        cold = (self.work / "main").read_bytes()
+        self.command("build", "-j4")
+        self.assertEqual((self.work / "main").read_bytes(), cold)
+        self.source(source.replace("step=3", "step=8"))
+        self.command("build", "-j4")
+        warm = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache", "-j1")
+        self.assertEqual((self.work / "main").read_bytes(), warm)
+        self.assertEqual(self.command("run").stdout, expected.replace("\n8\n", "\n13\n").encode())
+        self.source(source.replace("step=3", "step=1.5"))
+        result = self.command("build", "-j4", status=1)
+        self.assertIn(b"returns double", result.stderr)
+        self.assertEqual((self.work / "main").read_bytes(), warm)
+
+    def test_function_bounds_keep_literal_type_and_existing_rejections(self):
+        for fallback, message in (
+            ("1.25", "returns double"),
+            ("none", "an untyped default for 'step'"),
+            ("fallback()", "an untyped default for 'step'"),
+        ):
+            with self.subTest(fallback=fallback):
+                source = "fallback() { return 1 }\ncall(fn(int) -> int panic g) { return g(0) }\n"
+                self.reject(source + f"print(call((v, step={fallback}) {{ return step }}))", message)
+        self.reject("""
+generic T
+int step(T x, T n=256) { return (int) n }
+call(fn(uint8) -> int g, uint8 x) { return g(x) }
+print(call(step, 0))
+""", "literal does not fit uint8")
+
     def test_function_types_on_lambda_parameters(self):
         self.output("""
 call = (fn(long) -> long f) { return f(2) }
@@ -670,8 +720,6 @@ print(keep((v) { return v * 2 }))
              "the lambda at 2:11 takes 0 arguments but fn(int) -> int passes 1"),
             ("run(fn(int) -> int f) { return f(1) }\nprint(run((str s) { return 1 }))",
              "parameter 's' of the lambda at 2:11 takes str, but fn(int) -> int passes int"),
-            ("run(fn(int) -> int f) { return f(1) }\nprint(run((v, step = 1) { return v + step }))",
-             "an untyped default for 'step' beyond the arguments of fn(int) -> int"),
             ("run(fn(int) -> int f) { return f(1, 2) }\nprint(run((v) { return v }))",
              "a call through fn(int) -> int takes 1 argument, got 2"),
             ("run(fn(int) -> int f) { return f(v = 1) }\nprint(run((v) { return v }))",
