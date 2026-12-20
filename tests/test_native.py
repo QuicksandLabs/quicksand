@@ -224,6 +224,31 @@ for seed in 1..3 {
 """, "".join(f"66668 {i} 2 50000 [2, {i}]\n" for i in range(1, 4)))
         self.assertIn(b"cached length", self.command("lower").stdout)
 
+    def test_append_interleaved_widths_preserve_views(self):
+        for width, prefix in (("int16", -30000), ("int64", -5000000000)):
+            with self.subTest(width=width):
+                self.output(f"""
+extend() {{
+    list({width}) left = [{prefix}, -3, 8, 6]
+    list(uint8) right = [9, 4, 7, 2]
+    prior_left = left[::-2]
+    prior_right = right[1::2]
+    temp0 int tally = 0
+    for i in 1..25000 {{
+        left.append(({width}) i)
+        right.append((uint8) (i % 251))
+        if i % 2 == 0 {{
+            right.append(255)
+            tally += 1
+        }}
+    }}
+    print(left.len(), left[0], left[-1], prior_left)
+    print(right.len(), right[0], right[-2], right[-1], prior_right, tally)
+}}
+extend()
+""", f"25004 {prefix} 25000 [6, -3]\n37504 9 151 255 [4, 2] 12500\n")
+                self.assertIn(b"cached length", self.command("lower").stdout)
+
     def test_append_cached_length_survives_failure(self):
         self.output("""
 small() heap(1024) {

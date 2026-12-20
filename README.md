@@ -23,7 +23,7 @@
 
 - **Prove it or fail the build.** Invariants, linear types, formal verification, built-in proof checker, Lean model generation, and more.
 
-- **Cybersecurity is solved.** We aim to eliminate all application-level vulnerabilies like XSS, SQL injection, DOS, etc. through our capability-based security, information-flow tracking and fine-grained resource control.
+- **Cybersecurity is solved.** We strive to eliminate all application-level vulnerabilies like XSS, SQL injection, DOS, etc. through capability-based security, information-flow tracking and fine-grained resource control.
 
 - **C-ABI compatible.** The ABI is public, stable, and C-compatible. Effortless interoperability with C.
 
