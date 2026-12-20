@@ -2437,8 +2437,7 @@ static TypeRule *callable_rule(Parser *p) {
     while (!take(p, ")")) {
         if (count == MAX_ARGS) error(p->at, "too many parameters");
         Token *site = p->at;
-        if (function_type_ahead(p, site)) unsupported(site, "a function type inside a function type");
-        Type type = parse_type(p);
+        Type type = function_type_ahead(p, site) ? function_view(p) : parse_type(p);
         if (type == VOID) error(site, "parameter cannot have type void");
         if (open_type(type)) unsupported(site, "a generic parameter in a function type");
         if (pointer_type(type)) unsupported(site, "a pointer parameter in a function type");
@@ -2451,7 +2450,6 @@ static TypeRule *callable_rule(Parser *p) {
     --p->group;
     --p->depth;
     expect(p, "->");
-    if (function_type_ahead(p, p->at)) unsupported(p->at, "a function type inside a function type");
     result_type(p, f);
     if (open_type(f->result)) unsupported(start, "a generic result in a function type");
     if (pointer_type(f->result)) unsupported(start, "a pointer result in a function type");

@@ -195,6 +195,7 @@ static Function *callable_entry(Record *r, Function *slot) {
     f->params = allocate((size_t)f->count * sizeof(Param));
     memcpy(f->params, slot->params, (size_t)f->count * sizeof(Param));
     f->params[0].type = r->type;
+    if (callable_view_rule(slot->result)) f->result = slot->result;
     Node *call = syntax_node(CALL, slot->name);
     call->a = syntax_node(IDENT, f->params[0].name);
     Node **tail = &call->b;

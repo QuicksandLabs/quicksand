@@ -240,6 +240,11 @@ static const char *callable_name(Function *f) {
 
 static unsigned declared_outcomes(Function *f);
 
+static bool returns_function_value(Type result, Type required) {
+    Record *r = record(result);
+    return r && r->callable && callable_view_rule(required);
+}
+
 static void require_view(TypeRule *rule, TypeRule *view, Token *site) {
     Function *signature = rule->members->signature, *f = view->members->signature;
     const char *bound = rule->name->text, *name = view->name->text;
@@ -336,7 +341,9 @@ static void require_callable(Check *s, TypeRule *rule, Type type, Token *site) {
     Dispatch *table = NULL;
     Instance *target = cpu_callee(s, f, args, &table, bindings, NULL);
     s->context = context;
-    if (target->result && target->result != NEVER && target->result != signature->result)
+    if (target->result && target->result != NEVER && returns_function_value(target->result, signature->result))
+        require_callable(s, callable_view_rule(signature->result), target->result, site);
+    else if (target->result && target->result != NEVER && target->result != signature->result)
         error(site, "%s returns %s but %s requires %s", name, type_string(target->result), bound,
               type_string(signature->result));
     size_t count = table ? table->count : 1;
@@ -405,7 +412,7 @@ static void validate_callable(TypeCheck *check) {
     Instance *i = check->method;
     Function *signature = check->signature, *f = i->function;
     const char *name = callable_name(f), *bound = check->rule->name->text;
-    if (i->result != signature->result)
+    if (i->result != signature->result && !returns_function_value(i->result, signature->result))
         error(check->site, "%s returns %s but %s requires %s", name, type_string(i->result), bound,
               type_string(signature->result));
     if (f->result_access < signature->result_access)
