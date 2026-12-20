@@ -256,6 +256,85 @@ flag = false
 print(outer(), shadowed(10), run(5), run(5, (v) { return v }), (() { return a if flag else b })())
 """, "14\n34 21 6 1 4\n")
 
+    def test_defaults_use_lexical_captures_and_earlier_parameters(self):
+        source = """
+make(int offset) {
+    return (int x = offset, int y = x + offset) { return x, y }
+}
+a = make(8)
+b = make(17)
+offset = 100
+print(a(), b(), a(5), b(y=12), a(7, y=6))
+choose(str prefix) {
+    return (str text = prefix) { return text }
+}
+print(choose("déjà")(), choose("déjà")("vu"))
+maker(int offset) {
+    return (f = (int x) { return x + offset }) { return f(4) }
+}
+print(maker(9)(), maker(4)((int x) { return x * 2 }))
+"""
+        expected = "(8, 16) (17, 34) (5, 13) (17, 12) (7, 6)\ndéjà vu\n13 8\n".encode()
+        self.output(source, expected.decode())
+        self.command("build", "--no-cache", "-j1")
+        cold = (self.work / "main").read_bytes()
+        self.command("build", "-j4")
+        self.assertEqual((self.work / "main").read_bytes(), cold)
+        self.source(source.replace("make(17)", "make(21)"))
+        self.command("build", "-j4")
+        warm = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache", "-j1")
+        self.assertEqual((self.work / "main").read_bytes(), warm)
+        self.assertEqual(self.command("run").stdout, expected.replace(b"(17, 34)", b"(21, 42)").replace(b"(17, 12)", b"(21, 12)"))
+
+    def test_captured_defaults_keep_call_site_order_outcomes_and_context(self):
+        self.output("""
+supply(int value) { print(value); return value }
+fixed() { return 7 }
+make(int base) {
+    return (int x = supply(base), int y = supply(x + base), int z = supply(rand() + base)) {
+        return x, y, z
+    }
+}
+f = make(3)
+apply (rand = fixed) {
+    print(f(z=supply(20)))
+    print(f(5))
+    print(f(6, 7, 8))
+}
+call(fn(int) -> int panic g) { return g(3) }
+amount = 10
+print(call((int x, int by = amount) { return x + by }))
+fn(int) -> int panic add = (int x, int by = amount) { return x + by }
+print(add(5))
+""", "20\n3\n6\n(3, 6, 20)\n8\n10\n(5, 8, 10)\n(6, 7, 8)\n13\n15\n")
+        self.fails("""
+make(int divisor) {
+    return (int x = floordiv(10, divisor)) { return x }
+}
+f = make(0)
+print(f(9))
+print(f())
+""", "DivisionByZero")
+        self.reject('f = (int a = b, int b = 1) { return a }\nprint(f())', "undefined name 'b'")
+
+    def test_scalar_captured_defaults_on_cross_targets(self):
+        self.source("""
+step = 7
+f = (int x = step, int y = x + step) { return y }
+print(f(), f(10), f(y=4))
+""")
+        for target, arch in (("armv8.2-a", "aarch64"), ("rv64gc", "riscv64")):
+            with self.subTest(target=target):
+                self.command("build", "--target=" + target, "--no-cache", "-j1")
+                cold = (self.work / "main").read_bytes()
+                self.command("build", "--target=" + target, "-j4")
+                self.assertEqual((self.work / "main").read_bytes(), cold)
+                qemu = emulator(arch)
+                if qemu:
+                    result = subprocess.run([qemu, self.work / "main"], cwd=self.work, capture_output=True, timeout=10)
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"14 17 4\n", b""))
+
     def test_capture_happens_at_creation_and_keeps_checks(self):
         self.output("""
 n = 1

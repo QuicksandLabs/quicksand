@@ -263,6 +263,10 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
     s->module = original->module;
     s->vars = NULL;
     s->bindings = (TypeBindings){f->scheme, bindings};
+    for (int i = f->count - f->captures; i < f->count; ++i) {
+        Variable *capture = declare_argument(s, f->params[i].name, args[i]);
+        capture->capture = true;
+    }
     int total = 0;
     bool pointer_args = false;
     for (int i = 0; i < f->count; ++i) {
@@ -291,9 +295,11 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
         if (param.copy) args[i] = snapshot(s, n->token, args[i], true);
         if (param.text_access && view && view->view_of)
             require_text_access(s, n->token, args[i], param.text_access);
-        Variable *argument = declare_argument(s, param.name, args[i]);
-        argument->atomic = param.atomic;
-        argument->keywords = param.rest == KEYWORD_REST;
+        if (!param.captured) {
+            Variable *argument = declare_argument(s, param.name, args[i]);
+            argument->atomic = param.atomic;
+            argument->keywords = param.rest == KEYWORD_REST;
+        }
         total += value_slots(types[i]);
     }
     if (s->tuple_targets) tuple_addresses(s, n, scope, module, caller_types);
