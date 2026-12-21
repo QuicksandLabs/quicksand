@@ -1,10 +1,12 @@
 #include "type_solver.h"
+#include <string.h>
 
 enum { SOLVER_TYPES = 256, SOLVER_EDGES = 4096, SOLVER_WORK = 1 << 20 };
 
 typedef struct {
     TypeTerm term;
     unsigned incoming, outgoing;
+    uint64_t seen[SOLVER_TYPES / 64];
 } TypeSlot;
 
 typedef struct {
@@ -14,14 +16,20 @@ typedef struct {
 } Bound;
 
 struct TypeSolver {
-    TypeSlot nodes[SOLVER_TYPES];
-    Bound edges[SOLVER_EDGES];
-    bool seen[SOLVER_TYPES][SOLVER_TYPES];
-    unsigned node_count, edge_count, variables, work;
+    TypeSlot *nodes;
+    Bound *edges;
+    unsigned node_count, node_capacity, edge_count, edge_capacity, variables, work;
 };
 
 static TypeTermId shape(TypeSolver *s, TypeTermKind kind, Token *site) {
     if (s->node_count == SOLVER_TYPES) error(site, "type solver term limit reached");
+    if (s->node_count == s->node_capacity) {
+        unsigned capacity = s->node_capacity ? s->node_capacity * 2 : 8;
+        TypeSlot *slots = allocate(sizeof(*slots) * capacity);
+        if (s->node_count) memcpy(slots, s->nodes, sizeof(*slots) * s->node_count);
+        s->nodes = slots;
+        s->node_capacity = capacity;
+    }
     unsigned id = s->node_count++;
     s->nodes[id].term.kind = kind;
     if (kind == VARIABLE_SHAPE) s->nodes[id].term.ordinal = s->variables++;
@@ -30,10 +38,17 @@ static TypeTermId shape(TypeSolver *s, TypeTermKind kind, Token *site) {
 
 void type_require_subtype(TypeSolver *s, TypeTermId lower, TypeTermId upper, Token *site) {
     if (++s->work > SOLVER_WORK) error(site, "type solver work limit reached");
-    if (lower == upper || s->seen[lower][upper]) return;
-    if (s->edge_count == SOLVER_EDGES) error(site, "type solver constraint limit reached");
-    s->seen[lower][upper] = true;
     TypeSlot *a = &s->nodes[lower], *b = &s->nodes[upper];
+    uint64_t mask = UINT64_C(1) << (upper % 64);
+    if (lower == upper || (a->seen[upper / 64] & mask)) return;
+    if (s->edge_count == SOLVER_EDGES) error(site, "type solver constraint limit reached");
+    if (s->edge_count == s->edge_capacity) {
+        unsigned capacity = s->edge_capacity * 2;
+        s->edges = resize_array(s->edges, sizeof(*s->edges) * s->edge_count,
+                                sizeof(*s->edges) * s->edge_capacity, sizeof(*s->edges) * capacity);
+        s->edge_capacity = capacity;
+    }
+    a->seen[upper / 64] |= mask;
     unsigned edge = s->edge_count++;
     s->edges[edge] = (Bound){lower, upper, b->incoming, a->outgoing, site};
     a->outgoing = b->incoming = edge;
@@ -79,6 +94,8 @@ void type_solve(TypeSolver *s) {
 TypeSolver *type_solver(void) {
     TypeSolver *s = allocate(sizeof(*s));
     s->edge_count = 1;
+    s->edge_capacity = 8;
+    s->edges = allocate(s->edge_capacity * sizeof(*s->edges));
     type_atom(s, BOOL, NULL);
     return s;
 }
