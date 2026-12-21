@@ -98,7 +98,7 @@ print(first(flag, 41), first(flag, true))
         self.assertEqual(reference, (self.work / "main").read_bytes())
         self.assertEqual(self.command("run", stdin=b"1\n").stdout, b"41 true\n")
 
-    def test_recursive_result_as_unresolved_argument_stays_conservative(self):
+    def test_recursive_result_can_be_rechecked_as_an_argument(self):
         self.source("""
 loop(flag, value) {
     if flag { return value }
@@ -106,8 +106,64 @@ loop(flag, value) {
 }
 print(loop(false, 6))
 """)
-        self.assertIn(b"loop: checked result int", self.command("lower", "--inference").stdout)
+        self.assertIn(b"loop: seedable result int", self.command("lower", "--inference").stdout)
         self.assertEqual(self.command("run").stdout, b"6\n")
+
+    def test_recursive_operation_can_use_an_independent_return_anchor(self):
+        self.source("""
+first(flag, value, step) {
+    if flag { return second(false, value, step) + step }
+    return value
+}
+second(flag, value, step) { return first(flag, value, step) }
+print(first(true, 7, 5))
+""")
+        report = self.command("lower", "--inference").stdout
+        self.assertIn(b"first: recursive seed result int", report)
+        self.assertEqual(self.command("run", "--no-cache").stdout, b"12\n")
+        old = self.command("check", "--no-type-seed", status=1)
+        self.assertIn(b"recursive result is unresolved", old.stderr)
+
+    def test_recursive_result_can_flow_through_an_inferred_local(self):
+        self.source("""
+compute(flag, value, step) {
+    if flag {
+        let saved = compute(false, value, step)
+        return saved + step
+    }
+    return value
+}
+print(compute(true, 7, 5))
+""")
+        self.assertIn(b"compute: recursive seed result int", self.command("lower", "--inference").stdout)
+        self.assertEqual(self.command("run", "--no-cache").stdout, b"12\n")
+
+    def test_recursive_cycle_can_include_distinct_concrete_specializations(self):
+        self.source("""
+swap(flag, left, right) {
+    if flag { return swap(false, right, left) }
+    return true
+}
+print(swap(true, 7, false))
+""")
+        self.assertEqual(self.command("run", "--no-cache").stdout, b"true\n")
+        old = self.command("check", "--no-type-seed", status=1)
+        self.assertIn(b"recursive result is unresolved", old.stderr)
+
+    def test_recursive_replay_rejects_conflicting_and_ungrounded_results(self):
+        for source in ("""
+mismatch(flag, value) {
+    if flag { return mismatch(false, value) == value }
+    return value
+}
+print(mismatch(true, 7))
+""", """
+unanchored(value) { return unanchored(value) + value }
+print(unanchored(7))
+"""):
+            self.source(source)
+            bad = self.command("check", "--no-cache", status=1)
+            self.assertIn(b"recursive result is unresolved", bad.stderr)
 
     def test_real_calls_keep_types_and_emitted_bytes(self):
         self.source("""

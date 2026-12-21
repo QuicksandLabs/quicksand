@@ -1525,10 +1525,12 @@ void principal_check_call(Program *p, Function *f, const Type *args) {
  * return supplies a lower bound. Unknown is different: it invalidates the proof.
  */
 static const TypeAtomSet exact_bottom = UINT32_C(1) << 31;
+static const Type exact_pending_local = UINT32_MAX - 1;
 
 typedef struct {
     unsigned remaining;
-    bool recursive;
+    Type trial_result;
+    bool recursive, deferred;
 } ExactBudget;
 
 typedef struct ExactScope {
@@ -1559,7 +1561,9 @@ static Type exact_leaf(const ExactScope *scope, Node *n, ExactBudget *budget) {
     }
     if (n->kind == FIELD) {
         Module *module = scope->function->module;
-        Record *r = exact_record(module, exact_leaf(scope, n->a, budget));
+        Type receiver = exact_leaf(scope, n->a, budget);
+        if (receiver == exact_pending_local) return receiver;
+        Record *r = exact_record(module, receiver);
         if (!r) return UNKNOWN;
         for (int j = 0; j < r->count; ++j) {
             const Field *field = &r->fields[j];
@@ -1594,13 +1598,20 @@ static bool exact_operator_node(Node *n) {
     return n->kind == UNARY || n->kind == BINARY || (n->kind == CHAIN && !n->b->next && n->b->mode != CONTAINS);
 }
 
-static Type exact_expression(Program *p, const ExactScope *scope, Node *n, ExactBudget *budget) {
+static Type exact_operand(Program *p, const ExactScope *scope, Node *n, ExactBudget *budget, bool *deferred) {
     if (n->kind == CONDITIONAL || n->kind == CALL || n->kind == METHOD || exact_operator_node(n)) {
         TypeAtomSet bounds = exact_alternatives(p, scope, n, budget);
-        // An unresolved recursive result cannot select an argument or a local type.
-        return bounds & exact_bottom ? UNKNOWN : type_atom_singleton(bounds);
+        *deferred = (bounds & exact_bottom) != 0;
+        return *deferred ? UNKNOWN : type_atom_singleton(bounds);
     }
-    return exact_leaf(scope, n, budget);
+    Type leaf = exact_leaf(scope, n, budget);
+    *deferred = leaf == exact_pending_local;
+    return *deferred ? UNKNOWN : leaf;
+}
+
+static Type exact_expression(Program *p, const ExactScope *scope, Node *n, ExactBudget *budget) {
+    bool deferred;
+    return exact_operand(p, scope, n, budget, &deferred);
 }
 
 typedef struct {
@@ -1618,7 +1629,12 @@ static unsigned concrete_expression(void *state, const FlowBinding *locals, Node
         TypeAtomSet t = exact_alternatives(s->program, &scope, n, s->budget);
         return t ? t : flow_unknown;
     }
-    Type t = exact_expression(s->program, &scope, n, s->budget);
+    bool pending;
+    Type t = exact_operand(s->program, &scope, n, s->budget, &pending);
+    if (pending) {
+        s->budget->deferred = true;
+        return exact_pending_local;
+    }
     return type_atom_set(t) ? t : flow_unknown;
 }
 
@@ -1706,17 +1722,26 @@ static TypeAtomSet exact_alternatives(Program *p, const ExactScope *scope, Node 
     if (exact_operator_node(n)) {
         --budget->remaining;
         bool unary = n->kind == UNARY;
-        Type left = exact_expression(p, scope, n->a, budget);
-        if (!type_atom_set(left)) return 0;
-        Node *right = unary ? NULL : n->kind == CHAIN ? n->b->a : n->b;
-        if (right && exact_expression(p, scope, right, budget) != left) return 0;
+        bool pending_left, pending_right = false;
+        Type left = exact_operand(p, scope, n->a, budget, &pending_left);
+        if (!pending_left && !type_atom_set(left)) return 0;
+        Node *right_node = unary ? NULL : n->kind == CHAIN ? n->b->a : n->b;
+        Type right = right_node ? exact_operand(p, scope, right_node, budget, &pending_right) : UNKNOWN;
+        if (right_node && !pending_right && !type_atom_set(right)) return 0;
+        if (pending_left || pending_right) {
+            budget->deferred = true;
+            return exact_bottom;
+        }
+        if (right_node && right != left) return 0;
         if (n->kind == BINARY && (is(n->token, "&&") || is(n->token, "||")))
             return left == BOOL ? type_atom_set(BOOL) : 0;
         Operator op = n->kind == CHAIN ? n->b->mode : n->mode;
         return type_atom_set(type_scalar_result(op, left));
     }
-    if (n->kind != CONDITIONAL && n->kind != CALL && n->kind != METHOD)
-        return type_atom_set(exact_leaf(scope, n, budget));
+    if (n->kind != CONDITIONAL && n->kind != CALL && n->kind != METHOD) {
+        Type atom = exact_leaf(scope, n, budget);
+        return atom == exact_pending_local ? exact_bottom : type_atom_set(atom);
+    }
     --budget->remaining;
     if (n->kind == CONDITIONAL) {
         if (type_atom_singleton(exact_alternatives(p, scope, n->b, budget)) != BOOL) return 0;
@@ -1728,18 +1753,27 @@ static TypeAtomSet exact_alternatives(Program *p, const ExactScope *scope, Node 
     if (!callee || callee->count > MAX_ARGS) return 0;
     Type args[MAX_ARGS];
     int count = 0;
+    bool deferred = false;
     for (Node *arg = n->b; arg; arg = arg->next) {
         if (count == callee->count || arg->name || arg->mode || arg->a->kind == SPREAD) return 0;
-        Type type = exact_expression(p, scope, arg->a, budget);
-        if (!type) return 0;
+        bool pending;
+        Type type = exact_operand(p, scope, arg->a, budget, &pending);
+        if (!type && !pending) return 0;
+        deferred |= pending;
         args[count++] = type;
     }
     if (count != callee->count) return 0;
+    if (deferred) {
+        budget->deferred = true;
+        return exact_bottom;
+    }
     for (const ExactScope *parent = scope; parent; parent = parent->parent) {
         if (parent->function != callee) continue;
-        for (int j = 0; j < count; ++j)
-            if (parent->args[j] != args[j]) return 0;
+        bool same = true;
+        for (int j = 0; j < count; ++j) same &= parent->args[j] == args[j];
+        if (!same) continue;
         budget->recursive = true;
+        if (budget->trial_result && !parent->parent) return type_atom_set(budget->trial_result);
         return exact_bottom;
     }
     Node *result = exact_body(callee, function_body(p, callee), args);
@@ -1754,7 +1788,17 @@ Type principal_result_seed(Program *p, Function *f, Node *body, const Type *args
     if (!result) return UNKNOWN;
     ExactBudget budget = {.remaining = 32};
     ExactScope scope = {.function = f, .args = args};
-    Type inferred = type_atom_singleton(exact_statements(p, scope, result, &budget) & ~exact_bottom);
+    TypeAtomSet bounds = exact_statements(p, scope, result, &budget);
+    Type inferred = type_atom_singleton(bounds & ~exact_bottom);
+    if (inferred && budget.deferred) {
+        // Pick a representation only from an independent result, then replay
+        // every deferred use with that representation at the root back edge.
+        // Another unresolved specialization or any conflicting return fails closed.
+        ExactBudget trial = {.remaining = 32, .trial_result = inferred};
+        if (!budget.recursive || exact_statements(p, scope, result, &trial) != type_atom_set(inferred) ||
+            !trial.recursive || trial.deferred)
+            inferred = UNKNOWN;
+    }
     *recursive = inferred && budget.recursive;
     return inferred;
 }
