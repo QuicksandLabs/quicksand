@@ -753,3 +753,38 @@ print(grid != [[P(1, "z")]], made.count([P(0, "m")]), made.index([P(10, "m"), P(
         ]:
             with self.subTest(source=source):
                 self.reject(source, message)
+
+
+class RecordListsInRows(CompilerCase):
+    def test_record_list_fields_change_through_the_row(self):
+        source = """
+dataclass Player { str name; int score }
+dataclass Team { str name; list(Player) players; list(list(Player)) squads }
+mut LAYOUT teams = [Team("a", [Player("x", 1), Player("y", 2)], [[Player("s", 3)]]), Team("b", [], [])]
+let gone = teams[0].players.pop()
+teams[0].players.insert(0, Player("q", 9))
+teams[0].squads[0].append(Player("t", 4))
+teams[0].squads[0][1].score = 40
+teams[1].squads.append([Player("u", 6)])
+teams[1].players = [Player("v", 8)]
+print(gone, teams)
+let copied = copy(teams)
+teams[0].players[0].score = 0
+print(copied[0].players[0].score, teams[0].players[0].score)
+for t in teams { t.players.append(Player("new", 0)) }
+for t in teams {
+    mut total = 0
+    for p in t.players { total += p.score }
+    print(t.name, total, t.players.len())
+}
+print(Team("b", [Player("v", 8), Player("new", 0)], [[Player("u", 6)]]) in teams)
+teams.remove(0)
+print(teams.len(), teams[0].squads)
+"""
+        expected = ("Player(name=y, score=2) [Team(name=a, players=[Player(name=q, score=9), Player(name=x, score=1)], "
+                    "squads=[[Player(name=s, score=3), Player(name=t, score=40)]]), Team(name=b, "
+                    "players=[Player(name=v, score=8)], squads=[[Player(name=u, score=6)]])]\n"
+                    "9 0\na 1 3\nb 8 2\ntrue\n1 [[Player(name=u, score=6)]]\n")
+        for layout in ("aos", "soa", "aosoa(8)"):
+            with self.subTest(layout=layout):
+                self.output(source.replace("LAYOUT", layout), expected)

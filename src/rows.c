@@ -33,7 +33,7 @@ static void describe_cells(Token *site, RowLeaf *leaves, Field field, unsigned c
     }
     if (!r) {
         if (type & LIST) {
-            if (record(list_leaf(type))) unsupported(site, "record collections inside collection rows");
+            if (record(list_leaf(type)) && record(list_leaf(type))->view_of) unsupported(site, "record collections inside collection rows");
         } else if (!integer(type) && !floating(type) && !owned_type(type) && unqualified(type) != BOOL)
             unsupported(site, "opaque values inside collection rows");
         *leaves = (RowLeaf){type, (uint16_t)column, (uint16_t)offset, field.shape};
