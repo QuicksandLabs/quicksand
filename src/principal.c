@@ -64,6 +64,8 @@ typedef struct PrincipalScope {
     const FlowBinding *locals;
     TypeTermId *cycle;
     EffectRowId effects;
+    TypeTermId post_result;
+    Reason contract;
     int default_before;
     bool in_default;
     TypeTermId parameters[MAX_ARGS];
@@ -498,6 +500,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
     if (depth >= PRINCIPAL_DEPTH) error(n->token, "principal inference nesting limit reached");
     switch (n->kind) {
     case IDENT: {
+        if (scope->contract == P_POST && is(n->token, "result")) return scope->post_result;
         const FlowBinding *local = local_binding(scope->locals, n->token);
         if (local) return local->type;
         int at = scope_parameter(scope->function, n->token);
@@ -636,6 +639,16 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         return result;
     }
     case METHOD: case CALL: {
+        if (scope->contract && n->kind == CALL && n->a->kind == IDENT && is(n->a->token, "old")) {
+            if (scope->contract != P_POST) error(n->token, "old is only valid in a postcondition");
+            Node *argument = n->b;
+            if (!argument || argument->next || argument->mode || argument->name || argument->a->kind != IDENT)
+                error(n->token, "old requires one parameter name");
+            Token *name = argument->a->token;
+            int index = scope_parameter(scope->function, name);
+            if (index < 0) error(name, "old requires a function parameter");
+            return scope->parameters[index];
+        }
         bool panic = builtin_named(scope->function, scope->locals, n, "panic");
         if (panic || builtin_named(scope->function, scope->locals, n, "err")) {
             Node *arg = n->b;
@@ -847,6 +860,8 @@ typedef struct {
     bool (*step)(void *, Token *, unsigned);
     void (*reject)(Token *, const char *);
     ResultFlow (*match_outcome)(void *, const FlowBinding *, Node *, unsigned, unsigned);
+    void (*predicate_clause)(void *, const FlowBinding *, Node *, Reason, unsigned);
+    unsigned (*bare_result)(void *, Token *);
 } FlowDriver;
 
 static void merge_result(const FlowDriver *driver, void *driver_state, ResultFlow *flow,
@@ -863,6 +878,10 @@ static bool loop_clauses(const FlowDriver *driver, void *state, const FlowBindin
     if (n->bound && (!driver->loop_bound || !driver->loop_bound(state, scope, n->bound, depth)))
         return false;
     for (Node *clause = n->invariants; clause; clause = clause->next) {
+        if (driver->predicate_clause) {
+            driver->predicate_clause(state, scope, clause, P_INVARIANT, depth);
+            continue;
+        }
         unsigned condition = driver->expression(state, scope, clause, depth, false);
         if (condition == flow_unknown || !driver->test(state, condition, clause->token)) return false;
     }
@@ -944,8 +963,11 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             flow.complete = matched.complete;
         } else if (n->kind == EVAL && driver->evaluate) {
             if (!driver->evaluate(driver_state, bindings, n->a, depth)) return (ResultFlow){0};
-        } else if (n->kind == RETURN && n->a) {
-            unsigned type = driver->expression(driver_state, bindings, n->a, depth, false);
+        } else if (n->kind == ASSERT && driver->predicate_clause) {
+            driver->predicate_clause(driver_state, bindings, n, P_ASSERT, depth);
+        } else if (n->kind == RETURN && (n->a || driver->bare_result)) {
+            unsigned type = n->a ? driver->expression(driver_state, bindings, n->a, depth, false) :
+                                  driver->bare_result(driver_state, n->token);
             if (type == flow_unknown) return (ResultFlow){0};
             merge_result(driver, driver_state, &flow, type, n->token);
             flow.complete = true;
@@ -1180,11 +1202,36 @@ static void symbolic_reject(Token *site, const char *what) {
     unsupported(site, what);
 }
 
+static void symbolic_predicate_clause(void *state, const FlowBinding *locals, Node *clause,
+                                      Reason reason, unsigned depth) {
+    const SymbolicDriver *s = state;
+    TypeSolver *solver = s->inference->solver;
+    PrincipalScope scope = s->scope;
+    scope.locals = locals;
+    scope.contract = reason;
+    // Proof and comptime predicates are checked, not executed by the function.
+    if (clause->mode) scope.effects = type_effect_row(solver, clause->token);
+    unsigned predicate = expression_type(s->inference, &scope, clause->a, depth + 1);
+    type_require_subtype(solver, predicate, type_atom(solver, BOOL | TAINT, clause->token), clause->token);
+    if (clause->mode) return;
+    if (clause->a->kind == LITERAL && is(clause->a->token, "false")) {
+        type_reason_add(solver, scope.effects, 1u << reason);
+    } else if (clause->a->kind != LITERAL || !is(clause->a->token, "true")) {
+        // Range analysis and proof can still discharge a nonconstant runtime clause.
+        type_effect_add(solver, scope.effects, 0, true);
+    }
+}
+
+static unsigned symbolic_bare_result(void *state, Token *site) {
+    const SymbolicDriver *s = state;
+    return type_atom(s->inference->solver, VOID, site);
+}
+
 static ResultFlow symbolic_match_outcome(void *, const FlowBinding *, Node *, unsigned, unsigned);
 
 static const FlowDriver symbolic_driver = {
     symbolic_expression, symbolic_evaluate, symbolic_tuple_item, symbolic_iterate, symbolic_loop_bound, symbolic_test, symbolic_store, symbolic_update, symbolic_write_place, symbolic_annotation, symbolic_freeze,
-    symbolic_join, symbolic_step, symbolic_reject, symbolic_match_outcome
+    symbolic_join, symbolic_step, symbolic_reject, symbolic_match_outcome, symbolic_predicate_clause, symbolic_bare_result
 };
 
 static ResultFlow symbolic_match_outcome(void *state, const FlowBinding *bindings, Node *n,
@@ -1286,9 +1333,9 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
                                unsigned depth, const TypeTermId *captures) {
     if (depth >= PRINCIPAL_DEPTH) error(f->name, "principal inference nesting limit reached");
     Node *body = function_body(s->program, f)->a;
-    if (!body ||
-        !supported_principal_scheme(f) || (f->result && !principal_atom(f->result) && !callable_view_rule(f->result)) ||
-        (!captures && f->captures) || f->contracts || f->targets ||
+    if (!supported_principal_scheme(f) ||
+        (f->result && f->result != VOID && !principal_atom(f->result) && !callable_view_rule(f->result)) ||
+        (!captures && f->captures) || f->result_names || f->targets ||
         (f->constraint && (f->constraint->settings || f->constraint->mocks)) ||
         f->heap || f->stack || f->recursion || f->count > MAX_ARGS)
         unsupported(f->name, "this declaration in principal inference");
@@ -1321,13 +1368,29 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
         else scope.parameters[j] = type_variable(s->solver, a->name);
     }
     SymbolicDriver driver = {s, scope};
+    for (Node *clause = f->contracts; clause; clause = clause->next)
+        if (is(clause->token, "requires")) symbolic_predicate_clause(&driver, NULL, clause, P_PRE, depth);
     ResultFlow flow = collect_flow(&symbolic_driver, &driver, f, NULL, body, depth, 0);
-    if (!flow.valid || !flow.complete) unsupported(f->name, "a missing return path in principal inference");
+    if (!flow.valid) unsupported(f->name, "this return flow in principal inference");
+    if (!flow.complete) {
+        if (flow.returned || (f->result && f->result != VOID) || (f->scheme && f->scheme->result))
+            unsupported(f->name, "a missing return path in principal inference");
+        flow.result = type_atom(s->solver, VOID, f->name);
+    } else if (!flow.returned) {
+        flow.result = type_atom(s->solver, NEVER, f->name);
+    }
+    const TypeTerm *returned = type_term(s->solver, flow.result);
+    bool returns_success = returned->kind != ATOM_SHAPE || returned->atom != NEVER;
     if (f->result || (f->scheme && f->scheme->result)) {
         TypeTermId declared = f->result ? concrete_shape(s, f->result, f->module, f->name, depth + 1) :
                                         generic_layout(s->solver, f->scheme->result, formals, f->name);
         type_require_subtype(s->solver, flow.result, declared, f->name);
         flow.result = declared;
+    }
+    if (returns_success) {
+        driver.scope.post_result = flow.result;
+        for (Node *clause = f->contracts; clause; clause = clause->next)
+            if (is(clause->token, "ensures")) symbolic_predicate_clause(&driver, NULL, clause, P_POST, depth);
     }
     if (cycle) {
         type_require_subtype(s->solver, flow.result, type_term(s->solver, cycle)->result, f->name);
@@ -1627,7 +1690,7 @@ static void concrete_reject(Token *site, const char *what) {
 
 static const FlowDriver concrete_driver = {
     concrete_expression, concrete_evaluate, NULL, NULL, NULL, concrete_test, concrete_store, concrete_update, NULL, concrete_annotation, concrete_freeze,
-    concrete_join, concrete_step, concrete_reject, NULL
+    concrete_join, concrete_step, concrete_reject, NULL, NULL, NULL
 };
 
 static TypeAtomSet exact_statements(Program *p, ExactScope frame, Node *body, ExactBudget *budget) {

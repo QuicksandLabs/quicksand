@@ -581,6 +581,70 @@ print(invoke_cb(show, true))
         error = self.command("check", "--check-principal", "invoke_cb", status=1).stderr
         self.assertIn(b"effect 'io.write' exceeds the principal effect bound", error)
 
+    def test_contracts_constrain_parameters_and_the_success_result(self):
+        source = """
+guarded(flag) prove requires flag prove ensures result == old(flag) { return flag }
+"""
+        report = self.report(source, "guarded").stdout
+        self.assertIn(b"t0 <: ", report)
+        self.assertNotIn(b"effects", report)
+        self.assertNotIn(b"outcomes", report)
+        self.source(source + "print(guarded(true))")
+        self.assertEqual(self.command("run", "--check-principal", "guarded").stdout, b"true\n")
+        bad = self.report("f(x) prove requires 2 { return x }", "f", 1)
+        self.assertIn(b"incompatible types", bad.stderr)
+        bad = self.report("f(x) requires old(x) { return x }", "f", 1)
+        self.assertIn(b"old is only valid in a postcondition", bad.stderr)
+        bad = self.report("f(x) ensures old(y) { return x }", "f", 1)
+        self.assertIn(b"old requires a function parameter", bad.stderr)
+
+    def test_runtime_contracts_keep_possible_failures_open(self):
+        source = """
+bool panic(PreconditionFailed | PostconditionFailed) validate(bool flag) requires flag ensures result { return flag }
+"""
+        report = self.report(source, "validate").stdout
+        self.assertIn(b"effects ...", report)
+        self.assertNotIn(b"outcomes", report)
+        self.source(source + "print(validate(true))")
+        self.assertEqual(self.command("run", "--check-principal", "validate").stdout, b"true\n")
+
+    def test_a_failing_result_does_not_execute_postconditions(self):
+        source = 'bool err(str) fail() ensures false { return err("expected") }'
+        out = self.report(source, "fail").stdout
+        self.assertIn(b"reasons err(str)", out)
+        self.assertNotIn(b"PostconditionFailed", out)
+        self.source(source + '\nprint(match fail() { ok(x) => x, err(str _) => true })')
+        self.assertEqual(self.command("run", "--check-principal", "fail").stdout, b"true\n")
+
+    def test_assertions_and_loop_invariants_share_predicate_typing(self):
+        source = """
+guard(bool flag) {
+    while false invariant flag {
+        assert flag
+    }
+    return flag
+}
+"""
+        report = self.report(source, "guard").stdout
+        self.assertIn(b"effects ...", report)
+        self.source(source + "print(guard(true))")
+        self.assertEqual(self.command("run", "--check-principal", "guard").stdout, b"true\n")
+        bad = self.report("f() { while false invariant 2 {}; return true }", "f", 1)
+        self.assertIn(b"incompatible types", bad.stderr)
+        bad = self.report("bool bad() { assert false; return true }", "bad", 1)
+        self.assertIn(b"panic(AssertionFailed)", bad.stderr)
+
+    def test_bare_returns_and_fallthrough_have_void_shape(self):
+        source = """
+f(bool flag) { if flag { return }; return }
+g() { assert true }
+h() {}
+"""
+        for function in ("f", "g", "h"):
+            self.assertIn(b" -> void", self.report(source, function).stdout)
+        self.source(source + "f(true)\ng()\nh()\nprint(true)")
+        self.assertEqual(self.command("run", "--check-principal", "h").stdout, b"true\n")
+
     def test_annotated_results_and_typed_callable_views_seed_shape_constraints(self):
         report = self.report("int64 accept(int8 value) { return value }", "accept").stdout
         self.assertIn(b"accept(value: int8) -> int64", report)
