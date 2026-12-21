@@ -1523,6 +1523,44 @@ print(window(text, 1, 2), head(text))
             with self.subTest(source=source):
                 self.assertIn(diagnostic, self.report(source, "bad", 1).stderr)
 
+    def test_comparison_chain_uses_one_middle_operand_and_preserves_short_circuit(self):
+        source = """
+atomic wrap int calls
+next_value(int value) { calls.add(1); return value }
+run_chain(lo, hi) { return lo < next_value(2) < next_value(hi) }
+print(run_chain(3, 4), calls.load())
+print(run_chain(1, 4), calls.load())
+"""
+        out = self.report(source, "run_chain").stdout
+        self.assertIn(b"  predicate < (", out)
+        self.assertIn(b"thread.atomic", out)
+        self.assertEqual(self.command("run", "--check-principal", "run_chain").stdout, b"false 1\ntrue 3\n")
+
+    def test_comparison_chain_shares_the_middle_type_variable(self):
+        out = self.report("in_range(low, value, high) { return low <= value < high }", "in_range").stdout
+        self.assertIn(b"operator <= (t0, t1)", out)
+        self.assertIn(b"operator < (t1, t2)", out)
+        self.assertIn(b"predicate <", out)
+        self.assertEqual(self.command("lower", "--principal", "in_range", "-j4", "--no-cache").stdout, out)
+
+    def test_comparison_chain_checks_each_link_and_keeps_taint(self):
+        result = self.report("bad(int x) { return 0 < x < false }", "bad", 1)
+        self.assertIn(b"incompatible", result.stderr)
+        source = """
+check_chain(int low, int mid, tainted int high) { return low <= mid < high }
+"""
+        out = self.report(source, "check_chain").stdout
+        self.assertIn(b"tainted bool <: ", out)
+
+    def test_comparison_chain_in_a_proof_clause(self):
+        source = """
+int accept(int n) prove requires 0 <= n < 10 { return n }
+print(accept(3))
+"""
+        out = self.report(source, "accept").stdout
+        self.assertIn(b"accept(n: int)", out)
+        self.assertEqual(self.command("run", "--check-principal", "accept").stdout, b"3\n")
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("parts(xs) { return xs[1, 2] }", "parts", 1)
         self.assertIn(b"multi-index access", failure.stderr)

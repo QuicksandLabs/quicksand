@@ -25,7 +25,7 @@ static const FlowBinding *local_binding(const FlowBinding *binding, Token *name)
 }
 
 static bool principal_atom(Type type) {
-    if (type_atom_set(type) || string(type) || type_plain_list(type) || pointer_type(type) ||
+    if (type_atom_set(unqualified(type)) || string(type) || type_plain_list(type) || pointer_type(type) ||
         (table_type(type) && !open_type(type)))
         return true;
     Record *view = record(type);
@@ -655,17 +655,26 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         return symbolic_operation(s, scope, n->mode, left, right, true, n->token);
     }
     case CHAIN: {
-        if (n->b->next) unsupported(n->token, "this comparison chain in principal inference");
         unsigned left = expression_type(s, scope, n->a, depth + 1);
-        unsigned right = expression_type(s, scope, n->b->a, depth + 1);
         if (n->b->mode == CONTAINS) {
+            unsigned right = expression_type(s, scope, n->b->a, depth + 1);
             unsigned result = type_boolean();
             unsigned access = type_index_shape(s->solver, left, result, false, true, n->token);
             type_require_subtype(s->solver, right, access, n->token);
             type_effect_add(s->solver, scope->effects, 0, true);
             return result;
         }
-        return symbolic_operation(s, scope, n->b->mode, left, right, true, n->b->token);
+        bool first = true;
+        TypeTermId result = type_boolean();
+        for (Node *part = n->b; part; part = part->next) {
+            unsigned right = expression_type(s, scope, part->a, depth + 1);
+            unsigned comparison = symbolic_operation(s, scope, part->mode, left, right, true, part->token);
+            result = first ? comparison : type_predicate_join(s->solver, result, comparison,
+                                                               scope->function->module, part->token);
+            first = false;
+            left = right;
+        }
+        return result;
     }
     case TUPLE: {
         TypeTermId fields[MAX_ARGS];
@@ -2060,7 +2069,7 @@ void principal_type(Program *p, const char *name) {
     for (const TypeOperation *op = type_operations(s->solver); op; op = op->next) {
         if (op->solved) continue;
         const char *kind = op->method ? "method" : op->cast_target ? "cast" : op->formatting ? "format" :
-                           op->range ? "range" : op->address ? "borrow" : "operator";
+                           op->range ? "range" : op->address ? "borrow" : op->predicate_join ? "predicate" : "operator";
         const char *label_text = op->method ? op->method->text : op->cast_target ? type_string(op->cast_target) : op->site->text;
         printf("  %s %s (", kind, label_text);
         print_shape(s, op->left);

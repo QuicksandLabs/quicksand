@@ -311,6 +311,16 @@ TypeTermId type_operator(TypeSolver *s, Operator op, TypeTermId left, TypeTermId
     return operation->result;
 }
 
+TypeTermId type_predicate_join(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site) {
+    TypeTermId allowed = type_atom(s, BOOL | TAINT, site);
+    type_require_subtype(s, left, allowed, site);
+    type_require_subtype(s, right, allowed, site);
+    TypeTermId result = type_operator(s, POS, left, right, true, module, site);
+    s->last_operation->predicate_join = true;
+    type_require_subtype(s, result, allowed, site);
+    return result;
+}
+
 TypeTermId type_method_operation(TypeSolver *s, TypeTermId receiver, const TypeTermId *args,
                                  unsigned count, Module *module, Token *method, Token *site) {
     TypeTermId result = type_operator(s, ADD, receiver, 0, false, module, site);
@@ -473,6 +483,11 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
     Type left = type_single_atom(s, op->left);
     Type right = op->binary ? type_single_atom(s, op->right) : UNKNOWN;
     if (!left || (op->binary && !right)) return UNKNOWN;
+    if (op->predicate_join) {
+        if (unqualified(left) != BOOL || unqualified(right) != BOOL)
+            error(op->site, "comparison chain requires boolean comparisons");
+        return BOOL | ((left | right) & TAINT);
+    }
     if (op->address) {
         if (integer(left) || floating(left) || unqualified(left) == BOOL)
             return POINTER_TYPE | left | (op->read_only ? CONST_POINTER : 0);
@@ -531,7 +546,7 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
 }
 
 static Function *body_operator_candidate(const TypeSolver *s, const TypeOperation *op, Type *arguments) {
-    if (op->method || op->cast_target || op->formatting || op->range || op->address) return NULL;
+    if (op->method || op->cast_target || op->formatting || op->range || op->address || op->predicate_join) return NULL;
     Type left = type_single_atom(s, op->left);
     Type right = op->binary ? type_single_atom(s, op->right) : UNKNOWN;
     if (!left || (op->binary && !right) || (!record(left) && !record(right))) return NULL;
