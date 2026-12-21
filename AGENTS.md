@@ -29,4 +29,4 @@
 
 ## Repository hygiene
 
-- Keep temporary work under `build/` or a private temporary directory. Remove it when finished. Commit only required source, tests, build inputs, logo assets, this file, contributor skills, the latest spec, the minimal README with the 0BSD text, and README fixtures used by tests. Never commit binaries, caches, reports, scratch files, or extra documentation.
+- Keep temporary work under `build/` or a private temporary directory. Commit only required source, tests, build inputs, logo assets, this file, contributor skills, the latest spec, the minimal README with the 0BSD text, and README fixtures used by tests. Never commit binaries, caches, reports, scratch files, or extra documentation.
