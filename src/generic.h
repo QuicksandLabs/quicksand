@@ -139,6 +139,7 @@ void implements_rule(Record *r, Token *site, TypeRule *rule);
 void check_implementations(Program *p);
 void check_implementation(Program *p, Record *r);
 void validate_interfaces(Program *p);
+bool type_list_accepts(const TypeRule *rule, Type type);
 void require_type(Check *s, TypeRule *rule, Type type, Token *site);
 bool callable_waits(Function *f, int index, Type actual, Type *bindings);
 Function *callable_bound(Function *f, int index);

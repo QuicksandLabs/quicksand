@@ -707,6 +707,7 @@ static void print_shape(const Inference *s, unsigned id) {
         }
         printf(")");
         break;
+    case TYPE_LIST_SHAPE: printf("%s", t->rule->name->text); break;
     case PATTERN_BIND_SHAPE:
         printf("bind %s: ", t->field->text);
         print_shape(s, t->result);
@@ -1125,24 +1126,61 @@ static const FlowDriver symbolic_driver = {
     symbolic_join, symbolic_step, symbolic_reject
 };
 
+static bool supported_principal_rule(const TypeRule *rule) {
+    if (!rule) return true;
+    if (rule->open) return false;
+    if (rule->kind == CALLABLE || rule->kind == TYPE_LIST) return true;
+    if (rule->kind != STRUCTURAL) return false;
+    for (const TypeMember *member = rule->members; member; member = member->next)
+        if (member->method || member->signature->result_access) return false;
+    return true;
+}
+
+static void principal_bound(Inference *s, TypeTermId value, const TypeRule *rule, Token *site, unsigned depth) {
+    if (!rule) return;
+    if (rule->kind == TYPE_LIST) {
+        type_require_type_list(s->solver, value, rule, site);
+    } else if (rule->kind == CALLABLE) {
+        TypeTermId arrow = callable_shape(s, rule, rule->module, site, depth + 1);
+        type_require_subtype(s->solver, value, arrow, site);
+    } else {
+        for (const TypeMember *member = rule->members; member; member = member->next) {
+            const Function *f = member->signature;
+            TypeTermId field_type = type_variable(s->solver, f->name);
+            TypeTermId field = type_field(s->solver, f->name, rule->module, field_type, false);
+            TypeTermId exact = concrete_shape(s, f->result, rule->module, site, depth + 1);
+            type_require_subtype(s->solver, value, field, site);
+            type_require_subtype(s->solver, field_type, exact, site);
+            type_require_subtype(s->solver, exact, field_type, site);
+        }
+    }
+}
+
 static bool supported_principal_scheme(const Function *f) {
     const Scheme *scheme = f->scheme;
     if (!scheme) return true;
     if (scheme->dimensions || scheme->dependent || scheme->count > MAX_ARGS) return false;
     for (unsigned j = 0; j < scheme->count; ++j) {
         const Formal *formal = &scheme->formals[j];
-        if (!formal->by_type || formal->bound || formal->dimension || formal->callable || formal->anchor < 0)
+        if (!formal->by_type || !supported_principal_rule(formal->bound) || formal->dimension || formal->callable || formal->anchor < 0)
             return false;
     }
-    if (scheme->result && (scheme->result != variable_type(variable_index(scheme->result)) ||
+    if (scheme->result && (list_leaf(scheme->result) != variable_type(variable_index(scheme->result)) ||
         variable_index(scheme->result) >= scheme->count)) return false;
     for (int j = 0; j < f->count; ++j) {
         const TypePattern *p = &scheme->parameters[j];
-        if (p->application || (p->rule && (p->rule->kind != CALLABLE || p->rule->open))) return false;
-        if (p->variable && (p->variable != variable_type(variable_index(p->variable)) ||
+        if (p->application || !supported_principal_rule(p->rule)) return false;
+        if (p->variable && (list_leaf(p->variable) != variable_type(variable_index(p->variable)) ||
             variable_index(p->variable) >= scheme->count)) return false;
     }
     return true;
+}
+
+static TypeTermId generic_layout(TypeSolver *s, Type pattern, const TypeTermId *formals, Token *site) {
+    TypeTermId type = formals[variable_index(pattern)];
+    for (unsigned depth = list_depth(pattern); depth; --depth)
+        type = type_freeze_shape(s, type_list_shape(s, type, site), site);
+    return type;
 }
 
 static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *parent,
@@ -1164,9 +1202,13 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
         type_outcome_limit(s->solver, scope.effects, f->outcomes, f->name);
     int visible = f->count - f->captures;
     TypeTermId formals[MAX_ARGS];
-    if (f->scheme)
-        for (unsigned j = 0; j < f->scheme->count; ++j)
-            formals[j] = type_variable(s->solver, f->scheme->formals[j].name);
+    if (f->scheme) {
+        for (unsigned j = 0; j < f->scheme->count; ++j) {
+            Formal *formal = &f->scheme->formals[j];
+            formals[j] = type_variable(s->solver, formal->name);
+            principal_bound(s, formals[j], formal->bound, formal->name, depth);
+        }
+    }
     for (int j = 0; j < f->count; ++j) {
         Param *a = &f->params[j];
         if ((a->type && !principal_atom(a->type) && !callable_view_rule(a->type)) ||
@@ -1174,7 +1216,7 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
             unsupported(a->name, "this parameter in principal inference");
         const TypePattern pattern = f->scheme ? f->scheme->parameters[j] : (TypePattern){0};
         if (j >= visible) scope.parameters[j] = captures[j - visible];
-        else if (pattern.variable) scope.parameters[j] = formals[variable_index(pattern.variable)];
+        else if (pattern.variable) scope.parameters[j] = generic_layout(s->solver, pattern.variable, formals, a->name);
         else if (pattern.rule) scope.parameters[j] = callable_shape(s, pattern.rule, f->module, a->name, depth + 1);
         else if (a->type) scope.parameters[j] = concrete_shape(s, a->type, f->module, a->name, depth + 1);
         else scope.parameters[j] = type_variable(s->solver, a->name);
@@ -1184,7 +1226,7 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
     if (!flow.valid || !flow.complete) unsupported(f->name, "a missing return path in principal inference");
     if (f->result || (f->scheme && f->scheme->result)) {
         TypeTermId declared = f->result ? concrete_shape(s, f->result, f->module, f->name, depth + 1) :
-                                        formals[variable_index(f->scheme->result)];
+                                        generic_layout(s->solver, f->scheme->result, formals, f->name);
         type_require_subtype(s->solver, flow.result, declared, f->name);
         flow.result = declared;
     }
@@ -1269,14 +1311,19 @@ static Type call_shape(Program *p, Function *f, const Type *args, TypeSolver *so
         unsigned bound = type_arguments_of(&scheme)[j];
         type_require_subtype(s.solver, actual, bound, site);
         if (f->scheme && f->scheme->parameters[j].variable) {
-            unsigned id = variable_index(f->scheme->parameters[j].variable);
-            if (bindings[id] && bindings[id] != args[j])
+            Type template = f->scheme->parameters[j].variable;
+            unsigned id = variable_index(template);
+            if (list_depth(template) > list_depth(args[j]))
+                error(site, "generic argument has too few list levels");
+            Type binding = match_parameter(template, args[j]);
+            if (bindings[id] && bindings[id] != binding)
                 error(site, "generic '%s' requires the same type for every argument", f->scheme->formals[id].name->text);
-            bindings[id] = args[j];
+            bindings[id] = binding;
             type_require_subtype(s.solver, bound, actual, site);
         }
     }
     solve_inference(&s, &scheme, f->name);
+    type_check_lists(s.solver, true);
     type_check_operators(s.solver);
     type_check_indexes(s.solver, true);
     type_check_stores(s.solver, true);
@@ -1532,6 +1579,7 @@ void principal_type(Program *p, const char *name) {
     Inference *s = &inference;
     const TypeTerm *type = type_term(s->solver, infer_function(s, f, NULL, 0, NULL));
     solve_inference(s, type, f->name);
+    type_check_lists(s->solver, false);
     type_check_indexes(s->solver, false);
     type_check_stores(s->solver, false);
     printf("%s(", f->name->text);

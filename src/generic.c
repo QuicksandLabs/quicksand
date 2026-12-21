@@ -409,6 +409,17 @@ Function *callable_bound(Function *f, int index) {
     return rule && rule->kind == CALLABLE ? rule->members->signature : NULL;
 }
 
+bool type_list_accepts(const TypeRule *rule, Type type) {
+    unsigned lo = 0, hi = rule->count;
+    while (lo < hi) {
+        unsigned at = lo + (hi - lo) / 2;
+        if (rule->types[at] == type) return true;
+        if (rule->types[at] < type) lo = at + 1;
+        else hi = at;
+    }
+    return false;
+}
+
 void require_type(Check *s, TypeRule *rule, Type type, Token *site) {
     if (!rule) return;
     if (rule->kind == CALLABLE) {
@@ -416,13 +427,7 @@ void require_type(Check *s, TypeRule *rule, Type type, Token *site) {
         return;
     }
     if (rule->kind == TYPE_LIST) {
-        unsigned lo = 0, hi = rule->count;
-        while (lo < hi) {
-            unsigned at = (lo + hi) / 2;
-            if (rule->types[at] == type) return;
-            if (rule->types[at] < type) lo = at + 1;
-            else hi = at;
-        }
+        if (type_list_accepts(rule, type)) return;
         error(site, "%s is not accepted by type list %s", type_string(type), rule->name->text);
     }
     Record *r = record(type);

@@ -139,6 +139,27 @@ void type_require_subtype(TypeSolver *s, TypeTermId lower, TypeTermId upper, Tok
     a->outgoing = b->incoming = edge;
 }
 
+void type_require_type_list(TypeSolver *s, TypeTermId value, const TypeRule *rule, Token *site) {
+    TypeTermId expected = shape(s, TYPE_LIST_SHAPE, site);
+    s->nodes[expected].term.rule = rule;
+    type_require_subtype(s, value, expected, site);
+}
+
+void type_check_lists(TypeSolver *s, bool concrete) {
+    for (unsigned i = 1; i < s->edge_count; ++i) {
+        const Bound *bound = &s->edges[i];
+        const TypeTerm *expected = type_term(s, bound->upper);
+        if (expected->kind != TYPE_LIST_SHAPE) continue;
+        Type type = type_single_atom(s, bound->lower);
+        if (!type) {
+            if (concrete) unsupported(bound->site, "an unresolved type-list bound in principal inference");
+        } else if (type != NEVER && !type_list_accepts(expected->rule, type)) {
+            error(bound->site, "%s is not accepted by type list %s", type_string(type),
+                  expected->rule->name->text);
+        }
+    }
+}
+
 void type_require_store(TypeSolver *s, TypeTermId value, TypeTermId storage, Token *site) {
     if (++s->work > SOLVER_WORK) error(site, "type solver work limit reached");
     if (s->store_count == SOLVER_EDGES) error(site, "type solver store limit reached");
@@ -639,7 +660,7 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
                 type_require_subtype(s, bound.lower, s->edges[edge].upper, bound.site);
         }
         if (a->term.kind == VARIABLE_SHAPE || b->term.kind == VARIABLE_SHAPE ||
-            (a->term.kind == ATOM_SHAPE && a->term.atom == NEVER)) continue;
+            b->term.kind == TYPE_LIST_SHAPE || (a->term.kind == ATOM_SHAPE && a->term.atom == NEVER)) continue;
         if (b->term.kind == ITERABLE_SHAPE) {
             TypeTermId item = b->term.result;
             if (a->term.kind == LIST_SHAPE || a->term.kind == GENERATOR_SHAPE) {

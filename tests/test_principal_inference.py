@@ -1044,6 +1044,42 @@ print(change(Point(3, 8), 6))
         self.source(source)
         self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"9\n")
 
+    def test_principal_open_variables_retain_finite_type_bounds(self):
+        source = """
+type Allowed = int | str
+generic T = Allowed
+T identity(T value) { return value }
+"""
+        self.assertIn(b"t0 <: Allowed", self.report(source, "identity").stdout)
+        self.source(source + 'print(identity(5), identity("ok"))')
+        self.assertEqual(self.command("run", "--check-principal", "identity").stdout, b"5 ok\n")
+        self.source(source + "print(identity(false))")
+        self.assertIn(b"not accepted by type list Allowed",
+                      self.command("check", "--check-principal", "identity", status=1).stderr)
+
+    def test_structural_generic_field_bounds_are_preserved(self):
+        source = """
+generic T = { int id }
+int read(T value) { return value.id }
+class Item { int id; bool ready }
+"""
+        proof = self.report(source, "read").stdout
+        self.assertIn(b"<: {id:", proof)
+        self.source(source + "print(read(Item(7, true)))")
+        self.assertEqual(self.command("run", "--check-principal", "read").stdout, b"7\n")
+
+    def test_generic_list_and_scalar_positions_share_the_element_type(self):
+        source = """
+generic T
+list(T) err panic prepend(list(T) xs, T first) { return [first, xs[0]] }
+"""
+        out = self.report(source, "prepend").stdout
+        self.assertIn(b"prepend(xs: list(t0), first: t0) -> list(t0)", out)
+        self.source(source + 'print(prepend([2, 3], 1), prepend(["b"], "a"))')
+        self.assertEqual(self.command("run", "--check-principal", "prepend").stdout, b"[1, 2] [a, b]\n")
+        self.source(source + 'print(prepend([2, 3], "wrong"))')
+        self.assertIn(b"cannot convert str to int", self.command("check", "--check-principal", "prepend", status=1).stderr)
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("parts(xs) { return xs[1:] }", "parts", 1)
         self.assertIn(b"this expression in principal inference", failure.stderr)
