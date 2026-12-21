@@ -1,4 +1,5 @@
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
 import subprocess
@@ -8,6 +9,35 @@ ROOT = Path(__file__).resolve().parents[2]
 TOOLS = ("lean", "esbmc", "eva", "wp")
 FRAMAC = ["frama-c", "-machdep", "x86_64", "-cpp-extra-args=-Isrc"]
 RELOCATION = "tests/verification/relocation.c"
+
+INVENTORY = (
+    ("Lexing and parsing", "C/Python and fuzz regression tests", "Formal syntax model and parser refinement"),
+    ("Type, effect and ownership checking", "Conformance and negative tests", "Soundness of checked programs and lowering assumptions"),
+    ("Numeric semantics and range analysis", "Lean arithmetic models, replay, bounded C division harness",
+     "Relate all IR transfers and emitted arithmetic to the source model"),
+    ("Native instruction selection and code layout", "Bounded C encoding and relocation harnesses; EVA and WP relocation checks",
+     "Prove register assignment, complete lowering, ELF assembly and cross-target execution"),
+    ("Cache and incremental builds", "Cold/warm equivalence tests and artifact validation",
+     "Sound invalidation and validated reuse relative to clean compilation"),
+    ("Allocator and row representation", "Lean layout models, bounded ESBMC C layout harnesses and direct C tests",
+     "Relate full allocator, ownership, lifetimes and row operations to the models"),
+    ("Runtime text, collections and I/O", "C and executable conformance tests",
+     "Specify and verify runtime state, bounds, failure paths and host contracts"),
+    ("Concurrency and task runtime", "Deterministic, sanitizer and race regression tests",
+     "Memory model, scheduler assumptions and concurrent ownership"),
+)
+
+
+def print_inventory():
+    print("Verification inventory (coverage, not a pass report)")
+    for component, evidence, gap in INVENTORY:
+        print(f"{component}: {evidence}. Open: {gap}.")
+    print("Row layout detail:")
+    print("  Model: Lean layout arithmetic; not a refinement proof of the C implementation.")
+    print("  Direct C tests: production row helpers, boundary and overflow examples.")
+    print("  Bounded C check: production row_payload and row_capacity with symbolic 64-bit inputs,")
+    print("    for pitch 24 and quantum 8, or block 16 and pitch 320; budgets up to MAX_HEAP.")
+    print("  Open: all legal layouts, memory operations, and their relation to the model.")
 
 
 def commands(tool, large):
@@ -21,6 +51,7 @@ def commands(tool, large):
         yield [*checked, "-D", f"RELOCATION_BYTES={size}", RELOCATION]
         yield [*checked, "tests/verification/risc.c"]
         yield [*checked, "tests/verification/heap.c"]
+        yield [*checked, "tests/verification/rows.c"]
         yield [*common, "tests/verification/floordiv.c"]
     elif tool == "eva":
         yield [*FRAMAC, "-eva", "-eva-precision", "4", "-eva-slevel", "65536", RELOCATION]
@@ -50,28 +81,45 @@ def verified(tool, output):
     return False
 
 
+def run_tool(tool, large):
+    log = []
+    for command in commands(tool, large):
+        log.append(" ".join(command))
+        try:
+            result = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    timeout=1800 if large else 600, text=True)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            log.append(str(error))
+            return False, log
+        if result.returncode or not verified(tool, result.stdout):
+            log.extend([result.stdout, f"Verification incomplete for {tool}"])
+            return False, log
+        for line in result.stdout.splitlines():
+            if "properties failed" in line or "Proved goals:" in line or "alarms generated" in line:
+                log.append(line.strip())
+    return True, log
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--tool", action="append", choices=TOOLS)
     parser.add_argument("--large", action="store_true")
+    parser.add_argument("--jobs", type=int, default=1)
+    parser.add_argument("--inventory", action="store_true", help="list verification coverage and open obligations")
     args = parser.parse_args()
-    for tool in args.tool or TOOLS:
-        for command in commands(tool, args.large):
-            print(" ".join(command), flush=True)
-            try:
-                result = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                        timeout=1800 if args.large else 600, text=True)
-            except (OSError, subprocess.TimeoutExpired) as error:
-                print(error, file=sys.stderr)
-                return 1
-            if result.returncode or not verified(tool, result.stdout):
-                print(result.stdout, file=sys.stderr)
-                print(f"Verification incomplete for {tool}", file=sys.stderr)
-                return 1
-            for line in result.stdout.splitlines():
-                if "properties failed" in line or "Proved goals:" in line or "alarms generated" in line:
-                    print(line.strip())
-    return 0
+    if args.inventory:
+        if args.tool or args.large:
+            parser.error("--inventory cannot be combined with proof execution options")
+        print_inventory()
+        return 0
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
+    selected = tuple(dict.fromkeys(args.tool or TOOLS))
+    with ThreadPoolExecutor(max_workers=min(args.jobs, len(selected))) as pool:
+        results = list(pool.map(lambda tool: run_tool(tool, args.large), selected))
+    for ok, log in results:
+        print("\n".join(log), file=sys.stdout if ok else sys.stderr, flush=True)
+    return int(not all(ok for ok, _ in results))
 
 
 if __name__ == "__main__":

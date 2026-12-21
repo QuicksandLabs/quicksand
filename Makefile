@@ -4,6 +4,8 @@ CPPFLAGS += -D_XOPEN_SOURCE=700 -Isrc -Ibuild
 CFLAGS ?= -O2
 WARN = -std=c17 -Wall -Wextra -Wpedantic -Werror -Wformat=2 -Wshadow
 THREADS = -pthread
+TEST_JOBS ?= 1
+FUZZ_JOBS ?= 4
 HARDEN = -fstack-protector-strong -D_FORTIFY_SOURCE=3 -fPIE
 LINK = -pie -Wl,-z,relro,-z,now,-z,noexecstack
 RTFLAGS = -Os -ffreestanding -ffunction-sections -fdata-sections -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-builtin -fPIC -fvisibility=hidden -ffp-contract=off -mno-red-zone
@@ -139,8 +141,15 @@ build/quartz-test: $(QUARTZ_TEST) src/quartz_linear.h | build
 build/digest-test: tests/digest.c build/digest.o build/core.o
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(THREADS) $^ -o $@
 
-test: qs build/numeric build/runtime-test build/team-test build/placement-test build/placement-team-test build/ranges build/branches build/compiler-memory build/artifacts build/x86-test build/risc-test build/digest-test build/quartz-test
+build/heap-layout-test: tests/heap_layout.c src/row_layout.h src/heap_layout.h src/types.h Makefile | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $< -o $@
+
+build/heap-layout-sanitize: tests/heap_layout.c src/row_layout.h src/heap_layout.h src/types.h Makefile | build
+	$(CC) $(CPPFLAGS) $(WARN) $(SAN) -no-pie $< -o $@
+
+test: qs build/heap-layout-test build/numeric build/runtime-test build/team-test build/placement-test build/placement-team-test build/ranges build/branches build/compiler-memory build/artifacts build/x86-test build/risc-test build/digest-test build/quartz-test
 	./build/quartz-test
+	./build/heap-layout-test
 	./build/runtime-test
 	./build/team-test
 	./build/placement-test
@@ -151,7 +160,7 @@ test: qs build/numeric build/runtime-test build/team-test build/placement-test b
 	./build/compiler-memory
 	./build/x86-test
 	./build/risc-test
-	QS_IMAGE_TEST=build/artifacts python3 -B -m unittest discover -s tests
+	QS_IMAGE_TEST=build/artifacts python3 -B tests/run_tests.py --jobs $(TEST_JOBS)
 
 SAN = -DQS_AUDIT_NATIVE -O1 -g -fno-omit-frame-pointer -fno-sanitize-recover=all -fsanitize=address,undefined,float-cast-overflow
 FUZZ_CASES ?= 10000
@@ -189,8 +198,9 @@ build/quartz-sanitize: $(QUARTZ_TEST) src/quartz_linear.h | build
 build/digest-sanitize: tests/digest.c build/san-digest.o build/san-core.o
 	$(CC) $(CPPFLAGS) $(WARN) $(SAN) $(THREADS) -no-pie $^ -o $@
 
-sanitize: build/qs-sanitize build/numeric-sanitize build/runtime-sanitize build/team-sanitize build/placement-sanitize build/ranges-sanitize build/branches-sanitize build/compiler-memory-sanitize build/artifacts-sanitize build/x86-sanitize build/risc-sanitize build/digest-test build/digest-sanitize build/quartz-sanitize
+sanitize: build/heap-layout-sanitize build/qs-sanitize build/numeric-sanitize build/runtime-sanitize build/team-sanitize build/placement-sanitize build/ranges-sanitize build/branches-sanitize build/compiler-memory-sanitize build/artifacts-sanitize build/x86-sanitize build/risc-sanitize build/digest-test build/digest-sanitize build/quartz-sanitize
 	./build/quartz-sanitize
+	./build/heap-layout-sanitize
 	./build/runtime-sanitize
 	./build/team-sanitize
 	./build/placement-sanitize
@@ -200,15 +210,15 @@ sanitize: build/qs-sanitize build/numeric-sanitize build/runtime-sanitize build/
 	./build/compiler-memory-sanitize
 	./build/x86-sanitize
 	./build/risc-sanitize
-	QS=build/qs-sanitize QS_IMAGE_TEST=build/artifacts-sanitize QS_DIGEST_TEST=build/digest-sanitize python3 -B -m unittest discover -s tests
+	QS=build/qs-sanitize QS_IMAGE_TEST=build/artifacts-sanitize QS_DIGEST_TEST=build/digest-sanitize python3 -B tests/run_tests.py --jobs $(TEST_JOBS)
 
 fuzz: build/qs-sanitize
-	QS=build/qs-sanitize python3 -B tests/fuzz.py --cases $(FUZZ_CASES)
+	QS=build/qs-sanitize python3 -B tests/fuzz.py --cases $(FUZZ_CASES) --jobs $(FUZZ_JOBS)
 
 examples: qs
 	python3 -B tests/example_runner.py $(EXAMPLE_ARGS)
 
-verify: qs | build
+verify: $(if $(filter --inventory,$(VERIFY_ARGS)),,qs)
 	python3 -B tests/verification/run.py $(VERIFY_ARGS)
 
 bench: qs
