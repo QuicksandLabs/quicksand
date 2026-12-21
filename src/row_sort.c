@@ -159,3 +159,40 @@ Ref sorted_copy(Check *s, Token *site, Ref list) {
     result.type = list.type;
     return result;
 }
+
+static Ref list_item(Check *s, Token *site, Ref list, int index) {
+    if (row_record(list.type)) return row_get(s, site, list, index, 0, false);
+    int dst = slots(s, site, 1);
+    emit(s, site, GET, dst, list.slot, index, list_info(list.type));
+    return reference(dst, element(list.type));
+}
+
+Ref list_extreme(Check *s, Token *site, Ref list, bool maximum, Node *key) {
+    int length = slots(s, site, 1);
+    emit(s, site, LENGTH, length, list.slot, 0, 0);
+    Label *empty = label(), *found = label(), *loop = label(), *keep = label(), *done = label();
+    int best = constant(s, site, I64, 0).slot, index = constant(s, site, I64, 1).slot;
+    int one = constant(s, site, I64, 1).slot;
+    jump(s, site, IF_FALSE, length, empty);
+    test(s, site, index, GE, length, found);
+    bind_label(s, loop);
+    Ref item = list_item(s, site, list, index), current = list_item(s, site, list, best);
+    if (key) {
+        item = sort_key(s, site, key, item);
+        current = sort_key(s, site, key, current);
+    }
+    Ref better = maximum ? before(s, site, current, item) : before(s, site, item, current);
+    jump(s, site, IF_FALSE, better.slot, keep);
+    emit(s, site, COPY, best, index, 0, I64);
+    bind_label(s, keep);
+    emit(s, site, MATH, index, index, one, I64 | (ADD << 8));
+    test(s, site, index, LT, length, loop);
+    jump(s, site, JUMP, 0, found);
+    bind_label(s, empty);
+    fallible(s, emit(s, site, FAIL, 0, 0, 0, NONE), NONE);
+    bind_label(s, found);
+    Ref result = list_item(s, site, list, best);
+    bind_label(s, done);
+    result.type |= list.type & TAINT;
+    return result;
+}
