@@ -53,6 +53,7 @@ print(absolute(-7))""", "absolute", 32),
     ("narrow(int n) { return (uint8)n }", "narrow", 32),
     ("add(wrap int8 n) { return n+120 }", "add", 32),
     ("shift(uint64 n) { return n << 2 }", "shift", 32),
+    ("fold(int8 n) { return sum(x for x in 1..(int)n if x > 2) }\nprint(fold(5))", "fold", 32),
     ("flip(bool value) { if value {return 0};return 1 }", "flip", 2),
     ("check(int n) requires n > 0 ensures result >= 0 { return floordiv(n,2) }", "check", 32),
 )

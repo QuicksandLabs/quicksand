@@ -64,4 +64,16 @@ theorem floordiv (a b q r : Int) (quotient : a = b * q + r)
     omega
   · omega
 
+theorem inclusiveRangeSuccessor (minimum cursor endpoint maximum : Int)
+    (lower : minimum ≤ cursor) (upper : endpoint ≤ maximum)
+    (advancing : cursor < endpoint) :
+    minimum ≤ cursor + 1 ∧ cursor + 1 ≤ endpoint ∧ cursor + 1 ≤ maximum ∧
+    endpoint - (cursor + 1) < endpoint - cursor := by
+  omega
+
+theorem inclusiveRangeTerminal (cursor endpoint : Int)
+    (active : cursor ≤ endpoint) (terminal : ¬ cursor < endpoint) :
+    cursor = endpoint := by
+  omega
+
 end Quicksand
