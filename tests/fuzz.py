@@ -130,8 +130,8 @@ def check(case):
         return result.returncode
 
 
-def cases(count):
-    for i in range(count):
+def cases(count, start=0):
+    for i in range(start, start + count):
         yield i, mutate(i)
     for prefix, suffix in [
         (b"(", b")"), (b"!", b""), (b'print(f"{', b'}")'),
@@ -156,8 +156,11 @@ def cases(count):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--cases", type=int, default=2000)
+    parser.add_argument("--start", type=int, default=0, help="first deterministic mutation index")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
+    if args.start < 0 or args.cases < 0 or args.jobs < 1:
+        parser.error("start and case count must be nonnegative; jobs must be positive")
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-        results = list(pool.map(check, cases(args.cases)))
+        results = list(pool.map(check, cases(args.cases, args.start)))
     print(f"{len(results)} mutation and depth cases, {sum(results)} safely rejected")

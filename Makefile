@@ -6,6 +6,10 @@ WARN = -std=c17 -Wall -Wextra -Wpedantic -Werror -Wformat=2 -Wshadow
 THREADS = -pthread
 TEST_JOBS ?= 1
 FUZZ_JOBS ?= 4
+QUICK_TESTS ?= test_compiler test_fuzz_runner test_validation_runner test_verification
+QUICK_FUZZ_CASES ?= 256
+QUICK_FUZZ_START ?= 0
+LEAN ?= lean
 HARDEN = -fstack-protector-strong -D_FORTIFY_SOURCE=3 -fPIE
 LINK = -pie -Wl,-z,relro,-z,now,-z,noexecstack
 RTFLAGS = -Os -ffreestanding -ffunction-sections -fdata-sections -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-builtin -fPIC -fvisibility=hidden -ffp-contract=off -mno-red-zone
@@ -24,7 +28,7 @@ IMAGES = build/base.o build/avx2.o build/team.o build/team_avx2.o \
          build/numa.o build/numa_avx2.o build/numa_team.o build/numa_team_avx2.o
 
 .DELETE_ON_ERROR:
-.PHONY: all clean install test sanitize race fuzz examples verify bench bench-compile
+.PHONY: all clean install test sanitize race fuzz examples verify bench bench-compile quick quick-unit quick-fuzz quick-proof
 all: qs
 
 build:
@@ -147,9 +151,31 @@ build/heap-layout-test: tests/heap_layout.c src/row_layout.h src/heap_layout.h s
 build/heap-layout-sanitize: tests/heap_layout.c src/row_layout.h src/heap_layout.h src/types.h Makefile | build
 	$(CC) $(CPPFLAGS) $(WARN) $(SAN) -no-pie $< -o $@
 
-test: qs build/heap-layout-test build/numeric build/runtime-test build/team-test build/placement-test build/placement-team-test build/ranges build/branches build/compiler-memory build/artifacts build/x86-test build/risc-test build/digest-test build/quartz-test
+SAMPLE_LAYOUT_TEST_HEADERS = src/sample_layout.h src/types.h Makefile
+
+build/sample-layout-test: tests/sample_layout.c $(SAMPLE_LAYOUT_TEST_HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $< -o $@
+
+build/sample-layout-sanitize: tests/sample_layout.c $(SAMPLE_LAYOUT_TEST_HEADERS) | build
+	$(CC) $(CPPFLAGS) $(WARN) $(SAN) -no-pie $< -o $@
+
+quick: quick-unit quick-fuzz quick-proof
+
+quick-unit: qs build/heap-layout-test build/sample-layout-test
+	./build/heap-layout-test
+	./build/sample-layout-test
+	PYTHONPATH=tests python3 -B -m unittest $(QUICK_TESTS)
+
+quick-fuzz: qs
+	QS=./qs python3 -B tests/fuzz.py --cases $(QUICK_FUZZ_CASES) --start $(QUICK_FUZZ_START) --jobs $(FUZZ_JOBS)
+
+quick-proof:
+	$(LEAN) -DwarningAsError=true tests/verification/Arithmetic.lean
+
+test: qs build/heap-layout-test build/sample-layout-test build/numeric build/runtime-test build/team-test build/placement-test build/placement-team-test build/ranges build/branches build/compiler-memory build/artifacts build/x86-test build/risc-test build/digest-test build/quartz-test
 	./build/quartz-test
 	./build/heap-layout-test
+	./build/sample-layout-test
 	./build/runtime-test
 	./build/team-test
 	./build/placement-test
@@ -198,9 +224,10 @@ build/quartz-sanitize: $(QUARTZ_TEST) src/quartz_linear.h | build
 build/digest-sanitize: tests/digest.c build/san-digest.o build/san-core.o
 	$(CC) $(CPPFLAGS) $(WARN) $(SAN) $(THREADS) -no-pie $^ -o $@
 
-sanitize: build/heap-layout-sanitize build/qs-sanitize build/numeric-sanitize build/runtime-sanitize build/team-sanitize build/placement-sanitize build/ranges-sanitize build/branches-sanitize build/compiler-memory-sanitize build/artifacts-sanitize build/x86-sanitize build/risc-sanitize build/digest-test build/digest-sanitize build/quartz-sanitize
+sanitize: build/heap-layout-sanitize build/sample-layout-sanitize build/qs-sanitize build/numeric-sanitize build/runtime-sanitize build/team-sanitize build/placement-sanitize build/ranges-sanitize build/branches-sanitize build/compiler-memory-sanitize build/artifacts-sanitize build/x86-sanitize build/risc-sanitize build/digest-test build/digest-sanitize build/quartz-sanitize
 	./build/quartz-sanitize
 	./build/heap-layout-sanitize
+	./build/sample-layout-sanitize
 	./build/runtime-sanitize
 	./build/team-sanitize
 	./build/placement-sanitize
