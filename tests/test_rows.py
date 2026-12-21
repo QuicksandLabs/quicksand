@@ -853,9 +853,26 @@ print(teams[0].players, xs, [5, 7, 6].sorted(reverse = true), pairs.sorted(rever
             with self.subTest(layout=layout):
                 self.output(source.replace("LAYOUT", layout), expected)
 
+    def test_keys_on_lists_of_numbers_and_strings(self):
+        self.output("""
+dataclass Bag { str name; list(int) items }
+mut xs = [3, -5, 1, -2, 4]
+print(xs.sorted(key = (x) { return abs(x) }), xs.sorted(key = (x) { return x * x }, reverse = true))
+xs.sort(key = (x) { return -x })
+mut words = ["pear", "fig", "banana", "kiwi"]
+words.sort(key = (w) { return w.len() })
+print(xs, words, ["bb", "a", "ccc"].sorted(key = (w) { return (w.len(), w) }, reverse = true))
+mut bags = [Bag("y", [3, 1, 2])]
+bags[0].items.sort(key = (v) { return -v })
+mut grid = [[3, 1], [2]]
+grid[0].sort(key = (v) { return v })
+print(bags, grid, [[1, 2], [3], []].sorted(key = (r) { return r.len() }))
+""", "[1, -2, 3, 4, -5] [-5, 4, 3, -2, 1]\n[4, 3, 1, -2, -5] [fig, pear, kiwi, banana] [ccc, bb, a]\n"
+             "[Bag(name=y, items=[3, 2, 1])] [[1, 3], [2]] [[], [3], [1, 2]]\n")
+
     def test_rejections(self):
         for source, message in [
-            ("xs = [3, 1]\nprint(xs.sorted(key = (x) { return -x }))", "a sort key on a list of numbers or strings"),
+            ("xs = [[3], [1]]\nprint(xs.sorted())", "ordering is not defined for list(int), sort it with a key"),
             ("xs = [3, 1]\nprint(xs.sorted(3))", "sorted takes only key and reverse"),
             ("let xs = [3, 1]\nlet r = xs[0] > 1\nprint(xs.sorted(reverse = r))", "reverse must be true or false at compile time"),
             ("dataclass P { int x }\nps = [P(1)]\nprint(ps.sorted(reverse = true))", "sorting P requires a total order"),
