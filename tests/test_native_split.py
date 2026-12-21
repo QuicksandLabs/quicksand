@@ -141,7 +141,7 @@ print(sum(6, 7), make().sum(split 4))
             ("print([1].sum(split(4.0)))", "constant integer"),
             ("print([1].sum(split(true)))", "constant integer"),
             ("print([1].sum(split(2, 4)))", "sum accepts"),
-            ("print([1].min(split(4)))", "takes no arguments"),
+            ("print([1].min(split(4)))", "min takes only key"),
             ("print(sum([1], split 4, split(2)))", "duplicate split"),
             ("print(sum([1.0], split 4))", "requires reassociate"),
             ("print([1.0].sum(split(1)))", "requires reassociate"),

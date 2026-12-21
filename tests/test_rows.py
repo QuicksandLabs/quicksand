@@ -879,3 +879,26 @@ print(bags, grid, [[1, 2], [3], []].sorted(key = (r) { return r.len() }))
         ]:
             with self.subTest(source=source):
                 self.reject(source, message)
+
+
+class ExtremeKeys(CompilerCase):
+    def test_min_and_max_with_keys_and_tuples(self):
+        self.output("""
+dataclass P { str name; int age }
+let ps = [P("a", 3), P("b", 1), P("c", 3), P("d", 1)]
+print(ps.min(key = (p) { return p.age }), ps.max(key = (p) { return p.age }))
+let xs = [3, -7, 5]
+print(xs.min(key = (x) { return abs(x) }), xs.max(key = (x) { return abs(x) }), xs.min(), xs.max())
+let pairs = [(2, "b"), (1, "z"), (2, "a")]
+print(pairs.min(), pairs.max(), ["pear", "fig"].max(key = (w) { return w.len() }))
+let grid = [[1, 2], [3], [4, 5, 6]]
+print(grid.max(key = (r) { return r.len() }), ps[1:1].min(key = (p) { return p.age }) ?? P("none", 0))
+""", "P(name=b, age=1) P(name=a, age=3)\n3 -7 -7 5\n(1, z) (2, b) pear\n[4, 5, 6] P(name=none, age=0)\n")
+
+    def test_rejections(self):
+        for source, message in [
+            ("let xs = [3, 1]\nprint(xs.min(3))", "min takes only key"),
+            ("dataclass P { int x }\nlet ps = [P(1)]\nprint(ps.max())", "operator 'max' is not defined for P and P"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)

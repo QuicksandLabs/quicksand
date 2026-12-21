@@ -765,9 +765,17 @@ static Ref reduction(Check *s, Token *site, Ref list, Node *options) {
     if (!sequence(list.type) || string(list.type)) error(site, "%s requires a list", site->text);
     Type type = element(list.type);
     unsigned op = is(site, "sum") ? SUM : is(site, "min") ? MINIMUM : MAXIMUM;
+    if (op != SUM) {
+        Node *key = NULL;
+        for (Node *arg = options; arg; arg = arg->next) {
+            if (!arg->name || !is(arg->name, "key") || key) error(arg->token, "%s takes only key", site->text);
+            key = arg->a;
+        }
+        if (key || (!integer(type) && !floating(type) && !string(type)))
+            return list_extreme(s, site, list, op == MAXIMUM, key);
+    }
     if (!integer(type) && !floating(type) && !(op != SUM && string(type)))
         error(site, "cannot compute %s of %s", site->text, type_string(list.type));
-    if (op != SUM && options) error(site, "%s takes no arguments", site->text);
     unsigned split = options ? reduction_width(s, site, type, options) : 0;
     int dst = slots(s, site, 1);
     Instruction *i = emit(s, site, REDUCE, dst, list.slot, 0, list.type | (op << 8) | (split << 16));
