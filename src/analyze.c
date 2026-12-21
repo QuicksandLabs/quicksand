@@ -555,6 +555,7 @@ void analyze(Program *program) {
                 types[j] = f->params[j].type;
                 ++j;
             }
+            if (f->owner && !f->owner->specializations) continue;
             if (!f->specializations && j == f->count) cpu_entry(program, f, types, false);
         }
     }
