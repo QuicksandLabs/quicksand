@@ -108,6 +108,31 @@ static void size_hints(Program *p) {
     inline_sizes(p);
 }
 
+static void generator_hints(Node *node, Node *unswitched, unsigned depth) {
+    if (depth > 4 * MAX_DEPTH) return;
+    for (Node *n = node; n; n = n->next) {
+        bool loop = n->kind == EACH && n != unswitched && !n->invariants && !n->unroll &&
+                    !n->peel && !n->alignment && !n->interleave;
+        bool comprehension = n->kind == COMPREHENSION || n->kind == GENERATOR;
+        if ((loop || comprehension) && n->b->kind == COMPREHENSION && n->b->mode == BUILD_LIST) {
+            Token *site = n->b->token;
+            printf("%s:%u   List comprehension is consumed once here. Consider a generator to avoid the temporary list; check evaluation order.\n",
+                   site->source->path, site->line);
+        }
+        Node *children[] = {n->a, n->b, n->c, n->d, n->bound, n->invariants};
+        for (unsigned i = 0; i < sizeof(children) / sizeof(*children); ++i)
+            if (children[i]) generator_hints(children[i], n->kind == UNSWITCH ? n->b : NULL, depth + 1);
+    }
+}
+
+static void source_memory_hints(Program *p) {
+    for (Module *m = p->modules; m; m = m->next) {
+        if (m->dependency) continue;
+        for (Function *f = m->functions; f; f = f->next)
+            if (f->body && f->specializations) generator_hints(f->body, NULL, 0);
+    }
+}
+
 static void memory_hints(Program *p) {
     const char *why = p->allocator_mode ? (p->threaded ? "explicit threaded=true" : "explicit threaded=false") :
                       p->spawns ? "reachable thread.spawn" :
@@ -177,5 +202,8 @@ void hints(Program *p, const char *topic) {
         if (p->main && p->arch == ARCH_AMD64) print_required_features(p->footprint.features);
     }
     if (size && p->main) size_hints(p);
-    if (all || !strcmp(topic, "mem")) memory_hints(p);
+    if (all || !strcmp(topic, "mem")) {
+        memory_hints(p);
+        source_memory_hints(p);
+    }
 }

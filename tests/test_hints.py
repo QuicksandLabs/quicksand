@@ -5,6 +5,38 @@ from support import CompilerCase, ROOT
 
 
 class HintTests(CompilerCase):
+    def test_one_use_eager_comprehension_suggests_a_generator(self):
+        source = """for y in [n * 2 for n in 1..3] { print(y) }
+print([a + 1 for a in [n for n in 1..3]])
+print(sum(a for a in [n for n in 1..3]))
+"""
+        self.source(source)
+        hint = b"List comprehension is consumed once here. Consider a generator"
+        report = self.command("hints", "mem", "--no-cache", "-j1").stdout
+        lines = [row for row in report.splitlines() if hint in row]
+        self.assertEqual(len(lines), 3, report)
+        for line, row in enumerate(lines, 1):
+            self.assertIn(f"main.q:{line}".encode(), row)
+        self.assertNotIn(hint, self.command("hints", "cpu").stdout)
+        self.command("build", "-j4")
+        cached = self.command("hints", "mem", "-j4").stdout
+        self.assertEqual([row for row in cached.splitlines() if hint in row], lines)
+        output = self.command("run").stdout
+        self.source(source.replace("[n * 2 for n in 1..3]", "(n * 2 for n in 1..3)")
+                    .replace("[n for n in 1..3]", "(n for n in 1..3)"))
+        self.assertEqual(self.command("run").stdout, output)
+        self.assertNotIn(hint, self.command("hints", "mem").stdout)
+
+    def test_generator_hint_does_not_suggest_changing_collection_semantics(self):
+        self.source("""saved = [n for n in 1..3]
+print(saved, saved)
+print([n for n in 1..3][0])
+for k in {n % 2 for n in 1..4} { print(k) }
+for k in {n: n for n in 1..3} { print(k) }
+unroll(2) for x in [n for n in 1..3] { print(x) }
+""")
+        self.assertNotIn(b"List comprehension is consumed once", self.command("hints", "mem").stdout)
+
     def test_size_matches_emitted_bytes(self):
         programs = [
             'print("Hello, world!")',
