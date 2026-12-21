@@ -1,5 +1,6 @@
 #include "type_solver.h"
 #include "check.h"
+#include "effects.h"
 #include <string.h>
 
 enum { SOLVER_TYPES = 512, SOLVER_EDGES = 8192, SOLVER_WORK = 1 << 20 };
@@ -16,9 +17,23 @@ typedef struct {
     Token *site;
 } Bound;
 
+typedef struct EffectFlow {
+    EffectRowId into;
+    struct EffectFlow *next;
+} EffectFlow;
+
+typedef struct {
+    EffectFlow *uses;
+    Token *limit;
+    unsigned mask, allowed;
+    bool open;
+} EffectRow;
+
 struct TypeSolver {
     TypeSlot *nodes;
     Bound *edges;
+    EffectRow *rows;
+    unsigned row_count, row_capacity;
     TypeStore *stores, *last_store;
     unsigned store_count;
     unsigned node_count, node_capacity, edge_count, edge_capacity, variables, work;
@@ -139,6 +154,78 @@ void type_check_stores(TypeSolver *s, bool concrete) {
     }
 }
 
+EffectRowId type_effect_row(TypeSolver *s, Token *site) {
+    if (s->row_count >= SOLVER_TYPES) error(site, "type solver effect row limit reached");
+    if (s->row_count == s->row_capacity) {
+        unsigned capacity = s->row_capacity ? s->row_capacity * 2 : 8;
+        EffectRow *rows = allocate(capacity * sizeof(*rows));
+        if (s->rows) memcpy(rows, s->rows, s->row_count * sizeof(*rows));
+        s->rows = rows;
+        s->row_capacity = capacity;
+    }
+    return s->row_count++;
+}
+
+void type_effect_add(TypeSolver *s, EffectRowId row, unsigned mask, bool open) {
+    s->rows[row].mask |= mask;
+    s->rows[row].open |= open;
+}
+
+void type_effect_include(TypeSolver *s, EffectRowId from, EffectRowId into, Token *site) {
+    if (from == into) return;
+    if (++s->work > SOLVER_WORK) error(site, "type solver work limit reached");
+    EffectFlow *flow = allocate(sizeof(*flow));
+    *flow = (EffectFlow){into, s->rows[from].uses};
+    s->rows[from].uses = flow;
+}
+
+void type_effect_limit(TypeSolver *s, EffectRowId row, unsigned allowed, Token *site) {
+    s->rows[row].allowed = allowed;
+    s->rows[row].limit = site;
+}
+
+unsigned type_effects(const TypeSolver *s, EffectRowId row, bool *open) {
+    *open = s->rows[row].open;
+    return s->rows[row].mask;
+}
+
+static void solve_effect_rows(TypeSolver *s) {
+    if (!s->row_count) return;
+    /* Inclusion only adds known labels or an open tail. Cycles converge without
+       treating an unbound callback as pure or executing any of its code. */
+    EffectRowId queue[SOLVER_TYPES];
+    bool pending[SOLVER_TYPES] = {0};
+    unsigned head = 0, length = 0;
+    for (EffectRowId id = 0; id < s->row_count; ++id) {
+        if (!s->rows[id].mask && !s->rows[id].open) continue;
+        queue[length++] = id;
+        pending[id] = true;
+    }
+    while (length) {
+        EffectRowId id = queue[head];
+        head = (head + 1) % SOLVER_TYPES;
+        --length;
+        pending[id] = false;
+        const EffectRow *from = &s->rows[id];
+        for (const EffectFlow *flow = from->uses; flow; flow = flow->next) {
+            EffectRow *into = &s->rows[flow->into];
+            if (!(from->mask & ~into->mask) && (!from->open || into->open)) continue;
+            into->mask |= from->mask;
+            into->open |= from->open;
+            if (pending[flow->into]) continue;
+            pending[flow->into] = true;
+            queue[(head + length++) % SOLVER_TYPES] = flow->into;
+        }
+    }
+    for (EffectRowId id = 0; id < s->row_count; ++id) {
+        const EffectRow *row = &s->rows[id];
+        unsigned violation = row->mask & ~row->allowed;
+        if (row->limit && violation)
+            error(row->limit, "effect '%s' exceeds the principal effect bound",
+                  effect_name((unsigned)__builtin_ctz(violation)));
+    }
+}
+
 void type_solve(TypeSolver *s) {
     for (unsigned i = 1; i < s->edge_count; ++i) {
         Bound bound = s->edges[i];
@@ -156,6 +243,7 @@ void type_solve(TypeSolver *s) {
             for (unsigned j = 0; j < a->term.count; ++j)
                 type_require_subtype(s, type_arguments_of(&b->term)[j], type_arguments_of(&a->term)[j], bound.site);
             type_require_subtype(s, a->term.result, b->term.result, bound.site);
+            type_effect_include(s, a->term.effects, b->term.effects, bound.site);
         } else if (a->term.kind == FIELD_SHAPE && b->term.kind == FIELD_SHAPE &&
                    is(a->term.field, b->term.field->text)) {
             type_require_subtype(s, a->term.result, b->term.result, bound.site);
@@ -174,6 +262,7 @@ void type_solve(TypeSolver *s) {
             error(bound.site, "incompatible types in algebraic inference");
         }
     }
+    solve_effect_rows(s);
 }
 
 TypeSolver *type_solver_reserved(unsigned terms, unsigned edges) {
@@ -221,11 +310,13 @@ static void shape_arguments(TypeTerm *term, const TypeTermId *args, unsigned cou
     }
 }
 
-TypeTermId type_function(TypeSolver *s, const TypeTermId *args, unsigned count, TypeTermId result, Token *site) {
+TypeTermId type_function(TypeSolver *s, const TypeTermId *args, unsigned count, TypeTermId result,
+                         EffectRowId effects, Token *site) {
     if (count > MAX_ARGS) error(site, "type solver argument limit reached");
     TypeTermId id = shape(s, FUNCTION_SHAPE, site);
     TypeTerm *t = &s->nodes[id].term;
     t->result = result;
+    t->effects = effects;
     shape_arguments(t, args, count);
     return id;
 }

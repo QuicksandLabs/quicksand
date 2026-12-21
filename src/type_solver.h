@@ -6,6 +6,7 @@
 enum { TYPE_INLINE_ARGUMENTS = 8 };
 
 typedef unsigned TypeTermId;
+typedef unsigned EffectRowId;
 typedef uint32_t TypeAtomSet;
 typedef enum { VARIABLE_SHAPE, ATOM_SHAPE, FUNCTION_SHAPE, FIELD_SHAPE, RECORD_SHAPE } TypeTermKind;
 
@@ -13,6 +14,7 @@ typedef struct {
     TypeTermKind kind;
     Type atom;
     unsigned ordinal, count;
+    EffectRowId effects;
     TypeTermId result, inline_args[TYPE_INLINE_ARGUMENTS];
     const TypeTermId *extra_args;
     Token *field;
@@ -48,10 +50,15 @@ TypeSolver *type_solver_reserved(unsigned terms, unsigned edges);
 TypeTermId type_variable(TypeSolver *s, Token *site);
 TypeTermId type_boolean(void);
 TypeTermId type_atom(TypeSolver *s, Type atom, Token *site);
-TypeTermId type_function(TypeSolver *s, const TypeTermId *args, unsigned count, TypeTermId result, Token *site);
+TypeTermId type_function(TypeSolver *s, const TypeTermId *args, unsigned count, TypeTermId result, EffectRowId effects, Token *site);
 TypeTermId type_field(TypeSolver *s, Token *name, TypeTermId result);
 TypeTermId type_record(TypeSolver *s, const TypeTermId *fields, unsigned count, Token *site);
 void type_require_subtype(TypeSolver *s, TypeTermId lower, TypeTermId upper, Token *site);
+EffectRowId type_effect_row(TypeSolver *s, Token *site);
+void type_effect_add(TypeSolver *s, EffectRowId row, unsigned mask, bool open);
+void type_effect_include(TypeSolver *s, EffectRowId from, EffectRowId into, Token *site);
+void type_effect_limit(TypeSolver *s, EffectRowId row, unsigned allowed, Token *site);
+unsigned type_effects(const TypeSolver *s, EffectRowId row, bool *open);
 void type_solve(TypeSolver *s);
 void type_require_store(TypeSolver *s, TypeTermId value, TypeTermId storage, Token *site);
 void type_check_stores(TypeSolver *s, bool concrete);

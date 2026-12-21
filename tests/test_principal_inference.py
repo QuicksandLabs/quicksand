@@ -231,14 +231,14 @@ print(relay(true, 15), relay(false, false))
         self.assertIn(b"relay: seedable result bool\n", report)
         self.assertEqual(self.command("run").stdout, b"15 false\n")
 
-    def test_effectful_callees_and_unresolved_recursion_keep_existing_checks(self):
+    def test_effectful_callees_and_unresolved_recursion_keep_effect_checks(self):
         self.source("""
 observe(value) { print(value); return value }
 relay(value) { return observe(value) }
 print(relay(4))
 """)
         report = self.command("lower", "--inference").stdout
-        self.assertIn(b"relay: checked result int\n", report)
+        self.assertIn(b"relay: seedable result int\n", report)
         self.assertEqual(self.command("run").stdout, b"4\n4\n")
         self.source("left(x) { return right(x) }\nright(x) { return left(x) }\nprint(left(1))")
         old = self.command("check", "--no-type-seed", status=1)
@@ -531,6 +531,68 @@ print(choose(flag, (int16) -1000, (uint16) 57000))
         report = self.command("lower", "--principal", "read").stdout
         self.assertIn(b"t0 <: {field17: t1}", report)
         self.assertEqual(self.command("run", "--check-principal", "read").stdout, b"17\n")
+
+    def test_principal_effect_rows_flow_through_direct_and_recursive_calls(self):
+        source = """
+first(flag, value) {
+    if flag { print(value); return value }
+    return second(true, value)
+}
+second(flag, value) { return first(flag, value) }
+"""
+        for name in ("first", "second"):
+            self.assertIn(b"effects io.write\n", self.report(source, name).stdout)
+        self.source(source + "print(second(false, true))")
+        self.assertEqual(self.command("run", "--check-principal", "second").stdout, b"true\ntrue\n")
+
+    def test_effect_rows_do_not_execute_or_charge_a_returned_function_value(self):
+        source = """
+observe(flag) { print(flag); return flag }
+keep(callback) { return callback }
+obtain() { return keep(observe) }
+"""
+        report = self.report(source, "obtain").stdout
+        self.assertNotIn(b"  effects", report)
+        self.assertIn(b"effects io.write", self.report(source, "observe").stdout)
+
+    def test_higher_order_calls_check_named_values_and_captured_lambdas(self):
+        self.source("""
+invoke_cb(callback, flag) { return callback(flag) }
+saved = true
+closure = (flag) { print(flag); return saved if flag else false }
+plain(flag) { return flag }
+print(invoke_cb(closure, true), invoke_cb(plain, false))
+""")
+        report = self.command("lower", "--principal", "invoke_cb").stdout
+        self.assertIn(b"  effects ...\n", report)
+        self.assertEqual(self.command("run", "--check-principal", "invoke_cb").stdout, b"true\ntrue false\n")
+
+    def test_declared_effect_bound_rejects_transitive_known_output(self):
+        result = self.report("""
+observe(flag) { print(flag); return flag }
+pure bad(flag) { return observe(flag) }
+""", "bad", 1)
+        self.assertIn(b"effect 'io.write' exceeds the principal effect bound", result.stderr)
+        self.source("""
+pure invoke_cb(f, x) { return f(x) }
+show(x) { print(x); return x }
+print(invoke_cb(show, true))
+""")
+        error = self.command("check", "--check-principal", "invoke_cb", status=1).stderr
+        self.assertIn(b"effect 'io.write' exceeds the principal effect bound", error)
+
+    def test_annotated_results_and_typed_callable_views_seed_shape_constraints(self):
+        report = self.report("int64 accept(int8 value) { return value }", "accept").stdout
+        self.assertIn(b"accept(value: int8) -> int64", report)
+        source = """
+invoke_cb(fn(bool) -> bool callback, bool x) { return callback(x) }
+identity(bool x) { return x }
+"""
+        out = self.report(source, "invoke_cb").stdout
+        self.assertIn(b"invoke_cb(callback: (bool) -> bool, x: bool)", out)
+        self.assertIn(b"effects ...", out)
+        self.source(source + "print(invoke_cb(identity, false))")
+        self.assertEqual(self.command("run", "--check-principal", "invoke_cb").stdout, b"false\n")
 
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("increment(x) { return x + 1 }", "increment", 1)
