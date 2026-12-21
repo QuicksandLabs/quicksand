@@ -629,6 +629,43 @@ print(many.len(), many[0], many[1])
              "1001 500500500 Circle(r=999)\n"
              "1000 Rect(w=0, h=2) Rect(w=2, h=2)\n")
 
+    def test_union_fields_in_record_and_tuple_rows(self):
+        source = """
+union Op { Push(int v); Jump(int to, bool c); Half(double f); Nop() }
+dataclass Ins { int line; Op op; bool hot }
+mut LAYOUT xs = [Ins(1, Push(5), true), Ins(2, Jump(7, false), false)]
+xs.append(Ins(3, Half(0.25), true))
+xs.insert(0, Ins(0, Nop(), false))
+xs[1].op = Jump(9, true)
+xs[2].line += 10
+print(xs[1].op, xs[2], xs.len())
+mut total = 0
+for i in xs {
+    match i.op {
+        Push(v) => total += v
+        Jump(to, c) => total += to if c else 0
+        Half(_) => total += 1
+        Nop() => total += 100
+    }
+    i.hot = !i.hot
+}
+print(total, xs)
+let o = xs[3].op
+xs.reverse()
+print(o, xs[0].op == Half(0.25), xs.pop(), xs.len())
+let pairs = [(n, Push(n)) for n in 0..3]
+let (k, op) = pairs[2]
+print(pairs, k, op)
+"""
+        expected = ("Jump(to=9, c=true) Ins(line=12, op=Jump(to=7, c=false), hot=false) 4\n"
+                    "110 [Ins(line=0, op=Nop(), hot=true), Ins(line=1, op=Jump(to=9, c=true), hot=false), "
+                    "Ins(line=12, op=Jump(to=7, c=false), hot=true), Ins(line=3, op=Half(f=0.25), hot=false)]\n"
+                    "Half(f=0.25) true Ins(line=0, op=Nop(), hot=true) 3\n"
+                    "[(0, Push(v=0)), (1, Push(v=1)), (2, Push(v=2)), (3, Push(v=3))] 2 Push(v=2)\n")
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.output(source.replace("LAYOUT", layout), expected)
+
     def test_layout_report_names_tag_and_payload_cells(self):
         self.source(OPS + "prog = [Push(2), Half(0.5)]\nprint(prog)\n")
         report = self.command("layout").stdout.decode()
@@ -640,7 +677,8 @@ print(many.len(), many[0], many[1])
             ("union S { A(int x); B(str s) }\nxs = [A(1), B(\"q\")]\nprint(xs)",
              "lists of unions whose variants hold strings, lists or records"),
             (OPS + "mut xs = [Push(1), Add()]\nxs.sort()\nprint(xs)", "sorting Op requires a total order with operator <"),
-            (OPS + "dataclass P { Op op }\nxs = [P(Add())]\nprint(xs)", "inside collection rows"),
+            (OPS + "dataclass W { Op op }\ndataclass P { W w }\nxs = [P(W(Add()))]\nprint(xs)", "inside collection rows"),
+            ("union S { A(str s) }\ndataclass P { S s }\nxs = [P(A(\"x\"))]\nprint(xs)", "inside collection rows"),
             (OPS + "xs = [Push(1)]\nys = [xs, xs]\nprint(ys)", "nested lists of records"),
         ]:
             with self.subTest(source=source):
