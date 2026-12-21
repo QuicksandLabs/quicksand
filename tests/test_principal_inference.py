@@ -1018,6 +1018,32 @@ print(replace("apple", 8))
         self.source(self.path.read_text().replace('replace("apple", 8)', 'replace("apple", false)'))
         self.assertIn(b"incompatible store type", self.command("check", "--check-principal", "replace", status=1).stderr)
 
+    def test_principal_borrowed_writes_keep_the_pointee_type(self):
+        source = """
+put(int *p, int replacement) { *p = replacement; return *p }
+caller(start, replacement) { mut storage = start; return put(&storage, replacement) }
+print(caller(5, 13))
+"""
+        self.source(source)
+        self.assertIn(b"store int into", self.command("lower", "--principal", "put").stdout)
+        self.assertEqual(self.command("run", "--check-principal", "caller").stdout, b"13\n")
+        self.assertEqual(self.command("run", "--check-principal", "put").stdout, b"13\n")
+        error = self.report("illegal(const int *p) { *p = 1; return *p }", "illegal", 1).stderr
+        self.assertIn(b"cannot write through a const pointer", error)
+
+    def test_nominal_field_writes_use_the_existing_field_type(self):
+        source = """
+struct Point { int x; int y }
+change(initial, amount) {
+    mut p = initial
+    p.x += amount
+    return p.x
+}
+print(change(Point(3, 8), 6))
+"""
+        self.source(source)
+        self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"9\n")
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("parts(xs) { return xs[1:] }", "parts", 1)
         self.assertIn(b"this expression in principal inference", failure.stderr)

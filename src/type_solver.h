@@ -8,7 +8,7 @@ enum { TYPE_INLINE_ARGUMENTS = 8 };
 typedef unsigned TypeTermId;
 typedef unsigned EffectRowId;
 typedef uint32_t TypeAtomSet;
-typedef enum { VARIABLE_SHAPE, ATOM_SHAPE, LITERAL_SHAPE, FUNCTION_SHAPE, FIELD_SHAPE, RECORD_SHAPE, LIST_SHAPE, TABLE_SHAPE, INDEX_SHAPE, TUPLE_SHAPE, ITERABLE_SHAPE, GENERATOR_SHAPE, VARIANT_SHAPE, PATTERN_BIND_SHAPE } TypeTermKind;
+typedef enum { VARIABLE_SHAPE, ATOM_SHAPE, LITERAL_SHAPE, FUNCTION_SHAPE, FIELD_SHAPE, RECORD_SHAPE, LIST_SHAPE, TABLE_SHAPE, INDEX_SHAPE, DEREF_SHAPE, TUPLE_SHAPE, ITERABLE_SHAPE, GENERATOR_SHAPE, VARIANT_SHAPE, PATTERN_BIND_SHAPE } TypeTermKind;
 
 typedef struct {
     TypeTermKind kind;
@@ -46,7 +46,7 @@ typedef struct TypeOperation {
     Token *method;
     const TypeTermId *arguments;
     unsigned count;
-    bool binary, formatting, range, solved;
+    bool binary, formatting, range, address, read_only, solved;
     struct TypeOperation *next;
 } TypeOperation;
 
@@ -69,7 +69,8 @@ TypeTermId type_boolean(void);
 TypeTermId type_atom(TypeSolver *s, Type atom, Token *site);
 TypeTermId type_literal(TypeSolver *s, Node *literal);
 TypeTermId type_function(TypeSolver *s, const TypeTermId *args, unsigned count, TypeTermId result, EffectRowId effects, Token *site);
-TypeTermId type_field(TypeSolver *s, Token *name, TypeTermId result);
+TypeTermId type_field(TypeSolver *s, Token *name, Module *scope, TypeTermId result, bool write);
+TypeTermId type_deref_shape(TypeSolver *s, TypeTermId result, bool write, Token *site);
 TypeTermId type_index_shape(TypeSolver *s, TypeTermId index, TypeTermId result, bool write, bool membership,
                             Token *site);
 TypeTermId type_table_shape(TypeSolver *s, TypeTermId key, TypeTermId item, bool dictionary, bool flat, Token *site);
@@ -101,6 +102,7 @@ TypeTermId type_method_operation(TypeSolver *s, TypeTermId receiver, const TypeT
                                  unsigned count, Module *module, Token *method, Token *site);
 TypeTermId type_cast_operation(TypeSolver *s, TypeTermId value, Type target, Module *module, Token *site);
 TypeTermId type_format_operation(TypeSolver *s, TypeTermId value, Module *module, Token *site);
+TypeTermId type_address_operation(TypeSolver *s, TypeTermId value, bool read_only, Module *module, Token *site);
 const TypeOperation *type_operations(const TypeSolver *s);
 void type_check_operators(TypeSolver *s);
 const TypeStore *type_stores(const TypeSolver *s);

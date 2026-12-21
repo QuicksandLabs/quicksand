@@ -24,7 +24,8 @@ static const FlowBinding *local_binding(const FlowBinding *binding, Token *name)
 }
 
 static bool principal_atom(Type type) {
-    if (type_atom_set(type) || string(type) || type_plain_list(type) || (table_type(type) && !open_type(type)))
+    if (type_atom_set(type) || string(type) || type_plain_list(type) || pointer_type(type) ||
+        (table_type(type) && !open_type(type)))
         return true;
     Record *view = record(type);
     return view && view->type == type && (view->view_of || view->tag_type || view->tuple) && !view->capability;
@@ -540,10 +541,25 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         type_effect_add(s->solver, scope->effects, 0, true);
         return result;
     }
+    case ADDRESS_OF: {
+        if (n->a->kind != IDENT) unsupported(n->token, "this borrowed place in principal inference");
+        const FlowBinding *local = local_binding(scope->locals, n->a->token);
+        if (!local) unsupported(n->token, "this nonlocal borrow in principal inference");
+        return type_address_operation(s->solver, local->type, !local->writable || constant_name(local->name),
+                                      scope->function->module, n->token);
+    }
+    case DEREFERENCE: {
+        unsigned pointer = expression_type(s, scope, n->a, depth + 1);
+        unsigned value = type_variable(s->solver, n->token);
+        unsigned access = type_deref_shape(s->solver, value, false, n->token);
+        type_require_subtype(s->solver, pointer, access, n->token);
+        type_effect_add(s->solver, scope->effects, 0, true);
+        return value;
+    }
     case FIELD: {
         unsigned receiver = expression_type(s, scope, n->a, depth + 1);
         unsigned result = type_variable(s->solver, n->token);
-        TypeTermId field = type_field(s->solver, n->name, result);
+        TypeTermId field = type_field(s->solver, n->name, scope->function->module, result, false);
         type_require_subtype(s->solver, receiver, field, n->name);
         return result;
     }
@@ -722,6 +738,10 @@ static void print_shape(const Inference *s, unsigned id) {
         }
         printf(")");
         break;
+    case DEREF_SHAPE:
+        printf("%s* -> ", t->writable ? "writable " : "readable ");
+        print_shape(s, t->result);
+        break;
     case INDEX_SHAPE:
         printf("%s[", t->member ? "member" : t->writable ? "writable" : "readable");
         print_shape(s, type_arguments_of(t)[0]);
@@ -729,7 +749,7 @@ static void print_shape(const Inference *s, unsigned id) {
         print_shape(s, t->result);
         break;
     case FIELD_SHAPE:
-        printf("{%s: ", t->field->text);
+        printf("{%s%s: ", t->writable ? "writable " : "", t->field->text);
         print_shape(s, t->result);
         printf("}");
         break;
@@ -752,7 +772,7 @@ typedef struct {
     bool (*test)(void *, unsigned, Token *);
     bool (*store)(void *, unsigned, unsigned, Token *);
     bool (*update)(void *, const FlowBinding *, Node *, unsigned, unsigned);
-    bool (*write_index)(void *, const FlowBinding *, Node *, unsigned);
+    bool (*write_place)(void *, const FlowBinding *, Node *, unsigned);
     unsigned (*annotation)(void *, unsigned, Type, Token *);
     unsigned (*freeze)(void *, unsigned, Token *);
     unsigned (*join)(void *, unsigned, unsigned, Token *);
@@ -842,9 +862,10 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             FlowBinding *entry = count < INLINE_LOCALS ? &locals[count++] : allocate(sizeof(*entry));
             *entry = (FlowBinding){.name = name, .type = type, .previous = bindings, .writable = n->mode == 2};
             bindings = entry;
-        } else if (n->kind == ASSIGN && !n->mode && !n->type && !n->name && !n->bound &&
-                   n->a->kind == INDEX && driver->write_index) {
-            if (!driver->write_index(driver_state, bindings, n, depth)) return (ResultFlow){0};
+        } else if (((n->kind == ASSIGN && !n->mode && !n->type && !n->name && !n->bound) || n->kind == UPDATE) &&
+                   (n->a->kind == INDEX || n->a->kind == FIELD || n->a->kind == DEREFERENCE) &&
+                   driver->write_place) {
+            if (!driver->write_place(driver_state, bindings, n, depth)) return (ResultFlow){0};
         } else if (n->kind == UPDATE && n->a->kind == IDENT) {
             const FlowBinding *prior = local_binding(bindings, n->a->token);
             if (!prior || !prior->writable) {
@@ -974,7 +995,7 @@ static unsigned symbolic_tuple_item(void *state, unsigned tuple, unsigned positi
     key->length = (uint32_t)strlen(key->text);
     key->kind = NUMBER;
     unsigned element = type_variable(solver, site);
-    unsigned field = type_field(solver, key, element);
+    unsigned field = type_field(solver, key, s->scope.function->module, element, false);
     type_require_subtype(solver, tuple, field, site);
     return element;
 }
@@ -1013,22 +1034,46 @@ static bool symbolic_update(void *state, const FlowBinding *locals, Node *n, uns
     return true;
 }
 
-static bool symbolic_write_index(void *state, const FlowBinding *locals, Node *n, unsigned depth) {
+static TypeTermId symbolic_place(Inference *inference, const PrincipalScope *scope, Node *n, unsigned depth) {
+    TypeSolver *s = inference->solver;
+    if (depth >= PRINCIPAL_DEPTH) error(n->token, "principal writable place nesting limit reached");
+    unsigned storage = type_variable(s, n->token);
+    unsigned access, receiver;
+    if (n->kind == DEREFERENCE) {
+        receiver = expression_type(inference, scope, n->a, depth + 1);
+        access = type_deref_shape(s, storage, true, n->token);
+    } else if (n->kind == FIELD) {
+        receiver = indirect_field(n->a) ? symbolic_place(inference, scope, n->a, depth + 1) :
+                                          expression_type(inference, scope, n->a, depth + 1);
+        access = type_field(s, n->name, scope->function->module, storage, true);
+    } else {
+        unsigned index = expression_type(inference, scope, n->b, depth + 1);
+        receiver = expression_type(inference, scope, n->a, depth + 1);
+        access = type_index_shape(s, index, storage, true, false, n->token);
+    }
+    type_require_subtype(s, receiver, access, n->token);
+    return storage;
+}
+
+static bool symbolic_write_place(void *state, const FlowBinding *locals, Node *n, unsigned depth) {
     SymbolicDriver *s = state;
     PrincipalScope scope = s->scope;
     scope.locals = locals;
-    Node *place = n->a;
-    if (place->a->kind != IDENT) unsupported(place->token, "this nested writable index in principal inference");
-    const FlowBinding *local = local_binding(locals, place->a->token);
-    if ((local && !local->writable) || (!local && scope_parameter(scope.function, place->a->token) < 0))
-        unsupported(place->token, "this indexed assignment target in principal inference");
+    Node *root = n->a;
+    while (root->kind == INDEX || root->kind == FIELD) root = root->a;
+    if (root->kind == IDENT) {
+        const FlowBinding *local = local_binding(locals, root->token);
+        if ((local && !local->writable) || (!local && scope_parameter(scope.function, root->token) < 0))
+            unsupported(root->token, root != n->a && n->a->kind == INDEX ?
+                "this indexed assignment target in principal inference" : "this immutable place in principal inference");
+    } else if (root->kind != DEREFERENCE) {
+        unsupported(root->token, "this writable place in principal inference");
+    }
     TypeSolver *solver = s->inference->solver;
-    unsigned receiver = expression_type(s->inference, &scope, place->a, depth + 1);
-    unsigned index = expression_type(s->inference, &scope, place->b, depth + 1);
-    unsigned value = expression_type(s->inference, &scope, n->b, depth + 1);
-    unsigned storage = type_variable(solver, place->token);
-    unsigned access = type_index_shape(solver, index, storage, true, false, place->token);
-    type_require_subtype(solver, receiver, access, place->token);
+    unsigned storage = symbolic_place(s->inference, &scope, n->a, depth + 1);
+    unsigned value = n->b ? expression_type(s->inference, &scope, n->b, depth + 1) : storage;
+    if (n->kind == UPDATE)
+        value = symbolic_operation(s->inference, &scope, n->mode, storage, value, true, n->token);
     type_require_store(solver, value, storage, n->token);
     type_effect_add(solver, scope.effects, 0, true);
     return true;
@@ -1076,7 +1121,7 @@ static void symbolic_reject(Token *site, const char *what) {
 }
 
 static const FlowDriver symbolic_driver = {
-    symbolic_expression, symbolic_evaluate, symbolic_tuple_item, symbolic_iterate, symbolic_loop_bound, symbolic_test, symbolic_store, symbolic_update, symbolic_write_index, symbolic_annotation, symbolic_freeze,
+    symbolic_expression, symbolic_evaluate, symbolic_tuple_item, symbolic_iterate, symbolic_loop_bound, symbolic_test, symbolic_store, symbolic_update, symbolic_write_place, symbolic_annotation, symbolic_freeze,
     symbolic_join, symbolic_step, symbolic_reject
 };
 
@@ -1203,7 +1248,7 @@ static TypeTermId concrete_shape(Inference *s, Type type, Module *scope, Token *
         if (private_name(field->name) && field->scope != scope) continue;
         if (field->shape || field->merged) unsupported(site, "this concrete record field in principal inference");
         TypeTermId value = concrete_shape(s, field->type, scope, site, depth + 1);
-        fields[count++] = type_field(s->solver, field->name, value);
+        fields[count++] = type_field(s->solver, field->name, field->scope, value, true);
     }
     return type_record(s->solver, fields, count, type, site);
 }
@@ -1520,7 +1565,7 @@ void principal_type(Program *p, const char *name) {
     for (const TypeOperation *op = type_operations(s->solver); op; op = op->next) {
         if (op->solved) continue;
         const char *kind = op->method ? "method" : op->cast_target ? "cast" : op->formatting ? "format" :
-                           op->range ? "range" : "operator";
+                           op->range ? "range" : op->address ? "borrow" : "operator";
         const char *label_text = op->method ? op->method->text : op->cast_target ? type_string(op->cast_target) : op->site->text;
         printf("  %s %s (", kind, label_text);
         print_shape(s, op->left);

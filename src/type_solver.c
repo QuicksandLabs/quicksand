@@ -1,6 +1,7 @@
 #include "type_solver.h"
 #include "check.h"
 #include "effects.h"
+#include "links.h"
 #include <string.h>
 #include <stdlib.h>
 
@@ -313,6 +314,13 @@ TypeTermId type_format_operation(TypeSolver *s, TypeTermId value, Module *module
     return result;
 }
 
+TypeTermId type_address_operation(TypeSolver *s, TypeTermId value, bool read_only, Module *module, Token *site) {
+    TypeTermId result = type_operator(s, POS, value, 0, false, module, site);
+    s->last_operation->address = true;
+    s->last_operation->read_only = read_only;
+    return result;
+}
+
 const TypeOperation *type_operations(const TypeSolver *s) {
     return s->operations;
 }
@@ -380,6 +388,11 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
     Type left = type_single_atom(s, op->left);
     Type right = op->binary ? type_single_atom(s, op->right) : UNKNOWN;
     if (!left || (op->binary && !right)) return UNKNOWN;
+    if (op->address) {
+        if (integer(left) || floating(left) || unqualified(left) == BOOL)
+            return POINTER_TYPE | left | (op->read_only ? CONST_POINTER : 0);
+        return UNKNOWN;
+    }
     if (op->range) {
         if (!integer(left) || !integer(right) || ((left | right) & TAINT))
             error(op->site, "range endpoints must be untainted integers");
@@ -581,6 +594,38 @@ static bool solve_index(TypeSolver *s, const TypeTerm *receiver, TypeTermId id, 
     return false;
 }
 
+static bool solve_pointer_access(TypeSolver *s, const TypeTerm *from, TypeTermId target, Token *site) {
+    TypeTerm *request = &s->nodes[target].term;
+    Type type = from->kind == ATOM_SHAPE ? from->atom : UNKNOWN;
+    if (!pointer_type(type) || (type & OPTIONAL_POINTER) || pool_pointer(type) || linked_pointer(type))
+        return false;
+    if (request->writable && (type & CONST_POINTER))
+        error(site, "cannot write through a const pointer in principal inference");
+    request->indexed = true;
+    unsigned result = request->result;
+    unsigned item = type_atom(s, pointee(type), site);
+    type_require_subtype(s, item, result, site);
+    return true;
+}
+
+static bool solve_nominal_field(TypeSolver *s, const TypeTerm *from, const TypeTerm *request, Token *site) {
+    if (from->kind != ATOM_SHAPE) return false;
+    Record *r = record(from->atom);
+    if (!r || r->type != from->atom || r->tag_type || r->capability || r->view_of || r->dynamic ||
+        r->properties || r->base || r->links || r->pool || r->destroyers || r->constrained ||
+        (r->application && (record_model(r) == r || r->application->open || r->active))) return false;
+    int index = lookup_field(r, request->field);
+    if (index < 0) error(site, "algebraic inference requires field '%s'", request->field->text);
+    const Field *field = &r->fields[index];
+    if (field->name && field->scope != request->scope && private_name(field->name))
+        error(site, "cannot access a private field in principal inference");
+    if (field->shape || field->merged) return false;
+    unsigned upper = request->result;
+    unsigned lower = type_atom(s, field->type, site);
+    type_require_subtype(s, lower, upper, site);
+    return true;
+}
+
 static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
     for (; i < s->edge_count; ++i) {
         Bound bound = s->edges[i];
@@ -628,10 +673,18 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
             type_effect_include(s, a->term.effects, b->term.effects, bound.site);
         } else if (a->term.kind == FIELD_SHAPE && b->term.kind == FIELD_SHAPE &&
                    is(a->term.field, b->term.field->text)) {
+            if (b->term.writable && !a->term.writable)
+                error(bound.site, "writable field constraint requires writable storage");
             type_require_subtype(s, a->term.result, b->term.result, bound.site);
+            if (b->term.writable) type_require_subtype(s, b->term.result, a->term.result, bound.site);
         } else if (a->term.kind == RECORD_SHAPE && b->term.kind == RECORD_SHAPE &&
                    a->term.atom && a->term.atom == b->term.atom) {
             // A rigid generic binding can require an already known nominal layout.
+            continue;
+        } else if (b->term.kind == DEREF_SHAPE) {
+            if (!solve_pointer_access(s, &a->term, bound.upper, bound.site))
+                unsupported(bound.site, "this borrowed pointer in principal inference");
+        } else if (b->term.kind == FIELD_SHAPE && solve_nominal_field(s, &a->term, &b->term, bound.site)) {
             continue;
         } else if (table_term(&a->term) && table_term(&b->term)) {
             solve_table(s, &a->term, &b->term, bound.site);
@@ -657,6 +710,8 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
             for (unsigned j = 0; j < a->term.count; ++j) {
                 const TypeTerm *field = type_term(s, type_arguments_of(&a->term)[j]);
                 if (!is(field->field, b->term.field->text)) continue;
+                if ((b->term.scope != field->scope && private_name(field->field)) ||
+                    (b->term.writable && !field->writable)) error(bound.site, "field is not accessible with the required rights");
                 type_require_subtype(s, field->result, b->term.result, bound.site);
                 found = true;
                 break;
@@ -751,10 +806,12 @@ TypeTermId type_function(TypeSolver *s, const TypeTermId *args, unsigned count, 
     return id;
 }
 
-TypeTermId type_field(TypeSolver *s, Token *name, TypeTermId result) {
+TypeTermId type_field(TypeSolver *s, Token *name, Module *scope, TypeTermId result, bool write) {
     TypeTermId id = shape(s, FIELD_SHAPE, name);
     TypeTerm *t = &s->nodes[id].term;
     t->field = name;
+    t->scope = scope;
+    t->writable = write;
     t->result = result;
     return id;
 }
@@ -840,6 +897,15 @@ TypeTermId type_table_shape(TypeSolver *s, TypeTermId key, TypeTermId item, bool
     return id;
 }
 
+TypeTermId type_deref_shape(TypeSolver *s, TypeTermId result, bool write, Token *site) {
+    TypeTermId id = shape(s, DEREF_SHAPE, site);
+    TypeTerm *t = &s->nodes[id].term;
+    t->field = site;
+    t->result = result;
+    t->writable = write;
+    return id;
+}
+
 TypeTermId type_index_shape(TypeSolver *s, TypeTermId index, TypeTermId result, bool write, bool membership,
                             Token *site) {
     TypeTermId id = shape(s, INDEX_SHAPE, site);
@@ -855,6 +921,11 @@ TypeTermId type_index_shape(TypeSolver *s, TypeTermId index, TypeTermId result, 
 void type_check_indexes(TypeSolver *s, bool concrete) {
     for (TypeTermId id = 0; id < s->node_count; ++id) {
         const TypeTerm *access = &s->nodes[id].term;
+        if (access->kind == DEREF_SHAPE) {
+            if (concrete && !access->indexed)
+                unsupported(access->field, "an unresolved borrowed pointer in principal inference");
+            continue;
+        }
         if (access->kind != INDEX_SHAPE) continue;
         Type index = type_single_atom(s, type_arguments_of(access)[0]);
         if (concrete && (!index || !access->indexed)) unsupported(access->field, "an unresolved index type in principal inference");
