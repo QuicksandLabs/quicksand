@@ -11,6 +11,10 @@ static inline Record *row_record(Type type) {
     return r && !r->view_of ? r : NULL;
 }
 
+static inline bool nested_rows(Type type) {
+    return (type & LIST) && (type & LIST_LEVELS) && !(type & TYPE_VARIABLE) && record(list_leaf(type));
+}
+
 static inline bool row_operation(Instruction *op) {
     return op->op >= ROW_NEW && op->op <= ROW_SORT;
 }

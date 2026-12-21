@@ -486,7 +486,8 @@ static void print_value(Check *s, Token *t, int display, Ref v) {
         }
         return;
     }
-    if (row_record(v.type)) {
+    bool nested = nested_rows(v.type);
+    if (row_record(v.type) || nested) {
         print_value(s, t, display, text_value(s, t, STR, "[", 1));
         int length = slots(s, t, 1);
         emit(s, t, LENGTH, length, v.slot, 0, 0);
@@ -494,7 +495,11 @@ static void print_value(Check *s, Token *t, int display, Ref v) {
         Label *done = label(), *loop = label();
         jump(s, t, IF_FALSE, length, done);
         bind_label(s, loop);
-        print_value(s, t, display, row_get(s, t, v, index, 0, false));
+        if (nested) {
+            int item = slots(s, t, 1);
+            emit(s, t, GET, item, v.slot, index, list_info(v.type));
+            print_value(s, t, display, reference(item, element(v.type)));
+        } else print_value(s, t, display, row_get(s, t, v, index, 0, false));
         int one = constant(s, t, I64, 1).slot;
         emit(s, t, MATH, index, index, one, I64 | (ADD << 8));
         emit(s, t, IF_COMPARE, 0, index, length, I64 | (GE << 8))->target = done;
@@ -1425,7 +1430,7 @@ Ref method(Check *s, Node *n, Type expected) {
         }
         Type type = byte_string(v.type) ? STR | (v.type & TAINT) : wide_string(v.type) ? v.type : element(v.type);
         Ref needle = single_argument(s, n, type);
-        if (row_record(v.type)) return row_search(s, t, v, needle, is(t, "index") ? FIND : COUNT);
+        if (row_record(v.type) || nested_rows(v.type)) return row_search(s, t, v, needle, is(t, "index") ? FIND : COUNT);
         if (string(v.type) && v.known && needle.known && !s->unevaluated)
             return constant_search(s, t, v, needle, is(t, "index") ? FIND : COUNT);
         int dst = slots(s, t, 1);

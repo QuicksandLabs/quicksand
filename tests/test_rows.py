@@ -679,7 +679,77 @@ print(pairs, k, op)
             (OPS + "mut xs = [Push(1), Add()]\nxs.sort()\nprint(xs)", "sorting Op requires a total order with operator <"),
             (OPS + "dataclass W { Op op }\ndataclass P { W w }\nxs = [P(W(Add()))]\nprint(xs)", "inside collection rows"),
             ("union S { A(str s) }\ndataclass P { S s }\nxs = [P(A(\"x\"))]\nprint(xs)", "inside collection rows"),
-            (OPS + "xs = [Push(1)]\nys = [xs, xs]\nprint(ys)", "nested lists of records"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
+
+
+class NestedRecordLists(CompilerCase):
+    def test_boards_build_read_and_change_in_place(self):
+        self.output("""
+dataclass Cell { int x; int y; bool alive; str tag }
+make_board(int n) {
+    mut list(list(Cell)) board = []
+    for y in 0..n - 1 {
+        mut list(Cell) row = []
+        for x in 0..n - 1 { row.append(Cell(x, y, (x + y) % 2 == 0, "c")) }
+        board.append(row)
+    }
+    return board
+}
+count_alive(list(list(Cell)) board) {
+    mut n = 0
+    for row in board {
+        for c in row { if c.alive { n += 1 } }
+    }
+    return n
+}
+mut board = make_board(3)
+print(count_alive(board), board.len(), board[2].len(), board[1][2])
+for i in 0..2 { board[i][i].alive = false }
+board[0][1].tag = "edge"
+print(count_alive(board), board[0][1].tag, board[2][2].alive)
+let last = board.pop()
+board.insert(0, last)
+board.reverse()
+board.extend([[Cell(9, 9, true, "x")]])
+print(board.len(), board[0][0].y, board[3][0].x, last.len())
+mut cube = [[[Cell(1, 1, true, "a")], [Cell(2, 2, false, "b")]]]
+cube[0][1].append(Cell(3, 3, true, "c"))
+cube[0][0][0].x = 100
+print(cube, cube[0][1].len())
+board.clear()
+print(board)
+""", "5 3 3 Cell(x=2, y=1, alive=false, tag=c)\n2 edge false\n4 1 9 3\n"
+             "[[[Cell(x=100, y=1, alive=true, tag=a)], [Cell(x=2, y=2, alive=false, tag=b), "
+             "Cell(x=3, y=3, alive=true, tag=c)]]] 2\n[]\n")
+
+    def test_inner_list_methods_slices_equality_and_comprehensions(self):
+        self.output("""
+dataclass P { int x; str n }
+mut grid = [[P(1, "a"), P(2, "b")], [P(3, "c")]]
+grid[0][1] = P(20, "B")
+grid[1].insert(0, P(0, "z"))
+let popped = grid[0].pop()
+grid[1].remove(1)
+grid[0] = [P(7, "q"), P(8, "r")]
+for row in grid { row.append(P(9, "n")) }
+for row in grid {
+    for p in row { p.x += 1 }
+}
+print(grid, popped)
+let made = [[P(i * 10 + j, "m") for j in 0..i] for i in 0..2]
+print(made[1:], made[:1], made[::-1][0].len())
+let same = [[P(8, "q")]]
+print(same == [[P(8, "q")]], same == [[P(8, "r")]], [P(1, "a")] in grid, [P(8, "q"), P(9, "r"), P(10, "n")] in grid)
+print(grid != [[P(1, "z")]], made.count([P(0, "m")]), made.index([P(10, "m"), P(11, "m")]))
+""", "[[P(x=8, n=q), P(x=9, n=r), P(x=10, n=n)], [P(x=1, n=z), P(x=10, n=n)]] P(x=20, n=B)\n"
+             "[[P(x=10, n=m), P(x=11, n=m)], [P(x=20, n=m), P(x=21, n=m), P(x=22, n=m)]] [[P(x=0, n=m)]] 3\n"
+             "true false false true\ntrue 1 1\n")
+
+    def test_rejections(self):
+        for source, message in [
+            ("dataclass P { int x }\nlet grid = [[P(1)]]\ngrid[0][0].x = 2", "cannot change immutable binding 'grid'"),
         ]:
             with self.subTest(source=source):
                 self.reject(source, message)

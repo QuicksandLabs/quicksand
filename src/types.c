@@ -56,7 +56,7 @@ Type list_type(Token *site, Type item) {
     if (table_type(item)) unsupported(site, "lists of hash tables");
     if (list_depth(item) == MAX_LIST_DEPTH) error(site, "list nesting exceeds %u levels", MAX_LIST_DEPTH);
     if (item & LIST) {
-        if (row_record(item) || view_list(item)) unsupported(site, "nested lists of records");
+        if (view_list(item)) unsupported(site, "nested lists of function values or dynamic views");
         return item + LIST_LEVEL;
     }
     if (!(item & TYPE_VARIABLE) && record(item)) {
@@ -349,7 +349,7 @@ Ref compare(Check *s, Token *t, Operator op, Ref a, Ref b) {
         return compare(s, t, op, reference(a.slot, U64), reference(b.slot, U64));
     }
     if (table_type(a.type) || table_type(b.type)) return table_comparison(s, t, op, a, b);
-    if (op == CONTAINS && row_record(b.type)) {
+    if (op == CONTAINS && (row_record(b.type) || nested_rows(b.type))) {
         Ref needle = convert(s, t, a, element(b.type) | (a.type & TAINT), false);
         return row_search(s, t, b, needle, COMPARE);
     }
@@ -409,7 +409,7 @@ Ref compare(Check *s, Token *t, Operator op, Ref a, Ref b) {
             error(t, "ordering is not defined for %s", type_string(ty));
         a = convert(s, t, a, ty, false);
         b = convert(s, t, b, ty, false);
-        if (row_record(ty)) return row_equality(s, t, a, b, op == EQ);
+        if (row_record(ty) || nested_rows(ty)) return row_equality(s, t, a, b, op == EQ);
     }
     if (op != CONTAINS && !sequence(ty) && a.known && b.known)
         return constant(s, t, result, relation(op, compare_numbers(ty, a.bits, b.bits)));

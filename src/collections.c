@@ -89,7 +89,7 @@ Ref literal_list(Check *s, Node *n, Type expected, uint32_t shape, uint8_t polic
     if (shape) result = fixed_storage(s, n->token, (Ref){0}, list, shape, policy, ARRAY_ELEMENTS);
     else {
         result = reference(slots(s, n->token, 1), list);
-        Instruction *make = emit(s, n->token, NEW_LIST, result.slot, 0, 0, ((unsigned)count << 8) | list);
+        Instruction *make = emit(s, n->token, NEW_LIST, result.slot, 0, 0, ((unsigned)count << 8) | list_info(list));
         if (row) row_creation(s, make, row, policy, (unsigned)count);
         if (count) fallible(s, make, ERROR);
     }
@@ -97,7 +97,7 @@ Ref literal_list(Check *s, Node *n, Type expected, uint32_t shape, uint8_t polic
         Ref item = convert(s, n->token, items[i], ty, false);
         if (row) row_instruction(s, n->token, row, ROW_APPEND, result.slot, item.slot, 0, 0);
         else {
-            Instruction *add = emit(s, n->token, APPEND, result.slot, item.slot, 0, list);
+            Instruction *add = emit(s, n->token, APPEND, result.slot, item.slot, 0, list_info(list));
             if (!shape) fallible(s, add, ERROR);
         }
     }
@@ -134,14 +134,14 @@ Ref collection(Check *s, Node *n, Type expected) {
             return constant(s, n->token, element(base.type), (unsigned char)base.text->text[at]);
         }
         int dst = slots(s, n->token, 1);
-        unsigned flags = base.type | (relative ? RELATIVE : 0);
+        unsigned flags = list_info(base.type) | (relative ? RELATIVE : 0);
         fallible(s, emit(s, n->token, GET, dst, base.slot, index.slot, flags), PANIC);
         return reference(dst, element(base.type));
     }
     int dst = slots(s, n->token, 1);
     int args = slots(s, n->token, 3);
     Node *bounds[] = {n->b, n->c, n->d};
-    unsigned flags = row_record(base.type) ? LIST : base.type;
+    unsigned flags = row_record(base.type) ? LIST : list_info(base.type);
     unsigned negative[] = {RELATIVE, REL_END, REL_STEP};
     for (int i = 0; i < 3; ++i) {
         if (!bounds[i]) {
@@ -193,14 +193,14 @@ Ref iteration_item(Check *s, Token *t, Variable *v) {
         Type type = v->collection_type + path->count * LIST_LEVEL;
         for (unsigned j = 0; j < path->count; ++j) {
             int dst = slots(s, t, 1);
-            unsigned flags = type | (path->relative & (1u << j) ? RELATIVE : 0);
+            unsigned flags = list_info(type) | (path->relative & (1u << j) ? RELATIVE : 0);
             fallible(s, emit(s, t, GET, dst, base, path->indices + (int)j, flags), PANIC);
             base = dst;
             type = element(type);
         }
     }
     int dst = slots(s, t, 1);
-    Instruction *op = emit(s, t, GET, dst, base, v->index, v->collection_type);
+    Instruction *op = emit(s, t, GET, dst, base, v->index, list_info(v->collection_type));
     if (path && path->count) fallible(s, op, PANIC);
     return reference(dst, v->ref.type);
 }
@@ -532,8 +532,8 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
                 row_creation(s, make, row, output == s->row_source ? s->row_layout : 0, 0);
                 fallible(s, row_instruction(s, output->token, row, ROW_APPEND, result.slot, v.slot, 0, 0), ERROR);
             } else {
-                make->imm = result.type;
-                fallible(s, emit(s, output->token, APPEND, result.slot, v.slot, 0, result.type), ERROR);
+                make->imm = list_info(result.type);
+                fallible(s, emit(s, output->token, APPEND, result.slot, v.slot, 0, list_info(result.type)), ERROR);
             }
         } else {
             collect_table(s, output, expected, &result);

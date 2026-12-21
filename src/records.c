@@ -412,9 +412,10 @@ Type stored_type(Check *s, Node *n) {
         n = n->a;
     }
     Type type;
-    if (count && n->kind == INDEX) {
+    if (n->kind == INDEX) {
         Type base = stored_type(s, n->a);
-        if (!row_record(base)) return UNKNOWN;
+        if (count ? !row_record(base) : !(base & LIST) || !(base & LIST_LEVELS) || !record(list_leaf(base)))
+            return UNKNOWN;
         type = element(base);
     } else {
         Variable *v = n->kind == IDENT ? lookup(s, n->token, false) : NULL;
