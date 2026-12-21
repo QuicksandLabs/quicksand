@@ -1696,6 +1696,44 @@ print(collect())
             source = f"bad() {{ return none ?? {control} }}"
             self.assertIn(b"requires an enclosing loop body", self.report(source, "bad", 1).stderr)
 
+    def test_dictionary_item_iteration_preserves_distinct_key_and_value_types(self):
+        source = """
+count(table) {
+    mut total = 0
+    for key, value in table.items() {
+        if key { total += value }
+    }
+    return total
+}
+print(count({false: 100, true: 7}))
+"""
+        out = self.report(source, "count").stdout
+        self.assertIn(b"t0 <: dictionary items -> ", out)
+        self.assertEqual(self.command("run", "--check-principal", "count").stdout, b"7\n")
+        self.assertEqual(self.command("lower", "--principal", "count", "-j4", "--no-cache").stdout, out)
+
+    def test_dictionary_projection_lists_and_comprehensions(self):
+        source = """
+keys(table) { return table.keys() }
+values(table) { return table.values() }
+select_values(table) { return [v + 10 for k, v in table.items() if k] }
+table = {false: 1, true: 2}
+print(keys(table).len(), values(table).len(), select_values(table))
+"""
+        for name in ("keys", "values", "select_values"):
+            with self.subTest(name=name):
+                self.source(source)
+                self.assertEqual(self.command("run", "--check-principal", name).stdout, b"2 2 [12]\n")
+
+    def test_dictionary_items_require_a_dictionary_and_exactly_two_bindings(self):
+        for source, diagnostic in (
+            ("bad() { for k, v in {1, 2}.items() { print(k, v) } }", b"requires a dictionary"),
+            ("bad(d) { for k, v, w in d.items() { print(k, v, w) } }", b"requires a key and a value"),
+            ("bad(d) { for k, v in d.items() { k = true; print(v) } }", b"assignment to this binding"),
+        ):
+            with self.subTest(source=source):
+                self.assertIn(diagnostic, self.report(source, "bad", 1).stderr)
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("parts(xs) { return xs[1, 2] }", "parts", 1)
         self.assertIn(b"multi-index access", failure.stderr)

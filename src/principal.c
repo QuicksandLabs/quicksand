@@ -404,7 +404,16 @@ static unsigned principal_aggregate(Inference *s, const PrincipalScope *scope, N
     return concrete_shape(s, result->type, scope->function->module, call->token, depth + 1);
 }
 
-static unsigned principal_element(Inference *s, const PrincipalScope *scope, Node *source, unsigned depth) {
+static unsigned principal_element(Inference *s, const PrincipalScope *scope, Node *source, Node *extra,
+                                   unsigned depth) {
+    if (extra && source->kind == METHOD && !source->b && is(source->name, "items") && is(source->token, ".")) {
+        if (extra->next) error(source->name, "dictionary items() requires a key and a value binding");
+        TypeTermId receiver = expression_type(s, scope, source->a, depth + 1);
+        TypeTermId pair = type_variable(s->solver, source->name);
+        TypeTermId required = type_table_items(s->solver, pair, source->name);
+        type_require_subtype(s->solver, receiver, required, source->name);
+        return pair;
+    }
     unsigned iterable = expression_type(s, scope, source, depth + 1);
     unsigned item = type_variable(s->solver, source->token);
     unsigned required = type_iterable_shape(s->solver, item, scope->effects, false, source->token);
@@ -443,7 +452,7 @@ static const FlowBinding *principal_iteration_bindings(Inference *s, const Princ
 static unsigned principal_generator(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
     PrincipalScope body = *scope;
     body.effects = type_effect_row(s->solver, n->token);
-    unsigned item = principal_element(s, &body, n->b, depth);
+    unsigned item = principal_element(s, &body, n->b, n->d, depth);
     body.locals = principal_iteration_bindings(s, scope, item, n->name, n->d);
     if (n->c) {
         unsigned filter = expression_type(s, &body, n->c, depth + 1);
@@ -798,7 +807,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             Node *arg = n->b;
             if (!arg || arg->next || arg->name || arg->mode || arg->a->kind != GENERATOR)
                 unsupported(n->token, "this collection builtin call in principal inference");
-            unsigned item = principal_element(s, scope, arg->a, depth);
+            unsigned item = principal_element(s, scope, arg->a, NULL, depth);
             type_effect_add(s->solver, scope->effects, 0, true);
             if (is(n->a->token, "list")) return type_list_shape(s->solver, item, n->token);
             return type_operator(s->solver, POS, item, 0, false, scope->function->module, n->a->token);
@@ -983,6 +992,10 @@ static void print_shape(const Inference *s, unsigned id) {
         printf("%s* -> ", t->writable ? "writable " : "readable ");
         print_shape(s, t->result);
         break;
+    case TABLE_ITEMS_SHAPE:
+        printf("dictionary items -> ");
+        print_shape(s, t->result);
+        break;
     case SLICE_SHAPE: {
         Node *slice = t->literal;
         Node *bounds[] = {slice->b, slice->c, slice->d};
@@ -1025,7 +1038,7 @@ typedef struct {
     unsigned (*expression)(void *, const FlowBinding *, Node *, unsigned, bool);
     bool (*evaluate)(void *, const FlowBinding *, Node *, unsigned);
     unsigned (*tuple_item)(void *, unsigned, unsigned, Token *);
-    unsigned (*iterate)(void *, const FlowBinding *, Node *, unsigned);
+    unsigned (*iterate)(void *, const FlowBinding *, Node *, Node *, unsigned);
     bool (*loop_bound)(void *, const FlowBinding *, Node *, unsigned);
     bool (*test)(void *, unsigned, Token *);
     bool (*store)(void *, unsigned, unsigned, Token *);
@@ -1183,7 +1196,7 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
                 return (ResultFlow){0};
             }
             if (!loop_clauses(driver, driver_state, bindings, n, depth)) return (ResultFlow){0};
-            unsigned item = driver->iterate(driver_state, bindings, n->b, depth);
+            unsigned item = driver->iterate(driver_state, bindings, n->b, n->a, depth);
             if (item == flow_unknown) return (ResultFlow){0};
             FlowBinding entry = {.name = name, .type = item, .previous = bindings};
             const FlowBinding *scope = n->a ? driver->bind_iteration(driver_state, bindings, item, name, n->a) :
@@ -1284,11 +1297,11 @@ static unsigned symbolic_tuple_item(void *state, unsigned tuple, unsigned positi
     return tuple_item(s->inference, s->scope.function->module, tuple, position, site);
 }
 
-static unsigned symbolic_iterate(void *state, const FlowBinding *bindings, Node *source, unsigned depth) {
+static unsigned symbolic_iterate(void *state, const FlowBinding *bindings, Node *source, Node *extra, unsigned depth) {
     SymbolicDriver *s = state;
     PrincipalScope scope = s->scope;
     scope.locals = bindings;
-    return principal_element(s->inference, &scope, source, depth);
+    return principal_element(s->inference, &scope, source, extra, depth);
 }
 
 static const FlowBinding *symbolic_bind_iteration(void *state, const FlowBinding *bindings, unsigned item,

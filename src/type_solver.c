@@ -474,6 +474,11 @@ static Type method_representation(TypeSolver *s, const TypeOperation *op, bool c
         Type key = type_single_atom(s, op->arguments[0]);
         return table_item(receiver) | table_taint(receiver) | (key & TAINT);
     }
+    if (!op->requirement && table_type(receiver) && table_item(receiver) && !op->count &&
+        (is(op->method, "keys") || is(op->method, "values"))) {
+        Type item = is(op->method, "values") ? table_item(receiver) : table_key(receiver);
+        return list_type(op->site, item) | table_taint(receiver);
+    }
     if (!op->requirement && type_plain_list(receiver) && !op->count &&
         (is(op->method, "sum") || is(op->method, "min") || is(op->method, "max"))) {
         Type item = element(receiver);
@@ -783,6 +788,22 @@ static bool solve_index(TypeSolver *s, const TypeTerm *receiver, TypeTermId id, 
     return false;
 }
 
+static void solve_table_items(TypeSolver *s, TypeTermId source, TypeTermId target, Token *site) {
+    const TypeTerm *receiver = type_term(s, source);
+    if (!table_term(receiver)) error(site, "items() iteration requires a dictionary");
+    TableBounds table = table_bounds(s, receiver, site);
+    if (!table.dictionary) error(site, "items() iteration requires a dictionary");
+    TypeTermId key = table.key;
+    Type type = type_term(s, source)->atom;
+    if (table_type(type) && table_taint(type))
+        key = type_atom(s, table_key(type) | table_taint(type), site);
+    TypeTermId columns[] = {key, table.item};
+    TypeTermId result = type_term(s, target)->result;
+    s->nodes[target].term.indexed = true;
+    TypeTermId pair = type_tuple_shape(s, columns, 2, site);
+    type_require_subtype(s, pair, result, site);
+}
+
 static void solve_slice(TypeSolver *s, TypeTermId source, TypeTermId target, Token *site) {
     TypeTerm *slice = &s->nodes[target].term;
     const TypeTerm *receiver = type_term(s, source);
@@ -901,6 +922,8 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
             continue;
         } else if (table_term(&a->term) && table_term(&b->term)) {
             solve_table(s, &a->term, &b->term, bound.site);
+        } else if (b->term.kind == TABLE_ITEMS_SHAPE) {
+            solve_table_items(s, bound.lower, bound.upper, bound.site);
         } else if (b->term.kind == SLICE_SHAPE) {
             solve_slice(s, bound.lower, bound.upper, bound.site);
         } else if (b->term.kind == INDEX_SHAPE) {
@@ -1146,6 +1169,13 @@ TypeTermId type_index_shape(TypeSolver *s, TypeTermId index, TypeTermId result, 
     return id;
 }
 
+TypeTermId type_table_items(TypeSolver *s, TypeTermId result, Token *site) {
+    TypeTermId id = shape(s, TABLE_ITEMS_SHAPE, site);
+    s->nodes[id].term.result = result;
+    s->nodes[id].term.field = site;
+    return id;
+}
+
 TypeTermId type_slice_shape(TypeSolver *s, Node *slice, const TypeTermId *bounds, TypeTermId result) {
     TypeTermId id = shape(s, SLICE_SHAPE, slice->token);
     TypeTerm *t = &s->nodes[id].term;
@@ -1177,6 +1207,11 @@ void type_check_indexes(TypeSolver *s, bool concrete) {
         if (access->kind == DEREF_SHAPE) {
             if (concrete && !access->indexed)
                 unsupported(access->field, "an unresolved borrowed pointer in principal inference");
+            continue;
+        }
+        if (access->kind == TABLE_ITEMS_SHAPE) {
+            if (concrete && !access->indexed)
+                unsupported(access->field, "an unresolved dictionary in principal inference");
             continue;
         }
         if (access->kind == SLICE_SHAPE) {
