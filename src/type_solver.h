@@ -8,7 +8,7 @@ enum { TYPE_INLINE_ARGUMENTS = 8 };
 typedef unsigned TypeTermId;
 typedef unsigned EffectRowId;
 typedef uint32_t TypeAtomSet;
-typedef enum { VARIABLE_SHAPE, ATOM_SHAPE, LITERAL_SHAPE, FUNCTION_SHAPE, FIELD_SHAPE, RECORD_SHAPE, INDEX_SHAPE } TypeTermKind;
+typedef enum { VARIABLE_SHAPE, ATOM_SHAPE, LITERAL_SHAPE, FUNCTION_SHAPE, FIELD_SHAPE, RECORD_SHAPE, LIST_SHAPE, INDEX_SHAPE, VARIANT_SHAPE, PATTERN_BIND_SHAPE } TypeTermKind;
 
 typedef struct {
     TypeTermKind kind;
@@ -19,7 +19,8 @@ typedef struct {
     const TypeTermId *extra_args;
     Token *field;
     Node *literal;
-    bool writable;
+    Module *scope;
+    bool writable, fresh;
 } TypeTerm;
 
 static inline const TypeTermId *type_arguments_of(const TypeTerm *term) {
@@ -72,6 +73,10 @@ TypeTermId type_field(TypeSolver *s, Token *name, TypeTermId result);
 TypeTermId type_index_shape(TypeSolver *s, TypeTermId index, TypeTermId result, bool write, Token *site);
 void type_check_indexes(TypeSolver *s, bool concrete);
 bool type_plain_list(Type type);
+TypeTermId type_list_shape(TypeSolver *s, TypeTermId element, Token *site);
+TypeTermId type_variant_shape(TypeSolver *s, Token *variant, Module *scope, const TypeTermId *fields, unsigned count);
+TypeTermId type_pattern_binding(TypeSolver *s, Token *name, TypeTermId result);
+TypeTermId type_freeze_shape(TypeSolver *s, TypeTermId id, Token *site);
 TypeTermId type_record(TypeSolver *s, const TypeTermId *fields, unsigned count, Type nominal, Token *site);
 void type_require_subtype(TypeSolver *s, TypeTermId lower, TypeTermId upper, Token *site);
 EffectRowId type_effect_row(TypeSolver *s, Token *site);

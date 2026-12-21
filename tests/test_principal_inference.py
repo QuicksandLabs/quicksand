@@ -41,7 +41,7 @@ choose(flag, candidate) { return identity(candidate) if flag else identity(false
 
     def test_wrong_arity_and_recursive_calls_fail_closed(self):
         bad = self.report("id(x) { return x }\nrun(x) { return id(x, x) }", "run", 1)
-        self.assertIn(b"incompatible types in algebraic inference", bad.stderr)
+        self.assertIn(b"too many arguments", bad.stderr)
         cycle = self.report("first(x) { return second(x) }\nsecond(x) { return first(x) }", "first", 1)
         self.assertIn(b"recursive principal inference", cycle.stderr)
 
@@ -810,6 +810,99 @@ print(unwrap(Box(4)), unwrap(Box(true)))
         (self.work / "model.q").write_text("class Item { int id }\n")
         self.source('#import "model.q" as model\nread(row) { return row.id }\nprint(read(model.Item(7)))')
         self.assertEqual(self.command("run", "--check-principal", "read").stdout, b"7\n")
+
+    def test_named_and_default_arguments_constrain_the_application(self):
+        self.source("""
+choose(flag, first = true, second = first) { return first if flag else second }
+relay(x) { return choose(second = x, flag = false) }
+fallback(x) { return choose(false, first = x) }
+print(relay(false), fallback(true))
+""")
+        self.assertEqual(self.command("run", "--check-principal", "relay").stdout, b"false true\n")
+        self.assertEqual(self.command("run", "--check-principal", "fallback").stdout, b"false true\n")
+        bad = self.report("id(x) { return x }\nrelay() { return id(unknown = false) }", "relay", 1)
+        self.assertIn(b"unknown argument 'unknown'", bad.stderr)
+
+    def test_literal_tuple_spreads_keep_argument_order(self):
+        self.source("""
+choose(flag, a, b) { return a if flag else b }
+relay(x, y) { return choose(...(false, x, y)) }
+print(relay(2, 7))
+""")
+        self.assertEqual(self.command("run", "--check-principal", "relay").stdout, b"7\n")
+
+    def test_list_construction_and_indexing_compose_in_the_constraint_graph(self):
+        self.source("""
+build(a, b) { return [a, b] }
+tail(a, b) { return build(a, b)[1] }
+print(tail(3, 9), tail(true, false))
+""")
+        report = self.command("lower", "--principal", "build").stdout
+        self.assertIn(b"-> list(t2)", report)
+        self.assertEqual(self.command("run", "--check-principal", "tail").stdout, b"9 false\n")
+
+    def test_unannotated_list_literal_freezes_its_existing_element_type(self):
+        source = """
+accept(list(int8) xs) { return xs[0] }
+attempt() { let xs = [1, 2]; return accept(xs) }
+"""
+        bad = self.report(source, "attempt", 1)
+        self.assertIn(b"incompatible types", bad.stderr)
+        self.source("accept(list(int8) xs) { return xs[0] }\n"
+                    "caller() { let list(int8) xs = [3, 4]; return accept(xs) }\nprint(caller())")
+        self.assertEqual(self.command("run", "--check-principal", "caller").stdout, b"3\n")
+
+    def test_typed_rest_and_list_spread_share_the_declared_element_type(self):
+        source = """
+first(int ...xs) { return xs[0] }
+spread() { return first(...[4, 9]) }
+print(spread())
+"""
+        self.source(source)
+        self.assertEqual(self.command("run", "--check-principal", "spread").stdout, b"4\n")
+        self.assertEqual(self.command("run", "--check-principal", "first").stdout, b"4\n")
+
+    def test_absence_fallback_consumes_only_absence(self):
+        source = """
+bool? choose(flag) { return true if flag else none }
+bool recover(flag) { return choose(flag) ?? false }
+"""
+        out = self.report(source, "recover").stdout
+        self.assertNotIn(b"outcomes none", out)
+        self.source(source + "print(recover(false))")
+        self.assertEqual(self.command("run", "--check-principal", "recover").stdout, b"false\n")
+
+    def test_variant_patterns_project_and_join_shared_payload_names(self):
+        source = """
+union Item { First(int value); Second(int value); Empty() }
+read(Item item) {
+    return match item {
+        First(value) | Second(value) if value > 0 => value
+        First(_) | Second(_) => 0
+        Empty() => 1
+    }
+}
+"""
+        report = self.report(source, "read").stdout
+        self.assertIn(b"read(item: Item)", report)
+        self.source(source + "print(read(First(7)), read(Second(-1)), read(Empty()))")
+        self.assertEqual(self.command("run", "--check-principal", "read").stdout, b"7 0 1\n")
+
+    def test_value_patterns_do_not_coerce_incompatible_shared_payloads(self):
+        source = """
+union Mixed { Number(int n); Text(str s) }
+read(item) { return match item { Number(v) | Text(v) => v } }
+print(read(Number(9)))
+"""
+        self.source(source)
+        error = self.command("check", "--check-principal", "read", status=1).stderr
+        self.assertIn(b"incompatible types", error)
+
+    def test_boolean_value_patterns_recheck_exhaustiveness(self):
+        self.source("choose(flag) { return match flag { true => 1; false => 2 } }\nprint(choose(false))")
+        self.assertEqual(self.command("run", "--check-principal", "choose").stdout, b"2\n")
+        self.source("choose(flag) { return match flag { true => 1 } }\nprint(choose(false))")
+        self.assertIn(b"exhaustive", self.command("check", "--check-principal", "choose", status=1).stderr)
 
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("cast_it(x) { return (int) x }", "cast_it", 1)

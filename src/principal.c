@@ -1,5 +1,6 @@
 #include "principal.h"
 #include "check.h"
+#include "arguments.h"
 #include "incremental.h"
 #include "context.h"
 #include "effects.h"
@@ -24,7 +25,7 @@ static const FlowBinding *local_binding(const FlowBinding *binding, Token *name)
 static bool principal_atom(Type type) {
     if (type_atom_set(type) || string(type) || type_plain_list(type)) return true;
     Record *view = record(type);
-    return view && view->type == type && view->view_of && !view->capability;
+    return view && view->type == type && (view->view_of || view->tag_type) && !view->capability;
 }
 
 static bool plain_binding(Node *n) {
@@ -32,7 +33,7 @@ static bool plain_binding(Node *n) {
            (!n->type || (n->mode && principal_atom(n->type))) && !n->row_layout && n->a->kind == IDENT && !is(n->a->token, "_");
 }
 
-static int parameter_index(Function *f, Token *name) {
+static int scope_parameter(Function *f, Token *name) {
     for (int i = 0; i < f->count; ++i)
         if (is(name, f->params[i].name->text)) return i;
     return -1;
@@ -50,6 +51,8 @@ typedef struct PrincipalScope {
     const FlowBinding *locals;
     TypeTermId *cycle;
     EffectRowId effects;
+    int default_before;
+    bool in_default;
     TypeTermId parameters[MAX_ARGS];
 } PrincipalScope;
 
@@ -71,7 +74,7 @@ static Function *plain_call(Function *caller, const FlowBinding *locals, Node *c
     Module *module = caller->module;
     if (call->a->kind != IDENT || call->a->type || module->type_rules) return NULL;
     Token *receiver = call->a->token;
-    if (parameter_index(caller, receiver) >= 0 || local_binding(locals, receiver)) return NULL;
+    if (scope_parameter(caller, receiver) >= 0 || local_binding(locals, receiver)) return NULL;
     int variant;
     if (call->kind == CALL) {
         if (type_name(receiver->text) || is(receiver, "disjoint") || find_record(module, receiver) ||
@@ -109,6 +112,7 @@ static TypeTermId named_type(Inference *s, const PrincipalScope *scope, Function
                              unsigned depth) {
     for (const PrincipalScope *current = scope; current; current = current->parent) {
         if (current->function != f) continue;
+        if (current->in_default) unsupported(site, "recursive default arguments in principal inference");
         s->cyclic = true;
         if (!*current->cycle) {
             TypeTermId result = type_variable(s->solver, site);
@@ -132,11 +136,166 @@ static bool builtin_named(Function *f, const FlowBinding *locals, Node *n, const
     Token *name = n->a->token;
     Module *module = f->module;
     int variant;
-    if (parameter_index(f, name) >= 0 || local_binding(locals, name) || module->type_rules ||
+    if (scope_parameter(f, name) >= 0 || local_binding(locals, name) || module->type_rules ||
         resolve(module, name) || find_record(module, name) || find_variant(module, name, &variant)) return false;
     for (Import *it = module->imports; it; it = it->next)
         if (!it->qualified && is(it->alias, name_text)) return false;
     return true;
+}
+
+static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth);
+
+static TypeTermId principal_argument(Inference *s, Function *f, TypeTermId callee, unsigned index,
+                                     TypeTermId value, Token *site) {
+    if (f->scheme && f->scheme->parameters[index].variable) {
+        const TypeTerm *t = type_term(s->solver, value);
+        // A by-type argument uses the representation inferred before conversion.
+        if (t->kind == LITERAL_SHAPE) value = type_atom(s->solver, t->atom, site);
+        unsigned formal = type_arguments_of(type_term(s->solver, callee))[index];
+        type_require_subtype(s->solver, formal, value, site);
+    }
+    return value;
+}
+
+typedef struct {
+    TypeTermId values[MAX_ARGS];
+    bool filled[MAX_ARGS];
+    int position;
+    bool named;
+} PrincipalArguments;
+
+static void put_argument(Inference *s, const PrincipalScope *scope, Function *f, TypeTermId callee,
+                         PrincipalArguments *actual, Node *value, Token *name, Token *site, unsigned depth) {
+    if (!name && actual->named) error(site, "positional argument after named argument");
+    if (name) actual->named = true;
+    int position = parameter_index(f, name, site, 0, actual->position);
+    if (!name) ++actual->position;
+    if (f->params[position].rest == TYPED_REST) {
+        TypeTermId term = expression_type(s, scope, value, depth + 1);
+        TypeTermId expected = type_atom(s->solver, element(f->params[position].type), site);
+        type_require_subtype(s->solver, term, expected, site);
+        return;
+    }
+    if (actual->filled[position]) error(site, "parameter '%s' supplied twice", f->params[position].name->text);
+    TypeTermId term = expression_type(s, scope, value, depth + 1);
+    actual->values[position] = principal_argument(s, f, callee, (unsigned)position, term, site);
+    actual->filled[position] = true;
+}
+
+static unsigned named_arguments(Inference *s, const PrincipalScope *scope, Function *f, TypeTermId callee,
+                                Node *call, TypeTermId *args, unsigned depth) {
+    if (f->keywords || (f->rest && f->params[f->rest - 1].rest != TYPED_REST))
+        unsupported(call->token, "this kind of rest arguments in principal inference");
+    PrincipalArguments actual = {0};
+    for (Node *arg = call->b; arg; arg = arg->next) {
+        if (arg->mode) unsupported(arg->token, "these argument qualifiers in principal inference");
+        Node *value = arg->a;
+        if (value->kind == SPREAD) {
+            if (arg->name || (value->a->kind != TUPLE && !(f->rest && value->a->kind == ARRAY)))
+                unsupported(arg->token, "this argument spread in principal inference");
+            for (Node *item = value->a->a; item; item = item->next) {
+                Node *expression = value->a->kind == TUPLE ? item->a : item;
+                put_argument(s, scope, f, callee, &actual, expression,
+                             value->a->kind == TUPLE ? item->name : NULL, item->token, depth);
+            }
+        } else {
+            put_argument(s, scope, f, callee, &actual, value, arg->name, arg->token, depth);
+        }
+    }
+    PrincipalScope defaults = {.function = f, .parent = scope, .in_default = true, .effects = scope->effects};
+    int visible = f->count - f->captures;
+    for (int j = 0; j < visible; ++j) {
+        if (f->params[j].rest == TYPED_REST) {
+            actual.filled[j] = true;
+            actual.values[j] = type_atom(s->solver, f->params[j].type, call->token);
+            type_effect_add(s->solver, scope->effects, 0, true);
+        }
+        if (!actual.filled[j]) {
+            Param *param = &f->params[j];
+            if (!param->value) error(call->token, "missing argument '%s'", param->name->text);
+            defaults.default_before = j;
+            TypeTermId value = expression_type(s, &defaults, param->value, depth + 1);
+            actual.values[j] = principal_argument(s, f, callee, (unsigned)j, value, param->name);
+        }
+        defaults.parameters[j] = type_arguments_of(type_term(s->solver, callee))[j];
+        args[j] = actual.values[j];
+    }
+    return (unsigned)visible;
+}
+
+typedef struct {
+    FlowBinding values[MAX_ARGS];
+    const FlowBinding *scope;
+    unsigned count;
+} PatternScope;
+
+static void principal_pattern(Inference *s, const PrincipalScope *scope, PatternScope *bindings,
+                              Node *pattern, TypeTermId subject, bool nested, unsigned depth) {
+    if (depth >= PRINCIPAL_DEPTH) error(pattern->token, "principal pattern nesting limit reached");
+    if (pattern->kind == IDENT && is(pattern->token, "_")) return;
+    if (literal(pattern)) {
+        unsigned value = expression_type(s, scope, pattern, depth + 1);
+        type_require_store(s->solver, value, subject, pattern->token);
+        return;
+    }
+    if (nested && pattern->kind == IDENT) {
+        Token *name = pattern->token;
+        if (bindings->count == MAX_ARGS || scope_parameter(scope->function, name) >= 0 ||
+            local_binding(bindings->scope, name))
+            unsupported(name, "this match binding in principal inference");
+        unsigned value = type_variable(s->solver, name);
+        unsigned bind = type_pattern_binding(s->solver, name, value);
+        type_require_subtype(s->solver, subject, bind, name);
+        FlowBinding *entry = &bindings->values[bindings->count++];
+        *entry = (FlowBinding){.name = name, .type = value, .previous = bindings->scope};
+        bindings->scope = entry;
+        return;
+    }
+    if (pattern->kind != CALL && pattern->kind != IDENT)
+        unsupported(pattern->token, "this match pattern in principal inference");
+    TypeTermId fields[MAX_ARGS];
+    unsigned count = 0;
+    for (Node *child = pattern->a; child; child = child->next) {
+        if (count == MAX_ARGS) error(child->token, "too many variant fields");
+        if (child->kind == IDENT && is(child->token, "_")) fields[count++] = UINT32_MAX;
+        else {
+            unsigned field = type_variable(s->solver, child->token);
+            fields[count++] = field;
+            principal_pattern(s, scope, bindings, child, field, true, depth + 1);
+        }
+    }
+    unsigned shape = type_variant_shape(s->solver, pattern->token, scope->function->module, fields, count);
+    type_require_subtype(s->solver, subject, shape, pattern->token);
+}
+
+static unsigned principal_pattern_match(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
+    unsigned subject = expression_type(s, scope, n->a, depth + 1);
+    unsigned result = type_variable(s->solver, n->token);
+    for (Node *arm = n->b; arm; arm = arm->next) {
+        PatternScope first = {.scope = scope->locals};
+        principal_pattern(s, scope, &first, arm->b, subject, false, depth + 1);
+        for (Node *p = arm->b->next; p; p = p->next) {
+            PatternScope other = {.scope = scope->locals};
+            principal_pattern(s, scope, &other, p, subject, false, depth + 1);
+            if (first.count != other.count) error(p->token, "shared patterns must bind the same names");
+            for (unsigned j = 0; j < first.count; ++j) {
+                Token *name = first.values[j].name;
+                const FlowBinding *match = local_binding(other.scope, name);
+                if (!match) error(name, "shared patterns must bind the same names");
+                type_require_subtype(s->solver, first.values[j].type, match->type, name);
+                type_require_subtype(s->solver, match->type, first.values[j].type, name);
+            }
+        }
+        PrincipalScope branch = *scope;
+        branch.locals = first.scope;
+        if (arm->c) {
+            unsigned guard = expression_type(s, &branch, arm->c, depth + 1);
+            type_require_subtype(s->solver, guard, type_boolean(), arm->c->token);
+        }
+        unsigned alternative = expression_type(s, &branch, arm->a, depth + 1);
+        type_require_subtype(s->solver, alternative, result, arm->token);
+    }
+    return result;
 }
 
 static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
@@ -145,8 +304,12 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
     case IDENT: {
         const FlowBinding *local = local_binding(scope->locals, n->token);
         if (local) return local->type;
-        int at = parameter_index(scope->function, n->token);
-        if (at >= 0) return scope->parameters[at];
+        int at = scope_parameter(scope->function, n->token);
+        if (at >= 0) {
+            if (scope->in_default && at >= scope->default_before)
+                error(n->token, "a default cannot use a later parameter");
+            return scope->parameters[at];
+        }
         Function *f = resolve(scope->function->module, n->token);
         if (!f || operator_function(f))
             error(n->token, "unknown parameter or local-module function in principal inference");
@@ -184,6 +347,15 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         unsigned right = expression_type(s, scope, n->b->a, depth + 1);
         return symbolic_operation(s, scope, n->b->mode, left, right, true, n->b->token);
     }
+    case ARRAY: {
+        unsigned item = type_variable(s->solver, n->token);
+        for (Node *value = n->a; value; value = value->next) {
+            unsigned actual = expression_type(s, scope, value, depth + 1);
+            type_require_subtype(s->solver, actual, item, value->token);
+        }
+        if (n->a) type_effect_add(s->solver, scope->effects, 0, true);
+        return type_list_shape(s->solver, item, n->token);
+    }
     case INDEX: {
         unsigned receiver = expression_type(s, scope, n->a, depth + 1);
         unsigned index = expression_type(s, scope, n->b, depth + 1);
@@ -214,25 +386,21 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         }
         Function *named = plain_call(scope->function, scope->locals, n);
         if (!named && n->kind == CALL && n->a->kind == IDENT &&
-            parameter_index(scope->function, n->a->token) < 0 && !local_binding(scope->locals, n->a->token))
+            scope_parameter(scope->function, n->a->token) < 0 && !local_binding(scope->locals, n->a->token))
             unsupported(n->token, "this named application in principal inference");
         unsigned callee = named ? named_type(s, scope, named, n->token, depth) :
                                   expression_type(s, scope, n->a, depth + 1);
         unsigned result = n->kind == METHOD && !named ? 0 : type_variable(s->solver, n->token);
         TypeTermId args[MAX_ARGS];
         unsigned count = 0;
-        for (Node *arg = n->b; arg; arg = arg->next) {
-            if (arg->name || arg->mode || arg->a->kind == SPREAD || count == MAX_ARGS)
-                unsupported(arg->token, "these arguments in principal inference");
-            TypeTermId value = expression_type(s, scope, arg->a, depth + 1);
-            if (named && named->scheme && count < (unsigned)named->count && named->scheme->parameters[count].variable) {
-                const TypeTerm *t = type_term(s->solver, value);
-                // A by-type argument uses its ordinary inferred representation.
-                if (t->kind == LITERAL_SHAPE) value = type_atom(s->solver, t->atom, arg->token);
-                unsigned formal = type_arguments_of(type_term(s->solver, callee))[count];
-                type_require_subtype(s->solver, formal, value, arg->token);
+        if (named) {
+            count = named_arguments(s, scope, named, callee, n, args, depth);
+        } else {
+            for (Node *arg = n->b; arg; arg = arg->next) {
+                if (arg->name || arg->mode || arg->a->kind == SPREAD || count == MAX_ARGS)
+                    unsupported(arg->token, "these arguments in principal inference");
+                args[count++] = expression_type(s, scope, arg->a, depth + 1);
             }
-            args[count++] = value;
         }
         if (n->kind == METHOD && !named) {
             // Effects and the concrete implementation are checked by the existing dispatch graph.
@@ -247,7 +415,8 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         return result;
     }
     case MATCH: {
-        if (n->type || n->mode || n->name) unsupported(n->token, "this match form in principal inference");
+        if (n->mode || n->name) unsupported(n->token, "this match form in principal inference");
+        if (n->type) return principal_pattern_match(s, scope, n, depth);
         PrincipalScope subject = *scope;
         subject.effects = type_effect_row(s->solver, n->token);
         unsigned success = expression_type(s, &subject, n->a, depth + 1);
@@ -258,7 +427,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             PrincipalScope branch = *scope;
             FlowBinding payload;
             if (arm->name && !is(arm->name, "_")) {
-                if (arm->mode != OK || parameter_index(scope->function, arm->name) >= 0 ||
+                if (arm->mode != OK || scope_parameter(scope->function, arm->name) >= 0 ||
                     local_binding(scope->locals, arm->name))
                     unsupported(arm->name, "this outcome binding in principal inference");
                 payload = (FlowBinding){.name = arm->name, .type = success, .previous = scope->locals};
@@ -269,6 +438,19 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             type_require_subtype(s->solver, alternative, result, arm->token);
         }
         type_handle_outcomes(s->solver, subject.effects, scope->effects, handled, n->token);
+        return result;
+    }
+    case COALESCE: {
+        if (n->b->kind == RETURN || n->b->kind == BREAK || n->b->kind == CONTINUE)
+            unsupported(n->token, "control-flow fallbacks in principal inference");
+        PrincipalScope subject = *scope;
+        subject.effects = type_effect_row(s->solver, n->token);
+        unsigned left = expression_type(s, &subject, n->a, depth + 1);
+        unsigned right = expression_type(s, scope, n->b, depth + 1);
+        unsigned result = type_variable(s->solver, n->token);
+        type_require_subtype(s->solver, left, result, n->a->token);
+        type_require_subtype(s->solver, right, result, n->b->token);
+        type_handle_outcomes(s->solver, subject.effects, scope->effects, NONE, n->token);
         return result;
     }
     case CONDITIONAL: {
@@ -310,6 +492,25 @@ static void print_shape(const Inference *s, unsigned id) {
             print_shape(s, field->result);
         }
         printf("}");
+        break;
+    case VARIANT_SHAPE:
+        printf("%s(", t->field->text);
+        for (unsigned j = 0; j < t->count; ++j) {
+            if (j) printf(", ");
+            TypeTermId item = type_arguments_of(t)[j];
+            if (item == UINT32_MAX) printf("_");
+            else print_shape(s, item);
+        }
+        printf(")");
+        break;
+    case PATTERN_BIND_SHAPE:
+        printf("bind %s: ", t->field->text);
+        print_shape(s, t->result);
+        break;
+    case LIST_SHAPE:
+        printf("list(");
+        print_shape(s, t->result);
+        printf(")");
         break;
     case INDEX_SHAPE:
         printf("%s[", t->writable ? "writable" : "readable");
@@ -384,7 +585,7 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
                     return (ResultFlow){0};
                 continue;
             }
-            if (parameter_index(function, name) >= 0 || prior) {
+            if (scope_parameter(function, name) >= 0 || prior) {
                 driver->reject(name, "this local binding in principal inference");
                 return (ResultFlow){0};
             }
@@ -506,7 +707,7 @@ static bool symbolic_write_index(void *state, const FlowBinding *locals, Node *n
     Node *place = n->a;
     if (place->a->kind != IDENT) unsupported(place->token, "this nested writable index in principal inference");
     const FlowBinding *local = local_binding(locals, place->a->token);
-    if ((local && !local->writable) || (!local && parameter_index(scope.function, place->a->token) < 0))
+    if ((local && !local->writable) || (!local && scope_parameter(scope.function, place->a->token) < 0))
         unsupported(place->token, "this indexed assignment target in principal inference");
     TypeSolver *solver = s->inference->solver;
     unsigned receiver = expression_type(s->inference, &scope, place->a, depth + 1);
@@ -522,15 +723,18 @@ static bool symbolic_write_index(void *state, const FlowBinding *locals, Node *n
 
 static unsigned symbolic_annotation(void *state, unsigned src, Type declared, Token *site) {
     SymbolicDriver *s = state;
-    unsigned storage = type_atom(s->inference->solver, declared, site);
-    type_require_store(s->inference->solver, src, storage, site);
+    TypeSolver *solver = s->inference->solver;
+    unsigned storage = type_atom(solver, declared, site);
+    if (type_term(solver, src)->kind == LIST_SHAPE && type_plain_list(declared))
+        type_require_subtype(solver, src, storage, site);
+    else
+        type_require_store(solver, src, storage, site);
     return storage;
 }
 
 static unsigned symbolic_freeze(void *state, unsigned type, Token *site) {
     SymbolicDriver *s = state;
-    const TypeTerm *t = type_term(s->inference->solver, type);
-    return t->kind == LITERAL_SHAPE ? type_atom(s->inference->solver, t->atom, site) : type;
+    return type_freeze_shape(s->inference->solver, type, site);
 }
 
 static bool symbolic_test(void *state, unsigned condition, Token *site) {
@@ -607,7 +811,7 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
     for (int j = 0; j < f->count; ++j) {
         Param *a = &f->params[j];
         if ((a->type && !principal_atom(a->type) && !callable_view_rule(a->type)) ||
-            a->value || a->copy || a->reference || a->rest || a->atomic)
+            a->copy || a->reference || (a->rest && a->rest != TYPED_REST) || a->atomic)
             unsupported(a->name, "this parameter in principal inference");
         const TypePattern pattern = f->scheme ? f->scheme->parameters[j] : (TypePattern){0};
         if (j >= visible) scope.parameters[j] = captures[j - visible];
@@ -664,6 +868,8 @@ static TypeTermId concrete_shape(Inference *s, Type type, Module *scope, Token *
     TypeRule *view = callable_view_rule(type);
     if (view) return callable_shape(s, view, scope, site, depth);
     Record *r = record(type);
+    if (r && r->type == type && r->tag_type && !r->capability && !r->view_of && !r->active)
+        return type_atom(s->solver, type, site);
     if (r && r->type == type && r->callable && !r->callable_context && r->count == r->callable->captures &&
         r->count <= MAX_ARGS && !r->view_capture) {
         TypeTermId captures[MAX_ARGS];
@@ -756,7 +962,7 @@ static Type exact_leaf(const ExactScope *scope, Node *n, ExactBudget *budget) {
     if (n->kind == IDENT) {
         const FlowBinding *local = local_binding(scope->locals, n->token);
         if (local) return local->type;
-        int at = parameter_index(scope->function, n->token);
+        int at = scope_parameter(scope->function, n->token);
         return at < 0 ? UNKNOWN : scope->args[at];
     }
     if (n->kind == FIELD) {

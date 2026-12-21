@@ -406,6 +406,40 @@ static bool solve_operations(TypeSolver *s, bool provisional) {
     return false;
 }
 
+static int shape_variant(Record *r, Token *name) {
+    if (r && r->tag_type)
+        for (int j = 0; j < r->count; ++j)
+            if (is(name, r->fields[j].name->text)) return j;
+    return -1;
+}
+
+static void solve_variant(TypeSolver *s, TypeTermId value, const TypeTerm *pattern, Token *site) {
+    Type type = type_term(s, value)->atom;
+    Record *r = record(type);
+    int variant = shape_variant(r, pattern->field);
+    if (pattern->kind == PATTERN_BIND_SHAPE) {
+        if (variant >= 0) unsupported(site, "this nested bare variant in principal inference; spell its payload explicitly");
+        type_require_subtype(s, value, pattern->result, site);
+        return;
+    }
+    if (variant < 0) error(site, "unknown variant '%s' for %s", pattern->field->text, type_string(type));
+    const Field *arm = &r->fields[variant];
+    if (pattern->scope != r->module && (private_name(r->name) || private_name(arm->name)))
+        error(site, "private variant '%s'", pattern->field->text);
+    Record *payload = record(arm->type);
+    if (!payload || (unsigned)payload->count != pattern->count)
+        error(site, "variant '%s' needs %d fields", arm->name->text, payload ? payload->count : 0);
+    const TypeTermId *items = type_arguments_of(pattern);
+    Module *scope = pattern->scope;
+    for (unsigned j = 0; j < (unsigned)payload->count; ++j) {
+        const Field *field = &payload->fields[j];
+        if (items[j] == UINT32_MAX) continue; // A discarded payload does not grant access.
+        if (scope != r->module && private_name(field->name)) error(site, "cannot read a private field");
+        unsigned actual = type_atom(s, field->type | (type & TAINT), site);
+        type_require_subtype(s, actual, items[j], site);
+    }
+}
+
 static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
     for (; i < s->edge_count; ++i) {
         Bound bound = s->edges[i];
@@ -420,6 +454,10 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
         }
         if (a->term.kind == VARIABLE_SHAPE || b->term.kind == VARIABLE_SHAPE ||
             (a->term.kind == ATOM_SHAPE && a->term.atom == NEVER)) continue;
+        if (b->term.kind == VARIANT_SHAPE || b->term.kind == PATTERN_BIND_SHAPE) {
+            solve_variant(s, bound.lower, &b->term, bound.site);
+            continue;
+        }
         if (a->term.kind == FUNCTION_SHAPE && b->term.kind == FUNCTION_SHAPE && a->term.count == b->term.count) {
             for (unsigned j = 0; j < a->term.count; ++j)
                 type_require_subtype(s, type_arguments_of(&b->term)[j], type_arguments_of(&a->term)[j], bound.site);
@@ -432,6 +470,22 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
                    a->term.atom && a->term.atom == b->term.atom) {
             // A rigid generic binding can require an already known nominal layout.
             continue;
+        } else if (a->term.kind == LIST_SHAPE && b->term.kind == INDEX_SHAPE) {
+            type_require_subtype(s, a->term.result, b->term.result, bound.site);
+        } else if (a->term.kind == LIST_SHAPE && b->term.kind == LIST_SHAPE) {
+            type_require_subtype(s, a->term.result, b->term.result, bound.site);
+            if (!a->term.fresh) type_require_subtype(s, b->term.result, a->term.result, bound.site);
+        } else if (a->term.kind == LIST_SHAPE && b->term.kind == ATOM_SHAPE && type_plain_list(b->term.atom)) {
+            TypeTermId item = a->term.result;
+            bool fresh = a->term.fresh;
+            TypeTermId target = type_atom(s, element(b->term.atom), bound.site);
+            type_require_subtype(s, item, target, bound.site);
+            if (!fresh) type_require_subtype(s, target, item, bound.site);
+        } else if (a->term.kind == ATOM_SHAPE && type_plain_list(a->term.atom) && b->term.kind == LIST_SHAPE) {
+            TypeTermId item = b->term.result;
+            TypeTermId source = type_atom(s, element(a->term.atom), bound.site);
+            type_require_subtype(s, source, item, bound.site);
+            type_require_subtype(s, item, source, bound.site);
         } else if (a->term.kind == ATOM_SHAPE && b->term.kind == INDEX_SHAPE) {
             if (!type_plain_list(a->term.atom))
                 unsupported(bound.site, "this indexed storage in principal inference");
@@ -553,6 +607,49 @@ bool type_plain_list(Type type) {
     return type_atom_set(unqualified(leaf)) || string(leaf) || integer(leaf);
 }
 
+TypeTermId type_variant_shape(TypeSolver *s, Token *variant, Module *scope, const TypeTermId *fields,
+                              unsigned count) {
+    if (count > MAX_ARGS) error(variant, "too many variant fields");
+    TypeTermId id = shape(s, VARIANT_SHAPE, variant);
+    TypeTerm *t = &s->nodes[id].term;
+    t->field = variant;
+    t->scope = scope;
+    shape_arguments(t, fields, count);
+    return id;
+}
+
+TypeTermId type_pattern_binding(TypeSolver *s, Token *name, TypeTermId result) {
+    TypeTermId id = shape(s, PATTERN_BIND_SHAPE, name);
+    TypeTerm *t = &s->nodes[id].term;
+    t->field = name;
+    t->result = result;
+    return id;
+}
+
+TypeTermId type_list_shape(TypeSolver *s, TypeTermId element, Token *site) {
+    TypeTermId id = shape(s, LIST_SHAPE, site);
+    TypeTerm *t = &s->nodes[id].term;
+    t->result = element;
+    t->field = site;
+    t->fresh = true;
+    return id;
+}
+
+TypeTermId type_freeze_shape(TypeSolver *s, TypeTermId id, Token *site) {
+    const TypeTerm *t = type_term(s, id);
+    if (t->kind == LITERAL_SHAPE) return type_atom(s, t->atom, site);
+    if (t->kind != LIST_SHAPE || !t->fresh) return id;
+    s->nodes[id].term.fresh = false;
+    TypeTermId element = t->result;
+    for (unsigned edge = s->nodes[element].incoming; edge; ) {
+        Bound bound = s->edges[edge];
+        edge = bound.next_in;
+        TypeTermId frozen = type_freeze_shape(s, bound.lower, site);
+        if (frozen != bound.lower) type_require_subtype(s, frozen, element, site);
+    }
+    return id;
+}
+
 TypeTermId type_index_shape(TypeSolver *s, TypeTermId index, TypeTermId result, bool write, Token *site) {
     TypeTermId id = shape(s, INDEX_SHAPE, site);
     TypeTerm *t = &s->nodes[id].term;
@@ -594,26 +691,35 @@ Type type_atom_singleton(TypeAtomSet atoms) {
     return (Type)__builtin_ctz(atoms) + BOOL;
 }
 
-Type type_single_atom(const TypeSolver *s, TypeTermId id) {
+static Type concrete_lower_bound(const TypeSolver *s, TypeTermId id, unsigned depth) {
+    if (depth == 64) return UNKNOWN;
     const TypeSlot *slot = &s->nodes[id];
     if (slot->term.kind == ATOM_SHAPE || slot->term.kind == LITERAL_SHAPE || slot->term.kind == RECORD_SHAPE)
         return slot->term.atom;
+    if (slot->term.kind == LIST_SHAPE) {
+        Type item = concrete_lower_bound(s, slot->term.result, depth + 1);
+        return type_plain_list(item) || type_atom_set(unqualified(item)) || integer(item) || string(item) ?
+            list_type(slot->term.field, item) : UNKNOWN;
+    }
     if (slot->term.kind != VARIABLE_SHAPE) return UNKNOWN;
     Type result = UNKNOWN;
     bool bottom = false;
     for (unsigned edge = slot->incoming; edge; edge = s->edges[edge].next_in) {
-        const TypeTerm *lower = type_term(s, s->edges[edge].lower);
-        if (lower->kind == VARIABLE_SHAPE) continue;
-        if (lower->kind == ATOM_SHAPE && lower->atom == NEVER) {
+        TypeTermId lower = s->edges[edge].lower;
+        if (s->nodes[lower].term.kind == VARIABLE_SHAPE) continue;
+        Type concrete = concrete_lower_bound(s, lower, depth + 1);
+        if (concrete == NEVER) {
             bottom = true;
             continue;
         }
-        if ((lower->kind != ATOM_SHAPE && lower->kind != LITERAL_SHAPE && lower->kind != RECORD_SHAPE) ||
-            !lower->atom || (result && result != lower->atom))
-            return UNKNOWN;
-        result = lower->atom;
+        if (!concrete || (result && result != concrete)) return UNKNOWN;
+        result = concrete;
     }
     return result ? result : bottom ? NEVER : UNKNOWN;
+}
+
+Type type_single_atom(const TypeSolver *s, TypeTermId id) {
+    return concrete_lower_bound(s, id, 0);
 }
 
 bool type_result_seeded(const TypeSolver *s, TypeTermId result, const TypeTermId *inputs, unsigned count) {
