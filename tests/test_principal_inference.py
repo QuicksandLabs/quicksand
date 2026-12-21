@@ -1808,6 +1808,55 @@ print(gate(true), combine(false), calls.load())
                 expected = b"false true 0\ntrue true 2\n"
                 self.assertEqual(self.command("run", "--check-principal", name).stdout, expected)
 
+    def test_statement_patterns_share_guarded_variant_bindings_and_return_bounds(self):
+        source = """
+union Reading { First(int amount); Second(int amount); Missing() }
+read(Reading input) {
+    match input {
+        First(amount) | Second(amount) if amount > 0 => { return amount }
+        First(_) | Second(_) => { return 0 }
+        Missing() => { return -1 }
+    }
+}
+print(read(First(8)), read(Second(-2)), read(Missing()))
+"""
+        out = self.report(source, "read").stdout
+        self.assertIn(b"read(input: Reading)", out)
+        self.assertIn(b"<: bind amount:", out)
+        self.assertEqual(self.command("run", "--check-principal", "read").stdout, b"8 0 -1\n")
+
+    def test_statement_pattern_nonreturning_arms_rejoin_later_statements(self):
+        source = """
+choose(bool flag) {
+    mut selected = 4
+    match flag {
+        true => { selected = 6 }
+        false => { return 2 }
+    }
+    return selected
+}
+print(choose(true), choose(false))
+"""
+        self.report(source, "choose")
+        self.assertEqual(self.command("run", "--check-principal", "choose").stdout, b"6 2\n")
+
+    def test_statement_matches_still_require_native_exhaustiveness_and_lexical_scope(self):
+        self.source("""
+choose(bool flag) {
+    match flag { true => { return 1 } }
+}
+print(choose(false))
+""")
+        self.assertIn(b"non-exhaustive", self.command("check", "--check-principal", "choose", status=1).stderr)
+        result = self.report("""
+union Reading { First(int amount); Missing() }
+read(Reading input) {
+    match input { First(amount) => { print(amount) }; Missing() => { print(0) } }
+    return amount
+}
+""", "read", 1)
+        self.assertIn(b"unknown parameter or local-module function", result.stderr)
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("parts(xs) { return xs[1, 2] }", "parts", 1)
         self.assertIn(b"multi-index access", failure.stderr)

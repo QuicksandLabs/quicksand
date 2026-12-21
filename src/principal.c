@@ -309,30 +309,38 @@ static void principal_pattern(Inference *s, const PrincipalScope *scope, Pattern
     type_require_subtype(s->solver, subject, shape, pattern->token);
 }
 
+static void principal_pattern_arm(Inference *s, const PrincipalScope *scope, PatternScope *first,
+                                  Node *arm, TypeTermId subject, unsigned depth) {
+    first->scope = scope->locals;
+    principal_pattern(s, scope, first, arm->b, subject, false, depth + 1);
+    for (Node *p = arm->b->next; p; p = p->next) {
+        PatternScope other = {.scope = scope->locals};
+        principal_pattern(s, scope, &other, p, subject, false, depth + 1);
+        if (first->count != other.count) error(p->token, "shared patterns must bind the same names");
+        for (unsigned j = 0; j < first->count; ++j) {
+            Token *name = first->values[j].name;
+            const FlowBinding *match = local_binding(other.scope, name);
+            if (!match) error(name, "shared patterns must bind the same names");
+            type_require_subtype(s->solver, first->values[j].type, match->type, name);
+            type_require_subtype(s->solver, match->type, first->values[j].type, name);
+        }
+    }
+    if (arm->c) {
+        PrincipalScope branch = *scope;
+        branch.locals = first->scope;
+        unsigned guard = expression_type(s, &branch, arm->c, depth + 1);
+        type_require_subtype(s->solver, guard, type_boolean(), arm->c->token);
+    }
+}
+
 static unsigned principal_pattern_match(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
     unsigned subject = expression_type(s, scope, n->a, depth + 1);
     unsigned result = type_variable(s->solver, n->token);
     for (Node *arm = n->b; arm; arm = arm->next) {
-        PatternScope first = {.scope = scope->locals};
-        principal_pattern(s, scope, &first, arm->b, subject, false, depth + 1);
-        for (Node *p = arm->b->next; p; p = p->next) {
-            PatternScope other = {.scope = scope->locals};
-            principal_pattern(s, scope, &other, p, subject, false, depth + 1);
-            if (first.count != other.count) error(p->token, "shared patterns must bind the same names");
-            for (unsigned j = 0; j < first.count; ++j) {
-                Token *name = first.values[j].name;
-                const FlowBinding *match = local_binding(other.scope, name);
-                if (!match) error(name, "shared patterns must bind the same names");
-                type_require_subtype(s->solver, first.values[j].type, match->type, name);
-                type_require_subtype(s->solver, match->type, first.values[j].type, name);
-            }
-        }
+        PatternScope first = {0};
+        principal_pattern_arm(s, scope, &first, arm, subject, depth);
         PrincipalScope branch = *scope;
         branch.locals = first.scope;
-        if (arm->c) {
-            unsigned guard = expression_type(s, &branch, arm->c, depth + 1);
-            type_require_subtype(s->solver, guard, type_boolean(), arm->c->token);
-        }
         unsigned alternative = expression_type(s, &branch, arm->a, depth + 1);
         type_require_subtype(s->solver, alternative, result, arm->token);
     }
@@ -1060,7 +1068,7 @@ typedef struct {
     unsigned (*join)(void *, unsigned, unsigned, Token *);
     bool (*step)(void *, Token *, unsigned);
     void (*reject)(Token *, const char *);
-    ResultFlow (*match_outcome)(void *, const FlowBinding *, Node *, unsigned, unsigned);
+    ResultFlow (*match_statement)(void *, const FlowBinding *, Node *, unsigned, unsigned);
     void (*predicate_clause)(void *, const FlowBinding *, Node *, Reason, unsigned);
     unsigned (*bare_result)(void *, Token *);
     const FlowBinding *(*bind_iteration)(void *, const FlowBinding *, unsigned, Node *);
@@ -1170,8 +1178,8 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
                 return (ResultFlow){0};
             }
             if (!driver->update(driver_state, bindings, n, depth, prior->type)) return (ResultFlow){0};
-        } else if (n->kind == MATCH && n->mode && !n->type && driver->match_outcome) {
-            ResultFlow matched = driver->match_outcome(driver_state, bindings, n, depth, loops);
+        } else if (n->kind == MATCH && n->mode && driver->match_statement) {
+            ResultFlow matched = driver->match_statement(driver_state, bindings, n, depth, loops);
             if (!matched.valid) return (ResultFlow){0};
             if (matched.returned) merge_result(driver, driver_state, &flow, matched.result, n->token);
             flow.complete = matched.complete;
@@ -1479,7 +1487,7 @@ static unsigned symbolic_bare_result(void *state, Token *site) {
     return type_atom(s->inference->solver, VOID, site);
 }
 
-static ResultFlow symbolic_match_outcome(void *, const FlowBinding *, Node *, unsigned, unsigned);
+static ResultFlow symbolic_match_statement(void *, const FlowBinding *, Node *, unsigned, unsigned);
 
 static ResultFlow symbolic_precheck(void *, const FlowBinding *, Node *, unsigned, unsigned);
 
@@ -1500,7 +1508,7 @@ static ResultFlow symbolic_loop_body(void *, const FlowBinding *, Node *, unsign
 
 static const FlowDriver symbolic_driver = {
     symbolic_expression, symbolic_evaluate, symbolic_tuple_item, symbolic_iterate, symbolic_loop_bound, symbolic_test, symbolic_store, symbolic_update, symbolic_write_place, symbolic_annotation, symbolic_freeze,
-    symbolic_join, symbolic_step, symbolic_reject, symbolic_match_outcome, symbolic_predicate_clause, symbolic_bare_result, symbolic_bind_iteration, symbolic_atomic_declaration,
+    symbolic_join, symbolic_step, symbolic_reject, symbolic_match_statement, symbolic_predicate_clause, symbolic_bare_result, symbolic_bind_iteration, symbolic_atomic_declaration,
     symbolic_tail_result, symbolic_precheck, symbolic_loop_body
 };
 
@@ -1541,13 +1549,16 @@ static ResultFlow symbolic_precheck(void *state, const FlowBinding *bindings, No
     return collect_flow(&symbolic_driver, driver, scope.function, scope.locals, n->b->a, depth + 1, loops);
 }
 
-static ResultFlow symbolic_match_outcome(void *state, const FlowBinding *bindings, Node *n,
+static ResultFlow symbolic_match_statement(void *state, const FlowBinding *bindings, Node *n,
                                           unsigned depth, unsigned loops) {
     SymbolicDriver *driver = state;
     Inference *s = driver->inference;
     PrincipalScope scope = driver->scope;
     scope.locals = bindings;
-    unsigned success = outcome_subject(s, &scope, n, depth);
+    bool pattern_match = n->type != 0;
+    if (pattern_match && n->name) unsupported(n->name, "this pattern assignment in principal inference");
+    unsigned success = pattern_match ? expression_type(s, &scope, n->a, depth + 1) :
+                                       outcome_subject(s, &scope, n, depth);
     if (n->name) {
         const FlowBinding *target = local_binding(bindings, n->name);
         if (!target || !target->writable)
@@ -1559,15 +1570,22 @@ static ResultFlow symbolic_match_outcome(void *state, const FlowBinding *binding
     bool never_returns = shape->kind == ATOM_SHAPE && shape->atom == NEVER;
     ResultFlow result = {.valid = true};
     for (Node *arm = n->b; arm; arm = arm->next) {
-        has_success |= arm->mode == OK || arm->mode == OTHERWISE;
-        const FlowBinding *locals = outcome_bindings(s, &scope, arm, success);
+        PatternScope pattern = {0};
+        const FlowBinding *locals;
+        if (pattern_match) {
+            principal_pattern_arm(s, &scope, &pattern, arm, success, depth);
+            locals = pattern.scope;
+        } else {
+            has_success |= arm->mode == OK || arm->mode == OTHERWISE;
+            locals = outcome_bindings(s, &scope, arm, success);
+        }
         ResultFlow arm_flow = collect_flow(&symbolic_driver, driver, scope.function, locals, arm->a, depth + 1, loops);
         if (!arm_flow.valid) return (ResultFlow){0};
         arms_exit &= arm_flow.complete;
         if (arm_flow.returned)
             merge_result(&symbolic_driver, driver, &result, arm_flow.result, arm->token);
     }
-    result.complete = (has_success || never_returns) && arms_exit;
+    result.complete = (pattern_match || has_success || never_returns) && arms_exit;
     return result;
 }
 
