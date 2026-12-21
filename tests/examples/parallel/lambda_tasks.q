@@ -21,3 +21,5 @@ apply (sched = Scheduler(threads = 2)) {
     }
     print(total)
 }
+let worker = thread.start(tag, 3, name = "tagger")
+print(join(worker))
