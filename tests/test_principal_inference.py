@@ -904,7 +904,49 @@ print(read(Number(9)))
         self.source("choose(flag) { return match flag { true => 1 } }\nprint(choose(false))")
         self.assertIn(b"exhaustive", self.command("check", "--check-principal", "choose", status=1).stderr)
 
+    def test_principal_tuple_construction_projection_and_destructuring(self):
+        self.source("""
+pair(x, flag) { return (x, flag) }
+unpack(x, flag) {
+    let number, selected = pair(x, flag)
+    return number if selected else pair(x, flag).0
+}
+typed((int, bool) value) { return value.0 }
+print(unpack(17, true), unpack(5, false), typed((8, true)))
+""")
+        proof = self.command("lower", "--principal", "pair").stdout
+        self.assertIn(b"-> (t0, t1)", proof)
+        self.assertEqual(self.command("run", "--check-principal", "unpack").stdout, b"17 5 8\n")
+        self.assertEqual(self.command("run", "--check-principal", "typed").stdout, b"17 5 8\n")
+
+    def test_principal_tuple_positions_are_checked(self):
+        out = self.report("bad(x) { return (x, true).2 }", "bad", 1)
+        self.assertIn(b"tuple position out of range", out.stderr)
+
+    def test_principal_casts_keep_explicit_result_representation(self):
+        self.source("convert_it(x) { return (double) x }\nprint(convert_it(3))")
+        self.assertEqual(self.command("run", "--check-principal", "convert_it").stdout, b"3.0\n")
+
+    def test_principal_aggregate_and_variant_construction_checks_payload_types(self):
+        source = """
+union Reply { Value(int id); Missing() }
+class Item { int id; bool active }
+make(x) { return Item(id = x, active = true) }
+pack_item(x) { return Value(make(x).id) }
+unwrap(answer) { return match answer { Value(n) => n; Missing() => 0 } }
+go(x) { return unwrap(pack_item(x)) }
+print(go(11))
+"""
+        self.source(source)
+        self.assertEqual(self.command("run", "--check-principal", "go").stdout, b"11\n")
+        self.source(source.replace("go(11)", "go(false)"))
+        self.assertIn(b"incompatible types", self.command("check", "--check-principal", "go", status=1).stderr)
+
+    def test_principal_interpolation_tracks_text_and_formatted_holes(self):
+        self.source('display_it(x, name) { return f"value {x}: {name}" }\nprint(display_it(3, "sample"))')
+        self.assertEqual(self.command("run", "--check-principal", "display_it").stdout, b"value 3: sample\n")
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
-        failure = self.report("cast_it(x) { return (int) x }", "cast_it", 1)
+        failure = self.report("parts(xs) { return xs[1:] }", "parts", 1)
         self.assertIn(b"this expression in principal inference", failure.stderr)
         self.output("increment(x) { return x + 1 }\nprint(increment(4))", "5\n")

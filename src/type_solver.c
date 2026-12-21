@@ -2,6 +2,7 @@
 #include "check.h"
 #include "effects.h"
 #include <string.h>
+#include <stdlib.h>
 
 enum { SOLVER_TYPES = 512, SOLVER_EDGES = 8192, SOLVER_WORK = 1 << 20 };
 
@@ -294,6 +295,18 @@ TypeTermId type_method_operation(TypeSolver *s, TypeTermId receiver, const TypeT
     return result;
 }
 
+TypeTermId type_cast_operation(TypeSolver *s, TypeTermId value, Type target, Module *module, Token *site) {
+    TypeTermId result = type_operator(s, POS, value, 0, false, module, site);
+    s->last_operation->cast_target = target;
+    return result;
+}
+
+TypeTermId type_format_operation(TypeSolver *s, TypeTermId value, Module *module, Token *site) {
+    TypeTermId result = type_operator(s, POS, value, 0, false, module, site);
+    s->last_operation->formatting = true;
+    return result;
+}
+
 const TypeOperation *type_operations(const TypeSolver *s) {
     return s->operations;
 }
@@ -301,7 +314,9 @@ const TypeOperation *type_operations(const TypeSolver *s) {
 void type_check_operators(TypeSolver *s) {
     for (const TypeOperation *operation = s->operations; operation; operation = operation->next)
         if (!operation->solved) unsupported(operation->site, operation->method ?
-            "this unresolved method in principal inference" : "this unresolved operator in principal inference");
+            "this unresolved method in principal inference" : operation->cast_target ?
+            "this unresolved cast in principal inference" : operation->formatting ?
+            "this unresolved text interpolation in principal inference" : "this unresolved operator in principal inference");
 }
 
 static bool waits_for_operator(const TypeSolver *s, TypeTermId value) {
@@ -359,6 +374,19 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
     Type left = type_single_atom(s, op->left);
     Type right = op->binary ? type_single_atom(s, op->right) : UNKNOWN;
     if (!left || (op->binary && !right)) return UNKNOWN;
+    if (op->formatting) {
+        if (string(left)) return left;
+        if (integer(left) || floating(left) || unqualified(left) == BOOL) return ASCII | (left & TAINT);
+        if (type_plain_list(left)) return STR | (left & TAINT);
+        return UNKNOWN;
+    }
+    if (op->cast_target) {
+        Type target = op->cast_target | (left & TAINT);
+        if (((integer(left) || floating(left)) && (integer(target) || floating(target))) ||
+            type_concrete_subtype(left, target))
+            return target;
+        return UNKNOWN;
+    }
     bool left_scalar = integer(left) || floating(left) || unqualified(left) == BOOL;
     bool right_scalar = integer(right) || floating(right) || unqualified(right) == BOOL;
     if (!left_scalar || (op->binary && !right_scalar)) {
@@ -440,6 +468,48 @@ static void solve_variant(TypeSolver *s, TypeTermId value, const TypeTerm *patte
     }
 }
 
+static Record *tuple_atom(const TypeTerm *term) {
+    if (term->kind != ATOM_SHAPE) return NULL;
+    Record *record_type = record(term->atom);
+    return record_type && record_type->type == term->atom && record_type->tuple ? record_type : NULL;
+}
+
+static void solve_tuple(TypeSolver *s, const TypeTerm *lower, const TypeTerm *upper, Token *site) {
+    Record *a = tuple_atom(lower), *b = tuple_atom(upper);
+    unsigned left_count = a ? (unsigned)a->count : lower->count;
+    unsigned right_count = b ? (unsigned)b->count : upper->count;
+    if (left_count != right_count) error(site, "tuple shapes have different arities");
+    const TypeTermId *left = type_arguments_of(lower), *right = type_arguments_of(upper);
+    for (unsigned j = 0; j < left_count; ++j) {
+        unsigned from = a ? type_atom(s, a->fields[j].type, site) : left[j];
+        unsigned to = b ? type_atom(s, b->fields[j].type, site) : right[j];
+        type_require_subtype(s, from, to, site);
+    }
+}
+
+static bool solve_tuple_access(TypeSolver *s, const TypeTerm *from, const TypeTerm *to, Token *site) {
+    Record *tuple = tuple_atom(from);
+    if (to->kind != FIELD_SHAPE || (!tuple && from->kind != TUPLE_SHAPE)) return false;
+    const Token *field = to->field;
+    if (field->kind != NUMBER) {
+        if (!tuple) error(site, "an unnamed tuple requires a positional field");
+        int position = lookup_field(tuple, to->field);
+        if (position < 0) error(site, "tuple requires field '%s'", field->text);
+        unsigned target = to->result;
+        unsigned item = type_atom(s, tuple->fields[position].type, site);
+        type_require_subtype(s, item, target, site);
+        return true;
+    }
+    char *end;
+    unsigned long position = strtoul(field->text, &end, 10);
+    unsigned count = tuple ? (unsigned)tuple->count : from->count;
+    if (*end || position >= count) error(site, "tuple position out of range");
+    unsigned target = to->result;
+    unsigned element = tuple ? type_atom(s, tuple->fields[position].type, site) : type_arguments_of(from)[position];
+    type_require_subtype(s, element, target, site);
+    return true;
+}
+
 static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
     for (; i < s->edge_count; ++i) {
         Bound bound = s->edges[i];
@@ -454,6 +524,12 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
         }
         if (a->term.kind == VARIABLE_SHAPE || b->term.kind == VARIABLE_SHAPE ||
             (a->term.kind == ATOM_SHAPE && a->term.atom == NEVER)) continue;
+        if (solve_tuple_access(s, &a->term, &b->term, bound.site)) continue;
+        if ((a->term.kind == TUPLE_SHAPE || tuple_atom(&a->term)) &&
+            (b->term.kind == TUPLE_SHAPE || tuple_atom(&b->term))) {
+            solve_tuple(s, &a->term, &b->term, bound.site);
+            continue;
+        }
         if (b->term.kind == VARIANT_SHAPE || b->term.kind == PATTERN_BIND_SHAPE) {
             solve_variant(s, bound.lower, &b->term, bound.site);
             continue;
@@ -626,6 +702,13 @@ TypeTermId type_pattern_binding(TypeSolver *s, Token *name, TypeTermId result) {
     return id;
 }
 
+TypeTermId type_tuple_shape(TypeSolver *s, const TypeTermId *fields, unsigned count, Token *site) {
+    if (count > MAX_ARGS) error(site, "too many tuple fields");
+    TypeTermId id = shape(s, TUPLE_SHAPE, site);
+    shape_arguments(&s->nodes[id].term, fields, count);
+    return id;
+}
+
 TypeTermId type_list_shape(TypeSolver *s, TypeTermId element, Token *site) {
     TypeTermId id = shape(s, LIST_SHAPE, site);
     TypeTerm *t = &s->nodes[id].term;
@@ -666,7 +749,8 @@ void type_check_indexes(TypeSolver *s, bool concrete) {
         if (access->kind != INDEX_SHAPE) continue;
         Type index = type_single_atom(s, type_arguments_of(access)[0]);
         if (!index && concrete) unsupported(access->field, "an unresolved index type in principal inference");
-        if (index && !integer(index)) error(access->field, "index must be an integer in principal inference");
+        if (index && (!integer(index) || (index & WRAP)))
+            error(access->field, "index must be an integer with checked arithmetic in principal inference");
         if (concrete && !type_single_atom(s, access->result))
             unsupported(access->field, "an unresolved indexed storage type in principal inference");
     }

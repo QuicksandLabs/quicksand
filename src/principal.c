@@ -4,6 +4,7 @@
 #include "incremental.h"
 #include "context.h"
 #include "effects.h"
+#include <string.h>
 
 #include "type_solver.h"
 
@@ -25,7 +26,7 @@ static const FlowBinding *local_binding(const FlowBinding *binding, Token *name)
 static bool principal_atom(Type type) {
     if (type_atom_set(type) || string(type) || type_plain_list(type)) return true;
     Record *view = record(type);
-    return view && view->type == type && (view->view_of || view->tag_type) && !view->capability;
+    return view && view->type == type && (view->view_of || view->tag_type || view->tuple) && !view->capability;
 }
 
 static bool plain_binding(Node *n) {
@@ -298,6 +299,71 @@ static unsigned principal_pattern_match(Inference *s, const PrincipalScope *scop
     return result;
 }
 
+static Record *aggregate_target(const PrincipalScope *scope, Node *call, int *variant) {
+    Node *ref = call->a;
+    if (ref->kind != IDENT || scope_parameter(scope->function, ref->token) >= 0 ||
+        local_binding(scope->locals, ref->token)) return NULL;
+    Module *module = scope->function->module;
+    Token *name = ref->token;
+    *variant = -1;
+    if (call->kind == METHOD) {
+        if (!is(call->token, ".") || ref->type || type_name(name->text) || global_atomic(module, name)) return NULL;
+        for (Import *it = module->imports; it; it = it->next) {
+            if (!it->qualified || !is(name, it->alias->text)) continue;
+            if (it->standard || !it->module) return NULL;
+            name = call->name;
+            Record *r = find_record(it->module, name);
+            if (!r) r = find_variant(it->module, name, variant);
+            if (!r || private_name(r->name) || (*variant >= 0 && private_name(r->fields[*variant].name))) return NULL;
+            return r;
+        }
+        return NULL;
+    }
+    Type spelling = ref->type ? ref->type : type_name(name->text);
+    if (spelling) return record(spelling);
+    Record *r = find_record(module, name);
+    if (!r) r = find_variant(module, name, variant);
+    if (r || resolve(module, name)) return r;
+    for (Import *it = module->imports; it; it = it->next) {
+        if (it->qualified || !is(it->alias, name->text)) continue;
+        if (it->standard) return NULL;
+        if (!it->module) continue;
+        r = find_variant(it->module, name, variant);
+        if (r || resolve_public(it->module, name)) return r;
+    }
+    return NULL;
+}
+
+static unsigned principal_aggregate(Inference *s, const PrincipalScope *scope, Node *call,
+                                    Record *result, int variant, unsigned depth) {
+    Record *shape = variant < 0 ? result : record(result->fields[variant].type);
+    if (!shape || generic_record(result) || (result->application && result->application->open) ||
+        result->constructor || result->capability || result->view_of || result->pool || result->links ||
+        result->base || result->invariants || result->destroyers || (result->tag_type && variant < 0) ||
+        shape->count > MAX_ARGS)
+        unsupported(call->token, "this aggregate constructor in principal inference");
+    bool provided[MAX_ARGS] = {0};
+    unsigned count = 0;
+    for (Node *arg = call->b; arg; arg = arg->next) {
+        if (arg->mode || arg->a->kind == SPREAD)
+            unsupported(arg->token, "these constructor arguments in principal inference");
+        int at = arg->name ? lookup_field(shape, arg->name) : (int)count;
+        if (at < 0 || at >= shape->count) error(arg->token, "unknown or excess field in constructor");
+        if (provided[at]) error(arg->token, "duplicate field argument");
+        provided[at] = true;
+        ++count;
+        const Field *field = &shape->fields[at];
+        if (field->name && private_name(field->name) && field->scope != scope->function->module)
+            error(arg->token, "cannot construct a record with a private field");
+        if (field->shape) unsupported(arg->token, "this fixed field in principal inference");
+        unsigned actual = expression_type(s, scope, arg->a, depth + 1);
+        unsigned expected = concrete_shape(s, field->type, scope->function->module, arg->token, depth + 1);
+        type_require_subtype(s->solver, actual, expected, arg->token);
+    }
+    if (count != (unsigned)shape->count) error(call->token, "missing field in constructor");
+    return concrete_shape(s, result->type, scope->function->module, call->token, depth + 1);
+}
+
 static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
     if (depth >= PRINCIPAL_DEPTH) error(n->token, "principal inference nesting limit reached");
     switch (n->kind) {
@@ -325,6 +391,32 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             ((n->token->kind == NUMBER || n->token->kind == REAL) && !n->name))
             return type_literal(s->solver, n);
         unsupported(n->token, "this literal in principal inference");
+    case INTERPOLATE: {
+        unsigned result = type_variable(s->solver, n->token);
+        bool empty = true;
+        for (Node *part = n->a; part; part = part->next) {
+            unsigned output;
+            if (part->token->kind == PART || part->token->kind == TAIL) {
+                if (!part->token->length) continue;
+                output = type_literal(s->solver, part);
+            } else {
+                unsigned value = expression_type(s, scope, part, depth + 1);
+                output = type_format_operation(s->solver, value, scope->function->module, part->token);
+            }
+            empty = false;
+            type_require_subtype(s->solver, output, result, part->token);
+        }
+        if (empty) return type_atom(s->solver, ASCII, n->token);
+        type_effect_add(s->solver, scope->effects, 0, true);
+        return result;
+    }
+    case CAST: {
+        if (!principal_atom(n->type) || (n->type & LIST) || record(n->type))
+            unsupported(n->token, "this explicit cast in principal inference");
+        unsigned source = expression_type(s, scope, n->a, depth + 1);
+        type_effect_add(s->solver, scope->effects, 0, true);
+        return type_cast_operation(s->solver, source, n->type, scope->function->module, n->token);
+    }
     case UNARY: {
         if (n->mode == NEG && literal(n) && !n->a->name) return type_literal(s->solver, n);
         unsigned operand = expression_type(s, scope, n->a, depth + 1);
@@ -346,6 +438,15 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         unsigned left = expression_type(s, scope, n->a, depth + 1);
         unsigned right = expression_type(s, scope, n->b->a, depth + 1);
         return symbolic_operation(s, scope, n->b->mode, left, right, true, n->b->token);
+    }
+    case TUPLE: {
+        TypeTermId fields[MAX_ARGS];
+        unsigned count = 0;
+        for (Node *item = n->a; item; item = item->next) {
+            if (count == MAX_ARGS || item->name) unsupported(item->token, "this tuple item in principal inference");
+            fields[count++] = expression_type(s, scope, item->a, depth + 1);
+        }
+        return type_tuple_shape(s->solver, fields, count, n->token);
     }
     case ARRAY: {
         unsigned item = type_variable(s->solver, n->token);
@@ -384,6 +485,9 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             type_outcome_add(s->solver, scope->effects, panic ? PANIC : ERROR);
             return type_atom(s->solver, NEVER, n->token);
         }
+        int variant;
+        Record *aggregate = aggregate_target(scope, n, &variant);
+        if (aggregate) return principal_aggregate(s, scope, n, aggregate, variant, depth);
         Function *named = plain_call(scope->function, scope->locals, n);
         if (!named && n->kind == CALL && n->a->kind == IDENT &&
             scope_parameter(scope->function, n->a->token) < 0 && !local_binding(scope->locals, n->a->token))
@@ -507,6 +611,14 @@ static void print_shape(const Inference *s, unsigned id) {
         printf("bind %s: ", t->field->text);
         print_shape(s, t->result);
         break;
+    case TUPLE_SHAPE:
+        printf("(");
+        for (unsigned i = 0; i < t->count; ++i) {
+            if (i) printf(", ");
+            print_shape(s, type_arguments_of(t)[i]);
+        }
+        printf(")");
+        break;
     case LIST_SHAPE:
         printf("list(");
         print_shape(s, t->result);
@@ -536,6 +648,7 @@ static const unsigned flow_unknown = UINT32_MAX;
 typedef struct {
     unsigned (*expression)(void *, const FlowBinding *, Node *, unsigned, bool);
     bool (*evaluate)(void *, const FlowBinding *, Node *, unsigned);
+    unsigned (*tuple_item)(void *, unsigned, unsigned, Token *);
     bool (*test)(void *, unsigned, Token *);
     bool (*store)(void *, unsigned, unsigned, Token *);
     bool (*update)(void *, const FlowBinding *, Node *, unsigned, unsigned);
@@ -572,7 +685,25 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             driver->reject(n->token, "statements after a return in principal inference");
             return (ResultFlow){0};
         }
-        if (plain_binding(n)) {
+        if (n->kind == ASSIGN && (n->mode == 1 || n->mode == 2) && n->a->kind == TUPLE &&
+            !n->type && !n->name && !n->bound && driver->tuple_item) {
+            unsigned tuple = driver->expression(driver_state, bindings, n->b, depth, false);
+            if (tuple == flow_unknown) return (ResultFlow){0};
+            unsigned i = 0;
+            for (Node *p = n->a->a; p; p = p->next, ++i) {
+                Node *place = p->a;
+                Token *name = place->token;
+                if (place->kind != IDENT || scope_parameter(function, name) >= 0 || local_binding(bindings, name)) {
+                    driver->reject(name, "this tuple binding in principal inference");
+                    return (ResultFlow){0};
+                }
+                if (is(name, "_")) continue;
+                unsigned item = driver->tuple_item(driver_state, tuple, i, name);
+                FlowBinding *entry = count < INLINE_LOCALS ? &locals[count++] : allocate(sizeof(*entry));
+                *entry = (FlowBinding){.name = name, .type = item, .previous = bindings, .writable = n->mode == 2};
+                bindings = entry;
+            }
+        } else if (plain_binding(n)) {
             Token *name = n->a->token;
             const FlowBinding *prior = local_binding(bindings, name);
             if (n->mode == 0) {
@@ -684,6 +815,20 @@ static bool symbolic_evaluate(void *state, const FlowBinding *locals, Node *n, u
     return true;
 }
 
+static unsigned symbolic_tuple_item(void *state, unsigned tuple, unsigned position, Token *site) {
+    SymbolicDriver *s = state;
+    TypeSolver *solver = s->inference->solver;
+    Token *key = allocate(sizeof(*key));
+    *key = *site;
+    key->text = format("%u", position);
+    key->length = (uint32_t)strlen(key->text);
+    key->kind = NUMBER;
+    unsigned element = type_variable(solver, site);
+    unsigned field = type_field(solver, key, element);
+    type_require_subtype(solver, tuple, field, site);
+    return element;
+}
+
 static bool symbolic_store(void *state, unsigned src, unsigned storage, Token *site) {
     SymbolicDriver *s = state;
     type_require_store(s->inference->solver, src, storage, site);
@@ -762,7 +907,7 @@ static void symbolic_reject(Token *site, const char *what) {
 }
 
 static const FlowDriver symbolic_driver = {
-    symbolic_expression, symbolic_evaluate, symbolic_test, symbolic_store, symbolic_update, symbolic_write_index, symbolic_annotation, symbolic_freeze,
+    symbolic_expression, symbolic_evaluate, symbolic_tuple_item, symbolic_test, symbolic_store, symbolic_update, symbolic_write_index, symbolic_annotation, symbolic_freeze,
     symbolic_join, symbolic_step, symbolic_reject
 };
 
@@ -868,7 +1013,7 @@ static TypeTermId concrete_shape(Inference *s, Type type, Module *scope, Token *
     TypeRule *view = callable_view_rule(type);
     if (view) return callable_shape(s, view, scope, site, depth);
     Record *r = record(type);
-    if (r && r->type == type && r->tag_type && !r->capability && !r->view_of && !r->active)
+    if (r && r->type == type && (r->tag_type || r->tuple) && !r->capability && !r->view_of && !r->active)
         return type_atom(s->solver, type, site);
     if (r && r->type == type && r->callable && !r->callable_context && r->count == r->callable->captures &&
         r->count <= MAX_ARGS && !r->view_capture) {
@@ -1097,7 +1242,7 @@ static void concrete_reject(Token *site, const char *what) {
 }
 
 static const FlowDriver concrete_driver = {
-    concrete_expression, concrete_evaluate, concrete_test, concrete_store, concrete_update, NULL, concrete_annotation, concrete_freeze,
+    concrete_expression, concrete_evaluate, NULL, concrete_test, concrete_store, concrete_update, NULL, concrete_annotation, concrete_freeze,
     concrete_join, concrete_step, concrete_reject
 };
 
@@ -1205,7 +1350,9 @@ void principal_type(Program *p, const char *name) {
     }
     for (const TypeOperation *op = type_operations(s->solver); op; op = op->next) {
         if (op->solved) continue;
-        printf("  %s %s (", op->method ? "method" : "operator", op->method ? op->method->text : op->site->text);
+        const char *kind = op->method ? "method" : op->cast_target ? "cast" : op->formatting ? "format" : "operator";
+        const char *label_text = op->method ? op->method->text : op->cast_target ? type_string(op->cast_target) : op->site->text;
+        printf("  %s %s (", kind, label_text);
         print_shape(s, op->left);
         if (op->binary) {
             printf(", ");
