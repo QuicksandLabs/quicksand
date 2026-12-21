@@ -54,6 +54,7 @@ static void usage(void) {
          "   qs hints [cpu|size|mem] [file.q]\n"
          "   qs lower --forms [--target=x86-64-vN|aarch64|riscv64]\n"
          "   qs lower --principal FUNCTION [SOURCE.q]\n"
+         "   qs check --check-principal FUNCTION [SOURCE.q]\n"
          "Quicksand 0.1 development compiler, Linux amd64, aarch64 and riscv64, unverified, panic=result\n"
          "Default target x86-64-v3 (AVX2, BMI1/2, FMA, LZCNT, MOVBE).\n"
          "Supported subset includes typed functions, scalar arithmetic, strings,\n"
@@ -161,7 +162,7 @@ static int compile(Program *program, int argc, char **argv) {
     const char *candidate_path = NULL, *evidence = NULL;
     bool prove = equal(command, "prove");
     bool lean = program->lean_model = equal(command, "lean");
-    const char *proof_mode = NULL, *selector = NULL, *principal = NULL;
+    const char *proof_mode = NULL, *selector = NULL, *principal = NULL, *principal_check = NULL;
     bool fmt = equal(command, "fmt") || tangle;
     bool annotate = equal(command, "explicit");
     ExplicitOptions explicit_options = {0};
@@ -232,6 +233,10 @@ static int compile(Program *program, int argc, char **argv) {
         } else if ((equal(command, "test") || covering) && equal(arg, "--examples")) {
             if (program->examples) fatal("duplicate --examples");
             program->examples = true;
+        } else if ((build || check || equal(command, "run")) && equal(arg, "--check-principal")) {
+            if (principal_check || ++i == argc || !*argv[i] || argv[i][0] == '-')
+                fatal("expected one function name after --check-principal");
+            principal_check = argv[i];
         } else if (equal(command, "lower") && equal(arg, "--principal")) {
             if (principal || ++i == argc || !*argv[i] || argv[i][0] == '-')
                 fatal("expected one function name after --principal");
@@ -341,7 +346,7 @@ static int compile(Program *program, int argc, char **argv) {
         else path = arg;
     }
     if (principal && forms) fatal("--principal cannot be combined with --forms");
-    if (principal) program->no_cache = true;
+    if (principal || principal_check) program->no_cache = true;
     if (notebook && (!path || !notebook_path(path))) fatal("expected a .q.md notebook");
     if (interleave && patch) fatal("--interleave and --patch require separate checks");
     if (program->trial_options && program->trial_options->replay && program->no_cache)
@@ -462,10 +467,13 @@ static int compile(Program *program, int argc, char **argv) {
         principal_type(program, principal);
         return 0;
     }
+    if (principal_check) program->principal_function = principal_select(program, principal_check);
     if (!program->cache_hit) {
         before = nanos();
         trial_replay_select(program);
         analyze(program);
+        if (program->principal_function && !program->principal_function->specializations)
+            error(program->principal_function->name, "--check-principal requires a concrete use");
         program->analysis_ns = nanos() - before;
         if (program->notebook_tests) notebook_guard(program, &run_options);
     }

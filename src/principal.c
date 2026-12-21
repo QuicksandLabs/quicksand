@@ -86,7 +86,7 @@ static void print_shape(const Inference *s, unsigned id) {
     const TypeTerm *t = type_term(s->solver, id);
     switch (t->kind) {
     case VARIABLE_SHAPE: printf("t%u", t->ordinal); break;
-    case BOOLEAN_SHAPE: printf("bool"); break;
+    case ATOM_SHAPE: printf("%s", type_string(t->atom)); break;
     case FUNCTION_SHAPE:
         printf("(");
         for (unsigned i = 0; i < t->count; ++i) {
@@ -95,6 +95,16 @@ static void print_shape(const Inference *s, unsigned id) {
         }
         printf(") -> ");
         print_shape(s, t->result);
+        break;
+    case RECORD_SHAPE:
+        printf("{");
+        for (unsigned j = 0; j < t->count; ++j) {
+            if (j) printf(", ");
+            const TypeTerm *field = type_term(s->solver, t->args[j]);
+            printf("%s: ", field->field->text);
+            print_shape(s, field->result);
+        }
+        printf("}");
         break;
     case FIELD_SHAPE:
         printf("{%s: ", t->field->text);
@@ -122,9 +132,45 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
     return type_function(s->solver, scope.parameters, (unsigned)f->count, result, f->name);
 }
 
-void principal_type(Program *p, const char *name) {
+Function *principal_select(Program *p, const char *name) {
     Function *f = find_function(p, name, NULL);
     if (!f) fatal("no function '%s' for principal inference", name);
+    return f;
+}
+
+static TypeTermId concrete_shape(TypeSolver *s, Type type, Module *scope, Token *site, unsigned depth) {
+    if (depth == PRINCIPAL_DEPTH) error(site, "principal inference concrete type nesting limit reached");
+    if (type == BOOL || (type >= I8 && type <= F64)) return type_atom(s, type, site);
+    Record *r = record(type);
+    if (!r || r->type != type || r->module != scope || r->count > TYPE_SOLVER_ARGUMENTS || r->tuple ||
+        r->properties || r->inherited || r->base || r->dynamic || r->application ||
+        r->pool || r->links || r->tag_type || r->callable || r->constrained || r->destroyers)
+        unsupported(site, "this concrete argument type in principal inference");
+    TypeTermId fields[TYPE_SOLVER_ARGUMENTS];
+    unsigned count = 0;
+    for (int j = 0; j < r->count; ++j) {
+        const Field *field = &r->fields[j];
+        if (private_name(field->name) && field->scope != scope) continue;
+        if (field->shape || field->merged) unsupported(site, "this concrete record field in principal inference");
+        TypeTermId value = concrete_shape(s, field->type, scope, site, depth + 1);
+        fields[count++] = type_field(s, field->name, value);
+    }
+    return type_record(s, fields, count, site);
+}
+
+void principal_check_call(Program *p, Function *f, const Type *args) {
+    Inference s = {.solver = type_solver(), .program = p};
+    const TypeTerm *scheme = type_term(s.solver, infer_function(&s, f, NULL, 0));
+    for (unsigned j = 0; j < scheme->count; ++j) {
+        Token *site = f->params[j].name;
+        TypeTermId actual = concrete_shape(s.solver, args[j], f->module, site, 0);
+        type_require_subtype(s.solver, actual, scheme->args[j], site);
+    }
+    type_solve(s.solver);
+}
+
+void principal_type(Program *p, const char *name) {
+    Function *f = principal_select(p, name);
     Inference inference = {.solver = type_solver(), .program = p};
     Inference *s = &inference;
     const TypeTerm *type = type_term(s->solver, infer_function(s, f, NULL, 0));

@@ -3,6 +3,8 @@
 
 #include "compiler.h"
 
+Function *principal_select(Program *p, const char *name);
 void principal_type(Program *p, const char *name);
+void principal_check_call(Program *p, Function *f, const Type *args);
 
 #endif

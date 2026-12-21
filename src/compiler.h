@@ -656,6 +656,7 @@ typedef struct {
     struct TrialOptions *trial_options;
     struct TrialSuite *trials;
     Instance *instances, *main, *lemmas;
+    Function *principal_function;
     struct InstanceChunk *instance_chunk;
     Dispatch *dispatches, *cpu_dispatches;
     struct CodeSections *sections;

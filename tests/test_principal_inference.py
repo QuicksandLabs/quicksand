@@ -45,6 +45,54 @@ choose(flag, candidate) { return identity(candidate) if flag else identity(false
         cycle = self.report("first(x) { return second(x) }\nsecond(x) { return first(x) }", "first", 1)
         self.assertIn(b"recursive principal inference", cycle.stderr)
 
+    def test_real_calls_keep_types_and_emitted_bytes(self):
+        self.source("""
+identity(x) { return x }
+print(identity(17), identity(true))
+""")
+        self.command("build", "--no-cache")
+        expected = (self.work / "main").read_bytes()
+        for jobs in ("-j1", "-j4", "-j4"):
+            self.command("build", "--check-principal", "identity", jobs)
+            self.assertEqual(expected, (self.work / "main").read_bytes())
+        self.assertEqual(self.command("run", "--check-principal", "identity").stdout, b"17 true\n")
+
+    def test_real_readonly_projection_accepts_additional_fields(self):
+        self.source("""
+class Item { int id; bool active }
+class Other { int id; int count }
+get_id(x) { return x.id }
+print(get_id(Item(7, true)), get_id(Other(8, 0)))
+""")
+        self.assertEqual(self.command("run", "--check-principal", "get_id").stdout, b"7 8\n")
+
+    def test_real_call_rejects_bad_primitive_or_projected_type(self):
+        self.source("""
+pick(flag, yes, no) { return yes if flag else no }
+print(pick(3, 4, 5))
+""")
+        bad = self.command("check", "--check-principal", "pick", status=1)
+        self.assertIn(b"incompatible types in algebraic inference", bad.stderr)
+        self.source("""
+class Item { int id }
+get_active(x) { return x.active }
+print(get_active(Item(7)))
+""")
+        missing = self.command("check", "--check-principal", "get_active", status=1)
+        self.assertIn(b"algebraic inference requires field 'active'", missing.stderr)
+        self.source("""
+class Item { int active }
+pick(x, yes, no) { return yes if x.active else no }
+print(pick(Item(7), 8, 9))
+""")
+        wrong = self.command("check", "--check-principal", "pick", status=1)
+        self.assertIn(b"incompatible types in algebraic inference", wrong.stderr)
+
+    def test_real_call_check_refuses_to_claim_an_unused_function(self):
+        self.source("identity(x) { return x }")
+        unused = self.command("check", "--check-principal", "identity", status=1)
+        self.assertIn(b"--check-principal requires a concrete use", unused.stderr)
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("increment(x) { return x + 1 }", "increment", 1)
         self.assertIn(b"this expression in principal inference", failure.stderr)

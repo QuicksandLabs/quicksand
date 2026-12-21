@@ -59,7 +59,18 @@ void type_solve(TypeSolver *s) {
         } else if (a->term.kind == FIELD_SHAPE && b->term.kind == FIELD_SHAPE &&
                    is(a->term.field, b->term.field->text)) {
             type_require_subtype(s, a->term.result, b->term.result, bound.site);
-        } else if (a->term.kind != BOOLEAN_SHAPE || b->term.kind != BOOLEAN_SHAPE) {
+        } else if (a->term.kind == RECORD_SHAPE && b->term.kind == FIELD_SHAPE) {
+            bool found = false;
+            for (unsigned j = 0; j < a->term.count; ++j) {
+                const TypeTerm *field = type_term(s, a->term.args[j]);
+                if (!is(field->field, b->term.field->text)) continue;
+                type_require_subtype(s, field->result, b->term.result, bound.site);
+                found = true;
+                break;
+            }
+            if (!found) error(bound.site, "algebraic inference requires field '%s'", b->term.field->text);
+        } else if (a->term.kind != ATOM_SHAPE || b->term.kind != ATOM_SHAPE ||
+                   a->term.atom != b->term.atom) {
             error(bound.site, "incompatible types in algebraic inference");
         }
     }
@@ -68,7 +79,7 @@ void type_solve(TypeSolver *s) {
 TypeSolver *type_solver(void) {
     TypeSolver *s = allocate(sizeof(*s));
     s->edge_count = 1;
-    shape(s, BOOLEAN_SHAPE, NULL);
+    type_atom(s, BOOL, NULL);
     return s;
 }
 
@@ -78,6 +89,14 @@ TypeTermId type_variable(TypeSolver *s, Token *site) {
 
 TypeTermId type_boolean(void) {
     return 0;
+}
+
+TypeTermId type_atom(TypeSolver *s, Type atom, Token *site) {
+    for (TypeTermId id = 0; id < s->node_count; ++id)
+        if (s->nodes[id].term.kind == ATOM_SHAPE && s->nodes[id].term.atom == atom) return id;
+    TypeTermId id = shape(s, ATOM_SHAPE, site);
+    s->nodes[id].term.atom = atom;
+    return id;
 }
 
 TypeTermId type_function(TypeSolver *s, const TypeTermId *args, unsigned count, TypeTermId result, Token *site) {
@@ -95,6 +114,15 @@ TypeTermId type_field(TypeSolver *s, Token *name, TypeTermId result) {
     TypeTerm *t = &s->nodes[id].term;
     t->field = name;
     t->result = result;
+    return id;
+}
+
+TypeTermId type_record(TypeSolver *s, const TypeTermId *fields, unsigned count, Token *site) {
+    if (count > TYPE_SOLVER_ARGUMENTS) error(site, "type solver field limit reached");
+    TypeTermId id = shape(s, RECORD_SHAPE, site);
+    TypeTerm *term = &s->nodes[id].term;
+    term->count = count;
+    for (unsigned j = 0; j < count; ++j) term->args[j] = fields[j];
     return id;
 }
 

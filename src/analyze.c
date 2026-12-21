@@ -9,6 +9,7 @@
 #include "effects.h"
 #include "heap_proof.h"
 #include "pipeline.h"
+#include "principal.h"
 #include "parallel_loop.h"
 #include "incremental.h"
 #include "native_target.h"
@@ -295,6 +296,7 @@ Instance *specialize_layout(Program *program, Function *f, Type *args, int depth
     }
     if (count >= 64 || f->constraint) enforce_instances(f, args, context, count + 1);
     if (depth > MAX_DEPTH) error(f->name, "specialization limit reached, check for unbounded recursion");
+    if (program->principal_function == f) principal_check_call(program, f, args);
     Instance *instance = new_instance(program, f, args);
     instance->profile = (uint8_t)profile;
     instance->mock_contract = signature;
