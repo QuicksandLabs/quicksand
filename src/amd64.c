@@ -442,7 +442,10 @@ static size_t select_helper(Encoder *e, Instruction *op, size_t fallback) {
     case FIND: return wide_string(type) ? rt_find_text16 : numeric ? rt_find_number : rt_find;
     case COUNT: return wide_string(type) ? rt_count_text16 : numeric ? rt_count_number : rt_count;
     case SUBSTRING: return rt_substring16;
-    case SET: return wide_string(type) ? rt_set16 : byte_string(type) ? rt_text_set : fallback;
+    case APPEND: return op->contract ? rt_view_append : fallback;
+    case SET:
+        if (op->contract) return rt_view_set;
+        return wide_string(type) ? rt_set16 : byte_string(type) ? rt_text_set : fallback;
     case TEXT_FORMAT: {
         bool real = false;
         for (unsigned j = 0; j < (op->imm & TEXT_PARTS); ++j)
@@ -743,9 +746,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     case VIEW_AT:
         if (op->imm || op->reasons) break;
         load_scalar(e, AX, op->b);
-        encode(e, 0x48, 0xc1, 0xe0, 5);
+        encode(e, 0x48, 0xc1, 0xe0, 4);
         frame_access(e, 0x03, AX, displacement(e, op->a));
-        encode(e, 0x48, 0x8b, 0x48, 16, 0x48, 0x8b, 0x00);
+        encode(e, 0x48, 0x8b, 0x48, 8, 0x48, 0x8b, 0x00);
         store_view(e, op->dst);
         return;
     case DB_RESTRICT: case DB_PROTECT:

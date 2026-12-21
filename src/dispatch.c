@@ -404,7 +404,9 @@ Ref append_view(Check *s, Node *n, Variable *v) {
     Ref item = borrow_object(s, n->b->a, element(v->ref.type), &added, 0, true);
     reused_lambda(s, v, n->b->a);
     emit(s, t, MUTATE_BINDING, v->ref.slot, 0, 0, 0);
-    fallible(s, emit(s, t, APPEND, v->ref.slot, item.slot, 0, v->ref.type), ERROR);
+    Instruction *append = emit(s, t, APPEND, v->ref.slot, item.slot, 0, v->ref.type);
+    append->contract = record(element(v->ref.type));
+    fallible(s, append, ERROR);
     keep_owners(s, v, added, n->b->a->token);
     return reference(0, VOID);
 }
@@ -422,6 +424,7 @@ void set_view(Check *s, Node *n, Variable *v) {
     emit(s, place->token, MUTATE_BINDING, v->ref.slot, 0, 0, 0);
     Instruction *store = emit(s, place->token, SET, v->ref.slot, item.slot, index.slot,
                               v->ref.type | (relative ? RELATIVE : 0));
+    store->contract = record(element(v->ref.type));
     fallible(s, store, ERROR | PANIC);
     keep_owners(s, v, added, n->b->token);
 }

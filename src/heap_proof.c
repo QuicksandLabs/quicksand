@@ -369,6 +369,19 @@ static bool table_batch(Proof *p, Slot *dst, Type type, size_t count, size_t pre
     return replace_block(p, dst, result);
 }
 
+static bool resize_views(Proof *p, Slot *dst, size_t extra) {
+    if (!dst->extent) return false;
+    size_t old = dst->extent - 1, needed = old + extra;
+    if (needed > MAX_LENGTH) return false;
+    if (!needed || ((dst->charge || dst->stack) && dst->spare >= extra)) {
+        dst->spare -= (uint32_t)extra;
+        dst->extent = extent(needed);
+        return true;
+    }
+    size_t capacity = extra && 2 * old > needed ? 2 * old : needed;
+    return grow(p, dst, capacity * 2 * sizeof(uintptr_t), extent(needed));
+}
+
 static bool resize_list(Proof *p, Slot *dst, Type type, size_t extra) {
     if (!dst->extent || (row_record(type) && !dst->layout)) return false;
     size_t old = dst->extent - 1;
@@ -606,7 +619,7 @@ static bool transfer(Proof *p, Instruction *op) {
         if (p->collections[op->dst].make == op) return collect(p, dst, p->collections + op->dst);
         return make_list(p, dst, list_reserve(op->imm), element_bytes(element(type)), false);
     case VIEW_LIST:
-        return make_list(p, dst, op->imm, SLOT_SIZE, true);
+        return make_list(p, dst, op->imm, 2 * sizeof(uintptr_t), true);
     case STACK_ARGS:
         *dst = (Slot){.extent = extent(op->imm >> 32), .layout = (const RowLayout *)op->pack_layout};
         return true;
@@ -626,6 +639,7 @@ static bool transfer(Proof *p, Instruction *op) {
     case APPEND: case INSERT:
         forget(op->op == INSERT ? b : a);
         if (p->collections[op->dst].append == op) return true;
+        if (op->contract) return resize_views(p, dst, 1);
         return resize_list(p, dst, type, 1);
     case EXTEND:
         return a->extent && resize_list(p, dst, type, a->extent - 1);
@@ -640,6 +654,7 @@ static bool transfer(Proof *p, Instruction *op) {
             return grow(p, dst, TEXT_PREFIX + (size_t)dst->extent * text_width(type), dst->extent);
         }
         forget(a);
+        if (op->contract) return resize_views(p, dst, 0);
         return resize_list(p, dst, type, 0);
     case REVERSE: case PAR_UNIQUE:
         return resize_list(p, dst, type, 0);
