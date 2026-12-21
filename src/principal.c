@@ -346,9 +346,9 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
     PrincipalScope scope = {.function = f, .parent = parent, .cycle = &cycle};
     for (int j = 0; j < f->count; ++j) {
         Param *a = &f->params[j];
-        if (a->type || a->value || a->copy || a->reference || a->rest || a->atomic)
+        if ((a->type && !type_atom_set(a->type)) || a->value || a->copy || a->reference || a->rest || a->atomic)
             unsupported(a->name, "this parameter in principal inference");
-        scope.parameters[j] = type_variable(s->solver, a->name);
+        scope.parameters[j] = a->type ? type_atom(s->solver, a->type, a->name) : type_variable(s->solver, a->name);
     }
     SymbolicDriver driver = {s, scope};
     ResultFlow flow = collect_flow(&symbolic_driver, &driver, f, NULL, body, depth);
@@ -470,7 +470,8 @@ static Node *exact_body(Function *f, Node *body, const Type *args) {
     for (int j = 0; j < f->count; ++j) {
         const Param *param = &f->params[j];
         if ((!type_atom_set(args[j]) && !exact_record(f->module, args[j])) ||
-            param->type || param->value || param->copy || param->reference || param->rest || param->atomic)
+            (param->type && (!type_atom_set(param->type) || param->type != args[j])) ||
+            param->value || param->copy || param->reference || param->rest || param->atomic)
             return NULL;
     }
     return body->a;

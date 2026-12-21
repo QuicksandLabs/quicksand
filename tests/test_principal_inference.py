@@ -334,6 +334,35 @@ print(change(flag, 5, 8), change(flag, false, true))
         self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"3\n")
         self.assertIn(b"change: existing result int64", self.command("lower", "--inference").stdout)
 
+    def test_explicit_scalar_parameter_types_constrain_the_result(self):
+        source = """
+change(bool flag, int64 first, int64 replacement) {
+    mut value = first
+    if flag { value = replacement }
+    return value
+}
+"""
+        out = self.report(source, "change").stdout
+        self.assertIn(b"change(flag: bool, first: int64, replacement: int64) -> int64", out)
+        self.assertIn(b"store int64 into int64", out)
+        self.source(source + """
+relay(flag, left, right) { return change(flag, left, right) }
+print(relay(true, (int64) 7, (int64) 8), relay(false, (int64) 3, (int64) 4))
+""")
+        report = self.command("lower", "--inference").stdout
+        self.assertIn(b"change: algebraic result int64", report)
+        self.assertIn(b"relay: algebraic result int64", report)
+        self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"8 3\n")
+
+    def test_implicit_call_conversion_stays_with_ordinary_argument_rules(self):
+        self.source("""
+view(bool flag, int64 v) { return v if flag else v }
+relay(flag, v) { return view(flag, v) }
+print(relay(true, (int8) 4))
+""")
+        self.assertIn(b"relay: existing result int64", self.command("lower", "--inference").stdout)
+        self.assertEqual(self.command("run").stdout, b"4\n")
+
     def test_compound_writes_keep_existing_operation_checks(self):
         self.source("""
 change(x, y) { mut value = x; value |= y; return value }
