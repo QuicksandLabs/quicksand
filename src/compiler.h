@@ -759,13 +759,23 @@ Tokens lex(Source *source);
 static inline bool is(const Token *t, const char *text) {
     return (t->kind == NAME || t->kind == SYMBOL) && *t->text == *text && !strcmp(t->text, text);
 }
-static inline bool assigned_name(const Token *t) {
+static inline bool update_token(const Token *t) {
     static const char *const updates[] = {"=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", "&=", "|=", "^=",
                                           "++", "--"};
-    if (t->kind != NAME || is(t - 1, ".") || is(t - 1, "->") || is(t - 1, "*") || is(t - 1, "&")) return false;
     for (size_t j = 0; j < sizeof(updates) / sizeof(*updates); ++j)
-        if (is(t + 1, updates[j])) return true;
+        if (is(t, updates[j])) return true;
     return false;
+}
+static inline bool assigned_name(const Token *t) {
+    if (t->kind != NAME || is(t - 1, ".") || is(t - 1, "->") || is(t - 1, "*") || is(t - 1, "&")) return false;
+    return update_token(t + 1);
+}
+static inline bool field_assigned_name(const Token *t) {
+    if (t->kind != NAME || is(t - 1, ".") || is(t - 1, "->") || is(t - 1, "*") || is(t - 1, "&")) return false;
+    const Token *at = t + 1;
+    if (!is(at, ".")) return false;
+    while (is(at, ".") && at[1].kind == NAME) at += 2;
+    return update_token(at);
 }
 Module *parse(Program *program, char *path, Token *site);
 Function *resolve(Module *module, Token *name);

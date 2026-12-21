@@ -819,13 +819,19 @@ static bool capturable(Type type) {
     return true;
 }
 
-static bool written_capture(Check *s, Function *f, Token *name) {
+static Token *capture_write(Function *f, Token *name, bool fields) {
     for (Token *t = f->start; t < f->end; ++t)
-        if (is(t, name->text) && assigned_name(t) && !lambda_parameter(f, t)) return true;
+        if (is(t, name->text) && (assigned_name(t) || (fields && field_assigned_name(t))) && !lambda_parameter(f, t))
+            return t;
+    return NULL;
+}
+
+static bool written_capture(Check *s, Function *f, Token *name, bool fields) {
+    if (capture_write(f, name, fields)) return true;
     Function *owner = f->owner;
     Token *end = owner && owner->end ? owner->end : s->module->tokens.data + s->module->tokens.count;
     for (Token *t = f->end; t < end; ++t)
-        if (is(t, name->text) && assigned_name(t)) return true;
+        if (is(t, name->text) && (assigned_name(t) || (fields && field_assigned_name(t)))) return true;
     return false;
 }
 
@@ -870,7 +876,8 @@ static void resolve_captures(Check *s, Function *f) {
         Variable *outer = lookup(s, names[j], false);
         Type type = outer->ref.type;
         bool scalar = integer(type) || floating(type) || unqualified(type) == BOOL;
-        bool reference = outer->reference || (scalar && written_capture(s, f, names[j]));
+        bool plain = !scalar && record(type) && !pointer_type(type) && plain_target(type);
+        bool reference = outer->reference || ((scalar || plain) && written_capture(s, f, names[j], plain));
         params[f->count + j] = (Param){.name = names[j], .captured = true, .reference = reference};
         rewrite |= reference;
     }
@@ -932,6 +939,8 @@ Ref function_value(Check *s, Token *site, Function *f) {
         Node *read = allocate(sizeof(Node));
         *read = (Node){.kind = IDENT, .token = name};
         if (param->reference && !v->reference) {
+            Token *write = v->immutable ? capture_write(f, name, true) : NULL;
+            if (write) error(write, "cannot change immutable binding '%s'", name->text);
             Node *address = allocate(sizeof(Node));
             *address = (Node){.kind = ADDRESS_OF, .token = name, .a = read, .name = name};
             read = address;

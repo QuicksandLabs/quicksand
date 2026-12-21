@@ -1112,11 +1112,11 @@ print(h(1))
             ("s = \"ab\"\nf = () {\n    s += \"c\"\n    return s\n}\nprint(f())",
              "assigning to a captured variable inside a lambda"),
             ("d = {\"a\": 1}\nh = () { d[\"c\"] = 3 }\nh()", "assigning to a captured variable inside a lambda"),
-            ("dataclass P {\n    int x\n}\np = P(1)\nf = () {\n    p.x = 3\n    return p.x\n}\nprint(f())",
+            ("dataclass P {\n    int x\n    str s\n}\np = P(1, \"a\")\nf = () {\n    p.x = 3\n    return p.x\n}\nprint(f())",
              "assigning to a captured variable inside a lambda"),
             ("xs = [1, 2]\nf = () { return xs.len() }\nxs.append(3)\nprint(f())", "changing 'xs' after a lambda captured it"),
             ("d = {\"a\": 1}\nh = () { return d.len() }\nd.clear()\nprint(h())", "changing 'd' after a lambda captured it"),
-            ("dataclass P {\n    int x\n}\np = P(1)\nf = () { return p.x }\np.x = 4\nprint(f())",
+            ("dataclass P {\n    int x\n    str s\n}\np = P(1, \"a\")\nf = () { return p.x }\np.x = 4\nprint(f())",
              "changing 'p' after a lambda captured it"),
             ("make(list(int) xs) { return () { return xs.len() } }\nouter() {\n    apply (alloc = arena) {\n"
              "        ys = [7, 2, 3]\n        return make(ys)\n    }\n}\nprint(outer()())",
@@ -1296,6 +1296,61 @@ for i in 0..3 {
 }
 print(later())
 """
+
+
+class RecordCaptureWrites(CompilerCase):
+    def test_field_writes_update_the_captured_record(self):
+        self.output("""
+dataclass Pos { int x; int y }
+dataclass Body { Pos at; double mass }
+run_with(fn(int) -> void panic f, int n) { f(n) }
+b = Body(Pos(1, 2), 3.0)
+shift = (int d) {
+    b.at.x += d
+    b.mass = b.mass * 2.0
+}
+look = () { return b.at.x + b.at.y }
+run_with(shift, 5)
+shift(1)
+b.at.y = 10
+print(b.at.x, b.mass, look())
+fn(int) -> void panic g = shift
+g(2)
+print(b.at.x)
+c = Pos(0, 0)
+reset = () { c = Pos(4, 4) }
+copy = c
+reset()
+print(copy.x, c.x)
+""", "7 12.0 17\n9\n0 4\n")
+        self.assertIn("lambda(int d, Body * b)", self.command("lower").stdout.decode())
+
+    def test_loops_and_later_replacement(self):
+        self.output("""
+dataclass Total { int n }
+total = Total(0)
+for i in 0..3 {
+    add = (int v) { total.n += v }
+    add(i)
+}
+bump = () { total.n += 1 }
+total = Total(5)
+bump()
+print(total.n)
+""", "6\n")
+
+    def test_rejections(self):
+        for source, message in [
+            ("dataclass C { int n }\nlet c = C(0)\nlet inc = () { c.n += 1 }\ninc()", "cannot change immutable binding 'c'"),
+            ("let k = 0\nlet inc = () { k += 1 }\ninc()", "cannot change immutable binding 'k'"),
+            ("dataclass C { int n }\nmake() {\n    c = C(0)\n    return () { c.n += 1 }\n}\nmake()()",
+             "cannot return a pointer into local value 'c'"),
+            ("#from <sched> import Scheduler\ndataclass C { int n }\nmut c = C(0)\nlet inc = () { c.n += 1 }\n"
+             "apply (sched = Scheduler(threads = 2)) {\n    let t = spawn inc()\n    await t\n}",
+             "a borrowed pointer cannot escape to a worker"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
 
 
 class FunctionRebinding(CompilerCase):
