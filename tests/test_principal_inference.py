@@ -181,6 +181,74 @@ print(relay(4))
         new = self.command("check", status=1)
         self.assertEqual(old.stderr, new.stderr)
 
+    def test_explicit_immutable_locals_work_in_report_and_default(self):
+        out = self.report("""
+pick(flag, row, other) {
+    let member = row.id
+    let chosen = member if flag else other
+    return chosen
+}
+""", "pick").stdout
+        self.assertIn(b"t1 <: {id: t3}", out)
+        self.assertIn(b"t3 <: t4", out)
+        self.source("""
+class Reading { int id }
+read(row) { return row.id }
+pick(flag, row, other) {
+    let member = read(row)
+    let chosen = member if flag else other
+    return chosen
+}
+flag = int.parse(read_line(stdin)) == 0
+print(pick(flag, Reading(17), 8))
+""")
+        self.assertIn(b"pick: algebraic result int", self.command("lower", "--inference").stdout)
+        self.command("build", "--legacy-inference")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache", "-j4")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        for data, value in ((b"0\n", b"17\n"), (b"1\n", b"8\n")):
+            expected = self.command("run", "--legacy-inference", stdin=data)
+            self.assertEqual(self.command("run", stdin=data).stdout, expected.stdout)
+            self.assertEqual(expected.stdout, value)
+
+    def test_generated_binding_chains_match_legacy_across_scalar_widths(self):
+        kinds = ("int8", "uint8", "int16", "uint16", "int", "uint32", "int64", "uint64",
+                 "float", "double", "bool")
+        source = ["echo(x) { return x }", "flag = int.parse(read_line(stdin)) == 0"]
+        for i, kind in enumerate(kinds):
+            first, second = ("true", "false") if kind == "bool" else (f"({kind}) 12", f"({kind}) 3")
+            source.extend((
+                f"pick{i}(flag, left, right) {{ let a = echo(left); let b = echo(right); "
+                "let c = a if flag else b; return c }",
+                f"print(pick{i}(flag, {first}, {second}))",
+            ))
+        self.source("\n".join(source))
+        report = self.command("lower", "--inference").stdout
+        for i, kind in enumerate(kinds):
+            self.assertIn(f"pick{i}: algebraic result {kind}\n".encode(), report)
+        for data in (b"0\n", b"1\n"):
+            before = self.command("run", "--legacy-inference", "--no-cache", stdin=data)
+            after = self.command("run", "--no-cache", stdin=data)
+            self.assertEqual((before.stdout, before.stderr), (after.stdout, after.stderr))
+
+    def test_mutable_bindings_stay_with_existing_checker(self):
+        self.source("""
+change(x, y) { mut value = x; value = y; return value }
+print(change(5, 8))
+""")
+        self.assertIn(b"change: existing result int", self.command("lower", "--inference").stdout)
+        self.assertEqual(self.command("run").stdout, b"8\n")
+
+    def test_duplicate_or_immutable_reassignment_preserves_diagnostics(self):
+        for statements in ("let x = true", "let y = x; let y = false",
+                           "let y = x; y = false"):
+            with self.subTest(statements=statements):
+                self.source(f"bad(x) {{ {statements}; return x }}\nprint(bad(true))")
+                before = self.command("check", "--legacy-inference", status=1)
+                after = self.command("check", status=1)
+                self.assertEqual(before.stderr, after.stderr)
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("increment(x) { return x + 1 }", "increment", 1)
         self.assertIn(b"this expression in principal inference", failure.stderr)

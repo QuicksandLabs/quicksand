@@ -4,7 +4,30 @@
 
 #include "type_solver.h"
 
-enum { PRINCIPAL_DEPTH = 64 };
+enum { PRINCIPAL_DEPTH = 64, PRINCIPAL_LOCALS = 8 };
+
+typedef struct Binding {
+    Token *name;
+    unsigned type;
+    const struct Binding *previous;
+} Binding;
+
+static const Binding *local_binding(const Binding *binding, Token *name) {
+    for (; binding; binding = binding->previous)
+        if (is(name, binding->name->text)) return binding;
+    return NULL;
+}
+
+static bool plain_let(Node *n) {
+    return n->kind == ASSIGN && n->mode == 1 && !n->name && !n->type && !n->bound &&
+           !n->row_layout && n->a->kind == IDENT && !is(n->a->token, "_");
+}
+
+static int parameter_index(Function *f, Token *name) {
+    for (int i = 0; i < f->count; ++i)
+        if (is(name, f->params[i].name->text)) return i;
+    return -1;
+}
 
 typedef struct {
     TypeSolver *solver;
@@ -14,6 +37,7 @@ typedef struct {
 typedef struct PrincipalScope {
     Function *function;
     const struct PrincipalScope *parent;
+    const Binding *locals;
     TypeTermId parameters[TYPE_SOLVER_ARGUMENTS];
 } PrincipalScope;
 
@@ -33,9 +57,10 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
     if (depth == PRINCIPAL_DEPTH) error(n->token, "principal inference nesting limit reached");
     switch (n->kind) {
     case IDENT: {
-        Function *owner = scope->function;
-        for (int i = 0; i < owner->count; ++i)
-            if (is(n->token, owner->params[i].name->text)) return scope->parameters[i];
+        const Binding *local = local_binding(scope->locals, n->token);
+        if (local) return local->type;
+        int at = parameter_index(scope->function, n->token);
+        if (at >= 0) return scope->parameters[at];
         Function *f = find_function(s->program, n->token->text, n->token);
         if (!f) error(n->token, "unknown parameter or local-module function in principal inference");
         for (const PrincipalScope *current = scope; current; current = current->parent)
@@ -118,7 +143,7 @@ static void print_shape(const Inference *s, unsigned id) {
 static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *parent, unsigned depth) {
     if (depth == PRINCIPAL_DEPTH) error(f->name, "principal inference nesting limit reached");
     Node *body = function_body(s->program, f)->a;
-    if (!body || body->kind != RETURN || body->next || !body->a ||
+    if (!body ||
         f->scheme || f->result || f->outcomes || f->contracts || f->targets ||
         f->heap || f->stack || f->recursion || f->count > TYPE_SOLVER_ARGUMENTS)
         unsupported(f->name, "this declaration in principal inference");
@@ -129,6 +154,19 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
             unsupported(a->name, "this parameter in principal inference");
         scope.parameters[j] = type_variable(s->solver, a->name);
     }
+    Binding locals[PRINCIPAL_LOCALS];
+    unsigned count = 0;
+    for (; body && plain_let(body); body = body->next) {
+        Token *name = body->a->token;
+        if (count == PRINCIPAL_LOCALS || parameter_index(f, name) >= 0 ||
+            local_binding(scope.locals, name))
+            unsupported(name, "this local binding in principal inference");
+        unsigned type = expression_type(s, &scope, body->b, depth + 1);
+        locals[count] = (Binding){name, type, scope.locals};
+        scope.locals = &locals[count++];
+    }
+    if (!body || body->kind != RETURN || body->next || !body->a)
+        unsupported(f->name, "this body in principal inference");
     unsigned result = expression_type(s, &scope, body->a, depth + 1);
     return type_function(s->solver, scope.parameters, (unsigned)f->count, result, f->name);
 }
@@ -179,6 +217,7 @@ typedef struct ExactScope {
     Function *function;
     const Type *args;
     const struct ExactScope *parent;
+    const Binding *locals;
 } ExactScope;
 
 static Record *exact_record(Module *module, Type type) {
@@ -190,19 +229,14 @@ static Record *exact_record(Module *module, Type type) {
     return r;
 }
 
-static int parameter_index(const ExactScope *scope, Token *name) {
-    Function *f = scope->function;
-    for (int i = 0; i < f->count; ++i)
-        if (is(name, f->params[i].name->text)) return i;
-    return -1;
-}
-
 static Type exact_leaf(const ExactScope *scope, Node *n, unsigned *budget) {
     if (!*budget) return UNKNOWN;
     --*budget;
     if (n->kind == LITERAL && (is(n->token, "true") || is(n->token, "false"))) return BOOL;
     if (n->kind == IDENT) {
-        int at = parameter_index(scope, n->token);
+        const Binding *local = local_binding(scope->locals, n->token);
+        if (local) return local->type;
+        int at = parameter_index(scope->function, n->token);
         return at < 0 ? UNKNOWN : scope->args[at];
     }
     if (n->kind == FIELD) {
@@ -224,8 +258,7 @@ static Node *exact_body(Program *p, Function *f, Node *body, const Type *args) {
     if (f->module != p->root || f->receiver || f->implicit || f->test || f->lemma ||
         f->scheme || f->constraint || f->result || f->outcomes || f->contracts ||
         f->targets || f->heap || f->stack || f->recursion || f->owner ||
-        f->count > TYPE_SOLVER_ARGUMENTS || !body || !body->a ||
-        body->a->kind != RETURN || body->a->next || !body->a->a)
+        f->count > TYPE_SOLVER_ARGUMENTS || !body || !body->a)
         return NULL;
     for (int j = 0; j < f->count; ++j) {
         const Param *param = &f->params[j];
@@ -233,7 +266,34 @@ static Node *exact_body(Program *p, Function *f, Node *body, const Type *args) {
             param->type || param->value || param->copy || param->reference || param->rest || param->atomic)
             return NULL;
     }
-    return body->a->a;
+    return body->a;
+}
+
+static TypeAtomSet exact_alternatives(Program *p, const ExactScope *scope, Node *n, unsigned *budget);
+
+static Type exact_expression(Program *p, const ExactScope *scope, Node *n, unsigned *budget) {
+    if (n->kind == CONDITIONAL || n->kind == CALL)
+        return type_atom_singleton(exact_alternatives(p, scope, n, budget));
+    return exact_leaf(scope, n, budget);
+}
+
+static TypeAtomSet exact_statements(Program *p, ExactScope frame, Node *n, unsigned *budget) {
+    ExactScope *scope = &frame;
+    if (n->kind == RETURN && !n->next && n->a) return exact_alternatives(p, scope, n->a, budget);
+    Binding locals[PRINCIPAL_LOCALS];
+    unsigned count = 0;
+    for (; n && plain_let(n); n = n->next) {
+        Token *name = n->a->token;
+        if (!*budget || count == PRINCIPAL_LOCALS || parameter_index(scope->function, name) >= 0 ||
+            local_binding(scope->locals, name)) return 0;
+        --*budget;
+        Type type = exact_expression(p, scope, n->b, budget);
+        if (!type_atom_set(type)) return 0;
+        locals[count] = (Binding){name, type, scope->locals};
+        scope->locals = &locals[count++];
+    }
+    if (!n || n->kind != RETURN || n->next || !n->a) return 0;
+    return exact_alternatives(p, scope, n->a, budget);
 }
 
 static TypeAtomSet exact_alternatives(Program *p, const ExactScope *scope, Node *n, unsigned *budget) {
@@ -247,9 +307,11 @@ static TypeAtomSet exact_alternatives(Program *p, const ExactScope *scope, Node 
         return yes && no ? yes | no : 0;
     }
     Token *name = n->a->token;
-    if (n->a->kind != IDENT || n->a->type || parameter_index(scope, name) >= 0 ||
+    if (n->a->kind != IDENT || n->a->type || parameter_index(scope->function, name) >= 0 ||
+        local_binding(scope->locals, name) ||
         type_name(name->text) || is(name, "disjoint")) return 0;
     Module *module = scope->function->module;
+    if (module->type_rules) return 0;
     Function *callee = resolve(module, name);
     int index;
     if (!callee || operator_function(callee) || find_record(module, name) || find_variant(module, name, &index))
@@ -261,17 +323,15 @@ static TypeAtomSet exact_alternatives(Program *p, const ExactScope *scope, Node 
     int count = 0;
     for (Node *arg = n->b; arg; arg = arg->next) {
         if (count == callee->count || arg->name || arg->mode || arg->a->kind == SPREAD) return 0;
-        Type type = arg->a->kind == CONDITIONAL || arg->a->kind == CALL
-            ? type_atom_singleton(exact_alternatives(p, scope, arg->a, budget))
-            : exact_leaf(scope, arg->a, budget);
+        Type type = exact_expression(p, scope, arg->a, budget);
         if (!type) return 0;
         args[count++] = type;
     }
     if (count != callee->count) return 0;
     Node *result = exact_body(p, callee, function_body(p, callee), args);
     if (!result) return 0;
-    ExactScope child = {callee, args, scope};
-    return exact_alternatives(p, &child, result, budget);
+    ExactScope child = {.function = callee, .args = args, .parent = scope};
+    return exact_statements(p, child, result, budget);
 }
 
 Type principal_default_result(Program *p, Function *f, Node *body, const Type *args) {
@@ -279,8 +339,8 @@ Type principal_default_result(Program *p, Function *f, Node *body, const Type *a
     Node *result = exact_body(p, f, body, args);
     if (!result) return UNKNOWN;
     unsigned budget = 32;
-    ExactScope scope = {f, args, NULL};
-    return type_atom_singleton(exact_alternatives(p, &scope, result, &budget));
+    ExactScope scope = {.function = f, .args = args};
+    return type_atom_singleton(exact_statements(p, scope, result, &budget));
 }
 
 void principal_type(Program *p, const char *name) {
