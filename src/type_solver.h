@@ -33,6 +33,7 @@ TypeTermId type_field(TypeSolver *s, Token *name, TypeTermId result);
 TypeTermId type_record(TypeSolver *s, const TypeTermId *fields, unsigned count, Token *site);
 void type_require_subtype(TypeSolver *s, TypeTermId lower, TypeTermId upper, Token *site);
 void type_solve(TypeSolver *s);
+bool type_result_seeded(const TypeSolver *s, TypeTermId result, const TypeTermId *inputs, unsigned count);
 Type type_single_atom(const TypeSolver *s, TypeTermId id);
 TypeAtomSet type_atom_set(Type atom);
 Type type_atom_singleton(TypeAtomSet atoms);

@@ -45,6 +45,28 @@ choose(flag, candidate) { return identity(candidate) if flag else identity(false
         cycle = self.report("first(x) { return second(x) }\nsecond(x) { return first(x) }", "first", 1)
         self.assertIn(b"recursive principal inference", cycle.stderr)
 
+    def test_recursive_constraint_cycles_share_active_function_bounds(self):
+        source = """
+first(flag, value) { if flag { return value }; return second(true, value) }
+second(flag, value) { return first(flag, value) }
+"""
+        for name in ("first", "second"):
+            out = self.report(source, name).stdout
+            self.assertIn(f"{name}(flag: t0, value: t1) -> t".encode(), out)
+            self.assertIn(b"t0 <: bool", out)
+            self.assertIn(b"t1 <: t", out)
+        self.source(source + "print(first(false, 7), first(true, false))")
+        self.assertEqual(self.command("run", "--check-principal", "first").stdout, b"7 false\n")
+        self.source("""
+flag_or_recur(flag, value) {
+    if flag { return value }
+    return flag_or_recur(value, false)
+}
+print(flag_or_recur(false, 7))
+""")
+        bad = self.command("check", "--check-principal", "flag_or_recur", status=1)
+        self.assertIn(b"incompatible types in algebraic inference", bad.stderr)
+
     def test_real_calls_keep_types_and_emitted_bytes(self):
         self.source("""
 identity(x) { return x }

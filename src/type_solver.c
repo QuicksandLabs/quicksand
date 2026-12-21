@@ -179,6 +179,18 @@ Type type_single_atom(const TypeSolver *s, TypeTermId id) {
     return result;
 }
 
+bool type_result_seeded(const TypeSolver *s, TypeTermId result, const TypeTermId *inputs, unsigned count) {
+    const TypeSlot *slot = &s->nodes[result];
+    if (slot->term.kind != VARIABLE_SHAPE) return true;
+    for (unsigned j = 0; j < count; ++j) {
+        if (inputs[j] == result ||
+            (s->nodes[inputs[j]].seen[result / 64] & (UINT64_C(1) << (result % 64)))) return true;
+    }
+    for (unsigned edge = slot->incoming; edge; edge = s->edges[edge].next_in)
+        if (s->nodes[s->edges[edge].lower].term.kind != VARIABLE_SHAPE) return true;
+    return false;
+}
+
 const TypeTerm *type_term(const TypeSolver *s, TypeTermId id) {
     return &s->nodes[id].term;
 }

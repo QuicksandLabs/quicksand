@@ -32,12 +32,14 @@ static int parameter_index(Function *f, Token *name) {
 typedef struct {
     TypeSolver *solver;
     Program *program;
+    bool cyclic;
 } Inference;
 
 typedef struct PrincipalScope {
     Function *function;
     const struct PrincipalScope *parent;
     const Binding *locals;
+    TypeTermId *cycle;
     TypeTermId parameters[TYPE_SOLVER_ARGUMENTS];
 } PrincipalScope;
 
@@ -63,8 +65,16 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         if (at >= 0) return scope->parameters[at];
         Function *f = find_function(s->program, n->token->text, n->token);
         if (!f) error(n->token, "unknown parameter or local-module function in principal inference");
-        for (const PrincipalScope *current = scope; current; current = current->parent)
-            if (current->function == f) unsupported(n->token, "recursive principal inference");
+        for (const PrincipalScope *current = scope; current; current = current->parent) {
+            if (current->function != f) continue;
+            s->cyclic = true;
+            if (!*current->cycle) {
+                TypeTermId result = type_variable(s->solver, n->token);
+                *current->cycle = type_function(s->solver, current->parameters,
+                                               (unsigned)f->count, result, n->token);
+            }
+            return *current->cycle;
+        }
         return infer_function(s, f, scope, depth + 1);
     }
     case LITERAL:
@@ -198,7 +208,8 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
         f->scheme || f->result || f->outcomes || f->contracts || f->targets ||
         f->heap || f->stack || f->recursion || f->count > TYPE_SOLVER_ARGUMENTS)
         unsupported(f->name, "this declaration in principal inference");
-    PrincipalScope scope = {.function = f, .parent = parent};
+    TypeTermId cycle = 0;
+    PrincipalScope scope = {.function = f, .parent = parent, .cycle = &cycle};
     for (int j = 0; j < f->count; ++j) {
         Param *a = &f->params[j];
         if (a->type || a->value || a->copy || a->reference || a->rest || a->atomic)
@@ -207,6 +218,10 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
     }
     PrincipalFlow flow = infer_flow(s, scope, body, depth);
     if (!flow.complete) unsupported(f->name, "a missing return path in principal inference");
+    if (cycle) {
+        type_require_subtype(s->solver, flow.result, type_term(s->solver, cycle)->result, f->name);
+        return cycle;
+    }
     return type_function(s->solver, scope.parameters, (unsigned)f->count, flow.result, f->name);
 }
 
@@ -236,16 +251,22 @@ static TypeTermId concrete_shape(TypeSolver *s, Type type, Module *scope, Token 
     return type_record(s, fields, count, site);
 }
 
+static void solve_inference(Inference *s, const TypeTerm *type, Token *site) {
+    type_solve(s->solver);
+    if (s->cyclic && !type_result_seeded(s->solver, type->result, type->args, type->count))
+        error(site, "recursive principal inference needs a result grounded in a parameter or concrete type");
+}
+
 static Type call_shape(Program *p, Function *f, const Type *args, TypeSolver *solver) {
     Inference s = {.solver = solver, .program = p};
-    const TypeTerm *scheme = type_term(s.solver, infer_function(&s, f, NULL, 0));
-    for (unsigned j = 0; j < scheme->count; ++j) {
+    TypeTerm scheme = *type_term(s.solver, infer_function(&s, f, NULL, 0));
+    for (unsigned j = 0; j < scheme.count; ++j) {
         Token *site = f->params[j].name;
         TypeTermId actual = concrete_shape(s.solver, args[j], f->module, site, 0);
-        type_require_subtype(s.solver, actual, scheme->args[j], site);
+        type_require_subtype(s.solver, actual, scheme.args[j], site);
     }
-    type_solve(s.solver);
-    return type_single_atom(s.solver, scheme->result);
+    solve_inference(&s, &scheme, f->name);
+    return type_single_atom(s.solver, scheme.result);
 }
 
 void principal_check_call(Program *p, Function *f, const Type *args) {
@@ -420,7 +441,7 @@ void principal_type(Program *p, const char *name) {
     Inference inference = {.solver = type_solver(), .program = p};
     Inference *s = &inference;
     const TypeTerm *type = type_term(s->solver, infer_function(s, f, NULL, 0));
-    type_solve(s->solver);
+    solve_inference(s, type, f->name);
     printf("%s(", f->name->text);
     for (int j = 0; j < f->count; ++j) {
         printf("%s%s: ", j ? ", " : "", f->params[j].name->text);
