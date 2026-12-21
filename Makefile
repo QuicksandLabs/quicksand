@@ -28,7 +28,7 @@ IMAGES = build/base.o build/avx2.o build/team.o build/team_avx2.o \
          build/numa.o build/numa_avx2.o build/numa_team.o build/numa_team_avx2.o
 
 .DELETE_ON_ERROR:
-.PHONY: all clean install test sanitize race fuzz examples verify bench bench-compile bench-regressions quick quick-unit quick-fuzz quick-proof
+.PHONY: all clean install test sanitize race fuzz examples verify bench bench-compile bench-regressions quick quick-unit quick-fuzz quick-proof release-build release-check
 all: qs
 
 build:
@@ -172,7 +172,9 @@ quick-fuzz: qs
 quick-proof:
 	$(LEAN) -DwarningAsError=true tests/verification/Arithmetic.lean
 
-test: qs build/heap-layout-test build/sample-layout-test build/numeric build/runtime-test build/team-test build/placement-test build/placement-team-test build/ranges build/branches build/compiler-memory build/artifacts build/x86-test build/risc-test build/digest-test build/quartz-test
+TEST_ARTIFACTS = qs build/heap-layout-test build/sample-layout-test build/numeric build/runtime-test build/team-test build/placement-test build/placement-team-test build/ranges build/branches build/compiler-memory build/artifacts build/x86-test build/risc-test build/digest-test build/quartz-test
+
+test: $(TEST_ARTIFACTS)
 	./build/quartz-test
 	./build/heap-layout-test
 	./build/sample-layout-test
@@ -224,7 +226,9 @@ build/quartz-sanitize: $(QUARTZ_TEST) src/quartz_linear.h | build
 build/digest-sanitize: tests/digest.c build/san-digest.o build/san-core.o
 	$(CC) $(CPPFLAGS) $(WARN) $(SAN) $(THREADS) -no-pie $^ -o $@
 
-sanitize: build/heap-layout-sanitize build/sample-layout-sanitize build/qs-sanitize build/numeric-sanitize build/runtime-sanitize build/team-sanitize build/placement-sanitize build/ranges-sanitize build/branches-sanitize build/compiler-memory-sanitize build/artifacts-sanitize build/x86-sanitize build/risc-sanitize build/digest-test build/digest-sanitize build/quartz-sanitize
+SANITIZE_ARTIFACTS = build/heap-layout-sanitize build/sample-layout-sanitize build/qs-sanitize build/numeric-sanitize build/runtime-sanitize build/team-sanitize build/placement-sanitize build/ranges-sanitize build/branches-sanitize build/compiler-memory-sanitize build/artifacts-sanitize build/x86-sanitize build/risc-sanitize build/digest-test build/digest-sanitize build/quartz-sanitize
+
+sanitize: $(SANITIZE_ARTIFACTS)
 	./build/quartz-sanitize
 	./build/heap-layout-sanitize
 	./build/sample-layout-sanitize
@@ -238,6 +242,11 @@ sanitize: build/heap-layout-sanitize build/sample-layout-sanitize build/qs-sanit
 	./build/x86-sanitize
 	./build/risc-sanitize
 	QS=build/qs-sanitize QS_IMAGE_TEST=build/artifacts-sanitize QS_DIGEST_TEST=build/digest-sanitize python3 -B tests/run_tests.py --jobs $(TEST_JOBS)
+
+release-build: $(TEST_ARTIFACTS) $(SANITIZE_ARTIFACTS)
+
+release-check:
+	python3 -B tests/release.py $(RELEASE_ARGS)
 
 fuzz: build/qs-sanitize
 	QS=build/qs-sanitize python3 -B tests/fuzz.py --cases $(FUZZ_CASES) --jobs $(FUZZ_JOBS)

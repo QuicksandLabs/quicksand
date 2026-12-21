@@ -1,0 +1,172 @@
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import tarfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+MARKER = ".quicksand-release-snapshot"
+CLANG_TESTS = ("test_compiler", "test_lambdas", "test_native_integer",
+               "test_stored_generators", "test_verification", "test_release_runner")
+
+
+def worker_counts(lanes, capacity):
+    counts = {name: 1 for name in lanes}
+    heavy = [name for name in ("fuzz", "sanitize", "gcc-test", "proof") if name in counts]
+    if heavy:
+        for i in range(max(0, capacity - len(lanes))):
+            counts[heavy[i % len(heavy)]] += 1
+    return counts
+
+
+def snapshot(archive, target):
+    if target.is_symlink():
+        raise ValueError(f"refusing to replace symlink {target}")
+    if target.exists():
+        marker = target / MARKER
+        if not marker.is_file() or marker.is_symlink():
+            raise ValueError(f"refusing to replace non-release directory {target}")
+        shutil.rmtree(target)
+    target.mkdir()
+    (target / MARKER).write_text("quicksand release snapshot\n", encoding="utf-8")
+    with tarfile.open(archive) as source:
+        members = source.getmembers()
+        for member in members:
+            path = Path(member.name)
+            if path.is_absolute() or ".." in path.parts or MARKER in path.parts or not (member.isfile() or member.isdir()):
+                raise ValueError(f"unexpected release archive entry {member.name!r}")
+        source.extractall(target, members=members, numeric_owner=False)
+
+
+def run_stage(stage, logs, base_env):
+    name, cwd, command = stage
+    log_path = logs / (name + ".log")
+    state = logs / (name + "-state")
+    state.mkdir()
+    scratch = state / "tmp"
+    scratch.mkdir()
+    env = dict(base_env, TMPDIR=str(scratch), XDG_CACHE_HOME=str(state / "cache"),
+               XDG_STATE_HOME=str(state / "state"))
+    if name == "clang-test":
+        env["PYTHONPATH"] = str(cwd / "tests")
+    start = time.monotonic()
+    with log_path.open("w", encoding="utf-8") as log:
+        log.write(shlex.join(command) + "\n")
+        log.flush()
+        result = subprocess.run(command, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT)
+    return name, result.returncode, time.monotonic() - start, log_path
+
+
+def run_phases(stages, jobs, logs, env):
+    with ThreadPoolExecutor(max_workers=min(jobs, len(stages))) as pool:
+        work = [pool.submit(run_stage, stage, logs, env) for stage in stages]
+        ok = True
+        for future in work:
+            name, status, elapsed, log = future.result()
+            print(f"{name:14} {elapsed:7.2f} s {'PASS' if status == 0 else 'FAIL'}  {log}", flush=True)
+            ok &= status == 0
+    return ok
+
+
+def compiler_command(command, cache):
+    words = shlex.split(command)
+    if not words:
+        raise ValueError("compiler command must not be empty")
+    if cache:
+        words.insert(0, cache)
+    return "CC=" + shlex.join(words)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--ref", default="HEAD")
+    parser.add_argument("--jobs", type=int, default=min(8, len(os.sched_getaffinity(0))))
+    parser.add_argument("--output", type=Path, default=ROOT / "build" / "release-check")
+    parser.add_argument("--gcc", default="gcc")
+    parser.add_argument("--clang", default="clang")
+    parser.add_argument("--ccache", help="path to an optional local compiler cache")
+    parser.add_argument("--verify", action="store_true")
+    parser.add_argument("--verify-large", action="store_true")
+    parser.add_argument("--smoke", action="store_true", help="only 256 mutations; not a release pass")
+    args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("jobs must be positive")
+    cache = shutil.which(args.ccache) if args.ccache else None
+    if args.ccache and not cache:
+        parser.error("compiler cache executable not found")
+    work = args.output.resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    lock_path = work / ".lock"
+    with lock_path.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            parser.error("another release check is using this output directory")
+        ref = subprocess.check_output(["git", "rev-parse", "--verify", "--end-of-options", args.ref + "^{commit}"],
+                                      cwd=ROOT, text=True).strip()
+        logs = work / f"run-{ref[:12]}-{time.time_ns()}"
+        logs.mkdir()
+        archive = logs / "source.tar"
+        subprocess.run(["git", "archive", "--format=tar", "-o", archive, ref], cwd=ROOT, check=True)
+        gcc, clang = work / "gcc", work / "clang"
+        for target in (gcc, clang):
+            snapshot(archive, target)
+        archive.unlink()
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith("CCACHE_") and key not in ("QS", "QS_IMAGE_TEST", "QS_DIGEST_TEST", "PYTHONPATH",
+                                                                 "MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES")}
+        if cache:
+            config = work / "ccache.conf"
+            config.write_text("compiler_check = content\nhard_link = false\nsloppiness =\n", encoding="utf-8")
+            env.update(CCACHE_DIR=str(work / "objects"), CCACHE_CONFIGPATH=str(config))
+        clang_jobs = max(1, args.jobs // 4)
+        gcc_jobs = max(1, args.jobs - clang_jobs)
+        gcc_cc, clang_cc = compiler_command(args.gcc, cache), compiler_command(args.clang, cache)
+        print(f"{ref} | {args.jobs} workers | {'cached objects' if cache else 'uncached objects'}", flush=True)
+        builds = [
+            ("gcc-build", gcc, ["make", f"-j{gcc_jobs}", gcc_cc, "release-build"]),
+            ("clang-build", clang, ["make", f"-j{clang_jobs}", clang_cc, "qs"]),
+        ]
+        if not run_phases(builds, args.jobs, logs, env):
+            return 1
+        names = ["fuzz", "sanitize", "gcc-test", "examples", "clang-test"]
+        if args.verify or args.verify_large:
+            names.append("proof")
+        split = worker_counts(names, args.jobs)
+        checks = [
+            ("fuzz", gcc, ["make", "-j1", gcc_cc, "fuzz", f"FUZZ_JOBS={split['fuzz']}",
+                           "FUZZ_CASES=256" if args.smoke else "FUZZ_CASES=50000"]),
+            ("sanitize", gcc, ["make", "-j1", gcc_cc, "sanitize", f"TEST_JOBS={split['sanitize']}"]),
+            ("gcc-test", gcc, ["make", "-j1", gcc_cc, "test", f"TEST_JOBS={split['gcc-test']}"]),
+            ("examples", gcc, ["make", "-j1", gcc_cc, "examples", "EXAMPLE_ARGS=--coverage"]),
+            ("clang-test", clang, [sys_executable(), "-B", "-m", "unittest", *CLANG_TESTS]),
+        ]
+        if args.verify or args.verify_large:
+            options = "--jobs " + str(split["proof"])
+            checks.append(("proof", gcc, ["make", "-j1", gcc_cc, "verify", "VERIFY_ARGS=" + options]))
+            if args.verify_large:
+                checks.append(("proof-large", gcc, ["make", "-j1", gcc_cc, "verify", "VERIFY_ARGS=" + options + " --large"]))
+        if args.verify_large:
+            large = checks.pop()
+            ok = run_phases(checks, args.jobs, logs, env)
+            ok = ok and run_phases([large], args.jobs, logs, env)
+        else:
+            ok = run_phases(checks, args.jobs, logs, env)
+        if not ok:
+            return 1
+        print("SMOKE PASSED (not a release gate)" if args.smoke else f"RELEASE CHECKS PASSED: {ref}", flush=True)
+        return 0
+
+
+def sys_executable():
+    import sys
+    return sys.executable
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
