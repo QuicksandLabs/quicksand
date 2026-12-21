@@ -30,6 +30,21 @@ class PrincipalInference(CompilerCase):
         self.assertIn(b"incompatible types in principal inference", result.stderr)
         self.assertEqual(result.stdout, b"")
 
+    def test_named_functions_instantiate_independently(self):
+        out = self.report("""
+identity(x) { return x }
+choose(flag, candidate) { return identity(candidate) if flag else identity(false) }
+""", "choose").stdout
+        self.assertIn(b"t0 <: bool", out)
+        self.assertNotIn(b"t1 <: bool", out)
+        self.assertIn(b"bool <: ", out)
+
+    def test_wrong_arity_and_recursive_calls_fail_closed(self):
+        bad = self.report("id(x) { return x }\nrun(x) { return id(x, x) }", "run", 1)
+        self.assertIn(b"incompatible types in principal inference", bad.stderr)
+        cycle = self.report("first(x) { return second(x) }\nsecond(x) { return first(x) }", "first", 1)
+        self.assertIn(b"recursive principal inference", cycle.stderr)
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("increment(x) { return x + 1 }", "increment", 1)
         self.assertIn(b"this expression in principal inference", failure.stderr)

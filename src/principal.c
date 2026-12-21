@@ -23,9 +23,15 @@ typedef struct {
     Shape nodes[PRINCIPAL_TYPES];
     Bound edges[PRINCIPAL_EDGES];
     bool seen[PRINCIPAL_TYPES][PRINCIPAL_TYPES];
-    unsigned node_count, edge_count, variables, work, parameters[PRINCIPAL_ARGS];
-    Function *function;
+    unsigned node_count, edge_count, variables, work;
+    Program *program;
 } Inference;
+
+typedef struct PrincipalScope {
+    Function *function;
+    const struct PrincipalScope *parent;
+    unsigned parameters[PRINCIPAL_ARGS];
+} PrincipalScope;
 
 static unsigned shape(Inference *s, ShapeKind kind, Token *site) {
     if (s->node_count == PRINCIPAL_TYPES) error(site, "principal inference type limit reached");
@@ -72,19 +78,37 @@ static void solve(Inference *s) {
     }
 }
 
-static unsigned expression_type(Inference *s, Node *n, unsigned depth) {
+static Function *find_function(Program *p, const char *name, Token *site) {
+    Function *f = NULL;
+    for (Function *candidate = p->root->functions; candidate; candidate = candidate->next) {
+        if (candidate->receiver || candidate->test || !is(candidate->name, name)) continue;
+        if (f) error(site ? site : candidate->name, "ambiguous principal inference selection '%s'", name);
+        f = candidate;
+    }
+    return f;
+}
+
+static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *parent, unsigned depth);
+
+static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
     if (depth == PRINCIPAL_DEPTH) error(n->token, "principal inference nesting limit reached");
     switch (n->kind) {
-    case IDENT:
-        for (int i = 0; i < s->function->count; ++i)
-            if (is(n->token, s->function->params[i].name->text)) return s->parameters[i];
-        error(n->token, "principal inference currently supports references to parameters only");
+    case IDENT: {
+        Function *owner = scope->function;
+        for (int i = 0; i < owner->count; ++i)
+            if (is(n->token, owner->params[i].name->text)) return scope->parameters[i];
+        Function *f = find_function(s->program, n->token->text, n->token);
+        if (!f) error(n->token, "unknown parameter or local-module function in principal inference");
+        for (const PrincipalScope *current = scope; current; current = current->parent)
+            if (current->function == f) unsupported(n->token, "recursive principal inference");
+        return infer_function(s, f, scope, depth + 1);
+    }
     case LITERAL:
         if (!is(n->token, "true") && !is(n->token, "false"))
             unsupported(n->token, "this literal in principal inference");
         return 0;
     case FIELD: {
-        unsigned receiver = expression_type(s, n->a, depth + 1);
+        unsigned receiver = expression_type(s, scope, n->a, depth + 1);
         unsigned result = shape(s, VARIABLE_SHAPE, n->token);
         unsigned field = shape(s, FIELD_SHAPE, n->token);
         s->nodes[field].field = n->name;
@@ -93,7 +117,7 @@ static unsigned expression_type(Inference *s, Node *n, unsigned depth) {
         return result;
     }
     case CALL: {
-        unsigned callee = expression_type(s, n->a, depth + 1);
+        unsigned callee = expression_type(s, scope, n->a, depth + 1);
         unsigned result = shape(s, VARIABLE_SHAPE, n->token);
         unsigned callable = shape(s, FUNCTION_SHAPE, n->token);
         Shape *f = &s->nodes[callable];
@@ -101,16 +125,16 @@ static unsigned expression_type(Inference *s, Node *n, unsigned depth) {
         for (Node *arg = n->b; arg; arg = arg->next) {
             if (arg->name || arg->mode || arg->a->kind == SPREAD || f->count == PRINCIPAL_ARGS)
                 unsupported(arg->token, "these arguments in principal inference");
-            f->args[f->count++] = expression_type(s, arg->a, depth + 1);
+            f->args[f->count++] = expression_type(s, scope, arg->a, depth + 1);
         }
         require_subtype(s, callee, callable, n->token);
         return result;
     }
     case CONDITIONAL: {
-        unsigned condition = expression_type(s, n->b, depth + 1);
+        unsigned condition = expression_type(s, scope, n->b, depth + 1);
         require_subtype(s, condition, 0, n->b->token);
-        unsigned yes = expression_type(s, n->a, depth + 1);
-        unsigned no = expression_type(s, n->c, depth + 1);
+        unsigned yes = expression_type(s, scope, n->a, depth + 1);
+        unsigned no = expression_type(s, scope, n->c, depth + 1);
         if (yes == no) return yes;
         unsigned result = shape(s, VARIABLE_SHAPE, n->token);
         require_subtype(s, yes, result, n->a->token);
@@ -144,37 +168,45 @@ static void print_shape(const Inference *s, unsigned id) {
     }
 }
 
-void principal_type(Program *p, const char *name) {
-    Function *f = NULL;
-    for (Function *candidate = p->root->functions; candidate; candidate = candidate->next) {
-        if (candidate->receiver || candidate->test || !is(candidate->name, name)) continue;
-        if (f) error(candidate->name, "ambiguous principal inference selection '%s'", name);
-        f = candidate;
-    }
-    if (!f) fatal("no function '%s' for principal inference", name);
-    Node *body = function_body(p, f)->a;
+static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *parent, unsigned depth) {
+    if (depth == PRINCIPAL_DEPTH) error(f->name, "principal inference nesting limit reached");
+    Node *body = function_body(s->program, f)->a;
     if (!body || body->kind != RETURN || body->next || !body->a ||
         f->scheme || f->result || f->outcomes || f->contracts || f->targets ||
         f->heap || f->stack || f->recursion || f->count > PRINCIPAL_ARGS)
         unsupported(f->name, "this declaration in principal inference");
+    PrincipalScope scope = {.function = f, .parent = parent};
+    for (int j = 0; j < f->count; ++j) {
+        Param *a = &f->params[j];
+        if (a->type || a->value || a->copy || a->reference || a->rest || a->atomic)
+            unsupported(a->name, "this parameter in principal inference");
+        scope.parameters[j] = shape(s, VARIABLE_SHAPE, a->name);
+    }
+    unsigned result = expression_type(s, &scope, body->a, depth + 1);
+    unsigned id = shape(s, FUNCTION_SHAPE, f->name);
+    Shape *type = &s->nodes[id];
+    type->result = result;
+    type->count = (unsigned)f->count;
+    for (int j = 0; j < f->count; ++j) type->args[j] = scope.parameters[j];
+    return id;
+}
+
+void principal_type(Program *p, const char *name) {
+    Function *f = find_function(p, name, NULL);
+    if (!f) fatal("no function '%s' for principal inference", name);
     Inference *s = allocate(sizeof(*s));
-    s->function = f;
+    s->program = p;
     s->edge_count = 1;
     shape(s, BOOLEAN_SHAPE, f->name);
-    for (int j = 0; j < f->count; ++j) {
-        if (f->params[j].type || f->params[j].value || f->params[j].reference || f->params[j].rest || f->params[j].atomic)
-            unsupported(f->params[j].name, "this parameter in principal inference");
-        s->parameters[j] = shape(s, VARIABLE_SHAPE, f->params[j].name);
-    }
-    unsigned result = expression_type(s, body->a, 0);
+    Shape *type = &s->nodes[infer_function(s, f, NULL, 0)];
     solve(s);
     printf("%s(", f->name->text);
     for (int j = 0; j < f->count; ++j) {
         printf("%s%s: ", j ? ", " : "", f->params[j].name->text);
-        print_shape(s, s->parameters[j]);
+        print_shape(s, type->args[j]);
     }
     printf(") -> ");
-    print_shape(s, result);
+    print_shape(s, type->result);
     printf("\n");
     for (unsigned i = 1; i < s->edge_count; ++i) {
         Bound edge = s->edges[i];
