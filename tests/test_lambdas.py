@@ -2009,7 +2009,7 @@ print(first(), run(second), copied(), run(() { return g() + "." }))
              "a lambda that captures a function value or dynamic view borrows it, so it cannot be returned"),
             (head + "same(f) { return f }\nlet fn(int) -> int panic g = inc\nprint(same((x) { return g(x) })(1))",
              "a lambda that captures a function value or dynamic view borrows it, so it cannot be returned"),
-            (bound + "let hs = [h]\nprint(hs[0](1))", "lists of borrowed, linear or vector values"),
+            (bound + "let hs = [h]\nprint(hs[0](1))", "lists of borrowed or linear values"),
             (bound + "let t = (h, 1)\nprint(t.1)", "storing a lambda that captures a function value or dynamic view"),
             (head + "mut fn(int) -> int panic f = inc\nif true {\n    let fn(int) -> int panic g = inc\n"
              "    let h = (x) { return g(x) }\n    f = h\n}\nprint(f(1))",
@@ -2158,7 +2158,7 @@ class CapturedDynamicViews(CompilerCase):
         for source, message in [
             (head + "make(dyn Speaker s) { return () { return s.speak() } }\nprint(make(Dog(\"a\"))())",
              "a lambda that captures a function value or dynamic view borrows it, so it cannot be returned"),
-            (named + "let hs = [say]\nprint(hs[0]())", "lists of borrowed, linear or vector values"),
+            (named + "let hs = [say]\nprint(hs[0]())", "lists of borrowed or linear values"),
             (named + "let t = (say, 1)\nprint(t.1)",
              "storing a lambda that captures a function value or dynamic view"),
             (head + "mut fn() -> str f = () { return \"x\" }\nif true {\n    let dog = Dog(\"b\")\n"

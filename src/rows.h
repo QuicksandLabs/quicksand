@@ -6,7 +6,7 @@
 #include "row_layout.h"
 
 static inline Record *row_record(Type type) {
-    if (!(type & LIST) || type < 256 || type >= TYPE_VARIABLE) return NULL;
+    if (!(type & LIST) || type >= TYPE_VARIABLE || (type < 256 && !vector_type(element(type)))) return NULL;
     Record *r = record(element(type));
     return r && !r->view_of ? r : NULL;
 }

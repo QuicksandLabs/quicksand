@@ -39,8 +39,8 @@ static void describe_cells(Token *site, RowLeaf *leaves, Field field, unsigned c
         *leaves = (RowLeaf){type, (uint16_t)column, (uint16_t)offset, field.shape};
         return;
     }
-    if (r->tag_type || r->view_of || r->capability || r->destroyers || vector_type(type))
-        unsupported(site, "union, vector, borrowed or linear values inside collection rows");
+    if (r->tag_type || r->view_of || r->capability || r->destroyers)
+        unsupported(site, "union, borrowed or linear values inside collection rows");
     if (!r->count) *leaves = (RowLeaf){U8, (uint16_t)column, (uint16_t)offset, 0};
     for (int j = 0; j < r->count; ++j) {
         Field child = r->fields[j];
@@ -78,7 +78,7 @@ static RowLayout *row_shape(Token *site, Record *r, unsigned block) {
         r->row_shapes = shape;
         return layout;
     }
-    if (r->tag_type || r->view_of || r->capability || r->destroyers || vector_type(r->type))
+    if (r->tag_type || r->view_of || r->capability || r->destroyers)
         error(site, "collection elements must be ordinary records or tuples");
     value_slots(r->type);
     if (r->borrows || r->links || r->pool) unsupported(site, "borrowed pointer fields inside collection rows");
