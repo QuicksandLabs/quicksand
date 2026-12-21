@@ -1,0 +1,35 @@
+#ifndef QS_TYPE_SOLVER_H
+#define QS_TYPE_SOLVER_H
+
+#include "compiler.h"
+
+enum { TYPE_SOLVER_ARGUMENTS = 8 };
+
+typedef unsigned TypeTermId;
+typedef enum { VARIABLE_SHAPE, BOOLEAN_SHAPE, FUNCTION_SHAPE, FIELD_SHAPE } TypeTermKind;
+
+typedef struct {
+    TypeTermKind kind;
+    unsigned ordinal, count;
+    TypeTermId result, args[TYPE_SOLVER_ARGUMENTS];
+    Token *field;
+} TypeTerm;
+
+typedef struct {
+    TypeTermId lower, upper;
+} TypeEdge;
+
+typedef struct TypeSolver TypeSolver;
+
+TypeSolver *type_solver(void);
+TypeTermId type_variable(TypeSolver *s, Token *site);
+TypeTermId type_boolean(void);
+TypeTermId type_function(TypeSolver *s, const TypeTermId *args, unsigned count, TypeTermId result, Token *site);
+TypeTermId type_field(TypeSolver *s, Token *name, TypeTermId result);
+void type_require_subtype(TypeSolver *s, TypeTermId lower, TypeTermId upper, Token *site);
+void type_solve(TypeSolver *s);
+const TypeTerm *type_term(const TypeSolver *s, TypeTermId id);
+unsigned type_edge_count(const TypeSolver *s);
+TypeEdge type_edge(const TypeSolver *s, unsigned index);
+
+#endif

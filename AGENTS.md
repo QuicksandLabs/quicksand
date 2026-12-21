@@ -29,6 +29,14 @@
 - Expand Lean proofs for runtime and compiler invariants, starting with changed or high-risk code. State assumptions and bounds, and connect models to implementation decisions through checked replay or conformance tests. Use ESBMC to check concrete C paths within explicit bounds and Frama-C EVA/WP for memory, value, and contract properties. A model proof alone is not a claim about the emitted binary.
 - Check proof-sensitive arithmetic and relocation changes with `make verify` and `make verify VERIFY_ARGS=--large` using Lean, ESBMC, Frama-C with EVA and WP, Why3, and Z3. Investigate alarms, timeouts, skipped tools, or open goals; retain the relevant runtime checks and do not advertise an unproved property. Record the exact scope of what was verified.
 
+## Type inference architecture
+
+- Make one algebraic constraint solver authoritative for source types. Generate constraints from resolved syntax, solve before concrete lowering, and retain principal schemes at declaration and import boundaries. The backend instantiates solved schemes, chooses layouts and emits instructions; it must not independently redo source type inference.
+- Feed acyclic definitions in dependency order. For recursion, solve each dependency cycle with shared provisional types before generalizing. Freshen generalized variables at each use; do not generalize shared mutable cells or assume polymorphic recursion without a checked signature.
+- Combine producers with lower bounds and consumers with upper bounds. Use structural read constraints and contravariant callable parameters. Writable fields must constrain both directions. Keep ownership, effects, failure outcomes and resource proofs explicit; a successful type inequality does not discharge any of them.
+- Keep inference types separate from physical representation. A structural constraint must not allocate a view or add a dynamic dispatch table. Choose an actual union representation only when values of distinct alternatives can reach the same runtime use; use layouts and evidence known at the call site rather than boxing them by default.
+- During migration keep the experimental `qs lower --principal` lane separate. Compare its solved schemes, source diagnostics, accepted calls and generated layouts against existing coverage before making it authoritative for a fragment. Track remaining unsupported constructs explicitly; remove duplicate inference for each fragment when it migrates. Test uncalled functions, independent instantiation, variance, recursive constraints, invariance for mutable storage and deterministic warm/cold results.
+
 ## Repository hygiene
 
 - Keep temporary work under `build/` or a private temporary directory. Commit only required source, tests, build inputs, logo assets, this file, contributor skills, the latest spec, the minimal README with the 0BSD text, and README fixtures used by tests. Never commit binaries, caches, reports, scratch files, or extra documentation.

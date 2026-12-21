@@ -1,0 +1,112 @@
+#include "type_solver.h"
+
+enum { SOLVER_TYPES = 256, SOLVER_EDGES = 4096, SOLVER_WORK = 1 << 20 };
+
+typedef struct {
+    TypeTerm term;
+    unsigned incoming, outgoing;
+} TypeSlot;
+
+typedef struct {
+    TypeTermId lower, upper;
+    unsigned next_in, next_out;
+    Token *site;
+} Bound;
+
+struct TypeSolver {
+    TypeSlot nodes[SOLVER_TYPES];
+    Bound edges[SOLVER_EDGES];
+    bool seen[SOLVER_TYPES][SOLVER_TYPES];
+    unsigned node_count, edge_count, variables, work;
+};
+
+static TypeTermId shape(TypeSolver *s, TypeTermKind kind, Token *site) {
+    if (s->node_count == SOLVER_TYPES) error(site, "type solver term limit reached");
+    unsigned id = s->node_count++;
+    s->nodes[id].term.kind = kind;
+    if (kind == VARIABLE_SHAPE) s->nodes[id].term.ordinal = s->variables++;
+    return id;
+}
+
+void type_require_subtype(TypeSolver *s, TypeTermId lower, TypeTermId upper, Token *site) {
+    if (++s->work > SOLVER_WORK) error(site, "type solver work limit reached");
+    if (lower == upper || s->seen[lower][upper]) return;
+    if (s->edge_count == SOLVER_EDGES) error(site, "type solver constraint limit reached");
+    s->seen[lower][upper] = true;
+    TypeSlot *a = &s->nodes[lower], *b = &s->nodes[upper];
+    unsigned edge = s->edge_count++;
+    s->edges[edge] = (Bound){lower, upper, b->incoming, a->outgoing, site};
+    a->outgoing = b->incoming = edge;
+}
+
+void type_solve(TypeSolver *s) {
+    for (unsigned i = 1; i < s->edge_count; ++i) {
+        Bound bound = s->edges[i];
+        TypeSlot *a = &s->nodes[bound.lower], *b = &s->nodes[bound.upper];
+        if (a->term.kind == VARIABLE_SHAPE) {
+            for (unsigned edge = a->incoming; edge; edge = s->edges[edge].next_in)
+                type_require_subtype(s, s->edges[edge].lower, bound.upper, bound.site);
+        }
+        if (b->term.kind == VARIABLE_SHAPE) {
+            for (unsigned edge = b->outgoing; edge; edge = s->edges[edge].next_out)
+                type_require_subtype(s, bound.lower, s->edges[edge].upper, bound.site);
+        }
+        if (a->term.kind == VARIABLE_SHAPE || b->term.kind == VARIABLE_SHAPE) continue;
+        if (a->term.kind == FUNCTION_SHAPE && b->term.kind == FUNCTION_SHAPE && a->term.count == b->term.count) {
+            for (unsigned j = 0; j < a->term.count; ++j)
+                type_require_subtype(s, b->term.args[j], a->term.args[j], bound.site);
+            type_require_subtype(s, a->term.result, b->term.result, bound.site);
+        } else if (a->term.kind == FIELD_SHAPE && b->term.kind == FIELD_SHAPE &&
+                   is(a->term.field, b->term.field->text)) {
+            type_require_subtype(s, a->term.result, b->term.result, bound.site);
+        } else if (a->term.kind != BOOLEAN_SHAPE || b->term.kind != BOOLEAN_SHAPE) {
+            error(bound.site, "incompatible types in algebraic inference");
+        }
+    }
+}
+
+TypeSolver *type_solver(void) {
+    TypeSolver *s = allocate(sizeof(*s));
+    s->edge_count = 1;
+    shape(s, BOOLEAN_SHAPE, NULL);
+    return s;
+}
+
+TypeTermId type_variable(TypeSolver *s, Token *site) {
+    return shape(s, VARIABLE_SHAPE, site);
+}
+
+TypeTermId type_boolean(void) {
+    return 0;
+}
+
+TypeTermId type_function(TypeSolver *s, const TypeTermId *args, unsigned count, TypeTermId result, Token *site) {
+    if (count > TYPE_SOLVER_ARGUMENTS) error(site, "type solver argument limit reached");
+    TypeTermId id = shape(s, FUNCTION_SHAPE, site);
+    TypeTerm *t = &s->nodes[id].term;
+    t->count = count;
+    t->result = result;
+    for (unsigned j = 0; j < count; ++j) t->args[j] = args[j];
+    return id;
+}
+
+TypeTermId type_field(TypeSolver *s, Token *name, TypeTermId result) {
+    TypeTermId id = shape(s, FIELD_SHAPE, name);
+    TypeTerm *t = &s->nodes[id].term;
+    t->field = name;
+    t->result = result;
+    return id;
+}
+
+const TypeTerm *type_term(const TypeSolver *s, TypeTermId id) {
+    return &s->nodes[id].term;
+}
+
+unsigned type_edge_count(const TypeSolver *s) {
+    return s->edge_count - 1;
+}
+
+TypeEdge type_edge(const TypeSolver *s, unsigned index) {
+    const Bound *edge = &s->edges[index + 1];
+    return (TypeEdge){edge->lower, edge->upper};
+}

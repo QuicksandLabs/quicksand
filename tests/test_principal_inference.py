@@ -27,7 +27,7 @@ class PrincipalInference(CompilerCase):
 
     def test_incompatible_lower_and_upper_bounds_are_rejected(self):
         result = self.report("bad(flag, f, arg) { return (f if flag else false)(arg) }", "bad", 1)
-        self.assertIn(b"incompatible types in principal inference", result.stderr)
+        self.assertIn(b"incompatible types in algebraic inference", result.stderr)
         self.assertEqual(result.stdout, b"")
 
     def test_named_functions_instantiate_independently(self):
@@ -41,7 +41,7 @@ choose(flag, candidate) { return identity(candidate) if flag else identity(false
 
     def test_wrong_arity_and_recursive_calls_fail_closed(self):
         bad = self.report("id(x) { return x }\nrun(x) { return id(x, x) }", "run", 1)
-        self.assertIn(b"incompatible types in principal inference", bad.stderr)
+        self.assertIn(b"incompatible types in algebraic inference", bad.stderr)
         cycle = self.report("first(x) { return second(x) }\nsecond(x) { return first(x) }", "first", 1)
         self.assertIn(b"recursive principal inference", cycle.stderr)
 
