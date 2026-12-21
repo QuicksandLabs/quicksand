@@ -296,13 +296,51 @@ print(pick(flag, Reading(17), 8))
             after = self.command("run", "--no-cache", stdin=data)
             self.assertEqual((before.stdout, before.stderr), (after.stdout, after.stderr))
 
-    def test_mutable_bindings_stay_with_existing_checker(self):
+    def test_mutable_locals_keep_the_initializer_type_across_branches(self):
+        source = """
+change(flag, initial, replacement) {
+    mut value = initial
+    if flag { value = replacement }
+    return value
+}
+"""
+        out = self.report(source, "change").stdout
+        self.assertIn(b"change(flag: t0, initial: t1, replacement: t2) -> t1", out)
+        self.assertIn(b"store t2 into t1", out)
+        self.source(source + """
+flag = int.parse(read_line(stdin)) == 0
+print(change(flag, 5, 8), change(flag, false, true))
+""")
+        report = self.command("lower", "--inference").stdout
+        self.assertIn(b"change: algebraic result int", report)
+        self.assertIn(b"change: algebraic result bool", report)
+        self.command("build", "--legacy-inference")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache", "-j4")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        self.assertEqual(self.command("run", "--check-principal", "change", stdin=b"0\n").stdout, b"8 true\n")
+        self.assertEqual(self.command("run", stdin=b"1\n").stdout, b"5 false\n")
+
+    def test_writes_do_not_widen_or_replace_the_storage_type(self):
+        source = "change(a, b) { mut value = a; value = b; return value }"
+        self.source(source + "\nprint(change(7, false))")
+        old = self.command("check", "--legacy-inference", status=1)
+        new = self.command("check", status=1)
+        self.assertEqual(old.stderr, new.stderr)
+        check = self.command("check", "--check-principal", "change", status=1)
+        self.assertIn(b"incompatible store type in algebraic inference", check.stderr)
+
+        self.source(source + "\nprint(change((int64) 7, (int8) 3))")
+        self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"3\n")
+        self.assertIn(b"change: existing result int64", self.command("lower", "--inference").stdout)
+
+    def test_compound_writes_keep_existing_operation_checks(self):
         self.source("""
-change(x, y) { mut value = x; value = y; return value }
+change(x, y) { mut value = x; value |= y; return value }
 print(change(5, 8))
 """)
         self.assertIn(b"change: existing result int", self.command("lower", "--inference").stdout)
-        self.assertEqual(self.command("run").stdout, b"8\n")
+        self.assertEqual(self.command("run").stdout, b"13\n")
 
     def test_duplicate_or_immutable_reassignment_preserves_diagnostics(self):
         for statements in ("let x = true", "let y = x; let y = false",

@@ -1,4 +1,5 @@
 #include "type_solver.h"
+#include "check.h"
 #include <string.h>
 
 enum { SOLVER_TYPES = 256, SOLVER_EDGES = 4096, SOLVER_WORK = 1 << 20 };
@@ -18,6 +19,8 @@ typedef struct {
 struct TypeSolver {
     TypeSlot *nodes;
     Bound *edges;
+    TypeStore *stores, *last_store;
+    unsigned store_count;
     unsigned node_count, node_capacity, edge_count, edge_capacity, variables, work;
 };
 
@@ -55,6 +58,37 @@ void type_require_subtype(TypeSolver *s, TypeTermId lower, TypeTermId upper, Tok
     unsigned edge = s->edge_count++;
     s->edges[edge] = (Bound){lower, upper, b->incoming, a->outgoing, site};
     a->outgoing = b->incoming = edge;
+}
+
+void type_require_store(TypeSolver *s, TypeTermId value, TypeTermId storage, Token *site) {
+    if (++s->work > SOLVER_WORK) error(site, "type solver work limit reached");
+    if (s->store_count == SOLVER_EDGES) error(site, "type solver store limit reached");
+    ++s->store_count;
+    TypeStore *bound = allocate(sizeof(*bound));
+    *bound = (TypeStore){.edge = {value, storage}, .site = site};
+    if (s->last_store) s->last_store->next = bound;
+    else s->stores = bound;
+    s->last_store = bound;
+}
+
+const TypeStore *type_stores(const TypeSolver *s) {
+    return s->stores;
+}
+
+void type_check_stores(TypeSolver *s, bool concrete) {
+    for (const TypeStore *bound = s->stores; bound; bound = bound->next) {
+        Type value = type_single_atom(s, bound->edge.lower);
+        Type storage = type_single_atom(s, bound->edge.upper);
+        /*
+         * Storage was fixed by the initializer. Checking separately avoids
+         * making a later store another lower bound on the initializer's type.
+         */
+        if (!value || !storage) {
+            if (concrete) unsupported(bound->site, "unresolved mutable storage type in principal inference");
+        } else if (!implicit(value, storage)) {
+            error(bound->site, "incompatible store type in algebraic inference");
+        }
+    }
 }
 
 void type_solve(TypeSolver *s) {

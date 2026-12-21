@@ -21,6 +21,12 @@ typedef struct {
     TypeTermId lower, upper;
 } TypeEdge;
 
+typedef struct TypeStore {
+    TypeEdge edge;
+    Token *site;
+    struct TypeStore *next;
+} TypeStore;
+
 typedef struct TypeSolver TypeSolver;
 
 TypeSolver *type_solver(void);
@@ -33,6 +39,9 @@ TypeTermId type_field(TypeSolver *s, Token *name, TypeTermId result);
 TypeTermId type_record(TypeSolver *s, const TypeTermId *fields, unsigned count, Token *site);
 void type_require_subtype(TypeSolver *s, TypeTermId lower, TypeTermId upper, Token *site);
 void type_solve(TypeSolver *s);
+void type_require_store(TypeSolver *s, TypeTermId value, TypeTermId storage, Token *site);
+void type_check_stores(TypeSolver *s, bool concrete);
+const TypeStore *type_stores(const TypeSolver *s);
 bool type_result_seeded(const TypeSolver *s, TypeTermId result, const TypeTermId *inputs, unsigned count);
 Type type_single_atom(const TypeSolver *s, TypeTermId id);
 TypeAtomSet type_atom_set(Type atom);

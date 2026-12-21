@@ -10,6 +10,7 @@ typedef struct Binding {
     Token *name;
     unsigned type;
     const struct Binding *previous;
+    bool writable;
 } Binding;
 
 static const Binding *local_binding(const Binding *binding, Token *name) {
@@ -18,8 +19,8 @@ static const Binding *local_binding(const Binding *binding, Token *name) {
     return NULL;
 }
 
-static bool plain_let(Node *n) {
-    return n->kind == ASSIGN && n->mode == 1 && !n->name && !n->type && !n->bound &&
+static bool plain_binding(Node *n) {
+    return n->kind == ASSIGN && n->mode <= 2 && !n->name && !n->type && !n->bound &&
            !n->row_layout && n->a->kind == IDENT && !is(n->a->token, "_");
 }
 
@@ -199,56 +200,140 @@ static void print_shape(const Inference *s, unsigned id) {
     }
 }
 
-typedef struct {
-    TypeTermId result;
-    bool returned, complete;
-} PrincipalFlow;
+/*
+ * Both modes collect the same lexical storage and control-flow constraints.
+ * A symbolic driver records graph edges; the concrete driver discharges the
+ * edges for a native specialization without allocating a graph.
+ */
+static const unsigned flow_unknown = UINT32_MAX;
 
-static void add_result(Inference *s, PrincipalFlow *flow, TypeTermId t, Token *site) {
-    if (!flow->returned) {
-        flow->result = t;
-        flow->returned = true;
-    } else if (flow->result != t) {
-        TypeTermId join = type_variable(s->solver, site);
-        type_require_subtype(s->solver, flow->result, join, site);
-        type_require_subtype(s->solver, t, join, site);
-        flow->result = join;
-    }
+typedef struct {
+    unsigned (*expression)(void *, const Binding *, Node *, unsigned, bool);
+    bool (*test)(void *, unsigned, Token *);
+    bool (*store)(void *, unsigned, unsigned, Token *);
+    unsigned (*join)(void *, unsigned, unsigned, Token *);
+    bool (*step)(void *, Token *, unsigned);
+    void (*reject)(Token *, const char *);
+} FlowDriver;
+
+typedef struct {
+    unsigned result;
+    bool valid, returned, complete;
+} ResultFlow;
+
+static void merge_result(const FlowDriver *driver, void *driver_state, ResultFlow *flow,
+                         unsigned type, Token *site) {
+    if (flow->returned && flow->result != type)
+        flow->result = driver->join(driver_state, flow->result, type, site);
+    else
+        flow->result = type;
+    flow->returned = true;
 }
 
-static PrincipalFlow infer_flow(Inference *s, PrincipalScope scope, Node *body, unsigned depth) {
-    if (depth >= PRINCIPAL_DEPTH) error(scope.function->name, "principal inference nesting limit reached");
+static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Function *function,
+                               const Binding *bindings, Node *body, unsigned depth) {
     Binding locals[PRINCIPAL_LOCALS];
     unsigned count = 0;
-    PrincipalFlow flow = {0};
+    ResultFlow flow = {.valid = true};
     for (Node *n = body; n; n = n->next) {
-        if (flow.complete) unsupported(n->token, "statements after a return in principal inference");
-        if (plain_let(n)) {
+        if (!driver->step(driver_state, n->token, depth)) return (ResultFlow){0};
+        if (flow.complete) {
+            driver->reject(n->token, "statements after a return in principal inference");
+            return (ResultFlow){0};
+        }
+        if (plain_binding(n)) {
             Token *name = n->a->token;
-            if (count == PRINCIPAL_LOCALS || parameter_index(scope.function, name) >= 0 ||
-                local_binding(scope.locals, name))
-                unsupported(name, "this local binding in principal inference");
-            unsigned type = expression_type(s, &scope, n->b, depth + 1);
-            locals[count] = (Binding){name, type, scope.locals};
-            scope.locals = &locals[count++];
+            const Binding *prior = local_binding(bindings, name);
+            if (n->mode == 0) {
+                if (!prior || !prior->writable) {
+                    driver->reject(name, "assignment to this binding in principal inference");
+                    return (ResultFlow){0};
+                }
+                unsigned type = driver->expression(driver_state, bindings, n->b, depth, true);
+                if (type == flow_unknown || !driver->store(driver_state, type, prior->type, name))
+                    return (ResultFlow){0};
+                continue;
+            }
+            if (count == PRINCIPAL_LOCALS || parameter_index(function, name) >= 0 || prior) {
+                driver->reject(name, "this local binding in principal inference");
+                return (ResultFlow){0};
+            }
+            unsigned type = driver->expression(driver_state, bindings, n->b, depth, true);
+            if (type == flow_unknown) return (ResultFlow){0};
+            locals[count] = (Binding){.name = name, .type = type, .previous = bindings, .writable = n->mode == 2};
+            bindings = &locals[count++];
         } else if (n->kind == RETURN && n->a) {
-            add_result(s, &flow, expression_type(s, &scope, n->a, depth + 1), n->token);
+            unsigned type = driver->expression(driver_state, bindings, n->a, depth, false);
+            if (type == flow_unknown) return (ResultFlow){0};
+            merge_result(driver, driver_state, &flow, type, n->token);
             flow.complete = true;
         } else if (n->kind == IF && !n->mode && n->b->kind == BLOCK && !n->b->mode &&
                    (!n->c || (n->c->kind == BLOCK && !n->c->mode))) {
-            TypeTermId condition = expression_type(s, &scope, n->a, depth + 1);
-            type_require_subtype(s->solver, condition, type_boolean(), n->a->token);
-            PrincipalFlow yes = infer_flow(s, scope, n->b->a, depth + 1);
-            PrincipalFlow no = n->c ? infer_flow(s, scope, n->c->a, depth + 1) : (PrincipalFlow){0};
-            if (yes.returned) add_result(s, &flow, yes.result, n->b->token);
-            if (no.returned) add_result(s, &flow, no.result, n->c->token);
+            unsigned cond = driver->expression(driver_state, bindings, n->a, depth, false);
+            if (cond == flow_unknown || !driver->test(driver_state, cond, n->a->token))
+                return (ResultFlow){0};
+            ResultFlow yes = collect_flow(driver, driver_state, function, bindings, n->b->a, depth + 1);
+            if (!yes.valid) return (ResultFlow){0};
+            ResultFlow no = n->c ? collect_flow(driver, driver_state, function, bindings, n->c->a, depth + 1) :
+                                   (ResultFlow){.valid = true};
+            if (!no.valid) return (ResultFlow){0};
+            if (yes.returned) merge_result(driver, driver_state, &flow, yes.result, n->b->token);
+            if (no.returned) merge_result(driver, driver_state, &flow, no.result, n->c->token);
             flow.complete = yes.complete && no.complete;
         } else {
-            unsupported(n->token, "this body in principal inference");
+            driver->reject(n->token, "this body in principal inference");
+            return (ResultFlow){0};
         }
     }
     return flow;
 }
+
+typedef struct {
+    Inference *inference;
+    PrincipalScope scope;
+} SymbolicDriver;
+
+static unsigned symbolic_expression(void *state, const Binding *locals, Node *n, unsigned depth, bool binding) {
+    SymbolicDriver *s = state;
+    PrincipalScope scope = s->scope;
+    scope.locals = locals;
+    (void)binding;
+    return expression_type(s->inference, &scope, n, depth + 1);
+}
+
+static bool symbolic_store(void *state, unsigned src, unsigned storage, Token *site) {
+    SymbolicDriver *s = state;
+    type_require_store(s->inference->solver, src, storage, site);
+    return true;
+}
+
+static bool symbolic_test(void *state, unsigned condition, Token *site) {
+    SymbolicDriver *s = state;
+    type_require_subtype(s->inference->solver, condition, type_boolean(), site);
+    return true;
+}
+
+static unsigned symbolic_join(void *state, unsigned left, unsigned right, Token *site) {
+    SymbolicDriver *s = state;
+    unsigned join = type_variable(s->inference->solver, site);
+    type_require_subtype(s->inference->solver, left, join, site);
+    type_require_subtype(s->inference->solver, right, join, site);
+    return join;
+}
+
+static bool symbolic_step(void *state, Token *site, unsigned depth) {
+    (void)state;
+    if (depth >= PRINCIPAL_DEPTH) error(site, "principal inference nesting limit reached");
+    return true;
+}
+
+static void symbolic_reject(Token *site, const char *what) {
+    unsupported(site, what);
+}
+
+static const FlowDriver symbolic_driver = {
+    symbolic_expression, symbolic_test, symbolic_store, symbolic_join, symbolic_step, symbolic_reject
+};
 
 static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *parent, unsigned depth) {
     if (depth == PRINCIPAL_DEPTH) error(f->name, "principal inference nesting limit reached");
@@ -265,8 +350,9 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
             unsupported(a->name, "this parameter in principal inference");
         scope.parameters[j] = type_variable(s->solver, a->name);
     }
-    PrincipalFlow flow = infer_flow(s, scope, body, depth);
-    if (!flow.complete) unsupported(f->name, "a missing return path in principal inference");
+    SymbolicDriver driver = {s, scope};
+    ResultFlow flow = collect_flow(&symbolic_driver, &driver, f, NULL, body, depth);
+    if (!flow.valid || !flow.complete) unsupported(f->name, "a missing return path in principal inference");
     if (cycle) {
         type_require_subtype(s->solver, flow.result, type_term(s->solver, cycle)->result, f->name);
         return cycle;
@@ -315,6 +401,7 @@ static Type call_shape(Program *p, Function *f, const Type *args, TypeSolver *so
         type_require_subtype(s.solver, actual, scheme.args[j], site);
     }
     solve_inference(&s, &scheme, f->name);
+    type_check_stores(s.solver, true);
     return type_single_atom(s.solver, scheme.result);
 }
 
@@ -401,55 +488,66 @@ static Type exact_expression(Program *p, const ExactScope *scope, Node *n, Exact
 }
 
 typedef struct {
-    TypeAtomSet results;
-    bool valid, complete;
-} ExactFlow;
+    Program *program;
+    ExactScope scope;
+    ExactBudget *budget;
+} ConcreteDriver;
 
-static ExactFlow exact_flow(Program *p, ExactScope frame, Node *body, ExactBudget *budget) {
-    ExactScope *scope = &frame;
-    if (body && body->kind == RETURN && !body->next && body->a) {
-        TypeAtomSet result = exact_alternatives(p, scope, body->a, budget);
-        return (ExactFlow){result, result != 0, true};
+static unsigned concrete_expression(void *state, const Binding *locals, Node *n, unsigned depth, bool binding) {
+    ConcreteDriver *s = state;
+    ExactScope scope = s->scope;
+    scope.locals = locals;
+    (void)depth;
+    if (!binding) {
+        TypeAtomSet t = exact_alternatives(s->program, &scope, n, s->budget);
+        return t ? t : flow_unknown;
     }
-    Binding locals[PRINCIPAL_LOCALS];
-    unsigned count = 0;
-    ExactFlow flow = {.valid = true};
-    for (Node *n = body; n; n = n->next) {
-        if (!budget->remaining || flow.complete) return (ExactFlow){0};
-        --budget->remaining;
-        if (plain_let(n)) {
-            Token *name = n->a->token;
-            if (count == PRINCIPAL_LOCALS || parameter_index(scope->function, name) >= 0 ||
-                local_binding(scope->locals, name)) return (ExactFlow){0};
-            Type type = exact_expression(p, scope, n->b, budget);
-            if (!type_atom_set(type)) return (ExactFlow){0};
-            locals[count] = (Binding){name, type, scope->locals};
-            scope->locals = &locals[count++];
-        } else if (n->kind == RETURN && n->a) {
-            TypeAtomSet result = exact_alternatives(p, scope, n->a, budget);
-            if (!result) return (ExactFlow){0};
-            flow.results |= result;
-            flow.complete = true;
-        } else if (n->kind == IF && !n->mode && n->b->kind == BLOCK && !n->b->mode &&
-                   (!n->c || (n->c->kind == BLOCK && !n->c->mode))) {
-            if (type_atom_singleton(exact_alternatives(p, scope, n->a, budget)) != BOOL)
-                return (ExactFlow){0};
-            ExactFlow yes = exact_flow(p, frame, n->b->a, budget);
-            if (!yes.valid) return (ExactFlow){0};
-            ExactFlow no = n->c ? exact_flow(p, frame, n->c->a, budget) : (ExactFlow){.valid = true};
-            if (!no.valid) return (ExactFlow){0};
-            flow.results |= yes.results | no.results;
-            flow.complete = yes.complete && no.complete;
-        } else {
-            return (ExactFlow){0};
-        }
-    }
-    return flow;
+    Type t = exact_expression(s->program, &scope, n, s->budget);
+    return type_atom_set(t) ? t : flow_unknown;
 }
 
+static bool concrete_test(void *state, unsigned condition, Token *site) {
+    (void)state;
+    (void)site;
+    return type_atom_singleton(condition) == BOOL;
+}
+
+static bool concrete_store(void *state, unsigned src, unsigned storage, Token *site) {
+    (void)state;
+    (void)site;
+    return src == storage;
+}
+
+static unsigned concrete_join(void *state, unsigned left, unsigned right, Token *site) {
+    (void)state;
+    (void)site;
+    return left | right;
+}
+
+static bool concrete_step(void *state, Token *site, unsigned depth) {
+    ConcreteDriver *s = state;
+    (void)site;
+    (void)depth;
+    if (!s->budget->remaining) return false;
+    --s->budget->remaining;
+    return true;
+}
+
+static void concrete_reject(Token *site, const char *what) {
+    (void)site;
+    (void)what;
+}
+
+static const FlowDriver concrete_driver = {
+    concrete_expression, concrete_test, concrete_store, concrete_join, concrete_step, concrete_reject
+};
+
 static TypeAtomSet exact_statements(Program *p, ExactScope frame, Node *body, ExactBudget *budget) {
-    ExactFlow flow = exact_flow(p, frame, body, budget);
-    return flow.valid && flow.complete ? flow.results : 0;
+    if (body && body->kind == RETURN && !body->next && body->a)
+        return exact_alternatives(p, &frame, body->a, budget);
+    ConcreteDriver driver = {p, frame, budget};
+    ResultFlow flow = collect_flow(&concrete_driver, &driver, frame.function, frame.locals, body, 0);
+    return flow.valid && flow.complete ? flow.result : 0;
 }
 
 static TypeAtomSet exact_alternatives(Program *p, const ExactScope *scope, Node *n, ExactBudget *budget) {
@@ -504,6 +602,7 @@ void principal_type(Program *p, const char *name) {
     Inference *s = &inference;
     const TypeTerm *type = type_term(s->solver, infer_function(s, f, NULL, 0));
     solve_inference(s, type, f->name);
+    type_check_stores(s->solver, false);
     printf("%s(", f->name->text);
     for (int j = 0; j < f->count; ++j) {
         printf("%s%s: ", j ? ", " : "", f->params[j].name->text);
@@ -521,6 +620,13 @@ void principal_type(Program *p, const char *name) {
         print_shape(s, edge.lower);
         printf(" <: ");
         print_shape(s, edge.upper);
+        printf("\n");
+    }
+    for (const TypeStore *store = type_stores(s->solver); store; store = store->next) {
+        printf("  store ");
+        print_shape(s, store->edge.lower);
+        printf(" into ");
+        print_shape(s, store->edge.upper);
         printf("\n");
     }
 }
