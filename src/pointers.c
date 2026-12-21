@@ -17,7 +17,7 @@ static bool plain_group(Record *r) {
            !vector_type(r->type);
 }
 
-static bool plain_target(Type type) {
+bool plain_target(Type type) {
     if (integer(type) || floating(type) || unqualified(type) == BOOL) return true;
     Record *r = record(type);
     if (!plain_group(r) || !r->count) return false;

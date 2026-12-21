@@ -896,7 +896,7 @@ static Node *lambda(Parser *p) {
     if (owner && !owner->addresses) {
         Token *first = owner->start ? owner->start : p->module->tokens.data;
         for (Token *t = f->body->token; t < f->end && !owner->addresses; ++t) {
-            if (!assigned_name(t)) continue;
+            if (!assigned_name(t) && !field_assigned_name(t)) continue;
             for (Token *at = first; at < open && !owner->addresses; ++at)
                 if (at->kind == NAME && is(at, t->text)) owner->addresses = true;
         }
