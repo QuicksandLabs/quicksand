@@ -48,6 +48,7 @@ typedef struct Variable {
     struct Variable *next, *owner;
     struct ListPlace *path;
     Function *bound;
+    struct StoredGenerator *generator;
 } Variable;
 
 typedef enum { LIST_ITERATE, LIST_ASSIGN, LIST_RESIZE } ListUse;
@@ -443,6 +444,9 @@ ListPlace list_place(Check *s, Node *receiver, ListUse use);
 Ref iteration_item(Check *s, Token *t, Variable *v);
 void mutate_list(Check *s, Token *t, ListPlace *place, Opcode kind, int a, int b, unsigned flags, unsigned outcomes);
 Ref method(Check *s, Node *n, Type expected);
+void bind_range_generator(Check *s, Node *assignment);
+Ref next_range_generator(Check *s, Node *n, Variable *variable);
+bool iterate_stored_generator(Check *s, Node *loop);
 Ref index_value(Check *s, Node *n, bool *relative);
 Ref loop_limit(Check *s, Node *bound, bool *bounded);
 void charge_iteration(Check *s, Node *bound, Ref remaining, bool count_work);

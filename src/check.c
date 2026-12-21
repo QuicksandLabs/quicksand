@@ -141,6 +141,7 @@ Variable *lookup(Check *s, Token *name, bool required) {
     for (Variable *v = s->vars; v; v = v->next) {
         if (is(name, v->name->text)) {
             if (required) {
+                if (v->generator) error(name, "a stored generator cannot escape its binding; use .next()");
                 if (v->atomic) error(name, "use an atomic operation on '%s'", name->text);
                 if (v->fuel) error(name, "a work allowance can only be used with apply (budget = ...)");
                 v->used = true;
@@ -203,6 +204,7 @@ Variable *declare(Check *s, Token *name, Ref v, bool immutable) {
 }
 
 void writable(Check *s, Variable *v, Token *t, bool resize) {
+    if (v->generator) error(t, "a stored generator cannot be replaced");
     if (v->capture) unsupported(t, "assigning to a captured variable inside a lambda");
     if (v->captured) unsupported(t, format("changing '%s' after a lambda captured it", v->name->text));
     if (v->payload) emit(s, t, READ_BINDING, 0, v->payload, 0, PAYLOAD_USE);

@@ -402,6 +402,10 @@ static void assignment(Check *s, Node *n) {
     if (!var) {
         if (!n->mode && s->instance->function->explicit_locals)
             error(name, "implicit declaration of '%s', use let or mut throughout this function", name->text);
+        if (!update && n->b->kind == GENERATOR) {
+            bind_range_generator(s, n);
+            return;
+        }
         if (!n->name && !n->row_layout && s->program->has_views && bind_view(s, n, declared)) return;
         if (n->b->kind == CALL && n->b->a->kind == IDENT && bind_pool(s, n, declared)) return;
         if (!declared) declared = collection_hint(s, n);
@@ -705,7 +709,7 @@ static bool lower_statement(Check *s, Node *n) {
     }
     case FOR: case WHILE: return loop(s, n);
     case EACH:
-        each(s, n, UNKNOWN);
+        if (!iterate_stored_generator(s, n)) each(s, n, UNKNOWN);
         return false;
     case BREAK: case CONTINUE:
         if (!s->loop) error(t, "'%s' outside a loop", t->text);

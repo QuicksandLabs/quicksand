@@ -787,6 +787,52 @@ match sum(y for y in (read(x) for x in 1..3) if y > 9) {
             with self.subTest(source=source):
                 self.reject(source, message)
 
+    def test_generator_loop_invariants_check_consumer_iterations(self):
+        source = """
+probe(int n) { print("probe", n); return n }
+scan(int limit, int mode) {
+    mut count = 0
+    for v in (x for x in (probe(n) for n in 1..4) if x > 1)
+        bound(3) invariant count <= limit
+    {
+        print("body", v)
+        count++
+        if mode == 1 { continue }
+        if mode == 2 { break }
+    }
+    print(count)
+}
+scan(3, 1)
+match scan(0, 0) { panic(e) => print(e) }
+match scan(0, 1) { panic(e) => print(e) }
+match scan(0, 2) { panic(e) => print(e) }
+"""
+        expected = ("probe 1\nprobe 2\nbody 2\nprobe 3\nbody 3\nprobe 4\nbody 4\n3\n"
+                    + "probe 1\nprobe 2\nbody 2\nInvariantFailed\n" * 3)
+        self.output(source, expected)
+        self.command("fmt")
+        self.command("fmt", "--check")
+        self.assertEqual(self.command("run").stdout, expected.encode())
+        self.command("build", "--no-cache", "-j1")
+        cold = (self.work / "main").read_bytes()
+        self.command("build", "-j4")
+        self.assertEqual((self.work / "main").read_bytes(), cold)
+
+    def test_generator_loop_invariant_precedes_first_pull(self):
+        self.output("""
+probe(int n) { print("unexpected pull"); return n }
+scan(int min) {
+    for v in (probe(n) for n in 1..3 if n > 6) invariant min > 0 {
+        print(v)
+    }
+    print("done")
+}
+match scan(0) { panic(e) => print(e) }
+scan(1)
+""", "InvariantFailed\ndone\n")
+        self.fails("for v in (n for n in 1..0) invariant false { print(v) }", "InvariantFailed")
+        self.reject("for v in (n for n in 1..2) invariant v > 0 { print(v) }", "undefined name 'v'")
+
     def test_generator_tuple_bindings_are_lazy_and_independent(self):
         source = """
 part(int n) { print("part", n); return n }
@@ -902,7 +948,7 @@ match collect() { ok(xs) => print(xs) err(e) => print(e) }
 
     def test_unsupported_generator_uses_are_diagnosed(self):
         for source, message in [
-            ("g = (x for x in 1..3)\nprint(g)", "a generator outside immediate consumption by sum, list or for"),
+            ("print((x for x in 1..3))", "a generator outside immediate consumption by sum, list or for"),
             ("print(sum((x for x in 1..3), split(2)))", "does not accept reduction options"),
             ("print(sum(x for x in 1..3 if x))", "condition requires bool"),
             ("print(sum(missing for x in 1..3))", "undefined name 'missing'"),
