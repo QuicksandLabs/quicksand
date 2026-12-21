@@ -729,6 +729,34 @@ bool recover(flag) { return match maybe(flag) { ok(value) => value, none => fals
         self.source(source + "print(recover(false))")
         self.assertEqual(self.command("run", "--check-principal", "recover").stdout, b"false\n")
 
+    def test_explicit_generic_binders_are_fresh_at_each_call(self):
+        source = """
+generic T
+T choose(T left, T right) { return left }
+both(flag, n) { return choose(n, 2) if choose(flag, false) else choose(3, 4) }
+"""
+        report = self.report(source, "choose").stdout
+        self.assertIn(b"choose(left: t0, right: t0) -> t0", report)
+        out = self.report(source, "both").stdout
+        self.assertIn(b"t0 <: bool", out)
+        self.source(source + "print(both(true, 9), both(false, 9))")
+        self.assertEqual(self.command("run", "--check-principal", "both").stdout, b"9 3\n")
+
+    def test_declared_generic_result_cannot_widen_a_rigid_parameter(self):
+        source = "generic T\nT wrong(T value) { return true }\nprint(wrong(3))"
+        self.source(source)
+        error = self.command("check", "--check-principal", "wrong", status=1).stderr
+        self.assertIn(b"incompatible types", error)
+
+    def test_nominal_generic_values_keep_the_same_layout(self):
+        self.source("""
+class Item { int id }
+generic T
+T keep(T x) { return x }
+print(keep(Item(9)).id)
+""")
+        self.assertEqual(self.command("run", "--check-principal", "keep").stdout, b"9\n")
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("cast_it(x) { return (int) x }", "cast_it", 1)
         self.assertIn(b"this expression in principal inference", failure.stderr)

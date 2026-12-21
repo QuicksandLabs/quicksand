@@ -369,6 +369,10 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
         } else if (a->term.kind == FIELD_SHAPE && b->term.kind == FIELD_SHAPE &&
                    is(a->term.field, b->term.field->text)) {
             type_require_subtype(s, a->term.result, b->term.result, bound.site);
+        } else if (a->term.kind == RECORD_SHAPE && b->term.kind == RECORD_SHAPE &&
+                   a->term.atom && a->term.atom == b->term.atom) {
+            // A rigid generic binding can require an already known nominal layout.
+            continue;
         } else if (a->term.kind == ATOM_SHAPE && b->term.kind == INDEX_SHAPE) {
             if (!type_plain_list(a->term.atom))
                 unsupported(bound.site, "this indexed storage in principal inference");
