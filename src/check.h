@@ -275,6 +275,7 @@ void check_mutation(Check *s, Token *site, Variable *root, Node *target);
 void check_tuple_mutation(Check *s, Node *pattern, Variable **roots);
 void check_invariant(Check *s, Node *clause, Token *site, bool constant);
 Ref invoke_values(Check *s, Node *n, Function *f, Ref receiver, const Ref *values);
+Type declared_operator_result(Module *module, Token *site, Operator op, Type left, Type right);
 Ref user_operation(Check *s, Token *t, unsigned code, Ref a, Ref b);
 Type operation_hint(Check *s, unsigned code, Type peer, bool left);
 Ref named_operation(Check *s, Node *n, Ref receiver, Function *f);

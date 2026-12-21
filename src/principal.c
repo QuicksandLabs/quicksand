@@ -120,10 +120,9 @@ static TypeTermId named_type(Inference *s, const PrincipalScope *scope, Function
 
 static TypeTermId symbolic_operation(Inference *s, const PrincipalScope *scope, Operator op,
                                      TypeTermId left, TypeTermId right, bool binary, Token *site) {
-    if (op <= RIGHT || op == NEG)
-        // Range checks and failure handling depend on lowering and proof facts.
-        type_effect_add(s->solver, scope->effects, 0, true);
-    return type_operator(s->solver, op, left, right, binary, site);
+    // Bounds, overload bodies, and failure handling depend on checked lowering.
+    type_effect_add(s->solver, scope->effects, 0, true);
+    return type_operator(s->solver, op, left, right, binary, scope->function->module, site);
 }
 
 static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
@@ -598,7 +597,7 @@ static TypeTermId concrete_shape(Inference *s, Type type, Module *scope, Token *
         TypeTermId value = concrete_shape(s, field->type, scope, site, depth + 1);
         fields[count++] = type_field(s->solver, field->name, value);
     }
-    return type_record(s->solver, fields, count, site);
+    return type_record(s->solver, fields, count, type, site);
 }
 
 static void solve_inference(Inference *s, const TypeTerm *type, Token *site) {

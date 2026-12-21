@@ -1,7 +1,7 @@
 #include "check.h"
 
 typedef struct {
-    Check *check;
+    Module *module;
     Token *site;
     Ref *args;
     int count;
@@ -38,7 +38,7 @@ static void consider(Candidates *set, Function *entry) {
     if (!entry || !operator_function(entry) || entry->member->code != set->code) return;
     for (Function *f = entry; f; f = f->member->overload) {
         if (f == set->best || !fits_operands(f, set->args, set->count)) continue;
-        if (f->module != set->check->module && private_name(f->name)) {
+        if (f->module != set->module && private_name(f->name)) {
             set->hidden = true;
             continue;
         }
@@ -80,11 +80,11 @@ static void candidates(Candidates *set, Token *name) {
     }
 }
 
-static Function *select_operation(Check *s, Token *site, unsigned code, Ref *args, int count) {
+static Function *select_operation(Module *module, Token *site, unsigned code, Ref *args, int count) {
     const char *text = operator_name(code);
     if (!text) return NULL;
     Token name = {.text = (char *)text, .length = (uint32_t)strlen(text), .kind = NAME};
-    Candidates set = {.check = s, .site = site, .code = code, .args = args, .count = count};
+    Candidates set = {.module = module, .site = site, .code = code, .args = args, .count = count};
     candidates(&set, &name);
     if (set.tied) {
         set.verify = true;
@@ -98,7 +98,7 @@ static Type argument_hint(Check *s, unsigned code, Ref *args, int count, int ind
     const char *text = operator_name(code);
     if (!text) return UNKNOWN;
     Token name = {.text = (char *)text, .length = (uint32_t)strlen(text), .kind = NAME};
-    Candidates set = {.check = s, .code = code, .args = args, .count = count, .hint = index + 1};
+    Candidates set = {.module = s->module, .code = code, .args = args, .count = count, .hint = index + 1};
     candidates(&set, &name);
     if (set.tied) return UNKNOWN;
     Type hint = set.suggested;
@@ -150,11 +150,11 @@ Ref named_operation(Check *s, Node *n, Ref receiver, Function *f) {
         args[count++] = v;
     }
     if (receiver.type) {
-        Function *method = select_operation(s, n->token, f->member->code, args, count);
+        Function *method = select_operation(s->module, n->token, f->member->code, args, count);
         if (!method) error(n->token, "no matching overload for '%s'", f->name->text);
         return apply_operation(s, n->token, method, args);
     }
-    Candidates set = {.check = s, .site = n->token, .code = f->member->code, .args = args, .count = count};
+    Candidates set = {.module = s->module, .site = n->token, .code = f->member->code, .args = args, .count = count};
     consider(&set, f);
     if (set.tied) {
         set.verify = true;
@@ -164,23 +164,47 @@ Ref named_operation(Check *s, Node *n, Ref receiver, Function *f) {
     return apply_operation(s, n->token, set.best, args);
 }
 
-Ref user_operation(Check *s, Token *t, unsigned code, Ref a, Ref b) {
-    Ref args[2] = {a, b};
+static Function *choose_user_operation(Module *module, Token *t, unsigned code, Ref a, Ref b,
+                                       Ref *args, bool *negate) {
+    args[0] = a;
+    args[1] = b;
     int count = b.type ? 2 : 1;
     if (code == CONTAINS) {
         args[0] = b;
         args[1] = a;
     }
-    Function *f = select_operation(s, t, code, args, count);
-    bool negate = code == CONTAINS && is(t, "not");
+    Function *f = select_operation(module, t, code, args, count);
+    *negate = code == CONTAINS && is(t, "not");
     if (!f && (code == NE || code == GT || code == LE || code == GE)) {
         if (code == GT || code == LE) {
             args[0] = b;
             args[1] = a;
         }
-        negate = code != GT;
-        f = select_operation(s, t, code == NE ? EQ : LT, args, count);
+        *negate = code != GT;
+        f = select_operation(module, t, code == NE ? EQ : LT, args, count);
     }
+    return f;
+}
+
+Type declared_operator_result(Module *module, Token *site, Operator op, Type left, Type right) {
+    bool negate;
+    Ref args[2];
+    Function *f = choose_user_operation(module, site, op, reference(0, left), reference(0, right), args, &negate);
+    if (!f || f->scheme || f->result_names || f->targets || f->implicit || f->owner) return UNKNOWN;
+    Type result = f->result;
+    if (!(integer(result) || floating(result) || string(result) || unqualified(result) == BOOL))
+        return UNKNOWN;
+    if (op >= EQ && op <= GE) {
+        if (unqualified(result) != BOOL) return UNKNOWN;
+        result |= (left | right) & TAINT;
+    }
+    return result;
+}
+
+Ref user_operation(Check *s, Token *t, unsigned code, Ref a, Ref b) {
+    Ref args[2];
+    bool negate;
+    Function *f = choose_user_operation(s->module, t, code, a, b, args, &negate);
     if (!f) {
         if (code == EQ || code == NE || code >= UPDATE_BASE) return (Ref){0};
         if (code == LT && (is(t, "sort") || is(t, "sorted")))
@@ -333,7 +357,7 @@ static int indices(Check *s, Node *n, Ref base, Ref *args, bool write, bool upda
 }
 
 static Ref get_item(Check *s, Node *n, Ref *args, int count) {
-    Function *f = select_operation(s, n->token, ITEM_GET, args, count);
+    Function *f = select_operation(s->module, n->token, ITEM_GET, args, count);
     if (!f) error(n->token, "no matching get operator [] on %s", type_string(args[0].type));
     return apply_operation(s, n->token, f, args);
 }
@@ -356,7 +380,7 @@ void write_indices(Check *s, Node *n, Variable *root, Ref base) {
         Type hint = literal(n->b) ? argument_hint(s, ITEM_SET, args, count + 1, count) : UNKNOWN;
         args[count] = value(s, n->b, hint);
     }
-    Function *f = select_operation(s, place->token, ITEM_SET, args, count + 1);
+    Function *f = select_operation(s->module, place->token, ITEM_SET, args, count + 1);
     if (!f) error(place->token, "no matching set operator [] on %s", type_string(base.type));
     Ref result = apply_operation(s, place->token, f, args);
     commit_receiver(s, place->token, root, base, result);

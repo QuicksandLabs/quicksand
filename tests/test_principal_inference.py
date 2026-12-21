@@ -682,6 +682,25 @@ replace(xs, i, value) {
         bad = self.report("bad(xs, i, v) { let saved = xs; saved[i] = v; return saved[i] }", "bad", 1)
         self.assertIn(b"indexed assignment target", bad.stderr)
 
+    def test_declared_overload_results_use_the_ordinary_candidate_order(self):
+        source = """
+class Measure {
+    int value
+    int panic operator +(int k) { return value + k }
+    double operator +(double k) { return value + k }
+}
+total(item, extra) { return item + extra }
+"""
+        self.source(source + "print(total(Measure(4), 3), total(Measure(4), 1.5))")
+        self.assertEqual(self.command("run", "--check-principal", "total").stdout, b"7 5.5\n")
+        self.source(source + "print(total(Measure(4), true))")
+        error = self.command("check", "--check-principal", "total", status=1).stderr
+        self.assertIn(b"unresolved operator", error)
+
+    def test_operator_result_inference_keeps_string_concatenation(self):
+        self.source('merge(a, b) { return a + b }\nprint(merge("quick", "sand"))')
+        self.assertEqual(self.command("run", "--check-principal", "merge").stdout, b"quicksand\n")
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("cast_it(x) { return (int) x }", "cast_it", 1)
         self.assertIn(b"this expression in principal inference", failure.stderr)

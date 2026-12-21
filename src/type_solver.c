@@ -243,11 +243,11 @@ static void solve_effect_rows(TypeSolver *s) {
 }
 
 TypeTermId type_operator(TypeSolver *s, Operator op, TypeTermId left, TypeTermId right,
-                         bool binary, Token *site) {
+                         bool binary, Module *module, Token *site) {
     if (s->operation_count == SOLVER_EDGES) error(site, "type solver operation limit reached");
     ++s->operation_count;
     TypeOperation *operation = allocate(sizeof(*operation));
-    *operation = (TypeOperation){.left = left, .right = right, .op = op, .site = site,
+    *operation = (TypeOperation){.left = left, .right = right, .op = op, .site = site, .module = module,
                                  .binary = binary, .result = type_variable(s, site)};
     if (s->last_operation) s->last_operation->next = operation;
     else s->operations = operation;
@@ -277,7 +277,20 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
     if (!left || (op->binary && !right)) return UNKNOWN;
     bool left_scalar = integer(left) || floating(left) || unqualified(left) == BOOL;
     bool right_scalar = integer(right) || floating(right) || unqualified(right) == BOOL;
-    if (!left_scalar || (op->binary && !right_scalar)) return UNKNOWN;
+    if (!left_scalar || (op->binary && !right_scalar)) {
+        if (op->binary && op->op == ADD && string(left) && string(right))
+            return type_concrete_join(left, right, op->site);
+        if (!record(left) && !record(right)) return UNKNOWN;
+        Check lookup = {.module = op->module};
+        if (op->binary && type_term(s, op->left)->kind == LITERAL_SHAPE) {
+            Type hint = operation_hint(&lookup, op->op, right, true);
+            if (hint) left = parse_literal(type_term(s, op->left)->literal, UNKNOWN, hint).type;
+        } else if (op->binary && type_term(s, op->right)->kind == LITERAL_SHAPE) {
+            Type hint = operation_hint(&lookup, op->op, left, false);
+            if (hint) right = parse_literal(type_term(s, op->right)->literal, UNKNOWN, hint).type;
+        }
+        return declared_operator_result(op->module, op->site, op->op, left, op->binary ? right : UNKNOWN);
+    }
     if (op->binary) {
         const TypeTerm *a = type_term(s, op->left), *b = type_term(s, op->right);
         if (a->kind == LITERAL_SHAPE && b->kind != LITERAL_SHAPE)
@@ -473,10 +486,11 @@ void type_check_indexes(TypeSolver *s, bool concrete) {
     }
 }
 
-TypeTermId type_record(TypeSolver *s, const TypeTermId *fields, unsigned count, Token *site) {
+TypeTermId type_record(TypeSolver *s, const TypeTermId *fields, unsigned count, Type nominal, Token *site) {
     if (count > MAX_ARGS) error(site, "type solver field limit reached");
     TypeTermId id = shape(s, RECORD_SHAPE, site);
     TypeTerm *term = &s->nodes[id].term;
+    term->atom = nominal;
     shape_arguments(term, fields, count);
     return id;
 }
@@ -493,13 +507,15 @@ Type type_atom_singleton(TypeAtomSet atoms) {
 
 Type type_single_atom(const TypeSolver *s, TypeTermId id) {
     const TypeSlot *slot = &s->nodes[id];
-    if (slot->term.kind == ATOM_SHAPE || slot->term.kind == LITERAL_SHAPE) return slot->term.atom;
+    if (slot->term.kind == ATOM_SHAPE || slot->term.kind == LITERAL_SHAPE || slot->term.kind == RECORD_SHAPE)
+        return slot->term.atom;
     if (slot->term.kind != VARIABLE_SHAPE) return UNKNOWN;
     Type result = UNKNOWN;
     for (unsigned edge = slot->incoming; edge; edge = s->edges[edge].next_in) {
         const TypeTerm *lower = type_term(s, s->edges[edge].lower);
         if (lower->kind == VARIABLE_SHAPE) continue;
-        if ((lower->kind != ATOM_SHAPE && lower->kind != LITERAL_SHAPE) || (result && result != lower->atom))
+        if ((lower->kind != ATOM_SHAPE && lower->kind != LITERAL_SHAPE && lower->kind != RECORD_SHAPE) ||
+            !lower->atom || (result && result != lower->atom))
             return UNKNOWN;
         result = lower->atom;
     }
