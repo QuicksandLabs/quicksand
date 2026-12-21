@@ -11,6 +11,28 @@ typedef struct {
     uint64_t value;
 } StaticValue;
 
+static bool known_text(StaticValue a, StaticValue b, Type type) {
+    return (byte_string(type) && a.kind == TEXT_VALUE && b.kind == TEXT_VALUE) ||
+           (wide_string(type) && a.kind == WIDE_VALUE && b.kind == WIDE_VALUE);
+}
+
+static bool compare_text(StaticValue a, StaticValue b, Type type, size_t *budget, int *order) {
+    size_t common = a.value < b.value ? a.value : b.value;
+    size_t width = text_width(type);
+    if (common > *budget / width) return false;
+    *budget -= common * width;
+    *order = (a.value > b.value) - (a.value < b.value);
+    for (size_t i = 0; i < common; ++i) {
+        unsigned x = width == 1 ? a.text[i] : read_unit16(a.text + i * width);
+        unsigned y = width == 1 ? b.text[i] : read_unit16(b.text + i * width);
+        if (x != y) {
+            *order = x < y ? -1 : 1;
+            break;
+        }
+    }
+    return true;
+}
+
 static bool evaluate(Instruction *op, StaticValue *slots, size_t *budget) {
     StaticValue a = slots[op->a], b = slots[op->b];
     Type type = instruction_type(op->imm);
@@ -35,11 +57,30 @@ static bool evaluate(Instruction *op, StaticValue *slots, size_t *budget) {
         if (a.kind != NUMBER_VALUE || convert_bits(type, (Type)(op->imm >> 8), a.value, &bits) != VALID)
             return false;
         break;
-    case COMPARE:
-        if (a.kind != NUMBER_VALUE || b.kind != NUMBER_VALUE || operation < EQ || operation > GE)
-            return false;
-        bits = relation(operation, compare_numbers(type, a.value, b.value));
+    case COMPARE: {
+        if (operation < EQ || operation > GE) return false;
+        int order;
+        if (known_text(a, b, type)) {
+            if (!compare_text(a, b, type, budget, &order)) return false;
+        } else {
+            if (a.kind != NUMBER_VALUE || b.kind != NUMBER_VALUE) return false;
+            order = compare_numbers(type, a.value, b.value);
+        }
+        bits = relation(operation, order);
         break;
+    }
+    case STRING_OP: {
+        Type text_type = op->imm >> 8;
+        if ((type != STARTS && type != ENDS) || !known_text(a, b, text_type)) return false;
+        bits = false;
+        if (b.value > a.value) break;
+        if (type == ENDS && b.value) a.text += (a.value - b.value) * text_width(text_type);
+        a.value = b.value;
+        int order;
+        if (!compare_text(a, b, text_type, budget, &order)) return false;
+        bits = order == 0;
+        break;
+    }
     default: return false;
     }
     slots[op->dst] = (StaticValue){NUMBER_VALUE, NULL, bits};
@@ -121,7 +162,7 @@ bool static_output(Program *p, Output **head, unsigned *status) {
         case TEXT_FORMAT:
             if (!interpolate(op, slots, &budget)) return false;
             break;
-        case LENGTH: case MATH: case COMPARE: case CONVERT: case PARSE_INT:
+        case LENGTH: case MATH: case COMPARE: case CONVERT: case PARSE_INT: case STRING_OP:
             if (!evaluate(op, slots, &budget)) return false;
             break;
         case COPY: slots[op->dst] = slots[op->a]; break;

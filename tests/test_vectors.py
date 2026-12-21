@@ -172,7 +172,7 @@ print(utf8(x).len(), ascii(x).len())
         ]:
             for size in [threshold - 1, threshold]:
                 with self.subTest(operation=expression, size=size):
-                    self.source(f'x = "{"a" * size}"\nprint({expression})')
+                    self.source(f'if true {{\n    x = "{"a" * size}"\n    print({expression})\n}}')
                     self.command("build", "--target=v3")
                     image = (self.work / "main").read_bytes()
                     self.assertEqual(b"UnsupportedCpu" in image, size >= threshold)
