@@ -547,8 +547,8 @@ Ref loop_limit(Check *s, Node *bound, bool *bounded) {
     return reference(dst, I64);
 }
 
-void charge_iteration(Check *s, Node *bound, Ref remaining) {
-    if (s->context) charge_work(s, s->loop->node->token);
+void charge_iteration(Check *s, Node *bound, Ref remaining, bool count_work) {
+    if (count_work && s->context) charge_work(s, s->loop->node->token);
     if (!bound) return;
     Token *t = bound->token;
     Label *available = label();
@@ -592,7 +592,7 @@ static bool loop(Check *s, Node *n) {
         Ref cond = branch_condition(s, t, IF_FALSE, n->b, loop.end, 0);
         unconditional = cond.known && cond.bits;
     }
-    charge_iteration(s, n->bound, remaining);
+    charge_iteration(s, n->bound, remaining, true);
     checked_branch(s, n->b, n->d, true);
     bind_label(s, loop.step);
     if (n->c) {

@@ -334,7 +334,7 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     if (consumer) {
         if (consumer->a)
             unsupported(consumer->token, "destructuring a generator result in a loop");
-        if (consumer->bound || consumer->invariants || consumer->unroll || consumer->peel ||
+        if (consumer->invariants || consumer->unroll || consumer->peel ||
             consumer->alignment || consumer->interleave || (s->switching && s->switching->b == consumer))
             unsupported(consumer->token, "loop directives on immediate generator iteration");
         n = consumer->b;
@@ -415,7 +415,8 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
         result.known = false;
     }
     bounded |= base.shape != 0;
-    Ref remaining = loop_limit(s, n->bound, &bounded);
+    bool consumer_bounded = false;
+    Ref remaining = loop_limit(s, consumer ? consumer->bound : n->bound, consumer ? &consumer_bounded : &bounded);
     Loop loop = {.step = label(), .end = label(), .node = consumer ? consumer : output, .outer = s->loop,
                  .scope = s->vars, .path = path,
                  .entry_clock = s->write_clock};
@@ -439,7 +440,7 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     start->bounded_loop = bounded;
     start->first_slot = (uint16_t)s->instance->slots;
     if (loop_directive(start)) s->instance->last->token = t;
-    charge_iteration(s, n->bound, remaining);
+    charge_iteration(s, consumer ? NULL : n->bound, remaining, true);
     if (table) table_bindings(s, &loop, receiver, second, base, index, source);
     else if (second) tuple_bindings(s, n, second, base, index.slot, source);
     else if (!is(n->name, "_")) {
@@ -478,6 +479,7 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
         }
         if (consumer) {
             generator_binding(s, consumer->name, output->a, taint, scope);
+            charge_iteration(s, consumer->bound, remaining, false);
             statement(s, consumer->d);
             leave(s, scope);
         } else if (sum) {

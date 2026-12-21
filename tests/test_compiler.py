@@ -683,11 +683,49 @@ print(xs)
             ("for v in (x for x in 1..2) { print(v) }\nprint(v)", "undefined name 'v'"),
             ('for v in ("text" for x in 1..2) { print(v) }', "non-scalar values"),
             ("for a, b in ((x, x) for x in 1..2) { print(a, b) }", "destructuring a generator result"),
-            ("for v in (x for x in 1..2) bound(1) { print(v) }", "loop directives on immediate generator iteration"),
+            ("unroll(2) for v in (x for x in 1..2) { print(v) }", "loop directives on immediate generator iteration"),
             ("tainted bool ok = true\nfor v in (1 for x in 1..2 if ok) { int n = v; print(n) }", "tainted input"),
         ]:
             with self.subTest(src=src):
                 self.reject(src, message)
+
+    def test_for_generator_bounds_count_yields_not_source_items(self):
+        source = """
+cap(int n) { print("cap", n); return n }
+item(int n) { print("item", n); return n }
+void err(TooLong | WriteFailed) scan(int n, bool stop) heap(0, static) {
+    for v in (item(y) for y in (x for x in 1..5 if x % 2 == 0) if y > 0) bound(cap(n)) {
+        print("body", v)
+        if stop { break }
+        continue
+    }
+}
+match scan(1, false) { ok(_) => print("wrong") err(e) => print(e) }
+scan(1, true)
+scan(2, false)
+for v in (x for x in 1..3 if x < 0) bound(0) { print("wrong", v) }
+"""
+        expected = ("cap 1\nitem 2\nbody 2\nitem 4\nTooLong\ncap 1\nitem 2\nbody 2\n"
+                    "cap 2\nitem 2\nbody 2\nitem 4\nbody 4\n")
+        self.output(source, expected)
+        self.command("fmt")
+        self.command("fmt", "--check")
+        self.assertEqual(self.command("run").stdout, expected.encode())
+        self.command("build", "--no-cache", "-j1")
+        cold = (self.work / "main").read_bytes()
+        self.command("build", "-j4")
+        self.assertEqual((self.work / "main").read_bytes(), cold)
+
+    def test_for_generator_bound_panics_and_preserves_producer_failure(self):
+        self.fails("for v in (x for x in 1..2) bound(0) { print(v) }", "LoopBoundExceeded")
+        self.output("""
+item(int n) { if n == 1 { return err("producer") }; return n }
+scan() {
+    for v in (item(x) for x in 1..3) bound(0) { print("wrong", v) }
+}
+match scan() { err(e) => print(e) }
+""", "producer\n")
+        self.reject("tainted int n = 1\nfor v in (x for x in 1..2) bound(n) { print(v) }", "tainted")
 
     def test_generator_chain_keeps_each_stage_lazy_without_allocating(self):
         source = """

@@ -439,7 +439,7 @@ void mutate_list(Check *s, Token *t, ListPlace *place, Opcode kind, int a, int b
 Ref method(Check *s, Node *n, Type expected);
 Ref index_value(Check *s, Node *n, bool *relative);
 Ref loop_limit(Check *s, Node *bound, bool *bounded);
-void charge_iteration(Check *s, Node *bound, Ref remaining);
+void charge_iteration(Check *s, Node *bound, Ref remaining, bool count_work);
 void check_clause(Check *s, Node *clause, Reason reason);
 bool precheck(Check *s, Node *n);
 void check_prechecks(Program *p, Instance *i);
