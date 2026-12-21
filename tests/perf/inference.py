@@ -27,6 +27,10 @@ def workloads(scale):
         "early and final returns": "pick(flag, a, b) { if flag { return a }; return b }\n"
         "flag = int.parse(read_line(stdin)) != 0\n" +
         "\n".join(f"print(pick(flag, {n}, {n + 1}))" for n in range(500 * scale)),
+        "mutual recursion": "pick(flag, x) { if flag { return x }; return relay(true, x) }\n"
+        "relay(flag, x) { return pick(flag, x) }\n"
+        "flag = int.parse(read_line(stdin)) != 0\n" +
+        "\n".join(f"print(pick(flag, {n}))" for n in range(350 * scale)),
         "many distinct functions": "\n".join(f"choose{n}(flag, a, b) {{ return a if flag else b }}\n"
                                                f"print(choose{n}(true, {n}, {n + 1}))"
                                                for n in range(180 * scale)),

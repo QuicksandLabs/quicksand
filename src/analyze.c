@@ -78,9 +78,11 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     Function *f = instance->function;
     Type declared = declared_result(instance);
     Node *body = function_body(program, f);
+    bool recursive_result = false;
     instance->algebraic_result = declared ? UNKNOWN :
-        principal_default_result(program, f, body, instance->args);
+        principal_default_result(program, f, body, instance->args, &recursive_result);
     if (declared) instance->result = declared;
+    else if (recursive_result) instance->result = instance->algebraic_result;
     instance->first = instance->last = NULL;
     instance->resources = NULL;
     instance->fold_work = 0;

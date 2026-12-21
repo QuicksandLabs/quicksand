@@ -273,6 +273,17 @@ void principal_check_call(Program *p, Function *f, const Type *args) {
     (void)call_shape(p, f, args, type_solver());
 }
 
+/*
+ * An active specialization contributes bottom until a finite, nonrecursive
+ * return supplies a lower bound. Unknown is different: it invalidates the proof.
+ */
+static const TypeAtomSet exact_bottom = UINT32_C(1) << 31;
+
+typedef struct {
+    unsigned remaining;
+    bool recursive;
+} ExactBudget;
+
 typedef struct ExactScope {
     Function *function;
     const Type *args;
@@ -289,9 +300,9 @@ static Record *exact_record(Module *module, Type type) {
     return r;
 }
 
-static Type exact_leaf(const ExactScope *scope, Node *n, unsigned *budget) {
-    if (!*budget) return UNKNOWN;
-    --*budget;
+static Type exact_leaf(const ExactScope *scope, Node *n, ExactBudget *budget) {
+    if (!budget->remaining) return UNKNOWN;
+    --budget->remaining;
     if (n->kind == LITERAL && (is(n->token, "true") || is(n->token, "false"))) return BOOL;
     if (n->kind == IDENT) {
         const Binding *local = local_binding(scope->locals, n->token);
@@ -329,11 +340,14 @@ static Node *exact_body(Program *p, Function *f, Node *body, const Type *args) {
     return body->a;
 }
 
-static TypeAtomSet exact_alternatives(Program *p, const ExactScope *scope, Node *n, unsigned *budget);
+static TypeAtomSet exact_alternatives(Program *p, const ExactScope *scope, Node *n, ExactBudget *budget);
 
-static Type exact_expression(Program *p, const ExactScope *scope, Node *n, unsigned *budget) {
-    if (n->kind == CONDITIONAL || n->kind == CALL)
-        return type_atom_singleton(exact_alternatives(p, scope, n, budget));
+static Type exact_expression(Program *p, const ExactScope *scope, Node *n, ExactBudget *budget) {
+    if (n->kind == CONDITIONAL || n->kind == CALL) {
+        TypeAtomSet bounds = exact_alternatives(p, scope, n, budget);
+        // An unresolved recursive result cannot select an argument or a local type.
+        return bounds & exact_bottom ? UNKNOWN : type_atom_singleton(bounds);
+    }
     return exact_leaf(scope, n, budget);
 }
 
@@ -342,7 +356,7 @@ typedef struct {
     bool valid, complete;
 } ExactFlow;
 
-static ExactFlow exact_flow(Program *p, ExactScope frame, Node *body, unsigned *budget) {
+static ExactFlow exact_flow(Program *p, ExactScope frame, Node *body, ExactBudget *budget) {
     ExactScope *scope = &frame;
     if (body && body->kind == RETURN && !body->next && body->a) {
         TypeAtomSet result = exact_alternatives(p, scope, body->a, budget);
@@ -352,8 +366,8 @@ static ExactFlow exact_flow(Program *p, ExactScope frame, Node *body, unsigned *
     unsigned count = 0;
     ExactFlow flow = {.valid = true};
     for (Node *n = body; n; n = n->next) {
-        if (!*budget || flow.complete) return (ExactFlow){0};
-        --*budget;
+        if (!budget->remaining || flow.complete) return (ExactFlow){0};
+        --budget->remaining;
         if (plain_let(n)) {
             Token *name = n->a->token;
             if (count == PRINCIPAL_LOCALS || parameter_index(scope->function, name) >= 0 ||
@@ -384,15 +398,15 @@ static ExactFlow exact_flow(Program *p, ExactScope frame, Node *body, unsigned *
     return flow;
 }
 
-static TypeAtomSet exact_statements(Program *p, ExactScope frame, Node *body, unsigned *budget) {
+static TypeAtomSet exact_statements(Program *p, ExactScope frame, Node *body, ExactBudget *budget) {
     ExactFlow flow = exact_flow(p, frame, body, budget);
     return flow.valid && flow.complete ? flow.results : 0;
 }
 
-static TypeAtomSet exact_alternatives(Program *p, const ExactScope *scope, Node *n, unsigned *budget) {
-    if (!*budget) return 0;
+static TypeAtomSet exact_alternatives(Program *p, const ExactScope *scope, Node *n, ExactBudget *budget) {
+    if (!budget->remaining) return 0;
     if (n->kind != CONDITIONAL && n->kind != CALL) return type_atom_set(exact_leaf(scope, n, budget));
-    --*budget;
+    --budget->remaining;
     if (n->kind == CONDITIONAL) {
         if (type_atom_singleton(exact_alternatives(p, scope, n->b, budget)) != BOOL) return 0;
         TypeAtomSet yes = exact_alternatives(p, scope, n->a, budget);
@@ -409,8 +423,6 @@ static TypeAtomSet exact_alternatives(Program *p, const ExactScope *scope, Node 
     int index;
     if (!callee || operator_function(callee) || find_record(module, name) || find_variant(module, name, &index))
         return 0;
-    for (const ExactScope *parent = scope; parent; parent = parent->parent)
-        if (parent->function == callee) return 0;
     if (callee->count > TYPE_SOLVER_ARGUMENTS) return 0;
     Type args[TYPE_SOLVER_ARGUMENTS];
     int count = 0;
@@ -421,19 +433,28 @@ static TypeAtomSet exact_alternatives(Program *p, const ExactScope *scope, Node 
         args[count++] = type;
     }
     if (count != callee->count) return 0;
+    for (const ExactScope *parent = scope; parent; parent = parent->parent) {
+        if (parent->function != callee) continue;
+        for (int j = 0; j < count; ++j)
+            if (parent->args[j] != args[j]) return 0;
+        budget->recursive = true;
+        return exact_bottom;
+    }
     Node *result = exact_body(p, callee, function_body(p, callee), args);
     if (!result) return 0;
     ExactScope child = {.function = callee, .args = args, .parent = scope};
     return exact_statements(p, child, result, budget);
 }
 
-Type principal_default_result(Program *p, Function *f, Node *body, const Type *args) {
+Type principal_default_result(Program *p, Function *f, Node *body, const Type *args, bool *recursive) {
     if (p->legacy_inference || p->contexts || p->library || p->cpu_regions) return UNKNOWN;
     Node *result = exact_body(p, f, body, args);
     if (!result) return UNKNOWN;
-    unsigned budget = 32;
+    ExactBudget budget = {.remaining = 32};
     ExactScope scope = {.function = f, .args = args};
-    return type_atom_singleton(exact_statements(p, scope, result, &budget));
+    Type inferred = type_atom_singleton(exact_statements(p, scope, result, &budget) & ~exact_bottom);
+    *recursive = inferred && budget.recursive;
+    return inferred;
 }
 
 void principal_type(Program *p, const char *name) {

@@ -67,6 +67,48 @@ print(flag_or_recur(false, 7))
         bad = self.command("check", "--check-principal", "flag_or_recur", status=1)
         self.assertIn(b"incompatible types in algebraic inference", bad.stderr)
 
+    def test_grounded_recursion_can_infer_before_lowering_the_base_case(self):
+        self.source("""
+first(flag, value) {
+    if flag { return second(false, value) }
+    return value
+}
+second(flag, value) { return first(flag, value) }
+print(first(true, 7), second(true, false))
+""")
+        report = self.command("lower", "--inference").stdout
+        self.assertIn(b"first: algebraic result int", report)
+        self.assertIn(b"second: algebraic result bool", report)
+        self.assertEqual(self.command("run", "--no-cache").stdout, b"7 false\n")
+        old = self.command("check", "--legacy-inference", status=1)
+        self.assertIn(b"recursive result is unresolved", old.stderr)
+
+    def test_recursive_results_after_the_base_case_match_existing_binaries(self):
+        self.source("""
+first(flag, value) {
+    if flag { return value }
+    return first(true, value)
+}
+flag = int.parse(read_line(stdin)) == 0
+print(first(flag, 41), first(flag, true))
+""")
+        self.command("build", "--legacy-inference")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache", "-j4")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        self.assertEqual(self.command("run", stdin=b"1\n").stdout, b"41 true\n")
+
+    def test_recursive_result_as_unresolved_argument_stays_conservative(self):
+        self.source("""
+loop(flag, value) {
+    if flag { return value }
+    return loop(true, loop(true, value))
+}
+print(loop(false, 6))
+""")
+        self.assertIn(b"loop: existing result int", self.command("lower", "--inference").stdout)
+        self.assertEqual(self.command("run").stdout, b"6\n")
+
     def test_real_calls_keep_types_and_emitted_bytes(self):
         self.source("""
 identity(x) { return x }

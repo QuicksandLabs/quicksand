@@ -6,6 +6,6 @@
 Function *principal_select(Program *p, const char *name);
 void principal_type(Program *p, const char *name);
 void principal_check_call(Program *p, Function *f, const Type *args);
-Type principal_default_result(Program *p, Function *f, Node *body, const Type *args);
+Type principal_default_result(Program *p, Function *f, Node *body, const Type *args, bool *recursive);
 
 #endif
