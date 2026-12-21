@@ -1,0 +1,259 @@
+import argparse
+import json
+import os
+from pathlib import Path
+import platform
+import shlex
+import shutil
+import statistics
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+@dataclass(frozen=True)
+class Case:
+    source: str
+    expected: bytes
+    stdin: bytes | None = None
+
+
+def workloads(size):
+    even = size // 2
+    even_sum = even * (even + 1)
+    filtered = (3 * even_sum) & 0x7fffffff
+    collection = 4 * even_sum
+    loops = max(1, size // 32)
+    blocks, tail = divmod(size, 8)
+    selected = 3 * blocks + min(tail, 2)
+    index_total = 12 * blocks * blocks - blocks + 8 * blocks * min(tail, 2) + sum(range(1, min(tail, 2) + 1))
+    checksum = (index_total * 1664525 + selected * 1013904223) & 0x7fffffff
+    return {
+        "filter-fixed": Case(f"""
+n = {size}
+wrap int total = sum((wrap int)i * 1664525 + 1013904223 for i in 1..n if (i & 7) < 3)
+print(total & 2147483647)
+""", f"{checksum}\n".encode()),
+        "filter-stdin": Case("""
+n = int.parse(read_line(stdin))
+wrap int total = sum((wrap int)i * 1664525 + 1013904223 for i in 1..n if (i & 7) < 3)
+print(total & 2147483647)
+""", f"{checksum}\n".encode(), f"{size}\n".encode()),
+        "materialize-stdin": Case("""
+n = int.parse(read_line(stdin))
+values = list((wrap int)i * 1664525 + 1013904223 for i in 1..n if (i & 7) < 3)
+print(values.sum() & 2147483647)
+""", f"{checksum}\n".encode(), f"{size}\n".encode()),
+        "filtered-sum": Case(f"""
+scan() heap(0, static) {{
+    wrap int total = sum((wrap int)n * 3 for n in 1..{size} if n % 2 == 0)
+    print(total & 2147483647)
+}}
+scan()
+""", f"{filtered}\n".encode()),
+        "chain-quantifier": Case(f"""
+scan() heap(0, static) {{
+    total = sum((int64)v for n, v in ((n, n * 4) for n in 1..{size} if n % 2 == 0))
+    found = some v in (n * 2 for n in 1..{size} if n % 2 == 0): v == {even * 4}
+    print(total, found)
+}}
+scan()
+""", f"{collection} {'true' if even else 'false'}\n".encode()),
+        "bounded-loop": Case(f"""
+scan() heap(0, static) {{
+    int64 total = 0
+    for x in (n * 3 for n in 1..{size} if n % 2 == 0) bound({max(1, even)}) {{
+        total += x
+    }}
+    print(total)
+}}
+scan()
+""", f"{3 * even_sum}\n".encode()),
+        "materialized-list": Case(f"""
+values = list(n * 4 for n in 1..{size} if n % 2 == 0)
+print(values.len(), sum((int64)v for v in values))
+""", f"{even} {collection}\n".encode()),
+        "collection-comprehensions": Case(f"""
+a = {{n for n in (x for x in 1..{loops})}}
+b = {{n: n * 2 for n in (x for x in 1..{loops})}}
+print(a.len(), b.len(), b[{loops}])
+""", f"{loops} {loops} {loops * 2}\n".encode()),
+        "stored-cursor": Case(f"""
+scan() heap(0, static) {{
+    g = (n * 4 for n in 1..{size} if n % 2 == 0)
+    int64 total = g.next() ?? 0
+    for n in g {{ total += n }}
+    print(total, g.next() ?? -1)
+}}
+scan()
+""", f"{collection} -1\n".encode()),
+        "callback-defaults": Case(f"""
+run(int offset) {{
+    call = (int v, fn(int) -> int panic f = (x) {{ return x + offset }}) {{ return f(v) }}
+    int64 total = 0
+    for i in 1..{size} {{ total += call(i) }}
+    return total
+}}
+print(run(7))
+""", f"{size * (size + 1) // 2 + 7 * size}\n".encode()),
+        "unicode-methods": Case(f"""
+int count = 0
+for i in 1..{loops} {{
+    utf16 text = "\\u{{a0}}Café\\u{{2028}}déjà\\u{{2003}}"
+    count += text.strip().upper().lines().len()
+}}
+print(count)
+""", f"{2 * loops}\n".encode()),
+    }
+
+
+def checked(command, cwd, expected=None, data=None):
+    start = time.perf_counter_ns()
+    env = dict(os.environ, XDG_CACHE_HOME=str(cwd / 'cache'), XDG_STATE_HOME=str(cwd / 'state'))
+    result = subprocess.run(command, cwd=cwd, env=env, input=data, capture_output=True, timeout=120)
+    elapsed = (time.perf_counter_ns() - start) / 1e6
+    if result.returncode or (expected is not None and result.stdout != expected):
+        raise RuntimeError(f"{shlex.join(map(str, command))}: exit {result.returncode}, "
+                           f"expected {expected!r}, got {result.stdout[:512]!r}: "
+                           f"{result.stderr.decode(errors='replace')[:1000]}")
+    return elapsed
+
+
+def peak_rss(timer, label, command, cwd, expected=None, data=None):
+    if not timer:
+        return None
+    path = cwd / f"{label}.rss"
+    checked([timer, "-f", "%M", "-o", path, *command], cwd, expected, data)
+    value = int(path.read_text().strip())
+    return value if value > 0 else None
+
+
+def summarize(samples):
+    ordered = sorted(samples)
+    quartiles = statistics.quantiles(ordered, n=4, method="inclusive") if len(ordered) > 1 else [0, 0, 0]
+    return {"median": statistics.median(ordered), "iqr": quartiles[2] - quartiles[0]}
+
+
+def round_robin(compilers, repeat, trial):
+    for i in range(repeat):
+        order = compilers if i % 2 == 0 else list(reversed(compilers))
+        for label, _ in order:
+            yield label, trial(label)
+
+
+def measure_case(compilers, case, root, repeat, timer, target):
+    directories = {label: root / label for label, _ in compilers}
+    paths, cold, warm, runtime, metrics = {}, {}, {}, {}, {}
+    for label, compiler in compilers:
+        work = directories[label]
+        work.mkdir(parents=True)
+        (work / "main.q").write_text(case.source, encoding="utf-8")
+        paths[label] = work / "image"
+        base = [compiler, "build", f"--target={target}", "-o", paths[label]]
+        cold[label] = [*base, "--no-cache", "-j1"]
+        warm[label] = [*base, "-j4"]
+        runtime[label] = [paths[label]]
+        metrics[label] = {}
+        checked(cold[label], work)
+        expected_image = paths[label].read_bytes()
+        checked(warm[label], work)
+        checked(warm[label], work)
+        if paths[label].read_bytes() != expected_image:
+            raise AssertionError(f"{label}: unchanged warm and cold binary bytes differ")
+        checked(runtime[label], work, case.expected, case.stdin)
+        metrics[label]["binary_bytes"] = len(expected_image)
+    phases = [
+        ("cold_compile_ms", cold, None), ("warm_compile_ms", warm, None),
+        ("runtime_ms", runtime, case.expected)
+    ]
+    for name, commands, expected in phases:
+        samples = {label: [] for label, _ in compilers}
+        for label, value in round_robin(
+                compilers, repeat, lambda key: checked(commands[key], directories[key], expected, case.stdin if expected is not None else None)):
+            samples[label].append(value)
+        for label, values in samples.items():
+            metrics[label][name] = summarize(values)
+    for label, _ in compilers:
+        work = directories[label]
+        metrics[label]["compile_peak_rss_kib"] = peak_rss(timer, "compile", cold[label], work)
+        metrics[label]["peak_rss_kib"] = peak_rss(timer, "runtime", runtime[label], work, case.expected, case.stdin)
+    return metrics
+
+
+def value(metrics, key):
+    result = metrics[key]
+    return result["median"] if isinstance(result, dict) else result
+
+
+def regressions(metrics, budgets):
+    failures = []
+    for key, allowance in budgets.items():
+        if allowance is None:
+            continue
+        baseline = value(metrics["reference"], key)
+        actual = value(metrics["candidate"], key)
+        if baseline is None or actual is None:
+            failures.append(f"{key}: requested budget but a measurement is unavailable")
+        elif actual > baseline * (1 + allowance / 100):
+            failures.append(f"{key}: {actual:g} exceeds {baseline:g} + {allowance:g}%")
+    return failures
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--compiler", type=Path, default=ROOT / "qs")
+    parser.add_argument("--reference", type=Path)
+    parser.add_argument("--case", action="append", choices=workloads(2))
+    parser.add_argument("--size", action="append", type=int)
+    parser.add_argument("--repeat", type=int, default=7)
+    parser.add_argument("--target", default="v3", choices=("v1", "v2", "v3", "v4"))
+    parser.add_argument("--json", type=Path)
+    parser.add_argument("--max-runtime-growth", type=float)
+    parser.add_argument("--max-compile-growth", type=float)
+    parser.add_argument("--max-rss-growth", type=float)
+    parser.add_argument("--max-binary-growth", type=float)
+    args = parser.parse_args()
+    sizes = args.size or [20000, 2000000]
+    if args.repeat < 1 or any(not 1 <= n <= 8000000 for n in sizes):
+        parser.error("repeat must be positive and each size must be 1–8000000")
+    budgets = {"runtime_ms": args.max_runtime_growth, "cold_compile_ms": args.max_compile_growth,
+               "peak_rss_kib": args.max_rss_growth, "binary_bytes": args.max_binary_growth}
+    if any(limit is not None and (not args.reference or not 0 <= limit < float("inf"))
+           for limit in budgets.values()):
+        parser.error("budgets need --reference and a finite nonnegative percentage")
+    compilers = [("candidate", args.compiler.resolve())]
+    if args.reference:
+        compilers.insert(0, ("reference", args.reference.resolve()))
+    timer = shutil.which("time")
+    report = {"platform": platform.platform(), "machine": platform.machine(),
+              "cpus": sorted(os.sched_getaffinity(0)), "target": args.target, "repeat": args.repeat,
+              "compilers": dict((label, str(path)) for label, path in compilers), "cases": {}}
+    failed = False
+    with tempfile.TemporaryDirectory() as scratch:
+        for size in dict.fromkeys(sizes):
+            selected = workloads(size)
+            for name in dict.fromkeys(args.case or selected):
+                key = f"{name}:{size}"
+                metrics = measure_case(compilers, selected[name], Path(scratch) / key,
+                                       args.repeat, timer, args.target)
+                report["cases"][key] = metrics
+                for label, row in metrics.items():
+                    print(f"{key:32} {label:9} {value(row, 'runtime_ms'):9.3f} ms run "
+                          f"{value(row, 'cold_compile_ms'):9.3f} ms cold "
+                          f"{value(row, 'warm_compile_ms'):9.3f} ms warm "
+                          f"{str(row['peak_rss_kib'] or '-'):>7} KiB RSS "
+                          f"{row['binary_bytes']:7} bytes", flush=True)
+                if args.reference:
+                    for failure in regressions(metrics, budgets):
+                        print(f"{key}: {failure}", flush=True)
+                        failed = True
+    if args.json:
+        args.json.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+    return int(failed)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

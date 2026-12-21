@@ -28,7 +28,7 @@ IMAGES = build/base.o build/avx2.o build/team.o build/team_avx2.o \
          build/numa.o build/numa_avx2.o build/numa_team.o build/numa_team_avx2.o
 
 .DELETE_ON_ERROR:
-.PHONY: all clean install test sanitize race fuzz examples verify bench bench-compile quick quick-unit quick-fuzz quick-proof
+.PHONY: all clean install test sanitize race fuzz examples verify bench bench-compile bench-regressions quick quick-unit quick-fuzz quick-proof
 all: qs
 
 build:
@@ -250,6 +250,9 @@ verify: $(if $(filter --inventory,$(VERIFY_ARGS)),,qs)
 
 bench: qs
 	python3 -B tests/perf/run.py $(BENCH_ARGS)
+
+bench-regressions: qs
+	python3 -B tests/perf/regressions.py $(BENCH_ARGS)
 
 bench-compile: qs
 	python3 -B tests/perf/compile.py $(BENCH_ARGS)
