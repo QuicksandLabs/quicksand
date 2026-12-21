@@ -359,6 +359,41 @@ print(select(int.parse(read_line(stdin)) == 0, 7, 8.5))
         after = self.command("check", status=1)
         self.assertEqual(before.stderr, after.stderr)
 
+    def test_imported_calls_and_transitive_edits_preserve_inference(self):
+        leaf = self.work / "leaf.q"
+        leaf.write_text("select(flag, left, right) { return left if flag else right }\n")
+        (self.work / "helper.q").write_text(
+            '#from "leaf.q" import select\nrelay(flag, a, b) { return select(flag, a, b) }\n'
+        )
+        self.source("""
+#import "helper.q" as helper
+#from "leaf.q" import select
+qualified(flag, a, b) { return helper.relay(flag, a, b) }
+direct(flag, a, b) { return select(flag, a, b) }
+flag = int.parse(read_line(stdin)) == 0
+print(qualified(flag, 7, 8), direct(flag, false, true))
+""")
+        report = self.command("lower", "--inference").stdout
+        self.assertIn(b"qualified: algebraic result int", report)
+        self.assertIn(b"direct: algebraic result bool", report)
+        out = self.command("lower", "--principal", "qualified").stdout
+        self.assertIn(b"t0 <: bool", out)
+        self.command("build", "--legacy-inference")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "-j4")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        self.assertEqual(self.command("run", stdin=b"0\n").stdout, b"7 false\n")
+        leaf.write_text("select(flag, left, right) { return right if flag else left }\n")
+        self.assertEqual(self.command("run", stdin=b"0\n").stdout, b"8 true\n")
+
+    def test_qualified_imports_do_not_accept_private_members(self):
+        (self.work / "hidden.q").write_text("_hidden(x) { return x }\n")
+        self.source('#import "hidden.q" as h\ncall(x) { return h._hidden(x) }\nprint(call(7))')
+        before = self.command("check", "--legacy-inference", status=1)
+        after = self.command("check", status=1)
+        self.assertEqual(before.stderr, after.stderr)
+        self.assertIn(b"private", after.stderr)
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("increment(x) { return x + 1 }", "increment", 1)
         self.assertIn(b"this expression in principal inference", failure.stderr)

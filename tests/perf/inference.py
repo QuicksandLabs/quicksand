@@ -31,6 +31,10 @@ def workloads(scale):
         "relay(flag, x) { return pick(flag, x) }\n"
         "flag = int.parse(read_line(stdin)) != 0\n" +
         "\n".join(f"print(pick(flag, {n}))" for n in range(350 * scale)),
+        "imported positional calls": '#import "helper.q" as helper\n'
+        "pick(flag, a, b) { return helper.select(flag, a, b) }\n"
+        "flag = int.parse(read_line(stdin)) != 0\n" +
+        "\n".join(f"print(pick(flag, {n}, {n + 1}))" for n in range(350 * scale)),
         "many distinct functions": "\n".join(f"choose{n}(flag, a, b) {{ return a if flag else b }}\n"
                                                f"print(choose{n}(true, {n}, {n + 1}))"
                                                for n in range(180 * scale)),
@@ -40,6 +44,7 @@ def workloads(scale):
 def compare(qs, work, repeats, scale):
     rng = random.Random(781991)
     source = work / "main.q"
+    (work / "helper.q").write_text("select(flag, a, b) { return a if flag else b }\n")
     for name, text in workloads(scale).items():
         source.write_text(text + "\n")
         times = ([], [])

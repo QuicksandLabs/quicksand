@@ -53,29 +53,72 @@ static Function *find_function(Program *p, const char *name, Token *site) {
     return f;
 }
 
+/*
+ * Resolve only plain calls. Context providers, methods, overloads, constructors
+ * and builtins continue to be resolved by the ordinary checker.
+ */
+static Function *plain_call(Function *caller, const Binding *locals, Node *call) {
+    Module *module = caller->module;
+    if (call->a->kind != IDENT || call->a->type || module->type_rules) return NULL;
+    Token *receiver = call->a->token;
+    if (parameter_index(caller, receiver) >= 0 || local_binding(locals, receiver)) return NULL;
+    int variant;
+    if (call->kind == CALL) {
+        if (type_name(receiver->text) || is(receiver, "disjoint") || find_record(module, receiver) ||
+            find_variant(module, receiver, &variant)) return NULL;
+        Function *f = resolve(module, receiver);
+        if (f) return operator_function(f) ? NULL : f;
+        if (is(receiver, "free")) return NULL;
+        for (Import *it = module->imports; it; it = it->next) {
+            if (it->qualified || !is(receiver, it->alias->text)) continue;
+            if (it->standard) return NULL;
+            if (!it->module) continue;
+            if (find_variant(it->module, receiver, &variant)) return NULL;
+            f = resolve_public(it->module, receiver);
+            if (f) return operator_function(f) ? NULL : f;
+        }
+    } else if (call->kind == METHOD && is(call->token, ".") && !type_name(receiver->text) &&
+               !global_atomic(module, receiver)) {
+        for (Import *it = module->imports; it; it = it->next) {
+            if (!it->qualified || !is(receiver, it->alias->text)) continue;
+            if (it->standard || !it->module || find_record(it->module, call->name) ||
+                find_variant(it->module, call->name, &variant)) return NULL;
+            Function *f = resolve_public(it->module, call->name);
+            return f && !operator_function(f) ? f : NULL;
+        }
+    }
+    return NULL;
+}
+
 static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *parent, unsigned depth);
 
+static TypeTermId named_type(Inference *s, const PrincipalScope *scope, Function *f, Token *site,
+                             unsigned depth) {
+    for (const PrincipalScope *current = scope; current; current = current->parent) {
+        if (current->function != f) continue;
+        s->cyclic = true;
+        if (!*current->cycle) {
+            TypeTermId result = type_variable(s->solver, site);
+            *current->cycle = type_function(s->solver, current->parameters,
+                                           (unsigned)f->count, result, site);
+        }
+        return *current->cycle;
+    }
+    return infer_function(s, f, scope, depth + 1);
+}
+
 static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
-    if (depth == PRINCIPAL_DEPTH) error(n->token, "principal inference nesting limit reached");
+    if (depth >= PRINCIPAL_DEPTH) error(n->token, "principal inference nesting limit reached");
     switch (n->kind) {
     case IDENT: {
         const Binding *local = local_binding(scope->locals, n->token);
         if (local) return local->type;
         int at = parameter_index(scope->function, n->token);
         if (at >= 0) return scope->parameters[at];
-        Function *f = find_function(s->program, n->token->text, n->token);
-        if (!f) error(n->token, "unknown parameter or local-module function in principal inference");
-        for (const PrincipalScope *current = scope; current; current = current->parent) {
-            if (current->function != f) continue;
-            s->cyclic = true;
-            if (!*current->cycle) {
-                TypeTermId result = type_variable(s->solver, n->token);
-                *current->cycle = type_function(s->solver, current->parameters,
-                                               (unsigned)f->count, result, n->token);
-            }
-            return *current->cycle;
-        }
-        return infer_function(s, f, scope, depth + 1);
+        Function *f = resolve(scope->function->module, n->token);
+        if (!f || operator_function(f))
+            error(n->token, "unknown parameter or local-module function in principal inference");
+        return named_type(s, scope, f, n->token, depth);
     }
     case LITERAL:
         if (!is(n->token, "true") && !is(n->token, "false"))
@@ -88,8 +131,14 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         type_require_subtype(s->solver, receiver, field, n->name);
         return result;
     }
-    case CALL: {
-        unsigned callee = expression_type(s, scope, n->a, depth + 1);
+    case METHOD: case CALL: {
+        Function *named = plain_call(scope->function, scope->locals, n);
+        if (!named && (n->kind == METHOD ||
+            (n->a->kind == IDENT && parameter_index(scope->function, n->a->token) < 0 &&
+             !local_binding(scope->locals, n->a->token))))
+            unsupported(n->token, "this named application in principal inference");
+        unsigned callee = named ? named_type(s, scope, named, n->token, depth) :
+                                  expression_type(s, scope, n->a, depth + 1);
         unsigned result = type_variable(s->solver, n->token);
         TypeTermId args[TYPE_SOLVER_ARGUMENTS];
         unsigned count = 0;
@@ -325,8 +374,8 @@ static Type exact_leaf(const ExactScope *scope, Node *n, ExactBudget *budget) {
     return UNKNOWN;
 }
 
-static Node *exact_body(Program *p, Function *f, Node *body, const Type *args) {
-    if (f->module != p->root || f->receiver || f->implicit || f->test || f->lemma ||
+static Node *exact_body(Function *f, Node *body, const Type *args) {
+    if (!f->module || f->receiver || f->implicit || f->test || f->lemma ||
         f->scheme || f->constraint || f->result || f->outcomes || f->contracts ||
         f->targets || f->heap || f->stack || f->recursion || f->owner ||
         f->count > TYPE_SOLVER_ARGUMENTS || !body || !body->a)
@@ -343,7 +392,7 @@ static Node *exact_body(Program *p, Function *f, Node *body, const Type *args) {
 static TypeAtomSet exact_alternatives(Program *p, const ExactScope *scope, Node *n, ExactBudget *budget);
 
 static Type exact_expression(Program *p, const ExactScope *scope, Node *n, ExactBudget *budget) {
-    if (n->kind == CONDITIONAL || n->kind == CALL) {
+    if (n->kind == CONDITIONAL || n->kind == CALL || n->kind == METHOD) {
         TypeAtomSet bounds = exact_alternatives(p, scope, n, budget);
         // An unresolved recursive result cannot select an argument or a local type.
         return bounds & exact_bottom ? UNKNOWN : type_atom_singleton(bounds);
@@ -405,7 +454,8 @@ static TypeAtomSet exact_statements(Program *p, ExactScope frame, Node *body, Ex
 
 static TypeAtomSet exact_alternatives(Program *p, const ExactScope *scope, Node *n, ExactBudget *budget) {
     if (!budget->remaining) return 0;
-    if (n->kind != CONDITIONAL && n->kind != CALL) return type_atom_set(exact_leaf(scope, n, budget));
+    if (n->kind != CONDITIONAL && n->kind != CALL && n->kind != METHOD)
+        return type_atom_set(exact_leaf(scope, n, budget));
     --budget->remaining;
     if (n->kind == CONDITIONAL) {
         if (type_atom_singleton(exact_alternatives(p, scope, n->b, budget)) != BOOL) return 0;
@@ -413,17 +463,8 @@ static TypeAtomSet exact_alternatives(Program *p, const ExactScope *scope, Node 
         TypeAtomSet no = exact_alternatives(p, scope, n->c, budget);
         return yes && no ? yes | no : 0;
     }
-    Token *name = n->a->token;
-    if (n->a->kind != IDENT || n->a->type || parameter_index(scope->function, name) >= 0 ||
-        local_binding(scope->locals, name) ||
-        type_name(name->text) || is(name, "disjoint")) return 0;
-    Module *module = scope->function->module;
-    if (module->type_rules) return 0;
-    Function *callee = resolve(module, name);
-    int index;
-    if (!callee || operator_function(callee) || find_record(module, name) || find_variant(module, name, &index))
-        return 0;
-    if (callee->count > TYPE_SOLVER_ARGUMENTS) return 0;
+    Function *callee = plain_call(scope->function, scope->locals, n);
+    if (!callee || callee->count > TYPE_SOLVER_ARGUMENTS) return 0;
     Type args[TYPE_SOLVER_ARGUMENTS];
     int count = 0;
     for (Node *arg = n->b; arg; arg = arg->next) {
@@ -440,7 +481,7 @@ static TypeAtomSet exact_alternatives(Program *p, const ExactScope *scope, Node 
         budget->recursive = true;
         return exact_bottom;
     }
-    Node *result = exact_body(p, callee, function_body(p, callee), args);
+    Node *result = exact_body(callee, function_body(p, callee), args);
     if (!result) return 0;
     ExactScope child = {.function = callee, .args = args, .parent = scope};
     return exact_statements(p, child, result, budget);
@@ -448,7 +489,7 @@ static TypeAtomSet exact_alternatives(Program *p, const ExactScope *scope, Node 
 
 Type principal_default_result(Program *p, Function *f, Node *body, const Type *args, bool *recursive) {
     if (p->legacy_inference || p->contexts || p->library || p->cpu_regions) return UNKNOWN;
-    Node *result = exact_body(p, f, body, args);
+    Node *result = exact_body(f, body, args);
     if (!result) return UNKNOWN;
     ExactBudget budget = {.remaining = 32};
     ExactScope scope = {.function = f, .args = args};
