@@ -158,8 +158,11 @@ Ref thread_call(Check *s, Node *n, Token *site) {
     if (!first || first->name || first->a->kind != IDENT)
         error(site, "thread.start requires a named worker function");
     Token *name = first->a->token;
-    Function *f = resolve(s->module, name);
-    if (!f || f->test || f->receiver || operator_function(f)) error(name, "expected a worker function");
+    Variable *local = lookup(s, name, false);
+    Record *lambda = local ? record(local->ref.type) : NULL;
+    Function *f = lambda && lambda->callable ? lambda->callable : local ? NULL : resolve(s->module, name);
+    if (!f || f->test || f->receiver || operator_function(f))
+        error(name, "expected a worker function or a lambda binding");
     Node call = *n, **tail = &call.b;
     Node *arg = first->next;
     for (; arg; arg = arg->next) {
@@ -174,6 +177,11 @@ Ref thread_call(Check *s, Node *n, Token *site) {
             error(option->token, "worker arguments must precede thread options");
     call.token = site;
     Node config = {.next = arg};
+    if (lambda && lambda->callable) {
+        s->callee_value = lambda;
+        s->callee_ref = value(s, first->a, UNKNOWN);
+        s->callee_bound = local->bound;
+    }
     return invoke_bound(s, &call, f, (Ref){0}, NULL, &config);
 }
 

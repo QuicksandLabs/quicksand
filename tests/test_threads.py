@@ -533,3 +533,26 @@ test "join" {
 }
 """)
         self.assertEqual(self.command("test").stdout, b"PASS join\n")
+
+
+class LambdaWorkers(CompilerCase):
+    def test_thread_start_runs_a_lambda_binding(self):
+        self.output("""
+let name = str(int.parse("41")) + "!"
+let worker = (str to, int n = 2) { return name + to * n }
+let a = thread.start(worker, "ab", name = "first")
+let b = thread.start(worker, "c", n = 3)
+print(join(a), thread.join(b))
+""", "41!abab 41!ccc\n")
+
+    def test_rejections(self):
+        for source, message in [
+            ("mut total = 0\nlet add = (int v) { total += v }\nlet a = thread.start(add, 2)\njoin(a)",
+             "a borrowed pointer cannot escape to a worker"),
+            ("let k = 2\nlet a = thread.start(k, 2)\njoin(a)", "expected a worker function or a lambda binding"),
+            ("linear(close) struct Lease { int id }\nclose(Lease l) { _ = destruct l }\nlet lease = Lease(1)\n"
+             "let done = () { close(lease) }\nlet a = thread.start(done)\njoin(a)",
+             "cannot transfer borrowed, linear or scoped type 'Lease' to another thread"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
