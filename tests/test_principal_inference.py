@@ -757,6 +757,30 @@ print(keep(Item(9)).id)
 """)
         self.assertEqual(self.command("run", "--check-principal", "keep").stdout, b"9\n")
 
+    def test_principal_dynamic_dispatch_uses_the_public_interface_signature(self):
+        source = """
+interface Speaker { str speak() }
+class Dog { str name; speak() { return this.name } }
+class Cat { speak() { return "cat" } }
+show(dyn Speaker x) { return x.speak() }
+"""
+        self.assertIn(b"show(x: dyn Speaker)", self.report(source, "show").stdout)
+        self.source(source + 'print(show(Dog("dog")), show(Cat()))')
+        self.assertEqual(self.command("run", "--check-principal", "show").stdout, b"dog cat\n")
+
+    def test_principal_dynamic_methods_check_arguments_and_declared_defaults(self):
+        source = """
+interface Price { int cost(int units = 7) }
+class Seller { cost(int units) { return units } }
+direct(dyn Price p, n) { return p.cost(n) }
+omitted(dyn Price p) { return p.cost() }
+"""
+        self.source(source + "print(direct(Seller(), 9), omitted(Seller()))")
+        self.assertEqual(self.command("run", "--check-principal", "direct").stdout, b"9 7\n")
+        self.assertEqual(self.command("run", "--check-principal", "omitted").stdout, b"9 7\n")
+        self.source(source + "print(direct(Seller(), false))")
+        self.assertEqual(self.command("check", "--check-principal", "direct", status=1).returncode, 1)
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("cast_it(x) { return (int) x }", "cast_it", 1)
         self.assertIn(b"this expression in principal inference", failure.stderr)

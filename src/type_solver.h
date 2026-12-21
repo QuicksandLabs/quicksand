@@ -42,6 +42,9 @@ typedef struct TypeOperation {
     Type representation;
     Token *site;
     Module *module;
+    Token *method;
+    const TypeTermId *arguments;
+    unsigned count;
     bool binary, solved;
     struct TypeOperation *next;
 } TypeOperation;
@@ -84,6 +87,8 @@ void type_solve(TypeSolver *s);
 void type_require_store(TypeSolver *s, TypeTermId value, TypeTermId storage, Token *site);
 void type_check_stores(TypeSolver *s, bool concrete);
 TypeTermId type_operator(TypeSolver *s, Operator op, TypeTermId left, TypeTermId right, bool binary, Module *module, Token *site);
+TypeTermId type_method_operation(TypeSolver *s, TypeTermId receiver, const TypeTermId *args,
+                                 unsigned count, Module *module, Token *method, Token *site);
 const TypeOperation *type_operations(const TypeSolver *s);
 void type_check_operators(TypeSolver *s);
 const TypeStore *type_stores(const TypeSolver *s);

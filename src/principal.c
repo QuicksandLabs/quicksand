@@ -22,7 +22,9 @@ static const FlowBinding *local_binding(const FlowBinding *binding, Token *name)
 }
 
 static bool principal_atom(Type type) {
-    return type_atom_set(type) || string(type) || type_plain_list(type);
+    if (type_atom_set(type) || string(type) || type_plain_list(type)) return true;
+    Record *view = record(type);
+    return view && view->type == type && view->view_of && !view->capability;
 }
 
 static bool plain_binding(Node *n) {
@@ -211,13 +213,12 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             return type_atom(s->solver, NEVER, n->token);
         }
         Function *named = plain_call(scope->function, scope->locals, n);
-        if (!named && (n->kind == METHOD ||
-            (n->a->kind == IDENT && parameter_index(scope->function, n->a->token) < 0 &&
-             !local_binding(scope->locals, n->a->token))))
+        if (!named && n->kind == CALL && n->a->kind == IDENT &&
+            parameter_index(scope->function, n->a->token) < 0 && !local_binding(scope->locals, n->a->token))
             unsupported(n->token, "this named application in principal inference");
         unsigned callee = named ? named_type(s, scope, named, n->token, depth) :
                                   expression_type(s, scope, n->a, depth + 1);
-        unsigned result = type_variable(s->solver, n->token);
+        unsigned result = n->kind == METHOD && !named ? 0 : type_variable(s->solver, n->token);
         TypeTermId args[MAX_ARGS];
         unsigned count = 0;
         for (Node *arg = n->b; arg; arg = arg->next) {
@@ -232,6 +233,11 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                 type_require_subtype(s->solver, formal, value, arg->token);
             }
             args[count++] = value;
+        }
+        if (n->kind == METHOD && !named) {
+            // Effects and the concrete implementation are checked by the existing dispatch graph.
+            type_effect_add(s->solver, scope->effects, 0, true);
+            return type_method_operation(s->solver, callee, args, count, scope->function->module, n->name, n->token);
         }
         EffectRowId effects = type_effect_row(s->solver, n->token);
         if (!named) type_effect_add(s->solver, effects, 0, true);
@@ -976,11 +982,15 @@ void principal_type(Program *p, const char *name) {
     }
     for (const TypeOperation *op = type_operations(s->solver); op; op = op->next) {
         if (op->solved) continue;
-        printf("  operator %s (", op->site->text);
+        printf("  %s %s (", op->method ? "method" : "operator", op->method ? op->method->text : op->site->text);
         print_shape(s, op->left);
         if (op->binary) {
             printf(", ");
             print_shape(s, op->right);
+        }
+        for (unsigned j = 0; j < op->count; ++j) {
+            printf(", ");
+            print_shape(s, op->arguments[j]);
         }
         printf(") -> ");
         print_shape(s, op->result);

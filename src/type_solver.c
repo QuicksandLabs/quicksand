@@ -280,13 +280,28 @@ TypeTermId type_operator(TypeSolver *s, Operator op, TypeTermId left, TypeTermId
     return operation->result;
 }
 
+TypeTermId type_method_operation(TypeSolver *s, TypeTermId receiver, const TypeTermId *args,
+                                 unsigned count, Module *module, Token *method, Token *site) {
+    TypeTermId result = type_operator(s, ADD, receiver, 0, false, module, site);
+    TypeOperation *op = s->last_operation;
+    op->method = method;
+    op->count = count;
+    if (count) {
+        TypeTermId *copy = allocate(count * sizeof(*copy));
+        memcpy(copy, args, count * sizeof(*copy));
+        op->arguments = copy;
+    }
+    return result;
+}
+
 const TypeOperation *type_operations(const TypeSolver *s) {
     return s->operations;
 }
 
 void type_check_operators(TypeSolver *s) {
     for (const TypeOperation *operation = s->operations; operation; operation = operation->next)
-        if (!operation->solved) unsupported(operation->site, "this unresolved operator in principal inference");
+        if (!operation->solved) unsupported(operation->site, operation->method ?
+            "this unresolved method in principal inference" : "this unresolved operator in principal inference");
 }
 
 static bool waits_for_operator(const TypeSolver *s, TypeTermId value) {
@@ -294,6 +309,50 @@ static bool waits_for_operator(const TypeSolver *s, TypeTermId value) {
         if (!producer->solved && (producer->result == value ||
             (s->nodes[producer->result].seen[value / 64] & (UINT64_C(1) << (value % 64))))) return true;
     return false;
+}
+
+static Function *method_signature(const TypeOperation *op, Type receiver, unsigned *offset) {
+    if (!receiver || pointer_type(receiver) || (receiver & LIST) || table_type(receiver)) return NULL;
+    const Record *outer = record(receiver);
+    if (!outer || outer->tag_type || outer->capability || outer->callable) return NULL;
+    Record *base = outer->view_of ? outer->view_of : record(receiver);
+    *offset = 0;
+    Function *f = NULL;
+    if (outer->view_of && base->interface) {
+        if (base->interface->kind == CALLABLE) return NULL;
+        for (TypeMember *m = base->interface->members; m; m = m->next) {
+            if (m->method && is(op->method, m->signature->name->text)) {
+                f = m->signature;
+                break;
+            }
+        }
+    } else {
+        f = find_method(base, op->method);
+        if (f && f->receiver) *offset = 1;
+    }
+    if (!f || operator_function(f) || updates_receiver(f) || f->scheme || !f->result || f->result_names ||
+        ((outer->view_of || f->module != op->module) && private_name(f->name)) ||
+        (unsigned)f->count < *offset + op->count) return NULL;
+    for (unsigned j = *offset; j < (unsigned)f->count; ++j) {
+        const Param *a = &f->params[j];
+        if (!type_atom_set(a->type) && !string(a->type) && !type_plain_list(a->type)) return NULL;
+        if (a->rest || a->reference || a->atomic || a->shape || (j >= *offset + op->count && !a->value))
+            return NULL;
+    }
+    return f;
+}
+
+static Type method_representation(TypeSolver *s, const TypeOperation *op, bool constrain) {
+    unsigned offset;
+    Function *f = method_signature(op, type_single_atom(s, op->left), &offset);
+    if (!f) return UNKNOWN;
+    if (constrain) {
+        for (unsigned j = 0; j < op->count; ++j) {
+            TypeTermId target = type_atom(s, f->params[offset + j].type, op->site);
+            type_require_subtype(s, op->arguments[j], target, op->site);
+        }
+    }
+    return f->result;
 }
 
 static Type operator_representation(const TypeSolver *s, const TypeOperation *op) {
@@ -335,7 +394,7 @@ static bool solve_operations(TypeSolver *s, bool provisional) {
         if (++s->work > SOLVER_WORK) error(op->site, "type solver work limit reached");
         if (!provisional && (waits_for_operator(s, op->left) ||
             (op->binary && waits_for_operator(s, op->right)))) continue;
-        Type result = operator_representation(s, op);
+        Type result = op->method ? method_representation(s, op, true) : operator_representation(s, op);
         if (!result) continue;
         TypeTermId bound = type_atom(s, result, op->site);
         type_require_subtype(s, bound, op->result, op->site);
@@ -411,7 +470,7 @@ void type_solve(TypeSolver *s) {
     // A known input can seed a monomorphic cycle, but further bounds must not
     // change the representation assumed when its operators were discharged.
     for (const TypeOperation *op = s->operations; op; op = op->next)
-        if (op->solved && operator_representation(s, op) != op->representation)
+        if (op->solved && (op->method ? method_representation(s, op, false) : operator_representation(s, op)) != op->representation)
             error(op->site, "operator result is not stable under recursive principal inference");
     solve_effect_rows(s);
 }
