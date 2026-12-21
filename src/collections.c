@@ -438,7 +438,11 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
         if (!table) end = emit(s, t, LENGTH, limit.slot, base.slot, 0, 0);
     }
     Instruction *make = NULL;
-    if (collect) {
+    if (collect && s->clause_result) {
+        result = *s->clause_result;
+        make = s->clause_make;
+        s->clause_result = NULL;
+    } else if (collect) {
         result.slot = slots(s, t, 1);
         make = emit(s, t, list ? NEW_LIST : TABLE_CLEAR, result.slot, 0, 0, 0);
     }
@@ -511,7 +515,17 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
             Ref filter = branch_condition(s, output->token, IF_FALSE, output->c, source_step, 0);
             if (output->kind == GENERATOR || output != n) taint |= filter.type & TAINT;
         }
-        if (consumer) {
+        if (output->a && output->a->kind == FOR_CLAUSE) {
+            if (!collect || n != output)
+                unsupported(output->a->token, "more than one for clause outside a list, dict or set comprehension");
+            Node clause = *output->a;
+            clause.kind = COMPREHENSION;
+            clause.mode = output->mode;
+            result.type |= taint;
+            s->clause_result = &result;
+            s->clause_make = make;
+            result = iteration(s, &clause, expected, false);
+        } else if (consumer) {
             generator_binding(s, consumer->name, consumer->a, output->a, taint, scope);
             charge_iteration(s, consumer->bound, remaining, false);
             statement(s, consumer->d);

@@ -481,6 +481,12 @@ static void comprehension_tail(Parser *p, Node *n) {
     expect(p, "in");
     n->b = expression(p, 2);
     if (take(p, "if")) n->c = expression(p, 1);
+    if (is(p->at, "for")) {
+        Node *clause = node(FOR_CLAUSE, p->at++);
+        clause->a = n->a;
+        n->a = clause;
+        comprehension_tail(p, clause);
+    }
 }
 
 static Node *generator(Parser *p, Token *site, Node *value) {

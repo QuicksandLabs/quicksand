@@ -129,6 +129,8 @@ struct Check {
     struct LinkGuard *link_guards;
     Loan *loans;
     Receivers *capture_owners;
+    Ref *clause_result;
+    Instruction *clause_make;
     int capture_slot;
     ReceiverWrite *writes;
     ReceiverRange receivers;

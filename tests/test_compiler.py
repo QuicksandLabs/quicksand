@@ -915,6 +915,24 @@ match search(3) { ok(v) => print(v) err(e) => print(e) }
         self.reject("f(int n) requires every v in (k for k in 1..n): v > 0 { return n }\nprint(f(2))",
                     "a generator source in a contract quantifier")
 
+    def test_comprehensions_with_several_for_clauses(self):
+        self.output("""
+dataclass P { int x; int y }
+xs = [1, 2, 3]
+grid = [[1, 2], [3, 4]]
+print([x * y for x in xs for y in xs if y > x], [c for row in grid if row[0] > 1 for c in row if c % 2 == 0])
+print([(a, b, c) for a in 1..12 for b in a..12 for c in b..12 if a * a + b * b == c * c])
+print({f"{i}-{j}": i * j for i in 0..1 for j in 0..i}, {i + j for i in 0..2 for j in 0..2 if i != j})
+print([P(x, y) for x in 0..1 for y in 0..1 if x != y], list(x * y for x in xs for y in xs if x < 3))
+""", "[2, 3, 6] [4]\n[(3, 4, 5), (6, 8, 10)]\n{0-0: 0, 1-0: 0, 1-1: 1} {1, 2, 3}\n"
+             "[P(x=0, y=1), P(x=1, y=0)] [1, 2, 3, 2, 4, 6]\n")
+        for source in ["xs = [1, 2]\nprint(sum(x * y for x in xs for y in xs))",
+                       "xs = [1, 2]\nfor v in (x * y for x in xs for y in xs) { print(v) }"]:
+            with self.subTest(source=source):
+                self.source(source)
+                result = self.command("build", status=1)
+                self.assertIn(b"more than one for clause outside a list, dict or set comprehension", result.stderr)
+
     def test_eager_comprehensions_consume_generators_in_order(self):
         source = """
 item(int n) { print("item", n); return n }
