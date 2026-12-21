@@ -1225,7 +1225,8 @@ static void sort_options(Check *s, Token *t, Node *args, Type type) {
             s->sort_reverse = reverse.bits != 0;
         } else error(arg->token, "%s takes only key and reverse", t->text);
     }
-    if (s->sort_key && !row_record(type)) unsupported(s->sort_key->token, "a sort key on a list of numbers or strings");
+    if (list_depth(type) > 1 && !s->sort_key)
+        error(t, "ordering is not defined for %s, sort it with a key", type_string(element(type)));
 }
 
 static Ref change_list(Check *s, Node *n) {
@@ -1246,12 +1247,16 @@ static Ref change_list(Check *s, Node *n) {
         mutate_list(s, t, &place, extend ? EXTEND : APPEND, item.slot, 0, 0, ERROR);
     } else if (is(t, "sort") || is(t, "reverse")) {
         if (n->b && is(t, "reverse")) error(t, "expected no arguments");
-        if (is(t, "sort") && list_depth(v.type) > 1)
-            error(t, "ordering is not defined for %s", type_string(element(v.type)));
         if (is(t, "sort")) sort_options(s, t, n->b, v.type);
-        bool flip = s->sort_reverse && !row_record(v.type);
-        mutate_list(s, t, &place, is(t, "sort") ? SORT : REVERSE, 0, 0, 0, ERROR);
-        if (flip) mutate_list(s, t, &place, REVERSE, 0, 0, 0, ERROR);
+        if (s->sort_key && !row_record(v.type)) {
+            Ref ordered = sorted_copy(s, t, v);
+            mutate_list(s, t, &place, NEW_LIST, 0, 0, 0, 0);
+            mutate_list(s, t, &place, EXTEND, ordered.slot, 0, 0, ERROR);
+        } else {
+            bool flip = s->sort_reverse && !row_record(v.type);
+            mutate_list(s, t, &place, is(t, "sort") ? SORT : REVERSE, 0, 0, 0, ERROR);
+            if (flip) mutate_list(s, t, &place, REVERSE, 0, 0, 0, ERROR);
+        }
         s->sort_key = NULL;
         s->sort_reverse = false;
     } else if (is(t, "insert") || is(t, "remove") || (is(t, "pop") && n->b)) {
@@ -1461,7 +1466,7 @@ Ref method(Check *s, Node *n, Type expected) {
     if (string(v.type) || is(t, "join")) return string_method(s, n, v);
     if (is(t, "sum") || is(t, "min") || is(t, "max")) return reduction(s, t, v, n->b);
     int dst = slots(s, t, 1);
-    if (list_depth(v.type) > 1 && (is(t, "sorted") || is(t, "sort")))
+    if (list_depth(v.type) > 1 && is(t, "sort"))
         error(t, "ordering is not defined for %s", type_string(element(v.type)));
     if (is(t, "sorted")) {
         sort_options(s, t, n->b, v.type);
@@ -1473,6 +1478,12 @@ Ref method(Check *s, Node *n, Type expected) {
             s->sort_key = NULL;
             s->sort_reverse = false;
             return result;
+        }
+        if (s->sort_key) {
+            Ref ordered = sorted_copy(s, t, v);
+            s->sort_key = NULL;
+            s->sort_reverse = false;
+            return ordered;
         }
         fallible(s, emit(s, t, CLONE, dst, v.slot, 0, v.type), ERROR);
         fallible(s, emit(s, t, SORT, dst, 0, 0, v.type), ERROR);

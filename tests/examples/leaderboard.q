@@ -10,3 +10,4 @@ for e in board {
 }
 let fastest = board.sorted(key = (e) { return e.seconds })
 print(fastest[0].player)
+print([e.player for e in board].sorted(key = (name) { return (name.len(), name) }))

@@ -433,6 +433,7 @@ Ref row_get(Check *s, Token *site, Ref list, int index, unsigned flags, bool che
 Instruction *row_update(Check *s, Token *site, Ref list, Opcode kind, int a, int b, unsigned flags);
 Ref row_search(Check *s, Token *site, Ref list, Ref needle, Opcode op);
 Ref row_equality(Check *s, Token *site, Ref left, Ref right, bool equal);
+Ref sorted_copy(Check *s, Token *site, Ref list);
 int lookup_field(Record *r, Token *name);
 Ref read_row_member(Check *s, Node *n);
 bool assign_row_member(Check *s, Node *n);

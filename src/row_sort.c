@@ -59,14 +59,32 @@ static void test(Check *s, Token *site, int a, Operator op, int b, Label *target
 
 static int order_buffer(Check *s, Token *site, Record *r, int source, bool initialize) {
     int dst = slots(s, site, 1);
-    fallible(s, row_instruction(s, site, r, ROW_ORDER, dst, source, 0, initialize), ERROR);
+    if (r) {
+        fallible(s, row_instruction(s, site, r, ROW_ORDER, dst, source, 0, initialize), ERROR);
+        return dst;
+    }
+    int length = slots(s, site, 1);
+    emit(s, site, LENGTH, length, source, 0, 0);
+    fallible(s, emit(s, site, NEW_LIST, dst, 0, 0, LIST | I32), ERROR);
+    int index = constant(s, site, I64, 0).slot, one = constant(s, site, I64, 1).slot;
+    Label *done = label(), *loop = label();
+    test(s, site, index, GE, length, done);
+    bind_label(s, loop);
+    Ref item = initialize ? convert(s, site, reference(index, I64), I32, true) : constant(s, site, I32, 0);
+    fallible(s, emit(s, site, APPEND, dst, item.slot, 0, LIST | I32), ERROR);
+    emit(s, site, MATH, index, index, one, I64 | (ADD << 8));
+    test(s, site, index, LT, length, loop);
+    bind_label(s, done);
     return dst;
 }
 
 static Ref read_position(Check *s, Token *site, Ref list, int order, int index) {
     int at = slots(s, site, 1);
     emit(s, site, GET, at, order, index, LIST | I32);
-    return row_get(s, site, list, at, 0, false);
+    if (row_record(list.type)) return row_get(s, site, list, at, 0, false);
+    int dst = slots(s, site, 1);
+    emit(s, site, GET, dst, list.slot, at, list_info(list.type));
+    return reference(dst, element(list.type));
 }
 
 int row_order(Check *s, Token *site, Type type, int source) {
@@ -121,4 +139,23 @@ int row_order(Check *s, Token *site, Type type, int source) {
     test(s, site, run, LT, length, pass);
     bind_label(s, done);
     return order;
+}
+
+Ref sorted_copy(Check *s, Token *site, Ref list) {
+    int order = row_order(s, site, list.type, list.slot);
+    int length = slots(s, site, 1);
+    emit(s, site, LENGTH, length, list.slot, 0, 0);
+    Ref result = reference(slots(s, site, 1), list.type & ~(Type)TAINT);
+    fallible(s, emit(s, site, NEW_LIST, result.slot, 0, 0, list_info(result.type)), ERROR);
+    int index = constant(s, site, I64, 0).slot, one = constant(s, site, I64, 1).slot;
+    Label *done = label(), *loop = label();
+    test(s, site, index, GE, length, done);
+    bind_label(s, loop);
+    Ref item = read_position(s, site, list, order, index);
+    fallible(s, emit(s, site, APPEND, result.slot, item.slot, 0, list_info(result.type)), ERROR);
+    emit(s, site, MATH, index, index, one, I64 | (ADD << 8));
+    test(s, site, index, LT, length, loop);
+    bind_label(s, done);
+    result.type = list.type;
+    return result;
 }
