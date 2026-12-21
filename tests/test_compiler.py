@@ -788,6 +788,42 @@ match sum(y for y in (read(x) for x in 1..3) if y > 9) {
             with self.subTest(source=source):
                 self.reject(source, message)
 
+    def test_generator_quantifiers_short_circuit_without_allocating(self):
+        source = """
+item(int n) { print("item", n); return n }
+search() heap(0, static) {
+    print(some v in (item(n) for n in 1..6 if n % 2 == 0): v == 4)
+    print(every v in (y for y in (item(n) for n in 1..6) if y > 1): v < 4)
+    print(some v in (item(n) for n in 1..2 if n > 2): v > 0)
+    print(every v in (item(n) for n in 1..0): v < 0)
+}
+search()
+"""
+        expected = "item 2\nitem 4\ntrue\nitem 1\nitem 2\nitem 3\nitem 4\nfalse\nfalse\ntrue\n"
+        self.output(source, expected)
+        self.command("fmt")
+        self.command("fmt", "--check")
+        self.assertEqual(self.command("run").stdout, expected.encode())
+        self.command("build", "--no-cache", "-j1")
+        cold = (self.work / "main").read_bytes()
+        self.command("build", "-j4")
+        self.assertEqual((self.work / "main").read_bytes(), cold)
+
+    def test_generator_quantifiers_preserve_errors_taint_and_scope(self):
+        self.output("""
+item(int n) {
+    if n == 2 { return err("producer") }
+    return n
+}
+search(int key) { return some v in (item(n) for n in 1..3): v == key }
+print(search(1))
+match search(3) { ok(v) => print(v) err(e) => print(e) }
+""", "true\nproducer\n")
+        self.reject("print(some v in (n for n in 1..2): n == 1)", "undefined name 'n'")
+        self.reject("tainted bool yes = true\nbool ok = every v in (n for n in 1..2 if yes): v > 0", "tainted input")
+        self.reject("f(int n) requires every v in (k for k in 1..n): v > 0 { return n }\nprint(f(2))",
+                    "a generator source in a contract quantifier")
+
     def test_eager_comprehensions_consume_generators_in_order(self):
         source = """
 item(int n) { print("item", n); return n }

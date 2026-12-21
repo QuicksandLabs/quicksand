@@ -340,8 +340,11 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
         n = consumer->b;
     }
     Node *output = n;
+    bool quantify = output->kind == QUANTIFIER;
+    if (quantify && output->b->kind == GENERATOR && s->contract)
+        unsupported(output->token, "a generator source in a contract quantifier");
     unsigned stages = 0;
-    while ((n->kind == GENERATOR || n->kind == COMPREHENSION) && n->b->kind == GENERATOR) {
+    while ((n->kind == GENERATOR || n->kind == COMPREHENSION || n->kind == QUANTIFIER) && n->b->kind == GENERATOR) {
         if (++stages >= MAX_DEPTH) error(n->token, "generator chain too deep");
         if (n->d) unsupported(n->token, "destructuring an intermediate generator result");
         n = n->b;
@@ -351,10 +354,9 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     bool collect = output->kind == COMPREHENSION || materialize;
     bool list = collect && (materialize || output->mode == BUILD_LIST);
     bool sum = output->kind == GENERATOR && !materialize && !consumer;
-    bool quantify = n->kind == QUANTIFIER;
-    bool universal = is(t, "every");
+    bool universal = is(output->token, "every");
     bool table = false;
-    Node *second = collect || sum || consumer ? n->d : n->kind == EACH ? n->a : NULL;
+    Node *second = collect || sum || consumer || (quantify && output != n) ? n->d : n->kind == EACH ? n->a : NULL;
     Node *receiver = n->b;
     if (receiver->kind == METHOD && !receiver->b &&
         (is(receiver->name, "items") || is(receiver->name, "keys") || is(receiver->name, "values")) &&
@@ -464,13 +466,14 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
         }
     }
     if (quantify) {
+        Type taint = generator_chain(s, output, n, item & TAINT, scope, loop.step);
         Reason previous = s->contract;
         if (!previous || previous == P_ASSERT) s->contract = P_INVARIANT;
-        Ref test = predicate(s, n->a);
+        Ref test = predicate(s, output->a);
         s->contract = previous;
-        result.type |= (test.type | item) & TAINT;
-        emit(s, t, COPY, result.slot, test.slot, 0, BOOL);
-        jump(s, t, universal ? IF_FALSE : IF_TRUE, result.slot, loop.end);
+        result.type |= (test.type | taint) & TAINT;
+        emit(s, output->token, COPY, result.slot, test.slot, 0, BOOL);
+        jump(s, output->token, universal ? IF_FALSE : IF_TRUE, result.slot, loop.end);
     } else if (collect || sum || consumer) {
         Type taint = generator_chain(s, output, n, item & TAINT, scope, loop.step);
         if (output->c) {
