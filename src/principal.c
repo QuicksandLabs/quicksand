@@ -364,6 +364,40 @@ static unsigned principal_aggregate(Inference *s, const PrincipalScope *scope, N
     return concrete_shape(s, result->type, scope->function->module, call->token, depth + 1);
 }
 
+static unsigned principal_element(Inference *s, const PrincipalScope *scope, Node *source, unsigned depth) {
+    unsigned iterable = expression_type(s, scope, source, depth + 1);
+    unsigned item = type_variable(s->solver, source->token);
+    unsigned required = type_iterable_shape(s->solver, item, scope->effects, false, source->token);
+    type_require_subtype(s->solver, iterable, required, source->token);
+    return item;
+}
+
+static unsigned principal_generator(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
+    if (n->d) unsupported(n->token, "destructured generators in principal inference");
+    Token *name = n->name;
+    if (scope_parameter(scope->function, name) >= 0 || local_binding(scope->locals, name))
+        unsupported(name, "this generator binding in principal inference");
+    PrincipalScope body = *scope;
+    body.effects = type_effect_row(s->solver, n->token);
+    unsigned item = principal_element(s, &body, n->b, depth);
+    FlowBinding binding = {.name = name, .type = item, .previous = scope->locals};
+    if (!is(name, "_")) body.locals = &binding;
+    if (n->c) {
+        unsigned filter = expression_type(s, &body, n->c, depth + 1);
+        type_require_subtype(s->solver, filter, type_boolean(), n->c->token);
+    }
+    unsigned output = expression_type(s, &body, n->a, depth + 1);
+    if (n->kind == GENERATOR) return type_iterable_shape(s->solver, output, body.effects, true, n->token);
+    type_effect_include(s->solver, body.effects, scope->effects, n->token);
+    type_effect_add(s->solver, scope->effects, 0, true);
+    if (n->kind == QUANTIFIER) {
+        type_require_subtype(s->solver, output, type_boolean(), n->a->token);
+        return type_boolean();
+    }
+    if (n->mode != BUILD_LIST) unsupported(n->token, "non-list comprehensions in principal inference");
+    return type_list_shape(s->solver, output, n->token);
+}
+
 static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
     if (depth >= PRINCIPAL_DEPTH) error(n->token, "principal inference nesting limit reached");
     switch (n->kind) {
@@ -448,6 +482,15 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         }
         return type_tuple_shape(s->solver, fields, count, n->token);
     }
+    case GENERATOR: case COMPREHENSION: case QUANTIFIER:
+        return principal_generator(s, scope, n, depth);
+    case RANGE: {
+        unsigned left = expression_type(s, scope, n->a, depth + 1);
+        unsigned right = expression_type(s, scope, n->b, depth + 1);
+        unsigned item = type_range_operation(s->solver, left, right, scope->function->module, n->token);
+        EffectRowId effects = type_effect_row(s->solver, n->token);
+        return type_iterable_shape(s->solver, item, effects, true, n->token);
+    }
     case ARRAY: {
         unsigned item = type_variable(s->solver, n->token);
         for (Node *value = n->a; value; value = value->next) {
@@ -484,6 +527,16 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             type_require_subtype(s->solver, payload, text, arg->token);
             type_outcome_add(s->solver, scope->effects, panic ? PANIC : ERROR);
             return type_atom(s->solver, NEVER, n->token);
+        }
+        if (builtin_named(scope->function, scope->locals, n, "list") ||
+            builtin_named(scope->function, scope->locals, n, "sum")) {
+            Node *arg = n->b;
+            if (!arg || arg->next || arg->name || arg->mode || arg->a->kind != GENERATOR)
+                unsupported(n->token, "this collection builtin call in principal inference");
+            unsigned item = principal_element(s, scope, arg->a, depth);
+            type_effect_add(s->solver, scope->effects, 0, true);
+            if (is(n->a->token, "list")) return type_list_shape(s->solver, item, n->token);
+            return type_operator(s->solver, POS, item, 0, false, scope->function->module, n->a->token);
         }
         int variant;
         Record *aggregate = aggregate_target(scope, n, &variant);
@@ -611,6 +664,11 @@ static void print_shape(const Inference *s, unsigned id) {
         printf("bind %s: ", t->field->text);
         print_shape(s, t->result);
         break;
+    case GENERATOR_SHAPE: case ITERABLE_SHAPE:
+        printf("%s(", t->kind == GENERATOR_SHAPE ? "generator" : "iterable");
+        print_shape(s, t->result);
+        printf(")");
+        break;
     case TUPLE_SHAPE:
         printf("(");
         for (unsigned i = 0; i < t->count; ++i) {
@@ -649,6 +707,8 @@ typedef struct {
     unsigned (*expression)(void *, const FlowBinding *, Node *, unsigned, bool);
     bool (*evaluate)(void *, const FlowBinding *, Node *, unsigned);
     unsigned (*tuple_item)(void *, unsigned, unsigned, Token *);
+    unsigned (*iterate)(void *, const FlowBinding *, Node *, unsigned);
+    bool (*loop_bound)(void *, const FlowBinding *, Node *, unsigned);
     bool (*test)(void *, unsigned, Token *);
     bool (*store)(void *, unsigned, unsigned, Token *);
     bool (*update)(void *, const FlowBinding *, Node *, unsigned, unsigned);
@@ -672,6 +732,17 @@ static void merge_result(const FlowDriver *driver, void *driver_state, ResultFlo
     else
         flow->result = type;
     flow->returned = true;
+}
+
+static bool loop_clauses(const FlowDriver *driver, void *state, const FlowBinding *scope,
+                         Node *n, unsigned depth) {
+    if (n->bound && (!driver->loop_bound || !driver->loop_bound(state, scope, n->bound, depth)))
+        return false;
+    for (Node *clause = n->invariants; clause; clause = clause->next) {
+        unsigned condition = driver->expression(state, scope, clause, depth, false);
+        if (condition == flow_unknown || !driver->test(state, condition, clause->token)) return false;
+    }
+    return true;
 }
 
 static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Function *function,
@@ -753,14 +824,53 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             if (!block.valid) return (ResultFlow){0};
             if (block.returned) merge_result(driver, driver_state, &flow, block.result, n->token);
             flow.complete = block.complete;
-        } else if (n->kind == WHILE && n->b && n->d && n->d->kind == BLOCK && !n->d->mode &&
-                   !n->bound && !n->invariants && !n->a && !n->c) {
-            unsigned cond = driver->expression(driver_state, bindings, n->b, depth, false);
-            if (cond == flow_unknown || !driver->test(driver_state, cond, n->b->token))
+        } else if (n->kind == EACH && !n->a &&
+                   n->d && n->d->kind == BLOCK && !n->d->mode && driver->iterate) {
+            Token *name = n->name;
+            if (scope_parameter(function, name) >= 0 || local_binding(bindings, name)) {
+                driver->reject(name, "this iteration binding in principal inference");
                 return (ResultFlow){0};
-            ResultFlow loop = collect_flow(driver, driver_state, function, bindings, n->d->a, depth + 1, loops + 1);
+            }
+            if (!loop_clauses(driver, driver_state, bindings, n, depth)) return (ResultFlow){0};
+            unsigned item = driver->iterate(driver_state, bindings, n->b, depth);
+            if (item == flow_unknown) return (ResultFlow){0};
+            FlowBinding entry = {.name = name, .type = item, .previous = bindings};
+            const FlowBinding *scope = is(name, "_") ? bindings : &entry;
+            ResultFlow loop = collect_flow(driver, driver_state, function, scope, n->d->a, depth + 1, loops + 1);
             if (!loop.valid) return (ResultFlow){0};
             if (loop.returned) merge_result(driver, driver_state, &flow, loop.result, n->token);
+        } else if ((n->kind == WHILE || n->kind == FOR) && n->b && n->d && n->d->kind == BLOCK && !n->d->mode) {
+            FlowBinding initial;
+            const FlowBinding *loop_scope = bindings;
+            if (n->a) {
+                Node *setup = n->a;
+                if (!plain_binding(setup) || (!setup->mode && function->explicit_locals) ||
+                    scope_parameter(function, setup->a->token) >= 0 ||
+                    local_binding(bindings, setup->a->token)) {
+                    driver->reject(setup->token, "this counted-loop initializer in principal inference");
+                    return (ResultFlow){0};
+                }
+                unsigned type = driver->expression(driver_state, bindings, setup->b, depth, true);
+                if (type == flow_unknown) return (ResultFlow){0};
+                Token *name = setup->a->token;
+                type = setup->type ? driver->annotation(driver_state, type, setup->type, name) :
+                                     driver->freeze(driver_state, type, name);
+                if (type == flow_unknown) return (ResultFlow){0};
+                initial = (FlowBinding){.name = name, .type = type, .writable = setup->mode != 1, .previous = bindings};
+                loop_scope = &initial;
+            }
+            if (!loop_clauses(driver, driver_state, loop_scope, n, depth)) return (ResultFlow){0};
+            unsigned cond = driver->expression(driver_state, loop_scope, n->b, depth, false);
+            if (cond == flow_unknown || !driver->test(driver_state, cond, n->b->token))
+                return (ResultFlow){0};
+            ResultFlow loop = collect_flow(driver, driver_state, function, loop_scope, n->d->a, depth + 1, loops + 1);
+            if (!loop.valid) return (ResultFlow){0};
+            if (loop.returned) merge_result(driver, driver_state, &flow, loop.result, n->token);
+            if (n->c) {
+                if (n->c->kind != ASSIGN && n->c->kind != UPDATE && n->c->kind != EVAL) return (ResultFlow){0};
+                ResultFlow step = collect_flow(driver, driver_state, function, loop_scope, n->c, depth + 1, 0);
+                if (!step.valid) return (ResultFlow){0};
+            }
             // A loop can run zero times or exit through break; it is not itself a return.
         } else if (loops && (n->kind == BREAK || n->kind == CONTINUE)) {
             flow.complete = true;
@@ -827,6 +937,24 @@ static unsigned symbolic_tuple_item(void *state, unsigned tuple, unsigned positi
     unsigned field = type_field(solver, key, element);
     type_require_subtype(solver, tuple, field, site);
     return element;
+}
+
+static unsigned symbolic_iterate(void *state, const FlowBinding *bindings, Node *source, unsigned depth) {
+    SymbolicDriver *s = state;
+    PrincipalScope scope = s->scope;
+    scope.locals = bindings;
+    return principal_element(s->inference, &scope, source, depth);
+}
+
+static bool symbolic_loop_bound(void *state, const FlowBinding *bindings, Node *n, unsigned depth) {
+    SymbolicDriver *s = state;
+    PrincipalScope scope = s->scope;
+    scope.locals = bindings;
+    TypeSolver *solver = s->inference->solver;
+    unsigned bound = expression_type(s->inference, &scope, n, depth + 1);
+    type_require_subtype(solver, bound, type_atom(solver, I64, n->token), n->token);
+    type_effect_add(solver, scope.effects, 0, true);
+    return true;
 }
 
 static bool symbolic_store(void *state, unsigned src, unsigned storage, Token *site) {
@@ -907,7 +1035,7 @@ static void symbolic_reject(Token *site, const char *what) {
 }
 
 static const FlowDriver symbolic_driver = {
-    symbolic_expression, symbolic_evaluate, symbolic_tuple_item, symbolic_test, symbolic_store, symbolic_update, symbolic_write_index, symbolic_annotation, symbolic_freeze,
+    symbolic_expression, symbolic_evaluate, symbolic_tuple_item, symbolic_iterate, symbolic_loop_bound, symbolic_test, symbolic_store, symbolic_update, symbolic_write_index, symbolic_annotation, symbolic_freeze,
     symbolic_join, symbolic_step, symbolic_reject
 };
 
@@ -1242,7 +1370,7 @@ static void concrete_reject(Token *site, const char *what) {
 }
 
 static const FlowDriver concrete_driver = {
-    concrete_expression, concrete_evaluate, NULL, concrete_test, concrete_store, concrete_update, NULL, concrete_annotation, concrete_freeze,
+    concrete_expression, concrete_evaluate, NULL, NULL, NULL, concrete_test, concrete_store, concrete_update, NULL, concrete_annotation, concrete_freeze,
     concrete_join, concrete_step, concrete_reject
 };
 
@@ -1350,7 +1478,8 @@ void principal_type(Program *p, const char *name) {
     }
     for (const TypeOperation *op = type_operations(s->solver); op; op = op->next) {
         if (op->solved) continue;
-        const char *kind = op->method ? "method" : op->cast_target ? "cast" : op->formatting ? "format" : "operator";
+        const char *kind = op->method ? "method" : op->cast_target ? "cast" : op->formatting ? "format" :
+                           op->range ? "range" : "operator";
         const char *label_text = op->method ? op->method->text : op->cast_target ? type_string(op->cast_target) : op->site->text;
         printf("  %s %s (", kind, label_text);
         print_shape(s, op->left);

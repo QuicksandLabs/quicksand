@@ -8,7 +8,7 @@ enum { TYPE_INLINE_ARGUMENTS = 8 };
 typedef unsigned TypeTermId;
 typedef unsigned EffectRowId;
 typedef uint32_t TypeAtomSet;
-typedef enum { VARIABLE_SHAPE, ATOM_SHAPE, LITERAL_SHAPE, FUNCTION_SHAPE, FIELD_SHAPE, RECORD_SHAPE, LIST_SHAPE, INDEX_SHAPE, TUPLE_SHAPE, VARIANT_SHAPE, PATTERN_BIND_SHAPE } TypeTermKind;
+typedef enum { VARIABLE_SHAPE, ATOM_SHAPE, LITERAL_SHAPE, FUNCTION_SHAPE, FIELD_SHAPE, RECORD_SHAPE, LIST_SHAPE, INDEX_SHAPE, TUPLE_SHAPE, ITERABLE_SHAPE, GENERATOR_SHAPE, VARIANT_SHAPE, PATTERN_BIND_SHAPE } TypeTermKind;
 
 typedef struct {
     TypeTermKind kind;
@@ -46,7 +46,7 @@ typedef struct TypeOperation {
     Token *method;
     const TypeTermId *arguments;
     unsigned count;
-    bool binary, formatting, solved;
+    bool binary, formatting, range, solved;
     struct TypeOperation *next;
 } TypeOperation;
 
@@ -74,6 +74,8 @@ TypeTermId type_index_shape(TypeSolver *s, TypeTermId index, TypeTermId result, 
 void type_check_indexes(TypeSolver *s, bool concrete);
 bool type_plain_list(Type type);
 TypeTermId type_list_shape(TypeSolver *s, TypeTermId element, Token *site);
+TypeTermId type_iterable_shape(TypeSolver *s, TypeTermId element, EffectRowId effects, bool generator, Token *site);
+TypeTermId type_range_operation(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site);
 TypeTermId type_tuple_shape(TypeSolver *s, const TypeTermId *fields, unsigned count, Token *site);
 TypeTermId type_variant_shape(TypeSolver *s, Token *variant, Module *scope, const TypeTermId *fields, unsigned count);
 TypeTermId type_pattern_binding(TypeSolver *s, Token *name, TypeTermId result);

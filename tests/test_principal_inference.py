@@ -946,6 +946,46 @@ print(go(11))
         self.source('display_it(x, name) { return f"value {x}: {name}" }\nprint(display_it(3, "sample"))')
         self.assertEqual(self.command("run", "--check-principal", "display_it").stdout, b"value 3: sample\n")
 
+    def test_generator_constraints_flow_through_ranges_filters_and_reductions(self):
+        self.source("""
+total(limit) { return sum(x * x for x in 0..limit if x > 0) }
+print(total(4))
+""")
+        proof = self.command("lower", "--principal", "total").stdout
+        self.assertIn(b"range ..", proof)
+        self.assertEqual(self.command("run", "--check-principal", "total").stdout, b"30\n")
+
+    def test_list_comprehensions_and_generator_materialization_share_item_bounds(self):
+        self.source("""
+collect(limit) { return list(x + 1 for x in 0..limit) }
+select(limit) { return [x * x for x in 0..limit if x > 0] }
+print(collect(3), select(4))
+""")
+        self.assertEqual(self.command("run", "--check-principal", "collect").stdout, b"[1, 2, 3, 4] [1, 4, 9, 16]\n")
+        self.assertEqual(self.command("run", "--check-principal", "select").stdout, b"[1, 2, 3, 4] [1, 4, 9, 16]\n")
+
+    def test_for_each_keeps_iteration_bindings_lexical(self):
+        self.source("""
+last(xs, fallback) {
+    mut result = fallback
+    for item in xs { result = item }
+    return result
+}
+print(last([4, 6], 0), last([false, true], false))
+""")
+        self.assertEqual(self.command("run", "--check-principal", "last").stdout, b"6 true\n")
+
+    def test_principal_counted_for_uses_one_scoped_storage_type(self):
+        self.source("""
+visit(count) {
+    mut total = 0
+    for (mut cursor = count; cursor > 0; cursor -= 1) { total += cursor }
+    return total
+}
+print(visit(4), visit(0))
+""")
+        self.assertEqual(self.command("run", "--check-principal", "visit").stdout, b"10 0\n")
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("parts(xs) { return xs[1:] }", "parts", 1)
         self.assertIn(b"this expression in principal inference", failure.stderr)

@@ -301,6 +301,12 @@ TypeTermId type_cast_operation(TypeSolver *s, TypeTermId value, Type target, Mod
     return result;
 }
 
+TypeTermId type_range_operation(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site) {
+    TypeTermId result = type_operator(s, ADD, left, right, true, module, site);
+    s->last_operation->range = true;
+    return result;
+}
+
 TypeTermId type_format_operation(TypeSolver *s, TypeTermId value, Module *module, Token *site) {
     TypeTermId result = type_operator(s, POS, value, 0, false, module, site);
     s->last_operation->formatting = true;
@@ -374,6 +380,11 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
     Type left = type_single_atom(s, op->left);
     Type right = op->binary ? type_single_atom(s, op->right) : UNKNOWN;
     if (!left || (op->binary && !right)) return UNKNOWN;
+    if (op->range) {
+        if (!integer(left) || !integer(right) || ((left | right) & TAINT))
+            error(op->site, "range endpoints must be untainted integers");
+        return type_concrete_join(left, right, op->site);
+    }
     if (op->formatting) {
         if (string(left)) return left;
         if (integer(left) || floating(left) || unqualified(left) == BOOL) return ASCII | (left & TAINT);
@@ -524,6 +535,22 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
         }
         if (a->term.kind == VARIABLE_SHAPE || b->term.kind == VARIABLE_SHAPE ||
             (a->term.kind == ATOM_SHAPE && a->term.atom == NEVER)) continue;
+        if (b->term.kind == ITERABLE_SHAPE) {
+            TypeTermId item = b->term.result;
+            if (a->term.kind == LIST_SHAPE || a->term.kind == GENERATOR_SHAPE) {
+                type_require_subtype(s, a->term.result, item, bound.site);
+                if (a->term.kind == GENERATOR_SHAPE)
+                    type_effect_include(s, a->term.effects, b->term.effects, bound.site);
+                continue;
+            }
+            Type source = a->term.kind == ATOM_SHAPE ? a->term.atom : UNKNOWN;
+            Type element_type = type_plain_list(source) || string(source) ? element(source) :
+                                table_type(source) ? table_key(source) | table_taint(source) : UNKNOWN;
+            if (!element_type) unsupported(bound.site, "this iterable shape in principal inference");
+            TypeTermId concrete = type_atom(s, element_type, bound.site);
+            type_require_subtype(s, concrete, item, bound.site);
+            continue;
+        }
         if (solve_tuple_access(s, &a->term, &b->term, bound.site)) continue;
         if ((a->term.kind == TUPLE_SHAPE || tuple_atom(&a->term)) &&
             (b->term.kind == TUPLE_SHAPE || tuple_atom(&b->term))) {
@@ -706,6 +733,14 @@ TypeTermId type_tuple_shape(TypeSolver *s, const TypeTermId *fields, unsigned co
     if (count > MAX_ARGS) error(site, "too many tuple fields");
     TypeTermId id = shape(s, TUPLE_SHAPE, site);
     shape_arguments(&s->nodes[id].term, fields, count);
+    return id;
+}
+
+TypeTermId type_iterable_shape(TypeSolver *s, TypeTermId element, EffectRowId effects, bool generator, Token *site) {
+    TypeTermId id = shape(s, generator ? GENERATOR_SHAPE : ITERABLE_SHAPE, site);
+    s->nodes[id].term.result = element;
+    s->nodes[id].term.effects = effects;
+    s->nodes[id].term.field = site;
     return id;
 }
 
