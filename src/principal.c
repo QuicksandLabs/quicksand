@@ -22,7 +22,7 @@ static const FlowBinding *local_binding(const FlowBinding *binding, Token *name)
 }
 
 static bool principal_atom(Type type) {
-    return type_atom_set(type) || string(type);
+    return type_atom_set(type) || string(type) || type_plain_list(type);
 }
 
 static bool plain_binding(Node *n) {
@@ -118,6 +118,14 @@ static TypeTermId named_type(Inference *s, const PrincipalScope *scope, Function
     return infer_function(s, f, scope, depth + 1, NULL);
 }
 
+static TypeTermId symbolic_operation(Inference *s, const PrincipalScope *scope, Operator op,
+                                     TypeTermId left, TypeTermId right, bool binary, Token *site) {
+    if (op <= RIGHT || op == NEG)
+        // Range checks and failure handling depend on lowering and proof facts.
+        type_effect_add(s->solver, scope->effects, 0, true);
+    return type_operator(s->solver, op, left, right, binary, site);
+}
+
 static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
     if (depth >= PRINCIPAL_DEPTH) error(n->token, "principal inference nesting limit reached");
     switch (n->kind) {
@@ -137,9 +145,37 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             ((n->token->kind == NUMBER || n->token->kind == REAL) && !n->name))
             return type_literal(s->solver, n);
         unsupported(n->token, "this literal in principal inference");
-    case UNARY:
+    case UNARY: {
         if (n->mode == NEG && literal(n) && !n->a->name) return type_literal(s->solver, n);
-        unsupported(n->token, "this unary expression in principal inference");
+        unsigned operand = expression_type(s, scope, n->a, depth + 1);
+        return symbolic_operation(s, scope, n->mode, operand, 0, false, n->token);
+    }
+    case BINARY: {
+        unsigned left = expression_type(s, scope, n->a, depth + 1);
+        unsigned right = expression_type(s, scope, n->b, depth + 1);
+        if (is(n->token, "&&") || is(n->token, "||")) {
+            type_require_subtype(s->solver, left, type_boolean(), n->a->token);
+            type_require_subtype(s->solver, right, type_boolean(), n->b->token);
+            return type_boolean();
+        }
+        return symbolic_operation(s, scope, n->mode, left, right, true, n->token);
+    }
+    case CHAIN: {
+        if (n->b->next || n->b->mode == CONTAINS)
+            unsupported(n->token, "this comparison chain in principal inference");
+        unsigned left = expression_type(s, scope, n->a, depth + 1);
+        unsigned right = expression_type(s, scope, n->b->a, depth + 1);
+        return symbolic_operation(s, scope, n->b->mode, left, right, true, n->b->token);
+    }
+    case INDEX: {
+        unsigned receiver = expression_type(s, scope, n->a, depth + 1);
+        unsigned index = expression_type(s, scope, n->b, depth + 1);
+        unsigned result = type_variable(s->solver, n->token);
+        unsigned access = type_index_shape(s->solver, index, result, false, n->token);
+        type_require_subtype(s->solver, receiver, access, n->token);
+        type_effect_add(s->solver, scope->effects, 0, true);
+        return result;
+    }
     case FIELD: {
         unsigned receiver = expression_type(s, scope, n->a, depth + 1);
         unsigned result = type_variable(s->solver, n->token);
@@ -210,6 +246,12 @@ static void print_shape(const Inference *s, unsigned id) {
         }
         printf("}");
         break;
+    case INDEX_SHAPE:
+        printf("%s[", t->writable ? "writable" : "readable");
+        print_shape(s, type_arguments_of(t)[0]);
+        printf("] -> ");
+        print_shape(s, t->result);
+        break;
     case FIELD_SHAPE:
         printf("{%s: ", t->field->text);
         print_shape(s, t->result);
@@ -230,6 +272,8 @@ typedef struct {
     bool (*evaluate)(void *, const FlowBinding *, Node *, unsigned);
     bool (*test)(void *, unsigned, Token *);
     bool (*store)(void *, unsigned, unsigned, Token *);
+    bool (*update)(void *, const FlowBinding *, Node *, unsigned, unsigned);
+    bool (*write_index)(void *, const FlowBinding *, Node *, unsigned);
     unsigned (*annotation)(void *, unsigned, Type, Token *);
     unsigned (*freeze)(void *, unsigned, Token *);
     unsigned (*join)(void *, unsigned, unsigned, Token *);
@@ -290,6 +334,16 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             FlowBinding *entry = count < INLINE_LOCALS ? &locals[count++] : allocate(sizeof(*entry));
             *entry = (FlowBinding){.name = name, .type = type, .previous = bindings, .writable = n->mode == 2};
             bindings = entry;
+        } else if (n->kind == ASSIGN && !n->mode && !n->type && !n->name && !n->bound &&
+                   n->a->kind == INDEX && driver->write_index) {
+            if (!driver->write_index(driver_state, bindings, n, depth)) return (ResultFlow){0};
+        } else if (n->kind == UPDATE && n->a->kind == IDENT) {
+            const FlowBinding *prior = local_binding(bindings, n->a->token);
+            if (!prior || !prior->writable) {
+                driver->reject(n->a->token, "compound assignment to this binding in principal inference");
+                return (ResultFlow){0};
+            }
+            if (!driver->update(driver_state, bindings, n, depth, prior->type)) return (ResultFlow){0};
         } else if (n->kind == EVAL && driver->evaluate) {
             if (!driver->evaluate(driver_state, bindings, n->a, depth)) return (ResultFlow){0};
         } else if (n->kind == RETURN && n->a) {
@@ -366,6 +420,37 @@ static bool symbolic_store(void *state, unsigned src, unsigned storage, Token *s
     return true;
 }
 
+static bool symbolic_update(void *state, const FlowBinding *locals, Node *n, unsigned depth, unsigned storage) {
+    SymbolicDriver *s = state;
+    PrincipalScope scope = s->scope;
+    scope.locals = locals;
+    unsigned right = n->b ? expression_type(s->inference, &scope, n->b, depth + 1) : storage;
+    unsigned result = symbolic_operation(s->inference, &scope, n->mode, storage, right, true, n->token);
+    type_require_store(s->inference->solver, result, storage, n->a->token);
+    return true;
+}
+
+static bool symbolic_write_index(void *state, const FlowBinding *locals, Node *n, unsigned depth) {
+    SymbolicDriver *s = state;
+    PrincipalScope scope = s->scope;
+    scope.locals = locals;
+    Node *place = n->a;
+    if (place->a->kind != IDENT) unsupported(place->token, "this nested writable index in principal inference");
+    const FlowBinding *local = local_binding(locals, place->a->token);
+    if ((local && !local->writable) || (!local && parameter_index(scope.function, place->a->token) < 0))
+        unsupported(place->token, "this indexed assignment target in principal inference");
+    TypeSolver *solver = s->inference->solver;
+    unsigned receiver = expression_type(s->inference, &scope, place->a, depth + 1);
+    unsigned index = expression_type(s->inference, &scope, place->b, depth + 1);
+    unsigned value = expression_type(s->inference, &scope, n->b, depth + 1);
+    unsigned storage = type_variable(solver, place->token);
+    unsigned access = type_index_shape(solver, index, storage, true, place->token);
+    type_require_subtype(solver, receiver, access, place->token);
+    type_require_store(solver, value, storage, n->token);
+    type_effect_add(solver, scope.effects, 0, true);
+    return true;
+}
+
 static unsigned symbolic_annotation(void *state, unsigned src, Type declared, Token *site) {
     SymbolicDriver *s = state;
     unsigned storage = type_atom(s->inference->solver, declared, site);
@@ -404,7 +489,7 @@ static void symbolic_reject(Token *site, const char *what) {
 }
 
 static const FlowDriver symbolic_driver = {
-    symbolic_expression, symbolic_evaluate, symbolic_test, symbolic_store, symbolic_annotation, symbolic_freeze,
+    symbolic_expression, symbolic_evaluate, symbolic_test, symbolic_store, symbolic_update, symbolic_write_index, symbolic_annotation, symbolic_freeze,
     symbolic_join, symbolic_step, symbolic_reject
 };
 
@@ -531,6 +616,8 @@ static Type call_shape(Program *p, Function *f, const Type *args, TypeSolver *so
         type_require_subtype(s.solver, actual, type_arguments_of(&scheme)[j], site);
     }
     solve_inference(&s, &scheme, f->name);
+    type_check_operators(s.solver);
+    type_check_indexes(s.solver, true);
     type_check_stores(s.solver, true);
     return type_single_atom(s.solver, scheme.result);
 }
@@ -609,8 +696,12 @@ static Node *exact_body(Function *f, Node *body, const Type *args) {
 
 static TypeAtomSet exact_alternatives(Program *p, const ExactScope *scope, Node *n, ExactBudget *budget);
 
+static bool exact_operator_node(Node *n) {
+    return n->kind == UNARY || n->kind == BINARY || (n->kind == CHAIN && !n->b->next && n->b->mode != CONTAINS);
+}
+
 static Type exact_expression(Program *p, const ExactScope *scope, Node *n, ExactBudget *budget) {
-    if (n->kind == CONDITIONAL || n->kind == CALL || n->kind == METHOD) {
+    if (n->kind == CONDITIONAL || n->kind == CALL || n->kind == METHOD || exact_operator_node(n)) {
         TypeAtomSet bounds = exact_alternatives(p, scope, n, budget);
         // An unresolved recursive result cannot select an argument or a local type.
         return bounds & exact_bottom ? UNKNOWN : type_atom_singleton(bounds);
@@ -662,6 +753,15 @@ static bool concrete_store(void *state, unsigned src, unsigned storage, Token *s
     return src == storage;
 }
 
+static bool concrete_update(void *state, const FlowBinding *locals, Node *n, unsigned depth, unsigned storage) {
+    ConcreteDriver *s = state;
+    ExactScope scope = s->scope;
+    scope.locals = locals;
+    (void)depth;
+    Type right = n->b ? exact_expression(s->program, &scope, n->b, s->budget) : storage;
+    return right == storage && type_scalar_result(n->mode, storage) == storage;
+}
+
 static unsigned concrete_annotation(void *state, unsigned src, Type declared, Token *site) {
     (void)state;
     (void)site;
@@ -695,7 +795,7 @@ static void concrete_reject(Token *site, const char *what) {
 }
 
 static const FlowDriver concrete_driver = {
-    concrete_expression, concrete_evaluate, concrete_test, concrete_store, concrete_annotation, concrete_freeze,
+    concrete_expression, concrete_evaluate, concrete_test, concrete_store, concrete_update, NULL, concrete_annotation, concrete_freeze,
     concrete_join, concrete_step, concrete_reject
 };
 
@@ -709,6 +809,18 @@ static TypeAtomSet exact_statements(Program *p, ExactScope frame, Node *body, Ex
 
 static TypeAtomSet exact_alternatives(Program *p, const ExactScope *scope, Node *n, ExactBudget *budget) {
     if (!budget->remaining) return 0;
+    if (exact_operator_node(n)) {
+        --budget->remaining;
+        bool unary = n->kind == UNARY;
+        Type left = exact_expression(p, scope, n->a, budget);
+        if (!type_atom_set(left)) return 0;
+        Node *right = unary ? NULL : n->kind == CHAIN ? n->b->a : n->b;
+        if (right && exact_expression(p, scope, right, budget) != left) return 0;
+        if (n->kind == BINARY && (is(n->token, "&&") || is(n->token, "||")))
+            return left == BOOL ? type_atom_set(BOOL) : 0;
+        Operator op = n->kind == CHAIN ? n->b->mode : n->mode;
+        return type_atom_set(type_scalar_result(op, left));
+    }
     if (n->kind != CONDITIONAL && n->kind != CALL && n->kind != METHOD)
         return type_atom_set(exact_leaf(scope, n, budget));
     --budget->remaining;
@@ -759,6 +871,7 @@ void principal_type(Program *p, const char *name) {
     Inference *s = &inference;
     const TypeTerm *type = type_term(s->solver, infer_function(s, f, NULL, 0, NULL));
     solve_inference(s, type, f->name);
+    type_check_indexes(s->solver, false);
     type_check_stores(s->solver, false);
     printf("%s(", f->name->text);
     for (int j = 0; j < f->count; ++j) {
@@ -786,6 +899,18 @@ void principal_type(Program *p, const char *name) {
         for (unsigned j = 0; j < EFFECT_COUNT; ++j)
             if (effects & (1u << j)) printf(" %s", effect_name(j));
         if (open) printf(" ...");
+        printf("\n");
+    }
+    for (const TypeOperation *op = type_operations(s->solver); op; op = op->next) {
+        if (op->solved) continue;
+        printf("  operator %s (", op->site->text);
+        print_shape(s, op->left);
+        if (op->binary) {
+            printf(", ");
+            print_shape(s, op->right);
+        }
+        printf(") -> ");
+        print_shape(s, op->result);
         printf("\n");
     }
     for (const TypeStore *store = type_stores(s->solver); store; store = store->next) {

@@ -35,7 +35,8 @@ struct TypeSolver {
     EffectRow *rows;
     unsigned row_count, row_capacity;
     TypeStore *stores, *last_store;
-    unsigned store_count;
+    unsigned store_count, operation_count;
+    TypeOperation *operations, *last_operation;
     unsigned node_count, node_capacity, edge_count, edge_capacity, variables, work;
 };
 
@@ -81,6 +82,18 @@ Type type_concrete_join(Type a, Type b, Token *where) {
         error(where, "choosing between function values at run time needs a declared function type, "
                      "such as fn(int) -> int f = a if c else b");
     error(where, "incompatible types %s and %s, use an explicit cast", type_string(a), type_string(b));
+}
+
+Type type_scalar_result(Operator op, Type operands) {
+    bool boolean = unqualified(operands) == BOOL;
+    bool numeric = integer(operands) || floating(operands);
+    if (op >= EQ && op <= GE)
+        return numeric || (boolean && (op == EQ || op == NE)) ? BOOL | (operands & TAINT) : UNKNOWN;
+    if (op == NOT) return boolean ? operands : UNKNOWN;
+    if (!numeric || (floating(operands) && ((op >= LEFT && op <= BIT_XOR) || op == INVERT)))
+        return UNKNOWN;
+    if (op == DIV && integer(operands)) return (width(operands) <= 16 ? F32 : F64) | (operands & TAINT);
+    return operands;
 }
 
 void type_add_lower_bound(TypeBounds *bounds, Type lower, Token *site) {
@@ -229,8 +242,75 @@ static void solve_effect_rows(TypeSolver *s) {
     }
 }
 
-void type_solve(TypeSolver *s) {
-    for (unsigned i = 1; i < s->edge_count; ++i) {
+TypeTermId type_operator(TypeSolver *s, Operator op, TypeTermId left, TypeTermId right,
+                         bool binary, Token *site) {
+    if (s->operation_count == SOLVER_EDGES) error(site, "type solver operation limit reached");
+    ++s->operation_count;
+    TypeOperation *operation = allocate(sizeof(*operation));
+    *operation = (TypeOperation){.left = left, .right = right, .op = op, .site = site,
+                                 .binary = binary, .result = type_variable(s, site)};
+    if (s->last_operation) s->last_operation->next = operation;
+    else s->operations = operation;
+    s->last_operation = operation;
+    return operation->result;
+}
+
+const TypeOperation *type_operations(const TypeSolver *s) {
+    return s->operations;
+}
+
+void type_check_operators(TypeSolver *s) {
+    for (const TypeOperation *operation = s->operations; operation; operation = operation->next)
+        if (!operation->solved) unsupported(operation->site, "this unresolved operator in principal inference");
+}
+
+static bool waits_for_operator(const TypeSolver *s, TypeTermId value) {
+    for (const TypeOperation *producer = s->operations; producer; producer = producer->next)
+        if (!producer->solved && (producer->result == value ||
+            (s->nodes[producer->result].seen[value / 64] & (UINT64_C(1) << (value % 64))))) return true;
+    return false;
+}
+
+static Type operator_representation(const TypeSolver *s, const TypeOperation *op) {
+    Type left = type_single_atom(s, op->left);
+    Type right = op->binary ? type_single_atom(s, op->right) : UNKNOWN;
+    if (!left || (op->binary && !right)) return UNKNOWN;
+    bool left_scalar = integer(left) || floating(left) || unqualified(left) == BOOL;
+    bool right_scalar = integer(right) || floating(right) || unqualified(right) == BOOL;
+    if (!left_scalar || (op->binary && !right_scalar)) return UNKNOWN;
+    if (op->binary) {
+        const TypeTerm *a = type_term(s, op->left), *b = type_term(s, op->right);
+        if (a->kind == LITERAL_SHAPE && b->kind != LITERAL_SHAPE)
+            left = parse_literal(a->literal, UNKNOWN, right).type;
+        else if (b->kind == LITERAL_SHAPE && a->kind != LITERAL_SHAPE)
+            right = parse_literal(b->literal, UNKNOWN, left).type;
+    }
+    Type operand = op->binary ? type_concrete_join(left, right, op->site) : left;
+    Type result = type_scalar_result(op->op, operand);
+    if (!result) error(op->site, "operator '%s' is not defined for %s", op->site->text, type_string(operand));
+    return result;
+}
+
+static bool solve_operations(TypeSolver *s, bool provisional) {
+    for (TypeOperation *op = s->operations; op; op = op->next) {
+        if (op->solved) continue;
+        if (++s->work > SOLVER_WORK) error(op->site, "type solver work limit reached");
+        if (!provisional && (waits_for_operator(s, op->left) ||
+            (op->binary && waits_for_operator(s, op->right)))) continue;
+        Type result = operator_representation(s, op);
+        if (!result) continue;
+        TypeTermId bound = type_atom(s, result, op->site);
+        type_require_subtype(s, bound, op->result, op->site);
+        op->representation = result;
+        op->solved = true;
+        // Establish all transitive uses before choosing any other operand representation.
+        return true;
+    }
+    return false;
+}
+
+static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
+    for (; i < s->edge_count; ++i) {
         Bound bound = s->edges[i];
         TypeSlot *a = &s->nodes[bound.lower], *b = &s->nodes[bound.upper];
         if (a->term.kind == VARIABLE_SHAPE) {
@@ -250,6 +330,13 @@ void type_solve(TypeSolver *s) {
         } else if (a->term.kind == FIELD_SHAPE && b->term.kind == FIELD_SHAPE &&
                    is(a->term.field, b->term.field->text)) {
             type_require_subtype(s, a->term.result, b->term.result, bound.site);
+        } else if (a->term.kind == ATOM_SHAPE && b->term.kind == INDEX_SHAPE) {
+            if (!type_plain_list(a->term.atom))
+                unsupported(bound.site, "this indexed storage in principal inference");
+            Type item = element(a->term.atom) | (a->term.atom & TAINT);
+            TypeTermId upper = b->term.result;
+            TypeTermId lower = type_atom(s, item, bound.site);
+            type_require_subtype(s, lower, upper, bound.site);
         } else if (a->term.kind == RECORD_SHAPE && b->term.kind == FIELD_SHAPE) {
             bool found = false;
             for (unsigned j = 0; j < a->term.count; ++j) {
@@ -270,6 +357,19 @@ void type_solve(TypeSolver *s) {
                 error(bound.site, "incompatible types in algebraic inference");
         }
     }
+    return i;
+}
+
+void type_solve(TypeSolver *s) {
+    unsigned next = 1;
+    do {
+        next = solve_type_edges(s, next);
+    } while (solve_operations(s, false) || solve_operations(s, true));
+    // A known input can seed a monomorphic cycle, but further bounds must not
+    // change the representation assumed when its operators were discharged.
+    for (const TypeOperation *op = s->operations; op; op = op->next)
+        if (op->solved && operator_representation(s, op) != op->representation)
+            error(op->site, "operator result is not stable under recursive principal inference");
     solve_effect_rows(s);
 }
 
@@ -342,6 +442,35 @@ TypeTermId type_field(TypeSolver *s, Token *name, TypeTermId result) {
     t->field = name;
     t->result = result;
     return id;
+}
+
+bool type_plain_list(Type type) {
+    if (!(type & LIST) || pointer_type(type) || table_type(type) || row_record(type) || view_list(type))
+        return false;
+    Type leaf = list_leaf(type);
+    return type_atom_set(unqualified(leaf)) || string(leaf) || integer(leaf);
+}
+
+TypeTermId type_index_shape(TypeSolver *s, TypeTermId index, TypeTermId result, bool write, Token *site) {
+    TypeTermId id = shape(s, INDEX_SHAPE, site);
+    TypeTerm *t = &s->nodes[id].term;
+    t->result = result;
+    t->field = site;
+    t->writable = write;
+    shape_arguments(t, &index, 1);
+    return id;
+}
+
+void type_check_indexes(TypeSolver *s, bool concrete) {
+    for (TypeTermId id = 0; id < s->node_count; ++id) {
+        const TypeTerm *access = &s->nodes[id].term;
+        if (access->kind != INDEX_SHAPE) continue;
+        Type index = type_single_atom(s, type_arguments_of(access)[0]);
+        if (!index && concrete) unsupported(access->field, "an unresolved index type in principal inference");
+        if (index && !integer(index)) error(access->field, "index must be an integer in principal inference");
+        if (concrete && !type_single_atom(s, access->result))
+            unsupported(access->field, "an unresolved indexed storage type in principal inference");
+    }
 }
 
 TypeTermId type_record(TypeSolver *s, const TypeTermId *fields, unsigned count, Token *site) {

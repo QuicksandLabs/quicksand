@@ -376,13 +376,13 @@ print(relay(true, (int8) 4))
         self.assertIn(b"relay: checked result int64", self.command("lower", "--inference").stdout)
         self.assertEqual(self.command("run").stdout, b"4\n")
 
-    def test_compound_writes_keep_existing_operation_checks(self):
+    def test_compound_writes_share_operator_and_store_constraints(self):
         self.source("""
 change(x, y) { mut value = x; value |= y; return value }
 print(change(5, 8))
 """)
-        self.assertIn(b"change: checked result int", self.command("lower", "--inference").stdout)
-        self.assertEqual(self.command("run").stdout, b"13\n")
+        self.assertIn(b"change: seedable result int", self.command("lower", "--inference").stdout)
+        self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"13\n")
 
     def test_duplicate_or_immutable_reassignment_preserves_diagnostics(self):
         for statements in ("let x = true", "let y = x; let y = false",
@@ -623,7 +623,66 @@ speak(str input) {
         error = self.command("check", "--check-principal", "speak", status=1).stderr
         self.assertIn(b"undeclared outcome", error)
 
+    def test_principal_operator_constraints_solve_after_argument_types_arrive(self):
+        source = "combine(x) { return (x + 3) * x }"
+        report = self.report(source, "combine").stdout
+        self.assertIn(b"operator + (t0, int)", report)
+        self.assertIn(b"operator *", report)
+        self.source(source + "\nprint(combine((int8) 2), combine(4.5))")
+        self.assertEqual(self.command("run", "--check-principal", "combine").stdout, b"10 33.75\n")
+        self.source(source + "\nprint(combine(true))")
+        invalid = self.command("check", "--check-principal", "combine", status=1)
+        self.assertIn(b"incompatible types", invalid.stderr)
+
+    def test_checked_comparisons_and_arithmetic_can_seed_a_recursive_result(self):
+        self.source("""
+reduce(a, b, zero) {
+    if b != zero { return reduce(b, a % b, zero) }
+    return a
+}
+print(reduce(21, 14, 0), reduce(48, 18, 0))
+""")
+        report = self.command("lower", "--inference").stdout
+        self.assertIn(b"reduce: recursive seed result int", report)
+        self.assertEqual(self.command("run", "--check-principal", "reduce").stdout, b"7 6\n")
+
+    def test_boolean_flow_composes_with_comparisons(self):
+        self.source("""
+between(lower, value, upper) { return lower <= value && !(value > upper) }
+print(between(1, 4, 6), between(1, 7, 6))
+""")
+        self.assertEqual(self.command("run", "--check-principal", "between").stdout, b"true false\n")
+
+    def test_principal_index_constraints_infer_plain_list_element_types(self):
+        report = self.report("peek(items, i) { return items[i] }", "peek").stdout
+        self.assertIn(b"t0 <: readable[t1] -> t2", report)
+        self.source("peek(items, i) { return items[i] }\nprint(peek([2, 5], 1), peek([false, true], 0))")
+        self.assertEqual(self.command("run", "--check-principal", "peek").stdout, b"5 false\n")
+
+    def test_indexed_writes_keep_the_element_storage_type(self):
+        source = """
+replace(xs, i, value) {
+    mut data = xs
+    data[i] = value
+    return data[i]
+}
+"""
+        report = self.report(source, "replace").stdout
+        self.assertIn(b"t0 <: writable[t1] -> t3", report)
+        self.assertIn(b"store t2 into t3", report)
+        self.source(source + "print(replace([(int8) 1, (int8) 2], 1, (int8) 9))")
+        self.assertEqual(self.command("run", "--check-principal", "replace").stdout, b"9\n")
+        self.source(source + "print(replace([(int8) 1, (int8) 2], 1, (int64) 512))")
+        error = self.command("check", "--check-principal", "replace", status=1).stderr
+        self.assertIn(b"incompatible store type in algebraic inference", error)
+
+    def test_indexed_access_does_not_discharge_wrong_indexes_or_immutable_stores(self):
+        bad = self.report("bad(list(int) xs, bool i) { return xs[i] }", "bad", 1)
+        self.assertIn(b"index must be an integer", bad.stderr)
+        bad = self.report("bad(xs, i, v) { let saved = xs; saved[i] = v; return saved[i] }", "bad", 1)
+        self.assertIn(b"indexed assignment target", bad.stderr)
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
-        failure = self.report("increment(x) { return x + 1 }", "increment", 1)
+        failure = self.report("cast_it(x) { return (int) x }", "cast_it", 1)
         self.assertIn(b"this expression in principal inference", failure.stderr)
         self.output("increment(x) { return x + 1 }\nprint(increment(4))", "5\n")

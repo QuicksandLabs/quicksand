@@ -292,9 +292,9 @@ Ref math_op(Check *s, Token *t, Operator op, Ref a, Ref b) {
     bool unary = op >= NEG && op <= POS;
     Type ty = unary ? a.type : type_concrete_join(a.type, b.type, t);
     if (op == ADD && string(ty)) return text_sum(s, t, a, b, ty);
-    if (op == NOT) {
-        if (unqualified(ty) != BOOL) error(t, "'!' requires bool");
-    } else if (!integer(ty) && (!floating(ty) || (op >= LEFT && op <= BIT_XOR) || op == INVERT)) {
+    Type result = type_scalar_result(op, ty);
+    if (!result) {
+        if (op == NOT) error(t, "'!' requires bool");
         error(t, "operator '%s' is not defined for %s", t->text, type_string(ty));
     }
     if (op == DIV && integer(ty)) {
@@ -303,8 +303,6 @@ Ref math_op(Check *s, Token *t, Operator op, Ref a, Ref b) {
     }
     a = convert(s, t, a, ty, false);
     if (!unary) b = convert(s, t, b, ty, false);
-    Type result = op == DIV && integer(ty) ? (width(ty) <= 16 ? F32 : F64) : ty;
-    result |= ty & TAINT;
     uint64_t bits;
     if (a.known && (unary || b.known)) {
         Fault fault = calculate(ty, op, a.bits, b.bits, &bits);

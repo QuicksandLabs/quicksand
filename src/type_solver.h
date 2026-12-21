@@ -8,7 +8,7 @@ enum { TYPE_INLINE_ARGUMENTS = 8 };
 typedef unsigned TypeTermId;
 typedef unsigned EffectRowId;
 typedef uint32_t TypeAtomSet;
-typedef enum { VARIABLE_SHAPE, ATOM_SHAPE, LITERAL_SHAPE, FUNCTION_SHAPE, FIELD_SHAPE, RECORD_SHAPE } TypeTermKind;
+typedef enum { VARIABLE_SHAPE, ATOM_SHAPE, LITERAL_SHAPE, FUNCTION_SHAPE, FIELD_SHAPE, RECORD_SHAPE, INDEX_SHAPE } TypeTermKind;
 
 typedef struct {
     TypeTermKind kind;
@@ -19,6 +19,7 @@ typedef struct {
     const TypeTermId *extra_args;
     Token *field;
     Node *literal;
+    bool writable;
 } TypeTerm;
 
 static inline const TypeTermId *type_arguments_of(const TypeTerm *term) {
@@ -35,6 +36,15 @@ typedef struct TypeStore {
     struct TypeStore *next;
 } TypeStore;
 
+typedef struct TypeOperation {
+    TypeTermId left, right, result;
+    Operator op;
+    Type representation;
+    Token *site;
+    bool binary, solved;
+    struct TypeOperation *next;
+} TypeOperation;
+
 typedef struct TypeSolver TypeSolver;
 
 /* Streaming checked lower bounds at a concrete ABI boundary. */
@@ -44,6 +54,7 @@ typedef struct {
 
 bool type_concrete_subtype(Type from, Type to);
 Type type_concrete_join(Type a, Type b, Token *site);
+Type type_scalar_result(Operator op, Type operands);
 void type_add_lower_bound(TypeBounds *bounds, Type lower, Token *site);
 
 TypeSolver *type_solver(void);
@@ -54,6 +65,9 @@ TypeTermId type_atom(TypeSolver *s, Type atom, Token *site);
 TypeTermId type_literal(TypeSolver *s, Node *literal);
 TypeTermId type_function(TypeSolver *s, const TypeTermId *args, unsigned count, TypeTermId result, EffectRowId effects, Token *site);
 TypeTermId type_field(TypeSolver *s, Token *name, TypeTermId result);
+TypeTermId type_index_shape(TypeSolver *s, TypeTermId index, TypeTermId result, bool write, Token *site);
+void type_check_indexes(TypeSolver *s, bool concrete);
+bool type_plain_list(Type type);
 TypeTermId type_record(TypeSolver *s, const TypeTermId *fields, unsigned count, Token *site);
 void type_require_subtype(TypeSolver *s, TypeTermId lower, TypeTermId upper, Token *site);
 EffectRowId type_effect_row(TypeSolver *s, Token *site);
@@ -64,6 +78,9 @@ unsigned type_effects(const TypeSolver *s, EffectRowId row, bool *open);
 void type_solve(TypeSolver *s);
 void type_require_store(TypeSolver *s, TypeTermId value, TypeTermId storage, Token *site);
 void type_check_stores(TypeSolver *s, bool concrete);
+TypeTermId type_operator(TypeSolver *s, Operator op, TypeTermId left, TypeTermId right, bool binary, Token *site);
+const TypeOperation *type_operations(const TypeSolver *s);
+void type_check_operators(TypeSolver *s);
 const TypeStore *type_stores(const TypeSolver *s);
 bool type_result_seeded(const TypeSolver *s, TypeTermId result, const TypeTermId *inputs, unsigned count);
 Type type_single_atom(const TypeSolver *s, TypeTermId id);
