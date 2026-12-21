@@ -1239,6 +1239,66 @@ print(change(Point(3, 8), 6))
         self.source(source)
         self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"9\n")
 
+    def test_generator_table_comprehensions_infer_shape_and_preserve_order(self):
+        source = """
+int err(WriteFailed) produce(int n) { print("item", n); return n }
+collect(int limit) { return {x: x + 1 for x in (produce(n) for n in 1..limit) if x > 1} }
+keys(int limit) { return {x % 2 for x in (n for n in 1..limit)} }
+"""
+        report = self.report(source, "collect").stdout
+        self.assertIn(b"-> dict(", report)
+        self.assertIn(b"io.write", report)
+        self.assertIn(b"-> set(", self.report(source, "keys").stdout)
+        self.source(source + "d = collect(3)\nprint(d[2], d[3], d.len(), keys(3).len())")
+        expected = b"item 1\nitem 2\nitem 3\n3 4 2 2\n"
+        for command in ((), ("--check-principal", "collect"), ("--check-principal", "keys")):
+            self.assertEqual(self.command("run", *command).stdout, expected)
+
+    def test_table_comprehensions_do_not_swallow_lazy_producer_failures(self):
+        source = """
+int err(str | WriteFailed) produce(int n) {
+    if n == 2 { return err("producer") }
+    print("item", n)
+    return n
+}
+collect(int limit) { return {x: x for x in (produce(n) for n in 1..limit) if x > 2} }
+"""
+        self.assertIn(b"reasons err(str)", self.report(source, "collect").stdout)
+        self.source(source + "match collect(3) { ok(d) => print(d.len()), err(e) => print(e) }")
+        self.assertEqual(self.command("run", "--check-principal", "collect").stdout,
+                         b"item 1\nproducer\n")
+
+    def test_destructured_generator_bindings_constrain_yield_arity(self):
+        source = """
+collect(int limit) {
+    return [right for left, right in ((n, n + 1) for n in 1..limit) if left > 1]
+}
+reduce(int limit) {
+    mut total = 0
+    for _, right in ((n, n + 1) for n in 1..limit) { total += right }
+    return total
+}
+"""
+        self.assertIn(b"-> list(", self.report(source, "collect").stdout)
+        self.source(source + "print(collect(3), reduce(3))")
+        for function in ("collect", "reduce"):
+            self.assertEqual(self.command("run", "--check-principal", function).stdout, b"[3, 4] 9\n")
+        bad = self.report("""
+bad(int limit) { return [third for first, second, third in ((n, n) for n in 1..limit)] }
+""", "bad", 1)
+        self.assertIn(b"tuple shapes have different arities", bad.stderr)
+
+    def test_inferred_table_layouts_can_feed_key_iteration_without_annotation(self):
+        source = """
+transform(int n) {
+    let source = {x: x + 1 for x in 1..n}
+    return {key for key in source if key > 1}
+}
+"""
+        self.assertIn(b"-> set(", self.report(source, "transform").stdout)
+        self.source(source + "print(transform(3).len())")
+        self.assertEqual(self.command("run", "--check-principal", "transform").stdout, b"2\n")
+
     def test_principal_open_variables_retain_finite_type_bounds(self):
         source = """
 type Allowed = int | str

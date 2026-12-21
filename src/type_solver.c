@@ -803,6 +803,10 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
                     type_effect_include(s, a->term.effects, b->term.effects, bound.site);
                 continue;
             }
+            if (a->term.kind == TABLE_SHAPE) {
+                type_require_subtype(s, type_arguments_of(&a->term)[0], item, bound.site);
+                continue;
+            }
             Type source = a->term.kind == ATOM_SHAPE ? a->term.atom : UNKNOWN;
             Type element_type = type_plain_list(source) || string(source) ? element(source) :
                                 table_type(source) ? table_key(source) | table_taint(source) : UNKNOWN;

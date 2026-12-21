@@ -404,21 +404,53 @@ static unsigned principal_element(Inference *s, const PrincipalScope *scope, Nod
     return item;
 }
 
+static const FlowBinding *principal_iteration_bindings(Inference *s, const PrincipalScope *scope,
+                                                       unsigned item, Token *first, Node *extra) {
+    TypeTermId types[MAX_ARGS];
+    Token *names[MAX_ARGS] = {first};
+    unsigned count = 1;
+    for (Node *part = extra; part; part = part->next) {
+        if (count == MAX_ARGS) error(part->token, "too many iteration bindings");
+        names[count++] = part->token;
+    }
+    types[0] = item;
+    if (count > 1) {
+        for (unsigned j = 0; j < count; ++j) types[j] = type_variable(s->solver, names[j]);
+        TypeTermId pattern = type_tuple_shape(s->solver, types, count, first);
+        type_require_subtype(s->solver, item, pattern, first);
+    }
+    const FlowBinding *locals = scope->locals;
+    for (unsigned j = 0; j < count; ++j) {
+        Token *name = names[j];
+        if (is(name, "_")) continue;
+        if (scope_parameter(scope->function, name) >= 0 || local_binding(locals, name))
+            unsupported(name, "this iteration binding in principal inference");
+        FlowBinding *binding = allocate(sizeof(*binding));
+        *binding = (FlowBinding){.name = name, .type = types[j], .previous = locals};
+        locals = binding;
+    }
+    return locals;
+}
+
 static unsigned principal_generator(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
-    if (n->d) unsupported(n->token, "destructured generators in principal inference");
-    Token *name = n->name;
-    if (scope_parameter(scope->function, name) >= 0 || local_binding(scope->locals, name))
-        unsupported(name, "this generator binding in principal inference");
     PrincipalScope body = *scope;
     body.effects = type_effect_row(s->solver, n->token);
     unsigned item = principal_element(s, &body, n->b, depth);
-    FlowBinding binding = {.name = name, .type = item, .previous = scope->locals};
-    if (!is(name, "_")) body.locals = &binding;
+    body.locals = principal_iteration_bindings(s, scope, item, n->name, n->d);
     if (n->c) {
         unsigned filter = expression_type(s, &body, n->c, depth + 1);
         type_require_subtype(s->solver, filter, type_boolean(), n->c->token);
     }
-    unsigned output = expression_type(s, &body, n->a, depth + 1);
+    unsigned output;
+    if (n->kind == COMPREHENSION && n->mode != BUILD_LIST) {
+        Node *entry = n->a;
+        unsigned key = expression_type(s, &body, entry->a, depth + 1);
+        bool dictionary = entry->b != NULL;
+        unsigned value = dictionary ? expression_type(s, &body, entry->b, depth + 1) : 0;
+        output = type_table_shape(s->solver, key, value, dictionary, n->mode >= BUILD_FLAT_DICT, n->token);
+    } else {
+        output = expression_type(s, &body, n->a, depth + 1);
+    }
     if (n->kind == GENERATOR) return type_iterable_shape(s->solver, output, body.effects, true, n->token);
     type_effect_include(s->solver, body.effects, scope->effects, n->token);
     type_effect_add(s->solver, scope->effects, 0, true);
@@ -426,8 +458,7 @@ static unsigned principal_generator(Inference *s, const PrincipalScope *scope, N
         type_require_subtype(s->solver, output, type_boolean(), n->a->token);
         return type_boolean();
     }
-    if (n->mode != BUILD_LIST) unsupported(n->token, "non-list comprehensions in principal inference");
-    return type_list_shape(s->solver, output, n->token);
+    return n->mode == BUILD_LIST ? type_list_shape(s->solver, output, n->token) : output;
 }
 
 static unsigned principal_table(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
@@ -897,6 +928,7 @@ typedef struct {
     ResultFlow (*match_outcome)(void *, const FlowBinding *, Node *, unsigned, unsigned);
     void (*predicate_clause)(void *, const FlowBinding *, Node *, Reason, unsigned);
     unsigned (*bare_result)(void *, Token *);
+    const FlowBinding *(*bind_iteration)(void *, const FlowBinding *, unsigned, Token *, Node *);
 } FlowDriver;
 
 static void merge_result(const FlowDriver *driver, void *driver_state, ResultFlow *flow,
@@ -1011,7 +1043,7 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             if (!block.valid) return (ResultFlow){0};
             if (block.returned) merge_result(driver, driver_state, &flow, block.result, n->token);
             flow.complete = block.complete;
-        } else if (n->kind == EACH && !n->a &&
+        } else if (n->kind == EACH && (!n->a || driver->bind_iteration) &&
                    n->d && n->d->kind == BLOCK && !n->d->mode && driver->iterate) {
             Token *name = n->name;
             if (scope_parameter(function, name) >= 0 || local_binding(bindings, name)) {
@@ -1022,7 +1054,8 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             unsigned item = driver->iterate(driver_state, bindings, n->b, depth);
             if (item == flow_unknown) return (ResultFlow){0};
             FlowBinding entry = {.name = name, .type = item, .previous = bindings};
-            const FlowBinding *scope = is(name, "_") ? bindings : &entry;
+            const FlowBinding *scope = n->a ? driver->bind_iteration(driver_state, bindings, item, name, n->a) :
+                                            is(name, "_") ? bindings : &entry;
             ResultFlow loop = collect_flow(driver, driver_state, function, scope, n->d->a, depth + 1, loops + 1);
             if (!loop.valid) return (ResultFlow){0};
             if (loop.returned) merge_result(driver, driver_state, &flow, loop.result, n->token);
@@ -1122,6 +1155,14 @@ static unsigned symbolic_iterate(void *state, const FlowBinding *bindings, Node 
     PrincipalScope scope = s->scope;
     scope.locals = bindings;
     return principal_element(s->inference, &scope, source, depth);
+}
+
+static const FlowBinding *symbolic_bind_iteration(void *state, const FlowBinding *bindings, unsigned item,
+                                                   Token *first, Node *extra) {
+    SymbolicDriver *s = state;
+    PrincipalScope scope = s->scope;
+    scope.locals = bindings;
+    return principal_iteration_bindings(s->inference, &scope, item, first, extra);
 }
 
 static bool symbolic_loop_bound(void *state, const FlowBinding *bindings, Node *n, unsigned depth) {
@@ -1266,7 +1307,7 @@ static ResultFlow symbolic_match_outcome(void *, const FlowBinding *, Node *, un
 
 static const FlowDriver symbolic_driver = {
     symbolic_expression, symbolic_evaluate, symbolic_tuple_item, symbolic_iterate, symbolic_loop_bound, symbolic_test, symbolic_store, symbolic_update, symbolic_write_place, symbolic_annotation, symbolic_freeze,
-    symbolic_join, symbolic_step, symbolic_reject, symbolic_match_outcome, symbolic_predicate_clause, symbolic_bare_result
+    symbolic_join, symbolic_step, symbolic_reject, symbolic_match_outcome, symbolic_predicate_clause, symbolic_bare_result, symbolic_bind_iteration
 };
 
 static ResultFlow symbolic_match_outcome(void *state, const FlowBinding *bindings, Node *n,
@@ -1785,7 +1826,7 @@ static void concrete_reject(Token *site, const char *what) {
 
 static const FlowDriver concrete_driver = {
     concrete_expression, concrete_evaluate, NULL, NULL, NULL, concrete_test, concrete_store, concrete_update, NULL, concrete_annotation, concrete_freeze,
-    concrete_join, concrete_step, concrete_reject, NULL, NULL, NULL
+    concrete_join, concrete_step, concrete_reject, NULL, NULL, NULL, NULL
 };
 
 static TypeAtomSet exact_statements(Program *p, ExactScope frame, Node *body, ExactBudget *budget) {
