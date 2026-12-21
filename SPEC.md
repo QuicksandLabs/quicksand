@@ -23,7 +23,7 @@ On success the loop visits each element once. The accumulator is a mutable `int`
 
 | If you are working on | Start here |
 | --- | --- |
-| A first compiler | [Implementation contract](#implementation-contract) · [Source grammar](#source-grammar) · [Acceptance criteria](#acceptance-criteria) |
+| A first compiler | [Implementation contract](#implementation-contract) · [Source grammar](#source-grammar) · [Open acceptance criteria](#acceptance-criteria) |
 | The language | [Syntax](#syntax) · [Types and inference](#types-and-inference) · [Classes and tagged unions](#classes-and-tagged-unions) · [Error handling](#error-handling) |
 | Ownership and portability | [Defined behavior](#no-undefined-behavior) · [Memory safety](#memory-safety) · [Context overrides](#context-overrides) · [C interop](#c-interop-and-abi) |
 | Trust and costs | [Security by construction](#security-by-construction) · [Contracts](#contracts) · [Resource bounds](#resource-inference) · [Limits](#resource-limits) |
@@ -83,17 +83,17 @@ Measure on the same machine with stated compiler versions, target features, flag
 | [Limits](#resource-inference) | State proved bounds with their assumptions. Runtime ceilings can refuse work. Unknown costs stay visible. |
 | [Verification](#verification-through-the-final-binary) | Keep proof obligations, bounded tests and performance measurements separate. A release identifies the verified bytes and scope. |
 
-The [acceptance criteria](#acceptance-criteria) describe the expected behavior for these decisions.
+The [open acceptance criteria](#acceptance-criteria) track remaining implementation gaps.
 
 ### Where to start implementing
 
-| Stage | First observable milestone | Cases |
-| --- | --- | --- |
-| Source and expressions | Tokenize, parse, format and reparse the same input. Check precedence, literal types and signed arithmetic against a reference evaluator. | [L01–L10](#parsing-and-values) |
-| Bodies and ownership | Resolve local declarations, check definite assignment, lower slices and track mutation through borrows. | L11–L14, C11 |
-| Calls and outcomes | Infer alternatives, make propagation explicit and exercise cleanup on every exit. First check ordinary calls, then specialized and dynamic calls. | [C01–C05](#calls-resources-and-failures) |
-| Context and state | Recheck the same bodies with different providers, authority ceilings, quotas and commit boundaries. | C06–C10, C12–C13 |
-| Evidence and emission | Check proof obligations, call an export from C and validate the exact emitted bytes against the source semantics. | C14–C16 |
+| Stage | First observable milestone |
+| --- | --- |
+| Source and expressions | Tokenize, parse, format and reparse the same input. Check precedence, literal types and signed arithmetic against a reference evaluator. |
+| Bodies and ownership | Resolve local declarations, check definite assignment, lower slices and track mutation through borrows. |
+| Calls and outcomes | Infer alternatives, make propagation explicit and exercise cleanup on every exit. First check ordinary calls, then specialized and dynamic calls. |
+| Context and state | Recheck the same bodies with different providers, authority ceilings, quotas and commit boundaries. |
+| Evidence and emission | Check proof obligations, call an export from C and validate the exact emitted bytes against the source semantics. |
 
 The stages order implementation work. They do not make later checks optional. Keep a common typed representation of successful values, effects, obligations and failure edges so that execution, explicit-source output, diagnostics and proof export agree.
 
@@ -9899,47 +9899,12 @@ This informative checklist groups examples of diagnostic categories by language 
 
 ## Acceptance criteria
 
-These cases specify observable results for a compiler and its test harness. Each row is independent. Unless stated otherwise, use checked `int` arithmetic, result-mode panics and a target with the required operations. Names in fragments denote initialized values of the indicated types. A rejection must identify the source operation and explain the unmet rule. An unsupported feature is a distinct diagnostic. It does not count as passing a negative test.
-
-### Parsing and values
+Only open implementation gaps are listed here. Implemented behavior remains defined in the feature chapters and covered by regression tests. An unsupported-feature diagnostic does not satisfy an open criterion.
 
 | Case | Input or setup | Required result |
 | --- | --- | --- |
-| L01 | `x = 7 // 2` followed by a newline | Bind `x` to 7. No division token is present. |
-| L02 | `s = "https://example.test/a"` | Preserve both slashes, including through formatting. |
-| L03 | `x = 7 div 2` or `x = 7 floordiv 2` | Reject the adjacent expressions. Suggest `floordiv(7, 2)`. |
-| L04 | `x = floordiv(15, 4) * 2 + 1` | `int` value 7. The call binds more tightly than multiplication. |
-| L05 | `x = 7 / 2` and `int y = 7 / 2` | Infer `double` value 3.5 for `x`. Reject the implicit conversion for `y`. |
-| L06 | `floordiv(-7, 2)`, `-7 % 2`, `floordiv(7, -2)`, `7 % -2` | Produce `-4`, `1`, `-4`, `-1` respectively. |
-| L07 | `floordiv(7.5, 2)` | `double` value 3.0. |
-| L08 | `a` is the minimum `int`, `b` is a runtime `-1` | `floordiv(a, b)` returns an overflow panic. `a % b` returns zero. The wrapping quotient is the minimum value. |
-| L09 | `b` is a runtime integer zero | Each of `7 / b`, `floordiv(7, b)` and `7 % b` produces a panic by value. |
-| L10 | `0 < next() < 5` and `next()` returns 3 | Evaluate `next` once and return `true`. |
-| L11 | `let n = 1` then `m = n` inside the same body with no previous `m` | Reject the implicit declaration of `m`. |
-| L12 | `if ready { x = 1 }` then `return x` with no earlier `x` | Reject the read. A conditional declaration provides no binding on the other path. |
-| L13 | `utf8 s = "é"`, `s.len()`, `s[0:1]`, `s[::-1]` | Length 2, an encoding error on the cut and a compile error on the stride. |
-| L14 | `a = [1, 2]`, `b = a[:]`, `b[0] = 9` | The source still begins with 1. Account for the slice copy. |
-
-### Calls, resources and failures
-
-| Case | Input or setup | Required result |
-| --- | --- | --- |
-| C01 | Explicit `int twice(int x) { return x + x }` with no range restriction | Reject the missing panic alternative. Accept `int panic twice(int x)`. |
-| C02 | Evaluate `lookup() ?? fallback()` with success, absence, error and panic | Invoke the fallback only for absence. Preserve the payload of either failure. |
-| C03 | Update an existing, unconsumed target with a fallible call | An `err` or `none` preserves its old value. Reject a safe read after a possibly partial write on panic. |
-| C04 | Acquire linear `a` then `b`. Propagate a panic. Cleanup of `b` also panics. | Attempt `b` then `a` once each. Preserve the primary failure and record the second. |
-| C05 | Two concrete receivers passed through the same `dyn` view under identical bindings | One shared caller instance. Each invocation dispatches to the matching implementation. |
-| C06 | Call the same function under two different user grants with the same slot implementations | Share executable code. Check each invocation under its own grant. A nested override cannot widen it. |
-| C07 | Request a forbidden row through a local helper with a broader database handle | Deny access at the source under the original request. A verified identity alone cannot satisfy a row condition. |
-| C08 | Run `positives` with an unconstrained input length `n` | Report at most `n` elements. Report the absence of a constant maximum. |
-| C09 | The allocator has no proved byte bound under `heap(4096, static)` | Reject the unknown bound. The runtime variant checks before allocation and can return `err(OutOfMemory)`. |
-| C10 | A parent has 80 work units left and a child asks for 100 | The child can spend at most 80. Splitting into two tasks cannot double the balance. |
-| C11 | A loop over a borrowed list appends to that list in its body | Reject structural mutation while iteration holds the borrow. |
-| C12 | A dependent override replaces a desktop allocator with a fixed pool | Recompute the failure and cost summary. Reject an escaping view into storage that ends on return. |
-| C13 | A transaction writes then propagates `none` | No tentative write becomes visible. An irreversible operation requires a separate commit guarantee. |
-| C14 | A proof-only clause exhausts its checker budget | Reject the executable build in scope. Neither a passing test nor a generated runtime check discharges the clause. |
-| C15 | A C host calls a result-mode export with a declared panic alternative | Read the declared tag and payload using the generated header. The host can continue. |
-| C16 | A release candidate changes after final-byte verification | Reject the stale evidence. Require validation of the exact deliverable and its profile. |
+| C10 | A parent has 80 work units left and a child asks for 100. Split the work across two concurrent tasks. | The child can spend at most 80. Both tasks draw from the same remaining balance; spawning cannot create credit. Nested scopes already enforce the ceiling, but spawning across a scoped work budget is not supported. |
+| C16 | A release candidate has independently checked final-byte evidence, then changes or is used under a different profile. | Reject stale evidence. Independently check fresh evidence for the exact deliverable and profile before certifying it. Matching bytes from a clean rebuild are not proof. |
 
 ### Evidence required for a release
 
