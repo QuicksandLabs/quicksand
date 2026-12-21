@@ -1,4 +1,5 @@
 #include "numeric.h"
+#include "decimal_integer.h"
 #include "native_fma.h"
 #include <assert.h>
 #include <math.h>
@@ -90,7 +91,31 @@ static void exhaustive(Type t) {
     }
 }
 
+static void decimal_parsing(void) {
+    char text[16];
+    for (int n = -130; n <= 257; ++n) {
+        int length = snprintf(text, sizeof(text), "%+d", n);
+        assert(length > 0 && (size_t)length < sizeof(text));
+        for (Type t = I8; t <= U8; ++t) {
+            bool fits = t == I8 ? n >= -128 && n <= 127 : n >= 0 && n <= 255;
+            uint64_t value = 42;
+            assert(parse_decimal_integer((const unsigned char *)text, length, 1, t, &value) == fits);
+            assert(value == (fits ? (uint64_t)n : 42));
+        }
+    }
+    uint64_t value = 0;
+    const unsigned char strided[] = {'3', 0, '2', 0, '1'};
+    assert(parse_decimal_integer(strided + 4, 3, -2, I32, &value) && value == 123);
+    assert(parse_decimal_integer((const unsigned char *)"-9223372036854775808", 20, 1, I64, &value));
+    assert(value == UINT64_C(1) << 63);
+    assert(parse_decimal_integer((const unsigned char *)"18446744073709551615", 20, 1, U64, &value));
+    assert(value == UINT64_MAX);
+    assert(!parse_decimal_integer((const unsigned char *)"18446744073709551616", 20, 1, U64, &value));
+    assert(value == UINT64_MAX);
+}
+
 int main(void) {
+    decimal_parsing();
     fused_operations();
     exhaustive(I8);
     exhaustive(U8);

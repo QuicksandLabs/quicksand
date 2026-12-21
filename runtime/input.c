@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "decimal_integer.h"
 
 static Reason refill(State *s) {
     if (!s->input) return E_READ;
@@ -80,18 +81,9 @@ int rt_input(State *s, Value *dst, Value *unused, Value *other, unsigned max) {
 
 int rt_parse_int(State *s, Value *dst, Value *text, Value *unused, unsigned type) {
     (void)unused;
-    if (!text->length) return failure(s, E_INTEGER);
-    unsigned char first = unit(*text, 0);
-    bool minus = first == '-';
-    int64_t i = minus || first == '+';
-    if (i == text->length || (minus && unsigned_type(type))) return failure(s, E_INTEGER);
-    uint64_t max = minus ? negative_limit(type) : maximum(type);
-    uint64_t result = 0;
-    for (; i < text->length; ++i) {
-        unsigned digit = (unsigned)unit(*text, i) - '0';
-        if (digit > 9 || result > (max - digit) / 10) return failure(s, E_INTEGER);
-        result = result * 10 + digit;
-    }
-    replace(dst, number(minus ? -result : result));
+    uint64_t bits;
+    if (!parse_decimal_integer(data(*text), text->length, text->stride, type, &bits))
+        return failure(s, E_INTEGER);
+    replace(dst, number(bits));
     return OK;
 }

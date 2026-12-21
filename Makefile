@@ -109,7 +109,7 @@ install: qs
 clean:
 	$(RM) -r build qs
 
-build/numeric: tests/numeric.c src/numeric.h src/types.h src/native_fma.h | build
+build/numeric: tests/numeric.c src/numeric.h src/decimal_integer.h src/types.h src/native_fma.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $< -o $@ -lm
 
 RANGE_TEST = tests/ranges.c src/range_math.c
@@ -197,7 +197,7 @@ build/san-%.o: src/%.c Makefile | build
 build/qs-sanitize: $(SANITIZED)
 	$(CC) $(SAN) $(THREADS) -no-pie $^ -o $@
 
-build/numeric-sanitize: tests/numeric.c src/numeric.h src/types.h src/native_fma.h | build
+build/numeric-sanitize: tests/numeric.c src/numeric.h src/decimal_integer.h src/types.h src/native_fma.h | build
 	$(CC) $(CPPFLAGS) $(WARN) $(SAN) -no-pie $< -o $@ -lm
 
 build/ranges-sanitize: $(RANGE_TEST) $(RANGE_HEADERS) | build

@@ -1,4 +1,5 @@
 #include "native_output.h"
+#include "decimal_integer.h"
 #include "heap_layout.h"
 #include "numeric.h"
 #include "number_text.h"
@@ -10,7 +11,7 @@ typedef struct {
     uint64_t value;
 } StaticValue;
 
-static bool evaluate(Instruction *op, StaticValue *slots) {
+static bool evaluate(Instruction *op, StaticValue *slots, size_t *budget) {
     StaticValue a = slots[op->a], b = slots[op->b];
     Type type = instruction_type(op->imm);
     Operator operation = (Operator)(op->imm >> 8);
@@ -19,6 +20,11 @@ static bool evaluate(Instruction *op, StaticValue *slots) {
     case LENGTH:
         if (a.kind != TEXT_VALUE && a.kind != WIDE_VALUE) return false;
         bits = a.value;
+        break;
+    case PARSE_INT:
+        if (op->b || a.kind != TEXT_VALUE || a.value > *budget ||
+            !parse_decimal_integer(a.text, a.value, 1, type, &bits)) return false;
+        *budget -= a.value;
         break;
     case MATH:
         if (a.kind != NUMBER_VALUE || (b.kind != NUMBER_VALUE && (operation < NEG || operation > POS)))
@@ -115,8 +121,8 @@ bool static_output(Program *p, Output **head, unsigned *status) {
         case TEXT_FORMAT:
             if (!interpolate(op, slots, &budget)) return false;
             break;
-        case LENGTH: case MATH: case COMPARE: case CONVERT:
-            if (!evaluate(op, slots)) return false;
+        case LENGTH: case MATH: case COMPARE: case CONVERT: case PARSE_INT:
+            if (!evaluate(op, slots, &budget)) return false;
             break;
         case COPY: slots[op->dst] = slots[op->a]; break;
         case DROP: slots[op->dst] = (StaticValue){0}; break;
