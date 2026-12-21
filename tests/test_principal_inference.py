@@ -1561,6 +1561,43 @@ print(accept(3))
         self.assertIn(b"accept(n: int)", out)
         self.assertEqual(self.command("run", "--check-principal", "accept").stdout, b"3\n")
 
+    def test_coalescing_return_separates_the_present_type_and_preserves_failures(self):
+        source = """
+bool? err(str) available(int mode) {
+    if mode == 0 { return none }
+    if mode == 1 { return err("original") }
+    return true
+}
+int err(str) score(int mode) {
+    let present = available(mode) ?? return 99
+    return 7 if present else 0
+}
+print(score(0), score(2))
+match score(1) { ok(x) => print(x), err(e) => print(e) }
+"""
+        out = self.report(source, "score").stdout
+        self.assertIn(b"reasons err(str)", out)
+        self.assertNotIn(b"none", out)
+        self.assertEqual(self.command("run", "--check-principal", "score").stdout, b"99 7\noriginal\n")
+
+    def test_nested_outcome_handlers_reject_an_unmodelled_early_return(self):
+        source = """
+bool? find(bool present) { return true if present else none }
+bool? select(bool present) { return (find(present) ?? return none) ?? false }
+"""
+        result = self.report(source, "select", 1)
+        self.assertIn(b"this early return in principal inference", result.stderr)
+
+    def test_early_coalescing_return_constrains_the_function_result(self):
+        bad = self.report("""
+bool? find(bool present) { return true if present else none }
+int bad(bool present) {
+    let hit = find(present) ?? return false
+    return 1 if hit else 0
+}
+""", "bad", 1)
+        self.assertIn(b"incompatible types", bad.stderr)
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("parts(xs) { return xs[1, 2] }", "parts", 1)
         self.assertIn(b"multi-index access", failure.stderr)

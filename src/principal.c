@@ -66,11 +66,18 @@ typedef struct {
     bool cyclic;
 } Inference;
 
+typedef struct {
+    EffectRowId effects;
+    TypeTermId result;
+    bool used;
+} PrincipalExit;
+
 typedef struct PrincipalScope {
     Function *function;
     const struct PrincipalScope *parent;
     const FlowBinding *locals;
     TypeTermId *cycle;
+    PrincipalExit *early_return;
     EffectRowId effects;
     TypeTermId post_result;
     Reason contract;
@@ -859,16 +866,33 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         return result;
     }
     case COALESCE: {
-        if (n->b->kind == RETURN || n->b->kind == BREAK || n->b->kind == CONTINUE)
-            unsupported(n->token, "control-flow fallbacks in principal inference");
+        Node *fallback = n->b;
+        if (fallback->kind == BREAK || fallback->kind == CONTINUE)
+            unsupported(n->token, "loop-control fallbacks in principal inference");
         PrincipalScope subject = *scope;
         subject.effects = type_effect_row(s->solver, n->token);
         unsigned left = expression_type(s, &subject, n->a, depth + 1);
-        unsigned right = expression_type(s, scope, n->b, depth + 1);
+        type_handle_reasons(s->solver, subject.effects, scope->effects, ABSENT_MASK, n->token);
+        if (fallback->kind == RETURN) {
+            if (!scope->early_return || scope->in_default || scope->contract ||
+                scope->effects != scope->early_return->effects)
+                unsupported(fallback->token, "this early return in principal inference");
+            PrincipalExit *destination = scope->early_return;
+            PrincipalScope returning = *scope;
+            returning.effects = destination->effects;
+            TypeTermId returned = fallback->a ? expression_type(s, &returning, fallback->a, depth + 1) :
+                                               type_atom(s->solver, VOID, fallback->token);
+            if (!destination->used) {
+                destination->result = type_variable(s->solver, fallback->token);
+                destination->used = true;
+            }
+            type_require_subtype(s->solver, returned, destination->result, fallback->token);
+            return left;
+        }
+        unsigned right = expression_type(s, scope, fallback, depth + 1);
         unsigned result = type_variable(s->solver, n->token);
         type_require_subtype(s->solver, left, result, n->a->token);
-        type_require_subtype(s->solver, right, result, n->b->token);
-        type_handle_reasons(s->solver, subject.effects, scope->effects, ABSENT_MASK, n->token);
+        type_require_subtype(s->solver, right, result, fallback->token);
         return result;
     }
     case CONDITIONAL: {
@@ -1592,6 +1616,8 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
         else if (a->type) scope.parameters[j] = concrete_shape(s, a->type, f->module, a->name, depth + 1);
         else scope.parameters[j] = type_variable(s->solver, a->name);
     }
+    PrincipalExit early_return = {.effects = scope.effects};
+    scope.early_return = &early_return;
     SymbolicDriver driver = {s, scope};
     for (Node *clause = f->contracts; clause; clause = clause->next)
         if (is(clause->token, "requires")) symbolic_predicate_clause(&driver, NULL, clause, P_PRE, depth);
@@ -1603,6 +1629,10 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
         flow.result = type_atom(s->solver, VOID, f->name);
     } else if (!flow.returned) {
         flow.result = type_atom(s->solver, NEVER, f->name);
+    }
+    if (early_return.used) {
+        type_require_subtype(s->solver, flow.result, early_return.result, f->name);
+        flow.result = early_return.result;
     }
     const TypeTerm *returned = type_term(s->solver, flow.result);
     bool returns_success = returned->kind != ATOM_SHAPE || returned->atom != NEVER;
