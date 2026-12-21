@@ -8,12 +8,13 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
 MARKER = ".quicksand-release-snapshot"
 CLANG_TESTS = ("test_compiler", "test_lambdas", "test_native_integer",
-               "test_stored_generators", "test_verification", "test_release_runner")
+               "test_stored_generators", "test_static_text", "test_verification", "test_release_runner")
 
 
 def worker_counts(lanes, capacity):
@@ -61,17 +62,16 @@ def run_stage(stage, logs, base_env):
     log_path = logs / (name + ".log")
     state = logs / (name + "-state")
     state.mkdir()
-    scratch = state / "tmp"
-    scratch.mkdir()
-    env = dict(base_env, TMPDIR=str(scratch), XDG_CACHE_HOME=str(state / "cache"),
-               XDG_STATE_HOME=str(state / "state"))
+    env = dict(base_env, XDG_CACHE_HOME=str(state / "cache"), XDG_STATE_HOME=str(state / "state"))
     if name == "clang-test":
         env["PYTHONPATH"] = str(cwd / "tests")
     start = time.monotonic()
-    with log_path.open("w", encoding="utf-8") as log:
-        log.write(shlex.join(command) + "\n")
-        log.flush()
-        result = subprocess.run(command, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT)
+    with tempfile.TemporaryDirectory(prefix="qs-release-", dir="/tmp") as scratch:
+        env["TMPDIR"] = scratch
+        with log_path.open("w", encoding="utf-8") as log:
+            log.write(shlex.join(command) + "\n")
+            log.flush()
+            result = subprocess.run(command, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT)
     return name, result.returncode, time.monotonic() - start, log_path
 
 

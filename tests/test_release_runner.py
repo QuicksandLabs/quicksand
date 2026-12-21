@@ -1,10 +1,12 @@
 import io
+import os
+import sys
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 
-from release import MARKER, compiler_command, snapshot, worker_counts
+from release import MARKER, compiler_command, run_stage, snapshot, worker_counts
 
 
 class ReleaseRunnerTests(unittest.TestCase):
@@ -48,3 +50,14 @@ class ReleaseRunnerTests(unittest.TestCase):
     def test_cache_wraps_an_explicit_compiler(self):
         self.assertEqual(compiler_command("clang -resource-dir '/safe tools'", "/tmp/ccache"),
                          "CC=/tmp/ccache clang -resource-dir '/safe tools'")
+
+    def test_test_scratch_does_not_inherit_the_repository_root(self):
+        with tempfile.TemporaryDirectory() as path:
+            logs = Path(path)
+            env = dict(os.environ, TMPDIR=str(logs))
+            cmd = [sys.executable, "-c", "import os; print(os.environ['TMPDIR'])"]
+            _, result, _, log = run_stage(("test", logs, cmd), logs, env)
+            self.assertEqual(result, 0)
+            scratch = Path(log.read_text().splitlines()[-1])
+            self.assertEqual(scratch.parent, Path("/tmp"))
+            self.assertFalse(scratch.exists())
