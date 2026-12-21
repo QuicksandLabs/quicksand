@@ -84,15 +84,29 @@ def main():
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--worker", help=argparse.SUPPRESS)
     parser.add_argument("--report", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--shard", help="run only part INDEX/COUNT of the modules, balanced by test count")
     args = parser.parse_args()
     if args.jobs < 1 or (args.worker is not None and args.report is None):
         parser.error("positive job count and worker report path required")
+    shard = None
+    if args.shard is not None:
+        index, _, count = args.shard.partition("/")
+        if not index.isdigit() or not count.isdigit() or int(index) >= int(count):
+            parser.error("shard must be INDEX/COUNT with 0 <= INDEX < COUNT")
+        shard = int(index), int(count)
     suite = unittest.TestLoader().discover(str(TESTS))
     if not suite.countTestCases():
         print("No tests discovered", file=sys.stderr)
         return 1
     if args.worker is not None:
         return worker(suite, args.worker, args.report)
+    if shard is not None:
+        modules = list(suite)
+        bins = assign(modules, shard[1])
+        selected = bins[shard[0]] if shard[0] < len(bins) else []
+        part = unittest.TestSuite(modules[i] for i in selected)
+        print(f"Shard {shard[0]}/{shard[1]}: {part.countTestCases()} tests", flush=True)
+        return int(not unittest.TextTestRunner().run(part).wasSuccessful())
     if args.jobs == 1:
         return int(not unittest.TextTestRunner().run(suite).wasSuccessful())
     return parallel(suite, args.jobs)

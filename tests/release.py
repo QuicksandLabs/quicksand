@@ -17,15 +17,6 @@ CLANG_TESTS = ("test_compiler", "test_lambdas", "test_native_integer",
                "test_stored_generators", "test_static_text", "test_verification", "test_release_runner")
 
 
-def worker_counts(lanes, capacity):
-    counts = {name: 1 for name in lanes}
-    heavy = [name for name in ("fuzz", "sanitize", "gcc-test", "proof") if name in counts]
-    if heavy:
-        for i in range(max(0, capacity - len(lanes))):
-            counts[heavy[i % len(heavy)]] += 1
-    return counts
-
-
 def snapshot(archive, target):
     if target.is_symlink():
         raise ValueError(f"refusing to replace symlink {target}")
@@ -55,6 +46,40 @@ def snapshot(archive, target):
                 shutil.copyfileobj(stream, output)
             path.chmod(member.mode & 0o777)
             os.utime(path, (member.mtime, member.mtime))
+
+
+FUZZ_CASES = 50000
+FUZZ_SHARDS = 25
+SUITE_SHARDS = 8
+
+
+def shards(args, gcc, clang, gcc_cc):
+    python = [sys.executable, "-B"]
+    sanitized = ["env", "QS=build/qs-sanitize", "QS_IMAGE_TEST=build/artifacts-sanitize",
+                 "QS_DIGEST_TEST=build/digest-sanitize"]
+    plain = ["env", "QS_IMAGE_TEST=build/artifacts"]
+    cases = 256 if args.smoke else FUZZ_CASES
+    count = 1 if args.smoke else FUZZ_SHARDS
+    size = -(-cases // count)
+    work = []
+    for i in range(count):
+        start = i * size
+        if start >= cases:
+            break
+        command = ["env", "QS=build/qs-sanitize", *python, "tests/fuzz.py", "--cases", str(min(size, cases - start)),
+                   "--start", str(start), "--jobs", "1"]
+        if i:
+            command.append("--skip-fixtures")
+        work.append((f"fuzz-{i:02}", gcc, command))
+    for i in range(SUITE_SHARDS):
+        work.append((f"sanitize-{i:02}", gcc, [*sanitized, *python, "tests/run_tests.py", "--shard", f"{i}/{SUITE_SHARDS}"]))
+    work.append(("sanitize-unit", gcc, ["make", "-j1", gcc_cc, "sanitize-unit"]))
+    for i in range(SUITE_SHARDS):
+        work.append((f"gcc-test-{i:02}", gcc, [*plain, *python, "tests/run_tests.py", "--shard", f"{i}/{SUITE_SHARDS}"]))
+    work.append(("gcc-test-unit", gcc, ["make", "-j1", gcc_cc, "test-unit"]))
+    work.append(("examples", gcc, ["make", "-j1", gcc_cc, "examples", "EXAMPLE_ARGS=--coverage"]))
+    work.append(("clang-test", clang, [*python, "-m", "unittest", *CLANG_TESTS]))
+    return work
 
 
 def run_stage(stage, logs, base_env):
@@ -151,20 +176,9 @@ def main():
         if args.build_only:
             print("BUILDS PASSED (tests were not run)", flush=True)
             return 0
-        names = ["fuzz", "sanitize", "gcc-test", "examples", "clang-test"]
+        checks = shards(args, gcc, clang, gcc_cc)
         if args.verify or args.verify_large:
-            names.append("proof")
-        split = worker_counts(names, args.jobs)
-        checks = [
-            ("fuzz", gcc, ["make", "-j1", gcc_cc, "fuzz", f"FUZZ_JOBS={split['fuzz']}",
-                           "FUZZ_CASES=256" if args.smoke else "FUZZ_CASES=50000"]),
-            ("sanitize", gcc, ["make", "-j1", gcc_cc, "sanitize", f"TEST_JOBS={split['sanitize']}"]),
-            ("gcc-test", gcc, ["make", "-j1", gcc_cc, "test", f"TEST_JOBS={split['gcc-test']}"]),
-            ("examples", gcc, ["make", "-j1", gcc_cc, "examples", "EXAMPLE_ARGS=--coverage"]),
-            ("clang-test", clang, [sys.executable, "-B", "-m", "unittest", *CLANG_TESTS]),
-        ]
-        if args.verify or args.verify_large:
-            options = "--jobs " + str(split["proof"])
+            options = "--jobs " + str(max(1, args.jobs // 2))
             checks.append(("proof", gcc, ["make", "-j1", gcc_cc, "verify", "VERIFY_ARGS=" + options]))
             if args.verify_large:
                 checks.append(("proof-large", gcc, ["make", "-j1", gcc_cc, "verify", "VERIFY_ARGS=" + options + " --large"]))

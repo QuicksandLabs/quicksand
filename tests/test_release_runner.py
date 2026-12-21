@@ -6,15 +6,47 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from release import MARKER, compiler_command, run_stage, snapshot, worker_counts
+from release import FUZZ_CASES, MARKER, SUITE_SHARDS, compiler_command, run_stage, shards, snapshot
 
 
 class ReleaseRunnerTests(unittest.TestCase):
-    def test_parallel_allocations_fit_requested_capacity(self):
-        stages = ["fuzz", "sanitize", "gcc-test", "examples", "clang-test"]
-        for jobs in range(len(stages), 13):
-            self.assertEqual(sum(worker_counts(stages, jobs).values()), jobs)
-        self.assertEqual(set(worker_counts(stages, 2).values()), {1})
+    def test_shards_cover_every_fuzz_case_and_suite_part_once(self):
+        class Options:
+            smoke = False
+        work = shards(Options(), Path("gcc"), Path("clang"), "CC=gcc")
+        windows = []
+        fixtures = 0
+        for name, _, command in work:
+            if not name.startswith("fuzz-"):
+                continue
+            start = int(command[command.index("--start") + 1])
+            windows.append((start, start + int(command[command.index("--cases") + 1])))
+            fixtures += "--skip-fixtures" not in command
+        windows.sort()
+        self.assertEqual(windows[0][0], 0)
+        self.assertEqual(windows[-1][1], FUZZ_CASES)
+        self.assertTrue(all(a[1] == b[0] for a, b in zip(windows, windows[1:])))
+        self.assertEqual(fixtures, 1)
+        for lane in ("sanitize", "gcc-test"):
+            parts = sorted(command[-1] for name, _, command in work if name.startswith(lane + "-") and "--shard" in command)
+            self.assertEqual(parts, sorted(f"{i}/{SUITE_SHARDS}" for i in range(SUITE_SHARDS)))
+        names = {name for name, _, _ in work}
+        self.assertLessEqual({"sanitize-unit", "gcc-test-unit", "examples", "clang-test"}, names)
+
+    def test_test_shards_partition_the_modules(self):
+        from run_tests import assign
+
+        class Part:
+            def __init__(self, n):
+                self.n = n
+
+            def countTestCases(self):
+                return self.n
+
+        modules = [Part(n) for n in (5, 1, 9, 3, 3, 7, 2)]
+        for count in (1, 3, 8):
+            bins = assign(modules, count)
+            self.assertEqual(sorted(i for part in bins for i in part), list(range(len(modules))))
 
     def test_clean_snapshot_replaces_only_owned_lane(self):
         with tempfile.TemporaryDirectory() as path:
