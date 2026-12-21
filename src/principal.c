@@ -14,7 +14,7 @@ typedef struct FlowBinding {
     Token *name;
     unsigned type;
     const struct FlowBinding *previous;
-    bool writable;
+    bool writable, table_value;
     Type atomic;
 } FlowBinding;
 
@@ -404,9 +404,13 @@ static unsigned principal_aggregate(Inference *s, const PrincipalScope *scope, N
     return concrete_shape(s, result->type, scope->function->module, call->token, depth + 1);
 }
 
+static bool dictionary_items(Node *source, Node *extra) {
+    return extra && source->kind == METHOD && !source->b && is(source->name, "items") && is(source->token, ".");
+}
+
 static unsigned principal_element(Inference *s, const PrincipalScope *scope, Node *source, Node *extra,
                                    unsigned depth) {
-    if (extra && source->kind == METHOD && !source->b && is(source->name, "items") && is(source->token, ".")) {
+    if (dictionary_items(source, extra)) {
         if (extra->next) error(source->name, "dictionary items() requires a key and a value binding");
         TypeTermId receiver = expression_type(s, scope, source->a, depth + 1);
         TypeTermId pair = type_variable(s->solver, source->name);
@@ -422,7 +426,7 @@ static unsigned principal_element(Inference *s, const PrincipalScope *scope, Nod
 }
 
 static const FlowBinding *principal_iteration_bindings(Inference *s, const PrincipalScope *scope,
-                                                       unsigned item, Token *first, Node *extra) {
+                                                       unsigned item, Token *first, Node *extra, bool write_value) {
     TypeTermId types[MAX_ARGS];
     Token *names[MAX_ARGS] = {first};
     unsigned count = 1;
@@ -443,7 +447,9 @@ static const FlowBinding *principal_iteration_bindings(Inference *s, const Princ
         if (scope_parameter(scope->function, name) >= 0 || local_binding(locals, name))
             unsupported(name, "this iteration binding in principal inference");
         FlowBinding *binding = allocate(sizeof(*binding));
-        *binding = (FlowBinding){.name = name, .type = types[j], .previous = locals};
+        bool writable = write_value && j == 1;
+        *binding = (FlowBinding){.name = name, .type = types[j], .previous = locals,
+                                 .writable = writable, .table_value = writable};
         locals = binding;
     }
     return locals;
@@ -453,7 +459,7 @@ static unsigned principal_generator(Inference *s, const PrincipalScope *scope, N
     PrincipalScope body = *scope;
     body.effects = type_effect_row(s->solver, n->token);
     unsigned item = principal_element(s, &body, n->b, n->d, depth);
-    body.locals = principal_iteration_bindings(s, scope, item, n->name, n->d);
+    body.locals = principal_iteration_bindings(s, scope, item, n->name, n->d, false);
     if (n->c) {
         unsigned filter = expression_type(s, &body, n->c, depth + 1);
         type_require_subtype(s->solver, filter, type_boolean(), n->c->token);
@@ -791,6 +797,14 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             if (index < 0) error(name, "old requires a function parameter");
             return scope->parameters[index];
         }
+        if (builtin_named(scope->function, scope->locals, n, "copy")) {
+            Node *arg = n->b;
+            if (!arg || arg->next || arg->name || arg->mode || arg->a->kind == SPREAD)
+                unsupported(n->token, "these copy arguments in principal inference");
+            TypeTermId value = expression_type(s, scope, arg->a, depth + 1);
+            type_effect_add(s->solver, scope->effects, 0, true);
+            return type_freeze_shape(s->solver, value, n->token);
+        }
         bool panic = builtin_named(scope->function, scope->locals, n, "panic");
         if (panic || builtin_named(scope->function, scope->locals, n, "err")) {
             Node *arg = n->b;
@@ -1041,7 +1055,7 @@ typedef struct {
     unsigned (*iterate)(void *, const FlowBinding *, Node *, Node *, unsigned);
     bool (*loop_bound)(void *, const FlowBinding *, Node *, unsigned);
     bool (*test)(void *, unsigned, Token *);
-    bool (*store)(void *, unsigned, unsigned, Token *);
+    bool (*store)(void *, unsigned, const FlowBinding *, Token *);
     bool (*update)(void *, const FlowBinding *, Node *, unsigned, unsigned);
     bool (*write_place)(void *, const FlowBinding *, Node *, unsigned);
     unsigned (*annotation)(void *, unsigned, Type, Token *);
@@ -1052,7 +1066,7 @@ typedef struct {
     ResultFlow (*match_outcome)(void *, const FlowBinding *, Node *, unsigned, unsigned);
     void (*predicate_clause)(void *, const FlowBinding *, Node *, Reason, unsigned);
     unsigned (*bare_result)(void *, Token *);
-    const FlowBinding *(*bind_iteration)(void *, const FlowBinding *, unsigned, Token *, Node *);
+    const FlowBinding *(*bind_iteration)(void *, const FlowBinding *, unsigned, Node *);
     unsigned (*atomic_declaration)(void *, const FlowBinding *, Node *, unsigned);
     unsigned (*tail_result)(void *, const FlowBinding *, Node *, unsigned);
     ResultFlow (*precheck)(void *, const FlowBinding *, Node *, unsigned, unsigned);
@@ -1129,7 +1143,7 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
                     return (ResultFlow){0};
                 }
                 unsigned type = driver->expression(driver_state, bindings, n->b, depth, true);
-                if (type == flow_unknown || !driver->store(driver_state, type, prior->type, name))
+                if (type == flow_unknown || !driver->store(driver_state, type, prior, name))
                     return (ResultFlow){0};
                 continue;
             }
@@ -1199,7 +1213,7 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             unsigned item = driver->iterate(driver_state, bindings, n->b, n->a, depth);
             if (item == flow_unknown) return (ResultFlow){0};
             FlowBinding entry = {.name = name, .type = item, .previous = bindings};
-            const FlowBinding *scope = n->a ? driver->bind_iteration(driver_state, bindings, item, name, n->a) :
+            const FlowBinding *scope = n->a ? driver->bind_iteration(driver_state, bindings, item, n) :
                                             is(name, "_") ? bindings : &entry;
             ResultFlow loop = driver->loop_body ? driver->loop_body(driver_state, scope, n->d->a, depth + 1, loops + 1) :
                                                   collect_flow(driver, driver_state, function, scope, n->d->a, depth + 1, loops + 1);
@@ -1304,12 +1318,16 @@ static unsigned symbolic_iterate(void *state, const FlowBinding *bindings, Node 
     return principal_element(s->inference, &scope, source, extra, depth);
 }
 
-static const FlowBinding *symbolic_bind_iteration(void *state, const FlowBinding *bindings, unsigned item,
-                                                   Token *first, Node *extra) {
+static const FlowBinding *symbolic_bind_iteration(void *state, const FlowBinding *bindings, unsigned item, Node *loop) {
     SymbolicDriver *s = state;
     PrincipalScope scope = s->scope;
     scope.locals = bindings;
-    return principal_iteration_bindings(s->inference, &scope, item, first, extra);
+    bool write_value = false;
+    if (dictionary_items(loop->b, loop->a) && loop->b->a->kind == IDENT) {
+        const FlowBinding *owner = local_binding(bindings, loop->b->a->token);
+        write_value = owner && owner->writable && !owner->table_value;
+    }
+    return principal_iteration_bindings(s->inference, &scope, item, loop->name, loop->a, write_value);
 }
 
 static bool symbolic_loop_bound(void *state, const FlowBinding *bindings, Node *n, unsigned depth) {
@@ -1323,9 +1341,10 @@ static bool symbolic_loop_bound(void *state, const FlowBinding *bindings, Node *
     return true;
 }
 
-static bool symbolic_store(void *state, unsigned src, unsigned storage, Token *site) {
+static bool symbolic_store(void *state, unsigned src, const FlowBinding *storage, Token *site) {
     SymbolicDriver *s = state;
-    type_require_store(s->inference->solver, src, storage, site);
+    if (storage->table_value) type_effect_add(s->inference->solver, s->scope.effects, 0, true);
+    type_require_store(s->inference->solver, src, storage->type, site);
     return true;
 }
 
@@ -1368,6 +1387,8 @@ static bool symbolic_write_place(void *state, const FlowBinding *locals, Node *n
     while (root->kind == INDEX || root->kind == FIELD) root = root->a;
     if (root->kind == IDENT) {
         const FlowBinding *local = local_binding(locals, root->token);
+        if (local && local->table_value)
+            unsupported(root->token, "this nested write into an iterated dictionary value in principal inference");
         if ((local && !local->writable) || (!local && scope_parameter(scope.function, root->token) < 0))
             unsupported(root->token, root != n->a && n->a->kind == INDEX ?
                 "this indexed assignment target in principal inference" : "this immutable place in principal inference");
@@ -1996,10 +2017,10 @@ static bool concrete_test(void *state, unsigned condition, Token *site) {
     return type_atom_singleton(condition) == BOOL;
 }
 
-static bool concrete_store(void *state, unsigned src, unsigned storage, Token *site) {
+static bool concrete_store(void *state, unsigned src, const FlowBinding *storage, Token *site) {
     (void)state;
     (void)site;
-    return src == storage;
+    return src == storage->type;
 }
 
 static bool concrete_update(void *state, const FlowBinding *locals, Node *n, unsigned depth, unsigned storage) {

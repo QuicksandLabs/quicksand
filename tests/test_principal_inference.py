@@ -1734,6 +1734,51 @@ print(keys(table).len(), values(table).len(), select_values(table))
             with self.subTest(source=source):
                 self.assertIn(diagnostic, self.report(source, "bad", 1).stderr)
 
+    def test_dictionary_value_writeback_retains_the_previous_copy(self):
+        source = """
+adjust(key) {
+    mut table = {"x": 1, "y": 2}
+    let saved = copy(table)
+    for k, v in table.items() {
+        if k == key { v += 5 }
+        else { v = 8 }
+    }
+    return table["x"] ?? 0, table["y"] ?? 0, saved["x"] ?? 0, saved["y"] ?? 0
+}
+print(adjust("x"))
+"""
+        self.assertIn(b"store", self.report(source, "adjust").stdout)
+        self.assertEqual(self.command("run", "--check-principal", "adjust").stdout, b"(6, 8, 1, 2)\n")
+
+    def test_flat_dictionary_value_writeback_checks_narrow_storage(self):
+        source = """
+adjust(int8 replacement) {
+    mut FlatDict(str, int8) table = FlatDict()
+    table["x"] = (int8) 5
+    for k, value in table.items() { value = replacement }
+    return table["x"] ?? (int8) 0
+}
+print(adjust((int8) 7))
+"""
+        self.source(source)
+        self.assertEqual(self.command("run", "--check-principal", "adjust").stdout, b"7\n")
+        bad = self.report(source.replace("int8 replacement", "int replacement"), "adjust", 1)
+        self.assertIn(b"incompatible store type", bad.stderr)
+
+    def test_dictionary_writeback_keeps_keys_read_only_and_rejects_insertions(self):
+        bind = 'mut table = {"x": 1}'
+        for statement, expected in (
+            ('k = "y"; print(v)', b"assignment to this binding"),
+            ('v = 4; print(k)', b"assignment to this binding"),
+        ):
+            assignment = bind if statement.startswith("k ") else bind.replace("mut ", "let ")
+            bad = self.report(f"change() {{ {assignment}; for k, v in table.items() {{ {statement} }} }}",
+                              "change", 1)
+            self.assertIn(expected, bad.stderr)
+        self.source(f'change() {{ {bind}; for k, v in table.items() {{ table["other"] = v; print(k) }} }}\nchange()')
+        result = self.command("check", "--check-principal", "change", status=1)
+        self.assertIn(b"borrowed", result.stderr)
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("parts(xs) { return xs[1, 2] }", "parts", 1)
         self.assertIn(b"multi-index access", failure.stderr)
