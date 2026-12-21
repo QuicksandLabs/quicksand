@@ -50,6 +50,7 @@ typedef struct TypeOperation {
     EffectRowId evaluation;
     bool has_evaluation;
     Token *method;
+    const Function *requirement;
     const TypeTermId *arguments;
     unsigned count;
     bool binary, formatting, range, address, read_only, solved;
@@ -108,6 +109,8 @@ void type_require_type_list(TypeSolver *s, TypeTermId value, const struct TypeRu
 void type_check_lists(TypeSolver *s, bool concrete);
 void type_check_stores(TypeSolver *s, bool concrete);
 TypeTermId type_operator(TypeSolver *s, Operator op, TypeTermId left, TypeTermId right, bool binary, Module *module, Token *site);
+TypeTermId type_method_requirement(TypeSolver *s, TypeTermId receiver, const TypeTermId *args,
+                                   unsigned count, Module *module, const Function *signature, Token *site);
 TypeTermId type_method_operation(TypeSolver *s, TypeTermId receiver, const TypeTermId *args,
                                  unsigned count, Module *module, Token *method, Token *site);
 TypeTermId type_cast_operation(TypeSolver *s, TypeTermId value, Type target, Module *module, Token *site);

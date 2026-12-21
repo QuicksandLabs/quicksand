@@ -1263,6 +1263,68 @@ class Item { int id; bool ready }
         self.source(source + "print(read(Item(7, true)))")
         self.assertEqual(self.command("run", "--check-principal", "read").stdout, b"7\n")
 
+    def test_structural_method_bounds_type_calls_before_concrete_layouts(self):
+        source = """
+interface Reader { int id; int read(int index) }
+generic T = Reader
+int panic(IntegerOverflow) read_at(T receiver, int index) { return receiver.id + receiver.read(index) }
+class Item {
+    int id
+    read(int index) { return index }
+}
+answer(Item value) { return read_at(value, 2) }
+"""
+        out = self.report(source, "read_at").stdout
+        self.assertIn(b"method read (t0, int)", out)
+        self.assertIn(b"<: {id:", out)
+        self.source(source + "print(answer(Item(4)))")
+        self.assertEqual(self.command("run", "--check-principal", "answer").stdout, b"6\n")
+        self.assertEqual(self.command("run", "--check-principal", "read_at").stdout, b"6\n")
+
+    def test_structural_method_bound_rejects_bad_calls_without_a_receiver_instance(self):
+        for call, diagnostic in (("reader.read(false)", b"incompatible types"),
+                                 ("reader.read()", b"expects 1 arguments")):
+            source = f"""
+interface Reader {{ int read(int index) }}
+generic T = Reader
+bad(T reader) {{ return {call} }}
+"""
+            self.assertIn(diagnostic, self.report(source, "bad", 1).stderr)
+
+    def test_inline_method_contract_is_checked_even_if_not_called(self):
+        source = """
+ignore({ int read(int index) } reader) { return true }
+class Good { int read(int index) { return index } }
+class Bad {}
+"""
+        self.assertNotIn(b"effects", self.report(source, "ignore").stdout)
+        self.source(source + "print(ignore(Good()))")
+        self.assertEqual(self.command("run", "--check-principal", "ignore").stdout, b"true\n")
+        self.source(source + "print(ignore(Bad()))")
+        self.command("check", "--check-principal", "ignore", status=1)
+
+    def test_known_implementations_obey_method_bounds_before_lowering(self):
+        source = """
+interface Reader { int read(int index) }
+generic T = Reader
+ignore(T reader) { return true }
+class Missing {}
+class Renamed { int read(int position) { return position } }
+class Narrow { int read(int index) requires index > 0 { return index } }
+"""
+        for kind in ("Missing", "Renamed", "Narrow"):
+            with self.subTest(kind=kind):
+                out = self.report(source + f"use() {{ return ignore({kind}()) }}", "use", 1)
+                self.assertIn(b"does not satisfy the method bound 'read'", out.stderr)
+
+    def test_structural_bounds_accept_the_existing_builtin_length_contract(self):
+        source = """
+int length({ int len() } value) { return value.len() }
+print(length("abcd"), length([1, 2]), length((1, 2, 3)))
+"""
+        self.source(source)
+        self.assertEqual(self.command("run", "--check-principal", "length").stdout, b"4 2 3\n")
+
     def test_generic_list_and_scalar_positions_share_the_element_type(self):
         source = """
 generic T

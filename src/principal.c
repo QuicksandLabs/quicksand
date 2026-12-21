@@ -51,10 +51,17 @@ typedef struct OperatorSpecialization {
     struct OperatorSpecialization *next;
 } OperatorSpecialization;
 
+typedef struct PrincipalMethod {
+    TypeTermId receiver, arrow;
+    const Function *signature;
+    struct PrincipalMethod *next;
+} PrincipalMethod;
+
 typedef struct {
     TypeSolver *solver;
     Program *program;
     OperatorSpecialization *operators;
+    PrincipalMethod *methods;
     bool cyclic;
 } Inference;
 
@@ -81,15 +88,24 @@ static Function *find_function(Program *p, const char *name, Token *site) {
     return f;
 }
 
+static bool type_call_name(Function *f, Token *name) {
+    if (find_type_rule(f->module, name)) return true;
+    if (f->scheme)
+        for (unsigned j = 0; j < f->scheme->count; ++j)
+            if (is(name, f->scheme->formals[j].name->text)) return true;
+    return false;
+}
+
 /*
  * Resolve only plain calls. Context providers, methods, overloads, constructors
  * and builtins continue to be resolved by the ordinary checker.
  */
 static Function *plain_call(Function *caller, const FlowBinding *locals, Node *call) {
     Module *module = caller->module;
-    if (call->a->kind != IDENT || call->a->type || module->type_rules) return NULL;
+    if (call->a->kind != IDENT || call->a->type) return NULL;
     Token *receiver = call->a->token;
-    if (scope_parameter(caller, receiver) >= 0 || local_binding(locals, receiver)) return NULL;
+    if (scope_parameter(caller, receiver) >= 0 || local_binding(locals, receiver) ||
+        type_call_name(caller, receiver)) return NULL;
     int variant;
     if (call->kind == CALL) {
         if (type_name(receiver->text) || is(receiver, "disjoint") || find_record(module, receiver) ||
@@ -153,7 +169,7 @@ static bool builtin_named(Function *f, const FlowBinding *locals, Node *n, const
     Token *name = n->a->token;
     Module *module = f->module;
     int variant;
-    if (scope_parameter(f, name) >= 0 || local_binding(locals, name) || module->type_rules ||
+    if (scope_parameter(f, name) >= 0 || local_binding(locals, name) || type_call_name(f, name) ||
         resolve(module, name) || find_record(module, name) || find_variant(module, name, &variant)) return false;
     for (Import *it = module->imports; it; it = it->next)
         if (!it->qualified && is(it->alias, name_text)) return false;
@@ -496,6 +512,12 @@ static unsigned outcome_subject(Inference *s, const PrincipalScope *scope, Node 
     return success;
 }
 
+static const PrincipalMethod *principal_method(const Inference *s, unsigned receiver, Token *name) {
+    for (const PrincipalMethod *m = s->methods; m; m = m->next)
+        if (m->receiver == receiver && is(name, m->signature->name->text)) return m;
+    return NULL;
+}
+
 static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
     if (depth >= PRINCIPAL_DEPTH) error(n->token, "principal inference nesting limit reached");
     switch (n->kind) {
@@ -692,6 +714,19 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             }
         }
         if (n->kind == METHOD && !named) {
+            const PrincipalMethod *contract = principal_method(s, callee, n->name);
+            if (contract) {
+                const TypeTerm *signature = type_term(s->solver, contract->arrow);
+                if (count != signature->count)
+                    error(n->token, "method '%s' expects %u arguments", n->name->text, signature->count);
+                const TypeTermId *inputs = type_arguments_of(signature);
+                unsigned output = signature->result;
+                EffectRowId effects = signature->effects;
+                for (unsigned j = 0; j < count; ++j)
+                    type_require_subtype(s->solver, args[j], inputs[j], n->token);
+                type_effect_include(s->solver, effects, scope->effects, n->token);
+                return output;
+            }
             // Effects and the concrete implementation are checked by the existing dispatch graph.
             type_effect_add(s->solver, scope->effects, 0, true);
             result = type_method_operation(s->solver, callee, args, count, scope->function->module,
@@ -1269,9 +1304,44 @@ static bool supported_principal_rule(const TypeRule *rule) {
     if (rule->open) return false;
     if (rule->kind == CALLABLE || rule->kind == TYPE_LIST) return true;
     if (rule->kind != STRUCTURAL) return false;
-    for (const TypeMember *member = rule->members; member; member = member->next)
-        if (member->method || member->signature->result_access) return false;
+    for (const TypeMember *member = rule->members; member; member = member->next) {
+        const Function *f = member->signature;
+        if (f->result_access || (member->method && f->member)) return false;
+        if (!member->method) continue;
+        if (!f->result || (f->result != VOID && !principal_atom(f->result)) || f->count > MAX_ARGS) return false;
+        for (int j = 0; j < f->count; ++j) {
+            const Param *a = &f->params[j];
+            if (!principal_atom(a->type) || a->value || a->reference || a->rest || a->atomic ||
+                a->copy || a->shape) return false;
+        }
+    }
     return true;
+}
+
+static unsigned declared_reasons(const Function *f);
+
+static void principal_method_bound(Inference *s, unsigned receiver, const TypeRule *rule,
+                                   const Function *f, Token *site, unsigned depth) {
+    TypeTermId params[MAX_ARGS];
+    for (int j = 0; j < f->count; ++j)
+        params[j] = concrete_shape(s, f->params[j].type, rule->module, site, depth + 1);
+    TypeTermId result = concrete_shape(s, f->result, rule->module, site, depth + 1);
+    EffectRowId effects = type_effect_row(s->solver, site);
+    type_effect_add(s->solver, effects, 0, true);
+    type_reason_limit(s->solver, effects, declared_reasons(f), site);
+    if (f->constraint && f->constraint->effects)
+        type_effect_limit(s->solver, effects, f->constraint->allowed, site);
+    unsigned arrow = type_function(s->solver, params, (unsigned)f->count, result, effects, site);
+    PrincipalMethod *entry = allocate(sizeof(*entry));
+    *entry = (PrincipalMethod){.receiver = receiver, .arrow = arrow, .signature = f, .next = s->methods};
+    s->methods = entry;
+    // A contract is not an invocation. Resolve it against the eventual layout but
+    // do not add effects merely because the function accepts such a receiver.
+    unsigned implementation = type_method_requirement(s->solver, receiver, params, (unsigned)f->count,
+                                                      rule->module, f, site);
+    type_operator_effect_row(s->solver, effects);
+    type_require_subtype(s->solver, implementation, result, site);
+    type_require_subtype(s->solver, result, implementation, site);
 }
 
 static void principal_bound(Inference *s, TypeTermId value, const TypeRule *rule, Token *site, unsigned depth) {
@@ -1284,6 +1354,10 @@ static void principal_bound(Inference *s, TypeTermId value, const TypeRule *rule
     } else {
         for (const TypeMember *member = rule->members; member; member = member->next) {
             const Function *f = member->signature;
+            if (member->method) {
+                principal_method_bound(s, value, rule, f, site, depth);
+                continue;
+            }
             TypeTermId field_type = type_variable(s->solver, f->name);
             TypeTermId field = type_field(s->solver, f->name, rule->module, field_type, false);
             TypeTermId exact = concrete_shape(s, f->result, rule->module, site, depth + 1);
@@ -1363,7 +1437,12 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
         const TypePattern pattern = f->scheme ? f->scheme->parameters[j] : (TypePattern){0};
         if (j >= visible) scope.parameters[j] = captures[j - visible];
         else if (pattern.variable) scope.parameters[j] = generic_layout(s->solver, pattern.variable, formals, a->name);
-        else if (pattern.rule) scope.parameters[j] = callable_shape(s, pattern.rule, f->module, a->name, depth + 1);
+        else if (pattern.rule && pattern.rule->kind == CALLABLE)
+            scope.parameters[j] = callable_shape(s, pattern.rule, f->module, a->name, depth + 1);
+        else if (pattern.rule) {
+            scope.parameters[j] = type_variable(s->solver, a->name);
+            principal_bound(s, scope.parameters[j], pattern.rule, a->name, depth);
+        }
         else if (a->type) scope.parameters[j] = concrete_shape(s, a->type, f->module, a->name, depth + 1);
         else scope.parameters[j] = type_variable(s->solver, a->name);
     }

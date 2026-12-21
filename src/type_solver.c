@@ -325,6 +325,14 @@ TypeTermId type_method_operation(TypeSolver *s, TypeTermId receiver, const TypeT
     return result;
 }
 
+TypeTermId type_method_requirement(TypeSolver *s, TypeTermId receiver, const TypeTermId *args,
+                                   unsigned count, Module *module, const Function *signature, Token *site) {
+    TypeTermId result = type_method_operation(s, receiver, args, count, module, signature->name, site);
+    s->last_operation->requirement = signature;
+    return result;
+}
+
+
 TypeTermId type_cast_operation(TypeSolver *s, TypeTermId value, Type target, Module *module, Token *site) {
     TypeTermId result = type_operator(s, POS, value, 0, false, module, site);
     s->last_operation->cast_target = target;
@@ -379,6 +387,11 @@ static bool waits_for_operator(const TypeSolver *s, TypeTermId value) {
     return false;
 }
 
+static Type method_parameter(const TypeOperation *op, const Function *f, unsigned offset, unsigned arg) {
+    Type type = f->params[offset + arg].type;
+    return type || !op->requirement ? type : op->requirement->params[arg].type;
+}
+
 static Function *method_signature(const TypeOperation *op, Type receiver, unsigned *offset) {
     if (!receiver || pointer_type(receiver) || (receiver & LIST) || table_type(receiver)) return NULL;
     const Record *outer = record(receiver);
@@ -401,11 +414,23 @@ static Function *method_signature(const TypeOperation *op, Type receiver, unsign
     if (!f || operator_function(f) || updates_receiver(f) || f->scheme || f->result_names ||
         ((outer->view_of || f->module != op->module) && private_name(f->name)) ||
         (unsigned)f->count < *offset + op->count) return NULL;
+    if (op->requirement) {
+        if ((unsigned)f->count != *offset + op->count) return NULL;
+        for (const Node *clause = f->contracts; clause; clause = clause->next)
+            if (is(clause->token, "requires")) return NULL;
+    }
     for (unsigned j = *offset; j < (unsigned)f->count; ++j) {
         const Param *a = &f->params[j];
-        if (!type_atom_set(a->type) && !string(a->type) && !type_plain_list(a->type)) return NULL;
+        unsigned at = j - *offset;
+        Type type = method_parameter(op, f, *offset, at);
+        if (!type_atom_set(type) && !string(type) && !type_plain_list(type)) return NULL;
         if (a->rest || a->reference || a->atomic || a->shape || (j >= *offset + op->count && !a->value))
             return NULL;
+        if (op->requirement) {
+            const Param *formal = &op->requirement->params[at];
+            if (type != formal->type || !is(a->name, formal->name->text) || a->copy != formal->copy ||
+                a->text_access > formal->text_access) return NULL;
+        }
     }
     return f;
 }
@@ -413,12 +438,13 @@ static Function *method_signature(const TypeOperation *op, Type receiver, unsign
 static Type method_representation(TypeSolver *s, const TypeOperation *op, bool constrain) {
     Type receiver = type_single_atom(s, op->left);
     if (receiver && is(op->method, "len") && !op->count) {
-        if (table_type(receiver)) return I32 | table_taint(receiver);
+        if (table_type(receiver) && !op->requirement) return I32 | table_taint(receiver);
         if (sequence(receiver)) return I32 | (receiver & TAINT);
         Record *r = record(receiver);
         if (r && r->tuple) return I32;
     }
-    if (table_type(receiver) && table_item(receiver) && is(op->method, "get") && op->count == 1) {
+    if (!op->requirement && table_type(receiver) && table_item(receiver) &&
+        is(op->method, "get") && op->count == 1) {
         if (constrain) {
             unsigned key = type_atom(s, table_key(receiver), op->site);
             type_require_store(s, op->arguments[0], key, op->site);
@@ -426,7 +452,7 @@ static Type method_representation(TypeSolver *s, const TypeOperation *op, bool c
         Type key = type_single_atom(s, op->arguments[0]);
         return table_item(receiver) | table_taint(receiver) | (key & TAINT);
     }
-    if (type_plain_list(receiver) && !op->count &&
+    if (!op->requirement && type_plain_list(receiver) && !op->count &&
         (is(op->method, "sum") || is(op->method, "min") || is(op->method, "max"))) {
         Type item = element(receiver);
         if (integer(item) || floating(item) || (!is(op->method, "sum") && string(item))) return item;
@@ -436,7 +462,7 @@ static Type method_representation(TypeSolver *s, const TypeOperation *op, bool c
     if (!f) return UNKNOWN;
     if (constrain) {
         for (unsigned j = 0; j < op->count; ++j) {
-            TypeTermId target = type_atom(s, f->params[offset + j].type, op->site);
+            TypeTermId target = type_atom(s, method_parameter(op, f, offset, j), op->site);
             type_require_subtype(s, op->arguments[j], target, op->site);
         }
     }
@@ -533,7 +559,7 @@ static Function *body_operation_candidate(const TypeSolver *s, const TypeOperati
         for (unsigned j = 0; j < op->count; ++j) {
             const TypeTerm *arg = type_term(s, op->arguments[j]);
             Type actual = type_single_atom(s, op->arguments[j]);
-            Type target = method->params[offset + j].type;
+            Type target = method_parameter(op, method, offset, j);
             if (arg->kind == LITERAL_SHAPE) actual = parse_literal(arg->literal, target, UNKNOWN).type;
             if (!actual || !type_concrete_subtype(actual, target)) return NULL;
             args[offset + j] = target;
@@ -869,7 +895,12 @@ void type_solve(TypeSolver *s) {
     // A known input can seed a monomorphic cycle, but further bounds must not
     // change the representation assumed when its operators were discharged.
     for (const TypeOperation *op = s->operations; op; op = op->next) {
-        if (!op->solved) continue;
+        if (!op->solved) {
+            Type receiver = op->requirement ? type_single_atom(s, op->left) : UNKNOWN;
+            if (receiver && receiver != NEVER)
+                error(op->site, "%s does not satisfy the method bound '%s'", type_string(receiver), op->method->text);
+            continue;
+        }
         if (op->selected) {
             Type actual[MAX_ARGS];
             unsigned count = 0;
