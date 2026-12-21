@@ -1689,10 +1689,6 @@ class GenericFunctionTypes(CompilerCase):
              "fn(T) -> T panic needs the type of its argument 1 from another argument or a typed parameter"),
             (each + "print(each([1, 2], (str s) { return s }))",
              "parameter 's' of the lambda at 3:20 takes str, but fn(T) -> U panic passes int"),
-            ("generic T\nf(list(T) xs) {\n    let fn(T) -> T panic g = (v) { return v }\n    return g(xs[0])\n}\nprint(f([1]))",
-             "a generic type in a nested or run-time function type"),
-            ("generic T\nf(T x, fn(fn(T) -> T panic) -> T panic g) { return 1 }\nprint(1)",
-             "a generic type in a nested or run-time function type"),
             ("generic T, U\nf(fn(T) -> T panic g) { return 1 }\nprint(1)", "generic parameter must occur in the argument types"),
         ]:
             with self.subTest(source=source):
@@ -1700,6 +1696,112 @@ class GenericFunctionTypes(CompilerCase):
 
     def test_builds_are_deterministic(self):
         self.source(GENERIC_TYPES)
+        images = []
+        for options in (["--no-cache", "-j1"], ["-j4"], []):
+            self.command("build", *options)
+            images.append((self.work / "main").read_bytes())
+        self.assertEqual(images[0], images[1])
+        self.assertEqual(images[0], images[2])
+
+
+GENERIC_RUN_TIME = """
+inc(int v) {
+    return v + 1
+}
+
+dbl(int v) {
+    return v * 2
+}
+
+big(int v) {
+    return v > 3
+}
+
+flip(bool b) {
+    return !b
+}
+
+twice(fn(int) -> int panic f, int v) {
+    return f(f(v))
+}
+
+generic T
+chain(list(fn(T) -> T panic) fs, fn(T) -> T panic last, T x) {
+    mut list(fn(T) -> T panic) all = fs
+    all.append(last)
+    mut v = x
+    for f in all {
+        v = f(v)
+    }
+    return v, all.len()
+}
+
+generic T, U
+map_each(list(fn(T) -> U panic) fs, T x) {
+    mut list(U) out = []
+    for f in fs {
+        out.append(f(x))
+    }
+    return out
+}
+
+generic T
+apply_with(fn(fn(T) -> T panic, T) -> T panic runner, fn(T) -> T panic step, T x) {
+    return runner(step, x)
+}
+
+generic T
+fn(T) -> T panic pick(bool b, fn(T) -> T panic f, fn(T) -> T panic g) {
+    if b {
+        return f
+    }
+    return g
+}
+
+generic T
+first_of(list(T) xs) {
+    let fn(T) -> T panic same = (v) { return v }
+    mut list(fn(T) -> T panic) gs = []
+    gs.append(same)
+    return gs[0](xs[0])
+}
+
+let list(fn(int) -> int panic) stages = [inc, dbl]
+let list(fn(bool) -> bool panic) flips = [flip]
+let list(fn(int) -> bool panic) checks = [big]
+let k = 10
+print(chain(stages, inc, 3), chain(flips, flip, true), chain(stages, (v) { return v + k }, 1))
+print(map_each(stages, 3), map_each(checks, 4), apply_with(twice, inc, 3))
+print(pick(true, inc, dbl)(5), pick(false, inc, dbl)(5), first_of([7]), first_of(["a"]))
+"""
+
+
+class GenericRunTimeFunctionTypes(CompilerCase):
+    def test_generic_types_inside_lists_nested_types_and_results(self):
+        self.output(GENERIC_RUN_TIME, "(9, 3) (true, 2) (14, 3)\n[4, 6] [true] 5\n6 10 7 a\n")
+
+    def test_rejections(self):
+        head = ("inc(int v) { return v + 1 }\ndbl(int v) { return v * 2 }\nbig(int v) { return v > 1 }\n"
+                "generic T\nfirst_of(T x, list(fn(T) -> T panic) fs) { return fs[0](x) }\n"
+                "generic T\nfn(T) -> T panic pick(bool b, fn(T) -> T panic f, fn(T) -> T panic g) {\n"
+                "    if b { return f }\n    return g\n}\n")
+        for source, message in [
+            (head + "print(first_of(5, [dbl, inc]))",
+             "cannot infer the generic types of list(fn(T) -> T panic) from this argument, "
+             "pass a binding with a declared function type"),
+            (head + "let list(fn(int) -> bool panic) bs = [big]\nprint(first_of(5, bs))",
+             "generic 'T' requires the same type for every argument, got int and bool"),
+            (head + "let list(int) xs = [1]\nprint(first_of(5, xs))", "expected list(fn(T) -> T panic), got list(int)"),
+            (head + "let list(fn(int) -> int panic) fs = [inc]\nlet s = \"a\"\nprint(first_of(s, fs))",
+             "generic 'T' requires the same type for every argument, got str and int"),
+            (head + "let fn(int) -> int g = pick(true, inc, dbl)\nprint(g(1))",
+             "cannot convert fn(int) -> int panic to fn(int) -> int"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
+
+    def test_builds_are_deterministic(self):
+        self.source(GENERIC_RUN_TIME)
         images = []
         for options in (["--no-cache", "-j1"], ["-j4"], []):
             self.command("build", *options)

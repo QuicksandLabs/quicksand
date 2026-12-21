@@ -271,16 +271,36 @@ Type receiver_pattern(Record *model) {
     return apply_type(model->name, model, types, scheme->count);
 }
 
+static Function *callable_shape(const Record *r) {
+    TypeRule *rule = r ? callable_view_rule(r->type) : NULL;
+    return rule ? rule->members->signature : NULL;
+}
+
 static unsigned arity(const Record *r) {
+    Function *f = callable_shape(r);
+    if (f) return (unsigned)f->count + 1;
     return r->tuple ? (unsigned)r->count : r->application->count;
 }
 
 static Type argument(const Record *r, unsigned j) {
+    Function *f = callable_shape(r);
+    if (f) return (int)j < f->count ? f->params[j].type : f->result;
     return r->tuple ? r->fields[j].type : r->application->arguments[j];
 }
 
 static bool matches(const Record *pattern, const Record *actual) {
     if (!actual) return false;
+    Function *shape = callable_shape(pattern);
+    if (shape) {
+        Function *other = callable_shape(actual);
+        if (!other || other->count != shape->count || other->outcomes != shape->outcomes ||
+            other->reason_mask != shape->reason_mask || other->result_access != shape->result_access ||
+            memcmp(other->reason_order, shape->reason_order, sizeof(other->reason_order)))
+            return false;
+        for (int j = 0; j < shape->count; ++j)
+            if (other->params[j].text_access != shape->params[j].text_access) return false;
+        return true;
+    }
     if (!pattern->tuple)
         return actual->application && actual->application->model == pattern->application->model &&
                arity(actual) == arity(pattern);
@@ -380,13 +400,15 @@ static Type instantiate(Token *site, Type pattern, TypeBindings bindings, bool a
             types[j] = instantiate(site, argument(r, j), bindings, !r->tuple);
             if (!types[j]) return UNKNOWN;
         }
-        if (r->tuple) {
+        if (callable_shape(r)) concrete = callable_instance(site, callable_view_rule(r->type), types);
+        else if (r->tuple) {
             Field *fields = allocate(count * sizeof(Field));
             for (unsigned j = 0; j < count; ++j)
                 fields[j] = (Field){.name = r->fields[j].name, .type = types[j]};
             concrete = tuple_type(site, fields, r->count);
         } else concrete = apply_type(site, r->application->model, types, count);
     }
+    if (callable_view_rule(concrete) && list_depth(pattern) == 1) return LIST | concrete;
     for (unsigned j = 0; j < list_depth(pattern); ++j) concrete = list_type(site, concrete);
     return concrete;
 }

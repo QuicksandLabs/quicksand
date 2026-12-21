@@ -23,6 +23,7 @@ typedef struct TypeRule {
     Token *name, *end;
     RuleKind kind;
     bool resolving, open, pointers;
+    Program *program;
     Type *types;
     unsigned count;
     TypeMember *members;
@@ -83,7 +84,8 @@ static inline bool open_type(Type t) {
     if ((t & TYPE_VARIABLE) || open_table(t)) return true;
     if (t < 256 || table_type(t)) return false;
     Record *r = record(list_leaf(t));
-    return r && (r->open_tuple || (r->application && r->application->open));
+    return r && (r->open_tuple || (r->application && r->application->open) ||
+                 (r->view_of && r->view_of->interface && r->view_of->interface->open));
 }
 
 static inline Type variable_type(unsigned index) {
@@ -143,6 +145,7 @@ Function *callable_bound(Function *f, int index);
 void check_interface_method(Program *p, TypeRule *rule, Token *site, Function *signature, Instance *method);
 Type interface_view(TypeRule *rule);
 Type callable_view(Program *program, TypeRule *rule);
+Type callable_instance(Token *site, TypeRule *rule, Type *types);
 TypeRule *callable_view_rule(Type type);
 Function *callable_slot(Record *base);
 Function *interface_method(Record *base, Token *name);

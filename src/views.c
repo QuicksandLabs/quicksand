@@ -82,12 +82,46 @@ static bool same_signature(Function *a, Function *b) {
 }
 
 Type callable_view(Program *program, TypeRule *rule) {
+    rule->program = program;
     Function *signature = rule->members->signature;
     for (TypeRule *at = program->callable_views; at; at = at->next_view)
         if (same_signature(at->members->signature, signature)) return interface_view(at);
     rule->next_view = program->callable_views;
     program->callable_views = rule;
     return interface_view(rule);
+}
+
+Type callable_instance(Token *site, TypeRule *rule, Type *types) {
+    Function *pattern = rule->members->signature;
+    TypeRule *concrete = allocate(sizeof(TypeRule));
+    *concrete = *rule;
+    concrete->open = false;
+    concrete->views = NULL;
+    concrete->next_view = NULL;
+    concrete->matches = NULL;
+    Function *f = allocate(sizeof(Function));
+    *f = *pattern;
+    f->params = allocate((size_t)(f->count ? f->count : 1) * sizeof(Param));
+    for (int j = 0; j < f->count; ++j) {
+        f->params[j] = pattern->params[j];
+        f->params[j].type = types[j];
+        if (open_type(types[j])) error(site, "unbound generic type");
+    }
+    f->result = types[f->count];
+    const char *label = "fn(";
+    for (int j = 0; j < f->count; ++j) label = format("%s%s%s", label, j ? ", " : "", type_string(types[j]));
+    label = format("%s) -> %s%s%s%s", label, type_string(f->result), f->outcomes & NONE ? " none" : "",
+                   f->outcomes & ERROR ? " err" : "", f->outcomes & PANIC ? " panic" : "");
+    concrete->name = allocate(sizeof(Token));
+    *concrete->name = *rule->name;
+    concrete->name->text = (char *)label;
+    concrete->name->length = (uint32_t)strlen(label);
+    f->name = concrete->name;
+    concrete->members = allocate(sizeof(TypeMember));
+    *concrete->members = *rule->members;
+    concrete->members->signature = f;
+    concrete->members->slot = NULL;
+    return callable_view(rule->program, concrete);
 }
 
 TypeRule *callable_view_rule(Type type) {
