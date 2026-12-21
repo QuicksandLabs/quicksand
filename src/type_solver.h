@@ -74,6 +74,10 @@ void type_require_subtype(TypeSolver *s, TypeTermId lower, TypeTermId upper, Tok
 EffectRowId type_effect_row(TypeSolver *s, Token *site);
 void type_effect_add(TypeSolver *s, EffectRowId row, unsigned mask, bool open);
 void type_effect_include(TypeSolver *s, EffectRowId from, EffectRowId into, Token *site);
+void type_handle_outcomes(TypeSolver *s, EffectRowId from, EffectRowId into, unsigned handled, Token *site);
+void type_outcome_add(TypeSolver *s, EffectRowId row, unsigned outcomes);
+void type_outcome_limit(TypeSolver *s, EffectRowId row, unsigned allowed, Token *site);
+unsigned type_outcomes(const TypeSolver *s, EffectRowId row);
 void type_effect_limit(TypeSolver *s, EffectRowId row, unsigned allowed, Token *site);
 unsigned type_effects(const TypeSolver *s, EffectRowId row, bool *open);
 void type_solve(TypeSolver *s);

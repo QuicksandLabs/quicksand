@@ -125,6 +125,18 @@ static TypeTermId symbolic_operation(Inference *s, const PrincipalScope *scope, 
     return type_operator(s->solver, op, left, right, binary, scope->function->module, site);
 }
 
+static bool builtin_named(Function *f, const FlowBinding *locals, Node *n, const char *name_text) {
+    if (n->kind != CALL || n->a->kind != IDENT || n->a->type || !is(n->a->token, name_text)) return false;
+    Token *name = n->a->token;
+    Module *module = f->module;
+    int variant;
+    if (parameter_index(f, name) >= 0 || local_binding(locals, name) || module->type_rules ||
+        resolve(module, name) || find_record(module, name) || find_variant(module, name, &variant)) return false;
+    for (Import *it = module->imports; it; it = it->next)
+        if (!it->qualified && is(it->alias, name_text)) return false;
+    return true;
+}
+
 static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
     if (depth >= PRINCIPAL_DEPTH) error(n->token, "principal inference nesting limit reached");
     switch (n->kind) {
@@ -140,6 +152,10 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
     }
     case LITERAL:
         if (is(n->token, "true") || is(n->token, "false")) return type_boolean();
+        if (is(n->token, "none")) {
+            type_outcome_add(s->solver, scope->effects, NONE);
+            return type_atom(s->solver, NEVER, n->token);
+        }
         if (n->token->kind == STRING || n->token->kind == CHARACTER ||
             ((n->token->kind == NUMBER || n->token->kind == REAL) && !n->name))
             return type_literal(s->solver, n);
@@ -183,6 +199,17 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         return result;
     }
     case METHOD: case CALL: {
+        bool panic = builtin_named(scope->function, scope->locals, n, "panic");
+        if (panic || builtin_named(scope->function, scope->locals, n, "err")) {
+            Node *arg = n->b;
+            if (!arg || arg->next || arg->name || arg->mode || arg->a->kind == SPREAD)
+                unsupported(n->token, "these outcome arguments in principal inference");
+            TypeTermId payload = expression_type(s, scope, arg->a, depth + 1);
+            TypeTermId text = type_atom(s->solver, STR, n->token);
+            type_require_subtype(s->solver, payload, text, arg->token);
+            type_outcome_add(s->solver, scope->effects, panic ? PANIC : ERROR);
+            return type_atom(s->solver, NEVER, n->token);
+        }
         Function *named = plain_call(scope->function, scope->locals, n);
         if (!named && (n->kind == METHOD ||
             (n->a->kind == IDENT && parameter_index(scope->function, n->a->token) < 0 &&
@@ -203,6 +230,31 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         TypeTermId callable = type_function(s->solver, args, count, result, effects, n->token);
         type_require_subtype(s->solver, callee, callable, n->token);
         type_effect_include(s->solver, effects, scope->effects, n->token);
+        return result;
+    }
+    case MATCH: {
+        if (n->type || n->mode || n->name) unsupported(n->token, "this match form in principal inference");
+        PrincipalScope subject = *scope;
+        subject.effects = type_effect_row(s->solver, n->token);
+        unsigned success = expression_type(s, &subject, n->a, depth + 1);
+        unsigned result = type_variable(s->solver, n->token), handled = 0;
+        for (Node *arm = n->b; arm; arm = arm->next) {
+            if (arm->type || arm->b || arm->c || arm->mode == OTHERWISE)
+                unsupported(arm->token, "this outcome pattern in principal inference");
+            PrincipalScope branch = *scope;
+            FlowBinding payload;
+            if (arm->name && !is(arm->name, "_")) {
+                if (arm->mode != OK || parameter_index(scope->function, arm->name) >= 0 ||
+                    local_binding(scope->locals, arm->name))
+                    unsupported(arm->name, "this outcome binding in principal inference");
+                payload = (FlowBinding){.name = arm->name, .type = success, .previous = scope->locals};
+                branch.locals = &payload;
+            }
+            handled |= (unsigned)arm->mode;
+            unsigned alternative = expression_type(s, &branch, arm->a, depth + 1);
+            type_require_subtype(s->solver, alternative, result, arm->token);
+        }
+        type_handle_outcomes(s->solver, subject.effects, scope->effects, handled, n->token);
         return result;
     }
     case CONDITIONAL: {
@@ -384,23 +436,11 @@ static unsigned symbolic_expression(void *state, const FlowBinding *locals, Node
     return expression_type(s->inference, &scope, n, depth + 1);
 }
 
-static bool builtin_print(Function *f, const FlowBinding *locals, Node *n) {
-    if (n->kind != CALL || n->a->kind != IDENT || n->a->type || !is(n->a->token, "print")) return false;
-    Token *name = n->a->token;
-    Module *module = f->module;
-    int variant;
-    if (parameter_index(f, name) >= 0 || local_binding(locals, name) || module->type_rules ||
-        resolve(module, name) || find_record(module, name) || find_variant(module, name, &variant)) return false;
-    for (Import *it = module->imports; it; it = it->next)
-        if (!it->qualified && is(it->alias, "print")) return false;
-    return true;
-}
-
 static bool symbolic_evaluate(void *state, const FlowBinding *locals, Node *n, unsigned depth) {
     SymbolicDriver *s = state;
     PrincipalScope scope = s->scope;
     scope.locals = locals;
-    if (!builtin_print(scope.function, locals, n)) {
+    if (!builtin_named(scope.function, locals, n, "print")) {
         (void)expression_type(s->inference, &scope, n, depth + 1);
         return true;
     }
@@ -510,7 +550,7 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
     Node *body = function_body(s->program, f)->a;
     if (!body ||
         !supported_callable_scheme(f) || (f->result && !principal_atom(f->result) && !callable_view_rule(f->result)) ||
-        (!captures && f->captures) || f->outcomes || f->contracts || f->targets ||
+        (!captures && f->captures) || f->contracts || f->targets ||
         (f->constraint && (f->constraint->settings || f->constraint->mocks)) ||
         f->heap || f->stack || f->recursion || f->count > MAX_ARGS)
         unsupported(f->name, "this declaration in principal inference");
@@ -519,6 +559,8 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
                             .effects = type_effect_row(s->solver, f->name)};
     if (f->constraint && f->constraint->effects)
         type_effect_limit(s->solver, scope.effects, f->constraint->allowed, f->constraint->effects);
+    if (f->result || f->outcomes)
+        type_outcome_limit(s->solver, scope.effects, f->outcomes, f->name);
     int visible = f->count - f->captures;
     for (int j = 0; j < f->count; ++j) {
         Param *a = &f->params[j];
@@ -554,7 +596,7 @@ Function *principal_select(Program *p, const char *name) {
 
 static TypeTermId callable_shape(Inference *s, const TypeRule *view, Module *scope, Token *site, unsigned depth) {
     Function *signature = view->members->signature;
-    if (!signature->result || signature->count > MAX_ARGS || signature->outcomes)
+    if (!signature->result || signature->count > MAX_ARGS)
         unsupported(site, "this function view signature in principal inference");
     TypeTermId params[MAX_ARGS];
     for (int j = 0; j < signature->count; ++j) {
@@ -566,6 +608,7 @@ static TypeTermId callable_shape(Inference *s, const TypeRule *view, Module *sco
     TypeTermId result = concrete_shape(s, signature->result, scope, site, depth + 1);
     EffectRowId effects = type_effect_row(s->solver, site);
     type_effect_add(s->solver, effects, 0, true);
+    type_outcome_limit(s->solver, effects, signature->outcomes, site);
     if (signature->constraint && signature->constraint->effects)
         type_effect_limit(s->solver, effects, signature->constraint->allowed, site);
     return type_function(s->solver, params, (unsigned)signature->count, result, effects, site);
@@ -730,7 +773,7 @@ static unsigned concrete_expression(void *state, const FlowBinding *locals, Node
 static bool concrete_evaluate(void *state, const FlowBinding *locals, Node *n, unsigned depth) {
     ConcreteDriver *s = state;
     (void)depth;
-    if (!builtin_print(s->scope.function, locals, n)) return false;
+    if (!builtin_named(s->scope.function, locals, n, "print")) return false;
     ExactScope scope = s->scope;
     scope.locals = locals;
     for (Node *arg = n->b; arg; arg = arg->next) {
@@ -910,6 +953,14 @@ void principal_type(Program *p, const char *name) {
         }
         printf(") -> ");
         print_shape(s, op->result);
+        printf("\n");
+    }
+    unsigned outcomes = type_outcomes(s->solver, type->effects);
+    if (outcomes) {
+        printf("  outcomes");
+        if (outcomes & NONE) printf(" none");
+        if (outcomes & ERROR) printf(" err");
+        if (outcomes & PANIC) printf(" panic");
         printf("\n");
     }
     for (const TypeStore *store = type_stores(s->solver); store; store = store->next) {

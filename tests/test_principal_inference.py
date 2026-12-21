@@ -701,6 +701,34 @@ total(item, extra) { return item + extra }
         self.source('merge(a, b) { return a + b }\nprint(merge("quick", "sand"))')
         self.assertEqual(self.command("run", "--check-principal", "merge").stdout, b"quicksand\n")
 
+    def test_principal_outcome_handlers_remove_only_the_handled_outcomes(self):
+        source = """
+bool err maybe(flag) { return true if flag else err("missing") }
+bool recover(flag) { return match maybe(flag) { ok(value) => value, err(_) => false } }
+"""
+        report = self.report(source, "maybe").stdout
+        self.assertIn(b"maybe(flag: t0) -> bool", report)
+        self.assertIn(b"  outcomes err\n", report)
+        report = self.report(source, "recover").stdout
+        self.assertNotIn(b"  outcomes", report)
+        self.source(source + "print(recover(true), recover(false))")
+        self.assertEqual(self.command("run", "--check-principal", "recover").stdout, b"true false\n")
+        invalid = self.report(source + "bool bad(flag) { return maybe(flag) }", "bad", 1)
+        self.assertIn(b"an outcome exceeds the principal outcome bound", invalid.stderr)
+        invalid = self.report(source + """
+bool bad(flag) { return match maybe(flag) { ok(value) => value, err(_) => err("replacement") } }
+""", "bad", 1)
+        self.assertIn(b"an outcome exceeds the principal outcome bound", invalid.stderr)
+
+    def test_principal_optional_outcomes_preserve_the_success_type(self):
+        source = """
+bool? maybe(flag) { return true if flag else none }
+bool recover(flag) { return match maybe(flag) { ok(value) => value, none => false } }
+"""
+        self.assertIn(b"  outcomes none", self.report(source, "maybe").stdout)
+        self.source(source + "print(recover(false))")
+        self.assertEqual(self.command("run", "--check-principal", "recover").stdout, b"false\n")
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("cast_it(x) { return (int) x }", "cast_it", 1)
         self.assertIn(b"this expression in principal inference", failure.stderr)

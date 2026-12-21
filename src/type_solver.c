@@ -19,13 +19,14 @@ typedef struct {
 
 typedef struct EffectFlow {
     EffectRowId into;
+    unsigned handled;
     struct EffectFlow *next;
 } EffectFlow;
 
 typedef struct {
     EffectFlow *uses;
-    Token *limit;
-    unsigned mask, allowed;
+    Token *limit, *outcome_limit;
+    unsigned mask, allowed, outcomes, allowed_outcomes;
     bool open;
 } EffectRow;
 
@@ -187,12 +188,30 @@ void type_effect_add(TypeSolver *s, EffectRowId row, unsigned mask, bool open) {
     s->rows[row].open |= open;
 }
 
-void type_effect_include(TypeSolver *s, EffectRowId from, EffectRowId into, Token *site) {
+void type_handle_outcomes(TypeSolver *s, EffectRowId from, EffectRowId into, unsigned handled, Token *site) {
     if (from == into) return;
     if (++s->work > SOLVER_WORK) error(site, "type solver work limit reached");
     EffectFlow *flow = allocate(sizeof(*flow));
-    *flow = (EffectFlow){into, s->rows[from].uses};
+    *flow = (EffectFlow){.into = into, .handled = handled, .next = s->rows[from].uses};
     s->rows[from].uses = flow;
+}
+
+void type_effect_include(TypeSolver *s, EffectRowId from, EffectRowId into, Token *site) {
+    type_handle_outcomes(s, from, into, 0, site);
+}
+
+void type_outcome_add(TypeSolver *s, EffectRowId row, unsigned outcomes) {
+    s->rows[row].outcomes |= outcomes;
+    if (outcomes & PANIC) type_effect_add(s, row, 1u << EFFECT_PANIC, false);
+}
+
+void type_outcome_limit(TypeSolver *s, EffectRowId row, unsigned allowed, Token *site) {
+    s->rows[row].allowed_outcomes = allowed;
+    s->rows[row].outcome_limit = site;
+}
+
+unsigned type_outcomes(const TypeSolver *s, EffectRowId row) {
+    return s->rows[row].outcomes;
 }
 
 void type_effect_limit(TypeSolver *s, EffectRowId row, unsigned allowed, Token *site) {
@@ -213,7 +232,7 @@ static void solve_effect_rows(TypeSolver *s) {
     bool pending[SOLVER_TYPES] = {0};
     unsigned head = 0, length = 0;
     for (EffectRowId id = 0; id < s->row_count; ++id) {
-        if (!s->rows[id].mask && !s->rows[id].open) continue;
+        if (!s->rows[id].mask && !s->rows[id].outcomes && !s->rows[id].open) continue;
         queue[length++] = id;
         pending[id] = true;
     }
@@ -225,8 +244,12 @@ static void solve_effect_rows(TypeSolver *s) {
         const EffectRow *from = &s->rows[id];
         for (const EffectFlow *flow = from->uses; flow; flow = flow->next) {
             EffectRow *into = &s->rows[flow->into];
-            if (!(from->mask & ~into->mask) && (!from->open || into->open)) continue;
-            into->mask |= from->mask;
+            unsigned outcomes = from->outcomes & ~flow->handled;
+            unsigned mask = from->mask;
+            if (flow->handled & PANIC) mask &= ~(1u << EFFECT_PANIC);
+            if (!(mask & ~into->mask) && !(outcomes & ~into->outcomes) && (!from->open || into->open)) continue;
+            into->mask |= mask;
+            into->outcomes |= outcomes;
             into->open |= from->open;
             if (pending[flow->into]) continue;
             pending[flow->into] = true;
@@ -239,6 +262,8 @@ static void solve_effect_rows(TypeSolver *s) {
         if (row->limit && violation)
             error(row->limit, "effect '%s' exceeds the principal effect bound",
                   effect_name((unsigned)__builtin_ctz(violation)));
+        if (row->outcome_limit && (row->outcomes & ~row->allowed_outcomes))
+            error(row->outcome_limit, "an outcome exceeds the principal outcome bound");
     }
 }
 
@@ -334,7 +359,8 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
             for (unsigned edge = b->outgoing; edge; edge = s->edges[edge].next_out)
                 type_require_subtype(s, bound.lower, s->edges[edge].upper, bound.site);
         }
-        if (a->term.kind == VARIABLE_SHAPE || b->term.kind == VARIABLE_SHAPE) continue;
+        if (a->term.kind == VARIABLE_SHAPE || b->term.kind == VARIABLE_SHAPE ||
+            (a->term.kind == ATOM_SHAPE && a->term.atom == NEVER)) continue;
         if (a->term.kind == FUNCTION_SHAPE && b->term.kind == FUNCTION_SHAPE && a->term.count == b->term.count) {
             for (unsigned j = 0; j < a->term.count; ++j)
                 type_require_subtype(s, type_arguments_of(&b->term)[j], type_arguments_of(&a->term)[j], bound.site);
@@ -511,26 +537,34 @@ Type type_single_atom(const TypeSolver *s, TypeTermId id) {
         return slot->term.atom;
     if (slot->term.kind != VARIABLE_SHAPE) return UNKNOWN;
     Type result = UNKNOWN;
+    bool bottom = false;
     for (unsigned edge = slot->incoming; edge; edge = s->edges[edge].next_in) {
         const TypeTerm *lower = type_term(s, s->edges[edge].lower);
         if (lower->kind == VARIABLE_SHAPE) continue;
+        if (lower->kind == ATOM_SHAPE && lower->atom == NEVER) {
+            bottom = true;
+            continue;
+        }
         if ((lower->kind != ATOM_SHAPE && lower->kind != LITERAL_SHAPE && lower->kind != RECORD_SHAPE) ||
             !lower->atom || (result && result != lower->atom))
             return UNKNOWN;
         result = lower->atom;
     }
-    return result;
+    return result ? result : bottom ? NEVER : UNKNOWN;
 }
 
 bool type_result_seeded(const TypeSolver *s, TypeTermId result, const TypeTermId *inputs, unsigned count) {
     const TypeSlot *slot = &s->nodes[result];
-    if (slot->term.kind != VARIABLE_SHAPE) return true;
+    if (slot->term.kind != VARIABLE_SHAPE)
+        return slot->term.kind != ATOM_SHAPE || slot->term.atom != NEVER;
     for (unsigned j = 0; j < count; ++j) {
         if (inputs[j] == result ||
             (s->nodes[inputs[j]].seen[result / 64] & (UINT64_C(1) << (result % 64)))) return true;
     }
     for (unsigned edge = slot->incoming; edge; edge = s->edges[edge].next_in)
-        if (s->nodes[s->edges[edge].lower].term.kind != VARIABLE_SHAPE) return true;
+        if (s->nodes[s->edges[edge].lower].term.kind != VARIABLE_SHAPE &&
+            !(s->nodes[s->edges[edge].lower].term.kind == ATOM_SHAPE &&
+              s->nodes[s->edges[edge].lower].term.atom == NEVER)) return true;
     return false;
 }
 
