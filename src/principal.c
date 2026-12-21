@@ -669,11 +669,8 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
     case BINARY: {
         unsigned left = expression_type(s, scope, n->a, depth + 1);
         unsigned right = expression_type(s, scope, n->b, depth + 1);
-        if (is(n->token, "&&") || is(n->token, "||")) {
-            type_require_subtype(s->solver, left, type_boolean(), n->a->token);
-            type_require_subtype(s->solver, right, type_boolean(), n->b->token);
-            return type_boolean();
-        }
+        if (is(n->token, "&&") || is(n->token, "||"))
+            return type_predicate_join(s->solver, left, right, scope->function->module, n->token);
         return symbolic_operation(s, scope, n->mode, left, right, true, n->token);
     }
     case CHAIN: {

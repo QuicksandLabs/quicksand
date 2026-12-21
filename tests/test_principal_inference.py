@@ -1779,6 +1779,35 @@ print(adjust((int8) 7))
         result = self.command("check", "--check-principal", "change", status=1)
         self.assertIn(b"borrowed", result.stderr)
 
+    def test_logical_composition_preserves_tainted_booleans(self):
+        source = """
+tainted bool both(tainted bool left, bool right) { return left && right }
+tainted bool either(bool left, tainted bool right) { return left || right }
+"""
+        for name in ("both", "either"):
+            with self.subTest(name=name):
+                out = self.report(source, name).stdout
+                self.assertIn(b"-> tainted bool", out)
+        bad = self.report("bool bad(tainted bool a) { return a || false }", "bad", 1)
+        self.assertIn(b"incompatible types", bad.stderr)
+        bad = self.report("bad() { return true && 2 }", "bad", 1)
+        self.assertIn(b"incompatible types", bad.stderr)
+
+    def test_logical_composition_preserves_runtime_short_circuiting(self):
+        source = """
+atomic wrap int calls
+bool tested() { calls.add(1); return true }
+gate(bool first) { return first && tested() }
+combine(bool first) { return first || tested() }
+print(gate(false), combine(true), calls.load())
+print(gate(true), combine(false), calls.load())
+"""
+        self.source(source)
+        for name in ("gate", "combine"):
+            with self.subTest(name=name):
+                expected = b"false true 0\ntrue true 2\n"
+                self.assertEqual(self.command("run", "--check-principal", name).stdout, expected)
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("parts(xs) { return xs[1, 2] }", "parts", 1)
         self.assertIn(b"multi-index access", failure.stderr)

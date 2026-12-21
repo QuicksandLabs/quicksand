@@ -327,6 +327,8 @@ TypeTermId type_predicate_join(TypeSolver *s, TypeTermId left, TypeTermId right,
     TypeTermId allowed = type_atom(s, BOOL | TAINT, site);
     type_require_subtype(s, left, allowed, site);
     type_require_subtype(s, right, allowed, site);
+    if (left == right || right == type_boolean()) return left;
+    if (left == type_boolean()) return right;
     TypeTermId result = type_operator(s, POS, left, right, true, module, site);
     s->last_operation->predicate_join = true;
     type_require_subtype(s, result, allowed, site);
@@ -502,7 +504,7 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
     if (!left || (op->binary && !right)) return UNKNOWN;
     if (op->predicate_join) {
         if (unqualified(left) != BOOL || unqualified(right) != BOOL)
-            error(op->site, "comparison chain requires boolean comparisons");
+            error(op->site, "a composed predicate requires boolean operands");
         return BOOL | ((left | right) & TAINT);
     }
     if (op->address) {
