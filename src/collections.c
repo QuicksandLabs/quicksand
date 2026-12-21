@@ -446,7 +446,10 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
         result.slot = slots(s, t, 1);
         make = emit(s, t, list ? NEW_LIST : TABLE_CLEAR, result.slot, 0, 0, 0);
     }
-    if (quantify || sum) {
+    if (sum && s->clause_result) {
+        result = *s->clause_result;
+        s->clause_result = NULL;
+    } else if (quantify || sum) {
         result = constant(s, t, quantify ? BOOL : UNKNOWN, quantify && universal);
         result.known = false;
     }
@@ -516,15 +519,15 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
             if (output->kind == GENERATOR || output != n) taint |= filter.type & TAINT;
         }
         if (output->a && output->a->kind == FOR_CLAUSE) {
-            if (!collect || n != output)
-                unsupported(output->a->token, "more than one for clause outside a list, dict or set comprehension");
+            if ((!collect && !sum) || n != output)
+                unsupported(output->a->token, "more than one for clause in a generator that a loop consumes");
             Node clause = *output->a;
-            clause.kind = COMPREHENSION;
+            clause.kind = output->kind;
             clause.mode = output->mode;
             result.type |= taint;
             s->clause_result = &result;
             s->clause_make = make;
-            result = iteration(s, &clause, expected, false);
+            result = iteration(s, &clause, expected, materialize);
         } else if (consumer) {
             generator_binding(s, consumer->name, consumer->a, output->a, taint, scope);
             charge_iteration(s, consumer->bound, remaining, false);

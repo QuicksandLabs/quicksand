@@ -926,12 +926,14 @@ print({f"{i}-{j}": i * j for i in 0..1 for j in 0..i}, {i + j for i in 0..2 for 
 print([P(x, y) for x in 0..1 for y in 0..1 if x != y], list(x * y for x in xs for y in xs if x < 3))
 """, "[2, 3, 6] [4]\n[(3, 4, 5), (6, 8, 10)]\n{0-0: 0, 1-0: 0, 1-1: 1} {1, 2, 3}\n"
              "[P(x=0, y=1), P(x=1, y=0)] [1, 2, 3, 2, 4, 6]\n")
-        for source in ["xs = [1, 2]\nprint(sum(x * y for x in xs for y in xs))",
-                       "xs = [1, 2]\nfor v in (x * y for x in xs for y in xs) { print(v) }"]:
-            with self.subTest(source=source):
-                self.source(source)
-                result = self.command("build", status=1)
-                self.assertIn(b"more than one for clause outside a list, dict or set comprehension", result.stderr)
+        self.output("""
+xs = [1, 2, 3]
+print(sum(x * y for x in xs for y in xs), sum(x * y for x in xs if x > 1 for y in 0..x if y != x))
+print(sum(1.5 * x for x in xs for y in xs))
+""", "36 11\n27.0\n")
+        self.source("xs = [1, 2]\nfor v in (x * y for x in xs for y in xs) { print(v) }")
+        result = self.command("build", status=1)
+        self.assertIn(b"more than one for clause in a generator that a loop consumes", result.stderr)
 
     def test_eager_comprehensions_consume_generators_in_order(self):
         source = """
