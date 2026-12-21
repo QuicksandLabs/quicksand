@@ -204,6 +204,50 @@ int rt_view_at(State *s, Value *dst, Value *base, Value *index, unsigned flags) 
     return OK;
 }
 
+static int view_room(State *s, Value *list, size_t extra) {
+    size_t length = (size_t)list->length, needed = length + extra;
+    if (needed > MAX_HEAP / sizeof(DynamicView)) return failure(s, E_MEMORY);
+    Allocation *p = list->owner;
+    if (p && exclusive_owner(p) && list->stride == sizeof(DynamicView) && data(*list) == p->data &&
+        needed * sizeof(DynamicView) <= payload_bytes(p))
+        return OK;
+    size_t capacity = extra && needed < 2 * length ? 2 * length : needed;
+    if (capacity > MAX_HEAP / sizeof(DynamicView) ||
+        block_bytes(capacity * sizeof(DynamicView)) > available_heap(s))
+        capacity = needed;
+    Allocation *storage = acquire(s, capacity * sizeof(DynamicView));
+    if (!storage) return failure(s, E_MEMORY);
+    Value fresh = {.bits = (uintptr_t)storage->data, .owner = storage, .length = list->length,
+                   .stride = sizeof(DynamicView)};
+    copy_elements(storage->data, *list, sizeof(DynamicView));
+    replace(list, fresh);
+    return OK;
+}
+
+static void store_view(Value *list, int64_t pos, Value view) {
+    DynamicView packed = {view.bits, view.length};
+    __builtin_memcpy(data(*list) + pos * (int64_t)sizeof(packed), &packed, sizeof(packed));
+}
+
+int rt_view_append(State *s, Value *list, Value *item, Value *unused, unsigned flags) {
+    (void)unused;
+    (void)flags;
+    Value view = *item;
+    if (view_room(s, list, 1)) return ERROR;
+    store_view(list, list->length, view);
+    list->length += 1;
+    return OK;
+}
+
+int rt_view_set(State *s, Value *list, Value *item, Value *index, unsigned flags) {
+    int64_t pos = offset(*list, *index, flags);
+    if (pos < 0 || pos >= list->length) return failure(s, P_INDEX);
+    Value view = *item;
+    if (view_room(s, list, 0)) return ERROR;
+    store_view(list, pos, view);
+    return OK;
+}
+
 int rt_insert(State *s, Value *base, Value *index, Value *value, unsigned flags) {
     int64_t pos = offset(*base, *index, flags);
     if (pos < 0 || pos > base->length) return failure(s, P_INDEX);

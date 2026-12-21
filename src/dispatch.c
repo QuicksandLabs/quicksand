@@ -345,17 +345,38 @@ bool bind_view(Check *s, Node *n, Type declared) {
     return true;
 }
 
+static void keep_owners(Check *s, Variable *v, Receivers *added, Token *site);
+
 bool rebind_view(Check *s, Node *n, Variable *v) {
     Type type = v->ref.type;
     if (!callable_view_rule(list_leaf(type))) return false;
     Token *name = n->a->token;
     if (n->kind != ASSIGN || n->mode || n->type) error(name, "a function value can only be replaced with '='");
     writable(s, v, name, false);
-    Receivers *roots[2] = {view_owners(s, v), NULL};
-    Ref input = type & LIST ? borrow_list(s, n->b, type, roots + 1, true, n->b->kind == ARRAY ? v->ref.slot : 0) :
-                              borrow_object(s, n->b, type, roots + 1, v->ref.slot, true);
+    Receivers *added = NULL;
+    Ref input = type & LIST ? borrow_list(s, n->b, type, &added, true, n->b->kind == ARRAY ? v->ref.slot : 0) :
+                              borrow_object(s, n->b, type, &added, v->ref.slot, true);
     if (input.slot != v->ref.slot) emit(s, name, COPY, v->ref.slot, input.slot, 0, type);
     emit(s, name, WRITE_BINDING, v->ref.slot, 0, 0, 0);
+    keep_owners(s, v, added, n->b->token);
+    return true;
+}
+
+static void reused_lambda(Check *s, Variable *v, Node *source) {
+    Instruction *made = s->instance->last;
+    if (source->kind == IDENT || source->kind == INDEX || !made || made->op != BORROW_VIEW || !made->receiver ||
+        !made->receiver->count)
+        return;
+    for (Loop *loop = s->loop; loop; loop = loop->outer)
+        for (Variable *at = loop->scope; at; at = at->next)
+            if (at == v)
+                error(source->token, "every pass of the loop would put the same lambda into '%s', so give it a binding "
+                      "outside the loop", v->name->text);
+}
+
+static void keep_owners(Check *s, Variable *v, Receivers *added, Token *site) {
+    Receivers *roots[2] = {view_owners(s, v), added};
+    Token *name = v->name;
     for (Loop *loop = s->loop; loop && roots[1]; loop = loop->outer) {
         bool outside = false;
         for (Variable *at = loop->scope; at && !outside; at = at->next) outside = at == v;
@@ -363,17 +384,49 @@ bool rebind_view(Check *s, Node *n, Variable *v) {
         for (Variable *at = s->vars; at && at != loop->scope; at = at->next)
             for (int j = 0; j < roots[1]->count; ++j)
                 if (at->ref.slot == roots[1]->items[j].slot)
-                    error(n->b->token, "'%s' is declared again in each pass of the loop, so '%s' cannot keep "
+                    error(site, "'%s' is declared again in each pass of the loop, so '%s' cannot keep "
                           "borrowing it after the pass", at->name->text, name->text);
     }
     Receivers *owners = merge_receivers(s, roots, 2);
     for (Loan *loan = s->loans; loan; loan = loan->next)
         if (loan->view == v) {
             loan->owners = owners;
-            return true;
+            return;
         }
     track_view(s, v, owners);
-    return true;
+}
+
+Ref append_view(Check *s, Node *n, Variable *v) {
+    Token *t = n->name;
+    if (!n->b || n->b->next || n->b->name) error(t, "append takes one function value");
+    writable(s, v, t, false);
+    Receivers *added = NULL;
+    Ref item = borrow_object(s, n->b->a, element(v->ref.type), &added, 0, true);
+    reused_lambda(s, v, n->b->a);
+    emit(s, t, MUTATE_BINDING, v->ref.slot, 0, 0, 0);
+    Instruction *append = emit(s, t, APPEND, v->ref.slot, item.slot, 0, v->ref.type);
+    append->contract = record(element(v->ref.type));
+    fallible(s, append, ERROR);
+    keep_owners(s, v, added, n->b->a->token);
+    return reference(0, VOID);
+}
+
+void set_view(Check *s, Node *n, Variable *v) {
+    Node *place = n->a;
+    if (n->kind != ASSIGN || n->mode || n->type)
+        error(place->token, "a function value can only be replaced with '='");
+    writable(s, v, place->a->token, false);
+    bool relative;
+    Ref index = index_value(s, place->b, &relative);
+    Receivers *added = NULL;
+    Ref item = borrow_object(s, n->b, element(v->ref.type), &added, 0, true);
+    reused_lambda(s, v, n->b);
+    emit(s, place->token, MUTATE_BINDING, v->ref.slot, 0, 0, 0);
+    Instruction *store = emit(s, place->token, SET, v->ref.slot, item.slot, index.slot,
+                              v->ref.type | (relative ? RELATIVE : 0));
+    store->contract = record(element(v->ref.type));
+    fallible(s, store, ERROR | PANIC);
+    keep_owners(s, v, added, n->b->token);
 }
 
 Dispatch *dispatch(Check *s, Function *method, Record *view, Type *types) {
