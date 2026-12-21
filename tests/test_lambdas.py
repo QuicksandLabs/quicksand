@@ -232,6 +232,20 @@ class Captures(CompilerCase):
         self.assertIn("apply_twice(lambda 21:19 f, double x)", lowered)
         self.assertIn("lambda(int v, lambda 3:12 add5, int offset)", lowered)
 
+    def test_uncalled_generic_functions_may_return_capturing_lambdas(self):
+        self.source("""
+make_callback(order) {
+    return () { return order.total + 1 }
+}
+adder(k) {
+    return (int x) { return x + k }
+}
+print(adder(2)(5))
+""")
+        result = self.command("run")
+        self.assertEqual(result.stdout, b"7\n")
+        self.assertIn(b"unused function 'make_callback'", result.stderr)
+
     def test_nested_lambdas_defaults_and_contexts(self):
         self.output("""
 a = 3
