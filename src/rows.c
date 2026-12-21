@@ -52,6 +52,16 @@ static unsigned row_block(Check *s, Record *r, uint8_t policy) {
 static RowLayout *row_shape(Token *site, Record *r, unsigned block) {
     for (RowShape *shape = r->row_shapes; shape; shape = shape->next)
         if (shape->layout->block == block) return shape->layout;
+    if (r->tag_type && scalar_payloads(r)) {
+        value_slots(r->type);
+        Field *cells = allocate((size_t)r->slots * sizeof(Field));
+        for (int j = 0; j < r->slots; ++j) cells[j] = (Field){.type = r->flat[j]};
+        RowLayout *layout = row_shape(site, record(tuple_type(site, cells, r->slots)), block);
+        RowShape *shape = allocate(sizeof(*shape));
+        *shape = (RowShape){layout, r->row_shapes};
+        r->row_shapes = shape;
+        return layout;
+    }
     if (r->tag_type || r->view_of || r->capability || r->destroyers || vector_type(r->type))
         error(site, "collection elements must be ordinary records or tuples");
     value_slots(r->type);

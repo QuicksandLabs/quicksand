@@ -125,7 +125,7 @@ size_t field_order(const Record *r, int *order) {
     return aligned(size ? size : 1, r->alignment);
 }
 
-static bool scalar_payloads(Record *r) {
+bool scalar_payloads(Record *r) {
     for (int i = 0; i < r->count; ++i) {
         Record *payload = record(r->fields[i].type);
         for (int j = 0; j < payload->count; ++j) {

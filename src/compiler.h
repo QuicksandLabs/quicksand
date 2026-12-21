@@ -793,6 +793,7 @@ const char *target_label(Program *program);
 unsigned target_width(Program *program);
 const char *machine_hint(Program *p, uint64_t value);
 Type list_type(Token *site, Type item);
+bool scalar_payloads(Record *r);
 Type checked_pointer(Token *site, Type target, unsigned flags);
 Type checked_table(Token *site, Type key, Type item, bool flat);
 const char *type_string(Type t);

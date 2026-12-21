@@ -542,3 +542,106 @@ print(xs[-1].y)
         ]:
             with self.subTest(source=source):
                 self.reject(POINT + source, message)
+
+
+OPS = "union Op { Push(int v); Add(); Mul(); Jump(int to, bool cond); Half(double f) }\n"
+
+
+class UnionLists(CompilerCase):
+    def test_methods_indexing_matching_and_layouts(self):
+        source = OPS + """mut LAYOUT prog = [Push(2), Push(3), Add(), Push(4), Mul()]
+prog.append(Half(0.5))
+prog[0] = Push(5)
+print(prog.len(), prog[0], prog[5])
+mut stack = [0]
+for op in prog {
+    match op {
+        Push(v) => stack.append(v)
+        Add() => stack.append(stack.pop() + stack.pop())
+        Mul() => stack.append(stack.pop() * stack.pop())
+        Jump(to, cond) => print(to, cond)
+        Half(f) => print(f)
+    }
+}
+print(stack)
+let last = prog.pop()
+prog.insert(0, Jump(3, true))
+print(last, prog[0] == Jump(3, true), prog[1] == Add(), Mul() in prog)
+let saved = copy(prog)
+prog[1] = Add()
+prog.reverse()
+let rest = [op for op in prog if op != Add()]
+print(saved[1], prog, rest.len(), str(prog[0]), f"{prog[-1]}")
+"""
+        expected = ("6 Push(v=5) Half(f=0.5)\n0.5\n[0, 32]\n"
+                    "Half(f=0.5) true false true\n"
+                    "Push(v=5) [Mul(), Push(v=4), Add(), Push(v=3), Add(), Jump(to=3, cond=true)] "
+                    "4 Mul() Jump(to=3, cond=true)\n")
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.output(source.replace("LAYOUT", layout), expected)
+
+    def test_functions_fields_and_growth(self):
+        self.output("""
+union Light { Red(); Amber(); Green() }
+union Shape { Circle(int r); Rect(int w, int h) }
+dataclass Scene { str name; list(Shape) shapes }
+Light next(Light l) {
+    match l {
+        Red() => return Green()
+        Green() => return Amber()
+        Amber() => return Red()
+    }
+}
+cycle(list(Light) xs) {
+    mut list(Light) out = []
+    for l in xs { out.append(next(l)) }
+    return out
+}
+int panic area(Shape s) {
+    match s {
+        Circle(r) => return 3 * r * r
+        Rect(w, h) => return w * h
+    }
+}
+total(list(Shape) xs) {
+    mut t = 0
+    for s in xs { t += area(s) }
+    return t
+}
+generic T
+count(list(T) xs, T x) {
+    mut n = 0
+    for y in xs { if y == x { n += 1 } }
+    return n
+}
+let lights = cycle([Red(), Green(), Amber(), Red()])
+print(lights, count(lights, Green()))
+let scene = Scene("s", [Circle(1), Rect(2, 3)])
+print(total(scene.shapes), scene)
+mut list(Shape) many = []
+for i in 0..1000 { many.append(Rect(i, 2) if i % 2 == 0 else Circle(i)) }
+print(many.len(), total(many), many[999])
+many.remove(1)
+print(many.len(), many[0], many[1])
+""", "[Green(), Amber(), Red(), Green()] 2\n"
+             "9 Scene(name=s, shapes=[Circle(r=1), Rect(w=2, h=3)])\n"
+             "1001 500500500 Circle(r=999)\n"
+             "1000 Rect(w=0, h=2) Rect(w=2, h=2)\n")
+
+    def test_layout_report_names_tag_and_payload_cells(self):
+        self.source(OPS + "prog = [Push(2), Half(0.5)]\nprint(prog)\n")
+        report = self.command("layout").stdout.decode()
+        self.assertIn("  tag uint8   offset 0   stride 24", report)
+        self.assertIn("  payload 2 uint64   offset 16   stride 24", report)
+
+    def test_rejections(self):
+        for source, message in [
+            ("union S { A(int x); B(str s) }\nxs = [A(1), B(\"q\")]\nprint(xs)",
+             "lists of unions whose variants hold strings, lists or records"),
+            (OPS + "mut xs = [Push(1), Add()]\nxs.sort()\nprint(xs)", "sorting Op requires a total order with operator <"),
+            (OPS + "dataclass P { Op op }\nxs = [P(Add())]\nprint(xs)", "inside collection rows"),
+            (OPS + "xs = [Push(1)]\nys = [xs, xs]\nprint(ys)", "nested lists of records"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)

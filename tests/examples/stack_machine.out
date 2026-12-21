@@ -1,0 +1,2 @@
+[Push(value=3), Dup(), Mul(), Push(value=4), Add()]
+13 2
