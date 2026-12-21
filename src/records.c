@@ -153,7 +153,8 @@ static void layout(Record *r, int depth) {
         Record *child = record(field->type);
         if (child) {
             if (child->links) unsupported(field->name ? field->name : r->name, "a linked node stored by value");
-            if (child->destroyers) unsupported(field->name ? field->name : r->name, "linear values inside aggregates");
+            if (child->destroyers && !r->callable)
+                unsupported(field->name ? field->name : r->name, "linear values inside aggregates");
             layout(child, depth + 1);
             if (child->pool && !r->pool) unsupported(r->name, "embedding a pool owner by value");
             if (child->height >= MAX_DEPTH) error(r->name, "nested record layout too deep");

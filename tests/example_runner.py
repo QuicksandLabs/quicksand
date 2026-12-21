@@ -21,6 +21,7 @@ FEATURES = {
 OUTPUTS = {
     "data/warehouse": "10\n-1\n6 10\n",
     "linear/booking": "booked 2 9\nreleased 2 10\npayment failed\n",
+    "linear/deferred": "returned 1\nreturned 2\nreturned 3\n",
     "linked_list": "10\n20\n30\n30\n10\n",
     "graphics/pixel": "16744192 2121856\n",
     "parallel/tickets": "100 101 102\n",

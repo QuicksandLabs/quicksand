@@ -361,7 +361,7 @@ print(big(2147483647))
              "assigning to a captured variable inside a lambda"),
             ("xs = [1]\nf = () { return xs.len() }\nxs = [1, 2]\nprint(f())", "changing 'xs' after a lambda captured it"),
             ("linear(fail=end) struct X { str name }\nend(X x) { _ = destruct x }\nx = X(\"a\")\n"
-             "f = () { return x.name }\nprint(f())\nend(x)", "capturing a X variable in a lambda"),
+             "f = () { return x.name }\nprint(f())\nend(x)", "use of moved value 'x'"),
             ("k = 3\nf = (v) { return v + k }\nprint(f(1, 2))", "too many arguments to 'lambda'"),
             ("k = 3\nf = (v) { return v + k }\nprint(f(1, k = 2))", "unknown argument 'k'"),
             ("make() {\n    apply (alloc = arena) {\n        k = 2\n        return (v) { return v * k }\n    }\n}\n"
@@ -1953,6 +1953,84 @@ print(first(), run(second), copied(), run(() { return g() + "." }))
 
     def test_builds_are_deterministic(self):
         self.source(CAPTURED_VALUES)
+        images = []
+        for options in (["--no-cache", "-j1"], ["-j4"], []):
+            self.command("build", *options)
+            images.append((self.work / "main").read_bytes())
+        self.assertEqual(images[0], images[1])
+        self.assertEqual(images[0], images[2])
+
+
+CONSUMING_LAMBDAS = """
+linear(close) struct Ticket { int id }
+
+close(Ticket t) {
+    id = destruct t
+    print("closed", id)
+}
+
+run(fn() -> void err f) {
+    f()
+}
+
+pass_on(f) {
+    return f(4)
+}
+
+make(Ticket t) {
+    return () { close(t) }
+}
+
+let t = Ticket(1)
+let finish = () { close(t) }
+finish()
+let u = Ticket(2)
+let doubled = (int extra) {
+    close(u)
+    return extra * 2
+}
+print(doubled(21))
+let v = Ticket(3)
+run(() { close(v) })
+let w = Ticket(4)
+print(pass_on((int x) {
+    close(w)
+    return x + 1
+}))
+let later = make(Ticket(5))
+later()
+"""
+
+
+class ConsumingLambdas(CompilerCase):
+    def test_a_lambda_can_take_a_linear_value_and_end_it_once(self):
+        self.output(CONSUMING_LAMBDAS, "closed 1\nclosed 2\n42\nclosed 3\nclosed 4\n5\nclosed 5\n")
+
+    def test_rejections(self):
+        head = "linear(close) struct Ticket { int id }\nclose(Ticket t) { _ = destruct t }\nlet t = Ticket(7)\n"
+        made = head + "let f = () { close(t) }\n"
+        for source, message in [
+            (made + "f()\nf()", "use of moved value 'f'"),
+            (made + "close(t)\nf()", "use of moved value 't'"),
+            (made + "print(1)", "'f' holds a captured linear value that this failure path would leave unended"),
+            (made + "let n = 1", "'f' holds a captured linear value and is not called on this path, call it exactly once"),
+            (made + "for i in 0..2 {\n    f()\n}", "use of moved value 'f'"),
+            (head + "let f = () { return t.id }\nlet n = f()", "linear value 't' is not ended on this normal path"),
+            (made + "let fn() -> void g = f\ng()",
+             "a lambda that holds a captured linear value can be called only once, so it cannot be stored as a "
+             "function value, call it or pass it as an argument"),
+            (made + "let list(fn() -> void) gs = [f]\ngs[0]()", "can be called only once"),
+            ("linear(close) struct Ticket { int id }\nclose(Ticket t) { _ = destruct t }\n"
+             "run(fn() -> void f) { f(); f() }\nlet t = Ticket(7)\nrun(() { close(t) })", "use of moved value 'f'"),
+            ("linear(close) struct Ticket { int id }\nclose(Ticket t) { _ = destruct t }\n"
+             "run(fn() -> void f) { return 1 }\nlet t = Ticket(7)\nlet n = run(() { close(t) })",
+             "'f' holds a captured linear value and is not called on this path"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
+
+    def test_builds_are_deterministic(self):
+        self.source(CONSUMING_LAMBDAS)
         images = []
         for options in (["--no-cache", "-j1"], ["-j4"], []):
             self.command("build", *options)

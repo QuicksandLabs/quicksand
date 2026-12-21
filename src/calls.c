@@ -362,8 +362,9 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
     int base = total ? slots(s, n->token, total) : 0;
     int at = base;
     uint16_t *inputs = NULL;
+    if (value && linear(callee.type)) move_resource(s, n->token, callee);
     for (int j = 0; j < f->count; ++j) {
-        if (!receiver.type || j) move_resource(s, n->token, args[j]);
+        if ((!receiver.type || j) && !(value && j >= f->count - f->captures)) move_resource(s, n->token, args[j]);
         emit(s, n->token, COPY, at, args[j].slot, 0, types[j]);
         int width = value_slots(types[j]);
         uint16_t *fields = f->params[j].rest ? rest[f->params[j].rest == KEYWORD_REST].origins : NULL;
@@ -810,6 +811,7 @@ static bool capturable(Type type) {
     if (pointer_type(type)) return true;
     if (type & LIST) return capturable(list_leaf(type));
     Record *r = record(type);
+    if (r && r->destroyers && !r->callable && !r->capability && !r->task && !r->worker) return true;
     if (!r || r->capability || r->view_of || r->destroyers || r->links || r->pool || r->task || r->worker)
         return false;
     for (int j = 0; j < r->count; ++j)
@@ -903,6 +905,10 @@ static Record *capture_record(Check *s, Function *f, const Ref *values) {
             r->fields[j] = (Field){.name = f->params[f->count - f->captures + j].name, .type = type};
             Record *inner = record(list_leaf(type));
             r->view_capture |= borrowed_view(list_leaf(type)) || (inner && inner->view_capture);
+            if (linear(type) && !r->destroyers) {
+                r->destroyers = allocate(sizeof(Destroyer));
+                *r->destroyers = (Destroyer){.name = f->name, .function = f};
+            }
         }
         r->count = f->captures;
     }
@@ -963,6 +969,7 @@ Ref function_value(Check *s, Token *site, Function *f) {
     int dst = slots(s, site, r->slots);
     s->capture_slot = dst;
     for (int j = 0; j < r->count; ++j) {
+        if (linear(values[j].type)) move_resource(s, f->params[f->count - f->captures + j].name, values[j]);
         emit(s, site, COPY, dst + r->fields[j].offset, values[j].slot, 0, values[j].type);
         if (pointer_type(values[j].type))
             remember_pointer(s, site, dst + r->fields[j].offset, pointer_value(s, values[j]).pointer);
