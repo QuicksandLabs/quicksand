@@ -790,6 +790,12 @@ static void from_real(Encoder *e, Type target, Label *failure, bool root) {
     mark(e, done);
 }
 
+static void copy_scalar(Encoder *e, Instruction *op) {
+    Storage out = e->function->storage[op->dst];
+    if (out.reg) load(e, out.reg, op->a, !out.narrow);
+    else store_scalar(e, op->dst, operand(e, AX, op->a, true));
+}
+
 static void convert_scalar(Encoder *e, Instruction *op) {
     Type source = op->imm & 255, target = op->imm >> 8;
     load_scalar(e, AX, op->a);
@@ -1486,8 +1492,7 @@ static void emit_machine_op(Encoder *e, Instruction *op) {
                 return;
             }
         }
-        if (out.reg) load(e, out.reg, op->a, !out.narrow);
-        else store_scalar(e, op->dst, operand(e, AX, op->a, true));
+        copy_scalar(e, op);
         return;
     case MATH:
         if (floating(op->imm & 255)) floating_math(e, op, op->imm & 255, op->imm >> 8);
@@ -1511,7 +1516,16 @@ static void emit_machine_op(Encoder *e, Instruction *op) {
         if (!tag_arm(op)) comparison(e, op);
         else if (op->imm & TAG_FIRST) jump_table(e, op);
         return;
-    case CONVERT: convert_scalar(e, op); break;
+    case CONVERT: {
+        Type source = op->imm & 255, target = op->imm >> 8;
+        if (!op->reasons && integer(source) && integer(target) &&
+            (unqualified(source) & ~WRAP) == (unqualified(target) & ~WRAP)) {
+            copy_scalar(e, op);
+            return;
+        }
+        convert_scalar(e, op);
+        break;
+    }
     case LENGTH: memory(e, 0x8b, AX, displacement(e, op->a) + 16); break;
     case COUNT: count_bytes(e, op); break;
     case CPU_VALUE:

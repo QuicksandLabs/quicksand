@@ -5,6 +5,34 @@ from support import CompilerCase
 
 
 class IntegerHelpers(CompilerCase):
+    def test_wrapping_qualifier_conversion_keeps_signed_value(self):
+        self.source("""
+int32 x = int32.parse(read_line(stdin))
+wrap int32 w = (wrap int32)x
+print((int64)w, w + 1, (wrap uint32)x)
+""")
+        for text, expected in (
+            (b"-2147483648\r\n", b"-2147483648 -2147483647 2147483648\n"),
+            (b"+2147483647", b"2147483647 -2147483648 2147483647\n"),
+            (b"-1\n", b"-1 0 4294967295\n"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.command("run", stdin=text).stdout, expected)
+        for text in (b"2147483648\n", b"+\n", b" 1\n"):
+            with self.subTest(text=text):
+                result = self.command("run", stdin=text, status=1)
+                self.assertIn(b"InvalidInteger", result.stderr)
+
+    def test_small_stdin_integer_reads_keep_line_recovery(self):
+        self.source("""
+read() { return int.parse(read_line(stdin, max=2)) }
+for i in 1..5 {
+    match read() {ok(v) => print(v) none => print("eof") err(e) => print(e)}
+}
+""")
+        result = self.command("run", stdin=b"123\r\n-2\r\n+\n1")
+        self.assertEqual(result.stdout, b"TooLong\n-2\nInvalidInteger\n1\neof\n")
+
     def test_arithmetic_modes(self):
         rng = random.Random(606463)
         for width in (8, 16, 32, 64):
