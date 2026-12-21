@@ -781,6 +781,36 @@ omitted(dyn Price p) { return p.cost() }
         self.source(source + "print(direct(Seller(), false))")
         self.assertEqual(self.command("check", "--check-principal", "direct", status=1).returncode, 1)
 
+    def test_while_flow_keeps_storage_types_and_the_fallthrough_result(self):
+        self.source("""
+reduce(current, step, stop) {
+    mut value = current
+    while value > stop {
+        value -= step
+        if value == stop { break } else { continue }
+    }
+    return value
+}
+print(reduce(9, 2, 1), reduce(0, 1, 0))
+""")
+        self.assertEqual(self.command("run", "--check-principal", "reduce").stdout, b"1 0\n")
+        report = self.command("lower", "--inference").stdout
+        self.assertIn(b"reduce: seedable result int", report)
+
+    def test_generic_record_projections_keep_concrete_field_types(self):
+        self.source("""
+generic T
+class Box { T item }
+unwrap(box) { return box.item }
+print(unwrap(Box(4)), unwrap(Box(true)))
+""")
+        self.assertEqual(self.command("run", "--check-principal", "unwrap").stdout, b"4 true\n")
+
+    def test_public_fields_of_imported_records_can_supply_structural_bounds(self):
+        (self.work / "model.q").write_text("class Item { int id }\n")
+        self.source('#import "model.q" as model\nread(row) { return row.id }\nprint(read(model.Item(7)))')
+        self.assertEqual(self.command("run", "--check-principal", "read").stdout, b"7\n")
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("cast_it(x) { return (int) x }", "cast_it", 1)
         self.assertIn(b"this expression in principal inference", failure.stderr)

@@ -361,7 +361,7 @@ static void merge_result(const FlowDriver *driver, void *driver_state, ResultFlo
 }
 
 static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Function *function,
-                               const FlowBinding *bindings, Node *body, unsigned depth) {
+                               const FlowBinding *bindings, Node *body, unsigned depth, unsigned loops) {
     FlowBinding locals[INLINE_LOCALS];
     unsigned count = 0;
     ResultFlow flow = {.valid = true};
@@ -416,14 +416,30 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             if (type == flow_unknown) return (ResultFlow){0};
             merge_result(driver, driver_state, &flow, type, n->token);
             flow.complete = true;
+        } else if (n->kind == BLOCK && !n->mode) {
+            ResultFlow block = collect_flow(driver, driver_state, function, bindings, n->a, depth + 1, loops);
+            if (!block.valid) return (ResultFlow){0};
+            if (block.returned) merge_result(driver, driver_state, &flow, block.result, n->token);
+            flow.complete = block.complete;
+        } else if (n->kind == WHILE && n->b && n->d && n->d->kind == BLOCK && !n->d->mode &&
+                   !n->bound && !n->invariants && !n->a && !n->c) {
+            unsigned cond = driver->expression(driver_state, bindings, n->b, depth, false);
+            if (cond == flow_unknown || !driver->test(driver_state, cond, n->b->token))
+                return (ResultFlow){0};
+            ResultFlow loop = collect_flow(driver, driver_state, function, bindings, n->d->a, depth + 1, loops + 1);
+            if (!loop.valid) return (ResultFlow){0};
+            if (loop.returned) merge_result(driver, driver_state, &flow, loop.result, n->token);
+            // A loop can run zero times or exit through break; it is not itself a return.
+        } else if (loops && (n->kind == BREAK || n->kind == CONTINUE)) {
+            flow.complete = true;
         } else if (n->kind == IF && !n->mode && n->b->kind == BLOCK && !n->b->mode &&
                    (!n->c || (n->c->kind == BLOCK && !n->c->mode))) {
             unsigned cond = driver->expression(driver_state, bindings, n->a, depth, false);
             if (cond == flow_unknown || !driver->test(driver_state, cond, n->a->token))
                 return (ResultFlow){0};
-            ResultFlow yes = collect_flow(driver, driver_state, function, bindings, n->b->a, depth + 1);
+            ResultFlow yes = collect_flow(driver, driver_state, function, bindings, n->b->a, depth + 1, loops);
             if (!yes.valid) return (ResultFlow){0};
-            ResultFlow no = n->c ? collect_flow(driver, driver_state, function, bindings, n->c->a, depth + 1) :
+            ResultFlow no = n->c ? collect_flow(driver, driver_state, function, bindings, n->c->a, depth + 1, loops) :
                                    (ResultFlow){.valid = true};
             if (!no.valid) return (ResultFlow){0};
             if (yes.returned) merge_result(driver, driver_state, &flow, yes.result, n->b->token);
@@ -601,7 +617,7 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
         else scope.parameters[j] = type_variable(s->solver, a->name);
     }
     SymbolicDriver driver = {s, scope};
-    ResultFlow flow = collect_flow(&symbolic_driver, &driver, f, NULL, body, depth);
+    ResultFlow flow = collect_flow(&symbolic_driver, &driver, f, NULL, body, depth, 0);
     if (!flow.valid || !flow.complete) unsupported(f->name, "a missing return path in principal inference");
     if (f->result || (f->scheme && f->scheme->result)) {
         TypeTermId declared = f->result ? concrete_shape(s, f->result, f->module, f->name, depth + 1) :
@@ -655,8 +671,9 @@ static TypeTermId concrete_shape(Inference *s, Type type, Module *scope, Token *
             captures[j] = concrete_shape(s, r->fields[j].type, scope, site, depth + 1);
         return infer_function(s, r->callable, NULL, depth + 1, captures);
     }
-    if (!r || r->type != type || r->module != scope || r->count > MAX_ARGS || r->tuple ||
-        r->properties || r->inherited || r->base || r->dynamic || r->application ||
+    if (!r || r->type != type || !r->module || r->count > MAX_ARGS || r->tuple ||
+        r->properties || r->inherited || r->base || r->dynamic ||
+        (r->application && (record_model(r) == r || r->application->open || r->active)) ||
         r->pool || r->links || r->tag_type || r->callable || r->constrained || r->destroyers)
         unsupported(site, "this concrete argument type in principal inference");
     TypeTermId fields[MAX_ARGS];
@@ -882,7 +899,7 @@ static TypeAtomSet exact_statements(Program *p, ExactScope frame, Node *body, Ex
     if (body && body->kind == RETURN && !body->next && body->a)
         return exact_alternatives(p, &frame, body->a, budget);
     ConcreteDriver driver = {p, frame, budget};
-    ResultFlow flow = collect_flow(&concrete_driver, &driver, frame.function, frame.locals, body, 0);
+    ResultFlow flow = collect_flow(&concrete_driver, &driver, frame.function, frame.locals, body, 0, 0);
     return flow.valid && flow.complete ? flow.result : 0;
 }
 
