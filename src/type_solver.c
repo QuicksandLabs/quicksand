@@ -521,6 +521,66 @@ static bool solve_tuple_access(TypeSolver *s, const TypeTerm *from, const TypeTe
     return true;
 }
 
+static bool table_term(const TypeTerm *t) {
+    return t->kind == TABLE_SHAPE || (t->kind == ATOM_SHAPE && table_type(t->atom));
+}
+
+typedef struct {
+    TypeTermId key, item;
+    bool dictionary, flat, fresh;
+} TableBounds;
+
+static TableBounds table_bounds(TypeSolver *s, const TypeTerm *term, Token *site) {
+    if (term->kind == TABLE_SHAPE)
+        return (TableBounds){type_arguments_of(term)[0], term->result, term->dictionary, term->flat, term->fresh};
+    Type layout = term->atom;
+    Type item = table_item(layout);
+    return (TableBounds){type_atom(s, table_key(layout), site),
+                         item ? type_atom(s, item | table_taint(layout), site) : 0,
+                         item != UNKNOWN, (layout & FLAT_TABLE) != 0, false};
+}
+
+static void solve_table(TypeSolver *s, const TypeTerm *lower, const TypeTerm *upper, Token *site) {
+    TableBounds src = table_bounds(s, lower, site), dst = table_bounds(s, upper, site);
+    if (src.dictionary != dst.dictionary || (src.flat != dst.flat && !(src.fresh && !src.flat)))
+        error(site, "incompatible table layouts in principal inference");
+    type_require_subtype(s, src.key, dst.key, site);
+    if (!src.fresh) type_require_subtype(s, dst.key, src.key, site);
+    if (src.dictionary) {
+        type_require_subtype(s, src.item, dst.item, site);
+        if (!src.fresh) type_require_subtype(s, dst.item, src.item, site);
+    }
+}
+
+static bool solve_index(TypeSolver *s, const TypeTerm *receiver, TypeTermId id, Token *site) {
+    TypeTerm *index = &s->nodes[id].term;
+    TypeTermId key = type_arguments_of(index)[0], result = index->result;
+    bool member = index->member;
+    if (table_term(receiver)) {
+        index->indexed = true;
+        TableBounds table = table_bounds(s, receiver, site);
+        if (!table.dictionary && !member) error(site, "sets have no indexed values; use membership");
+        type_require_store(s, key, table.key, site);
+        TypeTermId item = member ? type_boolean() : table.item;
+        type_require_subtype(s, item, result, site);
+        return true;
+    }
+    if (receiver->kind == LIST_SHAPE || (receiver->kind == ATOM_SHAPE && type_plain_list(receiver->atom))) {
+        index->indexed = true;
+        index->integer_index |= !member;
+        TypeTermId item = receiver->kind == LIST_SHAPE ? receiver->result :
+                          type_atom(s, element(receiver->atom) | (receiver->atom & TAINT), site);
+        if (member) {
+            type_require_store(s, key, item, site);
+            type_require_subtype(s, type_boolean(), result, site);
+        } else {
+            type_require_subtype(s, item, result, site);
+        }
+        return true;
+    }
+    return false;
+}
+
 static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
     for (; i < s->edge_count; ++i) {
         Bound bound = s->edges[i];
@@ -573,8 +633,11 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
                    a->term.atom && a->term.atom == b->term.atom) {
             // A rigid generic binding can require an already known nominal layout.
             continue;
-        } else if (a->term.kind == LIST_SHAPE && b->term.kind == INDEX_SHAPE) {
-            type_require_subtype(s, a->term.result, b->term.result, bound.site);
+        } else if (table_term(&a->term) && table_term(&b->term)) {
+            solve_table(s, &a->term, &b->term, bound.site);
+        } else if (b->term.kind == INDEX_SHAPE) {
+            if (!solve_index(s, &a->term, bound.upper, bound.site))
+                unsupported(bound.site, "this indexed storage in principal inference");
         } else if (a->term.kind == LIST_SHAPE && b->term.kind == LIST_SHAPE) {
             type_require_subtype(s, a->term.result, b->term.result, bound.site);
             if (!a->term.fresh) type_require_subtype(s, b->term.result, a->term.result, bound.site);
@@ -589,13 +652,6 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
             TypeTermId source = type_atom(s, element(a->term.atom), bound.site);
             type_require_subtype(s, source, item, bound.site);
             type_require_subtype(s, item, source, bound.site);
-        } else if (a->term.kind == ATOM_SHAPE && b->term.kind == INDEX_SHAPE) {
-            if (!type_plain_list(a->term.atom))
-                unsupported(bound.site, "this indexed storage in principal inference");
-            Type item = element(a->term.atom) | (a->term.atom & TAINT);
-            TypeTermId upper = b->term.result;
-            TypeTermId lower = type_atom(s, item, bound.site);
-            type_require_subtype(s, lower, upper, bound.site);
         } else if (a->term.kind == RECORD_SHAPE && b->term.kind == FIELD_SHAPE) {
             bool found = false;
             for (unsigned j = 0; j < a->term.count; ++j) {
@@ -753,27 +809,45 @@ TypeTermId type_list_shape(TypeSolver *s, TypeTermId element, Token *site) {
     return id;
 }
 
-TypeTermId type_freeze_shape(TypeSolver *s, TypeTermId id, Token *site) {
-    const TypeTerm *t = type_term(s, id);
-    if (t->kind == LITERAL_SHAPE) return type_atom(s, t->atom, site);
-    if (t->kind != LIST_SHAPE || !t->fresh) return id;
-    s->nodes[id].term.fresh = false;
-    TypeTermId element = t->result;
-    for (unsigned edge = s->nodes[element].incoming; edge; ) {
+static void freeze_children(TypeSolver *s, TypeTermId field, Token *site) {
+    for (unsigned edge = s->nodes[field].incoming; edge; ) {
         Bound bound = s->edges[edge];
         edge = bound.next_in;
         TypeTermId frozen = type_freeze_shape(s, bound.lower, site);
-        if (frozen != bound.lower) type_require_subtype(s, frozen, element, site);
+        if (frozen != bound.lower) type_require_subtype(s, frozen, field, site);
     }
+}
+
+TypeTermId type_freeze_shape(TypeSolver *s, TypeTermId id, Token *site) {
+    const TypeTerm *t = type_term(s, id);
+    if (t->kind == LITERAL_SHAPE) return type_atom(s, t->atom, site);
+    if ((t->kind != LIST_SHAPE && t->kind != TABLE_SHAPE) || !t->fresh) return id;
+    s->nodes[id].term.fresh = false;
+    if (t->kind == LIST_SHAPE || t->dictionary) freeze_children(s, t->result, site);
+    if (t->kind == TABLE_SHAPE) freeze_children(s, type_arguments_of(t)[0], site);
     return id;
 }
 
-TypeTermId type_index_shape(TypeSolver *s, TypeTermId index, TypeTermId result, bool write, Token *site) {
+TypeTermId type_table_shape(TypeSolver *s, TypeTermId key, TypeTermId item, bool dictionary, bool flat, Token *site) {
+    TypeTermId id = shape(s, TABLE_SHAPE, site);
+    TypeTerm *t = &s->nodes[id].term;
+    t->result = item;
+    t->field = site;
+    t->dictionary = dictionary;
+    t->flat = flat;
+    t->fresh = true;
+    shape_arguments(t, &key, 1);
+    return id;
+}
+
+TypeTermId type_index_shape(TypeSolver *s, TypeTermId index, TypeTermId result, bool write, bool membership,
+                            Token *site) {
     TypeTermId id = shape(s, INDEX_SHAPE, site);
     TypeTerm *t = &s->nodes[id].term;
     t->result = result;
     t->field = site;
     t->writable = write;
+    t->member = membership;
     shape_arguments(t, &index, 1);
     return id;
 }
@@ -783,8 +857,8 @@ void type_check_indexes(TypeSolver *s, bool concrete) {
         const TypeTerm *access = &s->nodes[id].term;
         if (access->kind != INDEX_SHAPE) continue;
         Type index = type_single_atom(s, type_arguments_of(access)[0]);
-        if (!index && concrete) unsupported(access->field, "an unresolved index type in principal inference");
-        if (index && (!integer(index) || (index & WRAP)))
+        if (concrete && (!index || !access->indexed)) unsupported(access->field, "an unresolved index type in principal inference");
+        if (access->integer_index && index && (!integer(index) || (index & WRAP)))
             error(access->field, "index must be an integer with checked arithmetic in principal inference");
         if (concrete && !type_single_atom(s, access->result))
             unsupported(access->field, "an unresolved indexed storage type in principal inference");
@@ -819,6 +893,12 @@ static Type concrete_lower_bound(const TypeSolver *s, TypeTermId id, unsigned de
         Type item = concrete_lower_bound(s, slot->term.result, depth + 1);
         return type_plain_list(item) || type_atom_set(unqualified(item)) || integer(item) || string(item) ?
             list_type(slot->term.field, item) : UNKNOWN;
+    }
+    if (slot->term.kind == TABLE_SHAPE) {
+        Type key = concrete_lower_bound(s, type_arguments_of(&slot->term)[0], depth + 1);
+        Type value = slot->term.dictionary ? concrete_lower_bound(s, slot->term.result, depth + 1) : UNKNOWN;
+        if (!key || (slot->term.dictionary && !value)) return UNKNOWN;
+        return checked_table(slot->term.field, key, value, slot->term.flat);
     }
     if (slot->term.kind != VARIABLE_SHAPE) return UNKNOWN;
     Type result = UNKNOWN;

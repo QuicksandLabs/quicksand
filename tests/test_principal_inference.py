@@ -986,6 +986,38 @@ print(visit(4), visit(0))
 """)
         self.assertEqual(self.command("run", "--check-principal", "visit").stdout, b"10 0\n")
 
+    def test_principal_table_construction_and_lookup_share_key_value_constraints(self):
+        self.source("""
+build(x) { return {"answer": x} }
+read(table, key) { return table[key] ?? 0 }
+relay(x) { return read(build(x), "answer") }
+print(relay(13), read(build(7), "missing"))
+""")
+        self.assertIn(b"dict(", self.command("lower", "--principal", "build").stdout)
+        self.assertEqual(self.command("run", "--check-principal", "relay").stdout, b"13 0\n")
+        self.assertEqual(self.command("run", "--check-principal", "read").stdout, b"13 0\n")
+
+    def test_set_membership_accepts_only_the_inferred_key_type(self):
+        source = 'contains_it(key) { let values = {"alpha", "beta"}; return key in values }'
+        self.source(source + '\nprint(contains_it("alpha"), contains_it("omega"))')
+        self.assertEqual(self.command("run", "--check-principal", "contains_it").stdout, b"true false\n")
+        self.source(source + "\nprint(contains_it(42))")
+        self.assertIn(b"incompatible store type",
+                      self.command("check", "--check-principal", "contains_it", status=1).stderr)
+
+    def test_declared_table_layouts_preserve_flatness_and_value_storage(self):
+        self.source("""
+replace(key, value) {
+    mut FlatDict(str, int) table = FlatDict()
+    table[key] = value
+    return table[key] ?? 0
+}
+print(replace("apple", 8))
+""")
+        self.assertEqual(self.command("run", "--check-principal", "replace").stdout, b"8\n")
+        self.source(self.path.read_text().replace('replace("apple", 8)', 'replace("apple", false)'))
+        self.assertIn(b"incompatible store type", self.command("check", "--check-principal", "replace", status=1).stderr)
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("parts(xs) { return xs[1:] }", "parts", 1)
         self.assertIn(b"this expression in principal inference", failure.stderr)

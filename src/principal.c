@@ -24,7 +24,8 @@ static const FlowBinding *local_binding(const FlowBinding *binding, Token *name)
 }
 
 static bool principal_atom(Type type) {
-    if (type_atom_set(type) || string(type) || type_plain_list(type)) return true;
+    if (type_atom_set(type) || string(type) || type_plain_list(type) || (table_type(type) && !open_type(type)))
+        return true;
     Record *view = record(type);
     return view && view->type == type && (view->view_of || view->tag_type || view->tuple) && !view->capability;
 }
@@ -398,6 +399,28 @@ static unsigned principal_generator(Inference *s, const PrincipalScope *scope, N
     return type_list_shape(s->solver, output, n->token);
 }
 
+static unsigned principal_table(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
+    bool dictionary = n->mode == BUILD_DICT || n->mode == BUILD_FLAT_DICT;
+    bool flat = n->mode >= BUILD_FLAT_DICT;
+    Type type = n->type;
+    if (type && (!table_type(type) || open_type(type) || ((table_item(type) != UNKNOWN) != dictionary)))
+        unsupported(n->token, "this declared table layout in principal inference");
+    unsigned key = type ? type_atom(s->solver, table_key(type), n->token) : type_variable(s->solver, n->token);
+    unsigned item = dictionary ?
+        (type ? type_atom(s->solver, table_item(type), n->token) : type_variable(s->solver, n->token)) : 0;
+    for (Node *entry = n->a; entry; entry = entry->next) {
+        unsigned actual_key = expression_type(s, scope, entry->a, depth + 1);
+        type_require_subtype(s->solver, actual_key, key, entry->a->token);
+        if (dictionary) {
+            unsigned actual_item = expression_type(s, scope, entry->b, depth + 1);
+            type_require_subtype(s->solver, actual_item, item, entry->b->token);
+        }
+    }
+    if (n->a) type_effect_add(s->solver, scope->effects, 0, true);
+    return type ? type_atom(s->solver, type, n->token) :
+                  type_table_shape(s->solver, key, item, dictionary, flat, n->token);
+}
+
 static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
     if (depth >= PRINCIPAL_DEPTH) error(n->token, "principal inference nesting limit reached");
     switch (n->kind) {
@@ -467,10 +490,16 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         return symbolic_operation(s, scope, n->mode, left, right, true, n->token);
     }
     case CHAIN: {
-        if (n->b->next || n->b->mode == CONTAINS)
-            unsupported(n->token, "this comparison chain in principal inference");
+        if (n->b->next) unsupported(n->token, "this comparison chain in principal inference");
         unsigned left = expression_type(s, scope, n->a, depth + 1);
         unsigned right = expression_type(s, scope, n->b->a, depth + 1);
+        if (n->b->mode == CONTAINS) {
+            unsigned result = type_boolean();
+            unsigned access = type_index_shape(s->solver, left, result, false, true, n->token);
+            type_require_subtype(s->solver, right, access, n->token);
+            type_effect_add(s->solver, scope->effects, 0, true);
+            return result;
+        }
         return symbolic_operation(s, scope, n->b->mode, left, right, true, n->b->token);
     }
     case TUPLE: {
@@ -500,11 +529,13 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         if (n->a) type_effect_add(s->solver, scope->effects, 0, true);
         return type_list_shape(s->solver, item, n->token);
     }
+    case TABLE_LITERAL:
+        return principal_table(s, scope, n, depth);
     case INDEX: {
         unsigned receiver = expression_type(s, scope, n->a, depth + 1);
         unsigned index = expression_type(s, scope, n->b, depth + 1);
         unsigned result = type_variable(s->solver, n->token);
-        unsigned access = type_index_shape(s->solver, index, result, false, n->token);
+        unsigned access = type_index_shape(s->solver, index, result, false, false, n->token);
         type_require_subtype(s->solver, receiver, access, n->token);
         type_effect_add(s->solver, scope->effects, 0, true);
         return result;
@@ -682,8 +713,17 @@ static void print_shape(const Inference *s, unsigned id) {
         print_shape(s, t->result);
         printf(")");
         break;
+    case TABLE_SHAPE:
+        printf("%s%s(", t->flat ? "flat " : "", t->dictionary ? "dict" : "set");
+        print_shape(s, type_arguments_of(t)[0]);
+        if (t->dictionary) {
+            printf(", ");
+            print_shape(s, t->result);
+        }
+        printf(")");
+        break;
     case INDEX_SHAPE:
-        printf("%s[", t->writable ? "writable" : "readable");
+        printf("%s[", t->member ? "member" : t->writable ? "writable" : "readable");
         print_shape(s, type_arguments_of(t)[0]);
         printf("] -> ");
         print_shape(s, t->result);
@@ -987,7 +1027,7 @@ static bool symbolic_write_index(void *state, const FlowBinding *locals, Node *n
     unsigned index = expression_type(s->inference, &scope, place->b, depth + 1);
     unsigned value = expression_type(s->inference, &scope, n->b, depth + 1);
     unsigned storage = type_variable(solver, place->token);
-    unsigned access = type_index_shape(solver, index, storage, true, place->token);
+    unsigned access = type_index_shape(solver, index, storage, true, false, place->token);
     type_require_subtype(solver, receiver, access, place->token);
     type_require_store(solver, value, storage, n->token);
     type_effect_add(solver, scope.effects, 0, true);
@@ -998,7 +1038,8 @@ static unsigned symbolic_annotation(void *state, unsigned src, Type declared, To
     SymbolicDriver *s = state;
     TypeSolver *solver = s->inference->solver;
     unsigned storage = type_atom(solver, declared, site);
-    if (type_term(solver, src)->kind == LIST_SHAPE && type_plain_list(declared))
+    TypeTermKind kind = type_term(solver, src)->kind;
+    if ((kind == LIST_SHAPE && type_plain_list(declared)) || (kind == TABLE_SHAPE && table_type(declared)))
         type_require_subtype(solver, src, storage, site);
     else
         type_require_store(solver, src, storage, site);
