@@ -1598,6 +1598,59 @@ int bad(bool present) {
 """, "bad", 1)
         self.assertIn(b"incompatible types", bad.stderr)
 
+    def test_precheck_binds_options_in_order_and_converts_only_absence(self):
+        source = """
+int? err(str) maybe(int mode) {
+    if mode == 0 { return none }
+    if mode == 1 { return err("original") }
+    return 7
+}
+take(int mode) {
+    precheck (first = maybe(mode), second = maybe(first), second == 7) { return second }
+}
+print(take(2))
+match take(0) { panic(reason) => print(reason) }
+match take(1) { err(reason) => print(reason) }
+"""
+        out = self.report(source, "take").stdout
+        self.assertIn(b"PrecheckFailed", out)
+        self.assertIn(b"err(str)", out)
+        self.assertNotIn(b"reasons none", out)
+        self.assertEqual(self.command("run", "--check-principal", "take").stdout,
+                         b"7\nPrecheckFailed\noriginal\n")
+
+    def test_precheck_rejects_non_boolean_predicates_and_keeps_bindings_local(self):
+        bad = self.report("bad() { precheck (10) { return true } }", "bad", 1)
+        self.assertIn(b"incompatible types", bad.stderr)
+        bad = self.report("""
+int? maybe() { return none }
+bad() {
+    precheck (choice = maybe()) { print(choice) }
+    return choice
+}
+""", "bad", 1)
+        self.assertIn(b"unknown parameter or local-module function", bad.stderr)
+
+    def test_become_joins_recursive_and_sibling_result_constraints(self):
+        source = """
+step(int n, int value) {
+    if n <= 0 { return value }
+    become step(n - 1, value + 1)
+}
+forward(int n) { become step(n, 5) }
+print(forward(100000))
+"""
+        self.assertIn(b"forward(n: int)", self.report(source, "forward").stdout)
+        self.assertEqual(self.command("run", "--check-principal", "forward").stdout, b"100005\n")
+        self.assertIn(b"tail loop step", self.command("lower").stdout)
+
+    def test_become_cannot_bypass_a_postcondition(self):
+        result = self.report("""
+int done(int n) { return n }
+int invalid(int n) ensures result == n { become done(n) }
+""", "invalid", 1)
+        self.assertIn(b"become is not in tail position before a postcondition", result.stderr)
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("parts(xs) { return xs[1, 2] }", "parts", 1)
         self.assertIn(b"multi-index access", failure.stderr)

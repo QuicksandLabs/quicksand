@@ -100,6 +100,8 @@ EffectRowId type_effect_row(TypeSolver *s, Token *site);
 void type_effect_add(TypeSolver *s, EffectRowId row, unsigned mask, bool open);
 void type_effect_include(TypeSolver *s, EffectRowId from, EffectRowId into, Token *site);
 void type_handle_reasons(TypeSolver *s, EffectRowId from, EffectRowId into, unsigned handled, Token *site);
+void type_replace_reasons(TypeSolver *s, EffectRowId from, EffectRowId into,
+                          unsigned replaced, unsigned replacement, Token *site);
 void type_reason_add(TypeSolver *s, EffectRowId row, unsigned reasons);
 void type_reason_limit(TypeSolver *s, EffectRowId row, unsigned allowed, Token *site);
 unsigned type_reasons(const TypeSolver *s, EffectRowId row);

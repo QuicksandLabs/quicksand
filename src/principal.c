@@ -1039,6 +1039,8 @@ typedef struct {
     unsigned (*bare_result)(void *, Token *);
     const FlowBinding *(*bind_iteration)(void *, const FlowBinding *, unsigned, Token *, Node *);
     unsigned (*atomic_declaration)(void *, const FlowBinding *, Node *, unsigned);
+    unsigned (*tail_result)(void *, const FlowBinding *, Node *, unsigned);
+    ResultFlow (*precheck)(void *, const FlowBinding *, Node *, unsigned, unsigned);
 } FlowDriver;
 
 static void merge_result(const FlowDriver *driver, void *driver_state, ResultFlow *flow,
@@ -1150,6 +1152,15 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             if (!driver->evaluate(driver_state, bindings, n->a, depth)) return (ResultFlow){0};
         } else if (n->kind == ASSERT && driver->predicate_clause) {
             driver->predicate_clause(driver_state, bindings, n, P_ASSERT, depth);
+        } else if (n->kind == PRECHECK && driver->precheck) {
+            ResultFlow checked = driver->precheck(driver_state, bindings, n, depth, loops);
+            if (!checked.valid) return (ResultFlow){0};
+            if (checked.returned) merge_result(driver, driver_state, &flow, checked.result, n->token);
+            flow.complete = checked.complete;
+        } else if (n->kind == BECOME && driver->tail_result) {
+            unsigned type = driver->tail_result(driver_state, bindings, n, depth);
+            merge_result(driver, driver_state, &flow, type, n->token);
+            flow.complete = true;
         } else if (n->kind == RETURN && (n->a || driver->bare_result)) {
             unsigned type = n->a ? driver->expression(driver_state, bindings, n->a, depth, false) :
                                   driver->bare_result(driver_state, n->token);
@@ -1434,10 +1445,56 @@ static unsigned symbolic_bare_result(void *state, Token *site) {
 
 static ResultFlow symbolic_match_outcome(void *, const FlowBinding *, Node *, unsigned, unsigned);
 
+static ResultFlow symbolic_precheck(void *, const FlowBinding *, Node *, unsigned, unsigned);
+
+static unsigned symbolic_tail_result(void *state, const FlowBinding *locals, Node *n, unsigned depth) {
+    SymbolicDriver *driver = state;
+    Function *caller = driver->scope.function;
+    Function *callee = plain_call(caller, locals, n->a);
+    if (!callee) unsupported(n->token, "this tail target in principal inference");
+    if (caller->inlining == INLINE_CALL || callee->inlining == INLINE_CALL)
+        error(n->token, "become requires non-inline caller and callee");
+    for (Node *clause = caller->contracts; clause; clause = clause->next)
+        if (is(clause->token, "ensures"))
+            error(n->token, "become is not in tail position before a postcondition");
+    return symbolic_expression(state, locals, n->a, depth, false);
+}
+
 static const FlowDriver symbolic_driver = {
     symbolic_expression, symbolic_evaluate, symbolic_tuple_item, symbolic_iterate, symbolic_loop_bound, symbolic_test, symbolic_store, symbolic_update, symbolic_write_place, symbolic_annotation, symbolic_freeze,
-    symbolic_join, symbolic_step, symbolic_reject, symbolic_match_outcome, symbolic_predicate_clause, symbolic_bare_result, symbolic_bind_iteration, symbolic_atomic_declaration
+    symbolic_join, symbolic_step, symbolic_reject, symbolic_match_outcome, symbolic_predicate_clause, symbolic_bare_result, symbolic_bind_iteration, symbolic_atomic_declaration,
+    symbolic_tail_result, symbolic_precheck
 };
+
+static ResultFlow symbolic_precheck(void *state, const FlowBinding *bindings, Node *n,
+                                     unsigned depth, unsigned loops) {
+    SymbolicDriver *driver = state;
+    Inference *s = driver->inference;
+    PrincipalScope scope = driver->scope;
+    scope.locals = bindings;
+    if (n->b->mode) unsupported(n->token, "this precheck body in principal inference");
+    for (Node *part = n->a; part; part = part->next) {
+        if (part->name) {
+            if (local_binding(scope.locals, part->name) || scope_parameter(scope.function, part->name) >= 0)
+                error(part->name, "precheck binding cannot shadow a local or parameter");
+            PrincipalScope source = scope;
+            source.effects = type_effect_row(s->solver, part->token);
+            TypeTermId value = expression_type(s, &source, part->a, depth + 1);
+            type_replace_reasons(s->solver, source.effects, scope.effects, ABSENT_MASK, 1u << P_PRECHECK, part->token);
+            FlowBinding *binding = allocate(sizeof(*binding));
+            *binding = (FlowBinding){.name = part->name, .type = value, .previous = scope.locals};
+            scope.locals = binding;
+        } else {
+            TypeTermId predicate = expression_type(s, &scope, part->a, depth + 1);
+            type_require_subtype(s->solver, predicate, type_atom(s->solver, BOOL | TAINT, part->token), part->token);
+            if (part->a->kind == LITERAL && is(part->a->token, "false"))
+                type_reason_add(s->solver, scope.effects, 1u << P_PRECHECK);
+            else if (part->a->kind != LITERAL || !is(part->a->token, "true"))
+                type_effect_add(s->solver, scope.effects, 0, true);
+        }
+    }
+    return collect_flow(&symbolic_driver, driver, scope.function, scope.locals, n->b->a, depth + 1, loops);
+}
 
 static ResultFlow symbolic_match_outcome(void *state, const FlowBinding *bindings, Node *n,
                                           unsigned depth, unsigned loops) {
@@ -1961,7 +2018,7 @@ static void concrete_reject(Token *site, const char *what) {
 
 static const FlowDriver concrete_driver = {
     concrete_expression, concrete_evaluate, NULL, NULL, NULL, concrete_test, concrete_store, concrete_update, NULL, concrete_annotation, concrete_freeze,
-    concrete_join, concrete_step, concrete_reject, NULL, NULL, NULL, NULL, NULL
+    concrete_join, concrete_step, concrete_reject, NULL, NULL, NULL, NULL, NULL, NULL, NULL
 };
 
 static TypeAtomSet exact_statements(Program *p, ExactScope frame, Node *body, ExactBudget *budget) {

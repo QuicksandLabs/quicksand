@@ -21,7 +21,7 @@ typedef struct {
 
 typedef struct EffectFlow {
     EffectRowId into;
-    unsigned handled;
+    unsigned handled, replaced, replacement;
     struct EffectFlow *next;
 } EffectFlow;
 
@@ -213,12 +213,23 @@ void type_effect_add(TypeSolver *s, EffectRowId row, unsigned mask, bool open) {
     s->rows[row].open |= open;
 }
 
-void type_handle_reasons(TypeSolver *s, EffectRowId from, EffectRowId into, unsigned handled, Token *site) {
+static void effect_flow(TypeSolver *s, EffectRowId from, EffectRowId into, unsigned handled,
+                        unsigned replaced, unsigned replacement, Token *site) {
     if (from == into) return;
     if (++s->work > SOLVER_WORK) error(site, "type solver work limit reached");
     EffectFlow *flow = allocate(sizeof(*flow));
-    *flow = (EffectFlow){.into = into, .handled = handled, .next = s->rows[from].uses};
+    *flow = (EffectFlow){.into = into, .handled = handled, .replaced = replaced, .replacement = replacement,
+                         .next = s->rows[from].uses};
     s->rows[from].uses = flow;
+}
+
+void type_handle_reasons(TypeSolver *s, EffectRowId from, EffectRowId into, unsigned handled, Token *site) {
+    effect_flow(s, from, into, handled, 0, 0, site);
+}
+
+void type_replace_reasons(TypeSolver *s, EffectRowId from, EffectRowId into,
+                          unsigned replaced, unsigned replacement, Token *site) {
+    effect_flow(s, from, into, replaced, replaced, replacement, site);
 }
 
 void type_effect_include(TypeSolver *s, EffectRowId from, EffectRowId into, Token *site) {
@@ -270,6 +281,7 @@ static void solve_effect_rows(TypeSolver *s) {
         for (const EffectFlow *flow = from->uses; flow; flow = flow->next) {
             EffectRow *into = &s->rows[flow->into];
             unsigned reasons = from->reasons & ~flow->handled;
+            if (from->reasons & flow->replaced) reasons |= flow->replacement;
             unsigned mask = from->mask;
             if (!(mask & ~into->mask) && !(reasons & ~into->reasons) && (!from->open || into->open)) continue;
             into->mask |= mask;
