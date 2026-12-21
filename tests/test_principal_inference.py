@@ -1489,7 +1489,41 @@ forward() { return increment() }
                 self.assertIn(diagnostic, result.stderr)
                 self.assertEqual(result.stdout, b"")
 
+    def test_slice_shape_is_polymorphic_over_sequence_layouts(self):
+        source = """
+sample(xs, start, step) { return xs[start::step][0] }
+print(sample([10, 20, 30, 40], 1, 2), sample("abcdef", 2, 2))
+"""
+        out = self.report(source, "sample").stdout
+        self.assertIn(b"t0 <: slice[t1::t2] -> ", out)
+        self.assertIn(b"readable[", out)
+        self.assertEqual(self.command("lower", "--principal", "sample", "--no-cache", "-j4").stdout, out)
+        self.assertEqual(self.command("run", "--check-principal", "sample").stdout, b"20 99\n")
+
+    def test_slice_preserves_element_width_and_string_encoding(self):
+        source = """
+window(xs, start, stop) { return xs[start:stop] }
+head(utf16 text) { return text[1:][0] }
+utf16 text = "aéz"
+print(window(text, 1, 2), head(text))
+"""
+        self.assertIn(b"uint16 <: ", self.report(source, "head").stdout)
+        self.assertEqual(self.command("run", "--check-principal", "head").stdout, "é 233\n".encode())
+        self.assertEqual(self.command("run", "--check-principal", "window").stdout, "é 233\n".encode())
+
+    def test_slice_checks_bounds_zero_steps_and_unsupported_receiver_layouts(self):
+        for source, diagnostic in (
+            ("bad(xs) { return xs[::0] }", b"step cannot be zero"),
+            ("bad(xs) { return xs[-0:] }", b"negative zero"),
+            ("bad(xs) { return xs[true:] }", b"integer with checked arithmetic"),
+            ("bad(utf8 xs) { return xs[::-1] }", b"require a step of one"),
+            ("bad(utf16 xs) { return xs[::2] }", b"require a step of one"),
+            ("bad() { return {1: 2}[:] }", b"this sliced sequence"),
+        ):
+            with self.subTest(source=source):
+                self.assertIn(diagnostic, self.report(source, "bad", 1).stderr)
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
-        failure = self.report("parts(xs) { return xs[1:] }", "parts", 1)
-        self.assertIn(b"this expression in principal inference", failure.stderr)
+        failure = self.report("parts(xs) { return xs[1, 2] }", "parts", 1)
+        self.assertIn(b"multi-index access", failure.stderr)
         self.output("increment(x) { return x + 1 }\nprint(increment(4))", "5\n")

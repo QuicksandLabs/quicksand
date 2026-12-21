@@ -696,7 +696,30 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
     }
     case TABLE_LITERAL:
         return principal_table(s, scope, n, depth);
+    case SLICE: {
+        unsigned receiver = expression_type(s, scope, n->a, depth + 1);
+        Node *parts[] = {n->b, n->c, n->d};
+        TypeTermId bounds[3] = {0};
+        for (unsigned j = 0; j < 3; ++j) {
+            Node *part = parts[j];
+            if (!part) continue;
+            bounds[j] = expression_type(s, scope, part, depth + 1);
+            if (literal(part)) {
+                Literal bound = parse_literal(part, UNKNOWN, UNKNOWN);
+                if (integer(bound.type) && !bound.bits) {
+                    if (part->kind == UNARY) error(part->token, "negative zero is not a valid index");
+                    if (j == 2) error(part->token, "slice step cannot be zero");
+                }
+            }
+        }
+        unsigned result = type_variable(s->solver, n->token);
+        unsigned access = type_slice_shape(s->solver, n, bounds, result);
+        type_require_subtype(s->solver, receiver, access, n->token);
+        type_effect_add(s->solver, scope->effects, 0, true);
+        return result;
+    }
     case INDEX: {
+        if (n->b->next) unsupported(n->token, "this multi-index access in principal inference");
         unsigned receiver = expression_type(s, scope, n->a, depth + 1);
         unsigned index = expression_type(s, scope, n->b, depth + 1);
         unsigned result = type_variable(s->solver, n->token);
@@ -925,6 +948,18 @@ static void print_shape(const Inference *s, unsigned id) {
         printf("%s* -> ", t->writable ? "writable " : "readable ");
         print_shape(s, t->result);
         break;
+    case SLICE_SHAPE: {
+        Node *slice = t->literal;
+        Node *bounds[] = {slice->b, slice->c, slice->d};
+        printf("slice[");
+        for (unsigned j = 0; j < 3; ++j) {
+            if (j) printf(":");
+            if (bounds[j]) print_shape(s, type_arguments_of(t)[j]);
+        }
+        printf("] -> ");
+        print_shape(s, t->result);
+        break;
+    }
     case INDEX_SHAPE:
         printf("%s[", t->member ? "member" : t->writable ? "writable" : "readable");
         print_shape(s, type_arguments_of(t)[0]);

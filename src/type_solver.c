@@ -733,6 +733,13 @@ static bool solve_index(TypeSolver *s, const TypeTerm *receiver, TypeTermId id, 
         type_require_subtype(s, item, result, site);
         return true;
     }
+    if (!member && !index->writable &&
+        (receiver->kind == ATOM_SHAPE || receiver->kind == LITERAL_SHAPE) && string(receiver->atom)) {
+        index->indexed = index->integer_index = true;
+        TypeTermId item = type_atom(s, element(receiver->atom), site);
+        type_require_subtype(s, item, result, site);
+        return true;
+    }
     if (receiver->kind == LIST_SHAPE || (receiver->kind == ATOM_SHAPE && type_plain_list(receiver->atom))) {
         index->indexed = true;
         index->integer_index |= !member;
@@ -747,6 +754,24 @@ static bool solve_index(TypeSolver *s, const TypeTerm *receiver, TypeTermId id, 
         return true;
     }
     return false;
+}
+
+static void solve_slice(TypeSolver *s, TypeTermId source, TypeTermId target, Token *site) {
+    TypeTerm *slice = &s->nodes[target].term;
+    const TypeTerm *receiver = type_term(s, source);
+    Type type = receiver->kind == ATOM_SHAPE || receiver->kind == LITERAL_SHAPE ? receiver->atom : UNKNOWN;
+    if (receiver->kind != LIST_SHAPE && !type_plain_list(type) && !string(type))
+        unsupported(site, "this sliced sequence in principal inference");
+    Node *step = slice->literal->d;
+    if ((wide_string(type) || unqualified(type) == UTF8) && step && literal(step)) {
+        Literal count = parse_literal(step, UNKNOWN, UNKNOWN);
+        if (integer(count.type) && count.bits != 1)
+            error(step->token, "%s slices require a step of one", type_string(type));
+    }
+    TypeTermId result = slice->result;
+    slice->indexed = true;
+    TypeTermId storage = type_freeze_shape(s, source, site);
+    type_require_subtype(s, storage, result, site);
 }
 
 static bool solve_pointer_access(TypeSolver *s, const TypeTerm *from, TypeTermId target, Token *site) {
@@ -849,6 +874,8 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
             continue;
         } else if (table_term(&a->term) && table_term(&b->term)) {
             solve_table(s, &a->term, &b->term, bound.site);
+        } else if (b->term.kind == SLICE_SHAPE) {
+            solve_slice(s, bound.lower, bound.upper, bound.site);
         } else if (b->term.kind == INDEX_SHAPE) {
             if (!solve_index(s, &a->term, bound.upper, bound.site))
                 unsupported(bound.site, "this indexed storage in principal inference");
@@ -1092,12 +1119,41 @@ TypeTermId type_index_shape(TypeSolver *s, TypeTermId index, TypeTermId result, 
     return id;
 }
 
+TypeTermId type_slice_shape(TypeSolver *s, Node *slice, const TypeTermId *bounds, TypeTermId result) {
+    TypeTermId id = shape(s, SLICE_SHAPE, slice->token);
+    TypeTerm *t = &s->nodes[id].term;
+    t->result = result;
+    t->field = slice->token;
+    t->literal = slice;
+    shape_arguments(t, bounds, 3);
+    return id;
+}
+
+static void check_slice_bounds(TypeSolver *s, const TypeTerm *access, bool concrete) {
+    Node *slice = access->literal;
+    Node *parts[] = {slice->b, slice->c, slice->d};
+    for (unsigned j = 0; j < 3; ++j) {
+        if (!parts[j]) continue;
+        Type bound = type_single_atom(s, type_arguments_of(access)[j]);
+        Token *site = parts[j]->token;
+        if (concrete && !bound) unsupported(site, "an unresolved slice bound in principal inference");
+        if (bound && bound != NEVER && (!integer(bound) || (bound & WRAP)))
+            error(site, "slice bound must be an integer with checked arithmetic in principal inference");
+    }
+    if (concrete && !access->indexed)
+        unsupported(access->field, "an unresolved sliced sequence in principal inference");
+}
+
 void type_check_indexes(TypeSolver *s, bool concrete) {
     for (TypeTermId id = 0; id < s->node_count; ++id) {
         const TypeTerm *access = &s->nodes[id].term;
         if (access->kind == DEREF_SHAPE) {
             if (concrete && !access->indexed)
                 unsupported(access->field, "an unresolved borrowed pointer in principal inference");
+            continue;
+        }
+        if (access->kind == SLICE_SHAPE) {
+            check_slice_bounds(s, access, concrete);
             continue;
         }
         if (access->kind != INDEX_SHAPE) continue;
