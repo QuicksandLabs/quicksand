@@ -225,9 +225,11 @@ static void row_summary(Instruction *op, size_t line) {
     else if (layout->block == 1) printf("  aos   stride %u", layout->pitch);
     else printf("  aosoa(%u)   block stride %u", layout->block, layout->pitch);
     printf("   storage prefix %u bytes\n", MANAGED_PREFIX);
-    for (int j = 0; j < r->count; ++j) {
+    for (int j = 0; j < (int)layout->count; ++j) {
         const RowColumn *c = layout->columns + j;
-        printf("  %s %s   offset %u%s   stride %u", column_name(r, j), field_type(r->fields[j]),
+        const char *name = r->tag_type ? j ? format("payload %d", j) : "tag" : column_name(r, j);
+        const char *type = r->tag_type ? type_string(r->flat[j]) : field_type(r->fields[j]);
+        printf("  %s %s   offset %u%s   stride %u", name, type,
                c->offset, layout->block ? "" : " * capacity", layout->block == 1 ? layout->pitch : c->width);
         if (layout->block) span(c->offset, (size_t)layout->block * c->width, line);
         putchar('\n');
