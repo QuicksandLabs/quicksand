@@ -45,7 +45,7 @@ static void write_element(Check *s, Token *t, Ref base, Ref item, int index, uns
     if (string(base.type)) require_text_access(s, t, base, TEXT_WRITE);
     emit(s, t, MUTATE_BINDING, base.slot, 0, 0, 0);
     Instruction *store = row_record(base.type) ? row_update(s, t, base, SET, item.slot, index, flags) :
-                         emit(s, t, SET, base.slot, item.slot, index, base.type | flags);
+                         emit(s, t, SET, base.slot, item.slot, index, list_info(base.type) | flags);
     if (string(base.type) && unqualified(base.type) != STR)
         store->reasons = (1u << E_ENCODING) | (1u << E_MEMORY);
     fallible(s, store, ERROR | outcomes);
@@ -79,7 +79,7 @@ static void set_element(Check *s, Node *n, Variable *var, bool stream) {
     else {
         if (n->kind == UPDATE) old.slot = slots(s, t, 1);
         Opcode access = old.slot ? GET : CHECK_INDEX;
-        fallible(s, emit(s, t, access, old.slot, base.slot, index.slot, (row ? LIST : base.type) | flags), PANIC);
+        fallible(s, emit(s, t, access, old.slot, base.slot, index.slot, (row ? LIST : list_info(base.type)) | flags), PANIC);
     }
     Ref item = row && n->kind == ASSIGN ? row_value(s, n->b, old.type) : assign_operand(s, n, old);
     var->borrowed = previous;
@@ -241,7 +241,7 @@ ListPlace list_place(Check *s, Node *receiver, ListUse use) {
         if (relative) place.relative |= 1u << (dst - place.indices);
         emit(s, step->token, COPY, dst, index.slot, 0, I64);
         Ref next = reference(slots(s, step->token, 1), element(place.target.type));
-        unsigned info = place.target.type | (relative ? RELATIVE : 0);
+        unsigned info = list_info(place.target.type) | (relative ? RELATIVE : 0);
         fallible(s, emit(s, step->token, GET, next.slot, place.target.slot, dst++, info), PANIC);
         place.target = next;
     }
@@ -261,13 +261,22 @@ void mutate_list(Check *s, Token *t, ListPlace *place, Opcode kind, int a, int b
     Instruction *op = row_record(place->target.type) ?
                       row_update(s, t, place->target, kind, a, b, flags) :
                       emit(s, t, kind, output ? a : place->base, output ? place->base : a, b,
-                           place->target.type | flags | (path << 32));
+                           list_info(place->target.type) | flags | (path << 32));
     op->c = place->indices;
     if (path) {
         op->reasons |= 1u << P_INDEX;
         outcomes |= ERROR | PANIC;
     }
     if (outcomes) fallible(s, op, outcomes);
+    if (path && row_record(place->target.type)) {
+        uint64_t parent = (place->count - 1) | ((place->relative & ((1u << (place->count - 1)) - 1)) << 8);
+        unsigned relative = place->relative & (1u << (place->count - 1)) ? RELATIVE : 0;
+        Instruction *store = emit(s, t, SET, place->base, place->target.slot, place->indices + (int)place->count - 1,
+                                  list_info(place->target.type + LIST_LEVEL) | relative | (parent << 32));
+        if (parent) store->c = place->indices;
+        store->reasons |= 1u << P_INDEX;
+        fallible(s, store, ERROR | PANIC);
+    }
     if (place->entry) store_entry(s, t, place->entry);
     if (place->row) store_row_list(s, t, place);
     if (s->program->has_invariants && place->object) check_mutation(s, t, place->object, place->receiver);
@@ -283,8 +292,13 @@ static void set_nested(Check *s, Node *n, bool stream) {
     Ref index = index_value(s, target->b, &relative);
     unsigned flags = relative ? RELATIVE : 0;
     Ref old = reference(n->kind == ASSIGN ? 0 : slots(s, t, 1), element(place.target.type));
-    Opcode access = old.slot ? GET : CHECK_INDEX;
-    fallible(s, emit(s, t, access, old.slot, place.target.slot, index.slot, place.target.type | flags), PANIC);
+    if (row_record(place.target.type)) {
+        if (old.slot) old = row_get(s, t, place.target, index.slot, flags, true);
+        else fallible(s, emit(s, t, CHECK_INDEX, 0, place.target.slot, index.slot, LIST | flags), PANIC);
+    } else {
+        Opcode access = old.slot ? GET : CHECK_INDEX;
+        fallible(s, emit(s, t, access, old.slot, place.target.slot, index.slot, list_info(place.target.type) | flags), PANIC);
+    }
     Ref item = assign_operand(s, n, old);
     mutate_list(s, t, &place, SET, item.slot, index.slot, flags | (stream ? STREAM_STORE : 0), ERROR | PANIC);
 }

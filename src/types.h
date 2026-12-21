@@ -226,6 +226,10 @@ static inline Type instruction_type(uint64_t info) {
     return (Type)info & (255 | LIST_LEVELS);
 }
 
+static inline Type list_info(Type t) {
+    return (t & LIST) && (t & LIST_LEVELS) && (t & ~(Type)(255 | LIST_LEVELS)) ? instruction_type(t) : t;
+}
+
 static inline unsigned stack_count(uint64_t info) {
     return (unsigned)(info >> 8) & 255;
 }

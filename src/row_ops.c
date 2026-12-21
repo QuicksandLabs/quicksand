@@ -384,6 +384,13 @@ static void increment(Check *s, Token *site, int slot) {
     emit(s, site, MATH, slot, slot, one, I64 | (ADD << 8));
 }
 
+static Ref element_at(Check *s, Token *site, Ref list, int index) {
+    if (row_record(list.type)) return row_get(s, site, list, index, 0, false);
+    int dst = slots(s, site, 1);
+    emit(s, site, GET, dst, list.slot, index, list_info(list.type));
+    return reference(dst, element(list.type));
+}
+
 static void next_row(Check *s, Token *site, int index, int length, Label *loop) {
     increment(s, site, index);
     emit(s, site, IF_COMPARE, 0, index, length, I64 | (LT << 8))->target = loop;
@@ -398,7 +405,7 @@ Ref row_search(Check *s, Token *site, Ref list, Ref needle, Opcode op) {
     int result = op == FIND ? index : constant(s, site, type, negate).slot;
     jump(s, site, IF_FALSE, length, end);
     bind_label(s, loop);
-    Ref current = row_get(s, site, list, index, 0, false);
+    Ref current = element_at(s, site, list, index);
     Ref same = compare(s, site, EQ, current, needle);
     type |= same.type & TAINT;
     jump(s, site, IF_FALSE, same.slot, next);
@@ -423,8 +430,8 @@ Ref row_equality(Check *s, Token *site, Ref left, Ref right, bool equal) {
     int index = constant(s, site, I64, 0).slot;
     jump(s, site, IF_FALSE, length, same);
     bind_label(s, loop);
-    Ref a = row_get(s, site, left, index, 0, false);
-    Ref b = row_get(s, site, right, index, 0, false);
+    Ref a = element_at(s, site, left, index);
+    Ref b = element_at(s, site, right, index);
     Ref part = compare(s, site, EQ, a, b);
     jump(s, site, IF_FALSE, part.slot, done);
     next_row(s, site, index, length, loop);
