@@ -365,7 +365,7 @@ static Type generator_chain(Check *s, Node *output, Node *first, Type taint, Var
 static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     Node *consumer = n->kind == EACH && n->b->kind == GENERATOR ? n : NULL;
     if (consumer) {
-        if (consumer->invariants || consumer->unroll || consumer->peel ||
+        if (consumer->unroll || consumer->peel ||
             consumer->alignment || consumer->interleave || (s->switching && s->switching->b == consumer))
             unsupported(consumer->token, "loop directives on immediate generator iteration");
         n = consumer->b;
@@ -452,10 +452,11 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     Loop loop = {.step = label(), .end = label(), .node = consumer ? consumer : output, .outer = s->loop,
                  .scope = s->vars, .path = path,
                  .entry_clock = s->write_clock};
+    Label *source_step = consumer && consumer->invariants ? label() : loop.step;
     s->loop = &loop;
     Label *start = label();
     start->alignment = n->alignment;
-    invariants(s, n);
+    invariants(s, consumer ? consumer : n);
     if (table) {
         emit(s, t, TABLE_STEP, limit.slot, base.slot, index.slot, 0);
         jump(s, t, IF_FALSE, limit.slot, loop.end);
@@ -505,9 +506,9 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
         emit(s, output->token, COPY, result.slot, test.slot, 0, BOOL);
         jump(s, output->token, universal ? IF_FALSE : IF_TRUE, result.slot, loop.end);
     } else if (collect || sum || consumer) {
-        Type taint = generator_chain(s, output, n, item & TAINT, scope, loop.step);
+        Type taint = generator_chain(s, output, n, item & TAINT, scope, source_step);
         if (output->c) {
-            Ref filter = branch_condition(s, output->token, IF_FALSE, output->c, loop.step, 0);
+            Ref filter = branch_condition(s, output->token, IF_FALSE, output->c, source_step, 0);
             if (output->kind == GENERATOR || output != n) taint |= filter.type & TAINT;
         }
         if (consumer) {
@@ -543,7 +544,8 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
         statement(s, n->d);
     }
     bind_label(s, loop.step);
-    invariants(s, n);
+    invariants(s, consumer ? consumer : n);
+    if (source_step != loop.step) bind_label(s, source_step);
     bool stable = !path || !path->count || stable_path(entry, path, base, index);
     if (path && path->count && stable && !previous_index) {
         unsigned index_failure = 0;

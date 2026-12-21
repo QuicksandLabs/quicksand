@@ -1,0 +1,189 @@
+#include "check.h"
+#include "context.h"
+
+typedef struct StoredGenerator {
+    Type item, result;
+    Node *expression;
+    Ref index, end, active;
+} StoredGenerator;
+
+static Ref local_slot(Check *s, Token *site, Ref value) {
+    Ref slot = reference(slots(s, site, 1), value.type);
+    emit(s, site, COPY, slot.slot, value.slot, 0, slot.type);
+    return slot;
+}
+
+static bool literal_bound(Node *n) {
+    return literal(n) && (n->kind == UNARY ? n->a : n)->token->kind == NUMBER;
+}
+
+static void check_closed(Node *n, Token *index, unsigned depth) {
+    if (!n) return;
+    if (depth >= MAX_DEPTH) error(n->token, "stored generator expression too deep");
+    switch (n->kind) {
+    case IDENT:
+        if (is(n->token, index->text)) return;
+        unsupported(n->token, "capturing a name in a stored generator");
+    case LITERAL:
+        if (n->token->kind == NUMBER || n->token->kind == REAL || is(n->token, "true") || is(n->token, "false"))
+            return;
+        break;
+    case UNARY: case BINARY: case CONDITIONAL:
+        check_closed(n->a, index, depth + 1);
+        check_closed(n->b, index, depth + 1);
+        check_closed(n->c, index, depth + 1);
+        return;
+    case CHAIN:
+        check_closed(n->a, index, depth + 1);
+        for (Node *part = n->b; part; part = part->next) check_closed(part->a, index, depth + 1);
+        return;
+    default:
+        break;
+    }
+    unsupported(n->token, "a non-scalar expression in a stored generator");
+}
+
+static Check generator_scope(Check *s, Token *index, Ref value) {
+    Check scope = *s;
+    scope.vars = NULL;
+    scope.loans = NULL;
+    scope.receivers = (ReceiverRange){0};
+    declare(&scope, index, value, true)->parameter = true;
+    return scope;
+}
+
+static Type result_type(Check *s, Node *generator, Type item) {
+    Instance scratch = {.function = s->instance->function, .slots = s->instance->slots};
+    Check check = *s;
+    check.instance = &scratch;
+    check.unevaluated = true;
+    check.handler = NULL;
+    check.handled = 0;
+    Ref probe = reference(slots(&check, generator->name, 1), item);
+    Check scope = generator_scope(&check, generator->name, probe);
+    if (generator->c) predicate(&scope, generator->c);
+    Type result = value(&scope, generator->a, UNKNOWN).type;
+    if (!integer(result) && !floating(result) && unqualified(result) != BOOL)
+        unsupported(generator->a->token, "a non-scalar yield in a stored generator");
+    return result;
+}
+
+void bind_range_generator(Check *s, Node *assignment) {
+    Node *generator = assignment->b;
+    Token *name = assignment->a->token;
+    if (s->comptime_budget || pure_clause(s))
+        unsupported(name, "a stored generator outside an executable body");
+    if (assignment->type || assignment->bound || assignment->name || assignment->row_layout ||
+        (assignment->mode && assignment->mode != 1))
+        unsupported(name, "an annotated or reassignable stored generator binding");
+    Node *range = generator->b;
+    if (generator->d || is(generator->name, "_") || range->kind != RANGE ||
+        !literal_bound(range->a) || !literal_bound(range->b))
+        unsupported(generator->token, "storing a generator other than a scalar over a literal integer range");
+    if (lookup(s, generator->name, false)) error(generator->name, "cannot shadow '%s'", generator->name->text);
+    check_closed(generator->a, generator->name, 0);
+    check_closed(generator->c, generator->name, 0);
+    Ref lo = value(s, range->a, UNKNOWN);
+    Ref hi = value(s, range->b, UNKNOWN);
+    Type item = common(lo.type, hi.type, range->token);
+    if (!integer(item) || (item & TAINT)) error(range->token, "expected untainted integer range endpoints");
+    Type counter = width(item) < 64 ? I64 : item;
+    lo = convert(s, range->token, lo, counter, false);
+    hi = convert(s, range->token, hi, counter, false);
+    StoredGenerator *state = allocate(sizeof(*state));
+    state->item = item;
+    state->result = result_type(s, generator, item);
+    state->expression = generator;
+    state->index = local_slot(s, name, lo);
+    state->end = local_slot(s, name, hi);
+    state->active = local_slot(s, name, compare(s, name, LE, lo, hi));
+    Variable *variable = declare(s, name, reference(state->index.slot, UNKNOWN), true);
+    variable->generator = state;
+    emit(s, name, WRITE_BINDING, variable->ref.slot, 0, 0, 0);
+}
+
+static Ref pull_generator(Check *s, Token *site, Variable *variable, Label *empty) {
+    StoredGenerator *state = variable->generator;
+    variable->used = true;
+    emit(s, site, READ_BINDING, 0, variable->ref.slot, 0, 0);
+    Node *generator = state->expression;
+    Label *pull = label(), *evaluate = label(), *done = label();
+    Label *filtered = generator->c ? label() : NULL;
+    bind_label(s, pull);
+    jump(s, site, IF_FALSE, state->active.slot, empty);
+    charge_work(s, site);
+    Ref item = local_slot(s, site, reference(state->index.slot, state->item));
+    Ref more = compare(s, site, NE, state->index, state->end);
+    jump(s, site, IF_FALSE, more.slot, evaluate);
+    Ref one = constant(s, site, state->index.type, 1);
+    emit(s, site, MATH, state->index.slot, state->index.slot, one.slot, state->index.type | (ADD << 8));
+    bind_label(s, evaluate);
+    emit(s, site, CONSTANT, state->active.slot, 0, 0, 0);
+    Check scope = generator_scope(s, generator->name, item);
+    if (filtered) branch_condition(&scope, generator->token, IF_FALSE, generator->c, filtered, 0);
+    Ref yielded = value(&scope, generator->a, UNKNOWN);
+    Ref result = local_slot(s, site, yielded);
+    if (result.type != state->result) error(site, "stored generator result type changed");
+    emit(s, site, COPY, state->active.slot, more.slot, 0, BOOL);
+    jump(s, site, JUMP, 0, done);
+    if (filtered) {
+        bind_label(s, filtered);
+        emit(s, site, COPY, state->active.slot, more.slot, 0, BOOL);
+        jump(s, site, JUMP, 0, pull);
+    }
+    bind_label(s, done);
+    return result;
+}
+
+Ref next_range_generator(Check *s, Node *n, Variable *variable) {
+    Token *site = n->name;
+    if (!is(site, "next") || n->b || is(n->token, "->"))
+        error(site, "a stored generator only supports .next() without arguments");
+    if (s->contract || s->comptime_budget)
+        unsupported(site, "pulling a stored generator in a contract or comptime");
+    if (s->lifting) unsupported(site, "hoisting a stored generator pull");
+    if (variable->borrowed) error(site, "a stored generator is already borrowed for iteration");
+    Label *empty = label(), *done = label();
+    Ref result = pull_generator(s, site, variable, empty);
+    jump(s, site, JUMP, 0, done);
+    bind_label(s, empty);
+    fallible(s, emit(s, site, FAIL, 0, 0, 0, NONE), NONE);
+    bind_label(s, done);
+    return result;
+}
+
+bool iterate_stored_generator(Check *s, Node *n) {
+    if (n->b->kind != IDENT) return false;
+    Variable *variable = lookup(s, n->b->token, false);
+    if (!variable || !variable->generator) return false;
+    Token *site = n->token;
+    if (n->a) unsupported(site, "destructuring a stored scalar generator");
+    if (n->alignment || n->unroll || n->peel || n->interleave || (s->switching && s->switching->b == n))
+        unsupported(site, "optimization directives on iteration over a stored generator");
+    if (variable->borrowed) error(site, "a stored generator is already borrowed for iteration");
+    variable->borrowed = true;
+    bool bounded = false;
+    Ref remaining = loop_limit(s, n->bound, &bounded);
+    Loop loop = {.step = label(), .end = label(), .node = n, .outer = s->loop,
+                 .scope = s->vars, .entry_clock = s->write_clock};
+    Label *start = label();
+    s->loop = &loop;
+    invariants(s, n);
+    loop_header(s, &loop, start);
+    Ref item = pull_generator(s, n->b->token, variable, loop.end);
+    charge_iteration(s, n->bound, remaining, false);
+    if (!is(n->name, "_")) {
+        Ref binding = local_slot(s, n->name, item);
+        declare(s, n->name, binding, false)->parameter = true;
+    }
+    statement(s, n->d);
+    leave(s, loop.scope);
+    bind_label(s, loop.step);
+    invariants(s, n);
+    jump(s, site, JUMP, 0, start);
+    if (loop.motion) unsupported(site, "hoisting out of a stored generator loop");
+    bind_label(s, loop.end);
+    s->loop = loop.outer;
+    variable->borrowed = false;
+    return true;
+}

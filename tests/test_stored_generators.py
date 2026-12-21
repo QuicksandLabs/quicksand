@@ -1,0 +1,130 @@
+from support import CompilerCase
+
+
+class StoredGenerators(CompilerCase):
+    def test_range_generators_remember_their_own_position(self):
+        source = """
+scan() heap(0, static) {
+    let a = (n for n in -1..1)
+    let b = (n for n in 10..11)
+    for k in 1..4 {
+        print(a.next() ?? -99, b.next() ?? -98)
+    }
+}
+scan()
+"""
+        expected = "-1 10\n0 11\n1 -98\n-99 -98\n"
+        self.output(source, expected)
+        self.command("fmt")
+        self.command("fmt", "--check")
+        self.assertEqual(self.command("run").stdout, expected.encode())
+        self.command("build", "--no-cache", "-j1")
+        cold = (self.work / "main").read_bytes()
+        self.command("build", "-j4")
+        self.assertEqual((self.work / "main").read_bytes(), cold)
+
+    def test_range_generator_exhaustion_and_integer_boundaries(self):
+        self.output("""
+empty = (n for n in 3..2)
+match empty.next() { ok(v) => print(v) none => print("empty") }
+max = (n for n in 9223372036854775806..9223372036854775807)
+print(max.next())
+print(max.next())
+match max.next() { none => print("done") }
+print(max.next() ?? 0)
+""", "empty\n9223372036854775806\n9223372036854775807\ndone\n0\n")
+
+    def test_stored_generator_cannot_be_copied_replaced_or_captured(self):
+        prefix = "g = (n for n in 1..2)\n"
+        for extra, message in [
+            ("h = g", "cannot escape its binding"),
+            ("g = (n for n in 5..6)", "cannot be replaced"),
+            ("read = () { return g.next() }\nprint(read())", "cannot be captured"),
+            ("print(g.next(1))", "only supports .next() without arguments"),
+            ("print(g.len())", "only supports .next() without arguments"),
+        ]:
+            with self.subTest(extra=extra):
+                self.reject(prefix + extra, message)
+        self.reject("xs = [1, 2]\n" "g = (x for x in xs)", "scalar over a literal integer range")
+
+
+    def test_stored_range_computation_and_filter_are_lazy(self):
+        source = """
+g = (n * n for n in 1..6 if 1 < n < 6 && n % 2 == 0)
+h = (n < 0 for n in -1..0)
+print(g.next() ?? -1, h.next() ?? false)
+print(g.next() ?? -1, h.next() ?? true)
+print(g.next() ?? -1, h.next() ?? true)
+print(g.next() ?? -1)
+"""
+        expected = "4 true\n16 false\n-1 true\n-1\n"
+        self.output(source, expected)
+        self.command("fmt")
+        self.command("fmt", "--check")
+        self.assertEqual(self.command("run").stdout, expected.encode())
+        self.command("build", "--no-cache", "-j1")
+        cold = (self.work / "main").read_bytes()
+        self.command("build", "-j4")
+        self.assertEqual((self.work / "main").read_bytes(), cold)
+
+    def test_stored_range_panic_stops_pulling(self):
+        self.output("""
+g = (10 / (n - 2) for n in 1..3)
+print("created")
+print(g.next())
+match g.next() { panic(e) => print(e) }
+match g.next() { none => print("done") }
+h = (10 / (n - 2) for n in 1..3 if n != 2)
+print(h.next(), h.next())
+""", "created\n-10.0\nDivisionByZero\ndone\n-10.0 10.0\n")
+        self.reject("factor = 2\ng = (n * factor for n in 1..3)", "capturing a name")
+        self.reject("g = (n for n in 1..3 if n)", "condition requires bool")
+        self.reject('g = ("text" for n in 1..3)', "non-scalar expression")
+
+
+    def test_for_continues_from_the_stored_cursor(self):
+        source = """
+scan() heap(0, static) {
+    g = (n * 2 for n in 1..6 if n % 2 == 0)
+    seen = 0
+    print(g.next() ?? -1)
+    for v in g bound(1) invariant seen <= 1 {
+        seen++
+        v += 1
+        print(v)
+        break
+    }
+    for v in g { print(v); continue }
+    for v in g { print("never", v) }
+    print(g.next() ?? -1)
+}
+scan()
+"""
+        expected = "4\n9\n12\n-1\n"
+        self.output(source, expected)
+        self.command("fmt")
+        self.command("fmt", "--check")
+        self.assertEqual(self.command("run").stdout, expected.encode())
+        self.command("build", "--no-cache", "-j1")
+        cold = (self.work / "main").read_bytes()
+        self.command("build", "-j4")
+        self.assertEqual((self.work / "main").read_bytes(), cold)
+
+    def test_for_stored_generator_preserves_failure_and_exclusive_use(self):
+        self.output("""
+scan() {
+    g = (10 / (n - 2) for n in 1..3)
+    for v in g { print(v) }
+}
+match scan() { panic(e) => print(e) }
+""", "-10.0\nDivisionByZero\n")
+        self.output("""
+g = (n for n in 1..3)
+for _ in g { break }
+print(g.next() ?? -1)
+""", "2\n")
+        prefix = "g = (n for n in 1..3)\n"
+        self.reject(prefix + "for v in g { print(g.next() ?? 0) }", "already borrowed for iteration")
+        self.reject(prefix + "for v in g { for k in g { print(k) } }", "already borrowed for iteration")
+        self.reject(prefix + "unroll(2) for v in g { print(v) }", "optimization directives")
+        self.fails(prefix + "for v in g bound(1) { print(v) }", "LoopBoundExceeded")

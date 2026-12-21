@@ -884,6 +884,7 @@ Ref function_value(Check *s, Token *site, Function *f) {
         Token *name = param->name;
         Variable *v = lookup(s, name, false);
         if (!v) error(name, "captured name '%s' is not in scope where the lambda is created", name->text);
+        if (v->generator) error(name, "a stored generator cannot be captured");
         Node *read = allocate(sizeof(Node));
         *read = (Node){.kind = IDENT, .token = name};
         if (param->reference && !v->reference) {
@@ -1222,6 +1223,7 @@ Ref method(Check *s, Node *n, Type expected) {
     Variable *list = n->a->kind == INDEX ? named_view_list(s, n->a->a) : NULL;
     if (named || list) {
         Variable *v = named ? lookup(s, n->a->token, false) : list;
+        if (v && v->generator) return next_range_generator(s, n, v);
         if (v && named && pool_layout(v->ref.type)) return reset_arena(s, n, v);
         if (v && v->atomic) return atomic_method(s, n, v, NULL);
         if (!v && named && s->module->atomics) {
