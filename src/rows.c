@@ -10,9 +10,27 @@ static size_t align_field(size_t offset, size_t alignment) {
     return (offset + alignment - 1) & ~(alignment - 1);
 }
 
-static void describe_cells(Token *site, RowLeaf *leaves, Field field, unsigned column, size_t offset) {
+static Record *union_cells(Token *site, Type type) {
+    Record *r = record(type);
+    if (!r || !r->tag_type || r->destroyers || !scalar_payloads(r)) return NULL;
+    value_slots(type);
+    Field *cells = allocate((size_t)r->slots * sizeof(Field));
+    for (int j = 0; j < r->slots; ++j) cells[j] = (Field){.type = r->flat[j]};
+    Record *tuple = record(tuple_type(site, cells, r->slots));
+    value_slots(tuple->type);
+    return tuple;
+}
+
+static void describe_cells(Token *site, RowLeaf *leaves, Field field, unsigned column, size_t offset, bool top) {
     Type type = field.type;
     Record *r = record(type);
+    Record *cells = top ? union_cells(site, type) : NULL;
+    if (cells) {
+        for (int j = 0; j < cells->count; ++j)
+            leaves[j] = (RowLeaf){cells->fields[j].type, (uint16_t)column,
+                                  (uint16_t)(offset + cells->fields[j].byte_offset), 0};
+        return;
+    }
     if (!r) {
         if (type & LIST) {
             if (record(list_leaf(type))) unsupported(site, "record collections inside collection rows");
@@ -26,7 +44,7 @@ static void describe_cells(Token *site, RowLeaf *leaves, Field field, unsigned c
     if (!r->count) *leaves = (RowLeaf){U8, (uint16_t)column, (uint16_t)offset, 0};
     for (int j = 0; j < r->count; ++j) {
         Field child = r->fields[j];
-        describe_cells(site, leaves + child.offset, child, column, offset + child.byte_offset);
+        describe_cells(site, leaves + child.offset, child, column, offset + child.byte_offset, false);
     }
 }
 
@@ -52,11 +70,9 @@ static unsigned row_block(Check *s, Record *r, uint8_t policy) {
 static RowLayout *row_shape(Token *site, Record *r, unsigned block) {
     for (RowShape *shape = r->row_shapes; shape; shape = shape->next)
         if (shape->layout->block == block) return shape->layout;
-    if (r->tag_type && scalar_payloads(r)) {
-        value_slots(r->type);
-        Field *cells = allocate((size_t)r->slots * sizeof(Field));
-        for (int j = 0; j < r->slots; ++j) cells[j] = (Field){.type = r->flat[j]};
-        RowLayout *layout = row_shape(site, record(tuple_type(site, cells, r->slots)), block);
+    Record *cells = union_cells(site, r->type);
+    if (cells) {
+        RowLayout *layout = row_shape(site, cells, block);
         RowShape *shape = allocate(sizeof(*shape));
         *shape = (RowShape){layout, r->row_shapes};
         r->row_shapes = shape;
@@ -75,10 +91,17 @@ static RowLayout *row_shape(Token *site, Record *r, unsigned block) {
     RowLeaf *leaves = (RowLeaf *)(void *)(layout->columns + count);
     size_t span = layout->block ? layout->block : 1;
     bool physical = layout->block == 1 || (layout->block && r->reorder);
+    for (int j = 0; j < r->count && physical; ++j) physical = !union_cells(site, r->fields[j].type);
     size_t offset = 0;
     for (unsigned j = 0; j < count; ++j) {
         Field field = r->count ? r->fields[j] : (Field){.type = U8};
         size_t width = field_bytes(field, false), alignment = field_bytes(field, true);
+        Record *union_row = union_cells(site, field.type);
+        if (union_row) {
+            width = union_row->bytes;
+            alignment = union_row->alignment;
+            if (alignment > layout->quantum) layout->quantum = (uint32_t)alignment;
+        }
         if (width > UINT16_MAX || alignment > ALLOCATION_ALIGNMENT)
             error(site, "row column exceeds the supported size or alignment");
         if (physical) offset = span * field.byte_offset;
@@ -86,7 +109,7 @@ static RowLayout *row_shape(Token *site, Record *r, unsigned block) {
         if (offset + span * width > MAX_HEAP) error(site, "aosoa block exceeds the maximum heap size");
         layout->columns[j] = (RowColumn){(uint32_t)offset, (uint16_t)width, (uint16_t)field.offset,
                                         (uint16_t)value_slots(field.type), (uint16_t)alignment};
-        describe_cells(site, leaves + field.offset, field, j, 0);
+        describe_cells(site, leaves + field.offset, field, j, 0, true);
         offset += span * width;
     }
     if (physical) offset = r->bytes * span;
