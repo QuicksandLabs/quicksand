@@ -10,7 +10,20 @@
 - Keep a safety check whenever proof is incomplete. Reject unresolved mandatory obligations. Preserve diagnostics on slow paths. Exercise the error path after every optimization. Never advertise verification without an independent check of the required evidence.
 - Bound input, nesting, memory, and proof work. Treat cached bytes and editor input as untrusted. Match clean and incremental outputs and diagnostics at one and multiple workers. Key every decision that can change emitted code.
 - Follow [quicksand-conformance](.agents/skills/quicksand-conformance/SKILL.md) for language and analysis changes and [quicksand-native](.agents/skills/quicksand-native/SKILL.md) for native code, allocator, and runtime changes.
-- Add positive, negative, boundary, and regression tests. Run `make -j4 test`, `make -j4 sanitize`, and `make fuzz` before committing. Check both GCC and Clang in clean builds. Investigate skips, flaky results, sanitizer reports, and regressions.
-- Run `make examples EXAMPLE_ARGS=--coverage` for changes to language features or machine code. Check proof-sensitive arithmetic and relocation changes with `make verify` and `make verify VERIFY_ARGS=--large` using Lean, ESBMC, Frama-C with EVA and WP, Why3, and Z3. Treat alarms, timeouts and open proof goals as failures. Keep each claim within the checked bounds.
-- Review the complete staged diff for correctness, maintenance cost, and spec compliance before every commit. Run `git diff --cached --check` and verify a clean build from the staged files.
+- Review the staged diff for correctness, maintenance cost, and spec compliance. Run `git diff --cached --check`. For documentation-only edits, check the text, links, and commands; a full compiler gate is not required.
+
+## Development and release checks
+
+- Group related changes into a coherent batch. During development, run the smallest relevant tests, examples, or proof checks that reproduce the intended behavior and failure paths. Add positive, negative, boundary, and regression coverage as you go. This cadence governs the full-suite steps in the linked contributor skills: do not rerun the entire gate for each small edit.
+- Before publishing a compiler or runtime batch, validate the exact integrated tree from clean builds with GCC and Clang. Run `make -j4 test`, `make -j4 sanitize`, and `make fuzz FUZZ_CASES=50000` (or the documented equivalent with the same coverage). Run `make examples EXAMPLE_ARGS=--coverage` for language or machine-code changes. Investigate skips, flaky results, sanitizer reports, and regressions; do not count an unavailable check as passed.
+- Measure phase times before optimizing the gate. Share immutable build products when compiler, flags, and target match. Run independent test suites, sanitizer work, fuzz shards, and proof jobs concurrently in isolated output and cache directories. Bound worker counts by available CPU and memory, retain deterministic seeds and full case coverage, preserve test fixtures and failure logs, and compare parallel results against a serial reference before relying on them. Never trade coverage or reproducibility for throughput.
+- Add small runnable programs under `tests/examples/` for new language behavior, combining features when useful. Use executable expectations and accurate target directives. Include failure or boundary cases when they teach the behavior, and run the example coverage check.
+
+## Formal verification
+
+- Expand Lean proofs for runtime and compiler invariants, starting with changed or high-risk code. State assumptions and bounds, and connect models to implementation decisions through checked replay or conformance tests. Use ESBMC to check concrete C paths within explicit bounds and Frama-C EVA/WP for memory, value, and contract properties. A model proof alone is not a claim about the emitted binary.
+- Check proof-sensitive arithmetic and relocation changes with `make verify` and `make verify VERIFY_ARGS=--large` using Lean, ESBMC, Frama-C with EVA and WP, Why3, and Z3. Investigate alarms, timeouts, skipped tools, or open goals; retain the relevant runtime checks and do not advertise an unproved property. Record the exact scope of what was verified.
+
+## Repository hygiene
+
 - Keep temporary work under `build/` or a private temporary directory. Remove it when finished. Commit only required source, tests, build inputs, logo assets, this file, contributor skills, the latest spec, the minimal README with the 0BSD text, and README fixtures used by tests. Never commit binaries, caches, reports, scratch files, or extra documentation.
