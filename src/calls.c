@@ -49,6 +49,27 @@ static void borrow(BorrowedArgument **head, Receivers *owners, Token *site) {
     *head = arg;
 }
 
+static Type open_view_parameter(Check *s, Function *f, int index, Node *source, Type *bindings) {
+    Type pattern = f->scheme->parameters[index].application;
+    Record *view = pattern && open_type(pattern) ? record(list_leaf(pattern)) : NULL;
+    if (!view || !view->view_of) return UNKNOWN;
+    Type actual = UNKNOWN;
+    if (source->kind == IDENT) {
+        Variable *v = lookup(s, source->token, false);
+        if (v && record(list_leaf(v->ref.type)) && record(list_leaf(v->ref.type))->view_of) actual = v->ref.type;
+        else if (v) error(source->token, "expected %s, got %s", type_string(pattern), type_string(v->ref.type));
+    } else if (source->kind == INDEX) {
+        Variable *list = named_view_list(s, source->a);
+        if (list) actual = element(list->ref.type);
+    }
+    if (actual) check_argument(s, f, index, actual, bindings, source->token);
+    Type concrete = instantiate_type(source->token, pattern, (TypeBindings){f->scheme, bindings});
+    if (!concrete || open_type(concrete))
+        error(source->token, "cannot infer the generic types of %s from this argument, pass a binding with a "
+                             "declared function type", type_string(pattern));
+    return concrete;
+}
+
 Receivers *captured_views(Check *s, Node *source, Ref v) {
     Record *r = record(v.type);
     if (!r || !r->view_capture) return NULL;
@@ -219,14 +240,17 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
                     expected = aggregate_context(s, f, arg, receiver.type != UNKNOWN, index, pos);
             }
         }
-        Record *r = record(list_leaf(f->params[index].type));
+        Type view_param = f->params[index].type;
+        if (bindings && !view_param && !arguments.value.type && !(first && arg == n->b))
+            view_param = open_view_parameter(s, f, index, arg->a, bindings);
+        Record *r = record(list_leaf(view_param));
         Type function_view = r && r->view_of ? UNKNOWN : callable_view_source(s, arg->a);
         Ref v;
         if (arguments.value.type) v = convert(s, arg->token, arguments.value, expected, false);
         else if (first && arg == n->b) v = convert(s, arg->token, *first, f->params[index].type, false);
         else if ((r && r->view_of) || function_view) {
             Receivers *owners = NULL;
-            v = view_argument(s, arg->a, function_view ? function_view : f->params[index].type, &owners);
+            v = view_argument(s, arg->a, function_view ? function_view : view_param, &owners);
             borrow(&borrowed, owners, arg->a->token);
         } else {
             v = parameter_value(s, arg->a, expected, f->params[index].shape);

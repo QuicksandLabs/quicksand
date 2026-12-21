@@ -34,7 +34,7 @@ OUTPUTS = {
     "outcomes": "7\nabsent\nempty divisor\nIntegerOverflow\n-4\n",
     "parallel/batch": "0 0 0\n",
     "parallel/smoothing": "-2046 -1500 -954 16349373877\n",
-    "callbacks": "20\n3\n2\n2\n12\n[false, false, true, true]\n",
+    "callbacks": "20\n3\n2\n2\n12\n[false, false, true, true]\n14\n",
     "handlers": "43\n41 2\n(false, true) (false, true)\n",
 }
 

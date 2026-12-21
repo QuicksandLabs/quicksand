@@ -1238,7 +1238,6 @@ static Type function_view(Parser *p) {
     p->program->has_views = true;
     Token *start = p->at;
     TypeRule *rule = callable_rule(p);
-    if (rule->open) unsupported(start, "a generic type in a nested or run-time function type");
     if (rule->pointers) unsupported(start, "a pointer parameter in a nested or run-time function type");
     return callable_view(p->program, rule);
 }
