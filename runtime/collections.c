@@ -170,26 +170,23 @@ Value *rt_list_path(State *s, Value *base, Value *indices, unsigned path, Type t
     return base;
 }
 
-typedef struct {
-    uint64_t receiver;
-    int64_t table;
-} DynamicView;
-
-_Static_assert(sizeof(DynamicView) == 2 * sizeof(uintptr_t), "dynamic receiver layout");
-
 int rt_view_list(State *s, Value *dst, Value *items, Value *unused, unsigned count) {
     (void)unused;
-    if (count > MAX_HEAP / sizeof(DynamicView)) return failure(s, E_MEMORY);
-    Value list = {.length = count, .stride = sizeof(DynamicView)};
+    Value list = {.stride = sizeof(Value)};
     if (count) {
-        Allocation *storage = acquire(s, count * sizeof(DynamicView));
-        if (!storage) return failure(s, E_MEMORY);
-        list.bits = (uintptr_t)storage->data;
-        list.owner = storage;
+        if (count > MAX_LENGTH) return failure(s, E_MEMORY);
+        Allocation *p = acquire(s, count * sizeof(Value) + MANAGED_PREFIX);
+        if (!p) return failure(s, E_MEMORY);
+        p->extent |= MANAGED_LIST;
+        set_stored_capacity(p, 0);
+        set_managed_layout(p, NULL);
+        unsigned char *base = p->data + MANAGED_PREFIX;
         for (unsigned j = 0; j < count; ++j) {
-            DynamicView view = {items[j].bits, items[j].length};
-            __builtin_memcpy(storage->data + j * sizeof(view), &view, sizeof(view));
+            Value view = {.bits = items[j].bits, .length = items[j].length};
+            __builtin_memcpy(base + j * sizeof(Value), &view, sizeof(view));
         }
+        set_managed_count(p, count);
+        list = (Value){.bits = (uintptr_t)base, .owner = p, .length = count, .stride = sizeof(Value)};
     }
     replace(dst, list);
     return OK;
@@ -198,9 +195,9 @@ int rt_view_list(State *s, Value *dst, Value *items, Value *unused, unsigned cou
 int rt_view_at(State *s, Value *dst, Value *base, Value *index, unsigned flags) {
     int64_t pos = offset(*base, *index, flags);
     if (pos < 0 || pos >= base->length) return failure(s, P_INDEX);
-    DynamicView view;
+    Value view;
     __builtin_memcpy(&view, data(*base) + pos * base->stride, sizeof(view));
-    replace(dst, (Value){.bits = view.receiver, .length = view.table});
+    replace(dst, (Value){.bits = view.bits, .length = view.length});
     return OK;
 }
 

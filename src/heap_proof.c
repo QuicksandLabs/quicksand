@@ -606,7 +606,7 @@ static bool transfer(Proof *p, Instruction *op) {
         if (p->collections[op->dst].make == op) return collect(p, dst, p->collections + op->dst);
         return make_list(p, dst, list_reserve(op->imm), element_bytes(element(type)), false);
     case VIEW_LIST:
-        return make_list(p, dst, op->imm, 2 * sizeof(uintptr_t), true);
+        return make_list(p, dst, op->imm, SLOT_SIZE, true);
     case STACK_ARGS:
         *dst = (Slot){.extent = extent(op->imm >> 32), .layout = (const RowLayout *)op->pack_layout};
         return true;

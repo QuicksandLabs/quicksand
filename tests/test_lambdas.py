@@ -963,8 +963,8 @@ print(read("zz") ?? -1)
              "a function value of type fn(int) -> int panic borrows its captures, so call it or pass it as an argument"),
             (inc + "fn(int) -> int panic g = inc\nxs = [g]\nprint(xs.len())", "borrows its captures"),
             (inc + "fn(int) -> int panic g = inc\nprint(g)", "borrows its captures"),
-            (inc + "mut list(fn(int) -> int panic) gs = [inc]\ngs.append(inc)",
-             "changing the elements of a list with a declared function type, replace the list instead"),
+            (inc + "mut list(fn(int) -> int panic) gs = [inc]\ngs.clear()",
+             "this change to a list with a declared function type, use append, an index or a new list"),
             (inc + "fn(int) -> int panic g = inc\ng = inc\nprint(g(1))", "cannot change immutable binding 'g'"),
             ("run(fn(int) -> int panic f) { return f(1) }\n" + inc + "fn(int) -> int err g = inc\nprint(run(g))",
              "fn(int) -> int err can propagate an outcome that fn(int) -> int panic does not declare"),
@@ -1883,13 +1883,50 @@ class FunctionListRebinding(CompilerCase):
     def test_a_mut_list_of_function_values_can_be_replaced(self):
         self.output(LIST_REBINDING, "4\n7 2\n-3\n-103\n")
 
+    def test_function_values_can_be_appended_and_replaced_in_place(self):
+        self.output("""
+inc(int v) { return v + 1 }
+dbl(int v) { return v * 2 }
+neg(int v) { return -v }
+run_all(list(fn(int) -> int panic) fs, int x) {
+    mut v = x
+    for f in fs {
+        v = f(v)
+    }
+    return v
+}
+mut list(fn(int) -> int panic) stages = []
+stages.append(inc)
+stages.append(dbl)
+print(run_all(stages, 3), stages.len())
+stages[0] = neg
+let k = 100
+stages.append((v) { return v + k })
+print(run_all(stages, 3), stages.len())
+for i in 0..2 {
+    stages.append(inc)
+}
+print(run_all(stages, 3), stages.len(), stages[-1](1))
+""", "8 2\n94 3\n97 6 2\n")
+        self.fails("inc(int v) { return v + 1 }\nmut list(fn(int) -> int panic) fs = [inc]\nfs[1] = inc", "OutOfBounds")
+
     def test_rejections(self):
         start = "inc(int v) { return v + 1 }\nmut list(fn(int) -> int panic) fs = [inc]\n"
-        replace = "changing the elements of a list with a declared function type, replace the list instead"
+        other = "this change to a list with a declared function type, use append, an index or a new list"
         for source, message in [
-            (start + "fs.append(inc)", replace),
-            (start + "fs[0] = inc", replace),
-            (start + "fs.clear()", replace),
+            (start + "fs.clear()", other),
+            (start + "fs.pop()", other),
+            (start + "fs.append(3)", "cannot borrow int as fn(int) -> int panic"),
+            (start + "fs.append(inc, inc)", "append takes one function value"),
+            (start + "fs[0] += 1", "a function value can only be replaced with '='"),
+            (start + "for i in 0..2 {\n    fs.append((v) { return v + i })\n}",
+             "every pass of the loop would put the same lambda into 'fs', so give it a binding outside the loop"),
+            (start + "for i in 0..2 {\n    let g = (v) { return v + i }\n    fs.append(g)\n}",
+             "'g' is declared again in each pass of the loop, so 'fs' cannot keep borrowing it after the pass"),
+            (start + "if true {\n    let g = (v) { return v }\n    fs[0] = g\n}\nprint(fs[0](1))",
+             "'g' ends with its block while 'fs' still borrows it"),
+            ("inc(int v) { return v + 1 }\nlet list(fn(int) -> int panic) fs = [inc]\nfs.append(inc)",
+             "cannot change immutable binding 'fs'"),
             (start + "fs += [inc]", "a function value can only be replaced with '='"),
             (start + "for i in 0..2 {\n    let g = (v) { return v + i }\n    fs = [g]\n}\nprint(fs[0](1))",
              "'g' is declared again in each pass of the loop, so 'fs' cannot keep borrowing it after the pass"),

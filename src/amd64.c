@@ -743,9 +743,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     case VIEW_AT:
         if (op->imm || op->reasons) break;
         load_scalar(e, AX, op->b);
-        encode(e, 0x48, 0xc1, 0xe0, 4);
+        encode(e, 0x48, 0xc1, 0xe0, 5);
         frame_access(e, 0x03, AX, displacement(e, op->a));
-        encode(e, 0x48, 0x8b, 0x48, 8, 0x48, 0x8b, 0x00);
+        encode(e, 0x48, 0x8b, 0x48, 16, 0x48, 0x8b, 0x00);
         store_view(e, op->dst);
         return;
     case DB_RESTRICT: case DB_PROTECT:

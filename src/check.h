@@ -377,6 +377,8 @@ static inline bool view_list(Type type) {
 Ref view_argument(Check *s, Node *node, Type type, Receivers **keep);
 Type callable_view_source(Check *s, Node *node);
 bool rebind_view(Check *s, Node *n, Variable *v);
+Ref append_view(Check *s, Node *n, Variable *v);
+void set_view(Check *s, Node *n, Variable *v);
 Ref owned_function_view(Check *s, Token *site, Ref v, Type type);
 Ref dynamic_receiver(Check *s, Variable *v);
 Receivers *view_owners(Check *s, Variable *v);
