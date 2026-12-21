@@ -1433,6 +1433,62 @@ print(read_it({"x": 12}, "x"), read_it({"x": 12}, "y"), count_it([2, 4]))
         self.assertEqual(self.command("run", "--check-principal", "read_it").stdout, expected)
         self.assertEqual(self.command("run", "--check-principal", "count_it").stdout, expected)
 
+    def test_atomic_cells_infer_storage_inputs_results_and_effects(self):
+        source = """
+atomic bool ready
+swap_local(seed, next) {
+    atomic int16 n = seed
+    n.store(next, order = release)
+    return n.swap(n.load(acquire), acq_rel)
+}
+publish(value) { return ready.cas(false, value, release) }
+print(swap_local((int16) 1, (int16) 42), publish(true), ready.load())
+"""
+        out = self.report(source, "swap_local").stdout
+        self.assertIn(b") -> int16", out)
+        self.assertIn(b"t0 <: int16", out)
+        self.assertIn(b"t1 <: int16", out)
+        self.assertIn(b"  effects thread.atomic\n", out)
+        self.assertEqual(out, self.command("lower", "--principal", "swap_local", "-j4", "--no-cache").stdout)
+        out = self.report(source, "publish").stdout
+        self.assertIn(b") -> bool", out)
+        self.assertIn(b"t0 <: bool", out)
+        self.assertIn(b"  effects thread.atomic\n", out)
+        self.assertEqual(self.command("run", "--check-principal", "swap_local").stdout, b"42 true true\n")
+        self.assertEqual(self.command("run", "--check-principal", "publish").stdout, b"42 true true\n")
+
+    def test_atomic_effects_flow_through_calls_and_distinguish_wrapping(self):
+        source = """
+atomic int8 checked
+atomic wrap uint8 wrapped = 255
+increment() { return checked.fetch_add(1) }
+wrap_next() { return wrapped.add(1) }
+forward() { return increment() }
+"""
+        out = self.report(source, "forward").stdout
+        self.assertIn(b"  effects panic thread.atomic\n", out)
+        self.assertIn(b"IntegerOverflow", out)
+        out = self.report(source, "wrap_next").stdout
+        self.assertIn(b"  effects thread.atomic\n", out)
+        self.assertNotIn(b"IntegerOverflow", out)
+        result = self.report("atomic int n\npure bad() { return n.load() }", "bad", 1)
+        self.assertIn(b"thread.atomic", result.stderr)
+
+    def test_atomic_inference_checks_invalid_operands_orders_and_access(self):
+        for body, diagnostic in (
+            ("return n", b"atomic operation"),
+            ("return n.load(release)", b"invalid memory order"),
+            ("return n.add(true)", b"incompatible types"),
+            ("return n.cas(1)", b"expects 2 positional values"),
+            ("return n.some_other_method()", b"unknown atomic operation"),
+            ("atomic int initial = true; return initial.load()", b"incompatible types"),
+            ("atomic bool flag; return flag.fetch_sub(false)", b"atomic arithmetic needs an integer"),
+        ):
+            with self.subTest(body=body):
+                result = self.report(f"atomic int n\nbad() {{ {body} }}", "bad", 1)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertEqual(result.stdout, b"")
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("parts(xs) { return xs[1:] }", "parts", 1)
         self.assertIn(b"this expression in principal inference", failure.stderr)

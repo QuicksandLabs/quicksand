@@ -15,6 +15,7 @@ typedef struct FlowBinding {
     unsigned type;
     const struct FlowBinding *previous;
     bool writable;
+    Type atomic;
 } FlowBinding;
 
 static const FlowBinding *local_binding(const FlowBinding *binding, Token *name) {
@@ -549,19 +550,54 @@ static const PrincipalMethod *principal_method(const Inference *s, unsigned rece
     return NULL;
 }
 
+static Type principal_atomic(const PrincipalScope *scope, Token *name) {
+    const FlowBinding *local = local_binding(scope->locals, name);
+    if (local) return local->atomic;
+    if (scope_parameter(scope->function, name) >= 0) return UNKNOWN;
+    AtomicCell *cell = global_atomic(scope->function->module, name);
+    return cell ? cell->type : UNKNOWN;
+}
+
+static TypeTermId principal_atomic_method(Inference *s, const PrincipalScope *scope, Node *n,
+                                           Type type, unsigned depth) {
+    if (scope->contract) error(n->name, "an atomic operation needs an executable body");
+    if (!is(n->token, ".")) error(n->name, "use '.' on an atomic cell");
+    AtomicAction action = atomic_action(n->name, type);
+    unsigned arity = atomic_arity(action);
+    Node *arg = n->b;
+    TypeTermId target = type_atom(s->solver, type, n->name);
+    for (unsigned j = 0; j < arity; ++j, arg = arg->next) {
+        if (!arg || arg->name) error(n->name, "'%s' expects %u positional values", n->name->text, arity);
+        if (arg->mode || arg->a->kind == SPREAD)
+            unsupported(arg->token, "this atomic argument in principal inference");
+        TypeTermId value = expression_type(s, scope, arg->a, depth + 1);
+        type_require_subtype(s->solver, value, target, arg->token);
+    }
+    (void)atomic_order(arg, action);
+    type_effect_add(s->solver, scope->effects, 1u << EFFECT_ATOMIC, false);
+    if (atomic_can_overflow(action, type))
+        type_reason_add(s->solver, scope->effects, 1u << P_OVERFLOW);
+    return type_atom(s->solver, atomic_result(action, type), n->name);
+}
+
 static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
     if (depth >= PRINCIPAL_DEPTH) error(n->token, "principal inference nesting limit reached");
     switch (n->kind) {
     case IDENT: {
         if (scope->contract == P_POST && is(n->token, "result")) return scope->post_result;
         const FlowBinding *local = local_binding(scope->locals, n->token);
-        if (local) return local->type;
+        if (local) {
+            if (local->atomic) error(n->token, "use an atomic operation to access this binding");
+            return local->type;
+        }
         int at = scope_parameter(scope->function, n->token);
         if (at >= 0) {
             if (scope->in_default && at >= scope->default_before)
                 error(n->token, "a default cannot use a later parameter");
             return scope->parameters[at];
         }
+        if (global_atomic(scope->function->module, n->token))
+            error(n->token, "use an atomic operation to access this binding");
         Function *f = resolve(scope->function->module, n->token);
         if (!f || operator_function(f))
             error(n->token, "unknown parameter or local-module function in principal inference");
@@ -673,6 +709,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         if (n->a->kind != IDENT) unsupported(n->token, "this borrowed place in principal inference");
         const FlowBinding *local = local_binding(scope->locals, n->a->token);
         if (!local) unsupported(n->token, "this nonlocal borrow in principal inference");
+        if (local->atomic) unsupported(n->token, "this atomic borrow in principal inference");
         return type_address_operation(s->solver, local->type, !local->writable || constant_name(local->name),
                                       scope->function->module, n->token);
     }
@@ -692,6 +729,10 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         return result;
     }
     case METHOD: case CALL: {
+        if (n->kind == METHOD && n->a->kind == IDENT) {
+            Type type = principal_atomic(scope, n->a->token);
+            if (type) return principal_atomic_method(s, scope, n, type, depth);
+        }
         if (scope->contract && n->kind == CALL && n->a->kind == IDENT && is(n->a->token, "old")) {
             if (scope->contract != P_POST) error(n->token, "old is only valid in a postcondition");
             Node *argument = n->b;
@@ -929,6 +970,7 @@ typedef struct {
     void (*predicate_clause)(void *, const FlowBinding *, Node *, Reason, unsigned);
     unsigned (*bare_result)(void *, Token *);
     const FlowBinding *(*bind_iteration)(void *, const FlowBinding *, unsigned, Token *, Node *);
+    unsigned (*atomic_declaration)(void *, const FlowBinding *, Node *, unsigned);
 } FlowDriver;
 
 static void merge_result(const FlowDriver *driver, void *driver_state, ResultFlow *flow,
@@ -966,7 +1008,15 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             driver->reject(n->token, "statements after a return in principal inference");
             return (ResultFlow){0};
         }
-        if (n->kind == ASSIGN && (n->mode == 1 || n->mode == 2) && n->a->kind == TUPLE &&
+        if (n->kind == ATOMIC_DECL && driver->atomic_declaration) {
+            if (scope_parameter(function, n->name) >= 0 || local_binding(bindings, n->name) ||
+                global_atomic(function->module, n->name))
+                error(n->name, "an atomic declaration cannot shadow a binding");
+            unsigned type = driver->atomic_declaration(driver_state, bindings, n, depth);
+            FlowBinding *entry = count < INLINE_LOCALS ? &locals[count++] : allocate(sizeof(*entry));
+            *entry = (FlowBinding){.name = n->name, .type = type, .previous = bindings, .atomic = n->type};
+            bindings = entry;
+        } else if (n->kind == ASSIGN && (n->mode == 1 || n->mode == 2) && n->a->kind == TUPLE &&
             !n->type && !n->name && !n->bound && driver->tuple_item) {
             unsigned tuple = driver->expression(driver_state, bindings, n->b, depth, false);
             if (tuple == flow_unknown) return (ResultFlow){0};
@@ -1274,6 +1324,17 @@ static bool symbolic_step(void *state, Token *site, unsigned depth) {
     return true;
 }
 
+static unsigned symbolic_atomic_declaration(void *state, const FlowBinding *locals, Node *n, unsigned depth) {
+    SymbolicDriver *s = state;
+    TypeSolver *solver = s->inference->solver;
+    TypeTermId type = type_atom(solver, n->type, n->name);
+    if (n->a) {
+        unsigned initial = symbolic_expression(s, locals, n->a, depth, false);
+        type_require_subtype(solver, initial, type, n->a->token);
+    }
+    return type;
+}
+
 static void symbolic_reject(Token *site, const char *what) {
     unsupported(site, what);
 }
@@ -1307,7 +1368,7 @@ static ResultFlow symbolic_match_outcome(void *, const FlowBinding *, Node *, un
 
 static const FlowDriver symbolic_driver = {
     symbolic_expression, symbolic_evaluate, symbolic_tuple_item, symbolic_iterate, symbolic_loop_bound, symbolic_test, symbolic_store, symbolic_update, symbolic_write_place, symbolic_annotation, symbolic_freeze,
-    symbolic_join, symbolic_step, symbolic_reject, symbolic_match_outcome, symbolic_predicate_clause, symbolic_bare_result, symbolic_bind_iteration
+    symbolic_join, symbolic_step, symbolic_reject, symbolic_match_outcome, symbolic_predicate_clause, symbolic_bare_result, symbolic_bind_iteration, symbolic_atomic_declaration
 };
 
 static ResultFlow symbolic_match_outcome(void *state, const FlowBinding *bindings, Node *n,
@@ -1826,7 +1887,7 @@ static void concrete_reject(Token *site, const char *what) {
 
 static const FlowDriver concrete_driver = {
     concrete_expression, concrete_evaluate, NULL, NULL, NULL, concrete_test, concrete_store, concrete_update, NULL, concrete_annotation, concrete_freeze,
-    concrete_join, concrete_step, concrete_reject, NULL, NULL, NULL, NULL
+    concrete_join, concrete_step, concrete_reject, NULL, NULL, NULL, NULL, NULL
 };
 
 static TypeAtomSet exact_statements(Program *p, ExactScope frame, Node *body, ExactBudget *budget) {
@@ -1924,6 +1985,7 @@ Type principal_result_seed(Program *p, Function *f, Node *body, const Type *args
 }
 
 void principal_type(Program *p, const char *name) {
+    prepare_atomics(p);
     Function *f = principal_select(p, name);
     Inference inference = {.solver = type_solver(), .program = p};
     Inference *s = &inference;
