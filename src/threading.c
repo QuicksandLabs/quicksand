@@ -188,7 +188,9 @@ Ref thread_call(Check *s, Node *n, Token *site) {
 static Binding *task_region(Check *s, Token *site) {
     Binding *alloc = context_binding(s, ALLOC_SLOT);
     bool scoped = alloc && alloc->region && !placed_scope(alloc->region);
-    if ((!scoped && restricted_thread(s)) || context_binding(s, AUTHORITY_SLOT) || context_binding(s, BUDGET_SLOT))
+    Binding *scheduler = context_binding(s, SCHED_SLOT);
+    if ((!scoped && restricted_task(s)) || context_binding(s, AUTHORITY_SLOT) ||
+        (context_binding(s, BUDGET_SLOT) && (scoped || (scheduler && scheduler->simulated_threads))))
         error(site, "a task cannot cross a scoped allocator, authority or work budget");
     return scoped ? alloc : NULL;
 }

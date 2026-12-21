@@ -60,7 +60,8 @@ static Resource *resource(Check *s, int slot) {
 
 void acquire_resource(Check *s, Token *t, Ref v, bool parameter) {
     if (!linear(v.type) || s->unevaluated) return;
-    if (s->context && metered(s)) error(t, "linear acquisition under a work budget needs reserved cleanup credit");
+    if (s->context && metered(s) && !record(v.type)->task)
+        error(t, "linear acquisition under a work budget needs reserved cleanup credit");
     if (pure_clause(s)) error(t, "a contract cannot acquire a linear value");
     Resource *r = resource(s, v.slot);
     if (!r) {

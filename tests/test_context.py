@@ -274,6 +274,57 @@ for i in 79..81 {
 }
 """, "99\n100\nOverBudget\n")
 
+    def test_tasks_draw_from_the_parent_balance(self):
+        source = """
+#from <sched> import Scheduler
+work(int n) {
+    apply (budget = Fuel(100)) {
+        mut i = 0
+        while i < n {
+            i++
+        }
+        return i
+    }
+}
+tasks(int n) {
+    apply (budget = Fuel(80)) {
+        apply (sched = Scheduler(threads = 2)) {
+            let a = spawn work(n)
+            let b = spawn work(n)
+            return await a + await b
+        }
+    }
+}
+calls(int n) {
+    apply (budget = Fuel(80)) {
+        return work(n) + work(n)
+    }
+}
+inner(int n) {
+    apply (sched = Scheduler(threads = 2)) {
+        mut list(int) got = []
+        apply (budget = Fuel(50)) {
+            let a = spawn work(n)
+            let b = spawn work(n)
+            got.append(await a)
+            got.append(await b)
+        }
+        return got
+    }
+}
+for n in [39, 40, 80] {
+    match tasks(n) { ok(x) => print(x) err(OverBudget e) => print(e) }
+    match calls(n) { ok(x) => print(x) err(OverBudget e) => print(e) }
+}
+for n in [20, 30] {
+    match inner(n) { ok(x) => print(x) err(OverBudget e) => print(e) }
+}
+"""
+        self.output(source, "78\n78\nOverBudget\nOverBudget\nOverBudget\nOverBudget\n[20, 20]\nOverBudget\n")
+        self.reject("work() { return 1 }\nsim \"budget\" (runs=3, sched=Sim(threads=2)) {\n"
+                    "    apply (budget = Fuel(10)) {\n        a = spawn work()\n        assert await a == 1\n    }\n}",
+                    "a task cannot cross a scoped allocator, authority or work budget")
+
     def test_siblings_and_repeated_activation_share_only_unspent_work(self):
         self.output("""
 run(int n) {

@@ -296,8 +296,8 @@ int rt_task_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned la
     if (!group || s->region || s->authority || s->request || !entry ||
         count > MAX_STACK / sizeof(Value) || results > MAX_STACK / sizeof(Value))
         return failure(s, E_DENIED);
-    bool bounded = false;
-    for (Frame *frame = s->frame; frame; frame = frame->parent) {
+    bool bounded = s->work != INT64_MAX;
+    for (Frame *frame = s->frame; frame && !bounded; frame = frame->parent) {
         if (!frame->limits) continue;
         bounded = true;
         break;

@@ -2545,7 +2545,7 @@ lazy = (x * x for x in xs)                 // nothing runs yet
 
 **Authority has its own rule.** `apply (authority = cap)` intersects the active request scope with the operations, resources and conditions allowed by `cap` for that subject. It is a restriction, never an exchangeable implementation slot. Nested scopes accumulate. Named, wildcard, file-level and test overrides can change implementations but cannot erase the restrictions. An override using a broader handle still runs under the [original request](#authority-follows-the-request).
 
-**Resource budgets also accumulate.** `apply (budget = b)` adds a ceiling for the dynamic extent of the call, including delegated tasks. It cannot discard a caller's charge or replenish a limit. A replacement allocator must participate in accounting or supply a checked capacity contract. The chosen implementation can change the bound and failure set, so recheck both after substitution.
+**Resource budgets also accumulate.** `apply (budget = b)` adds a ceiling for the dynamic extent of the call, including delegated tasks. Tasks spawned under a budget draw from the same remaining balance, so spawning cannot create credit, and a child that asks for more than is left gets only what is left. It cannot discard a caller's charge or replenish a limit. A replacement allocator must participate in accounting or supply a checked capacity contract. The chosen implementation can change the bound and failure set, so recheck both after substitution.
 
 ```
 #import <stdlib>
@@ -9919,7 +9919,6 @@ Only open implementation gaps are listed here. Implemented behavior remains defi
 
 | Case | Input or setup | Required result |
 | --- | --- | --- |
-| C10 | A parent has 80 work units left and a child asks for 100. Split the work across two concurrent tasks. | The child can spend at most 80. Both tasks draw from the same remaining balance; spawning cannot create credit. Nested scopes already enforce the ceiling, but spawning across a scoped work budget is not supported. |
 | C16 | A release candidate has independently checked final-byte evidence, then changes or is used under a different profile. | Reject stale evidence. Independently check fresh evidence for the exact deliverable and profile before certifying it. Matching bytes from a clean rebuild are not proof. |
 
 ### Evidence required for a release

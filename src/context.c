@@ -726,7 +726,8 @@ static void install_scheduler(Check *s, Scope *scope, Ref count) {
     if (!local) return;
     Token *site = b->slot;
     if (s->program->library) unsupported(site, "scheduler in a C library");
-    if (restricted_thread(s)) error(site, "a scheduler cannot cross a scoped allocator, authority or work budget");
+    if (restricted_task(s) || (b->simulated_threads && context_binding(s, BUDGET_SLOT)))
+        error(site, "a scheduler cannot cross a scoped allocator, authority or work budget");
     if (!count.type) count = constant(s, site, I32, b->simulated_threads ? b->simulated_threads : 1);
     if (count.known && (!count.bits || count.bits > THREAD_CORES))
         error(site, "scheduler threads must be between 1 and %u", THREAD_CORES);
@@ -786,6 +787,12 @@ bool local_scheduler(Check *s) {
 bool restricted_thread(Check *s) {
     for (Guard *g = s->guards; g; g = g->outer)
         if (!g->group && !placed_scope(g->kind)) return true;
+    return false;
+}
+
+bool restricted_task(Check *s) {
+    for (Guard *g = s->guards; g; g = g->outer)
+        if (!g->group && !placed_scope(g->kind) && g->kind != SCOPE_FUEL) return true;
     return false;
 }
 

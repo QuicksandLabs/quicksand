@@ -64,6 +64,7 @@ bool local_scheduler(Check *s);
 unsigned sim_threads(Instance *i);
 bool sim_atomics(Instance *i);
 bool restricted_thread(Check *s);
+bool restricted_task(Check *s);
 void enter_context(Check *s);
 void leave_context(Check *s, Token *t, bool loop);
 void charge_work(Check *s, Token *t);
