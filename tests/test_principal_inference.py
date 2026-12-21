@@ -139,6 +139,48 @@ print(pick(read_line(stdin).len() == 0, 7, 8.5))
             expected = self.command("run", "--legacy-inference", stdin=stdin)
             self.assertEqual((actual.stdout, actual.stderr), (expected.stdout, expected.stderr))
 
+    def test_nested_record_reads_and_direct_calls_use_algebraic_results(self):
+        self.source("""
+class Reading { int value }
+class Row { bool valid; Reading reading }
+choose(row, other) { return row.reading.value if row.valid else other }
+relay(row, other) { return choose(row, other) }
+print(relay(Row(true, Reading(17)), 8), relay(Row(false, Reading(17)), 9))
+""")
+        report = self.command("lower", "--inference").stdout
+        self.assertIn(b"choose: algebraic result int\n", report)
+        self.assertIn(b"relay: algebraic result int\n", report)
+        self.command("build", "--legacy-inference")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache", "-j4")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        self.assertEqual(self.command("run").stdout, b"17 9\n")
+
+    def test_named_function_application_keeps_argument_types_independent(self):
+        self.source("""
+id(value) { return value }
+relay(flag, value) { return id(value) if id(flag) else id(value) }
+print(relay(true, 15), relay(false, false))
+""")
+        report = self.command("lower", "--inference").stdout
+        self.assertIn(b"relay: algebraic result int\n", report)
+        self.assertIn(b"relay: algebraic result bool\n", report)
+        self.assertEqual(self.command("run").stdout, b"15 false\n")
+
+    def test_effectful_callees_and_unresolved_recursion_keep_existing_checks(self):
+        self.source("""
+observe(value) { print(value); return value }
+relay(value) { return observe(value) }
+print(relay(4))
+""")
+        report = self.command("lower", "--inference").stdout
+        self.assertIn(b"relay: existing result int\n", report)
+        self.assertEqual(self.command("run").stdout, b"4\n4\n")
+        self.source("left(x) { return right(x) }\nright(x) { return left(x) }\nprint(left(1))")
+        old = self.command("check", "--legacy-inference", status=1)
+        new = self.command("check", status=1)
+        self.assertEqual(old.stderr, new.stderr)
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("increment(x) { return x + 1 }", "increment", 1)
         self.assertIn(b"this expression in principal inference", failure.stderr)

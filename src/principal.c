@@ -1,4 +1,5 @@
 #include "principal.h"
+#include "check.h"
 #include "incremental.h"
 
 #include "type_solver.h"
@@ -174,43 +175,112 @@ void principal_check_call(Program *p, Function *f, const Type *args) {
     (void)call_shape(p, f, args, type_solver());
 }
 
-static bool algebraic_scalar(Type type) {
-    return type == BOOL || (type >= I8 && type <= F64);
+typedef struct ExactScope {
+    Function *function;
+    const Type *args;
+    const struct ExactScope *parent;
+} ExactScope;
+
+static Record *exact_record(Module *module, Type type) {
+    Record *r = record(type);
+    if (!r || r->type != type || r->module != module || r->count > TYPE_SOLVER_ARGUMENTS ||
+        r->tuple || r->properties || r->inherited || r->base || r->dynamic || r->application ||
+        r->pool || r->links || r->tag_type || r->callable || r->constrained || r->destroyers ||
+        r->capability || r->view || r->view_of || r->borrow_count) return NULL;
+    return r;
 }
 
-static Type scalar_leaf(Function *f, Node *n, const Type *args) {
+static int parameter_index(const ExactScope *scope, Token *name) {
+    Function *f = scope->function;
+    for (int i = 0; i < f->count; ++i)
+        if (is(name, f->params[i].name->text)) return i;
+    return -1;
+}
+
+static Type exact_leaf(const ExactScope *scope, Node *n, unsigned *budget) {
+    if (!*budget) return UNKNOWN;
+    --*budget;
     if (n->kind == LITERAL && (is(n->token, "true") || is(n->token, "false"))) return BOOL;
-    if (n->kind == IDENT)
-        for (int j = 0; j < f->count; ++j)
-            if (is(n->token, f->params[j].name->text)) return args[j];
+    if (n->kind == IDENT) {
+        int at = parameter_index(scope, n->token);
+        return at < 0 ? UNKNOWN : scope->args[at];
+    }
+    if (n->kind == FIELD) {
+        Module *module = scope->function->module;
+        Record *r = exact_record(module, exact_leaf(scope, n->a, budget));
+        if (!r) return UNKNOWN;
+        for (int j = 0; j < r->count; ++j) {
+            const Field *field = &r->fields[j];
+            if (!field->name || !is(n->name, field->name->text)) continue;
+            if (field->shape || field->merged || (private_name(field->name) && field->scope != module))
+                return UNKNOWN;
+            return field->type;
+        }
+    }
     return UNKNOWN;
 }
 
-static TypeAtomSet scalar_alternatives(Function *f, Node *n, const Type *args, unsigned *budget) {
+static Node *exact_body(Program *p, Function *f, Node *body, const Type *args) {
+    if (f->module != p->root || f->receiver || f->implicit || f->test || f->lemma ||
+        f->scheme || f->constraint || f->result || f->outcomes || f->contracts ||
+        f->targets || f->heap || f->stack || f->recursion || f->owner ||
+        f->count > TYPE_SOLVER_ARGUMENTS || !body || !body->a ||
+        body->a->kind != RETURN || body->a->next || !body->a->a)
+        return NULL;
+    for (int j = 0; j < f->count; ++j) {
+        const Param *param = &f->params[j];
+        if ((!type_atom_set(args[j]) && !exact_record(f->module, args[j])) ||
+            param->type || param->value || param->copy || param->reference || param->rest || param->atomic)
+            return NULL;
+    }
+    return body->a->a;
+}
+
+static TypeAtomSet exact_alternatives(Program *p, const ExactScope *scope, Node *n, unsigned *budget) {
     if (!*budget) return 0;
+    if (n->kind != CONDITIONAL && n->kind != CALL) return type_atom_set(exact_leaf(scope, n, budget));
     --*budget;
-    if (n->kind != CONDITIONAL) return type_atom_set(scalar_leaf(f, n, args));
-    if (scalar_leaf(f, n->b, args) != BOOL) return 0;
-    TypeAtomSet yes = scalar_alternatives(f, n->a, args, budget);
-    TypeAtomSet no = scalar_alternatives(f, n->c, args, budget);
-    return yes && no ? yes | no : 0;
+    if (n->kind == CONDITIONAL) {
+        if (type_atom_singleton(exact_alternatives(p, scope, n->b, budget)) != BOOL) return 0;
+        TypeAtomSet yes = exact_alternatives(p, scope, n->a, budget);
+        TypeAtomSet no = exact_alternatives(p, scope, n->c, budget);
+        return yes && no ? yes | no : 0;
+    }
+    Token *name = n->a->token;
+    if (n->a->kind != IDENT || n->a->type || parameter_index(scope, name) >= 0 ||
+        type_name(name->text) || is(name, "disjoint")) return 0;
+    Module *module = scope->function->module;
+    Function *callee = resolve(module, name);
+    int index;
+    if (!callee || operator_function(callee) || find_record(module, name) || find_variant(module, name, &index))
+        return 0;
+    for (const ExactScope *parent = scope; parent; parent = parent->parent)
+        if (parent->function == callee) return 0;
+    if (callee->count > TYPE_SOLVER_ARGUMENTS) return 0;
+    Type args[TYPE_SOLVER_ARGUMENTS];
+    int count = 0;
+    for (Node *arg = n->b; arg; arg = arg->next) {
+        if (count == callee->count || arg->name || arg->mode || arg->a->kind == SPREAD) return 0;
+        Type type = arg->a->kind == CONDITIONAL || arg->a->kind == CALL
+            ? type_atom_singleton(exact_alternatives(p, scope, arg->a, budget))
+            : exact_leaf(scope, arg->a, budget);
+        if (!type) return 0;
+        args[count++] = type;
+    }
+    if (count != callee->count) return 0;
+    Node *result = exact_body(p, callee, function_body(p, callee), args);
+    if (!result) return 0;
+    ExactScope child = {callee, args, scope};
+    return exact_alternatives(p, &child, result, budget);
 }
 
 Type principal_default_result(Program *p, Function *f, Node *body, const Type *args) {
-    if (p->legacy_inference || p->contexts || p->library || p->cpu_regions ||
-        f->module != p->root || f->receiver || f->implicit || f->test || f->scheme ||
-        f->result || f->outcomes || f->contracts || f->targets || f->heap || f->stack ||
-        f->recursion || f->count > TYPE_SOLVER_ARGUMENTS || !body || !body->a ||
-        body->a->kind != RETURN || body->a->next || !body->a->a)
-        return UNKNOWN;
-    for (int j = 0; j < f->count; ++j) {
-        Param *param = &f->params[j];
-        if (!algebraic_scalar(args[j]) || param->type || param->value || param->copy ||
-            param->reference || param->rest || param->atomic) return UNKNOWN;
-    }
-    unsigned budget = 24;
-    TypeAtomSet alternatives = scalar_alternatives(f, body->a->a, args, &budget);
-    return type_atom_singleton(alternatives);
+    if (p->legacy_inference || p->contexts || p->library || p->cpu_regions) return UNKNOWN;
+    Node *result = exact_body(p, f, body, args);
+    if (!result) return UNKNOWN;
+    unsigned budget = 32;
+    ExactScope scope = {f, args, NULL};
+    return type_atom_singleton(exact_alternatives(p, &scope, result, &budget));
 }
 
 void principal_type(Program *p, const char *name) {

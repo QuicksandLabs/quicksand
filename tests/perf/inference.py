@@ -17,6 +17,9 @@ def workloads(scale):
         "record projections": "get(row) { return row.id }\n" +
         "\n".join(f"class Item{n} {{ int id; bool valid }}\nprint(get(Item{n}({n}, true)))"
                   for n in range(min(48 * scale, 60))),
+        "chains of named calls": "id(x) { return x }\n" +
+        "\n".join(f"relay{n}(x) {{ return id(id(x)) }}\nprint(relay{n}({n}))"
+                  for n in range(180 * scale)),
         "many distinct functions": "\n".join(f"choose{n}(flag, a, b) {{ return a if flag else b }}\n"
                                                f"print(choose{n}(true, {n}, {n + 1}))"
                                                for n in range(180 * scale)),
