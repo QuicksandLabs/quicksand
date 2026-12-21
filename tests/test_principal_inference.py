@@ -93,6 +93,52 @@ print(pick(Item(7), 8, 9))
         unused = self.command("check", "--check-principal", "identity", status=1)
         self.assertIn(b"--check-principal requires a concrete use", unused.stderr)
 
+    def test_supported_scalar_results_use_algebraic_inference_by_default(self):
+        self.source("""
+identity(x) { return x }
+pick(flag, a, b) { return a if flag else b }
+flag = int.parse(read_line(stdin)) == 0
+print(identity(7), identity(true), pick(flag, 8, 9))
+""")
+        report = self.command("lower", "--inference").stdout
+        self.assertIn(b"identity: algebraic result int\n", report)
+        self.assertIn(b"identity: algebraic result bool\n", report)
+        self.assertIn(b"pick: algebraic result int\n", report)
+        self.assertNotIn(b"algebraic result", self.command("lower", "--inference", "--legacy-inference").stdout)
+        self.command("build", "--legacy-inference")
+        reference = (self.work / "main").read_bytes()
+        for flags in (("--no-cache", "-j1"), ("-j4",), ("-j4",)):
+            self.command("build", *flags)
+            self.assertEqual(reference, (self.work / "main").read_bytes())
+        self.assertEqual(self.command("run", stdin=b"1\n").stdout, b"7 true 9\n")
+
+    def test_other_programs_keep_existing_inference_and_diagnostics(self):
+        source = """
+pick(flag, a, b) { return a if flag else b }
+print(pick(read_line(stdin).len() == 0, 7, 8.5))
+"""
+        self.source(source)
+        self.assertIn(b"pick: existing result", self.command("lower", "--inference").stdout)
+        before = self.command("run", "--legacy-inference", stdin=b"text\n")
+        after = self.command("run", stdin=b"text\n")
+        self.assertEqual((before.stdout, before.stderr), (after.stdout, after.stderr))
+        self.source("pick(flag, a, b) { return a if flag else b }\nprint(pick(9, 1, 2))")
+        old = self.command("check", "--legacy-inference", status=1)
+        new = self.command("check", status=1)
+        self.assertEqual(old.stderr, new.stderr)
+
+    def test_scalar_widths_and_conditions_match_previous_inference(self):
+        kinds = ["int8", "uint8", "int16", "uint16", "int", "uint32", "int64", "uint64", "float", "double"]
+        declarations = "pick(flag, a, b) { return a if flag else b }\n"
+        declarations += "flag = int.parse(read_line(stdin)) == 0\n"
+        for kind in kinds:
+            declarations += f"print(pick(flag, ({kind}) 12, ({kind}) 3))\n"
+        self.source(declarations + "print(pick(flag, false, true))\n")
+        for stdin in (b"0\n", b"1\n"):
+            actual = self.command("run", stdin=stdin)
+            expected = self.command("run", "--legacy-inference", stdin=stdin)
+            self.assertEqual((actual.stdout, actual.stderr), (expected.stdout, expected.stderr))
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("increment(x) { return x + 1 }", "increment", 1)
         self.assertIn(b"this expression in principal inference", failure.stderr)

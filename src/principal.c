@@ -158,8 +158,8 @@ static TypeTermId concrete_shape(TypeSolver *s, Type type, Module *scope, Token 
     return type_record(s, fields, count, site);
 }
 
-void principal_check_call(Program *p, Function *f, const Type *args) {
-    Inference s = {.solver = type_solver(), .program = p};
+static Type call_shape(Program *p, Function *f, const Type *args, TypeSolver *solver) {
+    Inference s = {.solver = solver, .program = p};
     const TypeTerm *scheme = type_term(s.solver, infer_function(&s, f, NULL, 0));
     for (unsigned j = 0; j < scheme->count; ++j) {
         Token *site = f->params[j].name;
@@ -167,6 +167,50 @@ void principal_check_call(Program *p, Function *f, const Type *args) {
         type_require_subtype(s.solver, actual, scheme->args[j], site);
     }
     type_solve(s.solver);
+    return type_single_atom(s.solver, scheme->result);
+}
+
+void principal_check_call(Program *p, Function *f, const Type *args) {
+    (void)call_shape(p, f, args, type_solver());
+}
+
+static bool algebraic_scalar(Type type) {
+    return type == BOOL || (type >= I8 && type <= F64);
+}
+
+static Type scalar_leaf(Function *f, Node *n, const Type *args) {
+    if (n->kind == LITERAL && (is(n->token, "true") || is(n->token, "false"))) return BOOL;
+    if (n->kind == IDENT)
+        for (int j = 0; j < f->count; ++j)
+            if (is(n->token, f->params[j].name->text)) return args[j];
+    return UNKNOWN;
+}
+
+static TypeAtomSet scalar_alternatives(Function *f, Node *n, const Type *args, unsigned *budget) {
+    if (!*budget) return 0;
+    --*budget;
+    if (n->kind != CONDITIONAL) return type_atom_set(scalar_leaf(f, n, args));
+    if (scalar_leaf(f, n->b, args) != BOOL) return 0;
+    TypeAtomSet yes = scalar_alternatives(f, n->a, args, budget);
+    TypeAtomSet no = scalar_alternatives(f, n->c, args, budget);
+    return yes && no ? yes | no : 0;
+}
+
+Type principal_default_result(Program *p, Function *f, Node *body, const Type *args) {
+    if (p->legacy_inference || p->contexts || p->library || p->cpu_regions ||
+        f->module != p->root || f->receiver || f->implicit || f->test || f->scheme ||
+        f->result || f->outcomes || f->contracts || f->targets || f->heap || f->stack ||
+        f->recursion || f->count > TYPE_SOLVER_ARGUMENTS || !body || !body->a ||
+        body->a->kind != RETURN || body->a->next || !body->a->a)
+        return UNKNOWN;
+    for (int j = 0; j < f->count; ++j) {
+        Param *param = &f->params[j];
+        if (!algebraic_scalar(args[j]) || param->type || param->value || param->copy ||
+            param->reference || param->rest || param->atomic) return UNKNOWN;
+    }
+    unsigned budget = 24;
+    TypeAtomSet alternatives = scalar_alternatives(f, body->a->a, args, &budget);
+    return type_atom_singleton(alternatives);
 }
 
 void principal_type(Program *p, const char *name) {

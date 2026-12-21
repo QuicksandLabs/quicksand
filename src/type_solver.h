@@ -6,6 +6,7 @@
 enum { TYPE_SOLVER_ARGUMENTS = 8 };
 
 typedef unsigned TypeTermId;
+typedef uint32_t TypeAtomSet;
 typedef enum { VARIABLE_SHAPE, ATOM_SHAPE, FUNCTION_SHAPE, FIELD_SHAPE, RECORD_SHAPE } TypeTermKind;
 
 typedef struct {
@@ -23,6 +24,7 @@ typedef struct {
 typedef struct TypeSolver TypeSolver;
 
 TypeSolver *type_solver(void);
+TypeSolver *type_solver_reserved(unsigned terms, unsigned edges);
 TypeTermId type_variable(TypeSolver *s, Token *site);
 TypeTermId type_boolean(void);
 TypeTermId type_atom(TypeSolver *s, Type atom, Token *site);
@@ -31,6 +33,9 @@ TypeTermId type_field(TypeSolver *s, Token *name, TypeTermId result);
 TypeTermId type_record(TypeSolver *s, const TypeTermId *fields, unsigned count, Token *site);
 void type_require_subtype(TypeSolver *s, TypeTermId lower, TypeTermId upper, Token *site);
 void type_solve(TypeSolver *s);
+Type type_single_atom(const TypeSolver *s, TypeTermId id);
+TypeAtomSet type_atom_set(Type atom);
+Type type_atom_singleton(TypeAtomSet atoms);
 const TypeTerm *type_term(const TypeSolver *s, TypeTermId id);
 unsigned type_edge_count(const TypeSolver *s);
 TypeEdge type_edge(const TypeSolver *s, unsigned index);

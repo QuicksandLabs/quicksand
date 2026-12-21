@@ -24,7 +24,8 @@ struct TypeSolver {
 static TypeTermId shape(TypeSolver *s, TypeTermKind kind, Token *site) {
     if (s->node_count == SOLVER_TYPES) error(site, "type solver term limit reached");
     if (s->node_count == s->node_capacity) {
-        unsigned capacity = s->node_capacity ? s->node_capacity * 2 : 8;
+        unsigned capacity = s->node_capacity * 2;
+        if (capacity > SOLVER_TYPES) capacity = SOLVER_TYPES;
         TypeSlot *slots = allocate(sizeof(*slots) * capacity);
         if (s->node_count) memcpy(slots, s->nodes, sizeof(*slots) * s->node_count);
         s->nodes = slots;
@@ -44,8 +45,10 @@ void type_require_subtype(TypeSolver *s, TypeTermId lower, TypeTermId upper, Tok
     if (s->edge_count == SOLVER_EDGES) error(site, "type solver constraint limit reached");
     if (s->edge_count == s->edge_capacity) {
         unsigned capacity = s->edge_capacity * 2;
-        s->edges = resize_array(s->edges, sizeof(*s->edges) * s->edge_count,
-                                sizeof(*s->edges) * s->edge_capacity, sizeof(*s->edges) * capacity);
+        if (capacity > SOLVER_EDGES) capacity = SOLVER_EDGES;
+        Bound *edges = allocate(sizeof(*edges) * capacity);
+        memcpy(edges, s->edges, sizeof(*edges) * s->edge_count);
+        s->edges = edges;
         s->edge_capacity = capacity;
     }
     a->seen[upper / 64] |= mask;
@@ -91,13 +94,22 @@ void type_solve(TypeSolver *s) {
     }
 }
 
-TypeSolver *type_solver(void) {
-    TypeSolver *s = allocate(sizeof(*s));
+TypeSolver *type_solver_reserved(unsigned terms, unsigned edges) {
+    if (terms < 8) terms = 8;
+    if (edges < 8) edges = 8;
+    if (terms > SOLVER_TYPES || edges > SOLVER_EDGES) fatal("invalid type solver reservation");
+    TypeSolver *s = allocate(sizeof(*s) + terms * sizeof(TypeSlot) + edges * sizeof(Bound));
+    s->node_capacity = terms;
+    s->edge_capacity = edges;
+    s->nodes = (TypeSlot *)(s + 1);
+    s->edges = (Bound *)(s->nodes + terms);
     s->edge_count = 1;
-    s->edge_capacity = 8;
-    s->edges = allocate(s->edge_capacity * sizeof(*s->edges));
     type_atom(s, BOOL, NULL);
     return s;
+}
+
+TypeSolver *type_solver(void) {
+    return type_solver_reserved(8, 8);
 }
 
 TypeTermId type_variable(TypeSolver *s, Token *site) {
@@ -141,6 +153,30 @@ TypeTermId type_record(TypeSolver *s, const TypeTermId *fields, unsigned count, 
     term->count = count;
     for (unsigned j = 0; j < count; ++j) term->args[j] = fields[j];
     return id;
+}
+
+TypeAtomSet type_atom_set(Type atom) {
+    _Static_assert(F64 - BOOL < 32, "primitive type set fits its representation");
+    return atom >= BOOL && atom <= F64 ? (TypeAtomSet)1 << (atom - BOOL) : 0;
+}
+
+Type type_atom_singleton(TypeAtomSet atoms) {
+    if (!atoms || (atoms & (atoms - 1))) return UNKNOWN;
+    return (Type)__builtin_ctz(atoms) + BOOL;
+}
+
+Type type_single_atom(const TypeSolver *s, TypeTermId id) {
+    const TypeSlot *slot = &s->nodes[id];
+    if (slot->term.kind == ATOM_SHAPE) return slot->term.atom;
+    if (slot->term.kind != VARIABLE_SHAPE) return UNKNOWN;
+    Type result = UNKNOWN;
+    for (unsigned edge = slot->incoming; edge; edge = s->edges[edge].next_in) {
+        const TypeTerm *lower = type_term(s, s->edges[edge].lower);
+        if (lower->kind == VARIABLE_SHAPE) continue;
+        if (lower->kind != ATOM_SHAPE || (result && result != lower->atom)) return UNKNOWN;
+        result = lower->atom;
+    }
+    return result;
 }
 
 const TypeTerm *type_term(const TypeSolver *s, TypeTermId id) {

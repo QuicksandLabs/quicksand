@@ -77,6 +77,9 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->pointers = NULL;
     Function *f = instance->function;
     Type declared = declared_result(instance);
+    Node *body = function_body(program, f);
+    instance->algebraic_result = declared ? UNKNOWN :
+        principal_default_result(program, f, body, instance->args);
     if (declared) instance->result = declared;
     instance->first = instance->last = NULL;
     instance->resources = NULL;
@@ -153,7 +156,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     check_preconditions(&state, f, NULL);
     if (is_constructor(f)) begin_constructor(&state, f);
     else if (outputs) bind_results(&state, outputs);
-    bool complete = statement(&state, function_body(program, f));
+    bool complete = statement(&state, body);
     if (!complete && updates_receiver(f)) finish_receiver(&state, f->name);
     else if (!complete && outputs) finish_results(&state, f->name, (Ref){0});
     else if (!complete) {
@@ -161,7 +164,8 @@ static void lower_body(Program *program, Instance *instance, int depth) {
         check_postconditions(&state, reference(0, VOID));
         emit(&state, f->name, FINISH, 0, 0, 0, VOID);
     }
-    if (!declared) instance->result = state.inferred ? state.inferred :
+    if (instance->algebraic_result) instance->result = instance->algebraic_result;
+    else if (!declared) instance->result = state.inferred ? state.inferred :
         state.bare_return || !complete ? VOID : NEVER;
     else if (pointer_type(declared)) instance->result |= state.inferred & INDEX_POINTER;
     if (f->member && instance->result == VOID && !updates_receiver(f))

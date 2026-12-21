@@ -184,7 +184,7 @@ static int compile(Program *program, int argc, char **argv) {
     const char *topic = NULL;
     bool layout = equal(command, "layout");
     bool lower = lean || prove || hint || layout || equal(command, "lower") || equal(command, "bounds") || equal(command, "stack");
-    bool forms = false;
+    bool forms = false, inference_report = false;
     bool check = equal(command, "check") || equal(command, "lint");
     program->querying = equal(command, "query");
     program->proof_report = prove || program->querying;
@@ -233,6 +233,10 @@ static int compile(Program *program, int argc, char **argv) {
         } else if ((equal(command, "test") || covering) && equal(arg, "--examples")) {
             if (program->examples) fatal("duplicate --examples");
             program->examples = true;
+        } else if (equal(arg, "--legacy-inference")) {
+            program->legacy_inference = true;
+        } else if (equal(command, "lower") && equal(arg, "--inference")) {
+            inference_report = true;
         } else if ((build || check || equal(command, "run")) && equal(arg, "--check-principal")) {
             if (principal_check || ++i == argc || !*argv[i] || argv[i][0] == '-')
                 fatal("expected one function name after --check-principal");
@@ -346,7 +350,8 @@ static int compile(Program *program, int argc, char **argv) {
         else path = arg;
     }
     if (principal && forms) fatal("--principal cannot be combined with --forms");
-    if (principal || principal_check) program->no_cache = true;
+    if (inference_report && (forms || principal)) fatal("--inference needs its own report");
+    if (principal || principal_check || program->legacy_inference || inference_report) program->no_cache = true;
     if (notebook && (!path || !notebook_path(path))) fatal("expected a .q.md notebook");
     if (interleave && patch) fatal("--interleave and --patch require separate checks");
     if (program->trial_options && program->trial_options->replay && program->no_cache)
@@ -499,7 +504,15 @@ static int compile(Program *program, int argc, char **argv) {
     if (lean) return lean_export(program, proof_mode, selector);
     if (prove) return show_proofs(program, proof_mode, selector);
     if (lower) {
-        if (hint) hints(program, topic);
+        if (inference_report) {
+            for (Instance *i = program->instances; i; i = i->next) {
+                if (!i->retained || i->function->implicit || i->function->name->source != &program->root->source)
+                    continue;
+                printf("%s: %s result %s\n", i->function->name->text,
+                       i->algebraic_result ? "algebraic" : "existing",
+                       type_string(i->result));
+            }
+        } else if (hint) hints(program, topic);
         else if (layout) layout_report(program);
         else if (equal(command, "bounds")) bounds(program);
         else if (equal(command, "stack")) stack_report(program);

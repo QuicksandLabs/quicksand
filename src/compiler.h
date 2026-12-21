@@ -559,7 +559,7 @@ struct Instance {
     const uint32_t *sizes;
     const Type *callable_types;
     uint8_t *text_access;
-    Type result, receiver_result;
+    Type result, receiver_result, algebraic_result;
     unsigned outcomes, reason_mask;
     unsigned direct_effects, effects;
     Context *context;
@@ -657,6 +657,7 @@ typedef struct {
     struct TrialSuite *trials;
     Instance *instances, *main, *lemmas;
     Function *principal_function;
+    bool legacy_inference;
     struct InstanceChunk *instance_chunk;
     Dispatch *dispatches, *cpu_dispatches;
     struct CodeSections *sections;
