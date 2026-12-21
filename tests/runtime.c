@@ -15,6 +15,7 @@ int rt_pop(State *, Value *, Value *, Value *, unsigned);
 int rt_input(State *, Value *, Value *, Value *, unsigned);
 int rt_input_int(State *, Value *, Value *, Value *, unsigned);
 void rt_catch(State *, Value *);
+int rt_fail(State *, Value *, Value *, Value *, unsigned);
 int rt_reverse(State *, Value *, Value *, Value *, unsigned);
 void rt_move(State *, Value *, Value *);
 int rt_reserve_default(State *, size_t, Frame *);
@@ -238,7 +239,7 @@ static void refusal(State *s) {
     s->limit = live + block_bytes(2) - 1;
     assert(allocate_value(s, &original, 1, false) == ERROR);
     assert(s->heap == live && s->tag == ERROR);
-    assert(!compare_value(STR, s->reason, literal("OutOfMemory")));
+    assert(s->problem == E_MEMORY && !s->reason.bits);
     assert(original.owner == snapshot.owner);
     assert(original.bits == snapshot.bits);
     rt_catch(s, NULL);
@@ -523,6 +524,28 @@ static void protected_source(State *s) {
     release(other);
     assert(!s->heap && !s->authority && !frame.duties);
     s->frame = NULL;
+}
+
+static void diagnostic_payload(State *s) {
+    Value text = {0};
+    assert(failure(s, E_INTEGER) == ERROR);
+    assert(s->problem == E_INTEGER && !s->reason.bits && !s->reason.owner && !s->reason.length);
+    rt_catch(s, &text);
+    assert(text.length == 14 && !memcmp(data(text), "InvalidInteger", 14));
+    release(text);
+    text = (Value){0};
+    assert(!allocate_value(s, &text, 4, STR));
+    memcpy(data(text), "oops", 4);
+    text.length = 4;
+    assert(rt_fail(s, NULL, &text, NULL, E_CUSTOM) == ERROR);
+    release(text);
+    assert(s->reason.owner);
+    assert(failure(s, E_READ) == ERROR);
+    assert(s->problem == E_READ && !s->reason.bits && !s->reason.owner && !s->heap);
+    text = (Value){0};
+    rt_catch(s, &text);
+    assert(text.length == 10 && !memcmp(data(text), "ReadFailed", 10));
+    release(text);
 }
 
 static void restricted_input(State *s) {
@@ -1761,6 +1784,7 @@ int main(void) {
     protected_source(&s);
     restricted_input(&s);
     integer_input(&s);
+    diagnostic_payload(&s);
     page_churn(&s);
     direct_growth(&s);
     stack_packs(&s);

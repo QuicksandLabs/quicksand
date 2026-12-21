@@ -456,18 +456,21 @@ static bool trial_execute(Trial *trial, Entry entry, Launch layout, Machine *mac
                     TRIAL_DIVERGED);
         ++result->divergence;
     }
+    Value reason = {0}, secondary_reason = {0};
     if (result->status) {
+        reason = reason_view(state.problem, &state.reason);
         result->problem = state.problem;
         result->line = state.line;
-        result->reason = state.reason.length > TRIAL_MESSAGE ? TRIAL_MESSAGE : (unsigned)state.reason.length;
-        if (state.reason.length > TRIAL_MESSAGE) result->flags |= TRIAL_TRUNCATED;
+        result->reason = reason.length > TRIAL_MESSAGE ? TRIAL_MESSAGE : (unsigned)reason.length;
+        if (reason.length > TRIAL_MESSAGE) result->flags |= TRIAL_TRUNCATED;
         if (state.secondary.tag) {
             Diagnostic other = state.secondary;
+            secondary_reason = reason_view(other.problem, &other.reason);
             result->secondary = other.tag;
             result->secondary_problem = other.problem;
             result->secondary_line = other.line;
-            result->secondary_length = other.reason.length > TRIAL_MESSAGE ? TRIAL_MESSAGE : (unsigned)other.reason.length;
-            if (other.reason.length > TRIAL_MESSAGE) result->flags |= TRIAL_TRUNCATED;
+            result->secondary_length = secondary_reason.length > TRIAL_MESSAGE ? TRIAL_MESSAGE : (unsigned)secondary_reason.length;
+            if (secondary_reason.length > TRIAL_MESSAGE) result->flags |= TRIAL_TRUNCATED;
             if (other.more) result->flags |= TRIAL_MORE;
         }
     } else result->notes = 0;
@@ -479,8 +482,8 @@ static bool trial_execute(Trial *trial, Entry entry, Launch layout, Machine *mac
                 trial_write(h.output, trial->events, h.events * sizeof(uint64_t)) &&
                 trial_write(h.output, trial->observations, result->observations * sizeof(uint64_t)) &&
                 trial_write(h.output, trial->notes, result->notes) &&
-                trial_write(h.output, data(state.reason), result->reason) &&
-                trial_write(h.output, data(state.secondary.reason), result->secondary_length);
+                trial_write(h.output, data(reason), result->reason) &&
+                trial_write(h.output, data(secondary_reason), result->secondary_length);
     if (!launch_release(&state) || !sent) return false;
     return !h.probes || !rt_cover_record(targets + h.offset, h.probes, h.output, h.layout);
 }

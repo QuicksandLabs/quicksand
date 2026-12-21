@@ -38,9 +38,9 @@ void replace(Value *slot, Value v) {
 }
 
 int failure(State *s, Reason problem) {
+    if (custom_reason(s->problem)) replace(&s->reason, (Value){0});
     s->problem = problem;
     s->tag = families(1u << problem);
-    replace(&s->reason, literal(reason_name(problem)));
     return (int)s->tag;
 }
 
@@ -273,8 +273,8 @@ int rt_fail(State *s, Value *unused, Value *reason, Value *other, unsigned probl
 }
 
 void rt_catch(State *s, Value *dst) {
-    if (dst) replace(dst, s->reason);
-    else release(s->reason);
+    if (dst) replace(dst, reason_view(s->problem, &s->reason));
+    else if (custom_reason(s->problem)) release(s->reason);
     s->reason = (Value){0};
     release(s->secondary.reason);
     s->secondary = (Diagnostic){0};
@@ -350,7 +350,8 @@ bool write_all(int fd, Value text) {
     return !text.length || rt_output_zf(fd, data(text), (size_t)text.length) > 0;
 }
 
-static void report(unsigned status, unsigned line, Value reason) {
+static void report(unsigned status, unsigned line, unsigned problem, const Value *payload) {
+    Value reason = reason_view(problem, payload);
     char digits[32];
     size_t n = decimal(digits, line, false);
     write_all(2, literal(status == PANIC ? "panic" : status == ERROR ? "err" : "none"));
@@ -372,10 +373,10 @@ static int launch(Entry entry, const char *test, unsigned return_code, Launch la
     launch_join(&state);
     int code = return_code ? (int)(result.bits & 255) : 0;
     if (status) {
-        report(status, state.line, state.reason);
+        report(status, state.line, state.problem, &state.reason);
         if (state.secondary.tag) {
             write_all(2, literal("secondary "));
-            report(state.secondary.tag, state.secondary.line, state.secondary.reason);
+            report(state.secondary.tag, state.secondary.line, state.secondary.problem, &state.secondary.reason);
             if (state.secondary.more) write_all(2, literal("additional cleanup failures\n"));
         }
         code = 1;
