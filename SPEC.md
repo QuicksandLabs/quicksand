@@ -2792,6 +2792,14 @@ open_port(p)
 - **Every source is labelled.** Every byte the program reads arrives through a method of a capability, and that method returns a tainted value, so there is no input without a label. A C function's results are `from(c)` unless its `extern` declaration says otherwise.
 - **Parsers are pure.** A Quicksand parser has no effects except `alloc`. A parser for a hostile format that must stay in C runs behind the [isolated boundary](#authority-across-native-boundaries) with bounded input and output and no resource callbacks. The wrapper retains its `ffi` effect. Validate the result before use.
 
+#### Reading decimal integers from standard input
+
+`read_int(stdin, max = n)` reads one decimal record and returns an `int`. Use `int8.read_int`, `uint64.read_int` or the corresponding method on another signed or unsigned built-in integer type to select its range. The optional byte limit is a compile-time constant from 0 through 1 MiB and defaults to 1 MiB. The operation uses the system stdin provider and has the input effect; it cannot bypass a custom I/O provider or an active request's authority restrictions. The first implementation is for Linux x86-64.
+
+A record ends with LF or CRLF, or at EOF after at least one byte. The terminator is excluded from the byte limit. A record is an optional ASCII sign followed by one or more ASCII decimal digits with no spaces or separators. Unsigned types reject a minus sign, including `-0`. Out-of-range or malformed records return `err(InvalidInteger)`, and an over-limit record returns `err(TooLong)` even if its prefix is invalid. EOF with no record returns `none`. Interrupted reads are retried; other read failures return `err(ReadFailed)`. After an over-limit record or a read failure partway through a record, a subsequent read skips any remaining bytes of the failed record before starting the next one.
+
+The operation shares the bounded system stdin buffer with `read_line`, but does not allocate a line, consume the program's heap budget for the record, or return `OutOfMemory` for the record. Process startup is outside this guarantee. It is not an implicit replacement for `read_line` followed by parsing, which retains its allocation and error behavior.
+
 ### Sink grammars and parser differentials
 
 A parser differential is two programs reading the same bytes differently: a proxy and a server, a check and the code that acts on it, an encoder and the decoder at the other end. Injection is the same bug seen from the other side, where the program meant data and the receiver read syntax. One rule closes both: for each language the program speaks, there is exactly one definition, and both directions are generated from it.

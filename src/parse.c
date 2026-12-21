@@ -2777,7 +2777,7 @@ static void directive(Parser *p, Token *t) {
                 unsupported(i->alias, "thread member");
             if (standard && is(standard, "db") && !is(i->alias, "memory")) unsupported(i->alias, "db member");
             if (standard && is(standard, "notebook") && !is(i->alias, "show")) unsupported(i->alias, "notebook member");
-            if (standard && is(standard, "stdio") && !one_of(i->alias, "print read_line stdin"))
+            if (standard && is(standard, "stdio") && !one_of(i->alias, "print read_line read_int stdin"))
                 unsupported(i->alias, "stdio member");
             if (standard && is(standard, "stdlib") && !one_of(i->alias, "rand lwmalloc"))
                 unsupported(i->alias, "stdlib member");

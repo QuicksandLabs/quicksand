@@ -35,7 +35,7 @@ static const char *unbounded(Instruction *op) {
     case THREAD_START: case THREAD_JOIN: case GROUP_ENTER: case GROUP_ADD: case GROUP_EXIT:
     case TASK_SPAWN: case TASK_AWAIT: case SCHED_OPEN: case SCHED_CLOSE: case PAR_FOR:
         return "blocking or scheduling operation";
-    case PRINT: case INPUT: case DISPLAY:
+    case PRINT: case INPUT: case INPUT_INT: case DISPLAY:
         return "blocking I/O";
     default:
         return "operation without a finite step bound";

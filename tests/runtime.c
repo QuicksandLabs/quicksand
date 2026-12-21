@@ -13,6 +13,7 @@ int rt_format(State *, Value *, Value *, Value *, unsigned);
 int rt_extend(State *, Value *, Value *, Value *, unsigned);
 int rt_pop(State *, Value *, Value *, Value *, unsigned);
 int rt_input(State *, Value *, Value *, Value *, unsigned);
+int rt_input_int(State *, Value *, Value *, Value *, unsigned);
 void rt_catch(State *, Value *);
 int rt_reverse(State *, Value *, Value *, Value *, unsigned);
 void rt_move(State *, Value *, Value *);
@@ -555,6 +556,43 @@ static void restricted_input(State *s) {
     assert(rt_input(s, &text, NULL, NULL, 1) == ERROR && s->problem == E_READ && text.bits == 53);
     rt_catch(s, NULL);
     assert(!s->heap);
+}
+
+
+static void integer_input(State *s) {
+    unsigned char storage[INPUT_BYTES] = "-128\r\n12345\n+7\nnext\n\n";
+    s->input = storage;
+    s->begin = 0;
+    s->end = strlen((char *)storage);
+    Value result = number(53);
+    Request request = {0};
+    s->request = &request;
+    assert(rt_input_int(s, &result, NULL, NULL, (4u << 8) | I8) == ERROR && s->problem == E_DENIED);
+    assert(result.bits == 53 && !s->begin && !s->heap);
+    rt_catch(s, NULL);
+    request.revoked = true;
+    assert(rt_input_int(s, &result, NULL, NULL, (4u << 8) | I8) == ERROR && s->problem == E_REVOKED);
+    assert(result.bits == 53 && !s->begin && !s->heap);
+    rt_catch(s, NULL);
+    s->request = NULL;
+    assert(rt_input_int(s, &result, NULL, NULL, (4u << 8) | I8) == OK);
+    assert(result.bits == (uint64_t)-128 && !s->heap);
+    assert(rt_input_int(s, &result, NULL, NULL, (4u << 8) | I8) == ERROR && s->problem == E_LONG);
+    assert(result.bits == (uint64_t)-128 && !s->heap);
+    rt_catch(s, NULL);
+    assert(rt_input_int(s, &result, NULL, NULL, (2u << 8) | U8) == OK);
+    assert(result.bits == 7 && !s->heap);
+    assert(rt_input(s, &result, NULL, NULL, 4) == OK);
+    assert(result.length == 4 && !memcmp(data(result), "next", 4));
+    release(result);
+    result = number(53);
+    assert(rt_input_int(s, &result, NULL, NULL, I32) == ERROR && s->problem == E_INTEGER);
+    assert(result.bits == 53 && !s->heap);
+    rt_catch(s, NULL);
+    s->input = NULL;
+    assert(rt_input_int(s, &result, NULL, NULL, I32) == ERROR && s->problem == E_READ);
+    assert(result.bits == 53 && !s->heap);
+    rt_catch(s, NULL);
 }
 
 static void size_classes(State *s) {
@@ -1722,6 +1760,7 @@ int main(void) {
     database_regions(&s);
     protected_source(&s);
     restricted_input(&s);
+    integer_input(&s);
     page_churn(&s);
     direct_growth(&s);
     stack_packs(&s);

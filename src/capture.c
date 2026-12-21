@@ -134,7 +134,7 @@ static bool observe(Capture *g, Instruction *op, int depth) {
     case PRINT: case DISPLAY: case NEW_LIST: case GET: case PREFETCH: case LENGTH: case REVERSE:
     case SORT: case POP: case IF_REASON: case FIND: case CLONE: case CATCH: case JUMP:
     case IF_FALSE: case IF_TRUE: case IF_TAG: case IF_COMPARE: case INTRINSIC: case POWER_MOD:
-    case PROPAGATE: case LABEL: case COUNT: case EXTEND: case INPUT: case REMOVE:
+    case PROPAGATE: case LABEL: case COUNT: case EXTEND: case INPUT: case INPUT_INT: case REMOVE:
     case REDUCE: case SUBSTRING: case PARSE_INT: case RANDOM_VALUE: case ENTER_SCOPE: case EXIT_SCOPE:
     case CHARGE_WORK: case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT: case CHECK_SCOPE:
     case CPU_VALUE: case CPU_HERE: case IF_CPU: case VECTOR_BUILD: case VECTOR_SPLAT: case VECTOR_MATH:

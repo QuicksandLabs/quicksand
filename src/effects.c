@@ -37,7 +37,7 @@ unsigned direct_effect(Instruction *op) {
     if (op->op == THREAD_START || op->op == PAR_FOR || (op->op == SCHED_OPEN && op->imm))
         effect |= 1u << EFFECT_THREAD;
     if (op->op == PRINT || op->op == DISPLAY) effect |= 1u << EFFECT_WRITE;
-    if (op->op == INPUT) effect |= 1u << EFFECT_READ;
+    if (op->op == INPUT || op->op == INPUT_INT) effect |= 1u << EFFECT_READ;
     if (op->op == DB_READ || op->op == DB_OPEN) effect |= 1u << EFFECT_DB_READ;
     if (op->op == DB_PROTECT) effect |= 1u << EFFECT_DB_VALIDATE;
     if (op->op == DB_WRITE || op->op == DB_COMMIT) effect |= 1u << EFFECT_DB_WRITE;

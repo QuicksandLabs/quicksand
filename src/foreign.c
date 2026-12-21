@@ -17,7 +17,7 @@ static bool uses_reals(Instance *i) {
     for (Instruction *op = i->first; op; op = op->next) {
         if (op->inactive) continue;
         switch (op->op) {
-        case PRINT: case DISPLAY: case INPUT:
+        case PRINT: case DISPLAY: case INPUT: case INPUT_INT:
             unsupported(op->token, "I/O in a C export");
         case RANDOM_VALUE:
             unsupported(op->token, "the system random provider in a C export");

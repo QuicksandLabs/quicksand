@@ -662,12 +662,15 @@ static Ref floor_division(Check *s, Token *name, Node *arg) {
     return math_op(s, name, FLOOR_DIV, values[0], values[1]);
 }
 
-static Ref input_call(Check *s, Node *n) {
+static Ref input_call(Check *s, Node *n, Type integer_type) {
+    Token *site = n->kind == METHOD ? n->name : n->a->token;
+    if (integer_type && pure_clause(s)) error(site, "contract requires a pure expression");
+    if (integer_type && s->program->arch != ARCH_AMD64) unsupported(site, "read_int on this target");
     Binding *b = context_binding(s, IO_SLOT);
     Node *stream = n->b;
     if (!stream || stream->name || stream->a->kind != IDENT || !is(stream->a->token, "stdin") ||
         lookup(s, stream->a->token, false))
-        error(n->token, "read_line requires stdin and an optional max byte count");
+        error(site, "%s requires stdin and an optional max byte count", site->text);
     for (Import *i = s->module->imports; i; i = i->next)
         if (!i->qualified && i->standard && is(i->standard, "stdio") && is(i->alias, "stdin"))
             use_import(s, i);
@@ -681,8 +684,19 @@ static Ref input_call(Check *s, Node *n) {
         if (!cap.known || cap.bits > INT32_MAX) error(limit->token, "max must be a nonnegative constant");
         max = cap.bits;
     }
+    if (integer_type) {
+        if (b && b->source) unsupported(site, "read_int with a custom io provider");
+        if (max > 1u << 20) error(site, "read_int max exceeds 1048576 bytes");
+        int dst = slots(s, site, 1);
+        if (s->context) charge_work(s, site);
+        Instruction *op = emit(s, site, INPUT_INT, dst, 0, 0, (max << 8) | integer_type);
+        op->reasons = (1u << E_READ) | (1u << E_LONG) | (1u << E_INTEGER) |
+                      (1u << E_DENIED) | (1u << E_REVOKED);
+        fallible(s, op, NONE | ERROR);
+        return reference(dst, integer_type);
+    }
     if (b && b->source) {
-        Token *name = n->kind == METHOD ? n->name : n->a->token;
+        Token *name = site;
         Function *f = resolve_public(b->source, name);
         if (!f) error(b->slot, "io provider requires read_line");
         if (f == s->instance->function) error(n->token, "io provider calls its own slot");
@@ -1086,7 +1100,8 @@ Ref call(Check *s, Node *n, Type expected) {
     if (is(name, "chaos")) return simulation_fault(s, n);
     if (is(name, "sleep")) return time_call(s, n, name);
     if (is(name, "print")) return print_call(s, n);
-    if (is(name, "read_line")) return input_call(s, n);
+    if (is(name, "read_line")) return input_call(s, n, 0);
+    if (is(name, "read_int")) return input_call(s, n, I32);
     if (is(name, "panic") || is(name, "err")) {
         Ref msg = single_argument(s, n, STR);
         if (s->guards) check_escape(s, name, msg.type, msg.slot);
@@ -1294,6 +1309,7 @@ Ref method(Check *s, Node *n, Type expected) {
         Type type = type_name(n->a->token->text);
         if (!type && is(t, "parse")) type = bound_type(s, n->a->token);
         if (is(t, "parse") && (integer(type) || quantity(type))) return integer_parser(s, n, type);
+        if (!v && integer(type) && is(t, "read_int")) return input_call(s, n, type);
         for (Import *i = s->module->imports; i; i = i->next) {
             if (!i->qualified || !is(n->a->token, i->alias->text)) continue;
             use_import(s, i);
@@ -1314,7 +1330,8 @@ Ref method(Check *s, Node *n, Type expected) {
                 unsupported(t, "notebook member");
             }
             if (!i->module && is(t, "print")) return print_call(s, n);
-            if (!i->module && is(t, "read_line")) return input_call(s, n);
+            if (!i->module && is(t, "read_line")) return input_call(s, n, 0);
+            if (i->standard && is(i->standard, "stdio") && is(t, "read_int")) return input_call(s, n, I32);
             if (i->module) {
                 for (Record *r = i->module->records; r; r = r->next)
                     if (is(t, r->name->text) && !private_name(r->name)) return construct(s, n, r);

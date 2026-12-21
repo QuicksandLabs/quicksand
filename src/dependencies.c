@@ -96,7 +96,7 @@ void solve_graph(Program *p) {
             if (!op->inactive && i->reachable) {
                 if (op->op == THREAD_START || op->op == PAR_FOR || (op->op == SCHED_OPEN && op->imm))
                     p->spawns = true;
-                if (op->op == INPUT) p->reads_input = true;
+                if (op->op == INPUT || op->op == INPUT_INT) p->reads_input = true;
                 if (op->op == ENTER_SCOPE && placed_scope((unsigned)op->imm)) p->placement = true;
                 if (op->reasons & (1u << E_MEMORY)) uses_heap = true;
             }

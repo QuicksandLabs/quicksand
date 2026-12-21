@@ -641,7 +641,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         [POINTER_GET] = rt_project_get, [POINTER_SET] = rt_project_set,
         [FAIL] = rt_fail, [CATCH] = rt_catch,
         [EXTEND] = rt_extend, [INSERT] = rt_insert, [REMOVE] = rt_remove,
-        [INPUT] = rt_input,
+        [INPUT] = rt_input, [INPUT_INT] = rt_input_int,
         [PARSE_INT] = rt_parse_int, [OPEN_VIEW] = rt_open_view, [RANDOM_VALUE] = rt_random, [TIME_SLOT] = rt_time_slot,
         [VIEW_LIST] = rt_view_list, [VIEW_AT] = rt_view_at,
         [ROW_NEW] = rt_rows_new, [ROW_CLEAR] = rt_rows_clear, [ROW_CLONE] = rt_rows_clone,
