@@ -154,7 +154,6 @@ static Ref upcast(Token *site, Ref v, Type type) {
     return reference(v.slot, type);
 }
 
-static Receivers *merge_receivers(Check *s, Receivers **roots, int count);
 static Receivers *pointed_owners(Check *s, Token *t, Ref input, Record *r) {
     int count = 1;
     for (unsigned j = 0; r->callable && j < r->borrow_count; ++j)
@@ -229,6 +228,11 @@ static Ref borrow_object(Check *s, Node *node, Type type, Receivers **keep, int 
     if (rule) add_receiver(s, rule, r, t);
     Receivers *owners = *keep = pointed_owners(s, t, input, r);
     owners->items[0] = v && v->owner ? v->owner->ref : input;
+    Receivers *captured = s->loans ? captured_views(s, node, input) : NULL;
+    if (captured) {
+        Receivers *both[2] = {owners, captured};
+        *keep = merge_receivers(s, both, 2);
+    }
     if (!dst) dst = slots(s, t, 1);
     Instruction *borrow = emit(s, t, BORROW_VIEW, dst, input.slot, 0, input.type);
     borrow->receiver = r;
@@ -236,7 +240,7 @@ static Ref borrow_object(Check *s, Node *node, Type type, Receivers **keep, int 
     return reference(dst, type);
 }
 
-static Receivers *merge_receivers(Check *s, Receivers **roots, int count) {
+Receivers *merge_receivers(Check *s, Receivers **roots, int count) {
     if (count <= 1) return count ? roots[0] : NULL;
     unsigned char *seen = allocate(((size_t)s->instance->slots + 7) / 8);
     Receivers *owners = NULL;

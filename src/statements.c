@@ -98,6 +98,8 @@ static void set_element(Check *s, Node *n, Variable *var, bool stream) {
 
 void store_value(Check *s, Variable *var, Token *name, Node *source, Ref v) {
     if (pointer_type(v.type)) pointer_binding(s, name, var, v);
+    if (source && s->loans && !var->owner && !var->path && !var->collection)
+        track_view(s, var, captured_views(s, source, v));
     if (var->row_layout) {
         v = layout_binding(s, name, source, v, var->row_layout);
         source = NULL;
@@ -511,7 +513,7 @@ static bool return_statement(Check *s, Node *n) {
     if (record(result.type) && record(result.type)->task)
         error(n->token, "a task cannot escape its scheduler");
     if (record(result.type) && record(result.type)->view_capture)
-        error(n->token, "a lambda that captures a function value borrows it, so it cannot be returned");
+        error(n->token, "a lambda that captures a function value or dynamic view borrows it, so it cannot be returned");
     if (named_result(f)) {
         if (n->a && result.type == VOID) error(n->token, "missing return value");
         finish_results(s, n->token, n->a ? result : (Ref){0});

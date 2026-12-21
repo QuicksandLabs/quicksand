@@ -126,6 +126,8 @@ struct Check {
     struct Separation *separate;
     struct LinkGuard *link_guards;
     Loan *loans;
+    Receivers *capture_owners;
+    int capture_slot;
     ReceiverWrite *writes;
     ReceiverRange receivers;
     struct TextChain *chain;
@@ -382,6 +384,8 @@ void set_view(Check *s, Node *n, Variable *v);
 Ref owned_function_view(Check *s, Token *site, Ref v, Type type);
 Ref dynamic_receiver(Check *s, Variable *v);
 Receivers *view_owners(Check *s, Variable *v);
+Receivers *merge_receivers(Check *s, Receivers **roots, int count);
+Receivers *captured_views(Check *s, Node *source, Ref v);
 Variable *named_view_list(Check *s, Node *node);
 Ref read_view(Check *s, Node *node, Variable *list);
 void track_view(Check *s, Variable *v, Receivers *owners);

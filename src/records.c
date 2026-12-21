@@ -73,7 +73,7 @@ static bool same_shape(Record *r, Field *fields, int count) {
 Type tuple_type(Token *t, Field *fields, int count) {
     for (int j = 0; j < count; ++j) {
         Record *item = record(list_leaf(fields[j].type));
-        if (item && item->view_capture) unsupported(t, "storing a lambda that captures a function value");
+        if (item && item->view_capture) unsupported(t, "storing a lambda that captures a function value or dynamic view");
         Token *name = fields[j].name;
         if (!!name != !!fields[0].name) error(t, "tuple elements must all be named or all positional");
         for (int k = 0; name && k < j; ++k)
