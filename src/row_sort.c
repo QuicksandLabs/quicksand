@@ -27,6 +27,32 @@ static Ref before(Check *s, Token *site, Ref a, Ref b) {
     return reference(result, type);
 }
 
+static Ref sort_key(Check *s, Token *site, Node *key, Ref item) {
+    Variable *scope = s->vars;
+    Token *name = allocate(sizeof(Token));
+    *name = *site;
+    name->kind = NAME;
+    name->text = "sort item";
+    name->length = 9;
+    declare(s, name, item, true);
+    Node *read = allocate(sizeof(Node)), *argument = allocate(sizeof(Node)), *call = allocate(sizeof(Node));
+    *read = (Node){.kind = IDENT, .token = name};
+    *argument = (Node){.kind = ARGUMENT, .token = site, .a = read};
+    *call = (Node){.kind = CALL, .token = key->token, .a = key, .b = argument};
+    Ref result = value(s, call, UNKNOWN);
+    leave(s, scope);
+    return result;
+}
+
+static Ref ordered(Check *s, Token *site, Ref a, Ref b) {
+    Node *key = s->sort_key;
+    if (key) {
+        a = sort_key(s, site, key, a);
+        b = sort_key(s, site, key, b);
+    }
+    return s->sort_reverse ? before(s, site, b, a) : before(s, site, a, b);
+}
+
 static void test(Check *s, Token *site, int a, Operator op, int b, Label *target) {
     emit(s, site, IF_COMPARE, 0, a, b, I64 | (op << 8))->target = target;
 }
@@ -72,7 +98,7 @@ int row_order(Check *s, Token *site, Type type, int source) {
     test(s, site, right, GE, end, take_left);
     Ref a = read_position(s, site, list, order, right);
     Ref b = read_position(s, site, list, order, left);
-    Ref less = before(s, site, a, b);
+    Ref less = ordered(s, site, a, b);
     jump(s, site, IF_TRUE, less.slot, take_right);
     int index = slots(s, site, 1);
     bind_label(s, take_left);

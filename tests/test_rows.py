@@ -822,3 +822,43 @@ print(xs, total.sum(), ys[2], ids, wide[0].sum())
 
     def test_vectors_still_have_no_list_equality(self):
         self.reject("xs = [float3(1.0, 2.0, 3.0)]\nprint(float3(1.0, 2.0, 3.0) in xs)", "operator 'in' is not defined for float3")
+
+
+class SortKeys(CompilerCase):
+    def test_key_and_reverse_sort_stably(self):
+        source = """
+dataclass P { str name; int age }
+dataclass Team { str name; list(P) players }
+age_of(P p) { return p.age }
+mut LAYOUT ps = [P("a", 3), P("b", 1), P("c", 2), P("d", 1)]
+print(ps.sorted(key = (p) { return p.age }))
+print(ps.sorted(key = age_of, reverse = true))
+print(ps.sorted(key = (p) { return p.name }, reverse = true))
+ps.sort(key = (p) { return (p.age, p.name) })
+print(ps)
+let base = 10
+mut teams = [Team("t", [P("x", 2), P("y", 9), P("z", 1)])]
+teams[0].players.sort(key = (p) { return base - p.age })
+mut xs = [3, 1, 2, 1]
+xs.sort(reverse = true)
+let pairs = [(2, "x"), (1, "y")]
+print(teams[0].players, xs, [5, 7, 6].sorted(reverse = true), pairs.sorted(reverse = true))
+"""
+        expected = ("[P(name=b, age=1), P(name=d, age=1), P(name=c, age=2), P(name=a, age=3)]\n"
+                    "[P(name=a, age=3), P(name=c, age=2), P(name=b, age=1), P(name=d, age=1)]\n"
+                    "[P(name=d, age=1), P(name=c, age=2), P(name=b, age=1), P(name=a, age=3)]\n"
+                    "[P(name=b, age=1), P(name=d, age=1), P(name=c, age=2), P(name=a, age=3)]\n"
+                    "[P(name=y, age=9), P(name=x, age=2), P(name=z, age=1)] [3, 2, 1, 1] [7, 6, 5] [(2, x), (1, y)]\n")
+        for layout in ("aos", "soa", "aosoa(8)"):
+            with self.subTest(layout=layout):
+                self.output(source.replace("LAYOUT", layout), expected)
+
+    def test_rejections(self):
+        for source, message in [
+            ("xs = [3, 1]\nprint(xs.sorted(key = (x) { return -x }))", "a sort key on a list of numbers or strings"),
+            ("xs = [3, 1]\nprint(xs.sorted(3))", "sorted takes only key and reverse"),
+            ("let xs = [3, 1]\nlet r = xs[0] > 1\nprint(xs.sorted(reverse = r))", "reverse must be true or false at compile time"),
+            ("dataclass P { int x }\nps = [P(1)]\nprint(ps.sorted(reverse = true))", "sorting P requires a total order"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
