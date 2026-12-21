@@ -16,6 +16,7 @@
 #include "incremental.h"
 #include "image.h"
 #include <elf.h>
+#include "scalar_input.h"
 #include <limits.h>
 #include <string.h>
 
@@ -1291,6 +1292,7 @@ static void encode_instance(Program *p, Instance *i) {
     part->cpu = p->library ? 1 : p->cpu;
     part->scalar = p->scalar_image || (p->exports && p->exports[i->ordinal].scalar);
     part->tagged = part->scalar && i->exported && export_outcomes(i->function);
+    part->scalar_input_offset = p->scalar_input_offset;
     if (p->coverage) part->coverage = cover_plan(p->coverage, i);
     part->threaded = p->threaded;
     part->numa = p->numa;
@@ -1471,13 +1473,15 @@ static Encoder emit_program(Program *p) {
     parallel(p, encode_instance);
     Encoder e = {.dispatches = p->dispatches, .cpu = p->library ? 1 : p->cpu, .footprint = &p->footprint,
                  .threaded = p->threaded, .numa = p->numa, .global_bytes = p->global_bytes};
+    if (p->scalar_input_offset)
+        e.global_bytes = p->scalar_input_offset + ((sizeof(ScalarInput) + 7u) & ~(size_t)7u);
     char *profile = p->scalar_image ? format("qs unverified x86-64-v%u", p->cpu) :
                     format("Quicksand 0.1 linux-amd64 development unverified panic=result x86-64-v%u", p->cpu);
     append(&e.data, profile, strlen(profile) + 1);
     list_data(p, 0, e.data.size, "profile", NULL);
     if (!p->library) {
         unsigned char reserved[sizeof(Elf64_Ehdr) + 4 * sizeof(Elf64_Phdr)] = {0};
-        p->footprint.headers = sizeof(reserved) - (p->scalar_image + !p->global_bytes) * sizeof(Elf64_Phdr);
+        p->footprint.headers = sizeof(reserved) - (p->scalar_image + !e.global_bytes) * sizeof(Elf64_Phdr);
         append(&e.code, reserved, p->footprint.headers);
     }
     size_t capacity = 16;
@@ -1626,6 +1630,10 @@ static void buffer_address(Encoder *e, const void *text, size_t length) {
         byte(e, 0xba);
         word(e, (uint32_t)length);
     }
+}
+
+void scalar_read_helper(Encoder *e) {
+    helper(e, rt_scalar_read_integer);
 }
 
 void scalar_failure(Encoder *e, Token *site, Reason reason) {
@@ -1814,7 +1822,7 @@ Buffer executable(Program *p) {
         list_region(p, entry, e.code.size, "_start");
         list_data(p, startup_literals, e.data.size, "startup", NULL);
         p->artifact = (Artifact){.kind = EXECUTABLE, .entry = entry, .data = link_runtime(p, &e, DIRECT_IMAGE),
-                                 .bss = p->global_bytes};
+                                 .bss = e.global_bytes};
         headers(&e, entry, 0);
         finish_sections(p, &e.code);
         return checked_image(p, e.code);

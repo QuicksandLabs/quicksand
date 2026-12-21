@@ -1,14 +1,15 @@
 #include "runtime.h"
 #include "decimal_integer.h"
+#include "scalar_input.h"
 
-static Reason refill(State *s) {
-    if (!s->input) return E_READ;
+static Reason refill_input(unsigned char *data, unsigned *begin, unsigned *end) {
+    if (!data) return E_READ;
     long n;
-    do n = linux_call(0, 0, (long)(uintptr_t)s->input, INPUT_BYTES, 0, 0, 0);
+    do n = linux_call(0, 0, (long)(uintptr_t)data, INPUT_BYTES, 0, 0, 0);
     while (n == -4);
     if (n < 0) return E_READ;
-    s->begin = 0;
-    s->end = (unsigned)n;
+    *begin = 0;
+    *end = (unsigned)n;
     return n ? R_OK : R_ABSENT;
 }
 
@@ -38,7 +39,7 @@ int rt_input(State *s, Value *dst, Value *unused, Value *other, unsigned max) {
     bool carriage = false;
     for (;;) {
         if (input->begin == input->end) {
-            problem = refill(input);
+            problem = refill_input(input->input, &input->begin, &input->end);
             if (problem == E_READ) {
                 input->discard_input |= carriage || line.length != 0;
                 break;
@@ -106,27 +107,28 @@ static void integer_byte(InputInteger *n, Type type, unsigned byte) {
     }
 }
 
-static Reason read_integer(State *input, Type type, unsigned max, uint64_t *bits) {
+static Reason read_integer(unsigned char *data, unsigned *begin, unsigned *end, bool *discard,
+                           Type type, unsigned max, uint64_t *bits) {
     InputInteger n = {.limit = maximum(type)};
     bool carriage = false;
     for (;;) {
-        if (input->begin == input->end) {
-            Reason problem = refill(input);
+        if (*begin == *end) {
+            Reason problem = refill_input(data, begin, end);
             if (problem == E_READ) {
-                input->discard_input |= carriage || n.length != 0;
+                *discard |= carriage || n.length != 0;
                 return problem;
             }
             if (problem == R_ABSENT) {
-                input->discard_input = false;
+                *discard = false;
                 if (carriage && n.length == max) return E_LONG;
                 if (carriage) integer_byte(&n, type, '\r');
                 if (!n.length) return R_ABSENT;
                 break;
             }
         }
-        unsigned byte = input->input[input->begin++];
-        if (input->discard_input) {
-            input->discard_input = byte != '\n';
+        unsigned byte = data[(*begin)++];
+        if (*discard) {
+            *discard = byte != '\n';
             continue;
         }
         if (byte == '\n') break;
@@ -135,7 +137,7 @@ static Reason read_integer(State *input, Type type, unsigned max, uint64_t *bits
             carriage = false;
         }
         if (carriage || (byte != '\r' && n.length == max)) {
-            input->discard_input = true;
+            *discard = true;
             return E_LONG;
         }
         carriage = byte == '\r';
@@ -144,6 +146,13 @@ static Reason read_integer(State *input, Type type, unsigned max, uint64_t *bits
     if (n.invalid || !n.digits) return E_INTEGER;
     *bits = n.negative ? -n.value : n.value;
     return R_OK;
+}
+
+ScalarNumber rt_scalar_read_integer(ScalarInput *input, Type type, unsigned max) {
+    ScalarNumber number = {0};
+    number.reason = read_integer(input->data, &input->begin, &input->end, &input->discard,
+                                 type, max, &number.bits);
+    return number;
 }
 
 int rt_input_int(State *s, Value *dst, Value *unused, Value *other, unsigned info) {
@@ -156,7 +165,8 @@ int rt_input_int(State *s, Value *dst, Value *unused, Value *other, unsigned inf
     stream_lock(&input->input_lock);
 #endif
     uint64_t bits;
-    Reason problem = read_integer(input, info & 255, info >> 8, &bits);
+    Reason problem = read_integer(input->input, &input->begin, &input->end, &input->discard_input,
+                                  info & 255, info >> 8, &bits);
 #ifdef QS_THREADS
     stream_unlock(&input->input_lock);
 #endif

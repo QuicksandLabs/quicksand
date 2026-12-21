@@ -3,6 +3,7 @@
 #include "unit.h"
 #include "native_encoding.h"
 #include "native_pins.h"
+#include "scalar_input.h"
 
 static bool scalar_type(Type type) {
     type = unit_storage(type);
@@ -11,7 +12,15 @@ static bool scalar_type(Type type) {
 
 static unsigned convention(Instance *i, uint8_t *places);
 
-static bool eligible(Instance *i) {
+static bool compact_input(Instruction *op) {
+    const unsigned reasons = (1u << E_READ) | (1u << E_LONG) | (1u << E_INTEGER) |
+                             (1u << E_DENIED) | (1u << E_REVOKED) | ABSENT_MASK;
+    return op->op == INPUT_INT && op->dst && !op->a && !op->b && !op->c &&
+           !op->target && !op->handled && !op->resource && op->reasons == reasons &&
+           integer(op->imm & 255) && (op->imm >> 8) <= (1u << 20);
+}
+
+static bool eligible(Instance *i, bool *input) {
     if (i->profile || i->function->cpu_regions || i->pointers) return false;
     Function *f = i->function;
     bool optional = i->exported && (f->outcomes & NONE);
@@ -26,6 +35,10 @@ static bool eligible(Instance *i) {
     for (Instruction *op = i->first; op; op = op->next) {
         if (op->handled || op->dispatch || op->resource || (op->op == COPY && vector_type(op->imm))) return false;
         switch (op->op) {
+        case INPUT_INT:
+            if (!input || !compact_input(op)) return false;
+            *input = true;
+            break;
         case LABEL: case JUMP: case IF_COMPARE: case IF_TRUE: case IF_FALSE: case CHECK_SCOPE:
             continue;
         case TEXT:
@@ -64,9 +77,17 @@ static bool eligible(Instance *i) {
 }
 
 bool scalar_program(Program *p) {
+    p->scalar_input_offset = 0;
     if (!p->main || p->testing || p->library || p->main->stack_bound > 16384) return false;
+    bool input = false;
     for (Instance *i = p->instances; i; i = i->next)
-        if (i->retained && !eligible(i)) return false;
+        if (i->retained && !eligible(i, &input)) return false;
+    if (input) {
+        if (p->threaded || p->numa || p->has_context || p->has_tasks || p->trials ||
+            p->allocator_mode || p->global_bytes > (128u << 20) - sizeof(ScalarInput) - 24) return false;
+        unsigned offset = (p->global_bytes + 15u) & ~15u;
+        p->scalar_input_offset = offset ? offset : 16;
+    }
     return true;
 }
 
@@ -167,7 +188,7 @@ static unsigned convention(Instance *i, uint8_t *places) {
 
 bool scalar_export(Instance *i) {
     if (i->entry_dispatch || i->external_variant || i->reads_cpu ||
-        i->tail_slots || i->thread_entry || !eligible(i)) return false;
+        i->tail_slots || i->thread_entry || !eligible(i, NULL)) return false;
     Function *f = i->function;
     bool tagged = i->exported && f->outcomes;
     if (f->single_thread || (tagged && (i->caller_count || (f->reason_mask & (1u << E_BAD_VALUE))))) return false;
@@ -353,7 +374,7 @@ static ScalarSlot *plan_calls(Encoder *e, Instance *i, Instruction *first) {
         access_value(slots + op->b);
         access_value(slots + op->c);
         if (op->op == TEXT) slots[op->dst].literal = op;
-        if (op->op == INVOKE || op->op == PRINT) leaf = false;
+        if (op->op == INVOKE || op->op == PRINT || op->op == INPUT_INT) leaf = false;
         if (leaf) real |= real_values(op, slots);
         if (op->op != INVOKE) continue;
         unsigned stack = convention(op->callee, NULL);
@@ -434,6 +455,31 @@ static void failed(Encoder *e, Token *site, Reason reason) {
     branch(e, 0, e->leave);
 }
 
+static void typed_input(Encoder *e, Instruction *op) {
+    if (!e->scalar_input_offset || !compact_input(op)) fatal("invalid scalar input");
+    if (op->pins) preserve_pins(e, op->pins, false);
+    encode(e, 0x48, 0x8d, 0x3d);
+    global_reference(e, e->scalar_input_offset);
+    load_constant(e, SI, op->imm & 255);
+    load_constant(e, DX, op->imm >> 8);
+    scalar_read_helper(e);
+    Label *success = allocate(sizeof(Label));
+    encode(e, 0x85, 0xd2);
+    branch(e, 0x84, success);
+    const Reason reasons[] = {E_INTEGER, E_LONG, R_ABSENT};
+    for (unsigned k = 0; k < sizeof(reasons) / sizeof(*reasons); ++k) {
+        Label *next = allocate(sizeof(Label));
+        encode(e, 0x83, 0xfa, reasons[k]);
+        branch(e, 0x85, next);
+        scalar_failure(e, op->token, reasons[k]);
+        mark(e, next);
+    }
+    scalar_failure(e, op->token, E_READ);
+    mark(e, success);
+    if (op->pins) preserve_pins(e, op->pins, true);
+    store_scalar(e, op->dst, AX);
+}
+
 static void body(Encoder *e, Instruction *first, ScalarSlot *slots, ScalarFrame layout) {
     for (Instruction *op = first; op; op = op->next) {
         if (omitted_check(op)) continue;
@@ -441,6 +487,7 @@ static void body(Encoder *e, Instruction *first, ScalarSlot *slots, ScalarFrame 
         unsigned features = e->features;
         e->encoding = op->encoding;
         switch (op->op) {
+        case INPUT_INT: typed_input(e, op); break;
         case TEXT: case DROP: break;
         case PRINT: {
             Instruction *text = slots[op->a].literal;

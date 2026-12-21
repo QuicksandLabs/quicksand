@@ -46,7 +46,7 @@ struct Encoder {
     struct Table *tables;
     struct RowLiteral *rows;
     Dispatch *dispatches;
-    unsigned cpu, features, alignment;
+    unsigned cpu, features, alignment, scalar_input_offset;
     bool scalar, upper_dirty, auto_text, reporting, threaded, numa, cleanup, tagged;
     uint8_t reads_cpu, profile, frame_base, encoding, vl;
     FrameMode frame_mode;
@@ -69,6 +69,7 @@ unsigned scalar_real(Encoder *e, int slot, bool single);
 void call_instance(Encoder *e, Instance *i);
 void jump_instance(Encoder *e, Instance *i);
 void scalar_failure(Encoder *e, Token *site, Reason reason);
+void scalar_read_helper(Encoder *e);
 void scalar_print(Encoder *e, Instruction *op, Instruction *literal, Label *failure);
 void load_constant(Encoder *e, unsigned reg, uint64_t value);
 

@@ -87,6 +87,32 @@ while true {
         result = self.command("build", "--target=aarch64", status=1)
         self.assertIn(b"read_int", result.stderr)
 
+    def test_compact_paths_have_no_general_startup(self):
+        self.source("print(read_int(stdin), int64.read_int(stdin), uint8.read_int(stdin))")
+        self.assertEqual(self.command("run", stdin=b"7\r\n-9223372036854775808\n255").stdout,
+                         b"7 -9223372036854775808 255\n")
+        listing = self.command("build", "--target=v1", "--asm", "--no-cache").stdout
+        self.assertIn(b"rt_scalar_read_integer:", listing)
+        self.assertNotIn(b"rt_startup:", listing)
+        image = (self.work / "main").read_bytes()
+        self.assertLess(len(image), 3500)
+        self.command("build", "--target=v1")
+        self.assertEqual(image, (self.work / "main").read_bytes())
+        self.source('print(read_int(stdin), read_line(stdin))')
+        listing = self.command("build", "--target=v1", "--asm", "--no-cache").stdout
+        self.assertNotIn(b"rt_scalar_read_integer:", listing)
+        self.assertIn(b"rt_startup:", listing)
+        self.assertEqual(self.command("run", stdin=b"3\nok\n").stdout, b"3 ok\n")
+
+    def test_compact_reports_the_same_reason_kinds(self):
+        self.source("\nprint(read_int(stdin, max=2))")
+        for data, error in [(b"x\n", b"err at line 2: InvalidInteger\n"),
+                            (b"123\n", b"err at line 2: TooLong\n"),
+                            (b"", b"none at line 2\n")]:
+            with self.subTest(data=data):
+                result = self.command("run", stdin=data, status=1)
+                self.assertEqual((result.stdout, result.stderr), (b"", error))
+
     def test_custom_provider_is_not_silently_bypassed(self):
         (self.work / "source.q").write_text('read_line(int max = 5) { return "4" }')
         self.reject("""

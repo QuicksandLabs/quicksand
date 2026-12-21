@@ -669,7 +669,7 @@ typedef struct {
     struct TypeRule *callable_views;
     struct HeapBound *heap_bounds;
     bool has_context, has_views, has_invariants, has_tasks;
-    unsigned global_bytes;
+    unsigned global_bytes, scalar_input_offset;
     int module_count, instance_count, analysis_depth, record_depth;
     bool has_models;
     bool testing, examples, notebook_tests, library, warnings_as_errors, explicit_target;
