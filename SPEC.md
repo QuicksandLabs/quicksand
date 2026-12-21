@@ -527,6 +527,8 @@ Types are inferred across the whole program with a simple algebraic-subtyping al
 - **Mutability is inferred** from use, as in `y = 5; y++`.
 - **Mutable fields** force invariance in the subtyping rules, since a pointer to the field can be written through and so cannot safely be widened.
 
+**Current principal inference coverage.** `qs lower --principal FUNCTION` reports type-shape bounds for one unannotated, single-return function whose expression uses parameters, Boolean literals, conditional expressions, read-only field projections or positional applications. It runs before concrete specialization, so a function need not have a caller. Multiple lower bounds on a variable express a union requirement; multiple upper bounds express an intersection requirement. The report does not change executable lowering or establish the effect, mutation, ownership or lifetime contracts. Full inference for the rest of the language, and its use during compilation, remain open.
+
 **Dataframes and tensors.** `Frame(Row)` projects row fields into typed columns and `Tensor(T, axes)` checks element type and named dimensions. Their operations specialize under the same inference rules as ordinary collections. See [Dataframes](#dataframes) and [Native machine learning](#native-machine-learning).
 
 ### Primitive types and inference

@@ -8,6 +8,7 @@
 #include "artifact.h"
 #include "listing.h"
 #include "proof.h"
+#include "principal.h"
 #include "lean.h"
 #include "notebook.h"
 #include "doc.h"
@@ -52,6 +53,7 @@ static void usage(void) {
          "   qs cache clean\n"
          "   qs hints [cpu|size|mem] [file.q]\n"
          "   qs lower --forms [--target=x86-64-vN|aarch64|riscv64]\n"
+         "   qs lower --principal FUNCTION [SOURCE.q]\n"
          "Quicksand 0.1 development compiler, Linux amd64, aarch64 and riscv64, unverified, panic=result\n"
          "Default target x86-64-v3 (AVX2, BMI1/2, FMA, LZCNT, MOVBE).\n"
          "Supported subset includes typed functions, scalar arithmetic, strings,\n"
@@ -159,7 +161,7 @@ static int compile(Program *program, int argc, char **argv) {
     const char *candidate_path = NULL, *evidence = NULL;
     bool prove = equal(command, "prove");
     bool lean = program->lean_model = equal(command, "lean");
-    const char *proof_mode = NULL, *selector = NULL;
+    const char *proof_mode = NULL, *selector = NULL, *principal = NULL;
     bool fmt = equal(command, "fmt") || tangle;
     bool annotate = equal(command, "explicit");
     ExplicitOptions explicit_options = {0};
@@ -230,6 +232,10 @@ static int compile(Program *program, int argc, char **argv) {
         } else if ((equal(command, "test") || covering) && equal(arg, "--examples")) {
             if (program->examples) fatal("duplicate --examples");
             program->examples = true;
+        } else if (equal(command, "lower") && equal(arg, "--principal")) {
+            if (principal || ++i == argc || !*argv[i] || argv[i][0] == '-')
+                fatal("expected one function name after --principal");
+            principal = argv[i];
         } else if (equal(command, "lower") && equal(arg, "--forms")) {
             if (forms) fatal("duplicate --forms");
             forms = true;
@@ -334,6 +340,8 @@ static int compile(Program *program, int argc, char **argv) {
         else if (path) fatal("expected a single entry file");
         else path = arg;
     }
+    if (principal && forms) fatal("--principal cannot be combined with --forms");
+    if (principal) program->no_cache = true;
     if (notebook && (!path || !notebook_path(path))) fatal("expected a .q.md notebook");
     if (interleave && patch) fatal("--interleave and --patch require separate checks");
     if (program->trial_options && program->trial_options->replay && program->no_cache)
@@ -448,6 +456,10 @@ static int compile(Program *program, int argc, char **argv) {
         }
         if (stat(path, &st)) fatal("cannot read permissions for '%s'", path);
         write_buffer(path, result, st.st_mode & 0777);
+        return 0;
+    }
+    if (principal) {
+        principal_type(program, principal);
         return 0;
     }
     if (!program->cache_hit) {
