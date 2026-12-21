@@ -63,9 +63,8 @@ Type list_type(Token *site, Type item) {
         Record *r = record(item);
         if (r->tag_type && !r->destroyers && !r->borrows && !scalar_payloads(r))
             unsupported(site, "lists of unions whose variants hold strings, lists or records");
-        if (r->view_of || r->capability || r->destroyers || r->borrows || r->links || r->pool || r->view_capture ||
-            vector_type(item))
-            unsupported(site, "lists of borrowed, linear or vector values");
+        if (r->view_of || r->capability || r->destroyers || r->borrows || r->links || r->pool || r->view_capture)
+            unsupported(site, "lists of borrowed or linear values");
     }
     if (item == VOID || item == NEVER) error(site, "a list needs a value type");
     return item | LIST;

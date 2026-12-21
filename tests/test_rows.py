@@ -788,3 +788,37 @@ print(teams.len(), teams[0].squads)
         for layout in ("aos", "soa", "aosoa(8)"):
             with self.subTest(layout=layout):
                 self.output(source.replace("LAYOUT", layout), expected)
+
+
+class VectorRows(CompilerCase):
+    def test_vector_fields_and_lists_of_vectors(self):
+        source = """
+dataclass Particle { float4 pos; float4 vel; double mass }
+mut LAYOUT ps = [Particle(float4(0.0, 0.0, 0.0, 1.0), float4(1.0, 2.0, 3.0, 0.0), 2.0) for i in 0..3]
+for step in 0..1 {
+    for p in ps { p.pos = p.pos + p.vel * 0.5 }
+}
+ps[1].vel.x = -1.0
+ps.insert(0, ps[1])
+print(ps[0], ps[4].pos, ps.len())
+mut xs = [float3(1.0, 2.0, 3.0), float3(0.5, 0.5, 0.5)]
+xs.append(float3(7.0, 8.0, 9.0))
+xs[1].x = 4.0
+mut total = float3(0.0, 0.0, 0.0)
+for v in xs { total = total + v }
+let ys = [v * 2.0 for v in xs]
+mut ids = [int4(1, 2, 3, 4)]
+ids[0].w += 10
+let wide = [float8(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0)]
+print(xs, total.sum(), ys[2], ids, wide[0].sum())
+"""
+        expected = ("Particle(pos=float4(1.0, 2.0, 3.0, 1.0), vel=float4(-1.0, 2.0, 3.0, 0.0), mass=2.0) "
+                    "float4(1.0, 2.0, 3.0, 1.0) 5\n"
+                    "[float3(1.0, 2.0, 3.0), float3(4.0, 0.5, 0.5), float3(7.0, 8.0, 9.0)] 35.0 "
+                    "float3(14.0, 16.0, 18.0) [int4(1, 2, 3, 14)] 36.0\n")
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.output(source.replace("LAYOUT", layout), expected)
+
+    def test_vectors_still_have_no_list_equality(self):
+        self.reject("xs = [float3(1.0, 2.0, 3.0)]\nprint(float3(1.0, 2.0, 3.0) in xs)", "operator 'in' is not defined for float3")
