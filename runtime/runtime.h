@@ -373,9 +373,7 @@ static inline bool custom_reason(unsigned problem) {
     return problem == E_CUSTOM || problem == P_CUSTOM;
 }
 
-static inline Value reason_view(unsigned problem, const Value *payload) {
-    return custom_reason(problem) ? *payload : literal(reason_name(problem));
-}
+Value reason_view(unsigned problem, const Value *payload);
 
 unsigned quota_bound(const char *quota, const char *period, unsigned limit);
 long linux_call(long id, long a, long b, long c, long d, long e, long f);

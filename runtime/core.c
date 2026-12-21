@@ -37,6 +37,24 @@ void replace(Value *slot, Value v) {
     *slot = v;
 }
 
+typedef struct {
+    const char *bytes;
+    size_t length;
+} ReasonText;
+
+static __attribute__((noinline)) ReasonText reason_text(unsigned problem) {
+    const char *text = reason_name(problem);
+    size_t length = 0;
+    while (text[length]) ++length;
+    return (ReasonText){text, length};
+}
+
+Value reason_view(unsigned problem, const Value *payload) {
+    if (custom_reason(problem)) return *payload;
+    ReasonText text = reason_text(problem);
+    return bytes(text.bytes, (int64_t)text.length);
+}
+
 int failure(State *s, Reason problem) {
     if (custom_reason(s->problem)) replace(&s->reason, (Value){0});
     s->problem = problem;
@@ -350,18 +368,31 @@ bool write_all(int fd, Value text) {
     return !text.length || rt_output_zf(fd, data(text), (size_t)text.length) > 0;
 }
 
+static inline void write_diagnostic_bytes(const void *data, size_t length) {
+    rt_output_zf(2, data, length);
+}
+
 static void report(unsigned status, unsigned line, unsigned problem, const Value *payload) {
-    Value reason = reason_view(problem, payload);
     char digits[32];
     size_t n = decimal(digits, line, false);
-    write_all(2, literal(status == PANIC ? "panic" : status == ERROR ? "err" : "none"));
-    write_all(2, literal(" at line "));
-    write_all(2, bytes(digits, (int64_t)n));
-    if (reason.length) {
-        write_all(2, literal(": "));
-        write_all(2, reason);
+    if (status == PANIC) write_diagnostic_bytes("panic", 5);
+    else if (status == ERROR) write_diagnostic_bytes("err", 3);
+    else write_diagnostic_bytes("none", 4);
+    write_diagnostic_bytes(" at line ", 9);
+    write_diagnostic_bytes(digits, n);
+    if (custom_reason(problem)) {
+        if (payload->length) {
+            write_diagnostic_bytes(": ", 2);
+            write_all(2, *payload);
+        }
+    } else {
+        ReasonText text = reason_text(problem);
+        if (text.length) {
+            write_diagnostic_bytes(": ", 2);
+            write_diagnostic_bytes(text.bytes, text.length);
+        }
     }
-    write_all(2, literal("\n"));
+    write_diagnostic_bytes("\n", 1);
 }
 
 static int launch(Entry entry, const char *test, unsigned return_code, Launch layout, Machine *machine,
