@@ -225,6 +225,9 @@ static Ref borrow_object(Check *s, Node *node, Type type, Receivers **keep, int 
     TypeRule *rule = base->interface;
     if (!r || (!rule && !derives(r, base)) || (input.type & TAINT))
         error(t, "cannot borrow %s as %s", type_string(input.type), type_string(type));
+    if (r->callable && linear(input.type))
+        error(t, "a lambda that holds a captured linear value can be called only once, so it cannot be stored as "
+                 "a function value, call it or pass it as an argument");
     if (rule) add_receiver(s, rule, r, t);
     Receivers *owners = *keep = pointed_owners(s, t, input, r);
     owners->items[0] = v && v->owner ? v->owner->ref : input;

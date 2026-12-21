@@ -705,6 +705,12 @@ static void protect_existing(ResultUse *use, Instance *callee) {
 
 static void leaving(Resource *r, Token *t, bool failure) {
     if (failure && (r->cleanup || r->record->worker || r->record->task)) return;
+    if (r->record->callable && failure)
+        error(t, "'%s' holds a captured linear value that this failure path would leave unended, call it before "
+                 "anything that can fail", r->name->text);
+    if (r->record->callable)
+        error(t, "'%s' holds a captured linear value and is not called on this path, call it exactly once",
+              r->name->text);
     error(t, "linear value '%s' is not ended on this %s path, call '%s'%s",
           r->name->text, failure ? "failure" : "normal", r->record->destroyers->name->text,
           failure && !r->destroyer_input ? " or provide fail=" : "");
