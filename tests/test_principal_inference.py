@@ -1651,6 +1651,51 @@ int invalid(int n) ensures result == n { become done(n) }
 """, "invalid", 1)
         self.assertIn(b"become is not in tail position before a postcondition", result.stderr)
 
+    def test_coalescing_loop_exits_keep_invariant_checks(self):
+        for control in ("break", "continue"):
+            with self.subTest(control=control):
+                source = f"""
+int? lookup(bool present) {{ return 7 if present else none }}
+scan(bool present) {{
+    mut i = 0
+    while i == 0 invariant i == 0 {{
+        i = 1
+        let value = lookup(present) ?? {control}
+        i = 0
+        return value
+    }}
+    return i
+}}
+print(scan(true))
+match scan(false) {{ ok(x) => print(x), panic(reason) => print(reason) }}
+"""
+                out = self.report(source, "scan").stdout
+                self.assertNotIn(b"reasons none", out)
+                self.assertEqual(self.command("run", "--check-principal", "scan").stdout,
+                                 b"7\nInvariantFailed\n")
+
+    def test_coalescing_continue_runs_the_counted_loop_increment(self):
+        source = """
+int? value(int i) { return i if i != 1 else none }
+collect() {
+    mut total = 0
+    for (mut i = 0; i < 4; i += 1) {
+        let next = value(i) ?? continue
+        total += next
+    }
+    return total
+}
+print(collect())
+"""
+        out = self.report(source, "collect").stdout
+        self.assertNotIn(b"reasons none", out)
+        self.assertEqual(self.command("run", "--check-principal", "collect").stdout, b"5\n")
+
+    def test_coalescing_loop_exits_reject_use_outside_the_loop_body(self):
+        for control in ("break", "continue"):
+            source = f"bad() {{ return none ?? {control} }}"
+            self.assertIn(b"requires an enclosing loop body", self.report(source, "bad", 1).stderr)
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("parts(xs) { return xs[1, 2] }", "parts", 1)
         self.assertIn(b"multi-index access", failure.stderr)

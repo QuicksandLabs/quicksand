@@ -82,7 +82,7 @@ typedef struct PrincipalScope {
     TypeTermId post_result;
     Reason contract;
     int default_before;
-    bool in_default;
+    bool in_default, in_loop;
     TypeTermId parameters[MAX_ARGS];
 } PrincipalScope;
 
@@ -867,12 +867,14 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
     }
     case COALESCE: {
         Node *fallback = n->b;
-        if (fallback->kind == BREAK || fallback->kind == CONTINUE)
-            unsupported(n->token, "loop-control fallbacks in principal inference");
+        bool loop_exit = fallback->kind == BREAK || fallback->kind == CONTINUE;
+        if (loop_exit && (!scope->in_loop || scope->contract || scope->in_default))
+            error(fallback->token, "loop-control fallback requires an enclosing loop body");
         PrincipalScope subject = *scope;
         subject.effects = type_effect_row(s->solver, n->token);
         unsigned left = expression_type(s, &subject, n->a, depth + 1);
         type_handle_reasons(s->solver, subject.effects, scope->effects, ABSENT_MASK, n->token);
+        if (loop_exit) return left;
         if (fallback->kind == RETURN) {
             if (!scope->early_return || scope->in_default || scope->contract ||
                 scope->effects != scope->early_return->effects)
@@ -1041,6 +1043,7 @@ typedef struct {
     unsigned (*atomic_declaration)(void *, const FlowBinding *, Node *, unsigned);
     unsigned (*tail_result)(void *, const FlowBinding *, Node *, unsigned);
     ResultFlow (*precheck)(void *, const FlowBinding *, Node *, unsigned, unsigned);
+    ResultFlow (*loop_body)(void *, const FlowBinding *, Node *, unsigned, unsigned);
 } FlowDriver;
 
 static void merge_result(const FlowDriver *driver, void *driver_state, ResultFlow *flow,
@@ -1185,7 +1188,8 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             FlowBinding entry = {.name = name, .type = item, .previous = bindings};
             const FlowBinding *scope = n->a ? driver->bind_iteration(driver_state, bindings, item, name, n->a) :
                                             is(name, "_") ? bindings : &entry;
-            ResultFlow loop = collect_flow(driver, driver_state, function, scope, n->d->a, depth + 1, loops + 1);
+            ResultFlow loop = driver->loop_body ? driver->loop_body(driver_state, scope, n->d->a, depth + 1, loops + 1) :
+                                                  collect_flow(driver, driver_state, function, scope, n->d->a, depth + 1, loops + 1);
             if (!loop.valid) return (ResultFlow){0};
             if (loop.returned) merge_result(driver, driver_state, &flow, loop.result, n->token);
         } else if ((n->kind == WHILE || n->kind == FOR) && n->b && n->d && n->d->kind == BLOCK && !n->d->mode) {
@@ -1212,7 +1216,8 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             unsigned cond = driver->expression(driver_state, loop_scope, n->b, depth, false);
             if (cond == flow_unknown || !driver->test(driver_state, cond, n->b->token))
                 return (ResultFlow){0};
-            ResultFlow loop = collect_flow(driver, driver_state, function, loop_scope, n->d->a, depth + 1, loops + 1);
+            ResultFlow loop = driver->loop_body ? driver->loop_body(driver_state, loop_scope, n->d->a, depth + 1, loops + 1) :
+                                                  collect_flow(driver, driver_state, function, loop_scope, n->d->a, depth + 1, loops + 1);
             if (!loop.valid) return (ResultFlow){0};
             if (loop.returned) merge_result(driver, driver_state, &flow, loop.result, n->token);
             if (n->c) {
@@ -1460,11 +1465,20 @@ static unsigned symbolic_tail_result(void *state, const FlowBinding *locals, Nod
     return symbolic_expression(state, locals, n->a, depth, false);
 }
 
+static ResultFlow symbolic_loop_body(void *, const FlowBinding *, Node *, unsigned, unsigned);
+
 static const FlowDriver symbolic_driver = {
     symbolic_expression, symbolic_evaluate, symbolic_tuple_item, symbolic_iterate, symbolic_loop_bound, symbolic_test, symbolic_store, symbolic_update, symbolic_write_place, symbolic_annotation, symbolic_freeze,
     symbolic_join, symbolic_step, symbolic_reject, symbolic_match_outcome, symbolic_predicate_clause, symbolic_bare_result, symbolic_bind_iteration, symbolic_atomic_declaration,
-    symbolic_tail_result, symbolic_precheck
+    symbolic_tail_result, symbolic_precheck, symbolic_loop_body
 };
+
+static ResultFlow symbolic_loop_body(void *state, const FlowBinding *bindings, Node *body,
+                                      unsigned depth, unsigned loops) {
+    SymbolicDriver driver = *(SymbolicDriver *)state;
+    driver.scope.in_loop = true;
+    return collect_flow(&symbolic_driver, &driver, driver.scope.function, bindings, body, depth, loops);
+}
 
 static ResultFlow symbolic_precheck(void *state, const FlowBinding *bindings, Node *n,
                                      unsigned depth, unsigned loops) {
@@ -2018,7 +2032,7 @@ static void concrete_reject(Token *site, const char *what) {
 
 static const FlowDriver concrete_driver = {
     concrete_expression, concrete_evaluate, NULL, NULL, NULL, concrete_test, concrete_store, concrete_update, NULL, concrete_annotation, concrete_freeze,
-    concrete_join, concrete_step, concrete_reject, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+    concrete_join, concrete_step, concrete_reject, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
 };
 
 static TypeAtomSet exact_statements(Program *p, ExactScope frame, Node *body, ExactBudget *budget) {
