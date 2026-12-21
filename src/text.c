@@ -136,11 +136,67 @@ Ref temporary_value(Check *s, Node *n, Type expected) {
     return result;
 }
 
+static Ref aggregate_text(Check *s, Token *t, Ref v);
+
+static Ref part_text(Check *s, Token *t, Ref v) {
+    if (string(v.type)) {
+        if (wide_string(v.type)) unsupported(t, "converting an aggregate with utf16 text to a string");
+        return v;
+    }
+    return format_value(s, t, v);
+}
+
+static Ref literal_part(Check *s, Token *t, const char *text) {
+    return text_value(s, t, STR, (char *)text, strlen(text));
+}
+
+static Ref aggregate_text(Check *s, Token *t, Ref v) {
+    Type taint = v.type & TAINT;
+    Record *r = record(unqualified(v.type));
+    if (r->callable) error(t, "cannot format a function value");
+    if (r->capability) error(t, "cannot format an opaque capability");
+    if (r->view_of) error(t, "cannot format a dynamic view");
+    if (r->tag_type) {
+        int dst = slots(s, t, 1);
+        Label *done = label();
+        for (int j = 0; j < r->count; ++j) {
+            if (r->module != s->module && (private_name(r->name) || private_name(r->fields[j].name)))
+                error(t, "cannot format a private variant");
+            Label *next = label();
+            if (j + 1 < r->count) jump(s, t, IF_FALSE, variant_test(s, t, v, j).slot, next);
+            Ref text = part_text(s, t, variant_payload(s, t, v, j));
+            emit(s, t, COPY, dst, text.slot, 0, STR);
+            jump(s, t, JUMP, 0, done);
+            bind_label(s, next);
+        }
+        bind_label(s, done);
+        return reference(dst, STR | taint);
+    }
+    int count = 4 * r->count + 4, at = 0;
+    Ref *parts = allocate((size_t)count * sizeof(Ref));
+    if (!r->tuple) parts[at++] = text_value(s, t, STR, r->name->text, r->name->length);
+    parts[at++] = literal_part(s, t, "(");
+    for (int j = 0; j < r->count; ++j) {
+        Field f = r->fields[j];
+        if (j) parts[at++] = literal_part(s, t, ", ");
+        if (f.name && !vector_type(v.type)) {
+            if (!r->tuple && f.scope != s->module && private_name(f.name)) error(t, "cannot format a private field");
+            parts[at++] = text_value(s, t, STR, f.name->text, f.name->length);
+            parts[at++] = literal_part(s, t, "=");
+        }
+        parts[at++] = part_text(s, t, reference(v.slot + f.offset, f.type | taint));
+    }
+    if (r->tuple && r->count == 1) parts[at++] = literal_part(s, t, ",");
+    parts[at++] = literal_part(s, t, ")");
+    return concatenate(s, t, parts, at, STR | taint, false);
+}
+
 Ref format_value(Check *s, Token *t, Ref v) {
     if (quantity(v.type)) return quantity_format(s, t, v);
     if (pointer_type(v.type)) error(t, "cannot format a safe pointer, dereference it first");
     Type type = unqualified(v.type), taint = v.type & TAINT;
-    if (record(type) || vector_type(type) || row_record(type)) unsupported(t, "aggregate to string conversion");
+    if (row_record(type)) unsupported(t, "converting a list of records to a string");
+    if (record(type) || vector_type(type)) return aggregate_text(s, t, v);
     if (v.known) {
         if (type == BOOL) return text_value(s, t, ASCII | taint, v.bits ? "true" : "false", v.bits ? 4 : 5);
         char *data = allocate(48);
@@ -168,8 +224,8 @@ Ref interpolate(Check *s, Node *n) {
         if (pointer_type(v.type)) error(part->token, "cannot interpolate a safe pointer, dereference it first");
         Quantity *q = quantity(v.type);
         if (q) v = quantity_scalar(v);
-        if (record(v.type) || vector_type(v.type) || row_record(v.type))
-            unsupported(part->token, "interpolating an aggregate");
+        if (row_record(v.type)) unsupported(part->token, "interpolating a list of records");
+        if (record(v.type) || vector_type(v.type)) v = format_value(s, part->token, v);
         if ((v.known && !string(v.type)) || unqualified(v.type) == (LIST | UTF16) || list_depth(v.type) > 1 || table_type(v.type))
             v = format_value(s, part->token, v);
         Type output = string(v.type) ? v.type : (v.type & LIST ? STR : ASCII) | (v.type & TAINT);

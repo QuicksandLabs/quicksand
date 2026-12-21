@@ -545,3 +545,31 @@ print(pick(1, 2), pick("a", 2))
             with self.subTest(source=source):
                 self.source(source)
                 self.assertNotIn(b"counts bytes", self.command("lint").stderr)
+
+    def test_aggregates_convert_like_print(self):
+        self.output("""
+union Shape { Circle(int r); Square(int side, str name); Empty() }
+dataclass Box { Shape s; list(int) xs; bool ok; double w }
+show(Box b) { return str(b) }
+a = Box(Circle(3), [1, 2], true, 1.5)
+b = Box(Square(2, "sq"), [], false, 2.0)
+c = Box(Empty(), [3], true, 0.25)
+t = (1, "a")
+one = (2,)
+print(f"{a}|{show(b)}|{c}|{t}|{one}")
+print(a)
+print(str(a).len(), str(t) == "(1, a)")
+""", "Box(s=Circle(r=3), xs=[1, 2], ok=true, w=1.5)|"
+             "Box(s=Square(side=2, name=sq), xs=[], ok=false, w=2.0)|"
+             "Box(s=Empty(), xs=[3], ok=true, w=0.25)|(1, a)|(2,)\n"
+             "Box(s=Circle(r=3), xs=[1, 2], ok=true, w=1.5)\n45 true\n")
+
+    def test_aggregate_conversion_errors(self):
+        for source, message in [
+            ('dataclass P { int x }\nps = [P(1)]\nprint(str(ps))', "converting a list of records to a string"),
+            ('dataclass P { int x }\nps = [P(1)]\nprint(f"{ps}")', "interpolating a list of records"),
+            ('k = 2\nf = (int x) { return x + k }\nprint(str(f))', "cannot format a function value"),
+            ('k = 2\nf = (int x) { return x + k }\nt = (1, f)\nprint(f"{t}")', "cannot format a function value"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
