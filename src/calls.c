@@ -1213,6 +1213,21 @@ static bool list_mutator(Token *t) {
            is(t, "reverse") || is(t, "insert") || is(t, "remove") || is(t, "pop");
 }
 
+static void sort_options(Check *s, Token *t, Node *args, Type type) {
+    s->sort_key = NULL;
+    s->sort_reverse = false;
+    for (Node *arg = args; arg; arg = arg->next) {
+        if (arg->name && is(arg->name, "key") && !s->sort_key) s->sort_key = arg->a;
+        else if (arg->name && is(arg->name, "reverse")) {
+            Ref reverse = value(s, arg->a, BOOL);
+            if (unqualified(reverse.type) != BOOL || !reverse.known)
+                error(arg->a->token, "reverse must be true or false at compile time");
+            s->sort_reverse = reverse.bits != 0;
+        } else error(arg->token, "%s takes only key and reverse", t->text);
+    }
+    if (s->sort_key && !row_record(type)) unsupported(s->sort_key->token, "a sort key on a list of numbers or strings");
+}
+
 static Ref change_list(Check *s, Node *n) {
     Token *t = n->name;
     ListPlace place = list_place(s, n->a, LIST_RESIZE);
@@ -1230,10 +1245,15 @@ static Ref change_list(Check *s, Node *n) {
         } else item = single_argument(s, n, extend ? v.type : element(v.type));
         mutate_list(s, t, &place, extend ? EXTEND : APPEND, item.slot, 0, 0, ERROR);
     } else if (is(t, "sort") || is(t, "reverse")) {
-        if (n->b) error(t, "expected no arguments");
+        if (n->b && is(t, "reverse")) error(t, "expected no arguments");
         if (is(t, "sort") && list_depth(v.type) > 1)
             error(t, "ordering is not defined for %s", type_string(element(v.type)));
+        if (is(t, "sort")) sort_options(s, t, n->b, v.type);
+        bool flip = s->sort_reverse && !row_record(v.type);
         mutate_list(s, t, &place, is(t, "sort") ? SORT : REVERSE, 0, 0, 0, ERROR);
+        if (flip) mutate_list(s, t, &place, REVERSE, 0, 0, 0, ERROR);
+        s->sort_key = NULL;
+        s->sort_reverse = false;
     } else if (is(t, "insert") || is(t, "remove") || (is(t, "pop") && n->b)) {
         bool insert = is(t, "insert");
         if (!n->b || n->b->name || (insert ? !n->b->next || n->b->next->name || n->b->next->next : n->b->next != NULL))
@@ -1444,16 +1464,20 @@ Ref method(Check *s, Node *n, Type expected) {
     if (list_depth(v.type) > 1 && (is(t, "sorted") || is(t, "sort")))
         error(t, "ordering is not defined for %s", type_string(element(v.type)));
     if (is(t, "sorted")) {
-        if (n->b) error(t, "sorted takes no arguments");
+        sort_options(s, t, n->b, v.type);
         Record *row = row_record(v.type);
         if (row) {
             Ref result = reference(dst, v.type);
             fallible(s, row_instruction(s, t, row, ROW_CLONE, dst, v.slot, 0, 0), ERROR);
             fallible(s, row_update(s, t, result, SORT, 0, 0, 0), ERROR);
+            s->sort_key = NULL;
+            s->sort_reverse = false;
             return result;
         }
         fallible(s, emit(s, t, CLONE, dst, v.slot, 0, v.type), ERROR);
         fallible(s, emit(s, t, SORT, dst, 0, 0, v.type), ERROR);
+        if (s->sort_reverse) fallible(s, emit(s, t, REVERSE, dst, 0, 0, v.type), ERROR);
+        s->sort_reverse = false;
         return reference(dst, v.type);
     }
     if (list_mutator(t)) error(t, "mutating method requires a named list");
