@@ -6,6 +6,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import tarfile
 import time
 
@@ -40,7 +41,19 @@ def snapshot(archive, target):
             path = Path(member.name)
             if path.is_absolute() or ".." in path.parts or MARKER in path.parts or not (member.isfile() or member.isdir()):
                 raise ValueError(f"unexpected release archive entry {member.name!r}")
-        source.extractall(target, members=members, numeric_owner=False)
+        for member in members:
+            path = target / member.name
+            if member.isdir():
+                path.mkdir(parents=True, exist_ok=True)
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            stream = source.extractfile(member)
+            if stream is None:
+                raise ValueError(f"missing archived file {member.name!r}")
+            with stream, path.open("xb") as output:
+                shutil.copyfileobj(stream, output)
+            path.chmod(member.mode & 0o777)
+            os.utime(path, (member.mtime, member.mtime))
 
 
 def run_stage(stage, logs, base_env):
@@ -92,6 +105,7 @@ def main():
     parser.add_argument("--ccache", help="path to an optional local compiler cache")
     parser.add_argument("--verify", action="store_true")
     parser.add_argument("--verify-large", action="store_true")
+    parser.add_argument("--build-only", action="store_true", help="prepare cached objects; do not run tests")
     parser.add_argument("--smoke", action="store_true", help="only 256 mutations; not a release pass")
     args = parser.parse_args()
     if args.jobs < 1:
@@ -134,6 +148,9 @@ def main():
         ]
         if not run_phases(builds, args.jobs, logs, env):
             return 1
+        if args.build_only:
+            print("BUILDS PASSED (tests were not run)", flush=True)
+            return 0
         names = ["fuzz", "sanitize", "gcc-test", "examples", "clang-test"]
         if args.verify or args.verify_large:
             names.append("proof")
@@ -144,7 +161,7 @@ def main():
             ("sanitize", gcc, ["make", "-j1", gcc_cc, "sanitize", f"TEST_JOBS={split['sanitize']}"]),
             ("gcc-test", gcc, ["make", "-j1", gcc_cc, "test", f"TEST_JOBS={split['gcc-test']}"]),
             ("examples", gcc, ["make", "-j1", gcc_cc, "examples", "EXAMPLE_ARGS=--coverage"]),
-            ("clang-test", clang, [sys_executable(), "-B", "-m", "unittest", *CLANG_TESTS]),
+            ("clang-test", clang, [sys.executable, "-B", "-m", "unittest", *CLANG_TESTS]),
         ]
         if args.verify or args.verify_large:
             options = "--jobs " + str(split["proof"])
@@ -161,11 +178,6 @@ def main():
             return 1
         print("SMOKE PASSED (not a release gate)" if args.smoke else f"RELEASE CHECKS PASSED: {ref}", flush=True)
         return 0
-
-
-def sys_executable():
-    import sys
-    return sys.executable
 
 
 if __name__ == "__main__":
