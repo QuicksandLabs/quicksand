@@ -341,16 +341,16 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     }
     Node *output = n;
     unsigned stages = 0;
-    while (n->kind == GENERATOR && n->b->kind == GENERATOR) {
+    while ((n->kind == GENERATOR || n->kind == COMPREHENSION) && n->b->kind == GENERATOR) {
         if (++stages >= MAX_DEPTH) error(n->token, "generator chain too deep");
         if (n->d) unsupported(n->token, "destructuring an intermediate generator result");
         n = n->b;
     }
     Token *t = n->token;
     bool range = n->b->kind == RANGE;
-    bool collect = n->kind == COMPREHENSION || materialize;
-    bool list = collect && (materialize || n->mode == BUILD_LIST);
-    bool sum = n->kind == GENERATOR && !materialize && !consumer;
+    bool collect = output->kind == COMPREHENSION || materialize;
+    bool list = collect && (materialize || output->mode == BUILD_LIST);
+    bool sum = output->kind == GENERATOR && !materialize && !consumer;
     bool quantify = n->kind == QUANTIFIER;
     bool universal = is(t, "every");
     bool table = false;
@@ -475,7 +475,7 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
         Type taint = generator_chain(s, output, n, item & TAINT, scope, loop.step);
         if (output->c) {
             Ref filter = branch_condition(s, output->token, IF_FALSE, output->c, loop.step, 0);
-            if (output->kind == GENERATOR) taint |= filter.type & TAINT;
+            if (output->kind == GENERATOR || output != n) taint |= filter.type & TAINT;
         }
         if (consumer) {
             generator_binding(s, consumer->name, output->a, taint, scope);
@@ -502,8 +502,8 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
                 fallible(s, emit(s, output->token, APPEND, result.slot, v.slot, 0, result.type), ERROR);
             }
         } else {
-            collect_table(s, n, expected, &result);
-            result.type |= item & TAINT;
+            collect_table(s, output, expected, &result);
+            result.type |= taint;
             make->imm = result.type;
         }
     } else {

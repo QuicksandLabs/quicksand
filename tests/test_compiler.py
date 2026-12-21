@@ -788,6 +788,37 @@ match sum(y for y in (read(x) for x in 1..3) if y > 9) {
             with self.subTest(source=source):
                 self.reject(source, message)
 
+    def test_eager_comprehensions_consume_generators_in_order(self):
+        source = """
+item(int n) { print("item", n); return n }
+xs = [x + 10 for x in (item(n) for n in 1..5 if n > 2) if x < 5]
+ys = {x % 2 for x in (n for n in 1..5)}
+zs = {x: x + 1 for x in (y for y in (n for n in 1..5) if y < 4) if x > 1}
+print(xs, 0 in ys, 1 in ys, ys.len(), zs[2], zs[3], zs.len())
+print([x for x in (n for n in 1..2 if n > 3)])
+"""
+        expected = "item 3\nitem 4\nitem 5\n[13, 14] true true 2 3 4 2\n[]\n"
+        self.output(source, expected)
+        self.command("fmt")
+        self.command("fmt", "--check")
+        self.assertEqual(self.command("run").stdout, expected.encode())
+        self.command("build", "--no-cache", "-j1")
+        cold = (self.work / "main").read_bytes()
+        self.command("build", "-j4")
+        self.assertEqual((self.work / "main").read_bytes(), cold)
+
+    def test_eager_comprehension_propagates_generator_failure(self):
+        self.output("""
+item(int n) {
+    if n == 2 { return err("producer") }
+    print("item", n)
+    return n
+}
+collect() { return [x for x in (item(n) for n in 1..3) if x > 2] }
+match collect() { ok(xs) => print(xs) err(e) => print(e) }
+""", "item 1\nproducer\n")
+        self.reject("print([a for a,b in (n for n in 1..2)])", "destructuring an intermediate generator result")
+
     def test_unsupported_generator_uses_are_diagnosed(self):
         for source, message in [
             ("g = (x for x in 1..3)\nprint(g)", "a generator outside immediate consumption by sum, list or for"),
