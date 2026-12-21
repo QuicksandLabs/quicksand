@@ -2,6 +2,7 @@ import argparse
 from pathlib import Path
 import random
 import statistics
+import sys
 import subprocess
 import tempfile
 import time
@@ -21,6 +22,9 @@ def workloads(scale):
         "\n".join(f"relay{n}(x) {{ return id(id(x)) }}\nprint(relay{n}({n}))"
                   for n in range(180 * scale)),
         "immutable local bindings": "pick(flag, a, b) { let x = a if flag else b; let y = x; return y }\n"
+        "flag = int.parse(read_line(stdin)) != 0\n" +
+        "\n".join(f"print(pick(flag, {n}, {n + 1}))" for n in range(500 * scale)),
+        "early and final returns": "pick(flag, a, b) { if flag { return a }; return b }\n"
         "flag = int.parse(read_line(stdin)) != 0\n" +
         "\n".join(f"print(pick(flag, {n}, {n + 1}))" for n in range(500 * scale)),
         "many distinct functions": "\n".join(f"choose{n}(flag, a, b) {{ return a if flag else b }}\n"
@@ -63,16 +67,45 @@ def compare(qs, work, repeats, scale):
               f"range {ranges} ms, {len(images[0])} identical bytes")
 
 
+def compare_examples(qs, work):
+    tests = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(tests))
+    from example_checks import directives
+
+    count = {}
+    for source in sorted((tests / "examples").rglob("*.q")):
+        targets, _ = directives(source.read_text(encoding="utf-8"))
+        for target in targets:
+            images = []
+            for mode in (["--legacy-inference"], []):
+                binary = work / "example-image"
+                target_option = [] if target == "x86-64" else [f"--target={target}"]
+                command = [qs, "build", "--no-cache", "-j1", *target_option, *mode, source, "-o", binary]
+                result = subprocess.run(command, cwd=work, capture_output=True, timeout=60)
+                if result.returncode:
+                    raise SystemExit(f"{source.name} ({target}): {result.stderr.decode(errors='replace')}")
+                images.append(binary.read_bytes())
+            if images[0] != images[1]:
+                raise SystemExit(f"{source.name} ({target}): emitted bytes differ between inference modes")
+            count[target] = count.get(target, 0) + 1
+    result = ", ".join(f"{target}: {n}" for target, n in sorted(count.items()))
+    print(f"{sum(count.values())} byte-identical example builds ({result})")
+
+
 def main():
     cli = argparse.ArgumentParser(description="Compare old and default inference on the same host")
     cli.add_argument("--qs", type=Path, default=Path(__file__).resolve().parents[2] / "qs")
+    cli.add_argument("--examples", action="store_true", help="Compare actual examples instead of timing workloads")
     cli.add_argument("--repeats", type=int, default=11)
     cli.add_argument("--scale", type=int, choices=(1, 2, 4), default=1)
     args = cli.parse_args()
     if not 3 <= args.repeats <= 100:
         cli.error("--repeats must be 3 through 100")
     with tempfile.TemporaryDirectory(prefix="qs-inference-", dir="/tmp") as name:
-        compare(args.qs.resolve(), Path(name), args.repeats, args.scale)
+        if args.examples:
+            compare_examples(args.qs.resolve(), Path(name))
+        else:
+            compare(args.qs.resolve(), Path(name), args.repeats, args.scale)
 
 
 if __name__ == "__main__":

@@ -140,6 +140,57 @@ static void print_shape(const Inference *s, unsigned id) {
     }
 }
 
+typedef struct {
+    TypeTermId result;
+    bool returned, complete;
+} PrincipalFlow;
+
+static void add_result(Inference *s, PrincipalFlow *flow, TypeTermId t, Token *site) {
+    if (!flow->returned) {
+        flow->result = t;
+        flow->returned = true;
+    } else if (flow->result != t) {
+        TypeTermId join = type_variable(s->solver, site);
+        type_require_subtype(s->solver, flow->result, join, site);
+        type_require_subtype(s->solver, t, join, site);
+        flow->result = join;
+    }
+}
+
+static PrincipalFlow infer_flow(Inference *s, PrincipalScope scope, Node *body, unsigned depth) {
+    if (depth >= PRINCIPAL_DEPTH) error(scope.function->name, "principal inference nesting limit reached");
+    Binding locals[PRINCIPAL_LOCALS];
+    unsigned count = 0;
+    PrincipalFlow flow = {0};
+    for (Node *n = body; n; n = n->next) {
+        if (flow.complete) unsupported(n->token, "statements after a return in principal inference");
+        if (plain_let(n)) {
+            Token *name = n->a->token;
+            if (count == PRINCIPAL_LOCALS || parameter_index(scope.function, name) >= 0 ||
+                local_binding(scope.locals, name))
+                unsupported(name, "this local binding in principal inference");
+            unsigned type = expression_type(s, &scope, n->b, depth + 1);
+            locals[count] = (Binding){name, type, scope.locals};
+            scope.locals = &locals[count++];
+        } else if (n->kind == RETURN && n->a) {
+            add_result(s, &flow, expression_type(s, &scope, n->a, depth + 1), n->token);
+            flow.complete = true;
+        } else if (n->kind == IF && !n->mode && n->b->kind == BLOCK && !n->b->mode &&
+                   (!n->c || (n->c->kind == BLOCK && !n->c->mode))) {
+            TypeTermId condition = expression_type(s, &scope, n->a, depth + 1);
+            type_require_subtype(s->solver, condition, type_boolean(), n->a->token);
+            PrincipalFlow yes = infer_flow(s, scope, n->b->a, depth + 1);
+            PrincipalFlow no = n->c ? infer_flow(s, scope, n->c->a, depth + 1) : (PrincipalFlow){0};
+            if (yes.returned) add_result(s, &flow, yes.result, n->b->token);
+            if (no.returned) add_result(s, &flow, no.result, n->c->token);
+            flow.complete = yes.complete && no.complete;
+        } else {
+            unsupported(n->token, "this body in principal inference");
+        }
+    }
+    return flow;
+}
+
 static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *parent, unsigned depth) {
     if (depth == PRINCIPAL_DEPTH) error(f->name, "principal inference nesting limit reached");
     Node *body = function_body(s->program, f)->a;
@@ -154,21 +205,9 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
             unsupported(a->name, "this parameter in principal inference");
         scope.parameters[j] = type_variable(s->solver, a->name);
     }
-    Binding locals[PRINCIPAL_LOCALS];
-    unsigned count = 0;
-    for (; body && plain_let(body); body = body->next) {
-        Token *name = body->a->token;
-        if (count == PRINCIPAL_LOCALS || parameter_index(f, name) >= 0 ||
-            local_binding(scope.locals, name))
-            unsupported(name, "this local binding in principal inference");
-        unsigned type = expression_type(s, &scope, body->b, depth + 1);
-        locals[count] = (Binding){name, type, scope.locals};
-        scope.locals = &locals[count++];
-    }
-    if (!body || body->kind != RETURN || body->next || !body->a)
-        unsupported(f->name, "this body in principal inference");
-    unsigned result = expression_type(s, &scope, body->a, depth + 1);
-    return type_function(s->solver, scope.parameters, (unsigned)f->count, result, f->name);
+    PrincipalFlow flow = infer_flow(s, scope, body, depth);
+    if (!flow.complete) unsupported(f->name, "a missing return path in principal inference");
+    return type_function(s->solver, scope.parameters, (unsigned)f->count, flow.result, f->name);
 }
 
 Function *principal_select(Program *p, const char *name) {
@@ -277,23 +316,56 @@ static Type exact_expression(Program *p, const ExactScope *scope, Node *n, unsig
     return exact_leaf(scope, n, budget);
 }
 
-static TypeAtomSet exact_statements(Program *p, ExactScope frame, Node *n, unsigned *budget) {
+typedef struct {
+    TypeAtomSet results;
+    bool valid, complete;
+} ExactFlow;
+
+static ExactFlow exact_flow(Program *p, ExactScope frame, Node *body, unsigned *budget) {
     ExactScope *scope = &frame;
-    if (n->kind == RETURN && !n->next && n->a) return exact_alternatives(p, scope, n->a, budget);
+    if (body && body->kind == RETURN && !body->next && body->a) {
+        TypeAtomSet result = exact_alternatives(p, scope, body->a, budget);
+        return (ExactFlow){result, result != 0, true};
+    }
     Binding locals[PRINCIPAL_LOCALS];
     unsigned count = 0;
-    for (; n && plain_let(n); n = n->next) {
-        Token *name = n->a->token;
-        if (!*budget || count == PRINCIPAL_LOCALS || parameter_index(scope->function, name) >= 0 ||
-            local_binding(scope->locals, name)) return 0;
+    ExactFlow flow = {.valid = true};
+    for (Node *n = body; n; n = n->next) {
+        if (!*budget || flow.complete) return (ExactFlow){0};
         --*budget;
-        Type type = exact_expression(p, scope, n->b, budget);
-        if (!type_atom_set(type)) return 0;
-        locals[count] = (Binding){name, type, scope->locals};
-        scope->locals = &locals[count++];
+        if (plain_let(n)) {
+            Token *name = n->a->token;
+            if (count == PRINCIPAL_LOCALS || parameter_index(scope->function, name) >= 0 ||
+                local_binding(scope->locals, name)) return (ExactFlow){0};
+            Type type = exact_expression(p, scope, n->b, budget);
+            if (!type_atom_set(type)) return (ExactFlow){0};
+            locals[count] = (Binding){name, type, scope->locals};
+            scope->locals = &locals[count++];
+        } else if (n->kind == RETURN && n->a) {
+            TypeAtomSet result = exact_alternatives(p, scope, n->a, budget);
+            if (!result) return (ExactFlow){0};
+            flow.results |= result;
+            flow.complete = true;
+        } else if (n->kind == IF && !n->mode && n->b->kind == BLOCK && !n->b->mode &&
+                   (!n->c || (n->c->kind == BLOCK && !n->c->mode))) {
+            if (type_atom_singleton(exact_alternatives(p, scope, n->a, budget)) != BOOL)
+                return (ExactFlow){0};
+            ExactFlow yes = exact_flow(p, frame, n->b->a, budget);
+            if (!yes.valid) return (ExactFlow){0};
+            ExactFlow no = n->c ? exact_flow(p, frame, n->c->a, budget) : (ExactFlow){.valid = true};
+            if (!no.valid) return (ExactFlow){0};
+            flow.results |= yes.results | no.results;
+            flow.complete = yes.complete && no.complete;
+        } else {
+            return (ExactFlow){0};
+        }
     }
-    if (!n || n->kind != RETURN || n->next || !n->a) return 0;
-    return exact_alternatives(p, scope, n->a, budget);
+    return flow;
+}
+
+static TypeAtomSet exact_statements(Program *p, ExactScope frame, Node *body, unsigned *budget) {
+    ExactFlow flow = exact_flow(p, frame, body, budget);
+    return flow.valid && flow.complete ? flow.results : 0;
 }
 
 static TypeAtomSet exact_alternatives(Program *p, const ExactScope *scope, Node *n, unsigned *budget) {

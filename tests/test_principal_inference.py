@@ -249,6 +249,52 @@ print(change(5, 8))
                 after = self.command("check", status=1)
                 self.assertEqual(before.stderr, after.stderr)
 
+    def test_statement_branches_join_every_return_and_leave_local_scopes(self):
+        source = """
+select(flag, nested, left, center, right) {
+    if flag {
+        let candidate = left
+        if nested { return candidate }
+        return center
+    }
+    let candidate = right
+    return candidate
+}
+"""
+        out = self.report(source, "select").stdout
+        self.assertIn(b"t0 <: bool", out)
+        self.assertIn(b"t1 <: bool", out)
+        for param in (2, 3, 4):
+            self.assertIn(f"t{param} <: t".encode(), out)
+        self.source(source + """
+flag = int.parse(read_line(stdin)) == 0
+print(select(flag, true, 1, 3, 5), select(flag, false, 2, 4, 6))
+""")
+        self.assertIn(b"select: algebraic result int", self.command("lower", "--inference").stdout)
+        self.command("build", "--legacy-inference")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache", "-j4")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        self.assertEqual(self.command("run", stdin=b"0\n").stdout, b"1 4\n")
+        self.assertEqual(self.command("run", stdin=b"1\n").stdout, b"5 6\n")
+
+    def test_statement_branches_keep_mixed_joins_and_missing_paths(self):
+        self.source("""
+select(flag, a, b) { if flag { return a } else { return b } }
+print(select(int.parse(read_line(stdin)) == 0, 7, 8.5))
+""")
+        self.assertIn(b"select: existing result double", self.command("lower", "--inference").stdout)
+        self.assertEqual(self.command("run", stdin=b"0\n").stdout, b"7.0\n")
+        self.source("select(flag, a) { if flag { return a } }\nprint(select(true, 7))")
+        before = self.command("check", "--legacy-inference", status=1)
+        after = self.command("check", status=1)
+        self.assertEqual(before.stderr, after.stderr)
+        self.assertIn(b"missing return", after.stderr)
+        self.source("select(flag, a) { if flag { let local = a }; return local }\nprint(select(true, 7))")
+        before = self.command("check", "--legacy-inference", status=1)
+        after = self.command("check", status=1)
+        self.assertEqual(before.stderr, after.stderr)
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("increment(x) { return x + 1 }", "increment", 1)
         self.assertIn(b"this expression in principal inference", failure.stderr)
