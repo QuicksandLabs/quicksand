@@ -49,6 +49,15 @@ static void borrow(BorrowedArgument **head, Receivers *owners, Token *site) {
     *head = arg;
 }
 
+Receivers *captured_views(Check *s, Node *source, Ref v) {
+    Record *r = record(v.type);
+    if (!r || !r->view_capture) return NULL;
+    if (source->kind == LAMBDA) return v.slot == s->capture_slot ? s->capture_owners : NULL;
+    if (source->kind != IDENT) return NULL;
+    Variable *named = lookup(s, source->token, false);
+    return named ? view_owners(s, named) : NULL;
+}
+
 static void retain_receivers(Check *s, BorrowedArgument *head, bool after) {
     for (BorrowedArgument *b = head; b; b = b->next) {
         for (int j = 0; j < b->owners->count; ++j) {
@@ -219,7 +228,10 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
             Receivers *owners = NULL;
             v = view_argument(s, arg->a, function_view ? function_view : f->params[index].type, &owners);
             borrow(&borrowed, owners, arg->a->token);
-        } else v = parameter_value(s, arg->a, expected, f->params[index].shape);
+        } else {
+            v = parameter_value(s, arg->a, expected, f->params[index].shape);
+            if (s->loans) borrow(&borrowed, captured_views(s, arg->a, v), arg->a->token);
+        }
         if (bound) {
             v = convert(s, arg->token, v, expected, false);
             if (f->params[index].type) v = convert(s, arg->token, v, f->params[index].type, false);
@@ -749,9 +761,14 @@ static bool lambda_parameter(Function *f, Token *t) {
     return false;
 }
 
+static bool borrowed_view(Type type) {
+    Record *r = type >= 256 ? record(type) : NULL;
+    return r && r->view_of;
+}
+
 static bool capturable(Type type) {
     if (integer(type) || floating(type) || unqualified(type) == BOOL || string(type) || table_type(type)) return true;
-    if (callable_view_rule(type)) return true;
+    if (borrowed_view(type)) return true;
     if (pointer_type(type)) return true;
     if (type & LIST) return capturable(list_leaf(type));
     Record *r = record(type);
@@ -847,7 +864,7 @@ static Record *capture_record(Check *s, Function *f, const Ref *values) {
             Type type = values[j].type;
             r->fields[j] = (Field){.name = f->params[f->count - f->captures + j].name, .type = type};
             Record *inner = record(list_leaf(type));
-            r->view_capture |= callable_view_rule(list_leaf(type)) != NULL || (inner && inner->view_capture);
+            r->view_capture |= borrowed_view(list_leaf(type)) || (inner && inner->view_capture);
         }
         r->count = f->captures;
     }
@@ -874,7 +891,7 @@ Ref function_value(Check *s, Token *site, Function *f) {
             *address = (Node){.kind = ADDRESS_OF, .token = name, .a = read, .name = name};
             read = address;
         }
-        if (callable_view_rule(list_leaf(v->ref.type)) && !param->reference) {
+        if (borrowed_view(list_leaf(v->ref.type)) && !param->reference) {
             lookup(s, name, true);
             values[j] = v->ref;
         } else values[j] = value(s, read, UNKNOWN);
@@ -890,12 +907,22 @@ Ref function_value(Check *s, Token *site, Function *f) {
         v->captured = true;
     }
     Record *r = capture_record(s, f, values);
+    Receivers *loans[MAX_ARGS];
+    int borrowed = 0;
+    for (int j = 0; j < f->captures && s->loans; ++j) {
+        Record *inner = record(list_leaf(values[j].type));
+        if (!inner || !(inner->view_of || inner->view_capture)) continue;
+        Receivers *owners = view_owners(s, lookup(s, f->params[f->count - f->captures + j].name, false));
+        if (owners) loans[borrowed++] = owners;
+    }
+    s->capture_owners = merge_receivers(s, loans, borrowed);
     if (!f->captures) {
         Node *empty = allocate(sizeof(Node));
         *empty = (Node){.kind = CALL, .token = site};
         return aggregate(s, empty, r);
     }
     int dst = slots(s, site, r->slots);
+    s->capture_slot = dst;
     for (int j = 0; j < r->count; ++j) {
         emit(s, site, COPY, dst + r->fields[j].offset, values[j].slot, 0, values[j].type);
         if (pointer_type(values[j].type))
@@ -957,8 +984,13 @@ Ref call(Check *s, Node *n, Type expected) {
     }
     Variable *local = lookup(s, name, false);
     if (local && callable_view_rule(local->ref.type)) return invoke_view(s, n, local, NULL);
-    if (local && callable_record(local->ref.type))
-        return invoke_value(s, n, value(s, n->a, UNKNOWN), local->bound);
+    if (local && callable_record(local->ref.type)) {
+        Ref result = invoke_value(s, n, value(s, n->a, UNKNOWN), local->bound);
+        BorrowedArgument *captured = NULL;
+        if (s->loans) borrow(&captured, captured_views(s, n->a, reference(0, local->ref.type)), name);
+        if (captured) retain_receivers(s, captured, true);
+        return result;
+    }
     if (is(name, "old") && s->contract) return old_value(s, n);
     if (is(name, "disjoint")) return disjoint_pointers(s, n);
     if (is(name, "free") && !resolve(s->module, name)) return free_node(s, n);

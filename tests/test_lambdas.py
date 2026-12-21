@@ -1811,21 +1811,35 @@ print(run_all(3), first(3))
 """, "8 6\n")
         self.reject("inc(int v) { return v + 1 }\nmake() {\n    let list(fn(int) -> int panic) fs = [inc]\n"
                     "    return (x) { return fs[0](x) }\n}\nprint(make()(1))",
-                    "a lambda that captures a function value borrows it, so it cannot be returned")
+                    "a lambda that captures a function value or dynamic view borrows it, so it cannot be returned")
+
+    def test_captured_function_values_keep_their_own_captures_alive(self):
+        self.output("""
+run(fn() -> str err panic f) { return f() }
+let k = str(int.parse("41")) + "!"
+let a = () { return k }
+let fn() -> str g = a
+let list(fn() -> str) all = [a]
+let first = () { return g() + all[0]() }
+let second = () { return first() + "?" }
+let copied = second
+for i in 0..1000 { _ = str(i) }
+print(first(), run(second), copied(), run(() { return g() + "." }))
+""", "41!41! 41!41!? 41!41!? 41!.\n")
 
     def test_the_capture_stays_inside_the_function_value_scope(self):
         head = "inc(int v) { return v + 1 }\n"
         bound = head + "let fn(int) -> int panic g = inc\nlet h = (x) { return g(x) }\n"
         for source, message in [
             (head + "make() {\n    let fn(int) -> int panic g = inc\n    return (x) { return g(x) }\n}\nprint(make()(1))",
-             "a lambda that captures a function value borrows it, so it cannot be returned"),
+             "a lambda that captures a function value or dynamic view borrows it, so it cannot be returned"),
             (head + "fn(int) -> int panic make() {\n    let fn(int) -> int panic g = inc\n"
              "    return (x) { return g(x) }\n}\nprint(make()(1))",
-             "a lambda that captures a function value borrows it, so it cannot be returned"),
+             "a lambda that captures a function value or dynamic view borrows it, so it cannot be returned"),
             (head + "same(f) { return f }\nlet fn(int) -> int panic g = inc\nprint(same((x) { return g(x) })(1))",
-             "a lambda that captures a function value borrows it, so it cannot be returned"),
+             "a lambda that captures a function value or dynamic view borrows it, so it cannot be returned"),
             (bound + "let hs = [h]\nprint(hs[0](1))", "lists of borrowed, linear, vector or union values"),
-            (bound + "let t = (h, 1)\nprint(t.1)", "storing a lambda that captures a function value"),
+            (bound + "let t = (h, 1)\nprint(t.1)", "storing a lambda that captures a function value or dynamic view"),
             (head + "mut fn(int) -> int panic f = inc\nif true {\n    let fn(int) -> int panic g = inc\n"
              "    let h = (x) { return g(x) }\n    f = h\n}\nprint(f(1))",
              "'h' ends with its block while 'f' still borrows it"),
@@ -1837,6 +1851,76 @@ print(run_all(3), first(3))
 
     def test_builds_are_deterministic(self):
         self.source(CAPTURED_VALUES)
+        images = []
+        for options in (["--no-cache", "-j1"], ["-j4"], []):
+            self.command("build", *options)
+            images.append((self.work / "main").read_bytes())
+        self.assertEqual(images[0], images[1])
+        self.assertEqual(images[0], images[2])
+
+
+DYNAMIC_CAPTURES = """
+interface Speaker { str speak() }
+class Dog { str name; speak() { return this.name } }
+class Cat { speak() { return "cat" } }
+
+run(fn() -> str err f) {
+    return f()
+}
+
+twice(dyn Speaker s) {
+    let say = () { return s.speak() + " " + s.speak() }
+    return say()
+}
+
+let dog = Dog(str(int.parse("41")) + "!")
+let cat = Cat()
+let dyn Speaker pet = dog
+let list(dyn Speaker) all = [dog, cat]
+let greet = (str to) { return pet.speak() + " greets " + to }
+let chorus = () {
+    mut out = ""
+    for x in all {
+        out = out + x.speak() + ";"
+    }
+    return out
+}
+for i in 0..1000 { _ = str(i) }
+print(twice(dog), twice(cat), greet("ann"))
+print(chorus(), run(chorus), run(() { return pet.speak() + "?" }))
+"""
+
+
+class CapturedDynamicViews(CompilerCase):
+    def test_lambdas_capture_dynamic_views_and_lists_of_them(self):
+        self.output(DYNAMIC_CAPTURES, "41! 41! cat cat 41! greets ann\n41!;cat; 41!;cat; 41!?\n")
+
+    def test_the_view_owner_cannot_change_while_the_lambda_lives(self):
+        program = ("interface Speaker { str speak() }\nclass Dog { str name; speak() { return this.name } }\n"
+                   "dog = Dog(\"first\")\ndyn Speaker pet = dog\nsay = () { return pet.speak() }\n")
+        self.output(program + "print(say())", "first\n")
+        for statement in ['dog.name = "second"', 'dog = Dog("second")', 'if true { dog.name = "new" }']:
+            with self.subTest(statement=statement):
+                self.reject(program + statement + "\nprint(say())", "use of moved value 'say'")
+
+    def test_the_lambda_stays_inside_the_view_scope(self):
+        head = "interface Speaker { str speak() }\nclass Dog { str name; speak() { return this.name } }\n"
+        named = head + "let dog = Dog(\"a\")\nlet dyn Speaker pet = dog\nlet say = () { return pet.speak() }\n"
+        for source, message in [
+            (head + "make(dyn Speaker s) { return () { return s.speak() } }\nprint(make(Dog(\"a\"))())",
+             "a lambda that captures a function value or dynamic view borrows it, so it cannot be returned"),
+            (named + "let hs = [say]\nprint(hs[0]())", "lists of borrowed, linear, vector or union values"),
+            (named + "let t = (say, 1)\nprint(t.1)",
+             "storing a lambda that captures a function value or dynamic view"),
+            (head + "mut fn() -> str f = () { return \"x\" }\nif true {\n    let dog = Dog(\"b\")\n"
+             "    let dyn Speaker pet = dog\n    let say = () { return pet.speak() }\n    f = say\n}\nprint(f())",
+             "'say' ends with its block while 'f' still borrows it"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
+
+    def test_builds_are_deterministic(self):
+        self.source(DYNAMIC_CAPTURES)
         images = []
         for options in (["--no-cache", "-j1"], ["-j4"], []):
             self.command("build", *options)

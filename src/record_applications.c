@@ -226,7 +226,7 @@ Type apply_type(Token *site, Record *model, const Type *types, unsigned count) {
         }
         if (t == VOID || t == NEVER || !t) error(site, "a generic argument must be a value type");
         if (!(t & TYPE_VARIABLE) && record(list_leaf(t)) && record(list_leaf(t))->view_capture)
-            unsupported(site, "storing a lambda that captures a function value");
+            unsupported(site, "storing a lambda that captures a function value or dynamic view");
         if (!(t & TYPE_VARIABLE) && !table_type(t)) {
             Record *child = record(list_leaf(t));
             if (child && child->application && height <= child->application->height)
