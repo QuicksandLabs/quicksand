@@ -97,45 +97,6 @@ const char *access_type(Type t, unsigned access) {
                   access == TEXT_GROW ? "growable" : "mutable", type_string(unqualified(t)));
 }
 
-bool implicit(Type from, Type to) {
-    if (pointer_type(from) && pointer_type(to))
-        return pointee(from) == pointee(to) && !(from & ~to & (CONST_POINTER | OPTIONAL_POINTER));
-    if ((from & TAINT) && !(to & TAINT)) return false;
-    from = unqualified(from);
-    to = unqualified(to);
-    if (from == to || from == NEVER) return true;
-    if (record(from) && record(to))
-        return derives(record(from), record(to)) || unnamed_tuple_target(record(from), record(to));
-    if (byte_string(from) && byte_string(to)) return from < to;
-    if (from == F32 && to == F64) return true;
-    if (!integer(from)) return false;
-    if (floating(to)) return !(from & WRAP) && width(from) <= (to == F32 ? 24u : 53u);
-    if (!integer(to) || ((from ^ to) & WRAP)) return false;
-    if (!unsigned_type(from) && unsigned_type(to)) return false;
-    return width(from) < width(to);
-}
-
-Type common(Type a, Type b, Token *where) {
-    if (pointer_type(a) && pointer_type(b) && ((a ^ b) & INDEX_POINTER))
-        error(where, "cannot combine indexed and direct pointer results");
-    if (!a || a == NEVER) return b;
-    if (!b || b == NEVER) return a;
-    if ((a | b) & TAINT) return common(unqualified(a), unqualified(b), where) | TAINT;
-    if (implicit(a, b)) return b;
-    if (implicit(b, a)) return a;
-    if (integer(a) && integer(b)) {
-        for (Type t = I8; t <= U64; ++t) {
-            Type candidate = t | (a & WRAP);
-            if (implicit(a, candidate) && implicit(b, candidate)) return candidate;
-        }
-    }
-    if ((floating(a) || floating(b)) && implicit(a, F64) && implicit(b, F64)) return F64;
-    if (record(a) && record(b) && record(a)->callable && record(b)->callable)
-        error(where, "choosing between function values at run time needs a declared function type, "
-                     "such as fn(int) -> int f = a if c else b");
-    error(where, "incompatible types %s and %s, use an explicit cast", type_string(a), type_string(b));
-}
-
 bool literal(Node *n) {
     return n->kind == LITERAL || (n->kind == UNARY && n->mode == NEG &&
         n->a->kind == LITERAL && (n->a->token->kind == NUMBER || n->a->token->kind == REAL));
@@ -268,7 +229,7 @@ Ref convert(Check *s, Token *t, Ref v, Type target, bool cast) {
     if (cast && (pointer_type(target) || pointer_type(v.type))) error(t, "pointer casts require unsafe");
     if (!target || v.type == target || v.type == NEVER) return v;
     if (pointer_type(target) || pointer_type(v.type)) {
-        if (!pointer_type(target) || !pointer_type(v.type) || !implicit(v.type, target))
+        if (!pointer_type(target) || !pointer_type(v.type) || !type_concrete_subtype(v.type, target))
             error(t, "cannot convert %s to %s", type_string(v.type), type_string(target));
         v.type = (target & ~INDEX_POINTER) | (v.type & INDEX_POINTER);
         return v;
@@ -278,8 +239,8 @@ Ref convert(Check *s, Token *t, Ref v, Type target, bool cast) {
         error(t, "tainted input cannot be used as %s, parse it or accept a tainted value", type_string(target));
     if (quantity(v.type) || quantity(target)) return quantity_convert(s, t, v, target, cast);
     if (unqualified(v.type) == unqualified(target) ||
-        (record(v.type) && record(target) && implicit(v.type, target)) ||
-        (string(v.type) && string(target) && implicit(v.type, target))) {
+        (record(v.type) && record(target) && type_concrete_subtype(v.type, target)) ||
+        (string(v.type) && string(target) && type_concrete_subtype(v.type, target))) {
         if (record(target) && !record(target)->count && !record(target)->view_of &&
             unqualified(v.type) != unqualified(target)) return constant(s, t, target, 0);
         if (string(target) && unqualified(v.type) != unqualified(target)) v.access = TEXT_READ;
@@ -293,7 +254,7 @@ Ref convert(Check *s, Token *t, Ref v, Type target, bool cast) {
     if (from && to && from->callable && to->callable)
         unsupported(t, "rebinding a function value to a different function");
     bool numeric = (integer(v.type) || floating(v.type)) && (integer(target) || floating(target));
-    if (!numeric || (!cast && !implicit(v.type, target))) {
+    if (!numeric || (!cast && !type_concrete_subtype(v.type, target))) {
         if (!cast && floating(v.type) && integer(target))
             error(t, "cannot convert %s to %s implicitly, use floordiv(a, b) or a checked cast",
                   type_string(v.type), type_string(target));
@@ -307,7 +268,7 @@ Ref convert(Check *s, Token *t, Ref v, Type target, bool cast) {
     }
     int dst = slots(s, t, 1);
     Instruction *i = emit(s, t, CONVERT, dst, v.slot, 0, v.type | (target << 8));
-    if (integer(target) && !implicit(v.type, target) && (!(target & WRAP) || floating(v.type)))
+    if (integer(target) && !type_concrete_subtype(v.type, target) && (!(target & WRAP) || floating(v.type)))
         fallible(s, i, PANIC);
     return reference(dst, target);
 }
@@ -329,7 +290,7 @@ Ref math_op(Check *s, Token *t, Operator op, Ref a, Ref b) {
     if (vector_type(a.type) || vector_type(b.type)) return vector_binary(s, t, op, a, b);
     if (op == MUL && (string(a.type) || string(b.type))) return text_product(s, t, a, b, false);
     bool unary = op >= NEG && op <= POS;
-    Type ty = unary ? a.type : common(a.type, b.type, t);
+    Type ty = unary ? a.type : type_concrete_join(a.type, b.type, t);
     if (op == ADD && string(ty)) return text_sum(s, t, a, b, ty);
     if (op == NOT) {
         if (unqualified(ty) != BOOL) error(t, "'!' requires bool");
@@ -411,7 +372,7 @@ Ref compare(Check *s, Token *t, Operator op, Ref a, Ref b) {
         ty = b.type;
         a = convert(s, t, a, element(ty) | (a.type & TAINT), false);
     } else {
-        ty = common(a.type, b.type, t);
+        ty = type_concrete_join(a.type, b.type, t);
         Record *r = record(ty);
         if (r) {
             if (r->capability) error(t, "cannot compare opaque capabilities");

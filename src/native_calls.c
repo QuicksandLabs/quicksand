@@ -188,7 +188,7 @@ Ref native_call(Check *s, Node *n, Type expected) {
         if (literal(nodes[i])) continue;
         args[i] = value(s, nodes[i], UNKNOWN);
         if (vector_type(args[i].type)) type = args[i].type;
-        else if (!vector_type(type)) type = common(type, args[i].type, name);
+        else if (!vector_type(type)) type = type_concrete_join(type, args[i].type, name);
     }
     for (unsigned i = first; i < arity; ++i) {
         if (!literal(nodes[i])) continue;
@@ -197,7 +197,7 @@ Ref native_call(Check *s, Node *n, Type expected) {
         Token *number = nodes[i]->kind == UNARY ? nodes[i]->a->token : nodes[i]->token;
         if (number->kind == REAL && integer(context)) context = UNKNOWN;
         args[i] = value(s, nodes[i], context);
-        if (!vector_type(type)) type = common(type, args[i].type, name);
+        if (!vector_type(type)) type = type_concrete_join(type, args[i].type, name);
     }
     bool accepts_real = kind == ABSOLUTE_VALUE || kind == INTEGER_SQRT;
     if (whole && !integer(type) && !(accepts_real && floating(type)))

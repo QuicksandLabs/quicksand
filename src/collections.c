@@ -73,7 +73,7 @@ Ref literal_list(Check *s, Node *n, Type expected, uint32_t shape, uint8_t polic
             v = snapshot(s, item->token, v, false);
         if (ty && record(ty) && !record(ty)->tuple && record(v.type) != record(ty))
             error(item->token, "collection elements need the same concrete type, use a dynamic view for subclasses");
-        ty = common(ty, v.type, item->token);
+        ty = type_concrete_join(ty, v.type, item->token);
         items[index++] = v;
     }
     index = 0;
@@ -402,7 +402,7 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     if (range) {
         Ref lo = value(s, n->b->a, UNKNOWN);
         Ref hi = value(s, n->b->b, UNKNOWN);
-        item = common(lo.type, hi.type, t);
+        item = type_concrete_join(lo.type, hi.type, t);
         if (item & TAINT) error(t, "tainted range endpoints must be parsed or bounded");
         if (!integer(item)) error(t, "range endpoints must be integers");
         lo = convert(s, t, lo, item, false);

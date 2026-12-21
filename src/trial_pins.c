@@ -10,7 +10,7 @@ static uint64_t pinned_value(TrialSite *source, Node *part) {
     Literal input = parse_literal(part, source->type, UNKNOWN);
     uint64_t value = input.bits;
     if (input.type != source->type) {
-        if (!implicit(input.type, source->type) || string(source->type) ||
+        if (!type_concrete_subtype(input.type, source->type) || string(source->type) ||
             convert_bits(input.type, source->type, input.bits, &value) != VALID)
             error(part->token, "pin expects %s", type_string(source->type));
     }

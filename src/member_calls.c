@@ -18,7 +18,7 @@ static bool fits_operands(Function *f, Ref *args, int count) {
         Type target = member_parameter(f, args[0].type, j);
         if (!target || !args[j].type) continue;
         if (!j && f->receiver) target |= args[j].type & TAINT;
-        if (!implicit(args[j].type, target)) return false;
+        if (!type_concrete_subtype(args[j].type, target)) return false;
     }
     return true;
 }
@@ -28,7 +28,7 @@ static bool more_specific(Function *a, Function *b, Type receiver) {
     for (int j = 0; j < a->count; ++j) {
         Type x = member_parameter(a, receiver, j), y = member_parameter(b, receiver, j);
         if (x == y) continue;
-        if (!x || (y && !implicit(x, y))) return false;
+        if (!x || (y && !type_concrete_subtype(x, y))) return false;
         strict = true;
     }
     return strict;

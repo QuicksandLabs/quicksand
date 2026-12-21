@@ -535,14 +535,8 @@ static bool return_statement(Check *s, Node *n) {
         if (f->test) error(n->token, "test cannot return a value");
         if (f->result_access) require_text_access(s, n->token, result, f->result_access);
         s->returned = true;
-        Type algebraic = s->instance->algebraic_result;
-        if (algebraic) {
-            if (result.type != algebraic) error(n->token, "lowering disagrees with the algebraic result type");
-            s->instance->result = algebraic;
-        } else {
-            s->inferred = common(s->inferred, result.type, n->token);
-            if (!s->instance->result) s->instance->result = s->inferred;
-        }
+        type_add_lower_bound(&s->return_bounds, result.type, n->token);
+        if (!s->instance->result) s->instance->result = s->return_bounds.representation;
     }
     if (s->returned && s->bare_return) error(n->token, "missing value on a return path");
     check_postconditions(s, result);

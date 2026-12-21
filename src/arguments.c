@@ -152,7 +152,7 @@ void literal_arguments(Check *s, Function *f, Node **pending, Extras *rest, Type
         unsigned index = variable_index(variable);
         if (hints[index] == F64) continue;
         Literal value_ref = parse_literal(expr, UNKNOWN, UNKNOWN);
-        hints[index] = common(hints[index], value_ref.type, expr->token);
+        hints[index] = type_concrete_join(hints[index], value_ref.type, expr->token);
     }
     for (int pass = 0; pass < 2; ++pass) {
         for (int i = 0; i < count; ++i) {

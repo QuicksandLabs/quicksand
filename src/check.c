@@ -306,7 +306,7 @@ void join_arm(Check *s, Join *join, Token *t, Node *n) {
     } else {
         Ref value = expression(s, n, join->expected);
         arm->value = value;
-        join->type = common(join->type, value.type, t);
+        join->type = type_concrete_join(join->type, value.type, t);
         if (value.type == NEVER || value.type == VOID) return;
         move_resource(s, t, value);
         arm->store = emit(s, t, COPY, 0, value.slot, 0, value.type);
@@ -321,7 +321,7 @@ Ref join_result(Check *s, Join *join, Token *t, Type taint) {
     for (JoinArm *arm = join->first; arm; arm = arm->next) {
         if (!arm->literal) continue;
         Literal value = parse_literal(arm->literal, UNKNOWN, join->type);
-        type = common(type, value.type, arm->literal->token);
+        type = type_concrete_join(type, value.type, arm->literal->token);
         arm->value.type = value.type;
         arm->store->imm = value.bits;
         if (string(value.type)) {

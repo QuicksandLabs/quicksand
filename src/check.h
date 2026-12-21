@@ -6,6 +6,7 @@
 #include "members.h"
 #include "rows.h"
 #include "numeric.h"
+#include "type_solver.h"
 
 typedef struct {
     int slot;
@@ -158,7 +159,7 @@ struct Check {
     unsigned *comptime_budget;
     unsigned rules;
     uint8_t profile, ceiling, row_layout, encoding;
-    Type inferred;
+    TypeBounds return_bounds;
 };
 
 static inline bool pure_clause(Check *s) {
@@ -191,8 +192,6 @@ static inline Type declared_result(Instance *i) {
 
 bool literal(Node *n);
 bool constant_name(Token *name);
-bool implicit(Type from, Type to);
-Type common(Type a, Type b, Token *where);
 Ref constant(Check *s, Token *t, Type type, uint64_t value);
 _Noreturn void constant_failure(Check *s, Token *t, Reason reason);
 Ref constant_absent(Check *s, Token *t, Type type);

@@ -29,7 +29,7 @@ static void unify_returns(Check *s) {
         if (i->tail && i->imm != NEVER && i->imm != target)
             error(i->token, "become needs the exact return type %s", type_string(target));
         if (i->op != FINISH || unqualified(i->imm) == unqualified(target) || string(target)) continue;
-        if (!implicit(i->imm, target)) error(i->token, "incompatible return types");
+        if (!type_concrete_subtype(i->imm, target)) error(i->token, "incompatible return types");
         if (pointer_type(target)) {
             i->imm = target;
             continue;
@@ -78,11 +78,8 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     Function *f = instance->function;
     Type declared = declared_result(instance);
     Node *body = function_body(program, f);
-    bool recursive_result = false;
-    instance->algebraic_result = declared ? UNKNOWN :
-        principal_default_result(program, f, body, instance->args, &recursive_result);
+    instance->seed_result = UNKNOWN;
     if (declared) instance->result = declared;
-    else if (recursive_result) instance->result = instance->algebraic_result;
     instance->first = instance->last = NULL;
     instance->resources = NULL;
     instance->fold_work = 0;
@@ -166,10 +163,14 @@ static void lower_body(Program *program, Instance *instance, int depth) {
         check_postconditions(&state, reference(0, VOID));
         emit(&state, f->name, FINISH, 0, 0, 0, VOID);
     }
-    if (instance->algebraic_result) instance->result = instance->algebraic_result;
-    else if (!declared) instance->result = state.inferred ? state.inferred :
-        state.bare_return || !complete ? VOID : NEVER;
-    else if (pointer_type(declared)) instance->result |= state.inferred & INDEX_POINTER;
+    if (!declared) {
+        instance->result = state.return_bounds.representation ? state.return_bounds.representation :
+            state.bare_return || !complete ? VOID : NEVER;
+        if (instance->seed_result && instance->seed_result != instance->result)
+            error(f->name, "checked return bounds disagree with the recursive result seed");
+    } else if (pointer_type(declared)) {
+        instance->result |= state.return_bounds.representation & INDEX_POINTER;
+    }
     if (f->member && instance->result == VOID && !updates_receiver(f))
         error(f->name, "a getter or operator must return a value");
     if (operator_function(f) && (f->member->code == CONTAINS || (f->member->code >= EQ && f->member->code <= GE)) &&
@@ -296,6 +297,11 @@ Instance *specialize_layout(Program *program, Function *f, Type *args, int depth
         if (i->context != context && !context_matches(program, i, context)) continue;
         if (i->active) {
             i->recursive = true;
+            if (!i->result && !program->skip_type_seed) {
+                bool recursive = false;
+                Type seed = principal_result_seed(program, f, function_body(program, f), i->args, &recursive);
+                if (recursive) i->result = i->seed_result = seed;
+            }
             if (!i->result) error(f->name, "recursive result is unresolved, annotate '%s'", f->name->text);
         }
         return i;

@@ -77,10 +77,10 @@ second(flag, value) { return first(flag, value) }
 print(first(true, 7), second(true, false))
 """)
         report = self.command("lower", "--inference").stdout
-        self.assertIn(b"first: algebraic result int", report)
-        self.assertIn(b"second: algebraic result bool", report)
+        self.assertRegex(report, rb"first: (recursive seed|seedable) result int")
+        self.assertRegex(report, rb"second: (recursive seed|seedable) result bool")
         self.assertEqual(self.command("run", "--no-cache").stdout, b"7 false\n")
-        old = self.command("check", "--legacy-inference", status=1)
+        old = self.command("check", "--no-type-seed", status=1)
         self.assertIn(b"recursive result is unresolved", old.stderr)
 
     def test_recursive_results_after_the_base_case_match_existing_binaries(self):
@@ -92,7 +92,7 @@ first(flag, value) {
 flag = int.parse(read_line(stdin)) == 0
 print(first(flag, 41), first(flag, true))
 """)
-        self.command("build", "--legacy-inference")
+        self.command("build", "--no-type-seed")
         reference = (self.work / "main").read_bytes()
         self.command("build", "--no-cache", "-j4")
         self.assertEqual(reference, (self.work / "main").read_bytes())
@@ -106,7 +106,7 @@ loop(flag, value) {
 }
 print(loop(false, 6))
 """)
-        self.assertIn(b"loop: existing result int", self.command("lower", "--inference").stdout)
+        self.assertIn(b"loop: checked result int", self.command("lower", "--inference").stdout)
         self.assertEqual(self.command("run").stdout, b"6\n")
 
     def test_real_calls_keep_types_and_emitted_bytes(self):
@@ -165,11 +165,11 @@ flag = int.parse(read_line(stdin)) == 0
 print(identity(7), identity(true), pick(flag, 8, 9))
 """)
         report = self.command("lower", "--inference").stdout
-        self.assertIn(b"identity: algebraic result int\n", report)
-        self.assertIn(b"identity: algebraic result bool\n", report)
-        self.assertIn(b"pick: algebraic result int\n", report)
-        self.assertNotIn(b"algebraic result", self.command("lower", "--inference", "--legacy-inference").stdout)
-        self.command("build", "--legacy-inference")
+        self.assertIn(b"identity: seedable result int\n", report)
+        self.assertIn(b"identity: seedable result bool\n", report)
+        self.assertIn(b"pick: seedable result int\n", report)
+        self.assertNotIn(b"seedable result", self.command("lower", "--inference", "--no-type-seed").stdout)
+        self.command("build", "--no-type-seed")
         reference = (self.work / "main").read_bytes()
         for flags in (("--no-cache", "-j1"), ("-j4",), ("-j4",)):
             self.command("build", *flags)
@@ -182,12 +182,12 @@ pick(flag, a, b) { return a if flag else b }
 print(pick(read_line(stdin).len() == 0, 7, 8.5))
 """
         self.source(source)
-        self.assertIn(b"pick: existing result", self.command("lower", "--inference").stdout)
-        before = self.command("run", "--legacy-inference", stdin=b"text\n")
+        self.assertIn(b"pick: checked result", self.command("lower", "--inference").stdout)
+        before = self.command("run", "--no-type-seed", stdin=b"text\n")
         after = self.command("run", stdin=b"text\n")
         self.assertEqual((before.stdout, before.stderr), (after.stdout, after.stderr))
         self.source("pick(flag, a, b) { return a if flag else b }\nprint(pick(9, 1, 2))")
-        old = self.command("check", "--legacy-inference", status=1)
+        old = self.command("check", "--no-type-seed", status=1)
         new = self.command("check", status=1)
         self.assertEqual(old.stderr, new.stderr)
 
@@ -200,7 +200,7 @@ print(pick(read_line(stdin).len() == 0, 7, 8.5))
         self.source(declarations + "print(pick(flag, false, true))\n")
         for stdin in (b"0\n", b"1\n"):
             actual = self.command("run", stdin=stdin)
-            expected = self.command("run", "--legacy-inference", stdin=stdin)
+            expected = self.command("run", "--no-type-seed", stdin=stdin)
             self.assertEqual((actual.stdout, actual.stderr), (expected.stdout, expected.stderr))
 
     def test_nested_record_reads_and_direct_calls_use_algebraic_results(self):
@@ -212,9 +212,9 @@ relay(row, other) { return choose(row, other) }
 print(relay(Row(true, Reading(17)), 8), relay(Row(false, Reading(17)), 9))
 """)
         report = self.command("lower", "--inference").stdout
-        self.assertIn(b"choose: algebraic result int\n", report)
-        self.assertIn(b"relay: algebraic result int\n", report)
-        self.command("build", "--legacy-inference")
+        self.assertIn(b"choose: seedable result int\n", report)
+        self.assertIn(b"relay: seedable result int\n", report)
+        self.command("build", "--no-type-seed")
         reference = (self.work / "main").read_bytes()
         self.command("build", "--no-cache", "-j4")
         self.assertEqual(reference, (self.work / "main").read_bytes())
@@ -227,8 +227,8 @@ relay(flag, value) { return id(value) if id(flag) else id(value) }
 print(relay(true, 15), relay(false, false))
 """)
         report = self.command("lower", "--inference").stdout
-        self.assertIn(b"relay: algebraic result int\n", report)
-        self.assertIn(b"relay: algebraic result bool\n", report)
+        self.assertIn(b"relay: seedable result int\n", report)
+        self.assertIn(b"relay: seedable result bool\n", report)
         self.assertEqual(self.command("run").stdout, b"15 false\n")
 
     def test_effectful_callees_and_unresolved_recursion_keep_existing_checks(self):
@@ -238,10 +238,10 @@ relay(value) { return observe(value) }
 print(relay(4))
 """)
         report = self.command("lower", "--inference").stdout
-        self.assertIn(b"relay: existing result int\n", report)
+        self.assertIn(b"relay: checked result int\n", report)
         self.assertEqual(self.command("run").stdout, b"4\n4\n")
         self.source("left(x) { return right(x) }\nright(x) { return left(x) }\nprint(left(1))")
-        old = self.command("check", "--legacy-inference", status=1)
+        old = self.command("check", "--no-type-seed", status=1)
         new = self.command("check", status=1)
         self.assertEqual(old.stderr, new.stderr)
 
@@ -266,13 +266,13 @@ pick(flag, row, other) {
 flag = int.parse(read_line(stdin)) == 0
 print(pick(flag, Reading(17), 8))
 """)
-        self.assertIn(b"pick: algebraic result int", self.command("lower", "--inference").stdout)
-        self.command("build", "--legacy-inference")
+        self.assertIn(b"pick: seedable result int", self.command("lower", "--inference").stdout)
+        self.command("build", "--no-type-seed")
         reference = (self.work / "main").read_bytes()
         self.command("build", "--no-cache", "-j4")
         self.assertEqual(reference, (self.work / "main").read_bytes())
         for data, value in ((b"0\n", b"17\n"), (b"1\n", b"8\n")):
-            expected = self.command("run", "--legacy-inference", stdin=data)
+            expected = self.command("run", "--no-type-seed", stdin=data)
             self.assertEqual(self.command("run", stdin=data).stdout, expected.stdout)
             self.assertEqual(expected.stdout, value)
 
@@ -290,9 +290,9 @@ print(pick(flag, Reading(17), 8))
         self.source("\n".join(source))
         report = self.command("lower", "--inference").stdout
         for i, kind in enumerate(kinds):
-            self.assertIn(f"pick{i}: algebraic result {kind}\n".encode(), report)
+            self.assertIn(f"pick{i}: seedable result {kind}\n".encode(), report)
         for data in (b"0\n", b"1\n"):
-            before = self.command("run", "--legacy-inference", "--no-cache", stdin=data)
+            before = self.command("run", "--no-type-seed", "--no-cache", stdin=data)
             after = self.command("run", "--no-cache", stdin=data)
             self.assertEqual((before.stdout, before.stderr), (after.stdout, after.stderr))
 
@@ -312,9 +312,9 @@ flag = int.parse(read_line(stdin)) == 0
 print(change(flag, 5, 8), change(flag, false, true))
 """)
         report = self.command("lower", "--inference").stdout
-        self.assertIn(b"change: algebraic result int", report)
-        self.assertIn(b"change: algebraic result bool", report)
-        self.command("build", "--legacy-inference")
+        self.assertIn(b"change: seedable result int", report)
+        self.assertIn(b"change: seedable result bool", report)
+        self.command("build", "--no-type-seed")
         reference = (self.work / "main").read_bytes()
         self.command("build", "--no-cache", "-j4")
         self.assertEqual(reference, (self.work / "main").read_bytes())
@@ -324,7 +324,7 @@ print(change(flag, 5, 8), change(flag, false, true))
     def test_writes_do_not_widen_or_replace_the_storage_type(self):
         source = "change(a, b) { mut value = a; value = b; return value }"
         self.source(source + "\nprint(change(7, false))")
-        old = self.command("check", "--legacy-inference", status=1)
+        old = self.command("check", "--no-type-seed", status=1)
         new = self.command("check", status=1)
         self.assertEqual(old.stderr, new.stderr)
         check = self.command("check", "--check-principal", "change", status=1)
@@ -332,7 +332,7 @@ print(change(flag, 5, 8), change(flag, false, true))
 
         self.source(source + "\nprint(change((int64) 7, (int8) 3))")
         self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"3\n")
-        self.assertIn(b"change: existing result int64", self.command("lower", "--inference").stdout)
+        self.assertIn(b"change: checked result int64", self.command("lower", "--inference").stdout)
 
     def test_explicit_scalar_parameter_types_constrain_the_result(self):
         source = """
@@ -350,8 +350,8 @@ relay(flag, left, right) { return change(flag, left, right) }
 print(relay(true, (int64) 7, (int64) 8), relay(false, (int64) 3, (int64) 4))
 """)
         report = self.command("lower", "--inference").stdout
-        self.assertIn(b"change: algebraic result int64", report)
-        self.assertIn(b"relay: algebraic result int64", report)
+        self.assertIn(b"change: seedable result int64", report)
+        self.assertIn(b"relay: seedable result int64", report)
         self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"8 3\n")
 
     def test_scalar_annotations_fix_local_storage_before_subsequent_writes(self):
@@ -361,10 +361,10 @@ print(relay(true, (int64) 7, (int64) 8), relay(false, (int64) 3, (int64) 4))
         self.assertIn(b"store t0 into int64", out)
         self.assertIn(b"store t1 into int64", out)
         self.source(source + "\nprint(change((int64) 9, (int64) 3))")
-        self.assertIn(b"change: algebraic result int64", self.command("lower", "--inference").stdout)
+        self.assertIn(b"change: seedable result int64", self.command("lower", "--inference").stdout)
         self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"3\n")
         self.source(source + "\nprint(change((int8) 9, (int8) 3))")
-        self.assertIn(b"change: existing result int64", self.command("lower", "--inference").stdout)
+        self.assertIn(b"change: checked result int64", self.command("lower", "--inference").stdout)
         self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"3\n")
 
     def test_implicit_call_conversion_stays_with_ordinary_argument_rules(self):
@@ -373,7 +373,7 @@ view(bool flag, int64 v) { return v if flag else v }
 relay(flag, v) { return view(flag, v) }
 print(relay(true, (int8) 4))
 """)
-        self.assertIn(b"relay: existing result int64", self.command("lower", "--inference").stdout)
+        self.assertIn(b"relay: checked result int64", self.command("lower", "--inference").stdout)
         self.assertEqual(self.command("run").stdout, b"4\n")
 
     def test_compound_writes_keep_existing_operation_checks(self):
@@ -381,7 +381,7 @@ print(relay(true, (int8) 4))
 change(x, y) { mut value = x; value |= y; return value }
 print(change(5, 8))
 """)
-        self.assertIn(b"change: existing result int", self.command("lower", "--inference").stdout)
+        self.assertIn(b"change: checked result int", self.command("lower", "--inference").stdout)
         self.assertEqual(self.command("run").stdout, b"13\n")
 
     def test_duplicate_or_immutable_reassignment_preserves_diagnostics(self):
@@ -389,7 +389,7 @@ print(change(5, 8))
                            "let y = x; y = false"):
             with self.subTest(statements=statements):
                 self.source(f"bad(x) {{ {statements}; return x }}\nprint(bad(true))")
-                before = self.command("check", "--legacy-inference", status=1)
+                before = self.command("check", "--no-type-seed", status=1)
                 after = self.command("check", status=1)
                 self.assertEqual(before.stderr, after.stderr)
 
@@ -414,8 +414,8 @@ select(flag, nested, left, center, right) {
 flag = int.parse(read_line(stdin)) == 0
 print(select(flag, true, 1, 3, 5), select(flag, false, 2, 4, 6))
 """)
-        self.assertIn(b"select: algebraic result int", self.command("lower", "--inference").stdout)
-        self.command("build", "--legacy-inference")
+        self.assertIn(b"select: seedable result int", self.command("lower", "--inference").stdout)
+        self.command("build", "--no-type-seed")
         reference = (self.work / "main").read_bytes()
         self.command("build", "--no-cache", "-j4")
         self.assertEqual(reference, (self.work / "main").read_bytes())
@@ -427,15 +427,15 @@ print(select(flag, true, 1, 3, 5), select(flag, false, 2, 4, 6))
 select(flag, a, b) { if flag { return a } else { return b } }
 print(select(int.parse(read_line(stdin)) == 0, 7, 8.5))
 """)
-        self.assertIn(b"select: existing result double", self.command("lower", "--inference").stdout)
+        self.assertIn(b"select: checked result double", self.command("lower", "--inference").stdout)
         self.assertEqual(self.command("run", stdin=b"0\n").stdout, b"7.0\n")
         self.source("select(flag, a) { if flag { return a } }\nprint(select(true, 7))")
-        before = self.command("check", "--legacy-inference", status=1)
+        before = self.command("check", "--no-type-seed", status=1)
         after = self.command("check", status=1)
         self.assertEqual(before.stderr, after.stderr)
         self.assertIn(b"missing return", after.stderr)
         self.source("select(flag, a) { if flag { let local = a }; return local }\nprint(select(true, 7))")
-        before = self.command("check", "--legacy-inference", status=1)
+        before = self.command("check", "--no-type-seed", status=1)
         after = self.command("check", status=1)
         self.assertEqual(before.stderr, after.stderr)
 
@@ -454,11 +454,11 @@ flag = int.parse(read_line(stdin)) == 0
 print(qualified(flag, 7, 8), direct(flag, false, true))
 """)
         report = self.command("lower", "--inference").stdout
-        self.assertIn(b"qualified: algebraic result int", report)
-        self.assertIn(b"direct: algebraic result bool", report)
+        self.assertIn(b"qualified: seedable result int", report)
+        self.assertIn(b"direct: seedable result bool", report)
         out = self.command("lower", "--principal", "qualified").stdout
         self.assertIn(b"t0 <: bool", out)
-        self.command("build", "--legacy-inference")
+        self.command("build", "--no-type-seed")
         reference = (self.work / "main").read_bytes()
         self.command("build", "-j4")
         self.assertEqual(reference, (self.work / "main").read_bytes())
@@ -469,10 +469,68 @@ print(qualified(flag, 7, 8), direct(flag, false, true))
     def test_qualified_imports_do_not_accept_private_members(self):
         (self.work / "hidden.q").write_text("_hidden(x) { return x }\n")
         self.source('#import "hidden.q" as h\ncall(x) { return h._hidden(x) }\nprint(call(7))')
-        before = self.command("check", "--legacy-inference", status=1)
+        before = self.command("check", "--no-type-seed", status=1)
         after = self.command("check", status=1)
         self.assertEqual(before.stderr, after.stderr)
         self.assertIn(b"private", after.stderr)
+
+    def test_checked_bounds_cover_non_scalar_values_and_effectful_functions(self):
+        self.source("""
+recordout(flag, a, b) {
+    if flag { return a }
+    print(false)
+    return b
+}
+listout(flag, a, b) {
+    if flag { return a }
+    return b
+}
+wordout(flag, a, b) {
+    if flag { return a }
+    return b
+}
+class Pair { int key; bool valid }
+flag = int.parse(read_line(stdin)) == 0
+print(recordout(flag, Pair(1, true), Pair(2, false)).key)
+print(listout(flag, [3, 4], [5, 6]))
+print(wordout(flag, "aa", "bb"))
+""")
+        report = self.command("lower", "--inference").stdout
+        self.assertIn(b"recordout: checked result Pair", report)
+        self.assertIn(b"listout: checked result list(int)", report)
+        self.assertIn(b"wordout: checked result", report)
+        for data, expected in ((b"0\n", b"1\n[3, 4]\naa\n"),
+                               (b"1\n", b"false\n2\n[5, 6]\nbb\n")):
+            self.assertEqual(self.command("run", stdin=data).stdout, expected)
+
+    def test_concrete_lower_bound_joins_keep_integer_representations(self):
+        self.source("""
+choose(flag, a, b) { if flag { return a }; return b }
+flag = int.parse(read_line(stdin)) == 0
+print(choose(flag, (int8) -12, (uint8) 250))
+print(choose(flag, (int16) -1000, (uint16) 57000))
+""")
+        report = self.command("lower", "--inference").stdout
+        self.assertIn(b"choose: checked result int16", report)
+        self.assertIn(b"choose: checked result int", report)
+        self.assertEqual(self.command("run", stdin=b"0\n").stdout, b"-12\n-1000\n")
+        self.assertEqual(self.command("run", stdin=b"1\n").stdout, b"250\n57000\n")
+
+    def test_solver_accepts_wide_functions_records_and_local_scopes(self):
+        names = ", ".join(f"arg{i}" for i in range(64))
+        values = ", ".join(str(i) for i in range(64))
+        self.source(f"wide({names}) {{ return arg63 }}\nprint(wide({values}))")
+        report = self.command("lower", "--principal", "wide").stdout
+        self.assertIn(b"arg63: t63) -> t63", report)
+        self.assertEqual(self.command("run", "--check-principal", "wide").stdout, b"63\n")
+        names = "; ".join(f"int field{i}" for i in range(18))
+        values = ", ".join(str(i) for i in range(18))
+        aliases = "; ".join(f"let alias{i} = arg" for i in range(18))
+        self.source(f"class Wide {{ {names} }}\nread(arg) {{ {aliases}; return alias17.field17 }}\n"
+                    f"print(read(Wide({values})))")
+        report = self.command("lower", "--principal", "read").stdout
+        self.assertIn(b"t0 <: {field17: t1}", report)
+        self.assertEqual(self.command("run", "--check-principal", "read").stdout, b"17\n")
 
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("increment(x) { return x + 1 }", "increment", 1)

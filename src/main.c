@@ -233,8 +233,8 @@ static int compile(Program *program, int argc, char **argv) {
         } else if ((equal(command, "test") || covering) && equal(arg, "--examples")) {
             if (program->examples) fatal("duplicate --examples");
             program->examples = true;
-        } else if (equal(arg, "--legacy-inference")) {
-            program->legacy_inference = true;
+        } else if (equal(arg, "--no-type-seed")) {
+            program->skip_type_seed = true;
         } else if (equal(command, "lower") && equal(arg, "--inference")) {
             inference_report = true;
         } else if ((build || check || equal(command, "run")) && equal(arg, "--check-principal")) {
@@ -351,7 +351,7 @@ static int compile(Program *program, int argc, char **argv) {
     }
     if (principal && forms) fatal("--principal cannot be combined with --forms");
     if (inference_report && (forms || principal)) fatal("--inference needs its own report");
-    if (principal || principal_check || program->legacy_inference || inference_report) program->no_cache = true;
+    if (principal || principal_check || program->skip_type_seed || inference_report) program->no_cache = true;
     if (notebook && (!path || !notebook_path(path))) fatal("expected a .q.md notebook");
     if (interleave && patch) fatal("--interleave and --patch require separate checks");
     if (program->trial_options && program->trial_options->replay && program->no_cache)
@@ -508,9 +508,11 @@ static int compile(Program *program, int argc, char **argv) {
             for (Instance *i = program->instances; i; i = i->next) {
                 if (!i->retained || i->function->implicit || i->function->name->source != &program->root->source)
                     continue;
+                bool recursive = false;
+                Type seed = principal_result_seed(program, i->function, function_body(program, i->function),
+                                                     i->args, &recursive);
                 printf("%s: %s result %s\n", i->function->name->text,
-                       i->algebraic_result ? "algebraic" : "existing",
-                       type_string(i->result));
+                       i->seed_result ? "recursive seed" : seed ? "seedable" : "checked", type_string(i->result));
             }
         } else if (hint) hints(program, topic);
         else if (layout) layout_report(program);

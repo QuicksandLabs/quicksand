@@ -1123,7 +1123,7 @@ Ref call(Check *s, Node *n, Type expected) {
         if (wide_string(v.type) || wide_string(constructor)) return transcode(s, name, v, constructor);
         int dst = slots(s, name, 1);
         Type type = constructor | (v.type & TAINT);
-        if (implicit(v.type, type)) return convert(s, name, v, type, false);
+        if (type_concrete_subtype(v.type, type)) return convert(s, name, v, type, false);
         fallible(s, emit(s, name, STRING_OP, dst, v.slot, 0, VALIDATE | (type << 8)), ERROR);
         return reference(dst, type);
     }

@@ -85,7 +85,7 @@ void bind_range_generator(Check *s, Node *assignment) {
     check_closed(generator->c, generator->name, 0);
     Ref lo = value(s, range->a, UNKNOWN);
     Ref hi = value(s, range->b, UNKNOWN);
-    Type item = common(lo.type, hi.type, range->token);
+    Type item = type_concrete_join(lo.type, hi.type, range->token);
     if (!integer(item) || (item & TAINT)) error(range->token, "expected untainted integer range endpoints");
     Type counter = width(item) < 64 ? I64 : item;
     lo = convert(s, range->token, lo, counter, false);

@@ -2,7 +2,7 @@
 #include "check.h"
 #include <string.h>
 
-enum { SOLVER_TYPES = 256, SOLVER_EDGES = 4096, SOLVER_WORK = 1 << 20 };
+enum { SOLVER_TYPES = 512, SOLVER_EDGES = 8192, SOLVER_WORK = 1 << 20 };
 
 typedef struct {
     TypeTerm term;
@@ -23,6 +23,54 @@ struct TypeSolver {
     unsigned store_count;
     unsigned node_count, node_capacity, edge_count, edge_capacity, variables, work;
 };
+
+bool type_concrete_subtype(Type from, Type to) {
+    if (pointer_type(from) && pointer_type(to))
+        return pointee(from) == pointee(to) && !(from & ~to & (CONST_POINTER | OPTIONAL_POINTER));
+    if ((from & TAINT) && !(to & TAINT)) return false;
+    from = unqualified(from);
+    to = unqualified(to);
+    if (from == to || from == NEVER) return true;
+    if (record(from) && record(to))
+        return derives(record(from), record(to)) || unnamed_tuple_target(record(from), record(to));
+    if (byte_string(from) && byte_string(to)) return from < to;
+    if (from == F32 && to == F64) return true;
+    if (!integer(from)) return false;
+    if (floating(to)) return !(from & WRAP) && width(from) <= (to == F32 ? 24u : 53u);
+    if (!integer(to) || ((from ^ to) & WRAP)) return false;
+    if (!unsigned_type(from) && unsigned_type(to)) return false;
+    return width(from) < width(to);
+}
+
+/*
+ * Materialize the least concrete representation supported by the language.
+ * Keep the language's order-sensitive conversion and diagnostic policy here:
+ * a symbolic union may exist even when this ABI boundary has no representation.
+ */
+Type type_concrete_join(Type a, Type b, Token *where) {
+    if (pointer_type(a) && pointer_type(b) && ((a ^ b) & INDEX_POINTER))
+        error(where, "cannot combine indexed and direct pointer results");
+    if (!a || a == NEVER) return b;
+    if (!b || b == NEVER) return a;
+    if ((a | b) & TAINT) return type_concrete_join(unqualified(a), unqualified(b), where) | TAINT;
+    if (type_concrete_subtype(a, b)) return b;
+    if (type_concrete_subtype(b, a)) return a;
+    if (integer(a) && integer(b)) {
+        for (Type t = I8; t <= U64; ++t) {
+            Type candidate = t | (a & WRAP);
+            if (type_concrete_subtype(a, candidate) && type_concrete_subtype(b, candidate)) return candidate;
+        }
+    }
+    if ((floating(a) || floating(b)) && type_concrete_subtype(a, F64) && type_concrete_subtype(b, F64)) return F64;
+    if (record(a) && record(b) && record(a)->callable && record(b)->callable)
+        error(where, "choosing between function values at run time needs a declared function type, "
+                     "such as fn(int) -> int f = a if c else b");
+    error(where, "incompatible types %s and %s, use an explicit cast", type_string(a), type_string(b));
+}
+
+void type_add_lower_bound(TypeBounds *bounds, Type lower, Token *site) {
+    bounds->representation = type_concrete_join(bounds->representation, lower, site);
+}
 
 static TypeTermId shape(TypeSolver *s, TypeTermKind kind, Token *site) {
     if (s->node_count == SOLVER_TYPES) error(site, "type solver term limit reached");
@@ -85,7 +133,7 @@ void type_check_stores(TypeSolver *s, bool concrete) {
          */
         if (!value || !storage) {
             if (concrete) unsupported(bound->site, "unresolved mutable storage type in principal inference");
-        } else if (!implicit(value, storage)) {
+        } else if (!type_concrete_subtype(value, storage)) {
             error(bound->site, "incompatible store type in algebraic inference");
         }
     }
@@ -106,7 +154,7 @@ void type_solve(TypeSolver *s) {
         if (a->term.kind == VARIABLE_SHAPE || b->term.kind == VARIABLE_SHAPE) continue;
         if (a->term.kind == FUNCTION_SHAPE && b->term.kind == FUNCTION_SHAPE && a->term.count == b->term.count) {
             for (unsigned j = 0; j < a->term.count; ++j)
-                type_require_subtype(s, b->term.args[j], a->term.args[j], bound.site);
+                type_require_subtype(s, type_arguments_of(&b->term)[j], type_arguments_of(&a->term)[j], bound.site);
             type_require_subtype(s, a->term.result, b->term.result, bound.site);
         } else if (a->term.kind == FIELD_SHAPE && b->term.kind == FIELD_SHAPE &&
                    is(a->term.field, b->term.field->text)) {
@@ -114,7 +162,7 @@ void type_solve(TypeSolver *s) {
         } else if (a->term.kind == RECORD_SHAPE && b->term.kind == FIELD_SHAPE) {
             bool found = false;
             for (unsigned j = 0; j < a->term.count; ++j) {
-                const TypeTerm *field = type_term(s, a->term.args[j]);
+                const TypeTerm *field = type_term(s, type_arguments_of(&a->term)[j]);
                 if (!is(field->field, b->term.field->text)) continue;
                 type_require_subtype(s, field->result, b->term.result, bound.site);
                 found = true;
@@ -122,7 +170,7 @@ void type_solve(TypeSolver *s) {
             }
             if (!found) error(bound.site, "algebraic inference requires field '%s'", b->term.field->text);
         } else if (a->term.kind != ATOM_SHAPE || b->term.kind != ATOM_SHAPE ||
-                   a->term.atom != b->term.atom) {
+                   !type_concrete_subtype(a->term.atom, b->term.atom)) {
             error(bound.site, "incompatible types in algebraic inference");
         }
     }
@@ -162,13 +210,23 @@ TypeTermId type_atom(TypeSolver *s, Type atom, Token *site) {
     return id;
 }
 
+static void shape_arguments(TypeTerm *term, const TypeTermId *args, unsigned count) {
+    term->count = count;
+    if (count > TYPE_INLINE_ARGUMENTS) {
+        TypeTermId *copy = allocate(count * sizeof(*copy));
+        memcpy(copy, args, count * sizeof(*copy));
+        term->extra_args = copy;
+    } else if (count) {
+        memcpy(term->inline_args, args, count * sizeof(*args));
+    }
+}
+
 TypeTermId type_function(TypeSolver *s, const TypeTermId *args, unsigned count, TypeTermId result, Token *site) {
-    if (count > TYPE_SOLVER_ARGUMENTS) error(site, "type solver argument limit reached");
+    if (count > MAX_ARGS) error(site, "type solver argument limit reached");
     TypeTermId id = shape(s, FUNCTION_SHAPE, site);
     TypeTerm *t = &s->nodes[id].term;
-    t->count = count;
     t->result = result;
-    for (unsigned j = 0; j < count; ++j) t->args[j] = args[j];
+    shape_arguments(t, args, count);
     return id;
 }
 
@@ -181,11 +239,10 @@ TypeTermId type_field(TypeSolver *s, Token *name, TypeTermId result) {
 }
 
 TypeTermId type_record(TypeSolver *s, const TypeTermId *fields, unsigned count, Token *site) {
-    if (count > TYPE_SOLVER_ARGUMENTS) error(site, "type solver field limit reached");
+    if (count > MAX_ARGS) error(site, "type solver field limit reached");
     TypeTermId id = shape(s, RECORD_SHAPE, site);
     TypeTerm *term = &s->nodes[id].term;
-    term->count = count;
-    for (unsigned j = 0; j < count; ++j) term->args[j] = fields[j];
+    shape_arguments(term, fields, count);
     return id;
 }
 

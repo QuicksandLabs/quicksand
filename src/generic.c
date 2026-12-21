@@ -253,7 +253,7 @@ static void require_view(TypeRule *rule, TypeRule *view, Token *site) {
               bound, signature->count);
     for (int j = 0; j < f->count; ++j) {
         Type declared = signature->params[j].type, accepted = f->params[j].type;
-        if (accepted != declared && !implicit(declared, accepted))
+        if (accepted != declared && !type_concrete_subtype(declared, accepted))
             error(site, "argument %d of %s takes %s, but %s passes %s", j + 1, name, type_string(accepted),
                   bound, type_string(declared));
         if (f->params[j].text_access > signature->params[j].text_access)
@@ -330,7 +330,7 @@ static Type require_callable(Check *s, TypeRule *rule, Type type, Token *site) {
             continue;
         }
         Type declared = signature->params[j].type;
-        if (param.type && param.type != declared && !implicit(declared, param.type))
+        if (param.type && param.type != declared && !type_concrete_subtype(declared, param.type))
             error(site, "parameter '%s' of %s takes %s, but %s passes %s", param.name->text, name,
                   type_string(param.type), bound, type_string(declared));
         args[j] = param.type ? param.type : declared;

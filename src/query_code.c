@@ -117,7 +117,7 @@ static const char *current_span(QRun *run) {
 static bool subtype(QExecution *exec, const char *from, const char *to) {
     if (q_same(from, to)) return true;
     Type a = type_name(from), b = type_name(to);
-    if (a || b) return a && b && implicit(a, b);
+    if (a || b) return a && b && type_concrete_subtype(a, b);
     const QTable *types = &exec->index->tables[QT_TYPES];
     unsigned name = q_column(types, "name"), base = q_column(types, "base");
     for (unsigned depth = 0; depth < types->count; ++depth) {

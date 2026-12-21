@@ -66,8 +66,8 @@ Ref table_literal(Check *s, Node *n, Type expected) {
     int index = 0;
     for (Node *entry = n->a; entry; entry = entry->next) {
         Entry pair = table_pair(s, entry, type);
-        key = common(key, pair.key.type, entry->token);
-        item = common(item, pair.value.type, entry->token);
+        key = type_concrete_join(key, pair.key.type, entry->token);
+        item = type_concrete_join(item, pair.value.type, entry->token);
         entries[index++] = pair;
     }
     if (!type) type = checked_table(n->token, key, item, n->mode >= BUILD_FLAT_DICT);

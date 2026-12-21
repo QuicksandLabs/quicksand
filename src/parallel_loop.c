@@ -183,7 +183,7 @@ static void endpoints(Check *s, ParallelLoop *loop, Ref *args) {
     if (lookup(s, loop->index, false)) error(loop->index, "parallel counter must be local to the loop");
     Ref lo = snapshot(s, first->token, value(s, first, declared), false);
     Ref hi = value(s, last, UNKNOWN);
-    Type type = n->kind == EACH ? common(lo.type, hi.type, n->token) : lo.type;
+    Type type = n->kind == EACH ? type_concrete_join(lo.type, hi.type, n->token) : lo.type;
     if (!integer(type) || (type & TAINT)) error(n->token, "parallel range requires untainted integer endpoints");
     args[0] = convert(s, first->token, lo, type, false);
     args[1] = convert(s, last->token, hi, type, false);

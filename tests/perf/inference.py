@@ -47,7 +47,7 @@ def workloads(scale):
     }
 
 
-def compare(qs, work, repeats, scale):
+def compare(qs, reference, work, repeats, scale):
     rng = random.Random(781991)
     source = work / "main.q"
     (work / "helper.q").write_text("select(flag, a, b) { return a if flag else b }\n")
@@ -59,10 +59,11 @@ def compare(qs, work, repeats, scale):
             order = [0, 1]
             rng.shuffle(order)
             for mode in order:
-                options = [] if mode else ["--legacy-inference"]
+                compiler = qs if mode or reference is None else reference
+                options = ["--no-type-seed"] if not mode and reference is None else []
                 image = work / f"image-{mode}"
                 start = time.monotonic_ns()
-                result = subprocess.run([qs, "build", "--no-cache", "-j1", *options, source, "-o", image],
+                result = subprocess.run([compiler, "build", "--no-cache", "-j1", *options, source, "-o", image],
                                         cwd=work, capture_output=True, timeout=60)
                 elapsed = (time.monotonic_ns() - start) / 1e6
                 if result.returncode:
@@ -82,7 +83,7 @@ def compare(qs, work, repeats, scale):
               f"range {ranges} ms, {len(images[0])} identical bytes")
 
 
-def compare_examples(qs, work):
+def compare_examples(qs, reference, work):
     tests = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(tests))
     from example_checks import directives
@@ -92,10 +93,10 @@ def compare_examples(qs, work):
         targets, _ = directives(source.read_text(encoding="utf-8"))
         for target in targets:
             images = []
-            for mode in (["--legacy-inference"], []):
+            for compiler, mode in ((reference, []) if reference else (qs, ["--no-type-seed"]), (qs, [])):
                 binary = work / "example-image"
                 target_option = [] if target == "x86-64" else [f"--target={target}"]
-                command = [qs, "build", "--no-cache", "-j1", *target_option, *mode, source, "-o", binary]
+                command = [compiler, "build", "--no-cache", "-j1", *target_option, *mode, source, "-o", binary]
                 result = subprocess.run(command, cwd=work, capture_output=True, timeout=60)
                 if result.returncode:
                     raise SystemExit(f"{source.name} ({target}): {result.stderr.decode(errors='replace')}")
@@ -108,8 +109,9 @@ def compare_examples(qs, work):
 
 
 def main():
-    cli = argparse.ArgumentParser(description="Compare old and default inference on the same host")
+    cli = argparse.ArgumentParser(description="Compare two compiler binaries on the same host")
     cli.add_argument("--qs", type=Path, default=Path(__file__).resolve().parents[2] / "qs")
+    cli.add_argument("--reference-qs", type=Path, help="Baseline compiler; without this, compare with recursion seeding disabled")
     cli.add_argument("--examples", action="store_true", help="Compare actual examples instead of timing workloads")
     cli.add_argument("--repeats", type=int, default=11)
     cli.add_argument("--scale", type=int, choices=(1, 2, 4), default=1)
@@ -117,10 +119,11 @@ def main():
     if not 3 <= args.repeats <= 100:
         cli.error("--repeats must be 3 through 100")
     with tempfile.TemporaryDirectory(prefix="qs-inference-", dir="/tmp") as name:
+        reference = args.reference_qs.resolve() if args.reference_qs else None
         if args.examples:
-            compare_examples(args.qs.resolve(), Path(name))
+            compare_examples(args.qs.resolve(), reference, Path(name))
         else:
-            compare(args.qs.resolve(), Path(name), args.repeats, args.scale)
+            compare(args.qs.resolve(), reference, Path(name), args.repeats, args.scale)
 
 
 if __name__ == "__main__":

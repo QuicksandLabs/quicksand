@@ -177,7 +177,7 @@ Ref interpolate(Check *s, Node *n) {
         if (v.known && !v.text->imm) continue;
         if (type && wide_string(type) != wide_string(output))
             error(part->token, "mixing utf16 and byte strings requires an explicit conversion");
-        type = common(type, output, part->token);
+        type = type_concrete_join(type, output, part->token);
         if (v.known) {
             capacity += v.text->imm;
         } else {

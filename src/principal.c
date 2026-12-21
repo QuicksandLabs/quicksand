@@ -4,7 +4,7 @@
 
 #include "type_solver.h"
 
-enum { PRINCIPAL_DEPTH = 64, PRINCIPAL_LOCALS = 8 };
+enum { PRINCIPAL_DEPTH = 64, INLINE_LOCALS = 8 };
 
 typedef struct Binding {
     Token *name;
@@ -41,7 +41,7 @@ typedef struct PrincipalScope {
     const struct PrincipalScope *parent;
     const Binding *locals;
     TypeTermId *cycle;
-    TypeTermId parameters[TYPE_SOLVER_ARGUMENTS];
+    TypeTermId parameters[MAX_ARGS];
 } PrincipalScope;
 
 static Function *find_function(Program *p, const char *name, Token *site) {
@@ -141,10 +141,10 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         unsigned callee = named ? named_type(s, scope, named, n->token, depth) :
                                   expression_type(s, scope, n->a, depth + 1);
         unsigned result = type_variable(s->solver, n->token);
-        TypeTermId args[TYPE_SOLVER_ARGUMENTS];
+        TypeTermId args[MAX_ARGS];
         unsigned count = 0;
         for (Node *arg = n->b; arg; arg = arg->next) {
-            if (arg->name || arg->mode || arg->a->kind == SPREAD || count == TYPE_SOLVER_ARGUMENTS)
+            if (arg->name || arg->mode || arg->a->kind == SPREAD || count == MAX_ARGS)
                 unsupported(arg->token, "these arguments in principal inference");
             args[count++] = expression_type(s, scope, arg->a, depth + 1);
         }
@@ -177,7 +177,7 @@ static void print_shape(const Inference *s, unsigned id) {
         printf("(");
         for (unsigned i = 0; i < t->count; ++i) {
             if (i) printf(", ");
-            print_shape(s, t->args[i]);
+            print_shape(s, type_arguments_of(t)[i]);
         }
         printf(") -> ");
         print_shape(s, t->result);
@@ -186,7 +186,7 @@ static void print_shape(const Inference *s, unsigned id) {
         printf("{");
         for (unsigned j = 0; j < t->count; ++j) {
             if (j) printf(", ");
-            const TypeTerm *field = type_term(s->solver, t->args[j]);
+            const TypeTerm *field = type_term(s->solver, type_arguments_of(t)[j]);
             printf("%s: ", field->field->text);
             print_shape(s, field->result);
         }
@@ -233,7 +233,7 @@ static void merge_result(const FlowDriver *driver, void *driver_state, ResultFlo
 
 static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Function *function,
                                const Binding *bindings, Node *body, unsigned depth) {
-    Binding locals[PRINCIPAL_LOCALS];
+    Binding locals[INLINE_LOCALS];
     unsigned count = 0;
     ResultFlow flow = {.valid = true};
     for (Node *n = body; n; n = n->next) {
@@ -255,7 +255,7 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
                     return (ResultFlow){0};
                 continue;
             }
-            if (count == PRINCIPAL_LOCALS || parameter_index(function, name) >= 0 || prior) {
+            if (parameter_index(function, name) >= 0 || prior) {
                 driver->reject(name, "this local binding in principal inference");
                 return (ResultFlow){0};
             }
@@ -265,8 +265,9 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
                 type = driver->annotation(driver_state, type, n->type, name);
                 if (type == flow_unknown) return (ResultFlow){0};
             }
-            locals[count] = (Binding){.name = name, .type = type, .previous = bindings, .writable = n->mode == 2};
-            bindings = &locals[count++];
+            Binding *entry = count < INLINE_LOCALS ? &locals[count++] : allocate(sizeof(*entry));
+            *entry = (Binding){.name = name, .type = type, .previous = bindings, .writable = n->mode == 2};
+            bindings = entry;
         } else if (n->kind == RETURN && n->a) {
             unsigned type = driver->expression(driver_state, bindings, n->a, depth, false);
             if (type == flow_unknown) return (ResultFlow){0};
@@ -353,7 +354,7 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
     Node *body = function_body(s->program, f)->a;
     if (!body ||
         f->scheme || f->result || f->outcomes || f->contracts || f->targets ||
-        f->heap || f->stack || f->recursion || f->count > TYPE_SOLVER_ARGUMENTS)
+        f->heap || f->stack || f->recursion || f->count > MAX_ARGS)
         unsupported(f->name, "this declaration in principal inference");
     TypeTermId cycle = 0;
     PrincipalScope scope = {.function = f, .parent = parent, .cycle = &cycle};
@@ -383,11 +384,11 @@ static TypeTermId concrete_shape(TypeSolver *s, Type type, Module *scope, Token 
     if (depth == PRINCIPAL_DEPTH) error(site, "principal inference concrete type nesting limit reached");
     if (type == BOOL || (type >= I8 && type <= F64)) return type_atom(s, type, site);
     Record *r = record(type);
-    if (!r || r->type != type || r->module != scope || r->count > TYPE_SOLVER_ARGUMENTS || r->tuple ||
+    if (!r || r->type != type || r->module != scope || r->count > MAX_ARGS || r->tuple ||
         r->properties || r->inherited || r->base || r->dynamic || r->application ||
         r->pool || r->links || r->tag_type || r->callable || r->constrained || r->destroyers)
         unsupported(site, "this concrete argument type in principal inference");
-    TypeTermId fields[TYPE_SOLVER_ARGUMENTS];
+    TypeTermId fields[MAX_ARGS];
     unsigned count = 0;
     for (int j = 0; j < r->count; ++j) {
         const Field *field = &r->fields[j];
@@ -401,7 +402,7 @@ static TypeTermId concrete_shape(TypeSolver *s, Type type, Module *scope, Token 
 
 static void solve_inference(Inference *s, const TypeTerm *type, Token *site) {
     type_solve(s->solver);
-    if (s->cyclic && !type_result_seeded(s->solver, type->result, type->args, type->count))
+    if (s->cyclic && !type_result_seeded(s->solver, type->result, type_arguments_of(type), type->count))
         error(site, "recursive principal inference needs a result grounded in a parameter or concrete type");
 }
 
@@ -411,7 +412,7 @@ static Type call_shape(Program *p, Function *f, const Type *args, TypeSolver *so
     for (unsigned j = 0; j < scheme.count; ++j) {
         Token *site = f->params[j].name;
         TypeTermId actual = concrete_shape(s.solver, args[j], f->module, site, 0);
-        type_require_subtype(s.solver, actual, scheme.args[j], site);
+        type_require_subtype(s.solver, actual, type_arguments_of(&scheme)[j], site);
     }
     solve_inference(&s, &scheme, f->name);
     type_check_stores(s.solver, true);
@@ -442,7 +443,7 @@ typedef struct ExactScope {
 
 static Record *exact_record(Module *module, Type type) {
     Record *r = record(type);
-    if (!r || r->type != type || r->module != module || r->count > TYPE_SOLVER_ARGUMENTS ||
+    if (!r || r->type != type || r->module != module || r->count > MAX_ARGS ||
         r->tuple || r->properties || r->inherited || r->base || r->dynamic || r->application ||
         r->pool || r->links || r->tag_type || r->callable || r->constrained || r->destroyers ||
         r->capability || r->view || r->view_of || r->borrow_count) return NULL;
@@ -478,7 +479,7 @@ static Node *exact_body(Function *f, Node *body, const Type *args) {
     if (!f->module || f->receiver || f->implicit || f->test || f->lemma ||
         f->scheme || f->constraint || f->result || f->outcomes || f->contracts ||
         f->targets || f->heap || f->stack || f->recursion || f->owner ||
-        f->count > TYPE_SOLVER_ARGUMENTS || !body || !body->a)
+        f->count > MAX_ARGS || !body || !body->a)
         return NULL;
     for (int j = 0; j < f->count; ++j) {
         const Param *param = &f->params[j];
@@ -583,8 +584,8 @@ static TypeAtomSet exact_alternatives(Program *p, const ExactScope *scope, Node 
         return yes && no ? yes | no : 0;
     }
     Function *callee = plain_call(scope->function, scope->locals, n);
-    if (!callee || callee->count > TYPE_SOLVER_ARGUMENTS) return 0;
-    Type args[TYPE_SOLVER_ARGUMENTS];
+    if (!callee || callee->count > MAX_ARGS) return 0;
+    Type args[MAX_ARGS];
     int count = 0;
     for (Node *arg = n->b; arg; arg = arg->next) {
         if (count == callee->count || arg->name || arg->mode || arg->a->kind == SPREAD) return 0;
@@ -606,8 +607,8 @@ static TypeAtomSet exact_alternatives(Program *p, const ExactScope *scope, Node 
     return exact_statements(p, child, result, budget);
 }
 
-Type principal_default_result(Program *p, Function *f, Node *body, const Type *args, bool *recursive) {
-    if (p->legacy_inference || p->contexts || p->library || p->cpu_regions) return UNKNOWN;
+Type principal_result_seed(Program *p, Function *f, Node *body, const Type *args, bool *recursive) {
+    if (p->skip_type_seed || p->contexts || p->library || p->cpu_regions) return UNKNOWN;
     Node *result = exact_body(f, body, args);
     if (!result) return UNKNOWN;
     ExactBudget budget = {.remaining = 32};
@@ -627,7 +628,7 @@ void principal_type(Program *p, const char *name) {
     printf("%s(", f->name->text);
     for (int j = 0; j < f->count; ++j) {
         printf("%s%s: ", j ? ", " : "", f->params[j].name->text);
-        print_shape(s, type->args[j]);
+        print_shape(s, type_arguments_of(type)[j]);
     }
     printf(") -> ");
     print_shape(s, type->result);

@@ -3,7 +3,7 @@
 
 #include "compiler.h"
 
-enum { TYPE_SOLVER_ARGUMENTS = 8 };
+enum { TYPE_INLINE_ARGUMENTS = 8 };
 
 typedef unsigned TypeTermId;
 typedef uint32_t TypeAtomSet;
@@ -13,9 +13,14 @@ typedef struct {
     TypeTermKind kind;
     Type atom;
     unsigned ordinal, count;
-    TypeTermId result, args[TYPE_SOLVER_ARGUMENTS];
+    TypeTermId result, inline_args[TYPE_INLINE_ARGUMENTS];
+    const TypeTermId *extra_args;
     Token *field;
 } TypeTerm;
+
+static inline const TypeTermId *type_arguments_of(const TypeTerm *term) {
+    return term->extra_args ? term->extra_args : term->inline_args;
+}
 
 typedef struct {
     TypeTermId lower, upper;
@@ -28,6 +33,15 @@ typedef struct TypeStore {
 } TypeStore;
 
 typedef struct TypeSolver TypeSolver;
+
+/* Streaming checked lower bounds at a concrete ABI boundary. */
+typedef struct {
+    Type representation;
+} TypeBounds;
+
+bool type_concrete_subtype(Type from, Type to);
+Type type_concrete_join(Type a, Type b, Token *site);
+void type_add_lower_bound(TypeBounds *bounds, Type lower, Token *site);
 
 TypeSolver *type_solver(void);
 TypeSolver *type_solver_reserved(unsigned terms, unsigned edges);

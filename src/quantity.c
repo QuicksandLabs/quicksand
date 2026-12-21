@@ -81,7 +81,7 @@ static Type literal_width(Token *site, Ref value, Type scalar, Unit *unit, unsig
 }
 
 static Type common_scale(Token *site, Ref left, Ref right, Unit *unit) {
-    Type scalar = common(unit_storage(left.type), unit_storage(right.type), site);
+    Type scalar = type_concrete_join(unit_storage(left.type), unit_storage(right.type), site);
     if (!left.unit_literal || !right.unit_literal || !left.known || !right.known) return scalar;
     scalar = literal_width(site, left, scalar, unit, UNIT_EXACT);
     return literal_width(site, right, scalar, unit, UNIT_EXACT);
