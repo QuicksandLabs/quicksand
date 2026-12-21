@@ -720,6 +720,81 @@ bool bad(flag) { return match maybe(flag) { ok(value) => value, err(_) => err("r
 """, "bad", 1)
         self.assertIn(b"an outcome exceeds the principal outcome bound", invalid.stderr)
 
+    def test_exact_panic_labels_survive_unrelated_handlers(self):
+        source = """
+bool panic(str) fail(bool flag) { return true if flag else panic("broken") }
+bool panic(str) missed(bool flag) {
+    return match fail(flag) { ok(value) => value, panic(DivisionByZero _) => false }
+}
+pure bool recovered(bool flag) {
+    return match missed(flag) { ok(value) => value, panic(str message) => message == "different" }
+}
+"""
+        out = self.report(source, "missed").stdout
+        self.assertIn(b"  effects panic\n", out)
+        self.assertIn(b"  reasons panic(str)\n", out)
+        out = self.report(source, "recovered").stdout
+        self.assertNotIn(b"  outcomes", out)
+        self.assertNotIn(b"  effects panic", out)
+        self.source(source + "print(recovered(true), recovered(false))")
+        self.assertEqual(self.command("run", "--check-principal", "recovered").stdout, b"true false\n")
+
+    def test_typed_declared_failure_is_an_upper_bound_on_specific_reasons(self):
+        err = self.report('bool err(InvalidEncoding) wrong() { return err("bad") }', "wrong", 1)
+        self.assertIn(b"an outcome exceeds the principal outcome bound: err(str)", err.stderr)
+        err = self.report('bool panic(DivisionByZero) wrong() { return panic("bad") }', "wrong", 1)
+        self.assertIn(b"an outcome exceeds the principal outcome bound: panic(str)", err.stderr)
+        err = self.report("""
+bool err(str) fail() { return err("bad") }
+bool wrong() {
+    return match fail() { ok(x) => x, err(str _) => err("from the handler") }
+}
+""", "wrong", 1)
+        self.assertIn(b"an outcome exceeds the principal outcome bound: err(str)", err.stderr)
+
+    def test_outcome_catchall_handles_errors_but_needs_separate_absence_or_panic(self):
+        source = """
+bool err(str) maybe(bool flag) { return true if flag else err("bad") }
+bool safe(bool flag) { return match maybe(flag) { ok(x) => x, _ => false } }
+"""
+        self.assertNotIn(b"  outcomes", self.report(source, "safe").stdout)
+        self.source(source + "print(safe(true), safe(false))")
+        self.assertEqual(self.command("run", "--check-principal", "safe").stdout, b"true false\n")
+        for failure, outcome, reason in (("none", "?", b"none"), ('panic("bad")', " panic(str)", b"panic(str)")):
+            with self.subTest(failure=failure):
+                bad = self.report(f"""
+bool{outcome} maybe(bool flag) {{ return true if flag else {failure} }}
+bool safe(bool flag) {{ return match maybe(flag) {{ _ => false }} }}
+""", "safe", 1)
+                self.assertIn(b"an outcome exceeds the principal outcome bound: " + reason, bad.stderr)
+
+    def test_outcome_statement_binds_payloads_and_infers_returns(self):
+        source = """
+try_pair(bool flag) { return (true, false) if flag else err("retry") }
+choose(bool flag) {
+    match try_pair(flag) {
+        ok((first, second)) => { return first || second }
+        err(str message) => { return message == "done" }
+    }
+}
+"""
+        self.assertNotIn(b"  outcomes", self.report(source, "choose").stdout)
+        self.source(source + "print(choose(true), choose(false))")
+        self.assertEqual(self.command("run", "--check-principal", "choose").stdout, b"true false\n")
+
+    def test_outcome_statement_without_success_arm_can_fall_through(self):
+        source = """
+bool err(str) maybe(bool flag) { return true if flag else err("bad") }
+bool check_flag(bool flag) {
+    mut saved = false
+    match saved = maybe(flag) { err(str _) => { return false } }
+    return saved
+}
+"""
+        self.assertNotIn(b"  outcomes", self.report(source, "check_flag").stdout)
+        self.source(source + "print(check_flag(true), check_flag(false))")
+        self.assertEqual(self.command("run", "--check-principal", "check_flag").stdout, b"true false\n")
+
     def test_principal_optional_outcomes_preserve_the_success_type(self):
         source = """
 bool? maybe(flag) { return true if flag else none }

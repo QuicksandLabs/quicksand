@@ -27,8 +27,8 @@ typedef struct EffectFlow {
 
 typedef struct {
     EffectFlow *uses;
-    Token *limit, *outcome_limit;
-    unsigned mask, allowed, outcomes, allowed_outcomes;
+    Token *limit, *reason_limit;
+    unsigned mask, allowed, reasons, allowed_reasons;
     bool open;
 } EffectRow;
 
@@ -213,7 +213,7 @@ void type_effect_add(TypeSolver *s, EffectRowId row, unsigned mask, bool open) {
     s->rows[row].open |= open;
 }
 
-void type_handle_outcomes(TypeSolver *s, EffectRowId from, EffectRowId into, unsigned handled, Token *site) {
+void type_handle_reasons(TypeSolver *s, EffectRowId from, EffectRowId into, unsigned handled, Token *site) {
     if (from == into) return;
     if (++s->work > SOLVER_WORK) error(site, "type solver work limit reached");
     EffectFlow *flow = allocate(sizeof(*flow));
@@ -222,21 +222,20 @@ void type_handle_outcomes(TypeSolver *s, EffectRowId from, EffectRowId into, uns
 }
 
 void type_effect_include(TypeSolver *s, EffectRowId from, EffectRowId into, Token *site) {
-    type_handle_outcomes(s, from, into, 0, site);
+    type_handle_reasons(s, from, into, 0, site);
 }
 
-void type_outcome_add(TypeSolver *s, EffectRowId row, unsigned outcomes) {
-    s->rows[row].outcomes |= outcomes;
-    if (outcomes & PANIC) type_effect_add(s, row, 1u << EFFECT_PANIC, false);
+void type_reason_add(TypeSolver *s, EffectRowId row, unsigned reasons) {
+    s->rows[row].reasons |= reasons;
 }
 
-void type_outcome_limit(TypeSolver *s, EffectRowId row, unsigned allowed, Token *site) {
-    s->rows[row].allowed_outcomes = allowed;
-    s->rows[row].outcome_limit = site;
+void type_reason_limit(TypeSolver *s, EffectRowId row, unsigned allowed, Token *site) {
+    s->rows[row].allowed_reasons = allowed;
+    s->rows[row].reason_limit = site;
 }
 
-unsigned type_outcomes(const TypeSolver *s, EffectRowId row) {
-    return s->rows[row].outcomes;
+unsigned type_reasons(const TypeSolver *s, EffectRowId row) {
+    return s->rows[row].reasons;
 }
 
 void type_effect_limit(TypeSolver *s, EffectRowId row, unsigned allowed, Token *site) {
@@ -246,7 +245,8 @@ void type_effect_limit(TypeSolver *s, EffectRowId row, unsigned allowed, Token *
 
 unsigned type_effects(const TypeSolver *s, EffectRowId row, bool *open) {
     *open = s->rows[row].open;
-    return s->rows[row].mask;
+    const EffectRow *r = &s->rows[row];
+    return r->mask | (r->reasons & PANIC_MASK ? 1u << EFFECT_PANIC : 0);
 }
 
 static void solve_effect_rows(TypeSolver *s) {
@@ -257,7 +257,7 @@ static void solve_effect_rows(TypeSolver *s) {
     bool pending[SOLVER_TYPES] = {0};
     unsigned head = 0, length = 0;
     for (EffectRowId id = 0; id < s->row_count; ++id) {
-        if (!s->rows[id].mask && !s->rows[id].outcomes && !s->rows[id].open) continue;
+        if (!s->rows[id].mask && !s->rows[id].reasons && !s->rows[id].open) continue;
         queue[length++] = id;
         pending[id] = true;
     }
@@ -269,12 +269,11 @@ static void solve_effect_rows(TypeSolver *s) {
         const EffectRow *from = &s->rows[id];
         for (const EffectFlow *flow = from->uses; flow; flow = flow->next) {
             EffectRow *into = &s->rows[flow->into];
-            unsigned outcomes = from->outcomes & ~flow->handled;
+            unsigned reasons = from->reasons & ~flow->handled;
             unsigned mask = from->mask;
-            if (flow->handled & PANIC) mask &= ~(1u << EFFECT_PANIC);
-            if (!(mask & ~into->mask) && !(outcomes & ~into->outcomes) && (!from->open || into->open)) continue;
+            if (!(mask & ~into->mask) && !(reasons & ~into->reasons) && (!from->open || into->open)) continue;
             into->mask |= mask;
-            into->outcomes |= outcomes;
+            into->reasons |= reasons;
             into->open |= from->open;
             if (pending[flow->into]) continue;
             pending[flow->into] = true;
@@ -283,12 +282,19 @@ static void solve_effect_rows(TypeSolver *s) {
     }
     for (EffectRowId id = 0; id < s->row_count; ++id) {
         const EffectRow *row = &s->rows[id];
-        unsigned violation = row->mask & ~row->allowed;
+        bool open;
+        unsigned violation = type_effects(s, id, &open) & ~row->allowed;
         if (row->limit && violation)
             error(row->limit, "effect '%s' exceeds the principal effect bound",
                   effect_name((unsigned)__builtin_ctz(violation)));
-        if (row->outcome_limit && (row->outcomes & ~row->allowed_outcomes))
-            error(row->outcome_limit, "an outcome exceeds the principal outcome bound");
+        unsigned unhandled = row->reasons & ~row->allowed_reasons;
+        if (row->reason_limit && unhandled) {
+            Reason reason = (Reason)__builtin_ctz(unhandled);
+            const char *family = reason < P_COUNT ? "panic" : reason < R_ABSENT ? "err" : "none";
+            if (reason == R_ABSENT) error(row->reason_limit, "an outcome exceeds the principal outcome bound: none");
+            error(row->reason_limit, "an outcome exceeds the principal outcome bound: %s(%s)",
+                  family, reason_name(reason));
+        }
     }
 }
 
@@ -467,8 +473,13 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
     bool left_scalar = integer(left) || floating(left) || unqualified(left) == BOOL;
     bool right_scalar = integer(right) || floating(right) || unqualified(right) == BOOL;
     if (!left_scalar || (op->binary && !right_scalar)) {
-        if (op->binary && op->op == ADD && string(left) && string(right))
-            return type_concrete_join(left, right, op->site);
+        if (op->binary && string(left) && string(right)) {
+            if (op->op == ADD) return type_concrete_join(left, right, op->site);
+            if (op->op >= EQ && op->op <= GE) {
+                Type comparable = type_concrete_join(left, right, op->site);
+                return BOOL | (comparable & TAINT);
+            }
+        }
         if (!record(left) && !record(right)) return UNKNOWN;
         Check lookup = {.module = op->module};
         if (op->binary && type_term(s, op->left)->kind == LITERAL_SHAPE) {
