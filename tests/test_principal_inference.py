@@ -354,6 +354,19 @@ print(relay(true, (int64) 7, (int64) 8), relay(false, (int64) 3, (int64) 4))
         self.assertIn(b"relay: algebraic result int64", report)
         self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"8 3\n")
 
+    def test_scalar_annotations_fix_local_storage_before_subsequent_writes(self):
+        source = "change(a, b) { mut int64 value = a; value = b; let int64 result = value; return result }"
+        out = self.report(source, "change").stdout
+        self.assertIn(b"change(a: t0, b: t1) -> int64", out)
+        self.assertIn(b"store t0 into int64", out)
+        self.assertIn(b"store t1 into int64", out)
+        self.source(source + "\nprint(change((int64) 9, (int64) 3))")
+        self.assertIn(b"change: algebraic result int64", self.command("lower", "--inference").stdout)
+        self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"3\n")
+        self.source(source + "\nprint(change((int8) 9, (int8) 3))")
+        self.assertIn(b"change: existing result int64", self.command("lower", "--inference").stdout)
+        self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"3\n")
+
     def test_implicit_call_conversion_stays_with_ordinary_argument_rules(self):
         self.source("""
 view(bool flag, int64 v) { return v if flag else v }

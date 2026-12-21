@@ -38,6 +38,9 @@ def workloads(scale):
         "mutable local stores": "pick(flag, a, b) { mut x = a; if flag { x = b }; return x }\n"
         "flag = int.parse(read_line(stdin)) != 0\n" +
         "\n".join(f"print(pick(flag, {n}, {n + 1}))" for n in range(400 * scale)),
+        "annotated scalar storage": "pick(bool flag, int a, int b) { mut int x = a; if flag { x = b }; return x }\n"
+        "flag = int.parse(read_line(stdin)) != 0\n" +
+        "\n".join(f"print(pick(flag, {n}, {n + 1}))" for n in range(400 * scale)),
         "many distinct functions": "\n".join(f"choose{n}(flag, a, b) {{ return a if flag else b }}\n"
                                                f"print(choose{n}(true, {n}, {n + 1}))"
                                                for n in range(180 * scale)),

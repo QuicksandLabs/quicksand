@@ -20,8 +20,8 @@ static const Binding *local_binding(const Binding *binding, Token *name) {
 }
 
 static bool plain_binding(Node *n) {
-    return n->kind == ASSIGN && n->mode <= 2 && !n->name && !n->type && !n->bound &&
-           !n->row_layout && n->a->kind == IDENT && !is(n->a->token, "_");
+    return n->kind == ASSIGN && n->mode <= 2 && !n->name && !n->bound &&
+           (!n->type || (n->mode && type_atom_set(n->type))) && !n->row_layout && n->a->kind == IDENT && !is(n->a->token, "_");
 }
 
 static int parameter_index(Function *f, Token *name) {
@@ -211,6 +211,7 @@ typedef struct {
     unsigned (*expression)(void *, const Binding *, Node *, unsigned, bool);
     bool (*test)(void *, unsigned, Token *);
     bool (*store)(void *, unsigned, unsigned, Token *);
+    unsigned (*annotation)(void *, unsigned, Type, Token *);
     unsigned (*join)(void *, unsigned, unsigned, Token *);
     bool (*step)(void *, Token *, unsigned);
     void (*reject)(Token *, const char *);
@@ -260,6 +261,10 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             }
             unsigned type = driver->expression(driver_state, bindings, n->b, depth, true);
             if (type == flow_unknown) return (ResultFlow){0};
+            if (n->type) {
+                type = driver->annotation(driver_state, type, n->type, name);
+                if (type == flow_unknown) return (ResultFlow){0};
+            }
             locals[count] = (Binding){.name = name, .type = type, .previous = bindings, .writable = n->mode == 2};
             bindings = &locals[count++];
         } else if (n->kind == RETURN && n->a) {
@@ -307,6 +312,13 @@ static bool symbolic_store(void *state, unsigned src, unsigned storage, Token *s
     return true;
 }
 
+static unsigned symbolic_annotation(void *state, unsigned src, Type declared, Token *site) {
+    SymbolicDriver *s = state;
+    unsigned storage = type_atom(s->inference->solver, declared, site);
+    type_require_store(s->inference->solver, src, storage, site);
+    return storage;
+}
+
 static bool symbolic_test(void *state, unsigned condition, Token *site) {
     SymbolicDriver *s = state;
     type_require_subtype(s->inference->solver, condition, type_boolean(), site);
@@ -332,7 +344,8 @@ static void symbolic_reject(Token *site, const char *what) {
 }
 
 static const FlowDriver symbolic_driver = {
-    symbolic_expression, symbolic_test, symbolic_store, symbolic_join, symbolic_step, symbolic_reject
+    symbolic_expression, symbolic_test, symbolic_store, symbolic_annotation,
+    symbolic_join, symbolic_step, symbolic_reject
 };
 
 static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *parent, unsigned depth) {
@@ -519,6 +532,12 @@ static bool concrete_store(void *state, unsigned src, unsigned storage, Token *s
     return src == storage;
 }
 
+static unsigned concrete_annotation(void *state, unsigned src, Type declared, Token *site) {
+    (void)state;
+    (void)site;
+    return src == declared ? declared : flow_unknown;
+}
+
 static unsigned concrete_join(void *state, unsigned left, unsigned right, Token *site) {
     (void)state;
     (void)site;
@@ -540,7 +559,8 @@ static void concrete_reject(Token *site, const char *what) {
 }
 
 static const FlowDriver concrete_driver = {
-    concrete_expression, concrete_test, concrete_store, concrete_join, concrete_step, concrete_reject
+    concrete_expression, concrete_test, concrete_store, concrete_annotation,
+    concrete_join, concrete_step, concrete_reject
 };
 
 static TypeAtomSet exact_statements(Program *p, ExactScope frame, Node *body, ExactBudget *budget) {
