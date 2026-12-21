@@ -44,6 +44,11 @@ typedef struct TypeOperation {
     Type representation, cast_target;
     Token *site;
     Module *module;
+    Function *selected;
+    const Type *selected_args;
+    unsigned selected_count;
+    EffectRowId evaluation;
+    bool has_evaluation;
     Token *method;
     const TypeTermId *arguments;
     unsigned count;
@@ -52,6 +57,8 @@ typedef struct TypeOperation {
 } TypeOperation;
 
 typedef struct TypeSolver TypeSolver;
+typedef TypeTermId (*TypeOverloadInference)(void *context, Function *function,
+                                            const Type *arguments, unsigned count, Token *site);
 
 /* Streaming checked lower bounds at a concrete ABI boundary. */
 typedef struct {
@@ -107,6 +114,8 @@ TypeTermId type_cast_operation(TypeSolver *s, TypeTermId value, Type target, Mod
 TypeTermId type_format_operation(TypeSolver *s, TypeTermId value, Module *module, Token *site);
 TypeTermId type_address_operation(TypeSolver *s, TypeTermId value, bool read_only, Module *module, Token *site);
 const TypeOperation *type_operations(const TypeSolver *s);
+void type_operator_effect_row(TypeSolver *s, EffectRowId row);
+void type_infer_overloads(TypeSolver *s, TypeOverloadInference inference, void *context);
 void type_check_operators(TypeSolver *s);
 const TypeStore *type_stores(const TypeSolver *s);
 bool type_result_seeded(const TypeSolver *s, TypeTermId result, const TypeTermId *inputs, unsigned count);

@@ -40,6 +40,8 @@ struct TypeSolver {
     TypeStore *stores, *last_store;
     unsigned store_count, operation_count;
     TypeOperation *operations, *last_operation;
+    TypeOverloadInference overload_inference;
+    void *overload_context;
     unsigned node_count, node_capacity, edge_count, edge_capacity, variables, work;
 };
 
@@ -342,6 +344,16 @@ TypeTermId type_address_operation(TypeSolver *s, TypeTermId value, bool read_onl
     return result;
 }
 
+void type_operator_effect_row(TypeSolver *s, EffectRowId row) {
+    s->last_operation->evaluation = row;
+    s->last_operation->has_evaluation = true;
+}
+
+void type_infer_overloads(TypeSolver *s, TypeOverloadInference inference, void *context) {
+    s->overload_inference = inference;
+    s->overload_context = context;
+}
+
 const TypeOperation *type_operations(const TypeSolver *s) {
     return s->operations;
 }
@@ -380,7 +392,7 @@ static Function *method_signature(const TypeOperation *op, Type receiver, unsign
         f = find_method(base, op->method);
         if (f && f->receiver) *offset = 1;
     }
-    if (!f || operator_function(f) || updates_receiver(f) || f->scheme || !f->result || f->result_names ||
+    if (!f || operator_function(f) || updates_receiver(f) || f->scheme || f->result_names ||
         ((outer->view_of || f->module != op->module) && private_name(f->name)) ||
         (unsigned)f->count < *offset + op->count) return NULL;
     for (unsigned j = *offset; j < (unsigned)f->count; ++j) {
@@ -393,8 +405,28 @@ static Function *method_signature(const TypeOperation *op, Type receiver, unsign
 }
 
 static Type method_representation(TypeSolver *s, const TypeOperation *op, bool constrain) {
+    Type receiver = type_single_atom(s, op->left);
+    if (receiver && is(op->method, "len") && !op->count) {
+        if (table_type(receiver)) return I32 | table_taint(receiver);
+        if (sequence(receiver)) return I32 | (receiver & TAINT);
+        Record *r = record(receiver);
+        if (r && r->tuple) return I32;
+    }
+    if (table_type(receiver) && table_item(receiver) && is(op->method, "get") && op->count == 1) {
+        if (constrain) {
+            unsigned key = type_atom(s, table_key(receiver), op->site);
+            type_require_store(s, op->arguments[0], key, op->site);
+        }
+        Type key = type_single_atom(s, op->arguments[0]);
+        return table_item(receiver) | table_taint(receiver) | (key & TAINT);
+    }
+    if (type_plain_list(receiver) && !op->count &&
+        (is(op->method, "sum") || is(op->method, "min") || is(op->method, "max"))) {
+        Type item = element(receiver);
+        if (integer(item) || floating(item) || (!is(op->method, "sum") && string(item))) return item;
+    }
     unsigned offset;
-    Function *f = method_signature(op, type_single_atom(s, op->left), &offset);
+    Function *f = method_signature(op, receiver, &offset);
     if (!f) return UNKNOWN;
     if (constrain) {
         for (unsigned j = 0; j < op->count; ++j) {
@@ -461,6 +493,68 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
     return result;
 }
 
+static Function *body_operator_candidate(const TypeSolver *s, const TypeOperation *op, Type *arguments) {
+    if (op->method || op->cast_target || op->formatting || op->range || op->address) return NULL;
+    Type left = type_single_atom(s, op->left);
+    Type right = op->binary ? type_single_atom(s, op->right) : UNKNOWN;
+    if (!left || (op->binary && !right) || (!record(left) && !record(right))) return NULL;
+    Check lookup = {.module = op->module};
+    if (op->binary && type_term(s, op->left)->kind == LITERAL_SHAPE) {
+        Type hint = operation_hint(&lookup, op->op, right, true);
+        if (hint) left = parse_literal(type_term(s, op->left)->literal, UNKNOWN, hint).type;
+    } else if (op->binary && type_term(s, op->right)->kind == LITERAL_SHAPE) {
+        Type hint = operation_hint(&lookup, op->op, left, false);
+        if (hint) right = parse_literal(type_term(s, op->right)->literal, UNKNOWN, hint).type;
+    }
+    Function *f = typed_operator_candidate(op->module, op->site, op->op, left, right, arguments);
+    return f && !f->result && !f->scheme && !f->result_names && !f->targets && !f->implicit && !f->owner ? f : NULL;
+}
+
+static Function *body_operation_candidate(const TypeSolver *s, const TypeOperation *op, Type *args,
+                                          unsigned *count) {
+    if (op->method) {
+        unsigned offset;
+        Type receiver = type_single_atom(s, op->left);
+        Function *method = method_signature(op, receiver, &offset);
+        if (!method || method->result || method->implicit || !offset ||
+            (unsigned)method->count != offset + op->count) return NULL;
+        args[0] = receiver;
+        for (unsigned j = 0; j < op->count; ++j) {
+            const TypeTerm *arg = type_term(s, op->arguments[j]);
+            Type actual = type_single_atom(s, op->arguments[j]);
+            Type target = method->params[offset + j].type;
+            if (arg->kind == LITERAL_SHAPE) actual = parse_literal(arg->literal, target, UNKNOWN).type;
+            if (!actual || !type_concrete_subtype(actual, target)) return NULL;
+            args[offset + j] = target;
+        }
+        *count = offset + op->count;
+        return method;
+    }
+    *count = op->binary ? 2u : 1u;
+    return body_operator_candidate(s, op, args);
+}
+
+static bool solve_operator_body(TypeSolver *s, TypeOperation *op) {
+    if (!s->overload_inference) return false;
+    Type args[MAX_ARGS];
+    unsigned count = 0;
+    Function *f = body_operation_candidate(s, op, args, &count);
+    if (!f) return false;
+    TypeTermId arrow = s->overload_inference(s->overload_context, f, args, count, op->site);
+    const TypeTerm *shape = type_term(s, arrow);
+    type_require_subtype(s, shape->result, op->result, op->site);
+    if (op->has_evaluation) type_effect_include(s, shape->effects, op->evaluation, op->site);
+    if (!op->method && op->op >= EQ && op->op <= GE)
+        type_require_subtype(s, op->result, type_boolean(), op->site);
+    op->selected = f;
+    Type *copy = allocate(count * sizeof(*copy));
+    memcpy(copy, args, count * sizeof(*copy));
+    op->selected_args = copy;
+    op->selected_count = count;
+    op->solved = true;
+    return true;
+}
+
 static bool solve_operations(TypeSolver *s, bool provisional) {
     for (TypeOperation *op = s->operations; op; op = op->next) {
         if (op->solved) continue;
@@ -468,7 +562,10 @@ static bool solve_operations(TypeSolver *s, bool provisional) {
         if (!provisional && (waits_for_operator(s, op->left) ||
             (op->binary && waits_for_operator(s, op->right)))) continue;
         Type result = op->method ? method_representation(s, op, true) : operator_representation(s, op);
-        if (!result) continue;
+        if (!result) {
+            if (solve_operator_body(s, op)) return true;
+            continue;
+        }
         TypeTermId bound = type_atom(s, result, op->site);
         type_require_subtype(s, bound, op->result, op->site);
         op->representation = result;
@@ -698,7 +795,9 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
                 error(bound.site, "writable field constraint requires writable storage");
             type_require_subtype(s, a->term.result, b->term.result, bound.site);
             if (b->term.writable) type_require_subtype(s, b->term.result, a->term.result, bound.site);
-        } else if (a->term.kind == RECORD_SHAPE && b->term.kind == RECORD_SHAPE &&
+        } else if ((a->term.kind == RECORD_SHAPE || a->term.kind == ATOM_SHAPE) &&
+                   (b->term.kind == RECORD_SHAPE || b->term.kind == ATOM_SHAPE) &&
+                   (a->term.kind == RECORD_SHAPE || b->term.kind == RECORD_SHAPE) &&
                    a->term.atom && a->term.atom == b->term.atom) {
             // A rigid generic binding can require an already known nominal layout.
             continue;
@@ -758,9 +857,17 @@ void type_solve(TypeSolver *s) {
     } while (solve_operations(s, false) || solve_operations(s, true));
     // A known input can seed a monomorphic cycle, but further bounds must not
     // change the representation assumed when its operators were discharged.
-    for (const TypeOperation *op = s->operations; op; op = op->next)
-        if (op->solved && (op->method ? method_representation(s, op, false) : operator_representation(s, op)) != op->representation)
-            error(op->site, "operator result is not stable under recursive principal inference");
+    for (const TypeOperation *op = s->operations; op; op = op->next) {
+        if (!op->solved) continue;
+        if (op->selected) {
+            Type actual[MAX_ARGS];
+            unsigned count = 0;
+            if (body_operation_candidate(s, op, actual, &count) == op->selected && count == op->selected_count &&
+                !memcmp(op->selected_args, actual, count * sizeof(*actual))) continue;
+        } else if ((op->method ? method_representation(s, op, false) : operator_representation(s, op)) ==
+                   op->representation) continue;
+        error(op->site, "operator result is not stable under recursive principal inference");
+    }
     solve_effect_rows(s);
 }
 

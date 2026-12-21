@@ -28,7 +28,8 @@ static bool principal_atom(Type type) {
         (table_type(type) && !open_type(type)))
         return true;
     Record *view = record(type);
-    return view && view->type == type && (view->view_of || view->tag_type || view->tuple) && !view->capability;
+    return view && view->type == type && (view->view_of || view->tag_type || view->tuple || view->module) &&
+           !view->capability;
 }
 
 static bool plain_binding(Node *n) {
@@ -42,9 +43,18 @@ static int scope_parameter(Function *f, Token *name) {
     return -1;
 }
 
+typedef struct OperatorSpecialization {
+    Function *function;
+    const Type *arguments;
+    unsigned count;
+    TypeTermId signature;
+    struct OperatorSpecialization *next;
+} OperatorSpecialization;
+
 typedef struct {
     TypeSolver *solver;
     Program *program;
+    OperatorSpecialization *operators;
     bool cyclic;
 } Inference;
 
@@ -131,7 +141,9 @@ static TypeTermId symbolic_operation(Inference *s, const PrincipalScope *scope, 
                                      TypeTermId left, TypeTermId right, bool binary, Token *site) {
     // Bounds, overload bodies, and failure handling depend on checked lowering.
     type_effect_add(s->solver, scope->effects, 0, true);
-    return type_operator(s->solver, op, left, right, binary, scope->function->module, site);
+    unsigned result = type_operator(s->solver, op, left, right, binary, scope->function->module, site);
+    type_operator_effect_row(s->solver, scope->effects);
+    return result;
 }
 
 static bool builtin_named(Function *f, const FlowBinding *locals, Node *n, const char *name_text) {
@@ -609,7 +621,10 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         if (n->kind == METHOD && !named) {
             // Effects and the concrete implementation are checked by the existing dispatch graph.
             type_effect_add(s->solver, scope->effects, 0, true);
-            return type_method_operation(s->solver, callee, args, count, scope->function->module, n->name, n->token);
+            result = type_method_operation(s->solver, callee, args, count, scope->function->module,
+                                                    n->name, n->token);
+            type_operator_effect_row(s->solver, scope->effects);
+            return result;
         }
         EffectRowId effects = type_effect_row(s->solver, n->token);
         if (!named) type_effect_add(s->solver, effects, 0, true);
@@ -1295,7 +1310,31 @@ static TypeTermId concrete_shape(Inference *s, Type type, Module *scope, Token *
     return type_record(s->solver, fields, count, type, site);
 }
 
+static TypeTermId infer_operator_specialization(void *context, Function *f, const Type *args,
+                                                  unsigned count, Token *site) {
+    Inference *s = context;
+    for (const OperatorSpecialization *slot = s->operators; slot; slot = slot->next)
+        if (slot->function == f && slot->count == count &&
+            !memcmp(slot->arguments, args, count * sizeof(*args))) return slot->signature;
+    if (count > MAX_ARGS || (unsigned)f->count != count)
+        unsupported(site, "this operation signature in principal inference");
+    OperatorSpecialization *slot = allocate(sizeof(*slot));
+    *slot = (OperatorSpecialization){.function = f, .count = count, .next = s->operators};
+    Type *copy = allocate(count * sizeof(*copy));
+    memcpy(copy, args, count * sizeof(*copy));
+    slot->arguments = copy;
+    slot->signature = infer_function(s, f, NULL, 0, NULL);
+    s->operators = slot;
+    TypeTerm signature = *type_term(s->solver, slot->signature);
+    for (unsigned j = 0; j < count; ++j) {
+        unsigned argument = concrete_shape(s, args[j], f->module, site, 0);
+        type_require_subtype(s->solver, argument, type_arguments_of(&signature)[j], site);
+    }
+    return slot->signature;
+}
+
 static void solve_inference(Inference *s, const TypeTerm *type, Token *site) {
+    type_infer_overloads(s->solver, infer_operator_specialization, s);
     type_solve(s->solver);
     if (s->cyclic && !type_result_seeded(s->solver, type->result, type_arguments_of(type), type->count))
         error(site, "recursive principal inference needs a result grounded in a parameter or concrete type");

@@ -1080,6 +1080,42 @@ list(T) err panic prepend(list(T) xs, T first) { return [first, xs[0]] }
         self.source(source + 'print(prepend([2, 3], "wrong"))')
         self.assertIn(b"cannot convert str to int", self.command("check", "--check-principal", "prepend", status=1).stderr)
 
+    def test_principal_infers_selected_overload_bodies_without_annotations(self):
+        source = """
+struct Meter {
+    int reading
+    operator +(int delta) { return this.reading + delta }
+}
+combine(m, n) {
+    let first = m + n
+    return first + (m + n)
+}
+print(combine(Meter(5), 2))
+"""
+        self.source(source)
+        self.assertEqual(self.command("run", "--check-principal", "combine").stdout, b"14\n")
+
+    def test_principal_infers_concrete_method_results_from_the_body(self):
+        self.source("""
+struct Meter {
+    int n
+    number(int delta) { return this.n + delta }
+}
+call_it(x) { return x.number(3) * x.number(1) }
+print(call_it(Meter(5)))
+""")
+        self.assertEqual(self.command("run", "--check-principal", "call_it").stdout, b"48\n")
+
+    def test_principal_builtin_collection_methods_use_the_receiver_type(self):
+        self.source("""
+read_it(table, key) { return table.get(key) ?? table.len() }
+count_it(xs) { return xs.len() + xs.sum() }
+print(read_it({"x": 12}, "x"), read_it({"x": 12}, "y"), count_it([2, 4]))
+""")
+        expected = b"12 1 8\n"
+        self.assertEqual(self.command("run", "--check-principal", "read_it").stdout, expected)
+        self.assertEqual(self.command("run", "--check-principal", "count_it").stdout, expected)
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("parts(xs) { return xs[1:] }", "parts", 1)
         self.assertIn(b"this expression in principal inference", failure.stderr)

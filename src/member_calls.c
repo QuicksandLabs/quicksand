@@ -186,10 +186,19 @@ static Function *choose_user_operation(Module *module, Token *t, unsigned code, 
     return f;
 }
 
-Type declared_operator_result(Module *module, Token *site, Operator op, Type left, Type right) {
+Function *typed_operator_candidate(Module *module, Token *site, Operator op, Type left, Type right,
+                                   Type *arguments) {
     bool negate;
     Ref args[2];
     Function *f = choose_user_operation(module, site, op, reference(0, left), reference(0, right), args, &negate);
+    arguments[0] = args[0].type;
+    arguments[1] = args[1].type;
+    return f;
+}
+
+Type declared_operator_result(Module *module, Token *site, Operator op, Type left, Type right) {
+    Type arguments[2];
+    Function *f = typed_operator_candidate(module, site, op, left, right, arguments);
     if (!f || f->scheme || f->result_names || f->targets || f->implicit || f->owner) return UNKNOWN;
     Type result = f->result;
     if (!(integer(result) || floating(result) || string(result) || unqualified(result) == BOOL))
