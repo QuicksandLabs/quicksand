@@ -1,6 +1,6 @@
 # Quicksand development rules
 
-- Read the relevant sections and conformance cases in [SPEC.md](SPEC.md) before editing. Trace the behavior from source to machine code. Preserve evaluation order, outcomes, source locations, ownership, authority, and effects. Reject unsupported features explicitly.
+- Read the relevant sections of [SPEC.md](SPEC.md) before editing. Trace the behavior from source to machine code. Preserve evaluation order, outcomes, source locations, ownership, authority, and effects. Reject unsupported features explicitly.
 - Write C17 with four spaces, braces on the declaration line, descriptive names, and the existing warning flags. Keep generated code and runtime helpers freestanding. Keep code free of ordinary comments. The only exceptions are Frama-C ACSL annotations, executable example expectations and target directives, fixtures testing comment handling, and short explanations of unfamiliar syntax in the README’s language walkthrough.
 - Keep x86-64-v3 as the default. Check only features required by reachable instructions and linked helpers. Baseline programs have no processor probe.
 - Follow the [performance and deployment goals](SPEC.md#performance-and-deployment-goals). Aim to compile faster than Go and beat optimized Rust, Zig and C on equivalent scalar workloads as well as explicit SIMD workloads. Use `make bench-compile` and `make bench` for relevant changes. Report settings, outputs, median, spread and regressions. Profile hot paths before changing them.

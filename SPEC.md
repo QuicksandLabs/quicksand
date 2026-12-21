@@ -23,7 +23,7 @@ On success the loop visits each element once. The accumulator is a mutable `int`
 
 | If you are working on | Start here |
 | --- | --- |
-| A first compiler | [Implementation contract](#implementation-contract) · [Source grammar](#source-grammar) · [Conformance cases](#conformance-cases) |
+| A first compiler | [Implementation contract](#implementation-contract) · [Source grammar](#source-grammar) · [Acceptance criteria](#acceptance-criteria) |
 | The language | [Syntax](#syntax) · [Types and inference](#types-and-inference) · [Classes and tagged unions](#classes-and-tagged-unions) · [Error handling](#error-handling) |
 | Ownership and portability | [Defined behavior](#no-undefined-behavior) · [Memory safety](#memory-safety) · [Context overrides](#context-overrides) · [C interop](#c-interop-and-abi) |
 | Trust and costs | [Security by construction](#security-by-construction) · [Contracts](#contracts) · [Resource bounds](#resource-inference) · [Limits](#resource-limits) |
@@ -83,7 +83,7 @@ Measure on the same machine with stated compiler versions, target features, flag
 | [Limits](#resource-inference) | State proved bounds with their assumptions. Runtime ceilings can refuse work. Unknown costs stay visible. |
 | [Verification](#verification-through-the-final-binary) | Keep proof obligations, bounded tests and performance measurements separate. A release identifies the verified bytes and scope. |
 
-The [conformance cases](#conformance-cases) specify acceptance criteria for these decisions.
+The [acceptance criteria](#acceptance-criteria) describe the expected behavior for these decisions.
 
 ### Where to start implementing
 
@@ -9897,7 +9897,7 @@ This informative checklist groups examples of diagnostic categories by language 
 | Dangerous functions | Use of a potentially dangerous function (Java) | 676 | A dangerous function has an `unsafe` kind, so there is no list to avoid. |
 | Prompt injection | System prompt injection (JS) | 1427 | Prompts are a grammar with roles, a tainted value goes only in a user or data role, and model output is `from(model)`. |
 
-## Conformance cases
+## Acceptance criteria
 
 These cases specify observable results for a compiler and its test harness. Each row is independent. Unless stated otherwise, use checked `int` arithmetic, result-mode panics and a target with the required operations. Names in fragments denote initialized values of the indicated types. A rejection must identify the source operation and explain the unmet rule. An unsupported feature is a distinct diagnostic. It does not count as passing a negative test.
 
