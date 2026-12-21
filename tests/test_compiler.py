@@ -682,7 +682,6 @@ print(xs)
             ("inner = 0\nfor v in (inner for inner in 1..2) { print(v) }", "cannot shadow 'inner'"),
             ("for v in (x for x in 1..2) { print(v) }\nprint(v)", "undefined name 'v'"),
             ('for v in ("text" for x in 1..2) { print(v) }', "non-scalar values"),
-            ("for a, b in ((x, x) for x in 1..2) { print(a, b) }", "destructuring a generator result"),
             ("unroll(2) for v in (x for x in 1..2) { print(v) }", "loop directives on immediate generator iteration"),
             ("tainted bool ok = true\nfor v in (1 for x in 1..2 if ok) { int n = v; print(n) }", "tainted input"),
         ]:
@@ -780,13 +779,59 @@ match sum(y for y in (read(x) for x in 1..3) if y > 9) {
 }
 """, "read 1\nread 2\nstop\n")
         for source, message in [
-            ("print(sum(a for a, b in (x for x in 1..3)))", "destructuring an intermediate generator result"),
+            ("print(sum(a for a, b in (x for x in 1..3)))", "generator destructuring requires a yielded tuple"),
             ('print(list(1 for y in ("text" for x in 1..3)))', "non-scalar values"),
             ("tainted bool yes = true\nint n = sum(1 for y in (x for x in 1..3 if yes))", "tainted input"),
             ("xs = [1,2]\nfor z in (y for y in (x for x in xs)) { xs.append(z) }", "while borrowed for iteration"),
         ]:
             with self.subTest(source=source):
                 self.reject(source, message)
+
+    def test_generator_tuple_bindings_are_lazy_and_independent(self):
+        source = """
+part(int n) { print("part", n); return n }
+scan() heap(0, static) {
+    for a, b in ((part(n), part(n + 10)) for n in 1..4 if n > 1) bound(2) {
+        a += 1
+        print("body", a, b)
+        if a == 4 { break }
+    }
+    print(sum(a + b for a, b in ((n, n * 2) for n in 1..3) if a > 1))
+    for _, b in ((part(n), n) for n in 1..1) { print(b) }
+}
+scan()
+"""
+        expected = "part 2\npart 12\nbody 3 12\npart 3\npart 13\nbody 4 13\n15\npart 1\n1\n"
+        self.output(source, expected)
+        self.command("fmt")
+        self.command("fmt", "--check")
+        self.assertEqual(self.command("run").stdout, expected.encode())
+        self.command("build", "--no-cache", "-j1")
+        cold = (self.work / "main").read_bytes()
+        self.command("build", "-j4")
+        self.assertEqual((self.work / "main").read_bytes(), cold)
+
+    def test_generator_tuple_bindings_preserve_source_and_failures(self):
+        self.output("""
+pair(int n) { return (n, n + 1) }
+d = {1: 10, 2: 20}
+print(sum(a + b for a, b in ((k, v) for k, v in d.items())))
+for a, b in (pair(k) for k in d.keys()) { print(a, b) }
+""", "33\n1 2\n2 3\n")
+        self.output("""
+part(int n) { if n == 2 { return err("producer") }; return n }
+scan() { for a, _ in ((n, part(n)) for n in 1..3) { print(a) } }
+match scan() { err(e) => print(e) }
+""", "1\nproducer\n")
+        for source, diagnostic in [
+            ("for a, b, c in ((n, n) for n in 1..2) { print(a, b, c) }", "expected 2 loop variables"),
+            ('for a, b in ((n, "text") for n in 1..2) { print(a, b) }', "non-scalar fields"),
+            ("for a, b in ((n, n) for n in 1..2) { print(n) }", "undefined name 'n'"),
+            ("tainted bool ok = true\nfor a, b in ((1, 2) for n in 1..2 if ok) { int x = b; print(x) }",
+             "tainted input"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, diagnostic)
 
     def test_generator_quantifiers_short_circuit_without_allocating(self):
         source = """
@@ -853,7 +898,7 @@ item(int n) {
 collect() { return [x for x in (item(n) for n in 1..3) if x > 2] }
 match collect() { ok(xs) => print(xs) err(e) => print(e) }
 """, "item 1\nproducer\n")
-        self.reject("print([a for a,b in (n for n in 1..2)])", "destructuring an intermediate generator result")
+        self.reject("print([a for a,b in (n for n in 1..2)])", "generator destructuring requires a yielded tuple")
 
     def test_unsupported_generator_uses_are_diagnosed(self):
         for source, message in [

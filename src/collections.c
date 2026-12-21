@@ -262,8 +262,7 @@ static void borrow_table_value(Check *s, Token *name, Ref table, Ref cursor, boo
     var->collection_type = table.type;
 }
 
-static void table_bindings(Check *s, Loop *loop, Node *receiver, Node *second, Ref base, Ref index, Variable *source) {
-    Node *n = loop->node;
+static void table_bindings(Check *s, Loop *loop, Node *n, Node *receiver, Node *second, Ref base, Ref index, Variable *source) {
     bool values = receiver != n->b && is(n->b->name, "values");
     bool pairs = receiver != n->b && is(n->b->name, "items");
     if (pairs != (second != NULL) || (second && second->next))
@@ -306,19 +305,53 @@ static void tuple_bindings(Check *s, Node *n, Node *second, Ref base, int index,
     }
 }
 
-static Type generator_binding(Check *s, Token *name, Node *element, Type taint, Variable *scope) {
+static bool scalar_yield(Type type) {
+    return integer(type) || floating(type) || unqualified(type) == BOOL;
+}
+
+static Ref copy_yield(Check *s, Token *name, Ref value, Type taint) {
+    if (is(name, "_")) return (Ref){0};
+    Ref binding = reference(slots(s, name, 1), value.type | taint);
+    emit(s, name, COPY, binding.slot, value.slot, 0, binding.type);
+    return binding;
+}
+
+static Type generator_binding(Check *s, Token *name, Node *names, Node *element, Type taint, Variable *scope) {
     Ref yielded = value(s, element, UNKNOWN);
-    if (!(integer(yielded.type) || floating(yielded.type) || unqualified(yielded.type) == BOOL))
-        unsupported(element->token, "iteration over a generator of non-scalar values");
-    Ref binding = {0};
-    Type type = yielded.type | taint;
-    if (!is(name, "_")) {
-        binding = reference(slots(s, name, 1), type);
-        emit(s, name, COPY, binding.slot, yielded.slot, 0, type);
+    if (!names) {
+        if (!scalar_yield(yielded.type))
+            unsupported(element->token, "iteration over a generator of non-scalar values");
+        Ref binding = copy_yield(s, name, yielded, taint);
+        leave(s, scope);
+        if (binding.slot) declare(s, name, binding, false)->parameter = true;
+        return (yielded.type | taint) & TAINT;
+    }
+
+    Record *tuple = record(yielded.type);
+    if (!tuple || !tuple->tuple) error(element->token, "generator destructuring requires a yielded tuple");
+    int count = 1;
+    for (Node *p = names; p; p = p->next) ++count;
+    if (tuple->count != count) error(names->token, "expected %d loop variables for this tuple", tuple->count);
+    Ref *bindings = allocate((size_t)count * sizeof(Ref));
+    Type control = (yielded.type | taint) & TAINT;
+    Node *next = names;
+    for (int j = 0; j < count; ++j) {
+        Ref part = field_ref(yielded, tuple->fields[j]);
+        if (!scalar_yield(part.type))
+            unsupported(element->token, "destructuring a generator tuple with non-scalar fields");
+        Token *target = j ? next->token : name;
+        if (j) next = next->next;
+        bindings[j] = copy_yield(s, target, part, control);
+        taint |= part.type & TAINT;
     }
     leave(s, scope);
-    if (binding.slot) declare(s, name, binding, false)->parameter = true;
-    return type;
+    next = names;
+    for (int j = 0; j < count; ++j) {
+        Token *target = j ? next->token : name;
+        if (j) next = next->next;
+        if (bindings[j].slot) declare(s, target, bindings[j], false)->parameter = true;
+    }
+    return (control | taint) & TAINT;
 }
 
 static Type generator_chain(Check *s, Node *output, Node *first, Type taint, Variable *scope, Label *step) {
@@ -326,14 +359,12 @@ static Type generator_chain(Check *s, Node *output, Node *first, Type taint, Var
     Node *input = output->b;
     taint = generator_chain(s, input, first, taint, scope, step);
     if (input->c) taint |= branch_condition(s, input->token, IF_FALSE, input->c, step, 0).type & TAINT;
-    return generator_binding(s, output->name, input->a, taint, scope) & TAINT;
+    return generator_binding(s, output->name, output->d, input->a, taint, scope);
 }
 
 static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     Node *consumer = n->kind == EACH && n->b->kind == GENERATOR ? n : NULL;
     if (consumer) {
-        if (consumer->a)
-            unsupported(consumer->token, "destructuring a generator result in a loop");
         if (consumer->invariants || consumer->unroll || consumer->peel ||
             consumer->alignment || consumer->interleave || (s->switching && s->switching->b == consumer))
             unsupported(consumer->token, "loop directives on immediate generator iteration");
@@ -346,7 +377,6 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     unsigned stages = 0;
     while ((n->kind == GENERATOR || n->kind == COMPREHENSION || n->kind == QUANTIFIER) && n->b->kind == GENERATOR) {
         if (++stages >= MAX_DEPTH) error(n->token, "generator chain too deep");
-        if (n->d) unsupported(n->token, "destructuring an intermediate generator result");
         n = n->b;
     }
     Token *t = n->token;
@@ -443,7 +473,7 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     start->first_slot = (uint16_t)s->instance->slots;
     if (loop_directive(start)) s->instance->last->token = t;
     charge_iteration(s, consumer ? NULL : n->bound, remaining, true);
-    if (table) table_bindings(s, &loop, receiver, second, base, index, source);
+    if (table) table_bindings(s, &loop, n, receiver, second, base, index, source);
     else if (second) tuple_bindings(s, n, second, base, index.slot, source);
     else if (!is(n->name, "_")) {
         int dst = slots(s, t, 1);
@@ -481,7 +511,7 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
             if (output->kind == GENERATOR || output != n) taint |= filter.type & TAINT;
         }
         if (consumer) {
-            generator_binding(s, consumer->name, output->a, taint, scope);
+            generator_binding(s, consumer->name, consumer->a, output->a, taint, scope);
             charge_iteration(s, consumer->bound, remaining, false);
             statement(s, consumer->d);
             leave(s, scope);
