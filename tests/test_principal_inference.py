@@ -594,6 +594,35 @@ identity(bool x) { return x }
         self.source(source + "print(invoke_cb(identity, false))")
         self.assertEqual(self.command("run", "--check-principal", "invoke_cb").stdout, b"false\n")
 
+    def test_principal_literals_adapt_to_a_concrete_context_but_locals_stay_typed(self):
+        parts = "int8 narrow(int8 x) { return x }\n"
+        out = self.report(parts + "choose() { return narrow(-12) }", "choose").stdout
+        self.assertIn(b"int8 <: ", out)
+        self.source(parts + "choose() { let int8 x = 3; return narrow(x) }\nprint(choose())")
+        self.assertEqual(self.command("run", "--check-principal", "choose").stdout, b"3\n")
+        invalid = self.report(parts + "bad() { return narrow(500) }", "bad", 1)
+        self.assertIn(b"literal does not fit int8", invalid.stderr)
+        invalid = self.report(parts + "bad() { let x = 3; return narrow(x) }", "bad", 1)
+        self.assertIn(b"incompatible types in algebraic inference", invalid.stderr)
+
+    def test_principal_text_literals_and_declared_string_results(self):
+        source = """
+speak(str input) {
+    print("input:", input)
+    return "done"
+}
+"""
+        declared = self.report('str speak(str input) { return "done" }', "speak").stdout
+        self.assertIn(b"speak(input: str) -> str", declared)
+        report = self.report(source, "speak").stdout
+        self.assertIn(b"speak(input: str) -> str", report)
+        self.assertIn(b"effects io.write", report)
+        self.source(source + 'print(speak("hello"))')
+        self.assertEqual(self.command("run", "--check-principal", "speak").stdout, b"input: hello\ndone\n")
+        self.source("str " + source.lstrip() + 'print(speak("hello"))')
+        error = self.command("check", "--check-principal", "speak", status=1).stderr
+        self.assertIn(b"undeclared outcome", error)
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("increment(x) { return x + 1 }", "increment", 1)
         self.assertIn(b"this expression in principal inference", failure.stderr)

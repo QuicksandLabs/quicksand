@@ -21,9 +21,13 @@ static const FlowBinding *local_binding(const FlowBinding *binding, Token *name)
     return NULL;
 }
 
+static bool principal_atom(Type type) {
+    return type_atom_set(type) || string(type);
+}
+
 static bool plain_binding(Node *n) {
     return n->kind == ASSIGN && n->mode <= 2 && !n->name && !n->bound &&
-           (!n->type || (n->mode && type_atom_set(n->type))) && !n->row_layout && n->a->kind == IDENT && !is(n->a->token, "_");
+           (!n->type || (n->mode && principal_atom(n->type))) && !n->row_layout && n->a->kind == IDENT && !is(n->a->token, "_");
 }
 
 static int parameter_index(Function *f, Token *name) {
@@ -128,9 +132,14 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         return named_type(s, scope, f, n->token, depth);
     }
     case LITERAL:
-        if (!is(n->token, "true") && !is(n->token, "false"))
-            unsupported(n->token, "this literal in principal inference");
-        return type_boolean();
+        if (is(n->token, "true") || is(n->token, "false")) return type_boolean();
+        if (n->token->kind == STRING || n->token->kind == CHARACTER ||
+            ((n->token->kind == NUMBER || n->token->kind == REAL) && !n->name))
+            return type_literal(s->solver, n);
+        unsupported(n->token, "this literal in principal inference");
+    case UNARY:
+        if (n->mode == NEG && literal(n) && !n->a->name) return type_literal(s->solver, n);
+        unsupported(n->token, "this unary expression in principal inference");
     case FIELD: {
         unsigned receiver = expression_type(s, scope, n->a, depth + 1);
         unsigned result = type_variable(s->solver, n->token);
@@ -181,7 +190,7 @@ static void print_shape(const Inference *s, unsigned id) {
     const TypeTerm *t = type_term(s->solver, id);
     switch (t->kind) {
     case VARIABLE_SHAPE: printf("t%u", t->ordinal); break;
-    case ATOM_SHAPE: printf("%s", type_string(t->atom)); break;
+    case LITERAL_SHAPE: case ATOM_SHAPE: printf("%s", type_string(t->atom)); break;
     case FUNCTION_SHAPE:
         printf("(");
         for (unsigned i = 0; i < t->count; ++i) {
@@ -222,6 +231,7 @@ typedef struct {
     bool (*test)(void *, unsigned, Token *);
     bool (*store)(void *, unsigned, unsigned, Token *);
     unsigned (*annotation)(void *, unsigned, Type, Token *);
+    unsigned (*freeze)(void *, unsigned, Token *);
     unsigned (*join)(void *, unsigned, unsigned, Token *);
     bool (*step)(void *, Token *, unsigned);
     void (*reject)(Token *, const char *);
@@ -274,6 +284,8 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             if (n->type) {
                 type = driver->annotation(driver_state, type, n->type, name);
                 if (type == flow_unknown) return (ResultFlow){0};
+            } else {
+                type = driver->freeze(driver_state, type, name);
             }
             FlowBinding *entry = count < INLINE_LOCALS ? &locals[count++] : allocate(sizeof(*entry));
             *entry = (FlowBinding){.name = name, .type = type, .previous = bindings, .writable = n->mode == 2};
@@ -361,6 +373,12 @@ static unsigned symbolic_annotation(void *state, unsigned src, Type declared, To
     return storage;
 }
 
+static unsigned symbolic_freeze(void *state, unsigned type, Token *site) {
+    SymbolicDriver *s = state;
+    const TypeTerm *t = type_term(s->inference->solver, type);
+    return t->kind == LITERAL_SHAPE ? type_atom(s->inference->solver, t->atom, site) : type;
+}
+
 static bool symbolic_test(void *state, unsigned condition, Token *site) {
     SymbolicDriver *s = state;
     type_require_subtype(s->inference->solver, condition, type_boolean(), site);
@@ -386,7 +404,7 @@ static void symbolic_reject(Token *site, const char *what) {
 }
 
 static const FlowDriver symbolic_driver = {
-    symbolic_expression, symbolic_evaluate, symbolic_test, symbolic_store, symbolic_annotation,
+    symbolic_expression, symbolic_evaluate, symbolic_test, symbolic_store, symbolic_annotation, symbolic_freeze,
     symbolic_join, symbolic_step, symbolic_reject
 };
 
@@ -407,7 +425,7 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
     if (depth >= PRINCIPAL_DEPTH) error(f->name, "principal inference nesting limit reached");
     Node *body = function_body(s->program, f)->a;
     if (!body ||
-        !supported_callable_scheme(f) || (f->result && !type_atom_set(f->result) && !callable_view_rule(f->result)) ||
+        !supported_callable_scheme(f) || (f->result && !principal_atom(f->result) && !callable_view_rule(f->result)) ||
         (!captures && f->captures) || f->outcomes || f->contracts || f->targets ||
         (f->constraint && (f->constraint->settings || f->constraint->mocks)) ||
         f->heap || f->stack || f->recursion || f->count > MAX_ARGS)
@@ -420,7 +438,7 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
     int visible = f->count - f->captures;
     for (int j = 0; j < f->count; ++j) {
         Param *a = &f->params[j];
-        if ((a->type && !type_atom_set(a->type) && !callable_view_rule(a->type)) ||
+        if ((a->type && !principal_atom(a->type) && !callable_view_rule(a->type)) ||
             a->value || a->copy || a->reference || a->rest || a->atomic)
             unsupported(a->name, "this parameter in principal inference");
         const TypeRule *rule = f->scheme ? f->scheme->parameters[j].rule : NULL;
@@ -471,7 +489,7 @@ static TypeTermId callable_shape(Inference *s, const TypeRule *view, Module *sco
 
 static TypeTermId concrete_shape(Inference *s, Type type, Module *scope, Token *site, unsigned depth) {
     if (depth >= PRINCIPAL_DEPTH) error(site, "principal inference concrete type nesting limit reached");
-    if (type_atom_set(type) || type == VOID) return type_atom(s->solver, type, site);
+    if (principal_atom(type) || type == VOID) return type_atom(s->solver, type, site);
     TypeRule *view = callable_view_rule(type);
     if (view) return callable_shape(s, view, scope, site, depth);
     Record *r = record(type);
@@ -650,6 +668,12 @@ static unsigned concrete_annotation(void *state, unsigned src, Type declared, To
     return src == declared ? declared : flow_unknown;
 }
 
+static unsigned concrete_freeze(void *state, unsigned type, Token *site) {
+    (void)state;
+    (void)site;
+    return type;
+}
+
 static unsigned concrete_join(void *state, unsigned left, unsigned right, Token *site) {
     (void)state;
     (void)site;
@@ -671,7 +695,7 @@ static void concrete_reject(Token *site, const char *what) {
 }
 
 static const FlowDriver concrete_driver = {
-    concrete_expression, concrete_evaluate, concrete_test, concrete_store, concrete_annotation,
+    concrete_expression, concrete_evaluate, concrete_test, concrete_store, concrete_annotation, concrete_freeze,
     concrete_join, concrete_step, concrete_reject
 };
 

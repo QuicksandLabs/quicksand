@@ -8,7 +8,7 @@ enum { TYPE_INLINE_ARGUMENTS = 8 };
 typedef unsigned TypeTermId;
 typedef unsigned EffectRowId;
 typedef uint32_t TypeAtomSet;
-typedef enum { VARIABLE_SHAPE, ATOM_SHAPE, FUNCTION_SHAPE, FIELD_SHAPE, RECORD_SHAPE } TypeTermKind;
+typedef enum { VARIABLE_SHAPE, ATOM_SHAPE, LITERAL_SHAPE, FUNCTION_SHAPE, FIELD_SHAPE, RECORD_SHAPE } TypeTermKind;
 
 typedef struct {
     TypeTermKind kind;
@@ -18,6 +18,7 @@ typedef struct {
     TypeTermId result, inline_args[TYPE_INLINE_ARGUMENTS];
     const TypeTermId *extra_args;
     Token *field;
+    Node *literal;
 } TypeTerm;
 
 static inline const TypeTermId *type_arguments_of(const TypeTerm *term) {
@@ -50,6 +51,7 @@ TypeSolver *type_solver_reserved(unsigned terms, unsigned edges);
 TypeTermId type_variable(TypeSolver *s, Token *site);
 TypeTermId type_boolean(void);
 TypeTermId type_atom(TypeSolver *s, Type atom, Token *site);
+TypeTermId type_literal(TypeSolver *s, Node *literal);
 TypeTermId type_function(TypeSolver *s, const TypeTermId *args, unsigned count, TypeTermId result, EffectRowId effects, Token *site);
 TypeTermId type_field(TypeSolver *s, Token *name, TypeTermId result);
 TypeTermId type_record(TypeSolver *s, const TypeTermId *fields, unsigned count, Token *site);

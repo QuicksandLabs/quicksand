@@ -142,6 +142,9 @@ void type_check_stores(TypeSolver *s, bool concrete) {
     for (const TypeStore *bound = s->stores; bound; bound = bound->next) {
         Type value = type_single_atom(s, bound->edge.lower);
         Type storage = type_single_atom(s, bound->edge.upper);
+        const TypeTerm *source = type_term(s, bound->edge.lower);
+        if (storage && source->kind == LITERAL_SHAPE)
+            value = parse_literal(source->literal, storage, UNKNOWN).type;
         /*
          * Storage was fixed by the initializer. Checking separately avoids
          * making a later store another lower bound on the initializer's type.
@@ -257,9 +260,14 @@ void type_solve(TypeSolver *s) {
                 break;
             }
             if (!found) error(bound.site, "algebraic inference requires field '%s'", b->term.field->text);
-        } else if (a->term.kind != ATOM_SHAPE || b->term.kind != ATOM_SHAPE ||
-                   !type_concrete_subtype(a->term.atom, b->term.atom)) {
-            error(bound.site, "incompatible types in algebraic inference");
+        } else {
+            unsigned lower_kind = a->term.kind;
+            Type source = a->term.atom;
+            if (lower_kind == LITERAL_SHAPE && b->term.kind == ATOM_SHAPE)
+                source = parse_literal(a->term.literal, b->term.atom, UNKNOWN).type;
+            if ((lower_kind != ATOM_SHAPE && lower_kind != LITERAL_SHAPE) || b->term.kind != ATOM_SHAPE ||
+                !type_concrete_subtype(source, b->term.atom))
+                error(bound.site, "incompatible types in algebraic inference");
         }
     }
     solve_effect_rows(s);
@@ -296,6 +304,13 @@ TypeTermId type_atom(TypeSolver *s, Type atom, Token *site) {
         if (s->nodes[id].term.kind == ATOM_SHAPE && s->nodes[id].term.atom == atom) return id;
     TypeTermId id = shape(s, ATOM_SHAPE, site);
     s->nodes[id].term.atom = atom;
+    return id;
+}
+
+TypeTermId type_literal(TypeSolver *s, Node *literal) {
+    TypeTermId id = shape(s, LITERAL_SHAPE, literal->token);
+    s->nodes[id].term.literal = literal;
+    s->nodes[id].term.atom = parse_literal(literal, UNKNOWN, UNKNOWN).type;
     return id;
 }
 
@@ -349,13 +364,14 @@ Type type_atom_singleton(TypeAtomSet atoms) {
 
 Type type_single_atom(const TypeSolver *s, TypeTermId id) {
     const TypeSlot *slot = &s->nodes[id];
-    if (slot->term.kind == ATOM_SHAPE) return slot->term.atom;
+    if (slot->term.kind == ATOM_SHAPE || slot->term.kind == LITERAL_SHAPE) return slot->term.atom;
     if (slot->term.kind != VARIABLE_SHAPE) return UNKNOWN;
     Type result = UNKNOWN;
     for (unsigned edge = slot->incoming; edge; edge = s->edges[edge].next_in) {
         const TypeTerm *lower = type_term(s, s->edges[edge].lower);
         if (lower->kind == VARIABLE_SHAPE) continue;
-        if (lower->kind != ATOM_SHAPE || (result && result != lower->atom)) return UNKNOWN;
+        if ((lower->kind != ATOM_SHAPE && lower->kind != LITERAL_SHAPE) || (result && result != lower->atom))
+            return UNKNOWN;
         result = lower->atom;
     }
     return result;
