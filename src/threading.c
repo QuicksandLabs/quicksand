@@ -253,6 +253,16 @@ Ref task_expression(Check *s, Node *n) {
     if (n->kind == AWAIT) return await_task(s, n, scheduler);
     Node call = *n->a;
     Function *f = NULL;
+    Variable *local = call.kind == CALL && call.a->kind == IDENT ? lookup(s, call.a->token, false) : NULL;
+    Record *lambda = local ? record(local->ref.type) : NULL;
+    if (lambda && lambda->callable) {
+        s->callee_value = lambda;
+        s->callee_ref = value(s, call.a, UNKNOWN);
+        s->callee_bound = local->bound;
+        call.token = site;
+        return invoke_bound(s, &call, lambda->callable, (Ref){0}, NULL, n);
+    }
+    if (local) error(site, "spawn requires a named function call or a lambda binding");
     if (call.kind == CALL && call.a->kind == IDENT) f = resolve(s->module, call.a->token);
     else if (call.kind == METHOD && call.a->kind == IDENT) {
         for (Import *i = s->module->imports; i; i = i->next) {

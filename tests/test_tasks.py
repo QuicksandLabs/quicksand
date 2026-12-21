@@ -695,3 +695,43 @@ apply (sched = Scheduler()) {
     prove assert await t == 25
 }
 """, "executable body")
+
+
+class LambdaTasks(CompilerCase):
+    def test_spawn_runs_a_lambda_binding_with_its_captures(self):
+        self.output("""
+#from <sched> import Scheduler
+let name = str(int.parse("41")) + "!"
+let greet = (str to) { return name + " " + to }
+let x = 3
+let f = () { return x }
+apply (sched = Scheduler(threads = 3)) {
+    let a = spawn greet("ann")
+    let b = spawn greet("bo")
+    print(await a, await b, await spawn f(), await spawn f())
+    mut s = 0
+    for i in 0..3 {
+        let k = i * 10
+        let g = () { return k + 1 }
+        let t = spawn g()
+        s += await t
+    }
+    print(s)
+}
+""", "41! ann 41! bo 3 3\n64\n")
+
+    def test_rejections(self):
+        head = "#from <sched> import Scheduler\n"
+        for source, message in [
+            (head + "apply (sched = Scheduler()) {\n    mut total = 0\n    let add = (int v) { total += v }\n"
+             "    let t = spawn add(5)\n    await t\n}", "a borrowed pointer cannot escape to a worker"),
+            (head + "interface Speaker { str speak() }\nclass Dog { str name; speak() { return this.name } }\n"
+             "dog = Dog(\"rex\")\ndyn Speaker pet = dog\nsay = () { return pet.speak() }\n"
+             "apply (sched = Scheduler()) {\n    t = spawn say()\n    print(await t)\n}",
+             "cannot transfer borrowed, linear or scoped type 'Speaker' to another thread"),
+            (head + "let k = 2\napply (sched = Scheduler()) {\n    let t = spawn k()\n}",
+             "spawn requires a named function call or a lambda binding"),
+            ("let f = () { return 1 }\nlet t = spawn f()", "spawn requires a scheduler"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
