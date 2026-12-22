@@ -39,6 +39,16 @@ static inline bool checked_text_length(size_t first, size_t second, size_t *leng
     return true;
 }
 
+/* One length header, the statically known unit width, and a terminator.
+   Check locally when the caller has not already established these bounds. */
+static inline bool checked_text_storage(size_t length, size_t width, size_t *bytes) {
+    if ((width != 1 && width != 2) || length > MAX_LENGTH) return false;
+    size_t units = length + 1;
+    if (units > (width == 2 ? (SIZE_MAX - TEXT_PREFIX) / 2 : SIZE_MAX - TEXT_PREFIX)) return false;
+    *bytes = TEXT_PREFIX + units * width;
+    return true;
+}
+
 /*@ requires \valid(at);
     assigns *at;
     ensures \result ==> base != 0 && address >= base && *at == address - base &&

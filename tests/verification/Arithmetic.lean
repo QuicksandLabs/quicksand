@@ -487,4 +487,14 @@ theorem textSpanJoinRebasedAliasWithin (base before after offset count index : N
     (preserved : before ≤ after) (sourceWithin : offset + count ≤ before) (inside : index < count) :
     base + offset + index < base + after := by omega
 
+theorem nativeTextAllocation64 (length width : Nat)
+    (bounded : length ≤ 2147483647) (unitWidth : width = 1 ∨ width = 2) :
+    8 + (length + 1) * width < 2 ^ 64 := by
+  rcases unitWidth with rfl | rfl <;> omega
+
+theorem nativeTextTerminator (length width byte : Nat)
+    (unitWidth : width = 1 ∨ width = 2) (within : byte < width) :
+    8 + length * width + byte < 8 + (length + 1) * width := by
+  rcases unitWidth with rfl | rfl <;> omega
+
 end Quicksand

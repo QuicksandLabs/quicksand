@@ -918,6 +918,84 @@ consume()
         self.assertIn(b"<rt_extend_text_spans>", listing)
         self.assertEqual(self.command("run", stdin=b"abcabc\n").stdout, b"[bca]bca [abcabc]abcabc\n")
 
+    def test_native_wide_transcoding_and_whole_header_copies(self):
+        self.source("""
+noinline display() {
+    line = read_line(stdin)
+    wide = utf16(line)
+    copy = wide
+    narrow = str(wide)
+    print(wide, copy.len(), narrow, sep="|")
+}
+display()
+""")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_transcode_native>", listing)
+        self.assertIn(b"<rt_print_native16>", listing)
+        self.assertNotIn(b"<rt_transcode>", listing)
+        self.assertNotIn(b"<rt_print16>", listing)
+        self.assertNotIn(b"<rt_copy>", listing)
+        self.assertEqual(self.command("run", stdin="hé𐐨\n".encode()).stdout,
+                         "hé𐐨|4|hé𐐨\n".encode())
+        large = "𐐨" * 80 + "é"
+        self.assertEqual(self.command("run", stdin=(large + "\n").encode()).stdout,
+                         f"{large}|161|{large}\n".encode())
+        self.assertEqual(self.command("run", stdin=b"\n").stdout, b"|0|\n")
+
+    def test_native_wide_static_choices_and_roundtrip_parse(self):
+        self.source("""
+noinline choose(bool flag) {
+    mut utf16 text = "東京"
+    if flag { text = "𐐨" }
+    let saved = text
+    print(text.len(), saved, sep="|")
+}
+choose(false)
+choose(true)
+""")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_print_native16>", listing)
+        self.assertNotIn(b"<rt_text16>", listing)
+        self.assertNotIn(b"<rt_copy>", listing)
+        self.assertEqual(self.command("run").stdout, "2|東京\n2|𐐨\n".encode())
+        self.source("""
+consume() {
+    line = read_line(stdin)
+    wide = utf16(line)
+    print(int.parse(str(wide)))
+}
+consume()
+""")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_transcode_native>", listing)
+        self.assertIn(b"<rt_parse_whole_int>", listing)
+        self.assertEqual(self.command("run", stdin=b"12345\n").stdout, b"12345\n")
+
+    def test_native_wide_transcode_invalid_input_and_generic_consumer(self):
+        self.source("""
+noinline consume() {
+    line = read_line(stdin)
+    wide = utf16(line)
+    print(wide)
+}
+match consume() { err(e) => print(e) ok(_) => print("ok") }
+""")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_transcode_native>", listing)
+        self.assertEqual(self.command("run", stdin=b"\xff\n").stdout, b"InvalidEncoding\n")
+        self.source("""
+noinline consume() {
+    line = read_line(stdin)
+    wide = utf16(line)
+    print(wide.upper())
+}
+consume()
+""")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_transcode>", listing)
+        self.assertNotIn(b"<rt_transcode_native>", listing)
+        self.assertEqual(self.command("run", stdin="hé𐐨\n".encode()).stdout, "HÉ𐐀\n".encode())
+
     def test_native_interpolation_packet_mixed_scalars_and_borrowed_text(self):
         self.source("""
 noinline render(int n, double x, tainted str name, bool flag) {

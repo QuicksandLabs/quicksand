@@ -22,6 +22,32 @@ int rt_transcode(State *s, Value *dst, Value *src, Value *unused, Type type) {
     return OK;
 }
 
+/* Header length is in code units; physical width is selected by the
+   statically typed operation, not stored in a runtime Value. */
+int rt_transcode_native(State *s, unsigned char **dst, const unsigned char *src, size_t n, Type type) {
+    if (n > MAX_LENGTH) return failure(s, E_MEMORY);
+    bool wide = wide_string(type);
+    bool ascii = unqualified(type) == ASCII;
+    size_t length = wide ? to_utf16(NULL, src, n, 1) : from_utf16(NULL, src, n, ascii);
+    if (length == SIZE_MAX) return failure(s, E_ENCODING);
+    size_t bytes;
+    if (!checked_text_storage(length, wide ? 2 : 1, &bytes)) return failure(s, E_MEMORY);
+    Allocation *fresh = acquire(s, bytes);
+    if (!fresh) return failure(s, E_MEMORY);
+    unsigned char *out = fresh->data + TEXT_PREFIX;
+    __builtin_memcpy(fresh->data, &length, TEXT_PREFIX);
+    if (wide) {
+        to_utf16(out, src, n, 1);
+        store_unit16(out + length * 2, 0);
+    } else {
+        from_utf16(out, src, n, ascii);
+        out[length] = 0;
+    }
+    release_whole_text(*dst);
+    *dst = fresh->data;
+    return OK;
+}
+
 int rt_extend16(State *s, Value *dst, Value *src, Value *suffix) {
     (void)src;
     if (!suffix->length) return OK;
@@ -33,25 +59,34 @@ int rt_extend16(State *s, Value *dst, Value *src, Value *suffix) {
     return OK;
 }
 
-static bool print_text16(Value text) {
+static bool print_text16_span(const unsigned char *text, size_t length) {
     unsigned char buffer[256];
     size_t used = 0;
-    for (size_t i = 0; i < (size_t)text.length;) {
+    for (size_t i = 0; i < length;) {
         if (used > sizeof(buffer) - 4) {
-            if (!write_all(1, bytes(buffer, (int64_t)used))) return false;
+            if (rt_output_zf(1, buffer, used) <= 0) return false;
             used = 0;
         }
         uint32_t scalar;
-        size_t units = decode_utf16(data(text) + 2 * i, (size_t)text.length - i, &scalar);
+        size_t units = decode_utf16(text + 2 * i, length - i, &scalar);
         if (!units) return false;
         used += encode_utf8(buffer + used, scalar);
         i += units;
     }
-    return !used || write_all(1, bytes(buffer, (int64_t)used));
+    return !used || rt_output_zf(1, buffer, used) > 0;
+}
+
+int rt_print_native16(State *s, const unsigned char *text, size_t length) {
+#ifdef QS_THREADS
+    start_output(s);
+    return print_result(s, print_text16_span(text, length));
+#else
+    return print_text16_span(text, length) ? OK : failure(s, E_WRITE);
+#endif
 }
 
 bool print_wide(Value v, Type type) {
-    if (!(type & LIST)) return print_text16(v);
+    if (!(type & LIST)) return print_text16_span(data(v), (size_t)v.length);
     if (!write_all(1, literal("["))) return false;
     for (int64_t j = 0; j < v.length; ++j) {
         if (j && !write_all(1, literal(", "))) return false;

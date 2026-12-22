@@ -294,7 +294,7 @@ static void whole_text_address(Encoder *e, unsigned reg, int slot) {
     size_t *offset = e->literal_offsets + slot;
     if (!*offset) {
         Instruction *literal = e->function->storage[slot].literal;
-        *offset = text_data(e, literal->text, literal->imm, 1);
+        *offset = text_data(e, literal->text, literal->imm, literal->op == TEXT16 ? 2 : 1);
     }
     text_reference(e, reg, *offset - sizeof(uint64_t));
 }
@@ -312,7 +312,7 @@ static void whole_text_pointer(Encoder *e, unsigned reg, int slot) {
 static void text_span_words(Encoder *e, int slot, unsigned pointer, unsigned length) {
     Storage source = e->function->storage[slot];
     if (source.text_home == TEXT_HOME_LITERAL) {
-        literal_units(e, pointer, source.literal->text, source.literal->imm, 1);
+        literal_units(e, pointer, source.literal->text, source.literal->imm, source.literal->op == TEXT16 ? 2 : 1);
         load_constant(e, length, source.literal->imm);
     } else if (source.text_home == TEXT_HOME_SLICE) {
         unsigned base = displacement(e, slot);
@@ -781,10 +781,10 @@ static unsigned native_loop_alignment(const Instruction *head) {
 static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (omitted_check(op)) return;
     if (op->op == DROP && (e->frame_mode != FULL_FRAME || e->function->storage[op->dst].borrowed_list)) return;
-    unsigned text_home = (op->op == TEXT || op->op == DROP || op->op == COPY || op->op == INPUT ||
+    unsigned text_home = (op->op == TEXT || op->op == TEXT16 || op->op == DROP || op->op == COPY || op->op == INPUT ||
                           op->op == CONCAT || op->op == TEXT_EXTEND || op->op == TEXT_JOIN) ?
                          e->function->storage[op->dst].text_home : TEXT_HOME_VALUE;
-    if ((op->op == TEXT && text_home == TEXT_HOME_LITERAL) ||
+    if (((op->op == TEXT || op->op == TEXT16) && text_home == TEXT_HOME_LITERAL) ||
         (op->op == DROP && (text_home == TEXT_HOME_LITERAL || text_home == TEXT_HOME_STATIC || text_home == TEXT_HOME_SPAN))) return;
     e->encoding = op->encoding;
     bool boundary = (!op->native && (op->op != LABEL || branch_label(op->target))) ||
@@ -908,8 +908,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         frame_access(e, 0x89, DX, base + 8);
         return;
     }
-    if (op->op == TEXT && text_home == TEXT_HOME_STATIC) {
-        text_reference(e, AX, text_data(e, op->text, op->imm, 1) - sizeof(uint64_t));
+    if ((op->op == TEXT || op->op == TEXT16) && text_home == TEXT_HOME_STATIC) {
+        text_reference(e, AX, text_data(e, op->text, op->imm, op->op == TEXT16 ? 2 : 1) - sizeof(uint64_t));
         store_scalar(e, op->dst, AX);
         return;
     }
@@ -935,6 +935,17 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         invoke_helper(e, op, op->op == DROP ? rt_drop : transfer ? rt_move : rt_copy);
         unsigned length = e->function->storage[op->dst].length_reg;
         if (length && op->op == COPY) frame_access(e, 0x8b, length, displacement(e, op->dst) + 16);
+        return;
+    }
+    if (op->op == TRANSCODE && e->function->storage[op->dst].text_home == TEXT_HOME_OWNED) {
+        if (!e->function->storage[op->a].text_home) fatal("invalid native transcode source");
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        text_span_words(e, op->a, DX, CX);
+        load_constant(e, 8, (unsigned)op->imm);
+        invoke_helper(e, op, rt_transcode_native);
+        check(e, op->target);
         return;
     }
     if (typed_scalar_format(op) && e->function->storage[op->dst].text_home == TEXT_HOME_OWNED) {
@@ -1489,10 +1500,11 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             address(e, SI, op->a);
             address(e, DX, op->b);
             load_constant(e, CX, (unsigned)op->imm);
-        } else if (text_range_home(e->function->storage[op->a])) {
+        } else if (text_range_home(e->function->storage[op->a]) ||
+                   (e->function->storage[op->a].text_home && e->function->storage[op->a].text_wide)) {
             routine = rt_parse_int;
             text_span_words(e, op->a, SI, DX);
-            load_constant(e, CX, 1);
+            load_constant(e, CX, e->function->storage[op->a].text_wide ? 2 : 1);
             load_constant(e, 8, (unsigned)op->imm);
         } else if (e->function->storage[op->a].text_home) {
             routine = rt_parse_whole_int;
@@ -1510,6 +1522,14 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         encode(e, 0x85, 0xd2);
         branch(e, 0x85, op->target);
         store_scalar(e, op->dst, AX);
+        return;
+    }
+    if (op->op == PRINT && e->function->storage[op->a].text_home && wide_string((Type)op->imm)) {
+        location(e, op->token);
+        runtime_context(e, op);
+        text_span_words(e, op->a, SI, DX);
+        invoke_helper(e, op, rt_print_native16);
+        check(e, op->target);
         return;
     }
     if (op->op == PRINT && text_range_home(e->function->storage[op->a])) {

@@ -892,6 +892,58 @@ static void owned_text_slices(State *s) {
     rt_drop_slice(&first);
 }
 
+static void native_transcoding(State *s) {
+    static const unsigned char input[] = {'a', 0, 0xc3, 0xa9, 0xf0, 0x90, 0x90, 0xa8};
+    static const unsigned char invalid[] = {0xff};
+    Value src = bytes(input, sizeof(input)), generic = {0};
+    assert(rt_transcode(s, &generic, &src, NULL, UTF16) == OK);
+    size_t used = s->heap, units = (size_t)generic.length;
+    unsigned char expected[32];
+    assert((units + 1) * 2 <= sizeof(expected));
+    memcpy(expected, data(generic), (units + 1) * 2);
+    release(generic);
+    assert(!s->heap);
+    unsigned char *wide = NULL, *narrow = NULL;
+    assert(rt_transcode_native(s, &wide, input, sizeof(input), UTF16) == OK);
+    assert(whole_text_length(wide) == units && s->heap == used);
+    assert(!memcmp(whole_text_chars(wide), expected, (units + 1) * 2));
+    assert(rt_transcode_native(s, &narrow, whole_text_chars(wide), units, UTF8) == OK);
+    assert(whole_text_length(narrow) == sizeof(input));
+    assert(!memcmp(whole_text_chars(narrow), input, sizeof(input)));
+    assert(whole_text_chars(narrow)[sizeof(input)] == 0);
+    unsigned char *saved = wide;
+    used = s->heap;
+    assert(rt_transcode_native(s, &wide, NULL, (size_t)MAX_LENGTH + 1, UTF16) == ERROR);
+    assert(s->problem == E_MEMORY && wide == saved && s->heap == used);
+    rt_catch(s, NULL);
+    assert(rt_transcode_native(s, &wide, invalid, sizeof(invalid), UTF16) == ERROR);
+    assert(s->problem == E_ENCODING && wide == saved && s->heap == used);
+    rt_catch(s, NULL);
+    assert(rt_transcode_native(s, &narrow, whole_text_chars(wide), units, ASCII) == ERROR);
+    assert(s->problem == E_ENCODING && whole_text_length(narrow) == sizeof(input) && s->heap == used);
+    rt_catch(s, NULL);
+    size_t limit = *heap_limit(s);
+    *heap_limit(s) = used;
+    assert(rt_transcode_native(s, &wide, input, sizeof(input), UTF16) == ERROR);
+    assert(s->problem == E_MEMORY && wide == saved && s->heap == used);
+    rt_catch(s, NULL);
+    *heap_limit(s) = limit;
+    /* Replacing an owner while reading its old bytes is safe, including aliases. */
+    unsigned char *alias = NULL;
+    rt_copy_whole_text(&alias, &wide);
+    assert(rt_transcode_native(s, &wide, whole_text_chars(wide), units, UTF8) == OK);
+    assert(whole_text_length(wide) == sizeof(input) && whole_text_length(alias) == units);
+    assert(!memcmp(whole_text_chars(alias), expected, (units + 1) * 2));
+    rt_drop_whole_text(&alias);
+    rt_drop_whole_text(&wide);
+    rt_drop_whole_text(&narrow);
+    assert(!s->heap);
+    assert(rt_transcode_native(s, &wide, NULL, 0, UTF16) == OK && whole_text_length(wide) == 0);
+    assert(!whole_text_chars(wide)[0] && !whole_text_chars(wide)[1]);
+    rt_drop_whole_text(&wide);
+    assert(!s->heap);
+}
+
 static void native_interpolation_parts(State *s) {
     static const unsigned char text[] = {'a', 0, 'b'};
     unsigned char types[] = {STR, I64, BOOL, F64};
@@ -3151,6 +3203,7 @@ int main(void) {
     whole_text_operations(&s);
     scalar_whole_formats(&s);
     native_interpolation_parts(&s);
+    native_transcoding(&s);
     whole_text_comparisons(&s);
     borrowed_text_spans(&s);
     owned_text_slices(&s);

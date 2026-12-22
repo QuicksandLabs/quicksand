@@ -702,6 +702,8 @@ Reason format_wide(unsigned char *out, size_t *pos, Value v, Type type);
 bool write_all(int fd, Value text);
 int rt_output_zf(int fd, const unsigned char *data, size_t length);
 int rt_print_whole(State *s, const unsigned char *header);
+int rt_print_native16(State *s, const unsigned char *text, size_t length);
+int rt_transcode_native(State *s, unsigned char **dst, const unsigned char *src, size_t n, Type type);
 int rt_print_text_span(State *s, const unsigned char *text, size_t length);
 #ifdef QS_THREADS
 int rt_thread_print_whole_end(State *s, const unsigned char *header);
