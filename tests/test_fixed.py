@@ -304,6 +304,30 @@ print(work(2))
         self.assertNotIn(b"<rt_stack_probe>",body)
         self.assertIn(b"statically bounded stack guard",self.command("stack").stdout)
 
+    def test_register_result_forwarding_keeps_callee_failure_and_avoids_republication(self):
+        self.source("""
+noinline read(int xs[4], int index) { return xs[index] }
+noinline relay(int xs[4], int index) { return read(xs,index) }
+work(int index) {
+    int values[4]=[4,7,9,12]
+    return relay(values,index)
+}
+print(work(2))
+match work(4) { panic(e) => print(e) ok(v) => print(v) }
+print(work(3))
+""")
+        expected=b"9\nOutOfBounds\n12\n"
+        self.assertEqual(self.command("run").stdout,expected)
+        self.assertEqual(self.command("run","--no-cache").stdout,expected)
+        # The private relay's successful return is the read's RDX word.
+        # Its non-handling failure is the read's RAX status.
+        import re
+        asm=self.command("build","--asm","--no-cache").stdout
+        relay=re.split(rb"(?m)^\w+:\n",asm.split(b"relay:\n",1)[1],maxsplit=1)[0]
+        after=relay.split(b"<read>",1)[1].split(b"ret",1)[0]
+        self.assertNotIn(b"test eax, eax",after)
+        self.assertNotRegex(after,rb"mov qword \[[^\n]+\], rdx")
+
     def test_small_typed_register_packets_preserve_argument_order_and_span_words(self):
         self.source("""
 noinline read_fixed(int xs[4]) { return xs[1]+xs[3] }

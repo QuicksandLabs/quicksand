@@ -51,7 +51,7 @@ struct Encoder {
     uint8_t reads_cpu, profile, frame_base, encoding, vl;
     FrameMode frame_mode;
     Label *resolve_cpu;
-    Label *leave, *leaf_failure;
+    Label *leave, *leaf_failure, *status_leave;
     Instance *function;
     struct ScalarSlot *scalar_slots;
     size_t *literal_offsets;

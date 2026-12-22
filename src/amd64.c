@@ -1,3 +1,4 @@
+#include "unit.h"
 #include "argument_layout.h"
 #include "amd64.h"
 #include "artifact.h"
@@ -990,6 +991,37 @@ static unsigned native_loop_alignment(const Instruction *head) {
         if (op->op == APPEND || op->op == SET || op->op == ROW_SET) alignment = 64;
     }
     return 0;
+}
+
+// Forward a register result through an immediate scalar return instead of
+// publishing and reloading an intermediate slot. An unlabeled fallthrough
+// sequence of native-frame drops cannot run cleanup or be entered separately.
+static Instruction *forwarded_register_finish(Encoder *e, Instruction *op) {
+    if (e->coverage || e->reporting || e->function->preserve_ymm ||
+        !e->function->typed_register_result || op->op != INVOKE ||
+        !op->callee->typed_register_result || op->dispatch || op->tail || op->pins ||
+        op->inactive || op->profile || !op->dst || e->function->storage[op->dst].reg) return NULL;
+    Instruction *next = op->next;
+    while (next && next->op == DROP && !next->pins && !next->profile && !next->target && !next->reasons)
+        next = next->next;
+    if (!next || next->op != FINISH || !next->native || next->split_result || next->inactive ||
+        next->profile || next->pins || next->a != op->dst ||
+        unit_storage(instruction_type(next->imm)) != unit_storage(op->callee->result)) return NULL;
+    return next;
+}
+
+static void finish_typed_call(Encoder *e, Instruction *op) {
+    if (forwarded_register_finish(e, op)) {
+        // The callee returned both the scalar word and the exact status.
+        // A local handler still observes failure before forwarding; an
+        // uncaught outcome can go directly to the caller's balanced epilogue.
+        if (op->target) check(e, op->target);
+        if (!e->status_leave) e->status_leave = allocate(sizeof(Label));
+        branch(e, 0, e->status_leave);
+    } else {
+        check(e, op->target);
+        if (op->callee->typed_register_result && op->dst) store_scalar(e, op->dst, DX);
+    }
 }
 
 static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
@@ -2308,8 +2340,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (op->callee->typed_arguments) {
             if (typed_register_packet(e, op)) {
                 call_instance(e, op->callee);
-                check(e, op->target);
-                if (op->dst) store_scalar(e, op->dst, DX);
+                finish_typed_call(e, op);
                 return;
             }
             bool direct = typed_argument_direct(e->function, op);
@@ -2365,8 +2396,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             adjust_frame(e, reserve, false);
             e->temporary_stack = 0;
             if (op->pins) preserve_pins(e, op->pins, true);
-            check(e, op->target);
-            if (op->callee->typed_register_result && op->dst) store_scalar(e, op->dst, DX);
+            finish_typed_call(e, op);
             return;
         }
         runtime_context(e, op);
@@ -2500,9 +2530,10 @@ static bool last_slice(Encoder *e, Instruction *op) {
 
 static Instruction *operation(Encoder *e, Instruction *op) {
     if (!e->coverage) {
+        Instruction *forward = forwarded_register_finish(e, op);
         bool transfer = last_copy(e, op) || last_slice(e, op);
         emit_operation(e, op, transfer);
-        return transfer ? op->next : op;
+        return forward ? forward : transfer ? op->next : op;
     }
     Instruction *active = cover_before(e, op);
     emit_operation(e, active, false);
@@ -2663,6 +2694,7 @@ static void function(Encoder *e, Instance *i) {
     if (budget > MAX_STACK) error(f->name, "frame exceeds native stack budget");
     Label *done = leaf ? NULL : allocate(sizeof(Label));
     e->leave = allocate(sizeof(Label));
+    e->status_leave = NULL;
     if (leaf && !i->static_stack) leaf_guard(e, budget);
     if (i->tail_slots) {
         size_t first = e->code.size;
@@ -2777,9 +2809,11 @@ static void function(Encoder *e, Instance *i) {
     if (e->coverage) cover_entry(e);
     operations(e, i);
     mark(e, e->leave);
-    if (accounted) account_stack(e, budget, false);
-    if (leaf) state_operand(e, 0x8b, AX, 0);
-    else {
+    if (leaf) {
+        state_operand(e, 0x8b, AX, 0);
+        if (e->status_leave) mark(e, e->status_leave);
+        if (accounted) account_stack(e, budget, false);
+    } else {
         context(e);
         e->encoding = f->optimize_size ? ENCODE_SHORT : 0;
         if (i->dynamic_slice_slots) {
