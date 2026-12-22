@@ -2,7 +2,7 @@
 
 This is not full C16 evidence. It kernel-checks a conditional model program
 theorem for literal and closed checked arithmetic exits and a canonical
-positive-int noinline identity call with a valid loaded state, one or three
+positive-int noinline identity or checked increment call with a valid loaded state, one or three
 mapped private stack words, passed syscalls and a passive world. Compiler correctness and
 other executions/source constructs remain open.
 """
@@ -54,6 +54,20 @@ def source_identity(source):
     n = int(match[1])
     if not 0 < n < (1 << 31):
         raise ValueError("identity input outside positive int range")
+    return n
+
+
+INCREMENT_SOURCE = re.compile(rb"noinline inc\(int x\) \{ return x\+1 \}\nmain\(\) \{ return inc\(([1-9][0-9]{0,9})\) \}\n?")
+
+
+def source_increment(source):
+    """The source witness includes the checked (nonfolded) addition."""
+    match = INCREMENT_SOURCE.fullmatch(source)
+    if not match:
+        raise ValueError("unsupported increment call source")
+    n = int(match[1])
+    if not 0 < n + 1 < (1 << 31):
+        raise ValueError("increment outside checked int range")
     return n
 
 
@@ -150,6 +164,17 @@ def fixture(bytes_, literal, accepted, name, source=None, expression=None):
         raise ValueError("image outside this small validator's scope")
     values = ", ".join(f"{b}#8" for b in bytes_)
     term = f"def {name} : List X86.Byte := [{values}]\n"
+    if expression == ("increment",):
+        if source is None:
+            raise ValueError("increment witness requires source bytes")
+        source_values = ", ".join(f"{b}#8" for b in source)
+        predicate = f"checkIncrement [{source_values}] {name} ({literal})"
+        if accepted:
+            return term + (f"theorem {name}_checked : {predicate} = true := by decide +kernel\n"
+                           f"theorem {name}_execution : IncrementProgramTheorem [{source_values}] "
+                           f"{name} ({literal}) := checkedIncrementProgram {name}_checked\n"
+                           f"#print axioms {name}_execution\n")
+        return term + f"example : {predicate} = false := by decide +kernel\n"
     if expression == ("identity",):
         if source is None:
             raise ValueError("identity witness requires source bytes")
@@ -278,6 +303,32 @@ def cases(compiler, work):
                     (data, n, False, "reject_identity_other_source", source.replace(b"return x", b"return 7"), ("identity",)),
                     (data[:198], n, False, "reject_identity_truncated", source, ("identity",)),
                 ])
+    for target in TARGETS:
+        for n in (1, 41, 127, 255, 2147483646):
+            source = f"noinline inc(int x) {{ return x+1 }}\nmain() {{ return inc({n}) }}\n".encode()
+            name = f"increment_{target[-2:]}_{n}"
+            q = work / f"{name}.q"
+            q.write_bytes(source)
+            image = work / name
+            run([compiler, "build", q, "-o", image, f"--target={target}"], env=env, cwd=work)
+            data = image.read_bytes()
+            result.append((data, source_increment(source), True, name, source, ("increment",)))
+            if target == "x86-64-v3" and n == 41:
+                for label, at, value in (
+                    ("add", 199, 0xef), ("immediate", 200, 2),
+                    ("sign_extend", 202, 0x89), ("return", 204, 0x90),
+                    ("outer_call", 206, 0), ("entry", 24, 199),
+                ):
+                    result.append((changed(data, at, value), n, False,
+                                   "reject_increment_" + label, source, ("increment",)))
+                result.extend([
+                    (data, n, False, "reject_increment_source", source.replace(b"x+1", b"x+2"), ("increment",)),
+                    (data, n, False, "reject_increment_extra", source+b"print(1)\n", ("increment",)),
+                    (data, n+1, False, "reject_increment_wrong_value", source, ("increment",)),
+                    (data, 2147483647, False, "reject_increment_overflow",
+                     source.replace(b"inc(41)", b"inc(2147483647)"), ("increment",)),
+                    (data[:204], n, False, "reject_increment_truncated", source, ("increment",)),
+                ])
     return result
 
 
@@ -300,7 +351,7 @@ def prove_batch(trials, lean, work, env, certificate=None):
             expected.append(f"'{name}_execution' depends on axioms: [propext, Classical.choice, Quot.sound]")
         reports.append(f"PASS {name}: {'valid' if accepted else 'rejected'} sha256={digest(data)}")
     path = work / f"{trials[0][3]}.lean"
-    path.write_text("import RattleArithmetic\nimport RattleIdentity\nopen Quicksand.FinalImage\n"
+    path.write_text("import RattleArithmetic\nimport RattleIdentity\nimport RattleIncrement\nopen Quicksand.FinalImage\n"
                     "set_option maxRecDepth 4096\nset_option maxHeartbeats 4000000\n" + "".join(terms))
     report = run([lean, "-DwarningAsError=true", path], cwd=work, env=env)
     if report.splitlines() != expected:
@@ -335,7 +386,8 @@ def main():
         work = Path(directory)
         env = model_environment(model, lean, work)
         for name in ("RattleFinal", "RattleExecution", "RattleExitPlan", "RattleArithmetic",
-                     "RattleCallRules", "RattleCallPlan", "RattleIdentity"):
+                     "RattleCallRules", "RattleCallPlan", "RattleIdentity",
+                     "RattleUnaryPlan", "RattleIncrementRules", "RattleIncrement"):
             module = work / f"{name}.lean"
             module.write_bytes((ROOT / "tests/verification" / module.name).read_bytes())
             run([lean, "-DwarningAsError=true", "-o", work / f"{name}.olean",
@@ -349,8 +401,11 @@ def main():
                 try:
                     trials = [(image, source_identity(source), True, "supplied_image", source, ("identity",))]
                 except ValueError:
-                    expr, result = source_arithmetic(source)
-                    trials = [(image, result, True, "supplied_image", source, expr)]
+                    try:
+                        trials = [(image, source_increment(source), True, "supplied_image", source, ("increment",))]
+                    except ValueError:
+                        expr, result = source_arithmetic(source)
+                        trials = [(image, result, True, "supplied_image", source, expr)]
             print(f"source SHA256 {digest(source)}; image SHA256 {digest(image)}", flush=True)
         else:
             trials = cases(args.compiler.resolve(), work)
@@ -359,7 +414,7 @@ def main():
             for reports in pool.map(lambda batch: prove_batch(batch, lean, work, env, args.certificate), batches):
                 for report in reports:
                     print(report, flush=True)
-        print(f"{len(trials)} exact-byte model checks; literal, closed checked arithmetic, and canonical noinline identity calls have conditional model theorems; C16 remains open")
+        print(f"{len(trials)} exact-byte model checks; literal, closed checked arithmetic, and canonical noinline identity/increment calls have conditional model theorems; C16 remains open")
 
 
 if __name__ == "__main__":

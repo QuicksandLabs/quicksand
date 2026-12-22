@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from verification.run import claim_cache_command, native_claim_cache_available, commands, main, run_command, verified
 from verification.proof_cache import ProofCache, local_sources
-from verification.final_bytes import source_literal, source_arithmetic, source_identity, fixture, changed, model_environment, proof_batches, prove_batch, MODEL, LEAN_COMMIT
+from verification.final_bytes import source_literal, source_arithmetic, source_identity, source_increment, fixture, changed, model_environment, proof_batches, prove_batch, MODEL, LEAN_COMMIT
 
 
 class Verification(unittest.TestCase):
@@ -24,6 +24,17 @@ class Verification(unittest.TestCase):
         with patch("verification.run.subprocess.check_output",return_value="--proof-cache <dir>"):
             self.assertTrue(native_claim_cache_available())
             self.assertFalse(native_claim_cache_available(True))
+
+    def test_increment_source_witness_and_certificate(self):
+        source = b"noinline inc(int x) { return x+1 }\nmain() { return inc(41) }\n"
+        self.assertEqual(source_increment(source),41)
+        for invalid in (source.replace(b"41",b"2147483647"),source.replace(b"x+1",b"x+2"),
+                        source.replace(b"41",b"-1"),source+b"print(1)\n"):
+            with self.assertRaises(ValueError):
+                source_increment(invalid)
+        term=fixture(bytes([0,255,42]),41,True,"increment",source,("increment",))
+        self.assertIn("IncrementProgramTheorem",term)
+        self.assertIn("checkedIncrementProgram increment_checked",term)
 
     def test_identity_source_witness_and_certificate(self):
         source = b"noinline id(int x) { return x }\nmain() { return id(42) }\n"
