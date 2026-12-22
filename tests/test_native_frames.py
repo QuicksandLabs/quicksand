@@ -13,7 +13,9 @@ class LeafFrames(CompilerCase):
 
     def leaf(self, name):
         text = self.code(name)
-        self.assertRegex(text, r"<rt_stack_probe(?:_scalar)?>")
+        if not re.search(r"<rt_stack_probe(?:_scalar)?>", text):
+            stack = self.command("stack").stdout.decode()
+            self.assertRegex(stack, rf"(?m)^{re.escape(name)}: .*statically bounded stack guard")
         self.assertNotRegex(text, r"\bcall\b")
         self.assertNotRegex(text, r"<rt_(?:enter|leave|reserve|drop|copy)")
         return text

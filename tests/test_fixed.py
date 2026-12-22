@@ -301,7 +301,8 @@ print(work(2))
         self.assertNotIn(b"<rt_reserve_default>",body)
         self.assertNotIn(b"<rt_sum_packed_i32>",body)
         self.assertNotIn(b"<rt_count_packed_i32>",body)
-        self.assertIn(b"<rt_stack_probe>",body)
+        self.assertNotIn(b"<rt_stack_probe>",body)
+        self.assertIn(b"statically bounded stack guard",self.command("stack").stdout)
 
     def test_directly_accounted_fixed_call_frames_respect_nested_stack_ceiling(self):
         source="""
@@ -349,6 +350,25 @@ print(relay(4))
         self.assertEqual(self.command("run").stdout,expected)
         self.assertEqual(self.command("run","--no-cache").stdout,expected)
         self.assertIn(b"directly accounted native frame",self.command("stack").stdout)
+
+    def test_static_stack_proof_keeps_guards_when_any_dynamic_ceiling_exists(self):
+        source="""
+noinline inspect(int xs[3]) { return xs.sum() }
+noinline sample(int n) {
+    int xs[3]=[n,1,2]
+    return inspect(xs)
+}
+print(sample(4))
+"""
+        self.source(source)
+        self.assertEqual(self.command("run").stdout,b"7\n")
+        self.assertIn(b"statically bounded stack guard",self.command("stack").stdout)
+        self.assertNotIn(b"<rt_stack_probe>",self.command("build","--asm","--no-cache").stdout)
+        self.source(source.replace("print(sample(4))",
+                                  "outer(int n) stack(1) { return sample(n) }\nmatch outer(4) { panic(e) => print(e) ok(v) => print(v) }"))
+        self.assertEqual(self.command("run").stdout,b"StackOverflow\n")
+        self.assertNotIn(b"statically bounded stack guard",self.command("stack").stdout)
+        self.assertIn(b"<rt_stack_probe>",self.command("build","--asm","--no-cache").stdout)
 
     def test_native_initialization_of_scalars_and_zeroes(self):
         cases = [

@@ -563,4 +563,11 @@ theorem nestedStackCharge (used first second limit : Nat)
     used + first + second - second = used + first ∧
     used + first + second - second - first = used := by omega
 
+/-- Given a sound whole-program frame-path upper bound and an unchanged
+default stack ceiling, the existing guard is redundant at every prefix.
+This arithmetic lemma does not prove the C graph analysis or startup layout. -/
+theorem staticStackGuardRedundant (used frame peak ceiling : Nat)
+    (path : used + frame ≤ peak) (fits : peak ≤ ceiling) :
+    used ≤ ceiling ∧ frame ≤ ceiling - used := by omega
+
 end Quicksand

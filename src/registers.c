@@ -1623,6 +1623,36 @@ void select_accounted_frames(Program *p) {
     }
 }
 
+// The standalone entry maps the statically measured peak (rounded up) plus
+// its recovery reserve. In an acyclic closed program with no alternative
+// entries, dynamic stack ceilings or resource scopes, the default ceiling
+// cannot be exceeded by any measured frame path. Keep accounting and all
+// other resource checks; omit only the redundant guard in native leaf frames.
+void select_static_stack_guards(Program *p) {
+    if (p->arch != ARCH_AMD64 || !p->main || !p->main->stack_bound || p->main->stack_bound > MAX_STACK ||
+        p->library || p->testing || p->coverage || p->has_tasks || p->threaded || p->spawns || p->contexts ||
+        p->has_context || p->cpu_regions || p->catalogs || p->trials || p->trial_options || p->has_models ||
+        p->has_invariants || p->exports || p->conformance || p->lean_model) return;
+    for (Instance *i = p->instances; i; i = i->next) {
+        Function *f = i->function;
+        if (!i->stack_bound || i->stack_bound > MAX_STACK || i->recursive || i->tail_loop || i->tail_slots ||
+            i->resources || i->needs_cleanup || i->pointers || i->directives || i->entry_dispatch ||
+            i->external_variant || i->thread_entry || i->exported || i->profile ||
+            f->stack || f->heap || f->recursion || f->test) return;
+        for (Instruction *op = i->first; op; op = op->next) {
+            if (op->tail || op->dispatch || op->resource || thread_edge(op)) return;
+            switch (op->op) {
+            case TRIAL: case ENTER_SCOPE: case EXIT_SCOPE: case SAVE_DUTIES: case UNWIND_DUTIES:
+            case ACQUIRE: case GROUP_ENTER: case SCHED_OPEN: case OPEN_NODES:
+                return;
+            default: break;
+            }
+        }
+    }
+    for (Instance *i = p->instances; i; i = i->next)
+        if (i->storage && (i->compact_call || native_frame(i) != FULL_FRAME)) i->static_stack = true;
+}
+
 FrameMode native_frame(Instance *i) {
     if (i->accounted_calls) return ACCOUNTED_SPILLS;
     Function *f = i->function;

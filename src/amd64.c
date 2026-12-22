@@ -560,6 +560,7 @@ static void leaf_guard(Encoder *e, unsigned budget) {
 }
 
 void compact_scalar_guard(Encoder *e, unsigned budget) {
+    if (e->function->static_stack) return;
     unsigned extra = e->threaded ? THREAD_STATE_BYTES : 0;
     Label *framed = allocate(sizeof(Label)), *selected = allocate(sizeof(Label));
     Label *denied = allocate(sizeof(Label)), *ready = allocate(sizeof(Label));
@@ -2552,7 +2553,7 @@ static void function(Encoder *e, Instance *i) {
     if (budget > MAX_STACK) error(f->name, "frame exceeds native stack budget");
     Label *done = leaf ? NULL : allocate(sizeof(Label));
     e->leave = allocate(sizeof(Label));
-    if (leaf) leaf_guard(e, budget);
+    if (leaf && !i->static_stack) leaf_guard(e, budget);
     if (i->tail_slots) {
         size_t first = e->code.size;
         encode(e, 0x41, 0xb8);
