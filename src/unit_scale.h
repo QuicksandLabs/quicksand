@@ -32,33 +32,47 @@ static inline bool unit_quotient(uint64_t magnitude, uint64_t n, uint64_t d, uin
     return true;
 }
 
-static inline bool unit_scale_bits(Type scalar, uint64_t bits, uint64_t n, uint64_t d,
-                                   unsigned mode, uint64_t *out) {
-    if (floating(scalar)) {
-        double value = real_bits(bits) * ((double)n / (double)d);
-        if (mode && value > -0x1p52 && value < 0x1p52) {
-            int64_t whole = (int64_t)value;
-            double fraction = value - (double)whole;
-            if (mode == UNIT_FLOOR && fraction < 0) --whole;
-            if (mode == UNIT_ROUND) {
-                double distance = fraction < 0 ? -fraction : fraction;
-                if (distance > 0.5 || (distance == 0.5 && (whole & 1))) whole += value < 0 ? -1 : 1;
-            }
-            value = whole ? (double)whole : real_bits(bits & (UINT64_C(1) << 63));
+static inline bool unit_scale_real_bits(Type scalar, uint64_t bits, uint64_t n, uint64_t d,
+                                        unsigned mode, uint64_t *out) {
+    double value = real_bits(bits) * ((double)n / (double)d);
+    if (mode && value > -0x1p52 && value < 0x1p52) {
+        int64_t whole = (int64_t)value;
+        double fraction = value - (double)whole;
+        if (mode == UNIT_FLOOR && fraction < 0) --whole;
+        if (mode == UNIT_ROUND) {
+            double distance = fraction < 0 ? -fraction : fraction;
+            if (distance > 0.5 || (distance == 0.5 && (whole & 1))) whole += value < 0 ? -1 : 1;
         }
-        *out = bits_real(scalar == F32 ? (double)(float)value : value);
-        return true;
+        value = whole ? (double)whole : real_bits(bits & (UINT64_C(1) << 63));
     }
+    *out = bits_real(scalar == F32 ? (double)(float)value : value);
+    return true;
+}
+
+static inline bool unit_rounded_magnitude(uint64_t q, uint64_t r, uint64_t d, uint64_t limit,
+                                          bool sign, unsigned mode, uint64_t *out) {
+    if (r && mode == UNIT_EXACT) return false;
+    bool up = mode == UNIT_FLOOR ? sign && r : r > d - r || (r == d - r && (q & 1));
+    if (q > limit || (q == limit && up)) return false;
+    *out = q + up;
+    return true;
+}
+
+static inline bool unit_scale_integer_bits(Type scalar, uint64_t bits, uint64_t n, uint64_t d,
+                                           unsigned mode, uint64_t *out) {
     bool sign = negative(scalar, bits);
     uint64_t q, r;
     if (!unit_quotient(sign ? -bits : bits, n, d, &q, &r)) return false;
-    if (r && mode == UNIT_EXACT) return false;
-    bool up = mode == UNIT_FLOOR ? sign && r : r > d - r || (r == d - r && (q & 1));
     uint64_t limit = sign ? negative_limit(scalar) : maximum(scalar);
-    if (q > limit || (q == limit && up)) return false;
-    q += up;
+    if (!unit_rounded_magnitude(q, r, d, limit, sign, mode, &q)) return false;
     *out = sign ? -q : q;
     return true;
+}
+
+static inline bool unit_scale_bits(Type scalar, uint64_t bits, uint64_t n, uint64_t d,
+                                   unsigned mode, uint64_t *out) {
+    return floating(scalar) ? unit_scale_real_bits(scalar, bits, n, d, mode, out) :
+                              unit_scale_integer_bits(scalar, bits, n, d, mode, out);
 }
 
 #endif

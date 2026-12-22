@@ -121,6 +121,19 @@ int total=0
 for i in 1..{loops} {{ if work(i) {{ total++ }} }}
 print(total)
 """, f"{loops}\n".encode()),
+        "quantity-scale-frames": Case(f"""
+noinline floor_it(int64(ms) t) {{ return (int64)t.to(s,floor) }}
+int64 total=0
+for i in 1..{size} {{ total+=floor_it(i*1ms) }}
+print(total)
+""", f"{1000*(size//1000)*(size//1000-1)//2+(size//1000)*(size%1000+1)}\n".encode()),
+        "quantity-parse-frames": Case(f"""
+noinline parse(tainted str input) {{ return int(ms).parse(input) }}
+line=read_line(stdin)
+int64(ms) total=0ms
+for i in 1..{size} {{ total += parse(line) }}
+print(total)
+""", f"{250*size}ms\n".encode(), b"+250ms\n"),
         "filter-fixed": Case(f"""
 n = {size}
 wrap int total = sum((wrap int)i * 1664525 + 1013904223 for i in 1..n if (i & 7) < 3)

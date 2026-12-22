@@ -56,6 +56,13 @@ def workloads(scale):
         "relay(list(int) xs) { return rest(3,...xs,7) }\n"
         "pair(int x, int y) { let values=(x,y); return combine(1,...values) }\n" +
         "\n".join(f"print(relay([{n},{n+1}]),pair({n},{n+1}))" for n in range(180 * scale)),
+        "implicit and named output bindings": "relay(value) { item=value; other,flag=(item,true); return other if flag else item }\n"
+        "(int lo,int hi) bounds(int n) { lo=0; if n>0 { hi=n; return }; hi=0 }\n" +
+        "\n".join(f"print(relay({n}),bounds({n}))" for n in range(180 * scale)),
+        "task result constraints": "identity(x) { return x }\n"
+        "pair(int n) { a=spawn identity(n); b=spawn identity(true); return await a,await b }\n"
+        "apply (sched=Scheduler()) {\n" +
+        "\n".join(f"print(pair({n}))" for n in range(120 * scale)) + "\n}",
         "computed named tuple spreads": "options(int n) { return (step=n,value=2) }\n"
         "combine(int value,int step=9) { return value*10+step }\n"
         "forward(opts) { return combine(...opts,value=7) }\n"

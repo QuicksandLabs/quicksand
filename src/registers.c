@@ -720,6 +720,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
             if (graph) layout_dependency(graph, argument_node(op->callee), layout_node(i));
             continue;
         }
+        if (op->op == PARSE_INT && op->b && a && !b && argument_inputs(op) == 1) continue;
         if (b || argument_inputs(op) != 1) return false;
         if (op->op == LENGTH || (op->op == COUNT && !op->b && byte_string(instruction_type(op->imm))) ||
             (op->op == PRINT && string((Type)op->imm)) || (op->op == PARSE_INT && !op->b)) continue;
@@ -2840,12 +2841,20 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                     touch(bound, pc, block, weight, false);
                     if (op->b + j > fn->arguments) bound->compact_word = true;
                 }
+            } else if (typed_unit_scale(op)) {
+                touch(&ranges[op->a], pc, block, weight, false);
+                touch(&ranges[op->b], pc, block, weight, false);
+                touch(&ranges[op->c], pc, block, weight, false);
+                touch(&ranges[op->dst], pc, block + 1, weight, true);
             } else if (typed_integer_input(op)) {
                 if (op->a) {
-                    if (whole_text && !op->b) ranges[op->a].text_use = true;
+                    if (whole_text) ranges[op->a].text_use = true;
                     else ranges[op->a].pinned = true;
                 }
-                if (op->b) ranges[op->b].pinned = true;
+                if (op->b) {
+                    if (whole_text) ranges[op->b].text_use = true;
+                    else ranges[op->b].pinned = true;
+                }
                 touch(&ranges[op->dst], pc, block + 1, weight, true);
             } else if (whole_owner && packed_lists && packed_comparison(op)) {
                 ranges[op->a].pinned = ranges[op->b].pinned = true;
@@ -3871,8 +3880,11 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             break;
         case INPUT_INT:
             break;
+        case UNIT_SCALE:
+            if (!typed_unit_scale(op)) return false;
+            break;
         case PARSE_INT:
-            if (op->b || !whole_storage(fn, op->a)) return false;
+            if (!whole_storage(fn, op->a) || (op->b && !whole_storage(fn, op->b))) return false;
             break;
         case TEXT_JOIN: {
             unsigned parts = whole_join_parts(fn, op);

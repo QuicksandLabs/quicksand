@@ -228,7 +228,7 @@ class Verification(unittest.TestCase):
             for width, command in zip((0, 1, 2, 4, 8), direct_arrays):
                 self.assertIn(f"DIRECT_WIDTH={width}", command)
                 self.assertIn("--unsigned-overflow-check", command)
-            relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, formats, *views, search, wide_search, scalar_search, comparison, mutation, divide, relation, encoding, spread, outputs, effects, validation, trim8, trim16, replace, repeat, ownership, lifetime = [cmd for cmd in all_commands if cmd[-1] != "tests/verification/direct_array.c"]
+            relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, formats, *views, search, wide_search, scalar_search, comparison, mutation, divide, relation, encoding, spread, outputs, effects, rounding, units, validation, trim8, trim16, replace, repeat, ownership, lifetime = [cmd for cmd in all_commands if cmd[-1] != "tests/verification/direct_array.c"]
             size = int(relocation[relocation.index("-D") + 1].split("=")[1])
             self.assertEqual(size, 32 if large else 8)
             self.assertGreater(int(relocation[relocation.index("--unwind") + 1]), size)
@@ -281,6 +281,10 @@ class Verification(unittest.TestCase):
             self.assertEqual(outputs[-1], "tests/verification/principal_outputs.c")
             self.assertEqual(effects[-1], "tests/verification/principal_effects.c")
             self.assertIn("--unsigned-overflow-check", effects)
+            self.assertEqual(rounding[-1], "tests/verification/unit_rounding.c")
+            self.assertIn("--unsigned-overflow-check", rounding)
+            self.assertEqual(units[-1], "tests/verification/unit_parse.c")
+            self.assertIn(f"UNIT_CELLS={8 if large else 4}", units)
             self.assertIn("--unsigned-overflow-check", spread)
             self.assertEqual(validation[-1], "tests/verification/utf8_validation.c")
             self.assertIn("--unsigned-overflow-check", validation)

@@ -200,6 +200,55 @@ for value in ["", "ms", "1s", "25 ms", "ms25", "2147483648ms", "-2147483649ms"] 
 }
 """, "250ms -1ms 2ms 9ns\n" + "InvalidInteger\n"*7)
 
+    def test_native_unit_scaling_passes_scalar_words(self):
+        self.source("""
+noinline floor_it(int64(ms) t) { return (int64)t.to(s,floor) }
+noinline round_real(double(ms) t) { return (double)t.to(s,round) }
+for i in [1500,-1500,2500,-2500] {
+    print(floor_it(i*1ms),round_real(i*1.0ms))
+}
+""")
+        self.assertEqual(self.command("run").stdout,b"1 2.0\n-2 -2.0\n2 2.0\n-3 -2.0\n")
+        asm=self.command("build","--asm","--no-cache","--target=x86-64-v3").stdout
+        self.assertIn(b"<rt_unit_scale_integer>",asm)
+        self.assertIn(b"<rt_unit_scale_real>",asm)
+        self.assertNotIn(b"<rt_unit_scale>",asm)
+
+    def test_native_quantity_parsing_whole_and_borrowed_strings(self):
+        self.source("""
+noinline read(tainted str input) { return int(ms).parse(input) }
+line=read_line(stdin)
+print(read(line),read(line[1:]),Duration.parse("9ns"))
+""")
+        self.assertEqual(self.command("run",stdin=b"+250ms\n").stdout,b"250ms 250ms 9ns\n")
+        asm=self.command("build","--asm","--no-cache","--target=x86-64-v3").stdout
+        self.assertIn(b"<rt_unit_parse_native>",asm)
+        self.assertNotIn(b"<rt_unit_parse>",asm)
+        self.source("""
+noinline read(tainted str input) { return int(ms).parse(input) }
+line=read_line(stdin)
+print(read(line))
+""")
+        self.assertEqual(self.command("run",stdin=b"+250ms\n").stdout,b"250ms\n")
+        asm=self.command("build","--asm","--no-cache","--target=x86-64-v3").stdout
+        self.assertIn(b"<rt_unit_parse_whole>",asm)
+        self.assertIn(b"<rt_input_whole>",asm)
+        self.assertNotIn(b"<rt_unit_parse>",asm)
+        self.assertNotIn(b"<rt_copy>",asm)
+        self.source("""
+noinline parse(str input) { return int(ms).parse(input) }
+print(parse("2x5x0xmxsx"[::2]),parse("sm052"[::-1]))
+""")
+        self.assertEqual(self.command("run").stdout,b"250ms 250ms\n")
+        self.source("""
+noinline parse(tainted str input) { return int8(ms).parse(input) }
+line=read_line(stdin)
+match parse(line) { err(e)=>print(e) ok(x)=>print(x) }
+""")
+        for value, output in ((b"127ms\n",b"127ms\n"),(b"-128ms\n",b"-128ms\n"),
+                              (b"128ms\n",b"InvalidInteger\n"),(b"1s\n",b"InvalidInteger\n")):
+            self.assertEqual(self.command("run",stdin=value).stdout,output)
+
     def test_aliases_keep_their_declared_suffix_without_shadowing_standard_units(self):
         self.output("""unit minute = 60s
 unit byte = 8b

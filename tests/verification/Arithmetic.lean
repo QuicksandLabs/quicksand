@@ -633,4 +633,30 @@ theorem fixedLifetimeReentryNeedsDefinition (definition last previous next : Nat
     (edge : next = previous + 1 ∨ next = definition) :
     next = definition := by omega
 
+theorem quantitySuffixIndex (length units index : Nat)
+    (hasPrefix : units < length) (inside : index < units) :
+    0 < length - units ∧ length - units + index < length := by omega
+
+theorem quantitySuffixReverseIndex (length units index gap : Nat)
+    (hasPrefix : units < length) (inside : index < units) :
+    (length - 1) * gap = (length - units + index) * gap + (units - 1 - index) * gap := by
+  rw [← Nat.add_mul]
+  congr 1
+  omega
+
+theorem quantitySuffixOffsetBound (length units index gap : Nat)
+    (hasPrefix : units < length) (inside : index < units)
+    (short : length ≤ 2147483647) (smallGap : gap ≤ 2147483647) :
+    (length - units + index) * gap ≤ 4611686014132420609 := by
+  have bound : length - units + index ≤ 2147483647 := by omega
+  exact Nat.mul_le_mul bound smallGap
+
+theorem unitRoundedMagnitudeFits (quotient limit : Nat) (increment : Bool)
+    (within : quotient ≤ limit) (atLimit : quotient = limit → increment = false) :
+    quotient + (if increment then 1 else 0) ≤ limit := by
+  cases increment <;> simp_all <;> omega
+
+theorem unitRoundHalfCompare (remainder denominator : Nat) (bound : remainder ≤ denominator) :
+    remainder > denominator - remainder ↔ 2 * remainder > denominator := by omega
+
 end Quicksand

@@ -1,6 +1,7 @@
 #include "runtime.h"
 #include "argument_layout.h"
 #include "text_repeat_layout.h"
+#include "unit_scale.h"
 #include "cpu.h"
 #include <assert.h>
 #include <math.h>
@@ -681,6 +682,37 @@ static void integer_input(State *s) {
     result = rt_unit_parse(s, &quantity, &suffix, I32);
     assert(result.reason == E_INTEGER && s->problem == E_INTEGER && !s->heap);
     rt_catch(s, NULL);
+    struct { size_t length; unsigned char chars[4]; } whole_quantity = {3, {'9','k','g',0}},
+                                                       whole_suffix = {2, {'k','g',0,0}};
+    unsigned char *header = (unsigned char *)&whole_quantity, *ending = (unsigned char *)&whole_suffix;
+    result = rt_unit_parse_whole(s, header, ending, I32);
+    assert(result.reason == R_OK && result.bits == 9 && !s->heap);
+    const unsigned char reverse_quantity[] = {'g','x','k','x','9'};
+    result = rt_unit_parse_native(s, reverse_quantity + 4, 3, -2, ending, I32);
+    assert(result.reason == R_OK && result.bits == 9 && !s->heap);
+    result = rt_unit_parse_native(s, reverse_quantity + 4, 2, -2, ending, I32);
+    assert(result.reason == E_INTEGER && s->problem == E_INTEGER && !result.bits && !s->heap);
+    rt_catch(s, NULL);
+    result = rt_unit_parse_native(s, NULL, 0, 1, ending, I32);
+    assert(result.reason == E_INTEGER && s->problem == E_INTEGER && !result.bits && !s->heap);
+    rt_catch(s, NULL);
+    result = rt_unit_parse_whole(s, header, ending, I8);
+    assert(result.reason == R_OK && result.bits == 9 && !s->heap);
+    whole_quantity.chars[2] = 's';
+    result = rt_unit_parse_whole(s, header, ending, I32);
+    assert(result.reason == E_INTEGER && s->problem == E_INTEGER && !result.bits && !s->heap);
+    rt_catch(s, NULL);
+    result = rt_unit_scale_integer(s, (uint64_t)-1500, 1, 1000, I64 | (UNIT_FLOOR << 8));
+    assert(result.reason == R_OK && result.bits == (uint64_t)-2 && !s->heap);
+    result = rt_unit_scale_integer(s, 2500, 1, 1000, I64 | (UNIT_ROUND << 8));
+    assert(result.reason == R_OK && result.bits == 2 && !s->heap);
+    result = rt_unit_scale_integer(s, 127, 2, 1, I8);
+    assert(result.reason == P_OVERFLOW && s->problem == P_OVERFLOW && !s->heap);
+    rt_catch(s, NULL);
+    result = rt_unit_scale_real(s, bits_real(-2500.0), 1, 1000, F64 | (UNIT_ROUND << 8));
+    assert(result.reason == R_OK && real_bits(result.bits) == -2.0 && !s->heap);
+    result = rt_unit_scale_real(s, bits_real(-0.0), 1, 1000, F32 | (UNIT_FLOOR << 8));
+    assert(result.reason == R_OK && result.bits == bits_real(-0.0) && !s->heap);
 }
 
 static void whole_input(State *s) {

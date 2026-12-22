@@ -26,6 +26,10 @@ static inline bool typed_integer_input(const Instruction *op) {
     return op->op == INPUT_INT || op->op == PARSE_INT;
 }
 
+static inline bool typed_unit_scale(const Instruction *op) {
+    return op->op == UNIT_SCALE && !op->pins;
+}
+
 static inline bool typed_scalar_print(const Instruction *op) {
     Type type = (Type)op->imm;
     return op->op == PRINT && !(op->imm & END_PRINT) &&

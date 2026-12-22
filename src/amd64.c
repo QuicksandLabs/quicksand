@@ -1955,16 +1955,54 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (length) frame_access(e, 0x8b, length, displacement(e, op->dst) + 16);
         return;
     }
+    if (typed_unit_scale(op)) {
+        bool real = floating(op->imm & 255);
+        if (!real) location(e, op->token);
+        runtime_context(e, op);
+        load_scalar(e, SI, op->a);
+        load_scalar(e, DX, op->b);
+        load_scalar(e, CX, op->c);
+        load_constant(e, 8, (unsigned)op->imm);
+        invoke_helper(e, op, real ? rt_unit_scale_real : rt_unit_scale_integer);
+        if (!real) {
+            encode(e, 0x85, 0xd2);
+            branch(e, 0x85, op->target);
+        }
+        store_scalar(e, op->dst, AX);
+        return;
+    }
     if (typed_integer_input(op)) {
         location(e, op->token);
         runtime_context(e, op);
         size_t routine = rt_input_int;
         if (op->op == INPUT_INT) load_constant(e, SI, (unsigned)op->imm);
         else if (op->b) {
-            routine = rt_unit_parse;
-            address(e, SI, op->a);
-            address(e, DX, op->b);
-            load_constant(e, CX, (unsigned)op->imm);
+            Storage source = e->function->storage[op->a], suffix = e->function->storage[op->b];
+            bool whole_suffix = suffix.text_home && !text_range_home(suffix) && !suffix.text_wide;
+            if (whole_suffix && source.text_home && !text_range_home(source) && !source.text_wide) {
+                routine = rt_unit_parse_whole;
+                whole_text_pointer(e, SI, op->a);
+                whole_text_pointer(e, DX, op->b);
+                load_constant(e, CX, (unsigned)op->imm);
+            } else if (whole_suffix || source.text_home) {
+                text_span_words(e, op->a, SI, DX);
+                if (source.text_home) load_constant(e, CX, source.text_wide ? 2 : 1);
+                else frame_access(e, 0x8b, CX, displacement(e, op->a) + 24);
+                if (whole_suffix) {
+                    whole_text_pointer(e, 8, op->b);
+                    routine = rt_unit_parse_native;
+                } else {
+                    if (suffix.text_home) fatal("unit suffix lacks a whole header");
+                    address(e, 8, op->b);
+                    routine = rt_unit_parse_source;
+                }
+                load_constant(e, 9, (unsigned)op->imm);
+            } else {
+                routine = rt_unit_parse;
+                address(e, SI, op->a);
+                address(e, DX, op->b);
+                load_constant(e, CX, (unsigned)op->imm);
+            }
         } else if (text_range_home(e->function->storage[op->a]) ||
                    (e->function->storage[op->a].text_home && e->function->storage[op->a].text_wide)) {
             routine = rt_parse_int;
