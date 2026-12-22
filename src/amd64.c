@@ -937,6 +937,19 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (length && op->op == COPY) frame_access(e, 0x8b, length, displacement(e, op->dst) + 16);
         return;
     }
+    if (op->op == STRING_OP && (op->imm & 255) <= LOWER && !op->b && !op->c &&
+        e->function->storage[op->dst].text_home == TEXT_HOME_OWNED) {
+        if (!e->function->storage[op->a].text_home) fatal("invalid native case source");
+        Type type = unqualified((Type)(op->imm >> 8));
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        text_span_words(e, op->a, DX, CX);
+        load_constant(e, 8, (op->imm & 255) == UPPER);
+        invoke_helper(e, op, type == UTF16 ? rt_case_native16 : type == UTF8 ? rt_case_native8 : rt_case_native_byte);
+        check(e, op->target);
+        return;
+    }
     if (op->op == TRANSCODE && e->function->storage[op->dst].text_home == TEXT_HOME_OWNED) {
         if (!e->function->storage[op->a].text_home) fatal("invalid native transcode source");
         location(e, op->token);

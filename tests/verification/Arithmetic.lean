@@ -504,4 +504,14 @@ theorem wideTextViewOffset (offset first count length : Nat)
     (inside : first + count ≤ length) :
     offset + 2 * first + 2 * count ≤ offset + 2 * length := by omega
 
+-- A Unicode case mapping emits at most three scalars; each UTF-8
+-- encoded scalar occupies at most four bytes. The UTF-16 bound is tighter.
+theorem caseConversionCountStep (position consumed produced emitted : Nat)
+    (previous : produced ≤ 12 * position) (nonzero : 0 < consumed) (mapped : emitted ≤ 12) :
+    produced + emitted ≤ 12 * (position + consumed) := by omega
+
+theorem caseConversionCount64 (input output : Nat)
+    (bounded : input ≤ 2147483647) (expansion : output ≤ 12 * input) :
+    output < 2 ^ 64 := by omega
+
 end Quicksand

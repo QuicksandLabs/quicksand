@@ -33,7 +33,7 @@ Operation rt_wrap8, rt_wrap16, rt_wrap32, rt_wrap64;
 Operation rt_narrow8, rt_narrow16, rt_narrow32, rt_narrow64;
 Operation rt_sort8, rt_sort16, rt_sort32, rt_sort64, rt_sort_text;
 Operation rt_view_list, rt_view_at;
-Operation rt_transcode, rt_set16;
+Operation rt_transcode, rt_set16, rt_case;
 #define SUM_PROTOTYPES(name) Operation rt_split_##name, rt_split4_##name
 SUM_PROTOTYPES(i8);
 SUM_PROTOTYPES(u8);
@@ -942,6 +942,58 @@ static void native_transcoding(State *s) {
     assert(!whole_text_chars(wide)[0] && !whole_text_chars(wide)[1]);
     rt_drop_whole_text(&wide);
     assert(!s->heap);
+}
+
+static void native_cases(State *s) {
+    static const uint32_t alphabet[] = {'a', 'Z', 0, 0xdf, 0x130, 0x3a3, 0x391, 0x301, 0x10428,
+                                        0xfb03, 0x1f600, 0x7ff, 0x800, 0x10ffff, 0x20};
+    uint32_t random = 3;
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        Type type = mode == 0 ? STR : mode == 1 ? UTF8 : UTF16;
+        unsigned width = mode == 2 ? 2 : 1;
+        int (*convert)(State *, unsigned char **, const unsigned char *, size_t, bool) =
+            mode == 0 ? rt_case_native_byte : mode == 1 ? rt_case_native8 : rt_case_native16;
+        unsigned char *native = NULL;
+        for (unsigned trial = 0; trial < 128; ++trial) {
+            unsigned char input[256];
+            size_t n = 0;
+            for (unsigned j = 0; j < trial % 48; ++j) {
+                random = random * UINT32_C(1664525) + UINT32_C(1013904223);
+                uint32_t scalar = alphabet[random % (sizeof(alphabet) / sizeof(*alphabet))];
+                if (!mode) input[n++] = (unsigned char)(random >> 16);
+                else if (mode == 1) n += encode_utf8(input + n, scalar);
+                else n += encode_utf16(input + n * 2, scalar);
+            }
+            /* Generic path is a separate ABI; both must produce the same
+               units, terminator and allocation behavior without mutating source. */
+            for (unsigned up = 0; up < 2; ++up) {
+                Value source = {.bits = (uintptr_t)input, .length = (int64_t)n, .stride = width}, generic = {0};
+                assert(rt_case(s, &generic, &source, NULL, (type << 8) | (up ? UPPER : LOWER)) == OK);
+                assert(convert(s, &native, input, n, up) == OK);
+                assert(whole_text_length(native) == (size_t)generic.length);
+                assert(!memcmp(whole_text_chars(native), data(generic), (whole_text_length(native) + 1) * width));
+                assert(allocated_bytes(whole_text_owner(native)) == allocated_bytes(generic.owner));
+                release(generic);
+            }
+        }
+        unsigned char *saved = native;
+        size_t used = s->heap, limit = *heap_limit(s);
+        assert(convert(s, &native, NULL, (size_t)MAX_LENGTH + 1, false) == ERROR);
+        assert(native == saved && s->heap == used && s->problem == E_MEMORY);
+        rt_catch(s, NULL);
+        *heap_limit(s) = used;
+        assert(convert(s, &native, whole_text_chars(native), whole_text_length(native), false) == ERROR);
+        assert(native == saved && s->heap == used && s->problem == E_MEMORY);
+        rt_catch(s, NULL);
+        *heap_limit(s) = limit;
+        unsigned char *alias = NULL;
+        rt_copy_whole_text(&alias, &native);
+        assert(convert(s, &native, whole_text_chars(native), whole_text_length(native), true) == OK);
+        assert(alias == saved);
+        rt_drop_whole_text(&alias);
+        rt_drop_whole_text(&native);
+        assert(!s->heap);
+    }
 }
 
 static void native_wide_views(State *s) {
@@ -3342,6 +3394,7 @@ int main(void) {
     native_wide_joins(&s);
     native_wide_predicates(&s);
     native_wide_views(&s);
+    native_cases(&s);
     whole_text_comparisons(&s);
     borrowed_text_spans(&s);
     owned_text_slices(&s);

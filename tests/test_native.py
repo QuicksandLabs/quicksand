@@ -1048,7 +1048,7 @@ consume()
         self.assertIn(b"noinline widen, typed argument frame ABI, whole-text result", self.command("lower").stdout)
         self.assertEqual(self.command("run", stdin=b"abc\n").stdout, b"OutOfMemory\n")
 
-    def test_native_wide_unsupported_argument_use_falls_back(self):
+    def test_native_wide_case_result(self):
         self.source("""
 noinline upper(tainted utf16 text) { return text.upper() }
 consume() {
@@ -1059,8 +1059,42 @@ consume() {
 consume()
 """)
         report = self.command("lower").stdout
-        self.assertNotIn(b"noinline upper, typed argument frame ABI", report)
+        self.assertIn(b"noinline upper, typed argument frame ABI, whole-text result", report)
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_case_native16>", listing)
+        self.assertNotIn(b"<rt_case>", listing)
         self.assertEqual(self.command("run", stdin="hé𐐨\n".encode()).stdout, "HÉ𐐀\n".encode())
+
+    def test_native_case_encoding_and_subview(self):
+        self.source("""
+noinline upper(utf8 text) { return text.upper() }
+noinline lower(utf16 text) { return text.lower() }
+noinline raw(str text) { return text.upper() }
+noinline convert(str a, str b) {
+    text = a + b
+    wide = utf16(text)
+    narrow = utf8(wide)
+    print(upper(narrow), lower(wide[1:]), raw(text), sep="|")
+}
+convert("xΟΣß", "𐐨")
+""")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        for helper in (b"<rt_case_native8>", b"<rt_case_native16>", b"<rt_case_native_byte>"):
+            self.assertIn(helper, listing)
+        self.assertNotIn(b"<rt_case>", listing)
+        self.assertEqual(self.command("run").stdout, "XΟΣSS𐐀|οσß𐐨|XΟΣß𐐨\n".encode())
+        self.source("""
+noinline upper(utf16 text) heap(0) { return text.upper() }
+noinline run(bool flag) {
+    mut utf16 value = "ß"
+    if flag { value = "𐐨" }
+    match upper(value) { err(e) => print(e) ok(v) => print(v) }
+    print(value)
+}
+run(false)
+run(true)
+""")
+        self.assertEqual(self.command("run").stdout, "OutOfMemory\nß\nOutOfMemory\n𐐨\n".encode())
 
     def test_native_wide_join_and_growth(self):
         self.source("""
@@ -1165,14 +1199,14 @@ match consume() { err(e) => print(e) ok(_) => print("ok") }
 noinline consume() {
     line = read_line(stdin)
     wide = utf16(line)
-    print(wide.upper())
+    print(wide.strip())
 }
 consume()
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertIn(b"<rt_transcode>", listing)
         self.assertNotIn(b"<rt_transcode_native>", listing)
-        self.assertEqual(self.command("run", stdin="hé𐐨\n".encode()).stdout, "HÉ𐐀\n".encode())
+        self.assertEqual(self.command("run", stdin="hé𐐨\n".encode()).stdout, "hé𐐨\n".encode())
 
     def test_native_interpolation_packet_mixed_scalars_and_borrowed_text(self):
         self.source("""
@@ -1609,11 +1643,11 @@ noinline cut(str a,str b) {
     text = a+b
     return text[1:4]
 }
-print(cut("abc","def").upper())
+print(cut("abc","def").strip())
 print(cut("xyz","abc"))
 """)
         self.assertNotIn(b"owned-text slice result", self.command("lower").stdout)
-        self.assertEqual(self.command("run").stdout, b"BCD\nyza\n")
+        self.assertEqual(self.command("run").stdout, b"bcd\nyza\n")
 
     def test_whole_text_owned_result_absence_keeps_previous_owner(self):
         self.source("""
@@ -1646,12 +1680,12 @@ print(message("abc", 7))
         self.source("""
 noinline make(str a, str b) { return a + ":" + b }
 noinline relay(str a, str b) { return make(a, b) }
-print(relay("ab", "cd").upper())
+print(relay("ab", "cd").strip())
 print(make("x", "y"))
 """)
         report = self.command("lower").stdout
         self.assertNotIn(b", whole-text result", report)
-        self.assertEqual(self.command("run").stdout, b"AB:CD\nx:y\n")
+        self.assertEqual(self.command("run").stdout, b"ab:cd\nx:y\n")
 
     def test_whole_text_static_result_forwarding(self):
         self.source("""

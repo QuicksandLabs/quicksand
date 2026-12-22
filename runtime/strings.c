@@ -593,25 +593,26 @@ static const CaseMapping *case_mapping(bool upper, uint32_t scalar) {
     return NULL;
 }
 
-static size_t case_decode(Value source, int64_t at, bool wide, uint32_t *scalar) {
+static size_t case_span_decode(TextSpan source, int64_t at, bool wide, uint32_t *scalar) {
     size_t left = (size_t)(source.length - at);
     unsigned char bytes[4];
     if (wide) {
-        const unsigned char *start = data(source) + at * source.stride;
+        const unsigned char *start = source.base + at * source.stride;
         if (source.stride == 2) return decode_utf16(start, left, scalar);
         store_unit16(bytes, read_unit16(start));
         if (left > 1) store_unit16(bytes + 2, read_unit16(start + source.stride));
         return decode_utf16(bytes, left, scalar);
     }
+    if (source.stride == 1) return decode_utf8(source.base + at, left, scalar);
     size_t count = left > 4 ? 4 : left;
-    for (size_t i = 0; i < count; ++i) bytes[i] = unit(source, at + (int64_t)i);
+    for (size_t i = 0; i < count; ++i) bytes[i] = source.base[(at + (int64_t)i) * source.stride];
     return decode_utf8(bytes, count, scalar);
 }
 
-static bool sigma_final(Value source, int64_t at, size_t width, bool wide) {
+static bool sigma_final(TextSpan source, int64_t at, size_t width, bool wide) {
     for (int64_t next = at + (int64_t)width; next < source.length;) {
         uint32_t scalar;
-        size_t step = case_decode(source, next, wide, &scalar);
+        size_t step = case_span_decode(source, next, wide, &scalar);
         if (!step) return true;
         if (!ignorable_scalar(scalar)) return !cased_scalar(scalar);
         next += (int64_t)step;
@@ -619,16 +620,16 @@ static bool sigma_final(Value source, int64_t at, size_t width, bool wide) {
     return true;
 }
 
-static size_t case_convert(Value source, bool upper, bool wide, unsigned char *out) {
+static size_t case_convert(TextSpan source, bool upper, bool wide, unsigned char *out) {
     size_t produced = 0;
     bool prev_cased = false;
     for (int64_t at = 0; at < source.length;) {
         uint32_t scalar;
-        size_t width = case_decode(source, at, wide, &scalar);
+        size_t width = case_span_decode(source, at, wide, &scalar);
         if (!width) {
             if (out) {
-                if (wide) store_unit16(out + produced * 2, read_unit16(data(source) + at * source.stride));
-                else out[produced] = unit(source, at);
+                if (wide) store_unit16(out + produced * 2, read_unit16(source.base + at * source.stride));
+                else out[produced] = source.base[at * source.stride];
             }
             ++produced;
             ++at;
@@ -661,17 +662,21 @@ static size_t case_convert(Value source, bool upper, bool wide, unsigned char *o
     return produced;
 }
 
+static size_t case_decode(Value source, int64_t at, bool wide, uint32_t *scalar) {
+    return case_span_decode(span_of(source), at, wide, scalar);
+}
+
 int rt_case(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
     (void)arg;
     bool upper = (info & 255) == UPPER;
     Type type = unqualified(info >> 8);
     bool wide = wide_string(type);
     if (wide || type == UTF8) {
-        size_t length = case_convert(*v, upper, wide, NULL);
+        size_t length = case_convert(span_of(*v), upper, wide, NULL);
         if (length > MAX_LENGTH) return failure(s, E_MEMORY);
         Value out = {0};
         if (allocate_value(s, &out, length, wide ? UTF16 : STR)) return ERROR;
-        case_convert(*v, upper, wide, data(out));
+        case_convert(span_of(*v), upper, wide, data(out));
         out.length = (int64_t)length;
         terminate_units(out, text_width(type));
         replace(dst, out);
@@ -684,6 +689,45 @@ int rt_case(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
         if ((unsigned)(out[i] - first) < 26) out[i] ^= 32;
     }
     return OK;
+}
+
+/* Native case results carry only the ordinary length header, never Value.
+   Source encoding is selected by the compiler, and the source is a span. */
+static inline __attribute__((always_inline)) int native_case(State *s, unsigned char **dst, const unsigned char *data,
+                                                              size_t length, bool upper, unsigned encoding) {
+    if (length > MAX_LENGTH) return failure(s, E_MEMORY);
+    unsigned width = encoding == UTF16 ? 2 : 1;
+    TextSpan input = {data, (int64_t)length, width};
+    size_t count = encoding == STR ? length : case_convert(input, upper, width == 2, NULL);
+    if (count > MAX_LENGTH) return failure(s, E_MEMORY);
+    Allocation *fresh = acquire(s, TEXT_PREFIX + (count + 1) * width);
+    if (!fresh) return failure(s, E_MEMORY);
+    unsigned char *out = fresh->data + TEXT_PREFIX;
+    if (encoding == STR) {
+        unsigned char first = upper ? 'a' : 'A';
+        for (size_t i = 0; i < length; ++i) {
+            unsigned char c = data[i];
+            out[i] = (unsigned)(c - first) < 26 ? c ^ 32 : c;
+        }
+    } else case_convert(input, upper, width == 2, out);
+    __builtin_memcpy(fresh->data, &count, TEXT_PREFIX);
+    if (width == 2) store_unit16(out + count * 2, 0);
+    else out[count] = 0;
+    release_whole_text(*dst);
+    *dst = fresh->data;
+    return OK;
+}
+
+int rt_case_native_byte(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper) {
+    return native_case(s, dst, data, length, upper, STR);
+}
+
+int rt_case_native8(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper) {
+    return native_case(s, dst, data, length, upper, UTF8);
+}
+
+int rt_case_native16(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper) {
+    return native_case(s, dst, data, length, upper, UTF16);
 }
 
 int rt_strip(State *s, Value *dst, Value *v, Value *arg, unsigned info) {

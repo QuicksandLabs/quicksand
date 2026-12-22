@@ -84,7 +84,7 @@ class Verification(unittest.TestCase):
 
     def test_esbmc_covers_the_whole_window(self):
         for large in (False, True):
-            relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, formats, *views, search, wide_search, scalar_search, comparison, mutation, divide, relation = commands("esbmc", large)
+            relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, formats, *views, search, wide_search, scalar_search, comparison, mutation, divide, relation, encoding = commands("esbmc", large)
             size = int(relocation[relocation.index("-D") + 1].split("=")[1])
             self.assertEqual(size, 32 if large else 8)
             self.assertGreater(int(relocation[relocation.index("--unwind") + 1]), size)
@@ -125,6 +125,8 @@ class Verification(unittest.TestCase):
             self.assertIn(f"COMPARE_CELLS={8 if large else 4}", comparison)
             self.assertEqual(mutation[-1], "tests/verification/scalar_mutation.c")
             self.assertEqual(relation[-1], "tests/verification/type_relation.c")
+            self.assertEqual(encoding[-1], "tests/verification/unicode_encoding.c")
+            self.assertIn("--unsigned-overflow-check", encoding)
             for stride, cmd in zip((-16, -8, -3, -1, 0, 1, 3, 8, 16), dynamic):
                 self.assertEqual(cmd[-1], "tests/verification/dynamic_stride.c")
                 self.assertIn(f"SLICE_STRIDE={stride}", cmd)
