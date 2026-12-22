@@ -1987,6 +1987,45 @@ print(read_order(Order(7)))
         self.assertNotIn(b"outcomes err", report)
         self.assertEqual(self.command("run", "--check-principal", "read_order").stdout, b"7\n")
 
+    def test_atomic_borrow_inference_tracks_forwarding_and_cell_effects(self):
+        source = """
+sample(atomic int *cell) { return cell->load(acquire) }
+change(atomic int *cell, int next) {
+    cell->store(next, release)
+    return sample(cell)
+}
+atomic int status = 9
+demo() {
+    atomic int count = 6
+    print(change(&count, 18), count.load(), change(&status, 21), status.load())
+}
+demo()
+"""
+        for name in ("sample", "change", "demo"):
+            with self.subTest(name=name):
+                report = self.report(source, name).stdout
+                self.assertIn(b"thread.atomic", report)
+                if name != "demo":
+                    self.assertIn(b"cell: atomic int *", report)
+                self.assertEqual(self.command("run", "--check-principal", name).stdout, b"18 18 21 21\n")
+
+    def test_atomic_borrow_inference_rejects_wrong_storage_and_escape(self):
+        read = "read(atomic int *p) { return p->load() }\n"
+        for bad, diagnostic in (
+            ("bad() { atomic uint32 n; return read(&n) }", "expected a pointer to atomic int"),
+            ("bad() { atomic wrap int n; return read(&n) }", "expected a pointer to atomic int"),
+            ("bad() { let n = 2; return read(&n) }", "expected an atomic address"),
+            ("bad() { atomic int n; return read(n) }", "use '&'"),
+            ("bad(atomic int *n) { return read(&n) }", "address of an atomic pointer"),
+            ("bad(atomic int *n) { return n }", "use an atomic operation"),
+            ("bad(atomic int *n) { return n.load() }", "use '->'"),
+            ("bad(atomic int *n) { return read }", "atomic borrower as a first-class callable"),
+            ("bad() { atomic int n; become read(&n) }", "borrowed arguments"),
+        ):
+            with self.subTest(bad=bad):
+                result = self.report(read + bad, "bad", 1)
+                self.assertIn(diagnostic.encode(), result.stderr)
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("parts(xs) { return xs[1, 2] }", "parts", 1)
         self.assertIn(b"multi-index access", failure.stderr)

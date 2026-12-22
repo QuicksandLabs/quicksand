@@ -205,6 +205,36 @@ typedef struct {
     bool named;
 } PrincipalArguments;
 
+static Type principal_atomic(const PrincipalScope *scope, Token *name, bool *indirect) {
+    *indirect = false;
+    const FlowBinding *local = local_binding(scope->locals, name);
+    if (local) return local->atomic;
+    int at = scope_parameter(scope->function, name);
+    if (at >= 0) {
+        if (scope->in_default && at >= scope->default_before)
+            error(name, "a default cannot use a later parameter");
+        Type type = scope->function->params[at].atomic;
+        *indirect = type != UNKNOWN;
+        return type;
+    }
+    AtomicCell *cell = global_atomic(scope->function->module, name);
+    return cell ? cell->type : UNKNOWN;
+}
+
+static TypeTermId principal_atomic_argument(Inference *s, const PrincipalScope *scope, Node *arg, Type expected) {
+    if (scope->contract) error(arg->token, "an atomic borrow needs an executable body");
+    bool address = arg->kind == ADDRESS_OF;
+    if (address ? !arg->name : arg->kind != IDENT) error(arg->token, "expected an atomic address");
+    Token *name = address ? arg->name : arg->token;
+    bool indirect;
+    Type actual = principal_atomic(scope, name, &indirect);
+    if (!actual) error(name, "expected an atomic address");
+    if (indirect == address)
+        error(name, indirect ? "cannot take the address of an atomic pointer" : "use '&' to borrow an atomic");
+    if (actual != expected) error(name, "expected a pointer to atomic %s", type_string(expected));
+    return type_atom(s->solver, ATOMIC_REF, name);
+}
+
 static void put_argument(Inference *s, const PrincipalScope *scope, Function *f, TypeTermId callee,
                          PrincipalArguments *actual, Node *value, Token *name, Token *site, unsigned depth) {
     if (!name && actual->named) error(site, "positional argument after named argument");
@@ -218,7 +248,9 @@ static void put_argument(Inference *s, const PrincipalScope *scope, Function *f,
         return;
     }
     if (actual->filled[position]) error(site, "parameter '%s' supplied twice", f->params[position].name->text);
-    TypeTermId term = expression_type(s, scope, value, depth + 1);
+    Type atomic = f->params[position].atomic;
+    TypeTermId term = atomic ? principal_atomic_argument(s, scope, value, atomic) :
+                              expression_type(s, scope, value, depth + 1);
     actual->values[position] = principal_argument(s, f, callee, (unsigned)position, term, site);
     actual->filled[position] = true;
 }
@@ -232,6 +264,8 @@ static unsigned named_arguments(Inference *s, const PrincipalScope *scope, Funct
         if (arg->mode) unsupported(arg->token, "these argument qualifiers in principal inference");
         Node *value = arg->a;
         if (value->kind == SPREAD) {
+            for (int j = 0; j < f->count; ++j)
+                if (f->params[j].atomic) unsupported(arg->token, "an argument spread on an atomic borrow call");
             if (arg->name || (value->a->kind != TUPLE && !(f->rest && value->a->kind == ARRAY)))
                 unsupported(arg->token, "this argument spread in principal inference");
             for (Node *item = value->a->a; item; item = item->next) {
@@ -580,18 +614,11 @@ static const PrincipalMethod *principal_method(const Inference *s, unsigned rece
     return NULL;
 }
 
-static Type principal_atomic(const PrincipalScope *scope, Token *name) {
-    const FlowBinding *local = local_binding(scope->locals, name);
-    if (local) return local->atomic;
-    if (scope_parameter(scope->function, name) >= 0) return UNKNOWN;
-    AtomicCell *cell = global_atomic(scope->function->module, name);
-    return cell ? cell->type : UNKNOWN;
-}
-
 static TypeTermId principal_atomic_method(Inference *s, const PrincipalScope *scope, Node *n,
-                                           Type type, unsigned depth) {
+                                           Type type, bool indirect, unsigned depth) {
     if (scope->contract) error(n->name, "an atomic operation needs an executable body");
-    if (!is(n->token, ".")) error(n->name, "use '.' on an atomic cell");
+    if (indirect != is(n->token, "->"))
+        error(n->name, indirect ? "use '->' on an atomic pointer" : "use '.' on an atomic cell");
     AtomicAction action = atomic_action(n->name, type);
     unsigned arity = atomic_arity(action);
     Node *arg = n->b;
@@ -624,6 +651,8 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         if (at >= 0) {
             if (scope->in_default && at >= scope->default_before)
                 error(n->token, "a default cannot use a later parameter");
+            if (scope->function->params[at].atomic)
+                error(n->token, "use an atomic operation to access this binding");
             return scope->parameters[at];
         }
         if (global_atomic(scope->function->module, n->token))
@@ -631,6 +660,8 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         Function *f = resolve(scope->function->module, n->token);
         if (!f || operator_function(f))
             error(n->token, "unknown parameter or local-module function in principal inference");
+        for (int j = 0; j < f->count; ++j)
+            if (f->params[j].atomic) unsupported(n->token, "an atomic borrower as a first-class callable");
         return named_type(s, scope, f, n->token, depth);
     }
     case LITERAL:
@@ -789,8 +820,9 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
     }
     case METHOD: case CALL: {
         if (n->kind == METHOD && n->a->kind == IDENT) {
-            Type type = principal_atomic(scope, n->a->token);
-            if (type) return principal_atomic_method(s, scope, n, type, depth);
+            bool indirect;
+            Type type = principal_atomic(scope, n->a->token, &indirect);
+            if (type) return principal_atomic_method(s, scope, n, type, indirect, depth);
         }
         if (scope->contract && n->kind == CALL && n->a->kind == IDENT && is(n->a->token, "old")) {
             if (scope->contract != P_POST) error(n->token, "old is only valid in a postcondition");
@@ -800,6 +832,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             Token *name = argument->a->token;
             int index = scope_parameter(scope->function, name);
             if (index < 0) error(name, "old requires a function parameter");
+            if (scope->function->params[index].atomic) error(name, "an atomic operation needs an executable body");
             return scope->parameters[index];
         }
         if (builtin_named(scope->function, scope->locals, n, "copy")) {
@@ -1496,6 +1529,8 @@ static unsigned symbolic_tail_result(void *state, const FlowBinding *locals, Nod
     Function *caller = driver->scope.function;
     Function *callee = plain_call(caller, locals, n->a);
     if (!callee) unsupported(n->token, "this tail target in principal inference");
+    for (int j = 0; j < callee->count; ++j)
+        if (callee->params[j].atomic) error(n->token, "become cannot forward linear or borrowed arguments");
     if (caller->inlining == INLINE_CALL || callee->inlining == INLINE_CALL)
         error(n->token, "become requires non-inline caller and callee");
     for (Node *clause = caller->contracts; clause; clause = clause->next)
@@ -1721,8 +1756,8 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
     }
     for (int j = 0; j < f->count; ++j) {
         Param *a = &f->params[j];
-        if ((a->type && !principal_atom(a->type) && !callable_view_rule(a->type)) ||
-            a->copy || a->reference || (a->rest && a->rest != TYPED_REST) || a->atomic)
+        if ((a->type && !a->atomic && !principal_atom(a->type) && !callable_view_rule(a->type)) ||
+            a->copy || a->reference || (a->rest && a->rest != TYPED_REST))
             unsupported(a->name, "this parameter in principal inference");
         const TypePattern pattern = f->scheme ? f->scheme->parameters[j] : (TypePattern){0};
         if (j >= visible) scope.parameters[j] = captures[j - visible];
@@ -1733,6 +1768,7 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
             scope.parameters[j] = type_variable(s->solver, a->name);
             principal_bound(s, scope.parameters[j], pattern.rule, a->name, depth);
         }
+        else if (a->atomic) scope.parameters[j] = type_atom(s->solver, ATOMIC_REF, a->name);
         else if (a->type) scope.parameters[j] = concrete_shape(s, a->type, f->module, a->name, depth + 1);
         else scope.parameters[j] = type_variable(s->solver, a->name);
     }
@@ -1868,7 +1904,8 @@ static Type call_shape(Program *p, Function *f, const Type *args, TypeSolver *so
     Type bindings[MAX_ARGS] = {0};
     for (unsigned j = 0; j < scheme.count; ++j) {
         Token *site = f->params[j].name;
-        TypeTermId actual = concrete_shape(&s, args[j], f->module, site, 0);
+        TypeTermId actual = f->params[j].atomic && args[j] == ATOMIC_REF ? type_atom(s.solver, ATOMIC_REF, site) :
+                                                                            concrete_shape(&s, args[j], f->module, site, 0);
         unsigned bound = type_arguments_of(&scheme)[j];
         type_require_subtype(s.solver, actual, bound, site);
         if (f->scheme && f->scheme->parameters[j].variable) {
@@ -2191,7 +2228,8 @@ void principal_type(Program *p, const char *name) {
     printf("%s(", f->name->text);
     for (int j = 0; j < f->count; ++j) {
         printf("%s%s: ", j ? ", " : "", f->params[j].name->text);
-        print_shape(s, type_arguments_of(type)[j]);
+        if (f->params[j].atomic) printf("atomic %s *", type_string(f->params[j].atomic));
+        else print_shape(s, type_arguments_of(type)[j]);
     }
     printf(") -> ");
     print_shape(s, type->result);
