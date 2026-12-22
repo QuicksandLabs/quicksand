@@ -945,6 +945,34 @@ static bool solve_nominal_field(TypeSolver *s, const TypeTerm *from, const TypeT
     return true;
 }
 
+static void solve_application(TypeSolver *s, const TypeTerm *lower, const TypeTerm *upper, Token *site) {
+    const TypeTerm *application = upper->kind == APPLICATION_SHAPE ? upper : lower;
+    const TypeTerm *other = application == upper ? lower : upper;
+    const TypeTermId *args = type_arguments_of(application);
+    if (other->kind == APPLICATION_SHAPE) {
+        if (other->atom != application->atom || other->count != application->count)
+            error(site, "incompatible generic record applications in principal inference");
+        const TypeTermId *actual = type_arguments_of(other);
+        for (unsigned j = 0; j < application->count; ++j) {
+            type_require_subtype(s, actual[j], args[j], site);
+            type_require_subtype(s, args[j], actual[j], site);
+        }
+        return;
+    }
+    const Record *r = record(other->atom);
+    const RecordApplication *actual = r && r->type == other->atom ? r->application : NULL;
+    if ((other->kind != ATOM_SHAPE && other->kind != RECORD_SHAPE) || !actual || actual->open ||
+        actual->model->type != application->atom || actual->count != application->count)
+        error(site, "incompatible generic record applications in principal inference");
+    for (unsigned j = 0; j < application->count; ++j) {
+        if (actual->arguments[j] & SIZE_ARGUMENT)
+            unsupported(site, "a size-dependent argument in principal inference");
+        TypeTermId term = type_atom(s, actual->arguments[j], site);
+        type_require_subtype(s, term, args[j], site);
+        type_require_subtype(s, args[j], term, site);
+    }
+}
+
 static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
     for (; i < s->edge_count; ++i) {
         Bound bound = s->edges[i];
@@ -1006,6 +1034,10 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
                    a->term.atom && a->term.atom == b->term.atom) {
             // A rigid generic binding can require an already known nominal layout.
             continue;
+        } else if (a->term.kind == APPLICATION_SHAPE && b->term.kind == FIELD_SHAPE) {
+            type_require_subtype(s, a->term.result, bound.upper, bound.site);
+        } else if (a->term.kind == APPLICATION_SHAPE || b->term.kind == APPLICATION_SHAPE) {
+            solve_application(s, &a->term, &b->term, bound.site);
         } else if (b->term.kind == DEREF_SHAPE) {
             if (!solve_pointer_access(s, &a->term, bound.upper, bound.site))
                 unsupported(bound.site, "this borrowed pointer in principal inference");
@@ -1319,6 +1351,16 @@ void type_check_indexes(TypeSolver *s, bool concrete) {
         if (concrete && !type_single_atom(s, access->result))
             unsupported(access->field, "an unresolved indexed storage type in principal inference");
     }
+}
+
+TypeTermId type_application(TypeSolver *s, Type model, const TypeTermId *args, unsigned count,
+                            TypeTermId fields, Token *site) {
+    TypeTermId id = shape(s, APPLICATION_SHAPE, site);
+    TypeTerm *term = &s->nodes[id].term;
+    term->atom = model;
+    term->result = fields;
+    shape_arguments(term, args, count);
+    return id;
 }
 
 TypeTermId type_record(TypeSolver *s, const TypeTermId *fields, unsigned count, Type nominal, Token *site) {

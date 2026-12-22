@@ -943,6 +943,58 @@ both(flag, n) { return choose(n, 2) if choose(flag, false) else choose(3, 4) }
         error = self.command("check", "--check-principal", "wrong", status=1).stderr
         self.assertIn(b"incompatible types", error)
 
+    def test_explicit_generic_record_parameters_instantiate_at_each_call(self):
+        source = """
+generic U
+struct Box { U item }
+generic T
+T unwrap(Box(T) box) { return box.item }
+generic T
+T pick(Box(T) first, Box(T) second) { return first.item }
+generic T
+T relay(Box(T) box) { return unwrap(box) }
+show(Box(int) count, Box(bool) ready) {
+    print(relay(count), relay(ready), pick(count, count))
+}
+show(Box(12), Box(true))
+"""
+        unwrap = self.report(source, "unwrap").stdout
+        self.assertIn(b"unwrap(box: Box(t0)) -> t0", unwrap)
+        self.assertEqual(self.command("lower", "--principal", "unwrap", "--no-cache", "-j4").stdout, unwrap)
+        pick = self.report(source, "pick").stdout
+        self.assertIn(b"pick(first: Box(t0), second: Box(t0)) -> t0", pick)
+        relay = self.report(source, "relay").stdout
+        self.assertIn(b"relay(box: Box(t0)) -> t0", relay)
+        self.report(source, "show")
+        self.assertEqual(self.command("run").stdout, b"12 true 12\n")
+        self.assertEqual(self.command("run", "--check-principal", "show").stdout, b"12 true 12\n")
+
+    def test_generic_record_parameters_share_arguments_and_require_the_nominal_model(self):
+        source = """
+generic U
+struct Box { U item }
+generic U
+struct Other { U item }
+generic T
+T pick(Box(T) first, Box(T) second) { return first.item }
+"""
+        mixed = "bad(Box(int) a, Box(bool) b) { return pick(a, b) }"
+        different = "bad(Box(int) a, Other(int) b) { return pick(a, b) }"
+        self.assertIn(b"incompatible types", self.report(source + mixed, "bad", 1).stderr)
+        self.assertIn(b"incompatible generic record applications", self.report(source + different, "bad", 1).stderr)
+
+    def test_principal_generic_record_applications_do_not_accept_size_parameters(self):
+        source = """
+generic T, N
+struct Packet { T items[N] }
+generic T, N
+length(Packet(T,N) packet) { return N }
+print(length(Packet([1, 2, 3])))
+"""
+        self.source(source)
+        self.assertEqual(self.command("run").stdout, b"3\n")
+        self.assertIn(b"unsupported feature", self.report(source, "length", 1).stderr)
+
     def test_nominal_generic_values_keep_the_same_layout(self):
         self.source("""
 class Item { int id }

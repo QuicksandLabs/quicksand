@@ -1008,6 +1008,14 @@ static void print_shape(const Inference *s, unsigned id) {
         printf(") -> ");
         print_shape(s, t->result);
         break;
+    case APPLICATION_SHAPE:
+        printf("%s(", record(t->atom)->name->text);
+        for (unsigned j = 0; j < t->count; ++j) {
+            if (j) printf(", ");
+            print_shape(s, type_arguments_of(t)[j]);
+        }
+        printf(")");
+        break;
     case RECORD_SHAPE:
         printf("{");
         for (unsigned j = 0; j < t->count; ++j) {
@@ -1713,20 +1721,63 @@ static void principal_bound(Inference *s, TypeTermId value, const TypeRule *rule
     }
 }
 
+static bool generic_variable(Type type, unsigned count) {
+    return (!pointer_type(type) && (type & TYPE_VARIABLE) &&
+            list_leaf(type) == variable_type(variable_index(type)) && variable_index(type) < count);
+}
+
+static const RecordApplication *principal_application(Type type, unsigned count, bool *typed) {
+    Record *r = record(type);
+    if (!r || r->type != type || !r->application || !r->application->open) return NULL;
+    const RecordApplication *app = r->application;
+    Record *model = app->model;
+    if (model == r || model->count > MAX_ARGS || !model->module || model->tag_type || model->constructor ||
+        model->properties || model->base || model->invariants || model->destroyers || model->pool ||
+        model->links || model->view_of || model->capability || model->constrained || model->dynamic)
+        return NULL;
+    const Scheme *scheme = model_scheme(model);
+    if (!scheme || scheme->dimensions || scheme->count != app->count || app->count > MAX_ARGS)
+        return NULL;
+    bool type_field_use[MAX_ARGS] = {0};
+    for (int j = 0; j < model->count; ++j) {
+        const Field *field = &model->fields[j];
+        if (!field->name || field->shape || field->merged) return NULL;
+        if (generic_variable(field->type, app->count)) type_field_use[variable_index(field->type)] = true;
+        else if (open_type(field->type) || !principal_atom(field->type)) return NULL;
+    }
+    for (unsigned j = 0; j < app->count; ++j) {
+        Type arg = app->arguments[j];
+        const Formal *formal = &scheme->formals[j];
+        if ((!formal->by_type && !type_field_use[j]) || formal->dimension || formal->callable ||
+            formal->bound || (arg & SIZE_ARGUMENT)) return NULL;
+        if (generic_variable(arg, count)) typed[variable_index(arg)] = true;
+        else if (open_type(arg) || !principal_atom(arg)) return NULL;
+    }
+    return app;
+}
+
 static bool supported_principal_scheme(const Function *f) {
     const Scheme *scheme = f->scheme;
     if (!scheme) return true;
-    if (scheme->dimensions || scheme->dependent || scheme->count > MAX_ARGS) return false;
+    if (scheme->dimensions || scheme->count > MAX_ARGS) return false;
+    bool typed[MAX_ARGS] = {0}, application = false;
+    for (int j = 0; j < f->count; ++j) {
+        Type app = scheme->parameters[j].application;
+        if (!app) continue;
+        if (!principal_application(app, scheme->count, typed)) return false;
+        application = true;
+    }
+    if (scheme->dependent && !application) return false;
     for (unsigned j = 0; j < scheme->count; ++j) {
         const Formal *formal = &scheme->formals[j];
-        if (!formal->by_type || !supported_principal_rule(formal->bound) || formal->dimension || formal->callable || formal->anchor < 0)
+        if ((!formal->by_type && !typed[j]) || !supported_principal_rule(formal->bound) || formal->dimension || formal->callable || formal->anchor < 0)
             return false;
     }
     if (scheme->result && (list_leaf(scheme->result) != variable_type(variable_index(scheme->result)) ||
         variable_index(scheme->result) >= scheme->count)) return false;
     for (int j = 0; j < f->count; ++j) {
         const TypePattern *p = &scheme->parameters[j];
-        if (p->application || !supported_principal_rule(p->rule)) return false;
+        if (!supported_principal_rule(p->rule)) return false;
         if (p->variable && (list_leaf(p->variable) != variable_type(variable_index(p->variable)) ||
             variable_index(p->variable) >= scheme->count)) return false;
     }
@@ -1738,6 +1789,31 @@ static TypeTermId generic_layout(TypeSolver *s, Type pattern, const TypeTermId *
     for (unsigned depth = list_depth(pattern); depth; --depth)
         type = type_freeze_shape(s, type_list_shape(s, type, site), site);
     return type;
+}
+
+static TypeTermId generic_application(Inference *s, Type pattern, const TypeTermId *formals,
+                                      Function *f, Token *site, unsigned depth) {
+    bool typed[MAX_ARGS] = {0};
+    const RecordApplication *app = principal_application(pattern, f->scheme->count, typed);
+    if (!app) unsupported(site, "this generic record application in principal inference");
+    TypeTermId args[MAX_ARGS], fields[MAX_ARGS];
+    Record *model = app->model;
+    for (unsigned j = 0; j < app->count; ++j) {
+        Type arg = app->arguments[j];
+        args[j] = (arg & TYPE_VARIABLE) ? generic_layout(s->solver, arg, formals, site) :
+                  concrete_shape(s, arg, f->module, site, depth + 1);
+    }
+    unsigned count = 0;
+    for (int j = 0; j < model->count; ++j) {
+        const Field *field = &model->fields[j];
+        if (private_name(field->name) && field->scope != f->module) continue;
+        TypeTermId value = (field->type & TYPE_VARIABLE) ?
+            generic_layout(s->solver, field->type, args, site) :
+            concrete_shape(s, field->type, f->module, site, depth + 1);
+        fields[count++] = type_field(s->solver, field->name, field->scope, value, false);
+    }
+    TypeTermId projection = type_record(s->solver, fields, count, UNKNOWN, site);
+    return type_application(s->solver, model->type, args, app->count, projection, site);
 }
 
 static unsigned declared_reasons(const Function *f) {
@@ -1782,6 +1858,8 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
         const TypePattern pattern = f->scheme ? f->scheme->parameters[j] : (TypePattern){0};
         if (j >= visible) scope.parameters[j] = captures[j - visible];
         else if (pattern.variable) scope.parameters[j] = generic_layout(s->solver, pattern.variable, formals, a->name);
+        else if (pattern.application)
+            scope.parameters[j] = generic_application(s, pattern.application, formals, f, a->name, depth);
         else if (pattern.rule && pattern.rule->kind == CALLABLE)
             scope.parameters[j] = callable_shape(s, pattern.rule, f->module, a->name, depth + 1);
         else if (pattern.rule) {
