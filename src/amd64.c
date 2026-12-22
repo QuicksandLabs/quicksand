@@ -879,14 +879,67 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         store_scalar(e, op->dst, AX);
         return;
     }
+    int searched = packed_search_list(op);
+    if (searched && (e->function->storage[searched].list_home || e->function->storage[searched].slice_home)) {
+        Storage source = e->function->storage[searched];
+        bool strided = source.slice_home && !source.packed;
+        Type item = unqualified(element(instruction_type(op->imm))) & ~WRAP;
+        if (item < BOOL || item > F64) fatal("non-scalar packed search");
+#define SEARCH_ENTRIES(name) { \
+    rt_index_packed_##name, rt_index_strided_##name, rt_count_packed_##name, rt_count_strided_##name \
+}
+        static const size_t routines[][4] = {
+            SEARCH_ENTRIES(bool), SEARCH_ENTRIES(i8), SEARCH_ENTRIES(u8), SEARCH_ENTRIES(i16),
+            SEARCH_ENTRIES(u16), SEARCH_ENTRIES(i32), SEARCH_ENTRIES(u32), SEARCH_ENTRIES(i64),
+            SEARCH_ENTRIES(u64), SEARCH_ENTRIES(f32), SEARCH_ENTRIES(f64)
+        };
+#undef SEARCH_ENTRIES
+        runtime_context(e, op);
+        packed_span(e, searched);
+        load_scalar(e, CX, packed_search_needle(op));
+        if (strided) load_slice_stride(e, 8, searched);
+        invoke_helper(e, op, routines[item - BOOL][(op->op == COUNT ? 2 : 0) + strided]);
+        if (op->op == FIND) {
+            Label *found = allocate(sizeof(Label));
+            encode(e, 0x48, 0x85, 0xc0);
+            branch(e, 0x89, found);
+            signal_failure(e, op, R_ABSENT);
+            mark(e, found);
+        } else if (op->op == COMPARE) {
+            encode(e, 0x48, 0x85, 0xc0);
+            encode(e, 0x0f, op->imm >> 16 ? 0x98 : 0x99, 0xc0, 0x0f, 0xb6, 0xc0);
+        }
+        store_scalar(e, op->dst, AX);
+        return;
+    }
     if (op->op == REDUCE && (e->function->storage[op->a].list_home || e->function->storage[op->a].slice_home)) {
-        if ((op->imm >> 8) != SUM || op->b || op->c) fatal("invalid packed list reduction");
+        unsigned reduction = (unsigned)(op->imm >> 8);
+        if ((reduction != SUM && reduction != MINIMUM && reduction != MAXIMUM) || op->b || op->c)
+            fatal("invalid packed list reduction");
         Type item = element(instruction_type(op->imm));
         Storage source = e->function->storage[op->a];
         bool strided = source.slice_home && !source.packed;
         runtime_context(e, op);
         packed_span(e, op->a);
-        if (item & WRAP) {
+        if (reduction != SUM) {
+#define EXTREME_ENTRIES(name) {rt_extreme_packed_##name, rt_extreme_strided_##name}
+            static const size_t extremes[][2] = {
+                EXTREME_ENTRIES(i8), EXTREME_ENTRIES(u8), EXTREME_ENTRIES(i16), EXTREME_ENTRIES(u16),
+                EXTREME_ENTRIES(i32), EXTREME_ENTRIES(u32), EXTREME_ENTRIES(i64), EXTREME_ENTRIES(u64),
+                EXTREME_ENTRIES(f32), EXTREME_ENTRIES(f64)
+            };
+#undef EXTREME_ENTRIES
+            Type lane = unqualified(item) & ~WRAP;
+            if (lane < I8 || lane > F64) fatal("non-numeric packed extrema");
+            if (op->reasons) location(e, op->token);
+            load_constant(e, CX, reduction == MAXIMUM);
+            if (strided) load_slice_stride(e, 8, op->a);
+            invoke_helper(e, op, extremes[lane - I8][strided]);
+            if (op->reasons) {
+                encode(e, 0x85, 0xd2);
+                branch(e, 0x85, op->target);
+            }
+        } else if (item & WRAP) {
             static const size_t wide[] = {rt_wrap_packed8, rt_wrap_packed16, rt_wrap_packed32, rt_wrap_packed64};
             static const size_t small[] = {rt_narrow_packed8, rt_narrow_packed16, rt_narrow_packed32, rt_narrow_packed64};
             unsigned lane = ((unqualified(item) & ~WRAP) - I8) / 2;

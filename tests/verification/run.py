@@ -23,7 +23,7 @@ INVENTORY = (
      "Sound invalidation and validated reuse relative to clean compilation"),
     ("Allocator and row representation", "Lean layout models, bounded ESBMC C layout harnesses and direct C tests",
      "Relate full allocator, ownership, lifetimes and row operations to the models"),
-    ("Runtime text, collections and I/O", "C and executable conformance tests; Lean output-buffer arithmetic and bounded C span-fit, scalar cell decoding and contiguous and fixed-stride slice-layout checks, dynamic stride composition with representative source strides, bounded scalar short-pattern search and nonoverlapping counts",
+    ("Runtime text, collections and I/O", "C and executable conformance tests; Lean output-buffer arithmetic and bounded C span-fit, scalar cell decoding and contiguous and fixed-stride slice-layout checks, dynamic stride composition with representative source strides, bounded scalar short-pattern search and nonoverlapping counts, scalar-cell index, count and extrema with signed stride",
      "Specify and verify runtime state, bounds, failure paths and host contracts"),
     ("Concurrency and task runtime", "Deterministic, sanitizer and race regression tests",
      "Memory model, scheduler assumptions and concurrent ownership"),
@@ -68,6 +68,9 @@ def commands(tool, large):
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
                "--unwind", str(search_bytes + 2), "--quiet", "-D", f"SEARCH_BYTES={search_bytes}",
                "tests/verification/search.c"]
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
+               "--unwind", str(search_bytes + 2), "--quiet", "-D", f"SEARCH_CELLS={search_bytes}",
+               "tests/verification/scalar_search.c"]
         yield [*common, "tests/verification/floordiv.c"]
     elif tool == "eva":
         yield [*FRAMAC, "-eva", "-eva-precision", "4", "-eva-slevel", "65536", RELOCATION]

@@ -271,6 +271,36 @@ scan(int n) {{
 }}
 scan({loops})
 """, f"{sum(2 * sum(range(i % 8 + 1, i % 8 + 17, 2 + i % 2)) + 5 for i in range(1, loops + 1))}\n".encode()),
+        "scalar-list-extrema": Case(f"""
+scan(int n) {{
+    values = [i % 7 - 3 for i in 1..64]
+    int64 total = 0
+    for i in 1..n {{
+        start = i % 8
+        step = 2 + i % 2
+        part = values[start:start+16:step]
+        total += (part.min() ?? 0) + (part.max() ?? 0)
+    }}
+    print(total)
+}}
+scan({loops})
+""", f"{sum(min(seq) + max(seq) for i in range(1, loops + 1) for seq in [[j % 7 - 3 for j in range(i % 8 + 1, i % 8 + 17, 2 + i % 2)]])}\n".encode()),
+        "scalar-list-search": Case(f"""
+scan(int n) {{
+    values = [i % 7 for i in 1..64]
+    int64 total = 0
+    for i in 1..n {{
+        start = i % 8
+        step = 2 + i % 2
+        part = values[start:start+16:step]
+        needle = i % 7
+        total += part.count(needle) + (part.index(needle) ?? -1)
+        if needle in part {{ total += 1 }}
+    }}
+    print(total)
+}}
+scan({loops})
+""", f"{sum((seq.count(i % 7) + seq.index(i % 7) + 1 if i % 7 in seq else -1) for i in range(1, loops + 1) for seq in [[j % 7 for j in range(i % 8 + 1, i % 8 + 17, 2 + i % 2)]])}\n".encode()),
         "typed-frame-input": Case(f"""
 collect() stack(4096) {{
     int64 total = 0

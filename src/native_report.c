@@ -410,6 +410,16 @@ void native_report(Program *p, Instance *i) {
             name = i->storage[op->dst].dynamic_slice ? "24-byte scalar slice, dynamic byte stride" :
                    i->storage[op->dst].packed ? "16-byte contiguous scalar slice, static stride" :
                    format("16-byte scalar slice, static byte stride %d", i->storage[op->dst].slice_stride);
+        if (p->arch == ARCH_AMD64 && i->storage) {
+            int searched = packed_search_list(op);
+            if (searched && (i->storage[searched].list_home || i->storage[searched].slice_home))
+                name = format("typed %s scalar list %s", i->storage[searched].packed || i->storage[searched].list_home ?
+                              "contiguous" : "strided", op->op == COUNT ? "count" : op->op == FIND ? "index" : "membership");
+            TextKernel kernel = text_kernel(op);
+            if (name && (kernel == TEXT_FIND || kernel == TEXT_COUNT || kernel == TEXT_CONTAINS) &&
+                i->storage[op->a].text_home && (!op->b || i->storage[op->b].text_home))
+                name = format("%s, whole-text header", name);
+        }
         if (!name) continue;
         printf("  line %u  %s", op->token->line, name);
         if (inline_call(op)) {

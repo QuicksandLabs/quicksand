@@ -1431,6 +1431,111 @@ static void compact_slice_mutations(void) {
     shutdown_heap(&ref);
 }
 
+static void scalar_list_search(void) {
+    State s = {.limit = MAX_HEAP}, ref = {.limit = MAX_HEAP};
+    int64_t (*const indices[])(State *, const unsigned char *, size_t, uint64_t) = {
+        rt_index_packed_bool, rt_index_packed_i8, rt_index_packed_u8, rt_index_packed_i16,
+        rt_index_packed_u16, rt_index_packed_i32, rt_index_packed_u32, rt_index_packed_i64,
+        rt_index_packed_u64, rt_index_packed_f32, rt_index_packed_f64
+    };
+    uint64_t (*const counts[])(State *, const unsigned char *, size_t, uint64_t) = {
+        rt_count_packed_bool, rt_count_packed_i8, rt_count_packed_u8, rt_count_packed_i16,
+        rt_count_packed_u16, rt_count_packed_i32, rt_count_packed_u32, rt_count_packed_i64,
+        rt_count_packed_u64, rt_count_packed_f32, rt_count_packed_f64
+    };
+    int64_t (*const strided_indices[])(State *, const unsigned char *, size_t, uint64_t, int32_t) = {
+        rt_index_strided_bool, rt_index_strided_i8, rt_index_strided_u8, rt_index_strided_i16,
+        rt_index_strided_u16, rt_index_strided_i32, rt_index_strided_u32, rt_index_strided_i64,
+        rt_index_strided_u64, rt_index_strided_f32, rt_index_strided_f64
+    };
+    uint64_t (*const strided_counts[])(State *, const unsigned char *, size_t, uint64_t, int32_t) = {
+        rt_count_strided_bool, rt_count_strided_i8, rt_count_strided_u8, rt_count_strided_i16,
+        rt_count_strided_u16, rt_count_strided_i32, rt_count_strided_u32, rt_count_strided_i64,
+        rt_count_strided_u64, rt_count_strided_f32, rt_count_strided_f64
+    };
+    ScalarNumber (*const extremes[])(State *, const unsigned char *, size_t, bool) = {
+        rt_extreme_packed_i8, rt_extreme_packed_u8, rt_extreme_packed_i16, rt_extreme_packed_u16,
+        rt_extreme_packed_i32, rt_extreme_packed_u32, rt_extreme_packed_i64, rt_extreme_packed_u64,
+        rt_extreme_packed_f32, rt_extreme_packed_f64
+    };
+    ScalarNumber (*const strided_extremes[])(State *, const unsigned char *, size_t, bool, int32_t) = {
+        rt_extreme_strided_i8, rt_extreme_strided_u8, rt_extreme_strided_i16, rt_extreme_strided_u16,
+        rt_extreme_strided_i32, rt_extreme_strided_u32, rt_extreme_strided_i64, rt_extreme_strided_u64,
+        rt_extreme_strided_f32, rt_extreme_strided_f64
+    };
+    for (Type item = BOOL; item <= F64; ++item) {
+        Type type = LIST | item;
+        PackedList list = {0};
+        Value generic = {0};
+        unsigned lane = item - BOOL;
+        assert(!allocate_value(&ref, &generic, 0, type));
+        for (unsigned i = 0; i < 25; ++i) {
+            uint64_t bits = item == BOOL ? i & 1u : floating(item) ?
+                bits_real(i == 0 ? -0.0 : i == 1 ? 0.0 : i == 2 ? __builtin_nan("") : (double)(i % 7) - 3.0) :
+                normalize(item, (uint64_t)((int)(i % 7) - 3));
+            assert(!rt_push_packed(&s, &list, bits, type));
+            assert(!rt_append(&ref, &generic, &(Value){.bits = bits}, NULL, type));
+        }
+        static const int32_t steps[] = {1, 2, 3, -1, -2, -3};
+        for (size_t k = 0; k < sizeof(steps) / sizeof(*steps); ++k) {
+            int32_t step = steps[k], stride = step * (int32_t)element_bytes(item);
+            const int64_t bounds[] = {0, 0, step};
+            Value view = {0};
+            assert(!rt_view_words(&ref, &view, &generic, bounds, type | OMIT_START | OMIT_END | (step < 0 ? REL_STEP : 0)));
+            const unsigned char *data_start = packed_data(&list) + (step < 0 ? (list.length - 1) * element_bytes(item) : 0);
+            for (unsigned i = 0; i <= list.length; ++i) {
+                uint64_t needle = i < list.length ? list_value(generic, i, item).bits :
+                    item == BOOL ? 1 : floating(item) ? bits_real(77.0) : normalize(item, 77);
+                int64_t first = -1;
+                uint64_t count = 0;
+                for (int64_t j = 0; j < view.length; ++j) {
+                    if (compare_numbers(item, list_value(view, j, item).bits, needle)) continue;
+                    if (first < 0) first = j;
+                    ++count;
+                }
+                assert(strided_indices[lane](&s, data_start, (size_t)view.length, needle, stride) == first);
+                assert(strided_counts[lane](&s, data_start, (size_t)view.length, needle, stride) == count);
+                if (step == 1) {
+                    assert(indices[lane](&s, data_start, list.length, needle) == first);
+                    assert(counts[lane](&s, data_start, list.length, needle) == count);
+                }
+            }
+            if (item != BOOL) for (unsigned maximum = 0; maximum < 2; ++maximum) {
+                uint64_t expected = list_value(view, 0, item).bits;
+                for (int64_t j = 1; j < view.length; ++j) {
+                    uint64_t next = list_value(view, j, item).bits;
+                    if (compare_numbers(item, expected, next) == (maximum ? -1 : 1)) expected = next;
+                }
+                ScalarNumber e = strided_extremes[item - I8](&s, data_start, (size_t)view.length, maximum, stride);
+                assert(e.reason == R_OK && e.bits == expected);
+                if (step == 1) {
+                    e = extremes[item - I8](&s, data_start, list.length, maximum);
+                    assert(e.reason == R_OK && e.bits == expected);
+                }
+            }
+            release(view);
+        }
+        assert(indices[lane](&s, NULL, 0, 0) == -1 && counts[lane](&s, NULL, 0, 0) == 0);
+        if (floating(item)) {
+            const unsigned char *nan_first = packed_data(&list) + 2 * element_bytes(item);
+            uint64_t nan = list_value(generic, 2, item).bits;
+            assert(extremes[item - I8](&s, nan_first, 3, false).bits == nan);
+            assert(extremes[item - I8](&s, nan_first, 3, true).bits == nan);
+        }
+        if (item != BOOL) {
+            assert(extremes[item - I8](&s, NULL, 0, false).reason == R_ABSENT && s.problem == R_ABSENT);
+            rt_catch(&s, NULL);
+            assert(strided_extremes[item - I8](&s, NULL, 0, true, -1).reason == R_ABSENT && s.problem == R_ABSENT);
+            rt_catch(&s, NULL);
+        }
+        rt_drop_packed(&list);
+        release(generic);
+        assert(!s.heap && !ref.heap);
+    }
+    shutdown_heap(&s);
+    shutdown_heap(&ref);
+}
+
 static void packed_list_layout(State *s) {
     State reference = {.limit = MAX_HEAP};
     for (Type t = BOOL; t <= F64; ++t) {
@@ -2597,6 +2702,7 @@ int main(void) {
     fixed_arrays(&s);
     packed_lists(&s);
     packed_list_layout(&s);
+    scalar_list_search();
     compact_slices();
     compact_slice_mutations();
     compact_slice_last_use();

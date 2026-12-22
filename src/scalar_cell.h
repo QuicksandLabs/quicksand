@@ -42,4 +42,30 @@ static inline uint64_t scalar_cell_bits(const unsigned char *p, Type type) {
 }
 
 
+static inline __attribute__((always_inline)) int64_t scalar_index(const unsigned char *p, size_t length,
+                                                           uint64_t needle, int32_t stride, Type item) {
+    for (size_t i = 0; i < length; ++i)
+        if (!compare_numbers(item, scalar_cell_bits(p + (int64_t)i * stride, item), needle)) return (int64_t)i;
+    return -1;
+}
+
+static inline __attribute__((always_inline)) uint64_t scalar_count(const unsigned char *p, size_t length,
+                                                             uint64_t needle, int32_t stride, Type item) {
+    uint64_t count = 0;
+    for (size_t i = 0; i < length; ++i)
+        count += !compare_numbers(item, scalar_cell_bits(p + (int64_t)i * stride, item), needle);
+    return count;
+}
+
+static inline __attribute__((always_inline)) uint64_t scalar_extreme(const unsigned char *p, size_t length,
+                                                               int32_t stride, Type item, bool maximum) {
+    int order = maximum ? -1 : 1;
+    uint64_t result = scalar_cell_bits(p, item);
+    for (size_t i = 1; i < length; ++i) {
+        uint64_t next = scalar_cell_bits(p + (int64_t)i * stride, item);
+        if (compare_numbers(item, result, next) == order) result = next;
+    }
+    return result;
+}
+
 #endif

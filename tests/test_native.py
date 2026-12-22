@@ -700,6 +700,87 @@ scan(5, 2)
         self.assertIn(b"<rt_set_dynamic_slice>", asm)
         self.assertNotIn(b"<rt_view_words>", asm)
 
+    def test_scalar_list_search_uses_typed_cells_and_signed_strides(self):
+        self.source("""
+scan(int n, int step, int needle) {
+    xs = [i % 7 for i in 1..n]
+    a = xs[::2]
+    b = xs[::-1]
+    c = xs[::step]
+    print(xs.index(needle) ?? -1, xs.count(needle), needle in xs, needle not in xs)
+    print(a.index(needle) ?? -1, a.count(needle), needle in a, needle not in a)
+    print(b.index(needle) ?? -1, b.count(needle), needle in b, needle not in b)
+    print(c.index(needle) ?? -1, c.count(needle), needle in c, needle not in c)
+}
+scan(12, 3, 3)
+scan(12, 2, 9)
+scan(0, 2, 0)
+""")
+        expected = []
+        for n, step, needle in ((12, 3, 3), (12, 2, 9), (0, 2, 0)):
+            xs = [i % 7 for i in range(1, n + 1)]
+            for seq in (xs, xs[::2], xs[::-1], xs[::step]):
+                expected.append(f"{seq.index(needle) if needle in seq else -1} {seq.count(needle)} "
+                                f"{str(needle in seq).lower()} {str(needle not in seq).lower()}")
+        output = ("\n".join(expected) + "\n").encode()
+        for level in (1, 2, 3, 4):
+            target = f"--target=v{level}"
+            asm = self.command("build", "--asm", "--no-cache", target).stdout
+            for helper in (b"rt_index_packed_i32", b"rt_count_packed_i32",
+                           b"rt_index_strided_i32", b"rt_count_strided_i32"):
+                self.assertIn(b"<" + helper + b">", asm)
+            for legacy in (b"rt_find_number", b"rt_count_number", b"rt_compare_numbers"):
+                self.assertNotIn(b"<" + legacy + b">", asm)
+            if level < 4:
+                self.assertEqual(self.command("run", target).stdout, output)
+
+    def test_scalar_list_search_float_nan_zero_and_bool(self):
+        self.output("""
+scan(double x) {
+    xs = [-0.0, 0.0, x, 1.0]
+    ys = xs[::-1]
+    print(xs.index(0.0) ?? -1, xs.count(0.0), x in xs, x not in xs)
+    print(ys.index(0.0) ?? -1, ys.count(0.0), x in ys, x not in ys)
+}
+zero = 0.0
+scan(zero / zero)
+values = [true, false, true]
+print(values.index(false) ?? -1, values.count(true), false in values, false not in values)
+""", "0 2 false true\n2 2 false true\n1 2 true false\n")
+        asm = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_count_packed_f64>", asm)
+        self.assertIn(b"<rt_index_strided_f64>", asm)
+        self.assertIn(b"<rt_count_packed_bool>", asm)
+
+    def test_scalar_list_extrema_and_absent_views(self):
+        self.output("""
+scan(int n, int step) {
+    xs = [i % 7 - 3 for i in 1..n]
+    part = xs[::step]
+    reverse = part[::-1]
+    print(xs.min() ?? 99, xs.max() ?? 99, reverse.min() ?? 99, reverse.max() ?? 99)
+}
+scan(12, 3)
+scan(0, 2)
+""", "-3 3 -3 1\n99 99 99 99\n")
+        asm = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_extreme_packed_i32>", asm)
+        self.assertIn(b"<rt_extreme_strided_i32>", asm)
+        self.assertNotIn(b"<rt_extreme>", asm)
+
+    def test_scalar_list_search_generic_argument_fallback(self):
+        self.output("""
+scan(list(int) xs, int needle) {
+    print(xs.index(needle) ?? -1, xs.count(needle), needle in xs, needle not in xs)
+}
+scan([1, 2, 2, 3], 2)
+scan([1, 2, 2, 3], 4)
+""", "1 2 true false\n-1 0 false true\n")
+        asm = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_find_number>", asm)
+        self.assertIn(b"<rt_count_number>", asm)
+        self.assertIn(b"<rt_compare_numbers>", asm)
+
     def test_dynamic_slice_from_static_and_last_use_transfer(self):
         self.source("""
 scan(int n, int step) {

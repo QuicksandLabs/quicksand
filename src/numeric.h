@@ -185,6 +185,9 @@ static inline Fault calculate(Type t, Operator op, uint64_t x, uint64_t y, uint6
     return !wrap && (overflow || bits != *out) ? OVERFLOW : VALID;
 }
 
+#ifdef QS_INLINE_SCALAR_COMPARE
+__attribute__((always_inline))
+#endif
 static inline int compare_numbers(Type t, uint64_t x, uint64_t y) {
     if (floating(t)) {
         double a = real_bits(x), b = real_bits(y);

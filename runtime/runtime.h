@@ -483,6 +483,38 @@ void rt_drop_dynamic_slice(DynamicSlice *slice);
 void rt_copy_dynamic_slice(DynamicSlice *dst, const DynamicSlice *src);
 void rt_move_dynamic_slice(DynamicSlice *dst, DynamicSlice *src);
 int rt_new_slice(State *s, PackedSlice *dst, unsigned info);
+#define DECLARE_PACKED_SEARCH(name) \
+int64_t rt_index_packed_##name(State *, const unsigned char *, size_t, uint64_t); \
+int64_t rt_index_strided_##name(State *, const unsigned char *, size_t, uint64_t, int32_t); \
+uint64_t rt_count_packed_##name(State *, const unsigned char *, size_t, uint64_t); \
+uint64_t rt_count_strided_##name(State *, const unsigned char *, size_t, uint64_t, int32_t);
+DECLARE_PACKED_SEARCH(bool)
+DECLARE_PACKED_SEARCH(i8)
+DECLARE_PACKED_SEARCH(u8)
+DECLARE_PACKED_SEARCH(i16)
+DECLARE_PACKED_SEARCH(u16)
+DECLARE_PACKED_SEARCH(i32)
+DECLARE_PACKED_SEARCH(u32)
+DECLARE_PACKED_SEARCH(i64)
+DECLARE_PACKED_SEARCH(u64)
+DECLARE_PACKED_SEARCH(f32)
+DECLARE_PACKED_SEARCH(f64)
+#undef DECLARE_PACKED_SEARCH
+
+#define DECLARE_PACKED_EXTREME(name) \
+ScalarNumber rt_extreme_packed_##name(State *, const unsigned char *, size_t, bool); \
+ScalarNumber rt_extreme_strided_##name(State *, const unsigned char *, size_t, bool, int32_t);
+DECLARE_PACKED_EXTREME(i8)
+DECLARE_PACKED_EXTREME(u8)
+DECLARE_PACKED_EXTREME(i16)
+DECLARE_PACKED_EXTREME(u16)
+DECLARE_PACKED_EXTREME(i32)
+DECLARE_PACKED_EXTREME(u32)
+DECLARE_PACKED_EXTREME(i64)
+DECLARE_PACKED_EXTREME(u64)
+DECLARE_PACKED_EXTREME(f32)
+DECLARE_PACKED_EXTREME(f64)
+#undef DECLARE_PACKED_EXTREME
 int rt_new_dynamic_slice(State *s, DynamicSlice *dst, unsigned info);
 int rt_clone_dynamic_slice(State *s, DynamicSlice *dst, const DynamicSlice *src, Type type);
 int rt_push_dynamic_slice(State *s, DynamicSlice *slice, uint64_t bits, Type type);

@@ -442,8 +442,9 @@ static bool scalar_list(Type type) {
     return (type & LIST) && element_bytes(element(type)) < SLOT_SIZE;
 }
 
-static bool packed_sum(Instruction *op) {
-    if (op->op != REDUCE || (op->imm >> 8) != SUM || op->b || op->c) return false;
+static bool packed_reduction(Instruction *op) {
+    unsigned operation = (unsigned)(op->imm >> 8);
+    if (op->op != REDUCE || (operation != SUM && operation != MINIMUM && operation != MAXIMUM) || op->b || op->c) return false;
     Type type = instruction_type(op->imm);
     return (type & LIST) && (integer(element(type)) || floating(element(type)));
 }
@@ -538,7 +539,14 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
             mark_list_width(&ranges[op->a], width);
             continue;
         }
-        if (packed_sum(op)) {
+        int searched = packed_search_list(op);
+        if (searched) {
+            mark_list_width(&ranges[searched], width);
+            pin_layout(ranges, op->dst, 1, true);
+            pin_layout(ranges, packed_search_needle(op), 1, true);
+            continue;
+        }
+        if (packed_reduction(op)) {
             mark_list_width(&ranges[op->a], width);
             pin_layout(ranges, op->dst, 1, true);
             continue;
@@ -814,7 +822,11 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 }
                 if (op->b) ranges[op->b].pinned = true;
                 touch(&ranges[op->dst], pc, block + 1, weight, true);
-            } else if (whole_owner && packed_lists && packed_sum(op)) {
+            } else if (whole_owner && packed_lists && packed_search_list(op)) {
+                ranges[packed_search_list(op)].pinned = true;
+                touch(&ranges[packed_search_needle(op)], pc, block, weight, false);
+                touch(&ranges[op->dst], pc, block + 1, weight, true);
+            } else if (whole_owner && packed_lists && packed_reduction(op)) {
                 ranges[op->a].pinned = true;
                 touch(&ranges[op->dst], pc, block + 1, weight, true);
             } else if (whole_owner && whole_text_predicate(fn, op)) {
@@ -982,8 +994,14 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
     }
     if (whole_owner && packed_lists) {
         packed_list_homes(fn, ranges);
-        for (Instruction *op = fn->first; op; op = op->next)
-            if (packed_sum(op) && !compact_list_storage(&fn->storage[op->a])) ranges[op->dst].pinned = true;
+        for (Instruction *op = fn->first; op; op = op->next) {
+            if (packed_reduction(op) && !compact_list_storage(&fn->storage[op->a])) ranges[op->dst].pinned = true;
+            int searched = packed_search_list(op);
+            if (searched && !compact_list_storage(&fn->storage[searched])) {
+                ranges[op->dst].pinned = true;
+                ranges[packed_search_needle(op)].pinned = true;
+            }
+        }
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
         Range *r = &ranges[j];
@@ -1453,7 +1471,7 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (!compact_list_storage(&fn->storage[op->dst]) || !compact_list_storage(&fn->storage[op->a])) return false;
             break;
         case REDUCE:
-            if (!packed_sum(op) || !compact_list_storage(&fn->storage[op->a])) return false;
+            if (!packed_reduction(op) || !compact_list_storage(&fn->storage[op->a])) return false;
             break;
         case GET: case CHECK_INDEX: case PREFETCH: case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT:
             if (!compact_list_storage(&fn->storage[op->a]) || !op->native) return false;
@@ -1482,6 +1500,7 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (!op->native || vector_op(op)) return false;
             break;
         case COMPARE: case STRING_OP: case FIND: case COUNT: case SUBSTRING:
+            if (packed_search_list(op) && compact_list_storage(&fn->storage[packed_search_list(op)])) break;
             if (whole_text_predicate(fn, op) && whole_storage(fn, op->a) && whole_storage(fn, op->b)) break;
             if (!op->native || vector_op(op)) return false;
             break;

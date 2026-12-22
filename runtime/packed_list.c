@@ -1,4 +1,5 @@
 #define QS_INLINE_HEAP_QUERY
+#define QS_INLINE_SCALAR_COMPARE
 #include "runtime.h"
 #include "slice_layout.h"
 
@@ -400,3 +401,61 @@ int rt_set_packed(State *s, PackedList *list, uint64_t bits, uint64_t index, uns
     store_scalar_cell(list->allocation->data + (size_t)pos * width, bits, item);
     return OK;
 }
+
+
+#define PACKED_SEARCH(name, item) \
+int64_t rt_index_packed_##name(State *s, const unsigned char *p, size_t length, uint64_t needle) { \
+    (void)s; \
+    return scalar_index(p, length, needle, (int32_t)element_bytes(item), item); \
+} \
+int64_t rt_index_strided_##name(State *s, const unsigned char *p, size_t length, uint64_t needle, int32_t stride) { \
+    (void)s; \
+    return scalar_index(p, length, needle, stride, item); \
+} \
+uint64_t rt_count_packed_##name(State *s, const unsigned char *p, size_t length, uint64_t needle) { \
+    (void)s; \
+    return scalar_count(p, length, needle, (int32_t)element_bytes(item), item); \
+} \
+uint64_t rt_count_strided_##name(State *s, const unsigned char *p, size_t length, uint64_t needle, int32_t stride) { \
+    (void)s; \
+    return scalar_count(p, length, needle, stride, item); \
+}
+
+PACKED_SEARCH(bool, BOOL)
+PACKED_SEARCH(i8, I8)
+PACKED_SEARCH(u8, U8)
+PACKED_SEARCH(i16, I16)
+PACKED_SEARCH(u16, U16)
+PACKED_SEARCH(i32, I32)
+PACKED_SEARCH(u32, U32)
+PACKED_SEARCH(i64, I64)
+PACKED_SEARCH(u64, U64)
+PACKED_SEARCH(f32, F32)
+PACKED_SEARCH(f64, F64)
+
+#define PACKED_EXTREME(name, item) \
+ScalarNumber rt_extreme_packed_##name(State *s, const unsigned char *p, size_t length, bool maximum) { \
+    if (!length) { \
+        failure(s, R_ABSENT); \
+        return (ScalarNumber){.reason = R_ABSENT}; \
+    } \
+    return (ScalarNumber){.bits = scalar_extreme(p, length, (int32_t)element_bytes(item), item, maximum)}; \
+} \
+ScalarNumber rt_extreme_strided_##name(State *s, const unsigned char *p, size_t length, bool maximum, int32_t stride) { \
+    if (!length) { \
+        failure(s, R_ABSENT); \
+        return (ScalarNumber){.reason = R_ABSENT}; \
+    } \
+    return (ScalarNumber){.bits = scalar_extreme(p, length, stride, item, maximum)}; \
+}
+
+PACKED_EXTREME(i8, I8)
+PACKED_EXTREME(u8, U8)
+PACKED_EXTREME(i16, I16)
+PACKED_EXTREME(u16, U16)
+PACKED_EXTREME(i32, I32)
+PACKED_EXTREME(u32, U32)
+PACKED_EXTREME(i64, I64)
+PACKED_EXTREME(u64, U64)
+PACKED_EXTREME(f32, F32)
+PACKED_EXTREME(f64, F64)
