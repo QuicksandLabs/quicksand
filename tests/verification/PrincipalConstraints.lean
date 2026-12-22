@@ -91,4 +91,14 @@ theorem seenIndex (upper : Nat) (bound : upper < 512) :
 theorem seenNoAlias (a b : Nat) (word : a / 64 = b / 64) (bit : a % 64 = b % 64) :
     a = b := by omega
 
+/-- With a mandatory positional packet and one spread of unknown arity,
+the count determined from the argument positions is unique. -/
+theorem positionalSpreadArity (visible before after count : Nat)
+    (fits : before + after ≤ visible) :
+    before + count + after = visible ↔ count = visible - before - after := by omega
+
+theorem positionalSpreadDisjoint (visible before after index : Nat)
+    (fits : before + after ≤ visible) (inside : index < visible - before - after) :
+    before ≤ before + index ∧ before + index < visible - after := by omega
+
 end Quicksand.PrincipalConstraints

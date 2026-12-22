@@ -1414,6 +1414,76 @@ print(spread())
         self.assertEqual(self.command("run", "--check-principal", "spread").stdout, b"4\n")
         self.assertEqual(self.command("run", "--check-principal", "first").stdout, b"4\n")
 
+    def test_principal_spread_from_values_and_typed_rest(self):
+        source = """
+sum_rest(int ...xs) { return xs.sum() }
+combine(int a, int b, int c) { return a+b+c }
+make(int a, int b) { return a,b }
+relay(list(int) xs) { return sum_rest(3,...xs,7) }
+pair(int x, int y) {
+    let values = (x,y)
+    return combine(1,...values)
+}
+spread_result(int x, int y) { return combine(...make(x,y), 4) }
+print(relay([1,2]), pair(8,9), spread_result(2,3))
+"""
+        self.source(source)
+        expected = b"13 18 9\n"
+        self.assertEqual(self.command("run").stdout, expected)
+        for name in ("relay", "pair", "spread_result"):
+            self.assertEqual(self.command("run", "--check-principal", name).stdout, expected)
+        source = """
+first(int ...xs) { return xs[0] }
+relay(xs) { return first(...xs) }
+print(relay([8,9]), relay((6,7)))
+"""
+        self.source(source)
+        self.assertIn(b"typed rest spread", self.report(source, "relay").stdout)
+        self.assertEqual(self.command("run", "--check-principal", "relay").stdout, b"8 6\n")
+
+    def test_principal_generic_rest_retains_element_constraints(self):
+        source = """
+generic T
+first(T ...xs) { return xs[0] }
+relay(list(uint8) values) { return first(...values) }
+let list(uint8) values = [3,7]
+print(relay(values), first(true,false))
+"""
+        self.source(source)
+        self.assertEqual(self.command("run").stdout, b"3 true\n")
+        self.assertEqual(self.command("run", "--check-principal", "relay").stdout, b"3 true\n")
+        source = """
+generic T
+first(T ...xs) { return xs[0] }
+generic T
+pair(T x, T ...xs) { return x,xs[0] }
+mixed() { return first(1,2.5) }
+narrow(uint8 n) { return first(1,n,2) }
+shared() { return pair(1,2.5) }
+print(mixed(),narrow(3),shared())
+"""
+        self.source(source)
+        expected = b"1.0 1 (1.0, 2.5)\n"
+        for name in ("mixed", "narrow", "shared"):
+            self.assertEqual(self.command("run", "--check-principal", name).stdout, expected)
+        bad_literal = "generic T\nfirst(T ...xs) { return xs[0] }\nwrong(uint8 n) { return first(256,n) }"
+        self.assertIn(b"literal does not fit uint8", self.report(bad_literal, "wrong", 1).stderr)
+        bad = "first(int ...xs) { return xs[0] }\nwrong(list(bool) flags) { return first(...flags) }"
+        self.assertIn(b"incompatible types", self.report(bad, "wrong", 1).stderr)
+        bad = "first(int ...xs) { return xs[0] }\nwrong(int flag) { return first(...flag) }"
+        self.assertIn(b"a rest spread requires a tuple, list or slice", self.report(bad, "wrong", 1).stderr)
+
+    def test_principal_named_spread_override_uses_final_binding(self):
+        source = """
+generic T
+identity(T x) { return x }
+call() { return identity(...(x=1,), x=false) }
+print(call())
+"""
+        self.source(source)
+        self.assertEqual(self.command("run").stdout, b"false\n")
+        self.assertEqual(self.command("run", "--check-principal", "call").stdout, b"false\n")
+
     def test_absence_fallback_consumes_only_absence(self):
         source = """
 bool? choose(flag) { return true if flag else none }

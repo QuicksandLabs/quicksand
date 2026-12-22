@@ -25,6 +25,11 @@ def workloads(scale):
         "pair(x) { return Pair(1,x) }\n" +
         "\n".join(f"print(make(Box({n}), {n}).content.item, pair({n}).first)"
                   for n in range(180 * scale)),
+        "typed rest and tuple spreads": "rest(int ...xs) { return xs.sum() }\n"
+        "combine(int a, int b, int c) { return a+b+c }\n"
+        "relay(list(int) xs) { return rest(3,...xs,7) }\n"
+        "pair(int x, int y) { let values=(x,y); return combine(1,...values) }\n" +
+        "\n".join(f"print(relay([{n},{n+1}]),pair({n},{n+1}))" for n in range(180 * scale)),
         "chains of named calls": "id(x) { return x }\n" +
         "\n".join(f"relay{n}(x) {{ return id(id(x)) }}\nprint(relay{n}({n}))"
                   for n in range(180 * scale)),

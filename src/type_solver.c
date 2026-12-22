@@ -1086,6 +1086,31 @@ static void solve_application(TypeSolver *s, const TypeTerm *lower, const TypeTe
     }
 }
 
+static void solve_rest_spread(TypeSolver *s, TypeTermId source, const TypeTerm *target, Token *site) {
+    const TypeTerm *from = type_term(s, source);
+    TypeTermId item = target->result, list = type_arguments_of(target)[0];
+    bool exact = target->writable;
+    Record *tuple = tuple_atom(from);
+    if (tuple || from->kind == TUPLE_SHAPE) {
+        unsigned count = tuple ? (unsigned)tuple->count : from->count;
+        TypeTermId fields[MAX_ARGS];
+        if (count > MAX_ARGS) error(site, "too many spread arguments");
+        if (!tuple) for (unsigned j = 0; j < count; ++j) fields[j] = type_arguments_of(from)[j];
+        for (unsigned j = 0; j < count; ++j) {
+            if (tuple && tuple->fields[j].name) error(site, "a named spread needs named parameters");
+            TypeTermId value = tuple ? type_atom(s, tuple->fields[j].type, site) : fields[j];
+            if (exact) type_require_same(s, value, item, site);
+            else type_require_subtype(s, value, item, site);
+        }
+        return;
+    }
+    if (from->kind == LIST_SHAPE || (from->kind == ATOM_SHAPE && type_plain_list(from->atom))) {
+        type_require_subtype(s, source, list, site);
+        return;
+    }
+    error(site, "a rest spread requires a tuple, list or slice");
+}
+
 static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
     for (; i < s->edge_count; ++i) {
         Bound bound = s->edges[i];
@@ -1100,6 +1125,10 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
         }
         if (a->term.kind == VARIABLE_SHAPE || b->term.kind == VARIABLE_SHAPE ||
             b->term.kind == TYPE_LIST_SHAPE || (a->term.kind == ATOM_SHAPE && a->term.atom == NEVER)) continue;
+        if (b->term.kind == REST_SPREAD_SHAPE) {
+            solve_rest_spread(s, bound.lower, &b->term, bound.site);
+            continue;
+        }
         if (b->term.kind == ITERABLE_SHAPE) {
             TypeTermId item = b->term.result;
             if (a->term.kind == LIST_SHAPE || a->term.kind == GENERATOR_SHAPE) {
@@ -1354,6 +1383,15 @@ TypeTermId type_pattern_binding(TypeSolver *s, Token *name, TypeTermId result) {
     TypeTerm *t = &s->nodes[id].term;
     t->field = name;
     t->result = result;
+    return id;
+}
+
+TypeTermId type_rest_spread(TypeSolver *s, TypeTermId list, TypeTermId item, bool exact, Token *site) {
+    TypeTermId id = shape(s, REST_SPREAD_SHAPE, site);
+    TypeTerm *term = &s->nodes[id].term;
+    term->result = item;
+    term->writable = exact;
+    shape_arguments(term, &list, 1);
     return id;
 }
 
