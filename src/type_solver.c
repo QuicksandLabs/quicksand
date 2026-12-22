@@ -509,19 +509,26 @@ static Type method_representation(TypeSolver *s, const TypeOperation *op, bool c
         }
         return I32 | (receiver & TAINT);
     }
-    if (!op->requirement && table_type(receiver) && table_item(receiver) &&
-        is(op->method, "get") && op->count == 1) {
-        if (constrain) {
-            unsigned key = type_atom(s, table_key(receiver), op->site);
-            type_require_store(s, op->arguments[0], key, op->site);
+    if (!op->requirement && table_type(receiver) && table_item(receiver)) {
+        if (is(op->method, "get")) {
+            if (op->count != 1) error(op->site, "expected one positional argument");
+            if (constrain) {
+                TypeTermId key = type_atom(s, table_key(receiver), op->site);
+                type_require_store(s, op->arguments[0], key, op->site);
+                if (op->has_evaluation) type_reason_add(s, op->evaluation, ABSENT_MASK);
+            }
+            Type key = type_single_atom(s, op->arguments[0]);
+            return table_item(receiver) | table_taint(receiver) | (key & TAINT);
         }
-        Type key = type_single_atom(s, op->arguments[0]);
-        return table_item(receiver) | table_taint(receiver) | (key & TAINT);
-    }
-    if (!op->requirement && table_type(receiver) && table_item(receiver) && !op->count &&
-        (is(op->method, "keys") || is(op->method, "values"))) {
-        Type item = is(op->method, "values") ? table_item(receiver) : table_key(receiver);
-        return list_type(op->site, item) | table_taint(receiver);
+        if (is(op->method, "keys") || is(op->method, "values")) {
+            if (op->count) error(op->site, "expected no arguments");
+            Type item = is(op->method, "values") ? table_item(receiver) : table_key(receiver);
+            if (constrain && op->has_evaluation) {
+                type_reason_add(s, op->evaluation, 1u << E_MEMORY);
+                type_effect_add(s, op->evaluation, 1u << EFFECT_ALLOC, false);
+            }
+            return list_type(op->site, item) | table_taint(receiver);
+        }
     }
     if (!op->requirement && type_plain_list(receiver) && !op->count &&
         (is(op->method, "sum") || is(op->method, "min") || is(op->method, "max"))) {
@@ -830,6 +837,7 @@ static bool solve_index(TypeSolver *s, const TypeTerm *receiver, TypeTermId id, 
         TableBounds table = table_bounds(s, receiver, site);
         if (!table.dictionary && !member) error(site, "sets have no indexed values; use membership");
         type_require_store(s, key, table.key, site);
+        if (!member && !index->writable) type_reason_add(s, index->effects, ABSENT_MASK);
         TypeTermId item = member ? type_boolean() : table.item;
         type_require_subtype(s, item, result, site);
         return true;
@@ -1228,13 +1236,14 @@ TypeTermId type_deref_shape(TypeSolver *s, TypeTermId result, bool write, Token 
 }
 
 TypeTermId type_index_shape(TypeSolver *s, TypeTermId index, TypeTermId result, bool write, bool membership,
-                            Token *site) {
+                            EffectRowId effects, Token *site) {
     TypeTermId id = shape(s, INDEX_SHAPE, site);
     TypeTerm *t = &s->nodes[id].term;
     t->result = result;
     t->field = site;
     t->writable = write;
     t->member = membership;
+    t->effects = effects;
     shape_arguments(t, &index, 1);
     return id;
 }

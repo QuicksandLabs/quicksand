@@ -81,7 +81,7 @@ TypeTermId type_function(TypeSolver *s, const TypeTermId *args, unsigned count, 
 TypeTermId type_field(TypeSolver *s, Token *name, Module *scope, TypeTermId result, bool write);
 TypeTermId type_deref_shape(TypeSolver *s, TypeTermId result, bool write, Token *site);
 TypeTermId type_index_shape(TypeSolver *s, TypeTermId index, TypeTermId result, bool write, bool membership,
-                            Token *site);
+                            EffectRowId effects, Token *site);
 TypeTermId type_table_items(TypeSolver *s, TypeTermId result, Token *site);
 TypeTermId type_slice_shape(TypeSolver *s, Node *slice, const TypeTermId *bounds, TypeTermId result);
 TypeTermId type_table_shape(TypeSolver *s, TypeTermId key, TypeTermId item, bool dictionary, bool flat, Token *site);

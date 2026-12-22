@@ -728,7 +728,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         if (n->b->mode == CONTAINS) {
             unsigned right = expression_type(s, scope, n->b->a, depth + 1);
             unsigned result = type_boolean();
-            unsigned access = type_index_shape(s->solver, left, result, false, true, n->token);
+            unsigned access = type_index_shape(s->solver, left, result, false, true, scope->effects, n->token);
             type_require_subtype(s->solver, right, access, n->token);
             type_effect_add(s->solver, scope->effects, 0, true);
             return result;
@@ -801,7 +801,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         unsigned receiver = expression_type(s, scope, n->a, depth + 1);
         unsigned index = expression_type(s, scope, n->b, depth + 1);
         unsigned result = type_variable(s->solver, n->token);
-        unsigned access = type_index_shape(s->solver, index, result, false, false, n->token);
+        unsigned access = type_index_shape(s->solver, index, result, false, false, scope->effects, n->token);
         type_require_subtype(s->solver, receiver, access, n->token);
         type_effect_add(s->solver, scope->effects, 0, true);
         return result;
@@ -1431,7 +1431,7 @@ static TypeTermId symbolic_place(Inference *inference, const PrincipalScope *sco
     } else {
         unsigned index = expression_type(inference, scope, n->b, depth + 1);
         receiver = expression_type(inference, scope, n->a, depth + 1);
-        access = type_index_shape(s, index, storage, true, false, n->token);
+        access = type_index_shape(s, index, storage, true, false, scope->effects, n->token);
     }
     type_require_subtype(s, receiver, access, n->token);
     return storage;

@@ -1725,6 +1725,57 @@ print(keys(table).len(), values(table).len(), select_values(table))
                 self.source(source)
                 self.assertEqual(self.command("run", "--check-principal", name).stdout, b"2 2 [12]\n")
 
+    def test_dictionary_reads_distinguish_absence_from_projection_failure(self):
+        source = """
+lookup(dict(str,int) table, str key) { return table.get(key) }
+indexed(dict(str,int) table, str key) { return table[key] }
+key_list(dict(str,int) table) { return table.keys() }
+value_list(dict(str,int) table) { return table.values() }
+member(dict(str,int) table, str key) { return key in table }
+with_fallback(dict(str,int) table, str key) { return table.get(key) ?? value_list(table).len() }
+checked(FlatDict(str,int) table, str key) { return table.get(key) }
+deny(dict(str,int) table) heap(0) { return value_list(table) }
+find(dict(str,int) table, str key) {
+    return (indexed(table, key) ?? 0) + (lookup(table, key) ?? 0)
+}
+table = {"west": 3, "east": 7}
+print(find(table, "east"), find(table, "north"), member(table, "east"))
+print(key_list(table), value_list(table))
+match deny(table) {
+    ok(unexpected) => print(unexpected)
+    err(OutOfMemory _) => print("no memory", table)
+}
+"""
+        for name in ("lookup", "indexed", "checked"):
+            with self.subTest(name=name):
+                report = self.report(source, name).stdout
+                self.assertIn(b"outcomes none", report)
+                self.assertNotIn(b"effects alloc", report)
+        for name in ("key_list", "value_list"):
+            with self.subTest(name=name):
+                report = self.report(source, name).stdout
+                self.assertIn(b"effects alloc", report)
+                self.assertIn(b"reasons err(OutOfMemory)", report)
+        for name in ("find", "member"):
+            self.assertNotIn(b"outcomes none", self.report(source, name).stdout)
+        fallback = self.report(source, "with_fallback").stdout
+        self.assertNotIn(b"outcomes none", fallback)
+        self.assertIn(b"reasons err(OutOfMemory)", fallback)
+        expected = b"14 0 true\n[west, east] [3, 7]\nno memory {west: 3, east: 7}\n"
+        self.assertEqual(self.command("run").stdout, expected)
+        self.assertEqual(self.command("run", "--check-principal", "find").stdout, expected)
+        self.assertEqual(self.command("run", "--check-principal", "value_list").stdout, expected)
+
+    def test_dictionary_reads_require_declared_outcomes_and_compatible_keys(self):
+        for method in ('table.get("a")', 'table["a"]'):
+            source = f"int bad(dict(str,int) table) {{ return {method} }}"
+            self.assertIn(b"principal outcome bound", self.report(source, "bad", 1).stderr)
+        for method in ("keys", "values"):
+            source = f"bad(dict(str,int) table) {{ return table.{method}(1) }}"
+            self.assertIn(b"expected no arguments", self.report(source, "bad", 1).stderr)
+        source = 'bad(dict(str,int) table) { return table.get(false) }'
+        self.assertIn(b"incompatible store type", self.report(source, "bad", 1).stderr)
+
     def test_dictionary_items_require_a_dictionary_and_exactly_two_bindings(self):
         for source, diagnostic in (
             ("bad() { for k, v in {1, 2}.items() { print(k, v) } }", b"requires a dictionary"),
