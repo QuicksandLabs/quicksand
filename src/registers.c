@@ -101,7 +101,7 @@ FrameMode native_frame(Instance *i) {
     if (!borrow) return LEAF_SPILLS;
     if (i->pin_slots) return BORROWED_SPILLS;
     for (int j = i->arguments + 1; j < i->slots; ++j)
-        if (i->storage[j].offset && !i->storage[j].reg) return BORROWED_SPILLS;
+        if ((i->storage[j].offset || i->storage[j].zero_offset) && !i->storage[j].reg) return BORROWED_SPILLS;
     return BORROWED_ARGUMENTS;
 }
 
@@ -853,6 +853,56 @@ void argument_storage(Instance *fn) {
     if (!(reasons & (1u << E_MEMORY))) fn->reason_mask &= ~(1u << E_MEMORY);
 }
 
+static bool whole_storage(Instance *fn, int slot) {
+    return slot > 0 && (fn->storage[slot].literal_text || fn->storage[slot].owned_text);
+}
+
+static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
+    if (fn->arguments || fn->tail_slots || fn->tail_loop || fn->resources || fn->needs_cleanup ||
+        fn->pin_slots || fn->arrays || fn->directives || fn->receiver_result != UNKNOWN) return false;
+    for (int j = 1; j < fn->slots; ++j)
+        if (ranges[j].pinned) return false;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->pins || op->resource || op->callee || op->dispatch || op->tail || path_indices(op)) return false;
+        switch (op->op) {
+        case LABEL: case JUMP: case PROPAGATE: case CHECK_SCOPE: case IF_CPU: case IF_TAG: case IF_REASON:
+            break;
+        case FAIL:
+            if (op->a || !op->imm || op->imm >= R_COUNT || op->imm == P_CUSTOM || op->imm == E_CUSTOM) return false;
+            break;
+        case TEXT: case DROP:
+            if (!whole_storage(fn, op->dst)) return false;
+            break;
+        case INPUT:
+            if (!op->dst || !fn->storage[op->dst].owned_text) return false;
+            break;
+        case INPUT_INT:
+            break;
+        case PARSE_INT:
+            if (op->b || !whole_storage(fn, op->a)) return false;
+            break;
+        case PRINT:
+            if (!typed_scalar_print(op) && !whole_storage(fn, op->a)) return false;
+            break;
+        case LENGTH:
+            if (!whole_storage(fn, op->a)) return false;
+            break;
+        case CONSTANT: case COPY: case MATH: case CONVERT: case COMPARE: case IF_TRUE: case IF_FALSE:
+            if (!op->native || vector_op(op)) return false;
+            break;
+        case IF_COMPARE:
+            if (!op->native || tag_arm(op)) return false;
+            break;
+        case FINISH:
+            if (op->a && (!op->native || op->split_result || !scalar(instruction_type(op->imm)))) return false;
+            break;
+        default:
+            return false;
+        }
+    }
+    return true;
+}
+
 void assign_storage(Instance *fn, Program *program) {
     size_t size = (size_t)fn->slots;
     Range local[16], *ranges;
@@ -872,7 +922,9 @@ void assign_storage(Instance *fn, Program *program) {
     persistent_registers(fn, ranges, loops, leaf, blocked);
     coalesce_copies(fn, ranges);
     coalesce_tail(fn, ranges);
-    for (int j = 0; j < fn->slots; ++j) {
+    bool compact = !leaf && program->arch == ARCH_AMD64 && !program->coverage && !program->testing &&
+                   descriptor_free_frame(fn, ranges);
+    for (int j = compact ? 1 : 0; j < fn->slots; ++j) {
         if (j <= fn->arguments || ranges[j].pinned)
             fn->storage[j].offset = fn->full_slots++ * SLOT_SIZE;
         if (fn->storage[j].reg && fn->storage[j].reg != IMMEDIATE)
@@ -881,16 +933,19 @@ void assign_storage(Instance *fn, Program *program) {
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
         if (!fn->storage[j].owned_text) continue;
         fn->storage[j].offset = (unsigned)whole_slot_offset(fn->full_slots, fn->whole_slots++);
+        fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
     unsigned size_bytes = (unsigned)whole_slot_offset(fn->full_slots, fn->whole_slots);
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
         if (fn->storage[j].owned_text) continue;
         if (fn->storage[j].vector && !fn->storage[j].vector_reg) {
             fn->storage[j].offset = size_bytes;
+            fn->storage[j].zero_offset = !size_bytes;
             size_bytes += vector_bytes(ranges[j].vector);
         } else if (!ranges[j].pinned && !fn->storage[j].reg && !fn->storage[j].memory_operand &&
                    (ranges[j].group ? !fn->storage[ranges[j].group].vector : ranges[j].first != 0)) {
             fn->storage[j].offset = size_bytes;
+            fn->storage[j].zero_offset = !size_bytes;
             size_bytes += 8;
         }
     }

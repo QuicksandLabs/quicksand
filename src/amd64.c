@@ -321,8 +321,10 @@ static void row_literal(Encoder *e, Instruction *op) {
 unsigned displacement(Encoder *e, int slot) {
     if (slot < 0 || slot >= e->function->slots) fatal("invalid frame slot");
     unsigned offset = e->function->storage[slot].offset;
-    if ((!offset && slot) || offset >= e->function->frame_bytes) fatal("unavailable native frame slot");
-    if (e->scalar && offset) return scalar_offset(e, slot);
+    if ((!slot && !e->function->full_slots) ||
+        (!offset && slot && !e->function->storage[slot].zero_offset) || offset >= e->function->frame_bytes)
+        fatal("unavailable native frame slot");
+    if (e->scalar && slot) return scalar_offset(e, slot);
     return offset;
 }
 
@@ -1248,7 +1250,7 @@ static void function(Encoder *e, Instance *i) {
         frame_bytes(e, 0, 0);
         encode(e, 0x0f, 0x11);
         frame_bytes(e, 0, 16);
-    } else {
+    } else if (i->full_slots || i->whole_slots) {
         encode(e, 0x48, 0x89, 0xe7);
         if (i->arguments) {
             load_constant(e, DX, i->arguments);
@@ -1289,13 +1291,22 @@ static void function(Encoder *e, Instance *i) {
     if (leaf) state_operand(e, 0x8b, AX, 0);
     else {
         context(e);
-        encode(e, 0x48, 0x89, e->frame_base == SP ? 0xe6 : 0xde);
         e->encoding = f->optimize_size ? ENCODE_SHORT : 0;
-        load_constant(e, DX, i->full_slots);
-        if (i->whole_slots) {
-            load_constant(e, CX, i->whole_slots);
-            helper(e, e->cleanup ? rt_leave_whole : rt_leave_whole_plain);
-        } else helper(e, e->cleanup ? rt_leave : rt_leave_plain);
+        if (!i->full_slots) {
+            if (e->cleanup || i->arguments) fatal("invalid descriptor-free frame");
+            if (i->whole_slots) {
+                encode(e, 0x48, 0x89, e->frame_base == SP ? 0xe6 : 0xde);
+                load_constant(e, DX, i->whole_slots);
+                helper(e, rt_leave_owned);
+            } else helper(e, rt_leave_empty);
+        } else {
+            encode(e, 0x48, 0x89, e->frame_base == SP ? 0xe6 : 0xde);
+            load_constant(e, DX, i->full_slots);
+            if (i->whole_slots) {
+                load_constant(e, CX, i->whole_slots);
+                helper(e, e->cleanup ? rt_leave_whole : rt_leave_whole_plain);
+            } else helper(e, e->cleanup ? rt_leave : rt_leave_plain);
+        }
     }
     adjust_frame(e, leaf ? frame + header : frame, false);
     if (!leaf) {

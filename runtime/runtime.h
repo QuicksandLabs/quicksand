@@ -429,6 +429,8 @@ void rt_take_arguments(Value *frame, Value *args, size_t count, size_t slots);
 void rt_tail_enter(Value *frame, Value *args, size_t count, size_t slots, Value *exchange);
 int rt_tail_depth(State *s);
 int rt_leave_plain(State *s, Value *frame, size_t slots);
+int rt_leave_empty(State *s);
+int rt_leave_owned(State *s, unsigned char **owned, size_t whole);
 int rt_leave_whole_plain(State *s, Value *frame, size_t slots, size_t whole);
 int rt_leave_whole(State *s, Value *frame, size_t slots, size_t whole);
 int rt_tail_begin(State *s, Value *dst, Value *args, TailEntry fn, unsigned slots);

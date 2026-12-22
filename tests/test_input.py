@@ -40,9 +40,9 @@ show()
                 stack = self.command("stack", target).stdout
                 frame = re.search(rb"show: frame (\d+) bytes", stack)
                 self.assertIsNotNone(frame)
-                self.assertLessEqual(int(frame[1]), 256)
+                self.assertLessEqual(int(frame[1]), 224)
                 listing = self.command("build", "--asm", "--no-cache", target).stdout
-                for helper in (b"rt_input_whole", b"rt_parse_whole_int", b"rt_leave_whole_plain",
+                for helper in (b"rt_input_whole", b"rt_parse_whole_int", b"rt_leave_owned",
                                b"rt_drop_whole_text", b"rt_print_whole"):
                     self.assertIn(b"<" + helper + b">", listing)
                 self.assertNotIn(b"\nrt_input:", listing)
@@ -53,6 +53,44 @@ show()
                 first = (self.work / "main").read_bytes()
                 self.command("build", "--no-cache", "-j4", target)
                 self.assertEqual((self.work / "main").read_bytes(), first)
+
+    def test_descriptor_free_frame_spills_and_tail_entry(self):
+        values = ", ".join("abcdefgh")
+        source = "collect() {\n" + "".join(f"    {c} = read_int(stdin)\n" for c in "abcdefgh")
+        source += f"    print({values}, a+b+c+d+e+f+g+h)\n}}\ncollect()"
+        for profile in ("v1", "v3"):
+            with self.subTest(profile=profile):
+                self.source(source)
+                data = b"1\n2\n3\n4\n5\n6\n7\n8\n"
+                self.assertEqual(self.command("run", f"--target={profile}", stdin=data).stdout,
+                                 b"1 2 3 4 5 6 7 8 36\n")
+        self.source("""
+show() { print(read_line(stdin)) }
+relay() { become show() }
+relay()
+""")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_leave_owned>", listing)
+        self.assertEqual(self.command("run", stdin=b"tail\n").stdout, b"tail\n")
+        self.source("""
+take() { return read_int(stdin) }
+relay() { become take() }
+print(relay())
+""")
+        self.assertEqual(self.command("run", stdin=b"42\n").stdout, b"42\n")
+        self.assertEqual(self.command("run", stdin=b"bad\n", status=1).stderr,
+                         b"err at line 2: InvalidInteger\n")
+
+    def test_descriptor_free_scalar_limit_and_failure(self):
+        self.source("""
+show() stack(1024) { int64 x = read_int(stdin); print(x + 1) }
+show()
+""")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_leave_empty>", listing)
+        self.assertEqual(self.command("run", stdin=b"42\n").stdout, b"43\n")
+        failed = self.command("run", stdin=b"bad\n", status=1)
+        self.assertEqual(failed.stderr, b"err at line 2: InvalidInteger\n")
 
     def test_whole_line_cleanup_limits_and_view_fallback(self):
         self.source("""

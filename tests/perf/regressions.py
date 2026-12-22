@@ -60,6 +60,24 @@ consume() {{
 }}
 consume()
 """, f"{12345 * loops}\n".encode(), b"12345\n" * loops),
+        "typed-frame-input": Case(f"""
+collect() stack(4096) {{
+    int64 total = 0
+    for i in 1..{loops} {{
+        a = read_int(stdin)
+        b = read_int(stdin)
+        c = read_int(stdin)
+        d = read_int(stdin)
+        e = read_int(stdin)
+        f = read_int(stdin)
+        g = read_int(stdin)
+        h = read_int(stdin)
+        total += a+b+c+d+e+f+g+h
+    }}
+    print(total)
+}}
+collect()
+""", f"{36 * loops}\n".encode(), b"1\n2\n3\n4\n5\n6\n7\n8\n" * loops),
         "filtered-sum": Case(f"""
 scan() heap(0, static) {{
     wrap int total = sum((wrap int)n * 3 for n in 1..{size} if n % 2 == 0)

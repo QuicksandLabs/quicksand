@@ -682,6 +682,21 @@ static void whole_input(State *s) {
     assert(reserve_whole_text(s, &slots.whole[0], 17, 17));
     assert(reserve_whole_text(s, &slots.whole[1], 65, 65));
     assert(rt_leave_whole_plain(s, slots.generic, 2, 2) == OK && !s->heap && !s->stack);
+    Frame parent, child;
+    unsigned char *owned[2] = {0};
+    size_t limit = *heap_limit(s);
+    assert(whole_slot_offset(0, 0) == 0 && frame_zero_words(0, 0) == 0);
+    assert(whole_slot_offset(0, 2) == sizeof(owned) && frame_zero_words(0, 2) == 2);
+    assert(rt_reserve_default(s, sizeof(parent), &parent) == OK);
+    Limits restricted = {.heap = 128, .stack = MAX_STACK, .depth = UINT32_MAX};
+    assert(rt_reserve(s, sizeof(child) + sizeof(owned), &child, &restricted) == OK);
+    assert(reserve_whole_text(s, &owned[0], 17, 17));
+    assert(reserve_whole_text(s, &owned[1], 33, 33));
+    assert(failure(s, E_BAD_VALUE) == ERROR);
+    assert(rt_leave_owned(s, owned, 2) == ERROR && !s->heap && s->frame == &parent);
+    assert(s->problem == E_BAD_VALUE && s->stack == sizeof(parent) && *heap_limit(s) == limit);
+    rt_catch(s, NULL);
+    assert(rt_leave_empty(s) == OK && !s->stack && !s->frame);
 }
 
 static void size_classes(State *s) {

@@ -277,12 +277,25 @@ void rt_unwind(State *s, Value *checkpoint) {
     cleanup(s, checkpoint->bits);
 }
 
-int rt_leave_plain(State *s, Value *frame, size_t slots) {
-    for (size_t i = 0; i < slots; ++i) release(frame[i]);
+static inline __attribute__((always_inline)) int leave_frame(State *s) {
     *heap_limit(s) = s->frame->previous_heap;
     s->stack = s->frame->entry_stack;
     s->frame = s->frame->parent;
     return (int)s->tag;
+}
+
+int rt_leave_plain(State *s, Value *frame, size_t slots) {
+    for (size_t i = 0; i < slots; ++i) release(frame[i]);
+    return leave_frame(s);
+}
+
+int rt_leave_empty(State *s) {
+    return leave_frame(s);
+}
+
+int rt_leave_owned(State *s, unsigned char **owned, size_t whole) {
+    for (size_t i = 0; i < whole; ++i) release_whole_text(owned[i]);
+    return leave_frame(s);
 }
 
 int rt_leave(State *s, Value *frame, size_t slots) {

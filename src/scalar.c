@@ -531,7 +531,7 @@ void scalar_function(Encoder *e, Instance *i) {
         }
     }
     for (int j = 1; j < i->slots; ++j) {
-        if (!i->storage[j].offset || i->storage[j].reg || slots[j].xmm ||
+        if ((!i->storage[j].offset && !i->storage[j].zero_offset) || i->storage[j].reg || slots[j].xmm ||
             slots[j].staged || slots[j].forward || slots[j].literal) continue;
         slots[j].index = ++words;
     }

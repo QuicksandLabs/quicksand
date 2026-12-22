@@ -103,4 +103,17 @@ theorem wholeFrameNoLarger (generic count : Nat) :
   unfold wholeSlotOffset
   omega
 
+theorem descriptorFreeWholeStartsAtZero (count : Nat) :
+    wholeSlotOffset 0 count = count * 8 := by
+  simp [wholeSlotOffset]
+
+theorem omitDummySlot (count : Nat) :
+    wholeSlotOffset 1 count = wholeSlotOffset 0 count + 32 := by
+  unfold wholeSlotOffset
+  omega
+
+theorem descriptorFreeSpillsDisjoint (owned left right : Nat) (order : left < right) :
+    wholeSlotOffset 0 owned + left * 8 + 8 ≤ wholeSlotOffset 0 owned + right * 8 := by
+  omega
+
 end Quicksand
