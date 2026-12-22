@@ -584,34 +584,47 @@ static bool borrowed_list_view(Instance *i, Instruction *op) {
            op->b > i->arguments && op->b < i->slots - 2 && !op->c;
 }
 
+static bool packed_argument_range(Instance *i, TextOrigin *groups, int first, int count) {
+    if (groups) return text_argument_range(groups, i->slots, first, count);
+    if (!first || !count) return false;
+    if (first < 0 || first >= i->slots || count < 0 || count > i->slots - first) return true;
+    return first <= i->arguments && packet_mask_has_range(i->typed_list_arguments, (unsigned)first, (unsigned)count);
+}
+
 static bool read_packed_arguments(Instance *i, ArgumentGraph *graph) {
     if (!i->typed_list_arguments) return true;
     if (i->resources || i->needs_cleanup || i->pointers || i->tail_loop || i->tail_slots) return false;
-    TextOrigin *groups = allocate((size_t)i->slots * sizeof(*groups));
-    for (int j = 0; j < i->slots; ++j) groups[j].parent = j;
+    bool aliases = false;
     for (Instruction *op = i->first; op; op = op->next) {
         if (op->resource || op->tail || op->op == ENTER_SCOPE || op->op == EXIT_SCOPE ||
             op->op == ACQUIRE || op->op == GROUP_ENTER || op->op == SCHED_OPEN || op->op == UNWIND_DUTIES) return false;
-        if (borrowed_list_copy(i, op) || borrowed_list_view(i, op))
-            text_origin_link(groups, op->dst, op->a);
+        aliases |= borrowed_list_copy(i, op) || borrowed_list_view(i, op);
     }
-    for (int j = 1; j <= i->arguments; ++j)
-        if (candidate_list_slot(i, j)) {
-            text_origin_mark(groups, j);
-            groups[j].defined = true;
-        }
-    for (int j = 1; j <= i->arguments; ++j)
-        if (text_argument_member(groups, j) && !candidate_list_slot(i, j)) return false;
+    TextOrigin *groups = NULL;
+    if (aliases) {
+        groups = allocate((size_t)i->slots * sizeof(*groups));
+        for (int j = 0; j < i->slots; ++j) groups[j].parent = j;
+        for (Instruction *op = i->first; op; op = op->next)
+            if (borrowed_list_copy(i, op) || borrowed_list_view(i, op))
+                text_origin_link(groups, op->dst, op->a);
+        for (int j = 1; j <= i->arguments; ++j)
+            if (candidate_list_slot(i, j)) {
+                text_origin_mark(groups, j);
+                groups[j].defined = true;
+            }
+        for (int j = 1; j <= i->arguments; ++j)
+            if (text_argument_member(groups, j) && !candidate_list_slot(i, j)) return false;
+    }
     for (Instruction *op = i->first; op; op = op->next) {
         if (op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE || op->op == DROP) continue;
-        bool a = text_argument_range(groups, i->slots, op->a, argument_inputs(op));
+        bool a = packed_argument_range(i, groups, op->a, argument_inputs(op));
         int other = op->op == DB_WRITE ? (int)op->imm :
                     op->op == VIEW || op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
         int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
-        bool b = text_argument_range(groups, i->slots, op->b, other);
-        if (text_argument_range(groups, i->slots, op->c, third)) return false;
-        if (text_argument_range(groups, i->slots, op->dst, argument_outputs(op))) {
-            if ((!borrowed_list_copy(i, op) && !borrowed_list_view(i, op)) || !a || b) return false;
+        bool b = packed_argument_range(i, groups, op->b, other);
+        if (packed_argument_range(i, groups, op->c, third)) return false;
+        if (packed_argument_range(i, groups, op->dst, argument_outputs(op))) {
+            if (!groups || (!borrowed_list_copy(i, op) && !borrowed_list_view(i, op)) || !a || b) return false;
             groups[op->dst].defined = true;
             continue;
         }
@@ -620,15 +633,16 @@ static bool read_packed_arguments(Instance *i, ArgumentGraph *graph) {
             int count = argument_inputs(op);
             if (op->a <= 0 || op->a >= i->slots || count > i->slots - op->a) return false;
             for (int j = 0; j < count; ++j)
-                if (text_argument_member(groups, op->a + j) && !candidate_list_slot(op->callee, j + 1)) return false;
+                if (packed_argument_range(i, groups, op->a + j, 1) && !candidate_list_slot(op->callee, j + 1)) return false;
             layout_dependency(graph, argument_node(op->callee), layout_node(i));
             continue;
         }
         if ((a && b) || (a && argument_inputs(op) != 1) || (b && other != 1) ||
             !list_read_operation(op, a ? op->a : op->b)) return false;
     }
-    for (int j = i->arguments + 1; j < i->slots; ++j)
-        if (text_argument_member(groups, j) && !groups[j].defined) return false;
+    if (groups)
+        for (int j = i->arguments + 1; j < i->slots; ++j)
+            if (text_argument_member(groups, j) && !groups[j].defined) return false;
     return true;
 }
 
@@ -844,17 +858,19 @@ static int32_t *packet_list_shapes(Instance *i) {
         shapes[root].width = (uint8_t)width;
         update_packet_shape(&shapes[root], (int32_t)width);
     }
-    int *queue = allocate(2 * slots * sizeof(*queue));
-    size_t begin = 0, end = 0;
-    for (int j = 1; j < i->slots; ++j)
-        if (shapes[j].stride) queue[end++] = j;
-    while (begin < end) {
-        int source = queue[begin++];
-        int32_t known = shapes[source].stride;
-        for (int n = shapes[source].head; n; n = edges[n].next) {
-            PacketView e = edges[n];
-            int32_t stride = packet_stride_compose(known, e.step, MAX_HEAP);
-            if (update_packet_shape(&shapes[e.destination], stride)) queue[end++] = e.destination;
+    if (views) {
+        int *queue = allocate(2 * slots * sizeof(*queue));
+        size_t begin = 0, end = 0;
+        for (int j = 1; j < i->slots; ++j)
+            if (shapes[j].stride) queue[end++] = j;
+        while (begin < end) {
+            int source = queue[begin++];
+            int32_t known = shapes[source].stride;
+            for (int n = shapes[source].head; n; n = edges[n].next) {
+                PacketView e = edges[n];
+                int32_t stride = packet_stride_compose(known, e.step, MAX_HEAP);
+                if (update_packet_shape(&shapes[e.destination], stride)) queue[end++] = e.destination;
+            }
         }
     }
     for (int j = 1; j < i->slots; ++j) result[j] = shapes[text_origin_root(groups, j)].stride;
@@ -917,7 +933,16 @@ static void select_list_strides(Program *p) {
             }
             if (!--incoming[callee->ordinal]) queue[end++] = callee;
         }
-        if (!shapes && i->typed_list_arguments) packet_list_shapes(i);
+        if (!shapes && i->typed_list_arguments) {
+            bool normalize = __builtin_popcountll(i->typed_list_arguments) > 1;
+            if (!normalize)
+                for (Instruction *op = i->first; op; op = op->next)
+                    if (borrowed_list_view(i, op)) {
+                        normalize = true;
+                        break;
+                    }
+            if (normalize) packet_list_shapes(i);
+        }
     }
     for (Instance *i = p->instances; i; i = i->next) {
         if (incoming[i->ordinal] && i->typed_list_strides)

@@ -22,6 +22,14 @@ int main(void) {
     assert(typed_argument_packet_word(high, 63) == 63);
     assert(typed_argument_packet_word(high, 64) == 65);
     assert(typed_argument_packet_offset(high, 64) == 520);
+    unsigned start = (unsigned)(nondet_uint64_t() & 127);
+    unsigned amount = (unsigned)(nondet_uint64_t() & 127);
+    bool intersects = false;
+    for (unsigned j = 1; j <= PACKET_SLOTS; ++j)
+        if (start && j >= start && j - start < amount && (mask & (UINT64_C(1) << (j - 1)))) intersects = true;
+    assert(packet_mask_has_range(mask, start, amount) == intersects);
+    assert(packet_mask_has_range(high, 64, 1));
+    assert(!packet_mask_has_range(high, 1, 63));
     int first = (int)(nondet_uint64_t() & 65535);
     int count = (int)(nondet_uint64_t() & 65535);
     int owner = (int)(nondet_uint64_t() & 65535);

@@ -20,6 +20,14 @@ static inline uint64_t packet_span_word(uint32_t length, int32_t stride) {
     return (uint64_t)length | ((uint64_t)(uint32_t)stride << 32);
 }
 
+static inline bool packet_mask_has_range(uint64_t mask, unsigned first, unsigned count) {
+    if (!first || first > 64 || !count) return false;
+    unsigned available = 65u - first;
+    uint64_t shifted = mask >> (first - 1);
+    if (count >= available) return shifted != 0;
+    return (shifted & ((UINT64_C(1) << count) - 1)) != 0;
+}
+
 static inline bool packet_writes_slot(int first, int count, int slot) {
     return first > 0 && count > 0 && slot >= first && slot - first < count;
 }
