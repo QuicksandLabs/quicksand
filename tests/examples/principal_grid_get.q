@@ -1,4 +1,5 @@
 // TARGETS: x86-64
+// CHECK: getitem:
 struct Grid {
     list(int) cells
     int width
