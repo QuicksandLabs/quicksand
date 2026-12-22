@@ -306,4 +306,23 @@ theorem assignedOutputRecoverableFailure (before target : Nat → Prop) (output 
     assignedOutputOutcome before target false false output ↔ before output := by
   simp [assignedOutputOutcome]
 
+def taskSpawnReasons (argument _worker : Nat → Prop) (reason : Nat) : Prop := argument reason
+
+def taskAwaitReasons (before worker handled : Nat → Prop) (reason : Nat) : Prop :=
+  before reason ∨ (worker reason ∧ ¬ handled reason)
+
+theorem taskSpawnDoesNotPublishWorkerOutcome (argument worker : Nat → Prop) (reason : Nat) :
+    taskSpawnReasons argument worker reason ↔ argument reason := by
+  simp [taskSpawnReasons]
+
+theorem taskAwaitPreservesArgumentOutcome (argument worker handled : Nat → Prop) (reason : Nat) :
+    argument reason → taskAwaitReasons (taskSpawnReasons argument worker) worker handled reason := by
+  intro present
+  exact Or.inl present
+
+theorem taskAwaitPublishesOnlyUnhandledWorkerOutcome (argument worker handled : Nat → Prop) (reason : Nat)
+    (absent : ¬ argument reason) :
+    taskAwaitReasons (taskSpawnReasons argument worker) worker handled reason ↔ worker reason ∧ ¬ handled reason := by
+  simp [taskAwaitReasons, taskSpawnReasons, absent]
+
 end Quicksand.PrincipalConstraints

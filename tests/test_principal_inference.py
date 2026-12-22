@@ -2696,6 +2696,84 @@ match score(1) { ok(x) => print(x), err(e) => print(e) }
         self.assertNotIn(b"none", out)
         self.assertEqual(self.command("run", "--check-principal", "score").stdout, b"99 7\noriginal\n")
 
+    def test_principal_implicit_local_declarations_have_mutable_storage(self):
+        self.source("""
+relay(value) {
+    saved=value
+    saved=value
+    return saved
+}
+twice(int n) { base=n; base+=n; return base }
+unpack(value, flag) {
+    a,b=(value,flag)
+    a,c=(a,b)
+    return a,c
+}
+print(relay(3),relay(true),twice(4),unpack(5,true),unpack(6,false))
+""")
+        for name in ("relay","twice","unpack"):
+            self.assertEqual(self.command("run","--check-principal",name).stdout,b"3 true 8 (5, true) (6, false)\n")
+        for body in ("let known=n; hidden=n; return hidden",
+                     "if n>0 { hidden=n }; return hidden"):
+            self.report(f"bad(int n) {{ {body} }}","bad",1)
+        self.assertIn(b"assignment to this binding",self.report(
+            "bad(int n) { LIMIT=n; LIMIT=1; return LIMIT }","bad",1).stderr)
+        self.assertIn(b"overlapping tuple assignment",self.report(
+            "bad() { a,a=1,2; return a }","bad",1).stderr)
+
+    def test_principal_task_results_and_worker_outcomes(self):
+        self.source("""
+identity(x) { return x }
+int? maybe(bool flag) { return 7 if flag else none }
+task_pair(int n) {
+    a=spawn identity(n)
+    b=spawn identity(true)
+    return await a, await b
+}
+recover(bool flag) {
+    a=spawn maybe(flag)
+    return await a ?? 0
+}
+apply (sched=Scheduler()) {
+    print(task_pair(5),recover(true),recover(false))
+}
+""")
+        expected=b"(5, true) 7 0\n"
+        self.assertEqual(self.command("run").stdout,expected)
+        for name in ("task_pair","recover"):
+            self.assertEqual(self.command("run","--check-principal",name).stdout,expected)
+        self.assertNotIn(b"reasons none",self.command("lower","--principal","recover").stdout)
+        self.assertIn(b"await expects a task",self.report("bad() { return await 42 }","bad",1).stderr)
+
+    def test_principal_task_worker_and_argument_failure_rows(self):
+        self.source("""
+int err(str) worker(bool flag) { if flag { err("worker") }; return 8 }
+bool err(str) argument(bool flag) { if flag { err("argument") }; return false }
+launch(bool flag) {
+    a=spawn worker(argument(flag))
+    return match await a { ok(v)=>v, err(_)=>0 }
+}
+recovered(bool flag) {
+    a=spawn worker(flag)
+    return match await a { ok(v)=>v, err(_)=>0 }
+}
+closure(int n) {
+    let f=(int x) { return x+n }
+    let a=spawn f(2)
+    return await a
+}
+apply (sched=Scheduler()) {
+    print(launch(false),recovered(true),recovered(false),closure(3))
+    match launch(true) { err(e)=>print(e) }
+}
+""")
+        expected=b"8 0 8 5\nargument\n"
+        self.assertEqual(self.command("run").stdout,expected)
+        for name in ("launch","recovered","closure"):
+            self.assertEqual(self.command("run","--check-principal",name).stdout,expected)
+        self.assertIn(b"reasons err(str)",self.command("lower","--principal","launch").stdout)
+        self.assertNotIn(b"reasons err(str)",self.command("lower","--principal","recovered").stdout)
+
     def test_nested_outcome_handlers_separate_successful_returns_and_handled_failures(self):
         source = """
 bool? find(bool present) { return true if present else none }

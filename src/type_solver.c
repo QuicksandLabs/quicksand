@@ -1,5 +1,6 @@
 #include "type_solver.h"
 #include "type_relation_bits.h"
+#include "principal_effects.h"
 #include "check.h"
 #include "effects.h"
 #include "links.h"
@@ -372,8 +373,7 @@ static void solve_effect_rows(TypeSolver *s) {
         const EffectRow *from = &s->rows[id];
         for (const EffectFlow *flow = from->uses; flow; flow = flow->next) {
             EffectRow *into = &s->rows[flow->into];
-            unsigned reasons = from->reasons & ~flow->handled;
-            if (from->reasons & flow->replaced) reasons |= flow->replacement;
+            unsigned reasons = principal_forward_reasons(from->reasons, flow->handled, flow->replaced, flow->replacement);
             unsigned mask = from->mask;
             if (!(mask & ~into->mask) && !(reasons & ~into->reasons) && (!from->open || into->open)) continue;
             into->mask |= mask;
@@ -1377,6 +1377,13 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
             solve_rest_spread(s, bound.lower, &b->term, bound.site);
             continue;
         }
+        if (b->term.kind == TASK_SHAPE) {
+            if (a->term.kind != TASK_SHAPE)
+                error(bound.site, "await expects a task in principal inference");
+            type_require_subtype(s, a->term.result, b->term.result, bound.site);
+            type_effect_include(s, a->term.effects, b->term.effects, bound.site);
+            continue;
+        }
         if (b->term.kind == ITERABLE_SHAPE) {
             TypeTermId item = b->term.result;
             if (a->term.kind == LIST_SHAPE || a->term.kind == GENERATOR_SHAPE) {
@@ -1765,6 +1772,14 @@ TypeTermId type_positional_spread_shape(TypeSolver *s, const TypeTermId *fields,
 TypeTermId type_iterable_shape(TypeSolver *s, TypeTermId element, EffectRowId effects, bool generator, Token *site) {
     TypeTermId id = shape(s, generator ? GENERATOR_SHAPE : ITERABLE_SHAPE, site);
     s->nodes[id].term.result = element;
+    s->nodes[id].term.effects = effects;
+    s->nodes[id].term.field = site;
+    return id;
+}
+
+TypeTermId type_task_shape(TypeSolver *s, TypeTermId result, EffectRowId effects, Token *site) {
+    TypeTermId id = shape(s, TASK_SHAPE, site);
+    s->nodes[id].term.result = result;
     s->nodes[id].term.effects = effects;
     s->nodes[id].term.field = site;
     return id;

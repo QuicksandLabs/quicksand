@@ -1408,7 +1408,26 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         type_require_subtype(s->solver, receiver, field, n->name);
         return result;
     }
-    case METHOD: case CALL: {
+    case AWAIT: {
+        if (scope->contract || scope->in_default || !scope->early_return)
+            error(n->token, "a task needs an executable body");
+        TypeTermId task = expression_type(s, scope, n->a, depth + 1);
+        TypeTermId result = type_variable(s->solver, n->token);
+        TypeTermId expected = type_task_shape(s->solver, result, scope->effects, n->token);
+        type_require_subtype(s->solver, task, expected, n->token);
+        type_effect_add(s->solver, scope->effects, 0, true);
+        return result;
+    }
+    case SPAWN: case METHOD: case CALL: {
+        Node *spawn = n->kind == SPAWN ? n : NULL;
+        if (spawn) {
+            if (scope->contract || scope->in_default || !scope->early_return)
+                error(n->token, "a task needs an executable body");
+            n = spawn->a;
+            if (!plain_call(scope->function, scope->locals, n) &&
+                !(n->kind == CALL && n->a->kind == IDENT && local_binding(scope->locals, n->a->token)))
+                error(spawn->token, "spawn requires a named function call or a lambda binding");
+        }
         if (n->kind == METHOD && n->a->kind == IDENT) {
             bool indirect;
             Type type = principal_atomic(scope, n->a->token, &indirect);
@@ -1480,6 +1499,8 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                                        named_type(s, scope, named, n->token, depth);
             closure->called = true;
         }
+        if (spawn && (!named || named->receiver || operator_function(named) || named->test))
+            error(spawn->token, "spawn requires a named function call or a lambda binding");
         const TypeTerm *callee_signature = type_term(s->solver, callee);
         unsigned result = n->kind == METHOD && !named ? 0 :
             callee_signature->kind == FUNCTION_SHAPE && known_callable(s, callee_signature->result) ?
@@ -1537,6 +1558,11 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         TypeTermId callable = named && !deferred ? type_function(s->solver, args, count, result, effects, n->token) :
             type_function_application(s->solver, args, metadata, count, result, effects, n->token);
         type_require_subtype(s->solver, callee, callable, n->token);
+        if (spawn) {
+            type_handle_reasons(s->solver, effects, scope->effects, PANIC_MASK | ERROR_MASK | ABSENT_MASK, spawn->token);
+            type_effect_add(s->solver, scope->effects, 0, true);
+            return type_task_shape(s->solver, result, effects, spawn->token);
+        }
         type_effect_include(s->solver, effects, scope->effects, n->token);
         return result;
     }
@@ -1671,8 +1697,8 @@ static void print_shape(const Inference *s, unsigned id) {
         printf("bind %s: ", t->field->text);
         print_shape(s, t->result);
         break;
-    case GENERATOR_SHAPE: case ITERABLE_SHAPE:
-        printf("%s(", t->kind == GENERATOR_SHAPE ? "generator" : "iterable");
+    case TASK_SHAPE: case GENERATOR_SHAPE: case ITERABLE_SHAPE:
+        printf("%s(", t->kind == TASK_SHAPE ? "task" : t->kind == GENERATOR_SHAPE ? "generator" : "iterable");
         print_shape(s, t->result);
         printf(")");
         break;
@@ -1874,13 +1900,22 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
                 Token *name = place->token;
                 if (place->kind == IDENT && is(name, "_")) continue;
                 const FlowBinding *prior = place->kind == IDENT ? local_binding(bindings, name) : NULL;
-                if (!prior || !prior->writable) {
+                if (place->kind != IDENT || (prior && !prior->writable) ||
+                    (!prior && (function->explicit_locals || scope_parameter(function, name) >= 0 || global_atomic(function->module, name)))) {
                     driver->reject(name, "this tuple assignment target in principal inference");
                     return (ResultFlow){0};
                 }
                 unsigned item = fields[position];
-                if (item == flow_unknown || !driver->store(driver_state, item, prior, name)) return (ResultFlow){0};
-                assigned |= output_bit(prior);
+                if (item == flow_unknown) return (ResultFlow){0};
+                if (prior) {
+                    if (!driver->store(driver_state, item, prior, name)) return (ResultFlow){0};
+                    assigned |= output_bit(prior);
+                } else {
+                    FlowBinding *entry = count < INLINE_LOCALS ? &locals[count++] : allocate(sizeof(*entry));
+                    *entry = (FlowBinding){.name = name, .type = driver->freeze(driver_state, item, name),
+                                           .previous = bindings, .writable = !constant_name(name)};
+                    bindings = entry;
+                }
             }
             flow.assigned = assigned;
         } else if (n->kind == ASSIGN && n->bound && n->type && !n->name && !n->row_layout &&
@@ -1900,8 +1935,8 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
         } else if (plain_binding(n)) {
             Token *name = n->a->token;
             const FlowBinding *prior = local_binding(bindings, name);
-            if (n->mode == 0) {
-                if (!prior || !prior->writable) {
+            if (n->mode == 0 && prior) {
+                if (!prior->writable) {
                     driver->reject(name, "assignment to this binding in principal inference");
                     return (ResultFlow){0};
                 }
@@ -1916,7 +1951,8 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
                 flow.assigned |= output_bit(prior);
                 continue;
             }
-            if (scope_parameter(function, name) >= 0 || prior) {
+            if (scope_parameter(function, name) >= 0 || prior || global_atomic(function->module, name) ||
+                (!n->mode && function->explicit_locals)) {
                 driver->reject(name, "this local binding in principal inference");
                 return (ResultFlow){0};
             }
@@ -1929,7 +1965,7 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
                 type = driver->freeze(driver_state, type, name);
             }
             FlowBinding *entry = count < INLINE_LOCALS ? &locals[count++] : allocate(sizeof(*entry));
-            *entry = (FlowBinding){.name = name, .type = type, .previous = bindings, .writable = n->mode == 2,
+            *entry = (FlowBinding){.name = name, .type = type, .previous = bindings, .writable = (n->mode == 0 || n->mode == 2) && !constant_name(name),
                                    .constant = n->mode != 2 && (!n->type || n->type == I32) ? n->b : NULL};
             bindings = entry;
         } else if (((n->kind == ASSIGN && !n->mode && !n->type && !n->name && !n->bound) || n->kind == UPDATE) &&
@@ -2092,6 +2128,11 @@ static bool symbolic_tuple_binding(void *state, unsigned tuple, Node *target, Ty
     unsigned count = 0;
     for (Node *part = target->a; part; part = part->next) {
         if (count == MAX_ARGS) error(part->token, "too many tuple bindings");
+        if (part->name) error(part->token, "expected a name or '_' in tuple pattern");
+        if (part->a->kind == IDENT && !is(part->a->token, "_"))
+            for (Node *prior = target->a; prior != part; prior = prior->next)
+                if (prior->a->kind == IDENT && is(part->a->token, prior->a->token->text))
+                    error(part->token, "overlapping tuple assignment");
         fields[count++] = type_variable(solver, part->token);
     }
     TypeTermId shape = type_tuple_shape(solver, fields, count, target->token);
