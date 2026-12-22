@@ -881,6 +881,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     if (op->op == COPY && text_home == TEXT_HOME_SPAN) {
         unsigned base = displacement(e, op->dst);
+        if (e->function->storage[op->a].text_home == TEXT_HOME_SPAN && displacement(e, op->a) == base) return;
         text_span_words(e, op->a, AX, DX);
         frame_access(e, 0x89, AX, base);
         frame_access(e, 0x89, DX, base + 8);
@@ -1238,6 +1239,45 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             }
         }
         store_scalar(e, op->dst, AX);
+        return;
+    }
+    if (op->op == VIEW && e->function->storage[op->dst].text_home == TEXT_HOME_SPAN) {
+        Storage source = e->function->storage[op->a];
+        if (source.text_home == TEXT_HOME_VALUE || source.text_home == TEXT_HOME_OWNED || e->coverage)
+            fatal("invalid borrowed text subview");
+        if ((op->imm & (OMIT_START | OMIT_END)) == (OMIT_START | OMIT_END)) {
+            unsigned dst = displacement(e, op->dst);
+            text_span_words(e, op->a, AX, DX);
+            frame_access(e, 0x89, AX, dst);
+            frame_access(e, 0x89, DX, dst + 8);
+            return;
+        }
+        unsigned reserve = op->scratch ? 0 : 32;
+        if (reserve > e->function->call_stack_bytes || e->temporary_stack) fatal("invalid borrowed text slice bounds");
+        adjust_frame(e, reserve, true);
+        e->temporary_stack = reserve;
+        if (reserve)
+            for (int j = 0; j < 3; ++j) {
+                load_scalar(e, AX, op->b + j);
+                encode(e, 0x48, 0x89);
+                address_bytes(e, SP, AX, (unsigned)j * 8);
+            }
+        else {
+            unsigned first = displacement(e, op->b);
+            if (displacement(e, op->b + 1) != first + 8 || displacement(e, op->b + 2) != first + 16)
+                fatal("noncontiguous borrowed text bounds");
+        }
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        text_span_words(e, op->a, DX, CX);
+        if (reserve) encode(e, 0x49, 0x89, 0xe0);
+        else address(e, 8, op->b);
+        load_constant(e, 9, (unsigned)op->imm);
+        invoke_helper(e, op, rt_view_text_span);
+        adjust_frame(e, reserve, false);
+        e->temporary_stack = 0;
+        check(e, op->target);
         return;
     }
     if (op->op == VIEW && e->function->storage[op->dst].borrowed_list) {
@@ -1878,7 +1918,8 @@ static bool last_copy(Encoder *e, Instruction *op) {
            op->a && op->a == drop->dst && op->a != op->dst && owned_type(op->imm) &&
            (!e->function->storage[op->dst].borrowed_list || e->function->storage[op->a].borrowed_list) &&
            (e->function->storage[op->dst].text_home != TEXT_HOME_SPAN ||
-            e->function->storage[op->a].text_home != TEXT_HOME_OWNED) &&
+            (e->function->storage[op->a].text_home != TEXT_HOME_OWNED &&
+             e->function->storage[op->a].text_home != TEXT_HOME_VALUE)) &&
            e->frame_mode == FULL_FRAME && !e->reporting && op->profile == drop->profile &&
            !op->target && !drop->target && !op->reasons && !drop->reasons &&
            !op->inactive && !drop->inactive && !op->pins && !drop->pins;

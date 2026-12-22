@@ -100,6 +100,41 @@ int main(void) {
                                cwd=self.work, check=True, timeout=15)
                 subprocess.run([self.work / "guards"], check=True, timeout=5)
 
+    def test_native_borrowed_text_span_entry(self):
+        if not shutil.which("cc"):
+            self.skipTest("a C compiler is unavailable")
+        self.source("""
+noinline count_text(str text) { return text.len() }
+run(int n) {
+    text = "abcde"
+    print(count_text(text),count_text(text[1:n]))
+}
+run(4)
+""")
+        self.assertIn(b"noinline count_text, typed argument frame ABI, 16-byte borrowed text span",
+                      self.command("lower").stdout)
+        self.native_entries({"count_text": int(self.leaf("count_text").split()[0], 16)})
+        (self.work / "span.c").write_text("""
+#include "runtime.h"
+#include <assert.h>
+extern int count_text(State *, Value *, Value *);
+int main(void) {
+    unsigned char data[] = {'a','b',0,'c','d'};
+    for (unsigned j = 0; j <= sizeof(data); ++j) {
+        State state = {.stack_limit = MAX_STACK};
+        Value out = {0};
+        uint64_t words[] = {(uintptr_t)(j ? data : 0), j};
+        assert(count_text(&state,&out,(Value *)(void *)words) == OK);
+        assert(out.bits == j && !state.problem && !state.heap && !state.stack);
+    }
+    return 0;
+}
+""")
+        subprocess.run(["cc", "-std=c17", "-O2", "-Wall", "-Wextra", "-Werror",
+                        "-I", ROOT / "src", "-I", ROOT / "runtime", "code.S", "span.c", "-o", "span"],
+                       cwd=self.work, check=True, timeout=15)
+        subprocess.run([self.work / "span"], check=True, timeout=5)
+
     def test_native_borrowed_span_static_and_dynamic_stride_words(self):
         if not shutil.which("cc"):
             self.skipTest("a C compiler is unavailable")

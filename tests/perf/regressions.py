@@ -415,6 +415,17 @@ scan() heap(0, static) {{
 }}
 scan()
 """, f"{collection} -1\n".encode()),
+        "borrowed-text-subview-frames": Case(f"""
+noinline parse_number(tainted str text) {{ return int.parse(text) }}
+noinline relay(tainted str text) {{ return parse_number(text[1:3]) }}
+consume() {{
+    text = read_line(stdin)
+    wrap int total = 0
+    for i in 1..{size} {{ total += (wrap int)relay(text) }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(42 * size) & 0x7fffffff}\n".encode(), b"x42y\n"),
         "borrowed-text-parse-frames": Case(f"""
 noinline parse_number(tainted str text) {{ return int.parse(text) }}
 consume() {{
@@ -427,28 +438,30 @@ consume() {{
 consume()
 """, f"{(42 * size) & 0x7fffffff}\n".encode(), b"x42y\n"),
         "borrowed-text-predicate-frames": Case(f"""
-noinline measure(tainted str text, str query) {{ return text.count(query) + text.len() }}
-noinline relay(tainted str text, str query) {{ return measure(text,query) }}
+noinline measure(str text, str query) {{ return text.count(query) + text.len() }}
+noinline relay(str text, str query) {{ return measure(text,query) }}
 consume() {{
-    text = read_line(stdin)
-    window = text[1:7]
+    n = read_int(stdin)
+    text = "z" + str(n) + "abababz"
+    window = text[3:9]
     wrap int total = 0
     for i in 1..{size} {{ total += (wrap int)relay(window,"ab") }}
     print(total & 2147483647)
 }}
 consume()
-""", f"{(9 * size) & 0x7fffffff}\n".encode(), b"zabababz\n"),
+""", f"{(9 * size) & 0x7fffffff}\n".encode(), b"12\n"),
         "borrowed-text-join-frames": Case(f"""
-noinline decorate(tainted str text) {{ return "[" + text + "]" }}
+noinline decorate(str text) {{ return "[" + text + "]" }}
 consume() {{
-    text = read_line(stdin)
+    n = read_int(stdin)
+    text = "x" + str(n) + "y"
     window = text[1:3]
     wrap int total = 0
     for i in 1..{loops} {{ total += (wrap int)decorate(window).len() }}
     print(total & 2147483647)
 }}
 consume()
-""", f"{(4 * loops) & 0x7fffffff}\n".encode(), b"x42y\n"),
+""", f"{(4 * loops) & 0x7fffffff}\n".encode(), b"42\n"),
         "whole-text-argument-frames": Case(f"""
 noinline length(tainted str text) {{ return text.len() }}
 noinline parse_number(tainted str text) {{ return int.parse(text) }}

@@ -797,6 +797,18 @@ static void whole_text_comparisons(State *s) {
 }
 
 static void borrowed_text_spans(State *s) {
+    static const unsigned char utf8[] = {'h', 195, 169, 'l', 'l', 'o'};
+    TextBytes viewed = {0};
+    const int64_t valid[] = {0, 3, 1}, split[] = {3, 2, 1}, empty[] = {3, 3, 1};
+    assert(rt_view_text_span(s, &viewed, utf8, sizeof(utf8), valid, UTF8) == OK);
+    assert(viewed.address == (uintptr_t)utf8 && viewed.length == 3);
+    TextBytes preserved = viewed;
+    assert(rt_view_text_span(s, &viewed, utf8, sizeof(utf8), split, UTF8) == ERROR && s->problem == E_ENCODING);
+    assert(viewed.address == preserved.address && viewed.length == preserved.length);
+    rt_catch(s, NULL);
+    assert(rt_view_text_span(s, &viewed, utf8, sizeof(utf8), split, STR) == OK && !viewed.length);
+    assert(rt_view_text_span(s, &viewed, utf8, sizeof(utf8), empty, UTF8) == OK && !viewed.length);
+    assert(!s->heap);
     static const unsigned char first[] = {'a', 0, 'b', 'a', 0, 'b'};
     static const unsigned char query[] = {'a', 0, 'b'};
     assert(rt_compare_text_span(s, NULL, 0, NULL, 0, EQ << 8));

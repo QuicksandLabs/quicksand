@@ -1,4 +1,15 @@
 #include "runtime.h"
+#include "borrowed_layout.h"
+
+int rt_view_text_span(State *s, TextBytes *dst, const unsigned char *data, size_t length, const int64_t *bounds, unsigned flags) {
+    SliceWindow window;
+    Reason reason = borrowed_text_window(data, (uint32_t)length, bounds[0], bounds[1], bounds[2],
+                                          flags, unqualified(flags & 255) == UTF8, &window);
+    if (reason != R_OK) return failure(s, reason);
+    if (window.length) data += window.first;
+    *dst = (TextBytes){(uintptr_t)data, window.length};
+    return OK;
+}
 
 int rt_join_text_spans(State *s, unsigned char **dst, const TextBytes *parts, unsigned info) {
     bool grow = info & GROW_TEXT;

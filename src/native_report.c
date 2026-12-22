@@ -428,7 +428,9 @@ void native_report(Program *p, Instance *i) {
     if (i->lowered) printf("  expanded to %u operations\n", i->lowered->count);
     for (Instruction *op = i->first; op; op = op->next) {
         const char *name = native_decision(p, op);
-        if (op->op == VIEW && i->storage && i->storage[op->dst].borrowed_list)
+        if (op->op == VIEW && i->storage && i->storage[op->dst].text_home == TEXT_HOME_SPAN)
+            name = "16-byte borrowed text subview";
+        else if (op->op == VIEW && i->storage && i->storage[op->dst].borrowed_list)
             name = i->storage[op->dst].dynamic_slice ? "16-byte borrowed subview, packed dynamic length/stride" :
                    format("16-byte borrowed subview, static byte stride %d", i->storage[op->dst].slice_stride);
         else if (op->op == VIEW && i->storage && i->storage[op->dst].slice_home)

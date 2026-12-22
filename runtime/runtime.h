@@ -652,6 +652,7 @@ uint64_t rt_count_whole_auto(State *s, unsigned char *text, unsigned char *needl
 uint64_t rt_contains_whole_auto(State *s, unsigned char *needle, unsigned char *text, unsigned invert);
 int rt_join_whole(State *s, unsigned char **dst, unsigned char *const *parts, unsigned info);
 int rt_join_text_spans(State *s, unsigned char **dst, const TextBytes *parts, unsigned info);
+int rt_view_text_span(State *s, TextBytes *dst, const unsigned char *data, size_t length, const int64_t *bounds, unsigned flags);
 int rt_concat_whole(State *s, unsigned char **dst, unsigned char *a, unsigned char *b);
 int rt_extend_whole(State *s, unsigned char **dst, unsigned char *suffix);
 int rt_text_extend(State *s, Value *dst, Value *source, Value *suffix);

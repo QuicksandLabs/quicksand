@@ -75,6 +75,7 @@ def commands(tool, large):
                f"PACKET_SLOTS={16 if large else 8}", "tests/verification/argument_packets.c"]
         yield [*checked, "tests/verification/scalar_cells.c"]
         yield [*checked, "--multi-property", "-D", f"WINDOW_LIMIT={16 if large else 8}", "tests/verification/borrowed_windows.c"]
+        yield [*checked, "--multi-property", "-D", f"TEXT_WINDOW_LIMIT={16 if large else 8}", "tests/verification/borrowed_text_windows.c"]
         for width in (0, 1, 2, 4, 8):
             yield [*checked, "--multi-property", "-D", f"SLICE_WIDTH={width}", "tests/verification/slices.c"]
         for step in (-8, -3, -2, -1, 1, 2, 3, 8):
