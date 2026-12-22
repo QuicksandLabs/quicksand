@@ -49,10 +49,17 @@ typedef struct TextCapacityGuard {
     struct TextCapacityGuard *next;
 } TextCapacityGuard;
 
+typedef struct CallableEffect {
+    TypeTermId callee;
+    EffectRowId row;
+    struct CallableEffect *next;
+} CallableEffect;
+
 struct TypeSolver {
     TypeSlot *nodes;
     Bound *edges;
     EffectRow *rows;
+    CallableEffect *call_effects;
     unsigned row_count, row_capacity;
     TypeStore *stores, *last_store;
     TypeEquality *same;
@@ -63,6 +70,8 @@ struct TypeSolver {
     TypeOperation *operations, *last_operation;
     TypeOverloadInference overload_inference;
     void *overload_context;
+    TypeCallableInference callable_inference;
+    void *callable_context;
     unsigned node_count, node_capacity, edge_count, edge_capacity, variables, work;
 };
 
@@ -261,6 +270,12 @@ void type_effect_add(TypeSolver *s, EffectRowId row, unsigned mask, bool open) {
     s->rows[row].open |= open;
 }
 
+void type_defer_callable_effect(TypeSolver *s, TypeTermId callee, EffectRowId row) {
+    CallableEffect *call = allocate(sizeof(*call));
+    *call = (CallableEffect){callee, row, s->call_effects};
+    s->call_effects = call;
+}
+
 static void effect_flow(TypeSolver *s, EffectRowId from, EffectRowId into, unsigned handled,
                         unsigned replaced, unsigned replacement, Token *site) {
     if (from == into) return;
@@ -306,6 +321,29 @@ unsigned type_effects(const TypeSolver *s, EffectRowId row, bool *open) {
     *open = s->rows[row].open;
     const EffectRow *r = &s->rows[row];
     return r->mask | (r->reasons & PANIC_MASK ? 1u << EFFECT_PANIC : 0);
+}
+
+// A variable-edge saturated graph includes every lower alternative, even
+// those forwarded through other untyped parameters. Only close the call's
+// unknown effect tail if every such parameter is grounded in arrow bounds.
+static void solve_callable_effects(TypeSolver *s) {
+    if (!s->call_effects) return;
+    bool grounded[SOLVER_TYPES] = {0};
+    for (unsigned e = 1; e < s->edge_count; ++e) {
+        Bound edge = s->edges[e];
+        if (s->nodes[edge.lower].term.kind == FUNCTION_SHAPE &&
+            s->nodes[edge.upper].term.kind == VARIABLE_SHAPE) grounded[edge.upper] = true;
+    }
+    for (CallableEffect *call = s->call_effects; call; call = call->next) {
+        const TypeSlot *callee = &s->nodes[call->callee];
+        if (callee->term.kind == FUNCTION_SHAPE) continue;
+        bool open = !grounded[call->callee];
+        for (unsigned e = callee->incoming; e && !open; e = s->edges[e].next_in) {
+            TypeTermId lower = s->edges[e].lower;
+            open |= s->nodes[lower].term.kind == VARIABLE_SHAPE && !grounded[lower];
+        }
+        if (open) type_effect_add(s, call->row, 0, true);
+    }
 }
 
 static void solve_effect_rows(TypeSolver *s) {
@@ -450,6 +488,11 @@ void type_method_read_only(TypeSolver *s, bool read_only) {
 void type_infer_overloads(TypeSolver *s, TypeOverloadInference inference, void *context) {
     s->overload_inference = inference;
     s->overload_context = context;
+}
+
+void type_infer_callables(TypeSolver *s, TypeCallableInference inference, void *context) {
+    s->callable_inference = inference;
+    s->callable_context = context;
 }
 
 const TypeOperation *type_operations(const TypeSolver *s) {
@@ -1314,6 +1357,9 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
             solve_variant(s, bound.lower, &b->term, bound.site);
             continue;
         }
+        if (a->term.kind == FUNCTION_SHAPE && b->term.kind == FUNCTION_SHAPE && b->term.call_application &&
+            s->callable_inference &&
+            s->callable_inference(s->callable_context, bound.lower, bound.upper, bound.site)) continue;
         if (a->term.kind == FUNCTION_SHAPE && b->term.kind == FUNCTION_SHAPE && a->term.count == b->term.count) {
             for (unsigned j = 0; j < a->term.count; ++j)
                 type_require_subtype(s, type_arguments_of(&b->term)[j], type_arguments_of(&a->term)[j], bound.site);
@@ -1482,6 +1528,7 @@ void type_solve(TypeSolver *s) {
         error(op->site, "operator result is not stable under recursive principal inference");
     }
     solve_text_capacity_guards(s);
+    solve_callable_effects(s);
     solve_effect_rows(s);
 }
 
@@ -1545,6 +1592,13 @@ TypeTermId type_function(TypeSolver *s, const TypeTermId *args, unsigned count, 
     t->result = result;
     t->effects = effects;
     shape_arguments(t, args, count);
+    return id;
+}
+
+TypeTermId type_function_application(TypeSolver *s, const TypeTermId *args, unsigned count, TypeTermId result,
+                                     EffectRowId effects, Token *site) {
+    TypeTermId id = type_function(s, args, count, result, effects, site);
+    s->nodes[id].term.call_application = true;
     return id;
 }
 

@@ -33,6 +33,11 @@ def workloads(scale):
         "inspect(int offset) { let next=(int x,step=offset) { return x+step }; let id=(x) { return x }; "
         "return next(3),next(3,step=7),id(1),id(true),make(offset)(2) }\n" +
         "\n".join(f"print(inspect({n}))" for n in range(180 * scale)),
+        "higher-order callable applications": "use(f) { return f(2)+1, 0 if f(true) else 1 }\n"
+        "apply_one(f,x) { return f(x) }\n"
+        "make(int offset) { return (int x,step=offset+x) {return x+step} }\n"
+        "run(int offset) { let identity=(x) {return x}; return use(identity),apply_one(make(offset),3) }\n" +
+        "\n".join(f"print(run({n}))" for n in range(180 * scale)),
         "dependent fixed locals": "generic N\npad(str[N] text) { char bytes[N+1]=text; return bytes,N }\n"
         "generic N\nscratch(int xs[N]) { int values[floordiv(N*2,2)]=xs; return values[0],sizeof values }\n" +
         '\n'.join(f'print(pad("item{n}"),scratch([{n}, {n+1}, {n+2}]))' for n in range(180 * scale)),

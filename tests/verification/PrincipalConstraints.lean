@@ -181,4 +181,36 @@ theorem callableFormalDisjoint (base count next i j : Nat)
     (inside : i < count) (fresh : base + count ≤ next) :
     base + i < next + j := by omega
 
+/-- An effect row is only eligible to close when every variable lower
+alternative has at least one arrow bound. With a saturated graph this also
+rules out a missing origin hidden behind a chain of parameter forwarding.
+The theorem is conditional on the actual worklist establishing closure. -/
+def ArrowGrounded (isArrow : Nat → Prop) (edges : List Edge) (value : Nat) : Prop :=
+  ∃ arrow, isArrow arrow ∧ Edge.mk arrow value ∈ edges
+
+def ClosedCall (isVariable isArrow : Nat → Prop) (edges : List Edge) (callee : Nat) : Prop :=
+  ArrowGrounded isArrow edges callee ∧
+    ∀ lower, isVariable lower → Edge.mk lower callee ∈ edges → ArrowGrounded isArrow edges lower
+
+theorem closedCallGroundsDerived {isVariable isArrow : Nat → Prop}
+    {original edges : List Edge} {callee lower : Nat}
+    (includes : ∀ e, e ∈ original → e ∈ edges)
+    (closed : Closed isVariable edges)
+    (call : ClosedCall isVariable isArrow edges callee)
+    (alternative : isVariable lower)
+    (forwarded : Derived isVariable original ⟨lower, callee⟩) :
+    ArrowGrounded isArrow edges lower :=
+  call.2 lower alternative (closedContainsDerived includes closed forwarded)
+
+theorem ungroundedForwardKeepsOpen {isVariable isArrow : Nat → Prop}
+    {original edges : List Edge} {callee lower : Nat}
+    (includes : ∀ e, e ∈ original → e ∈ edges)
+    (closed : Closed isVariable edges)
+    (alternative : isVariable lower)
+    (forwarded : Derived isVariable original ⟨lower, callee⟩)
+    (ungrounded : ¬ ArrowGrounded isArrow edges lower) :
+    ¬ ClosedCall isVariable isArrow edges callee := by
+  intro call
+  exact ungrounded (closedCallGroundsDerived includes closed call alternative forwarded)
+
 end Quicksand.PrincipalConstraints

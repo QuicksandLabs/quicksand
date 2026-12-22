@@ -379,6 +379,55 @@ static bool put_tuple_spread(Inference *s, Function *f, TypeTermId callee, Princ
 
 static bool supported_principal_scheme(const Function *f, uint64_t *dimensions);
 
+static unsigned finish_term_arguments(Inference *s, const PrincipalScope *scope, Function *f, TypeTermId callee,
+                                      PrincipalArguments *actual, Token *site, TypeTermId *args,
+                                      unsigned depth, const PrincipalCallable *closure) {
+    PrincipalScope defaults = {.function = f, .parent = scope, .in_default = true, .effects = actual->effects};
+    bool default_dimensions = false;
+    int visible = f->count - f->captures;
+    if (closure)
+        for (int j = 0; j < f->captures; ++j) defaults.parameters[visible + j] = closure->captures[j];
+    for (int j = 0; j < visible; ++j) {
+        if (f->params[j].rest == TYPED_REST) {
+            actual->filled[j] = true;
+            actual->values[j] = type_arguments_of(type_term(s->solver, callee))[j];
+            type_effect_add(s->solver, actual->effects, 0, true);
+        }
+        if (!actual->filled[j]) {
+            Param *param = &f->params[j];
+            if (!param->value) error(site, "missing argument '%s'", param->name->text);
+            defaults.default_before = j;
+            if (!default_dimensions) {
+                default_dimensions = true;
+                (void)supported_principal_scheme(f, &defaults.dimensions);
+            }
+            TypeTermId value = expression_type(s, &defaults, param->value, depth + 1);
+            if (param->shape && param->value->kind == ARRAY && param->value->a) {
+                uint32_t length = 0;
+                for (Node *item = param->value->a; item; item = item->next) ++length;
+                value = type_fixed_list(s->solver, value, type_size(s->solver, length, param->name), param->name);
+            }
+            put_term_argument(s, f, callee, actual, j, value, param->name, false);
+        }
+        TypeTermId formal = type_arguments_of(type_term(s->solver, callee))[j];
+        if (f->params[j].rest != TYPED_REST) {
+            TypeTermId rest = f->rest && f->scheme && f->scheme->parameters[f->rest - 1].variable ?
+                type_arguments_of(type_term(s->solver, callee))[f->rest - 1] : UINT32_MAX;
+            if (rest != UINT32_MAX && rest_element(s, rest, site) == formal &&
+                type_term(s->solver, formal)->kind == VARIABLE_SHAPE &&
+                type_term(s->solver, actual->values[j])->kind == LITERAL_SHAPE) {
+                rest_literal_hint(s, actual, actual->values[j], formal, actual->sites[j]);
+                actual->values[j] = formal;
+            } else actual->values[j] = principal_argument(s, f, callee, (unsigned)j, actual->values[j], actual->sites[j]);
+        }
+        defaults.parameters[j] = formal;
+        args[j] = actual->values[j];
+    }
+    if (actual->rest_hint)
+        type_default_atom(s->solver, rest_element(s, actual->values[f->rest - 1], site), actual->rest_hint);
+    return (unsigned)visible;
+}
+
 static unsigned named_arguments(Inference *s, const PrincipalScope *scope, Function *f, TypeTermId callee,
                                 Node *call, TypeTermId *args, unsigned depth, const PrincipalCallable *closure) {
     if (f->keywords || (f->rest && f->params[f->rest - 1].rest != TYPED_REST))
@@ -443,50 +492,7 @@ static unsigned named_arguments(Inference *s, const PrincipalScope *scope, Funct
             put_argument(s, scope, f, callee, &actual, value, arg->name, arg->token, depth, false);
         }
     }
-    PrincipalScope defaults = {.function = f, .parent = scope, .in_default = true, .effects = scope->effects};
-    bool default_dimensions = false;
-    int visible = f->count - f->captures;
-    if (closure)
-        for (int j = 0; j < f->captures; ++j) defaults.parameters[visible + j] = closure->captures[j];
-    for (int j = 0; j < visible; ++j) {
-        if (f->params[j].rest == TYPED_REST) {
-            actual.filled[j] = true;
-            actual.values[j] = type_arguments_of(type_term(s->solver, callee))[j];
-            type_effect_add(s->solver, scope->effects, 0, true);
-        }
-        if (!actual.filled[j]) {
-            Param *param = &f->params[j];
-            if (!param->value) error(call->token, "missing argument '%s'", param->name->text);
-            defaults.default_before = j;
-            if (!default_dimensions) {
-                default_dimensions = true;
-                (void)supported_principal_scheme(f, &defaults.dimensions);
-            }
-            TypeTermId value = expression_type(s, &defaults, param->value, depth + 1);
-            if (param->shape && param->value->kind == ARRAY && param->value->a) {
-                uint32_t length = 0;
-                for (Node *item = param->value->a; item; item = item->next) ++length;
-                value = type_fixed_list(s->solver, value, type_size(s->solver, length, param->name), param->name);
-            }
-            put_term_argument(s, f, callee, &actual, j, value, param->name, false);
-        }
-        TypeTermId formal = type_arguments_of(type_term(s->solver, callee))[j];
-        if (f->params[j].rest != TYPED_REST) {
-            TypeTermId rest = f->rest && f->scheme && f->scheme->parameters[f->rest - 1].variable ?
-                type_arguments_of(type_term(s->solver, callee))[f->rest - 1] : UINT32_MAX;
-            if (rest != UINT32_MAX && rest_element(s, rest, call->token) == formal &&
-                type_term(s->solver, formal)->kind == VARIABLE_SHAPE &&
-                type_term(s->solver, actual.values[j])->kind == LITERAL_SHAPE) {
-                rest_literal_hint(s, &actual, actual.values[j], formal, actual.sites[j]);
-                actual.values[j] = formal;
-            } else actual.values[j] = principal_argument(s, f, callee, (unsigned)j, actual.values[j], actual.sites[j]);
-        }
-        defaults.parameters[j] = formal;
-        args[j] = actual.values[j];
-    }
-    if (actual.rest_hint)
-        type_default_atom(s->solver, rest_element(s, actual.values[f->rest - 1], call->token), actual.rest_hint);
-    return (unsigned)visible;
+    return finish_term_arguments(s, scope, f, callee, &actual, call->token, args, depth, closure);
 }
 
 typedef struct {
@@ -1395,8 +1401,9 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         }
         EffectRowId effects = type_effect_row(s->solver, n->token);
         if (!named && type_term(s->solver, callee)->kind != FUNCTION_SHAPE)
-            type_effect_add(s->solver, effects, 0, true);
-        TypeTermId callable = type_function(s->solver, args, count, result, effects, n->token);
+            type_defer_callable_effect(s->solver, callee, effects);
+        TypeTermId callable = named ? type_function(s->solver, args, count, result, effects, n->token) :
+            type_function_application(s->solver, args, count, result, effects, n->token);
         type_require_subtype(s->solver, callee, callable, n->token);
         type_effect_include(s->solver, effects, scope->effects, n->token);
         return result;
@@ -2791,8 +2798,40 @@ static TypeTermId infer_operator_specialization(void *context, Function *f, cons
     return slot->signature;
 }
 
+// An unknown higher-order parameter is constrained by each application,
+// not by one shared monomorphic instantiation of every known function value.
+// Once a lower bound identifies the lexical callable, complete its arguments
+// and instantiate its body with fresh formals and the original capture terms.
+static bool infer_callable_application(void *context, TypeTermId arrow, TypeTermId application, Token *site) {
+    Inference *s = context;
+    PrincipalCallable *closure = known_callable(s, arrow);
+    if (!closure) return false;
+    Function *f = closure->function;
+    if (f->keywords || (f->rest && f->params[f->rest - 1].rest != TYPED_REST))
+        unsupported(site, "this higher-order callable rest layout in principal inference");
+    TypeTerm call = *type_term(s->solver, application);
+    TypeTermId fresh = closure->called ? infer_function(s, f, NULL, 0, closure->captures, closure->writable) : arrow;
+    closure->called = true;
+    PrincipalArguments actual = {.effects = call.effects};
+    for (unsigned j = 0; j < call.count; ++j) {
+        int position = argument_position(f, &actual, NULL, site);
+        if (f->params[position].atomic)
+            unsupported(site, "this higher-order atomic argument in principal inference");
+        put_term_argument(s, f, fresh, &actual, position, type_arguments_of(&call)[j], site, false);
+    }
+    TypeTermId args[MAX_ARGS];
+    unsigned count = finish_term_arguments(s, NULL, f, fresh, &actual, site, args, 0, closure);
+    const TypeTerm signature = *type_term(s->solver, fresh);
+    for (unsigned j = 0; j < count; ++j)
+        type_require_subtype(s->solver, args[j], type_arguments_of(&signature)[j], site);
+    type_require_subtype(s->solver, signature.result, call.result, site);
+    type_effect_include(s->solver, signature.effects, call.effects, site);
+    return true;
+}
+
 static void solve_inference(Inference *s, const TypeTerm *type, Token *site) {
     type_infer_overloads(s->solver, infer_operator_specialization, s);
+    type_infer_callables(s->solver, infer_callable_application, s);
     type_solve(s->solver);
     if (s->cyclic && !type_result_seeded(s->solver, type->result, type_arguments_of(type), type->count))
         error(site, "recursive principal inference needs a result grounded in a parameter or concrete type");

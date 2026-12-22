@@ -21,7 +21,7 @@ typedef struct {
     Node *literal;
     Module *scope;
     const struct TypeRule *rule;
-    bool writable, fresh, dictionary, flat, member, indexed, integer_index, write_value, fixed_scalar;
+    bool writable, fresh, dictionary, flat, member, indexed, integer_index, write_value, fixed_scalar, call_application;
 } TypeTerm;
 
 static inline const TypeTermId *type_arguments_of(const TypeTerm *term) {
@@ -84,6 +84,7 @@ typedef struct ComputedSize {
 typedef struct TypeSolver TypeSolver;
 typedef TypeTermId (*TypeOverloadInference)(void *context, Function *function,
                                             const Type *arguments, unsigned count, Token *site);
+typedef bool (*TypeCallableInference)(void *context, TypeTermId callable, TypeTermId application, Token *site);
 
 /* Streaming checked lower bounds at a concrete ABI boundary. */
 typedef struct {
@@ -102,6 +103,7 @@ TypeTermId type_boolean(void);
 TypeTermId type_atom(TypeSolver *s, Type atom, Token *site);
 TypeTermId type_literal(TypeSolver *s, Node *literal);
 TypeTermId type_function(TypeSolver *s, const TypeTermId *args, unsigned count, TypeTermId result, EffectRowId effects, Token *site);
+TypeTermId type_function_application(TypeSolver *s, const TypeTermId *args, unsigned count, TypeTermId result, EffectRowId effects, Token *site);
 TypeTermId type_field(TypeSolver *s, Token *name, Module *scope, TypeTermId result, bool write);
 TypeTermId type_deref_shape(TypeSolver *s, TypeTermId result, bool write, Token *site);
 TypeTermId type_index_shape_many(TypeSolver *s, const TypeTermId *indices, unsigned count,
@@ -147,6 +149,7 @@ void type_check_same(TypeSolver *s, bool concrete);
 const TypeEquality *type_equalities(const TypeSolver *s);
 EffectRowId type_effect_row(TypeSolver *s, Token *site);
 void type_effect_add(TypeSolver *s, EffectRowId row, unsigned mask, bool open);
+void type_defer_callable_effect(TypeSolver *s, TypeTermId callee, EffectRowId row);
 void type_effect_include(TypeSolver *s, EffectRowId from, EffectRowId into, Token *site);
 void type_handle_reasons(TypeSolver *s, EffectRowId from, EffectRowId into, unsigned handled, Token *site);
 void type_replace_reasons(TypeSolver *s, EffectRowId from, EffectRowId into,
@@ -173,6 +176,7 @@ const TypeOperation *type_operations(const TypeSolver *s);
 void type_operator_effect_row(TypeSolver *s, EffectRowId row);
 void type_method_read_only(TypeSolver *s, bool read_only);
 void type_infer_overloads(TypeSolver *s, TypeOverloadInference inference, void *context);
+void type_infer_callables(TypeSolver *s, TypeCallableInference inference, void *context);
 void type_check_operators(TypeSolver *s);
 const TypeStore *type_stores(const TypeSolver *s);
 bool type_result_seeded(const TypeSolver *s, TypeTermId result, const TypeTermId *inputs, unsigned count);

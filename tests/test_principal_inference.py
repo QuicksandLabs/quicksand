@@ -1650,6 +1650,76 @@ print(inspect(4))
         self.assertEqual(self.command("run","--check-principal","inspect").stdout,expected)
         self.assertIn(b"inspect(",self.report(source,"inspect").stdout)
 
+    def test_higher_order_callable_instantiates_each_application(self):
+        source = """
+use(f) {
+    return f(2)+1, 0 if f(true) else 1
+}
+run() {
+    let identity = (x) { return x }
+    return use(identity)
+}
+print(run())
+"""
+        self.source(source)
+        expected = b"(3, 0)\n"
+        self.assertEqual(self.command("run").stdout,expected)
+        self.assertEqual(self.command("run","--check-principal","run").stdout,expected)
+        self.assertIn(b"run(", self.report(source,"run").stdout)
+
+    def test_higher_order_callable_defaults_come_from_lexical_capture(self):
+        source = """
+apply_one(f,x) { return f(x) }
+apply_two(f,x) { return f(x),f(x,9) }
+make(int offset) { return (int x, step=offset+x) {return x+step} }
+run(int offset) {
+    let add = make(offset)
+    return apply_one(add,3),apply_two(add,2)
+}
+print(run(7))
+"""
+        self.source(source)
+        expected=b"(13, (11, 11))\n"
+        self.assertEqual(self.command("run").stdout,expected)
+        self.assertEqual(self.command("run","--check-principal","run").stdout,expected)
+        self.assertIn(b"run(",self.report(source,"run").stdout)
+
+    def test_higher_order_callable_effects_close_only_when_all_origins_known(self):
+        source = """
+apply_cb(f,x) { return f(x) }
+identity(x) { return x }
+observe(x) { print(x); return x }
+pure clean(bool b) { return apply_cb(identity,b) }
+visible(bool b) { return apply_cb(observe,b) }
+choice(bool flag, f) { return apply_cb(f if flag else identity,flag) }
+"""
+        self.assertNotIn(b"effects",self.report(source,"clean").stdout)
+        visible=self.report(source,"visible").stdout
+        self.assertIn(b"effects io.write",visible)
+        self.assertNotIn(b"...",visible)
+        self.assertIn(b"effects ...",self.report(source,"apply_cb").stdout)
+        self.assertIn(b"effects ...",self.report(source,"choice").stdout)
+        self.source(source+"print(clean(true),visible(false))")
+        self.assertEqual(self.command("run","--check-principal","clean").stdout,b"false\ntrue false\n")
+
+    def test_higher_order_callable_missing_and_wrong_arguments_rejected(self):
+        source = """
+apply_cb(f,x) { return f(x) }
+run() {
+    let add = (int x, int y) {return x+y}
+    return apply_cb(add,3)
+}
+"""
+        self.assertIn(b"missing argument",self.report(source,"run",1).stderr)
+        source = """
+apply_cb(f,x) { return f(x) }
+run() {
+    let add = (int x, step=2) {return x+step}
+    return apply_cb(add,true)
+}
+"""
+        self.assertIn(b"incompatible types",self.report(source,"run",1).stderr)
+
     def test_principal_named_function_value_can_use_default(self):
         source = """
 inc(int x, step=2) { return x+step }
