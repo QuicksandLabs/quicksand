@@ -25,6 +25,11 @@ static inline bool scalar_result_field(unsigned offset, unsigned bytes, unsigned
            offset / 8 == (offset + bytes - 1) / 8;
 }
 
+static inline bool scalar_memory_field(unsigned bytes, unsigned slots, unsigned offset, unsigned width, unsigned index) {
+    return index < slots && offset < bytes && (width == 1 || width == 2 || width == 4 || width == 8) &&
+           width <= bytes - offset;
+}
+
 static inline unsigned scalar_field_shift(unsigned offset) {
     return (offset % 8) * 8;
 }

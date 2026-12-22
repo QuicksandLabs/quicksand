@@ -415,6 +415,35 @@ scan() heap(0, static) {{
 }}
 scan()
 """, f"{collection} -1\n".encode()),
+        "aggregate-memory-forward": Case(f"""
+struct Triple {{ wrap int64 a; wrap int64 b; wrap int64 c }}
+noinline combine(wrap int64 n) {{ return Triple(n*31, n, n*2) }}
+noinline relay(wrap int64 n) {{ return combine(n) }}
+consume() {{
+    marker = read_line(stdin)
+    wrap int64 total = 0
+    for i in 1..{size} {{
+        item = relay((wrap int64)i)
+        total += item.a+item.b+item.c
+    }}
+    print(total & 2147483647, marker)
+}}
+consume()
+""", f"{(17 * size * (size + 1)) & 0x7fffffff} ok\n".encode(), b"ok\n"),
+        "aggregate-memory-results": Case(f"""
+struct Triple {{ wrap int64 a; wrap int64 b; wrap int64 c }}
+noinline combine(wrap int64 n) {{ return Triple(n*31, n, n*2) }}
+consume() {{
+    marker = read_line(stdin)
+    wrap int64 total = 0
+    for i in 1..{size} {{
+        item = combine((wrap int64)i)
+        total += item.a+item.b+item.c
+    }}
+    print(total & 2147483647, marker)
+}}
+consume()
+""", f"{(17 * size * (size + 1)) & 0x7fffffff} ok\n".encode(), b"ok\n"),
         "aggregate-mixed-results": Case(f"""
 struct Mixed {{ float a; wrap int b; double c }}
 noinline combine(wrap int n) {{ return Mixed((float)n, n, (double)n * 0.5) }}

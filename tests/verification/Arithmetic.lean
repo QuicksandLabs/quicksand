@@ -370,4 +370,11 @@ theorem aggregateResultShift (offset width : Nat)
   omega
 
 
+theorem memoryResultDisjoint (outgoing start bytes reserved offset width : Nat)
+    (argumentBound : outgoing ≤ start) (sizeBound : bytes ≤ reserved)
+    (fieldBound : offset + width ≤ bytes) :
+    outgoing ≤ start + offset ∧ start + offset + width ≤ start + reserved := by
+  omega
+
+
 end Quicksand

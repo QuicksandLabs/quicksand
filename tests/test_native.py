@@ -448,7 +448,7 @@ show()
                 lowering = self.command("lower", target).stdout
                 for name in (b"pair", b"mixed", b"real", b"wide", b"tiny", b"relay", b"accept"):
                     self.assertIn(b"noinline " + name + b", aggregate register ABI", lowering)
-                self.assertNotIn(b"noinline large, aggregate register ABI", lowering)
+                self.assertIn(b"noinline large, aggregate register ABI", lowering)
                 self.command("build", "--no-cache", "-j1", target)
                 direct = (self.work / "main").read_bytes()
                 self.command("build", "-j4", target)
@@ -515,6 +515,40 @@ run()
         self.assertEqual(self.command("run").stdout,
                          b"0.0 0.0\n16777216.0 16777217.0\n9007199000000000.0 9007199254740992.0\n"
                          b"1.8446744e+19 1.8446744073709552e+19\n")
+
+    def test_large_aggregate_caller_result_layout_and_nested_failure(self):
+        self.source("""
+struct Pair { int a; int b }
+struct Big { int8 a; uint16 b; double c; Pair p; int64 d; float e }
+noinline make(int n, float f) { return Big(-13, 65530, 2.5, Pair(n,n+1), -123456789012345, f) }
+noinline relay(int n, float f) { return make(n,f) }
+show() {
+    x = read_int(stdin)
+    ebx int keep = 23
+    match relay(x,1.25) {
+        ok(v) => print(v.a,v.b,v.c,v.p.a,v.p.b,v.d,v.e,keep)
+        panic(e) => print(e,keep)
+    }
+}
+show()
+""")
+        for level in (1,2,3,4):
+            with self.subTest(level=level):
+                target = f"--target=v{level}"
+                lowering = self.command("lower", target).stdout
+                self.assertIn(b"noinline make, aggregate register ABI", lowering)
+                self.assertIn(b"noinline relay, aggregate register ABI", lowering)
+                listing = self.command("build", "--asm", "--no-cache", "-j1", target).stdout
+                relay = listing.split(b"relay:\n", 1)[1].split(b"make:\n", 1)[0]
+                self.assertIn(b"mov r11, r13", relay)
+                direct = (self.work / "main").read_bytes()
+                self.command("build", "-j4", target)
+                self.assertEqual((self.work / "main").read_bytes(), direct)
+                if level < 4:
+                    self.assertEqual(self.command("run", target, stdin=b"5\n").stdout,
+                                     b"-13 65530 2.5 5 6 -123456789012345 1.25 23\n")
+                    self.assertEqual(self.command("run", target, stdin=b"2147483647\n").stdout,
+                                     b"IntegerOverflow 23\n")
 
     def test_owned_scalar_list_layout_and_copy_on_write(self):
         self.source("""

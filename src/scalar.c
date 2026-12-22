@@ -60,9 +60,34 @@ static bool aggregate_result(Instance *i, AggregateResult *plan) {
     return result_fields(r, 0, 0, plan);
 }
 
+static bool memory_fields(Record *r, unsigned offset, unsigned first, unsigned bytes, unsigned slots) {
+    if (!r->count || r->has_subclass) return false;
+    for (int j = 0; j < r->count; ++j) {
+        Field f = r->fields[j];
+        unsigned at = offset + f.byte_offset, index = first + (unsigned)f.offset;
+        Record *child = record(f.type);
+        if (child) {
+            if (!memory_fields(child, at, index, bytes, slots)) return false;
+            continue;
+        }
+        Type type = unit_storage(f.type);
+        if (!scalar_type(type) ||
+            !scalar_memory_field(bytes, slots, at, (unsigned)layout_size(type, false), index)) return false;
+    }
+    return true;
+}
+
+unsigned scalar_memory_result(Instance *i) {
+    Record *r = record(i->result);
+    if (!r || !plain_result(i->result) || r->bytes <= SCALAR_AGGREGATE_BYTES || r->bytes > MAX_STACK / 2 ||
+        r->slots != i->results || r->alignment > 8 ||
+        !memory_fields(r, 0, 0, (unsigned)r->bytes, (unsigned)r->slots)) return 0;
+    return (unsigned)scalar_outgoing_size(r->bytes);
+}
+
 bool scalar_aggregate_result(Instance *i) {
     AggregateResult plan;
-    return aggregate_result(i, &plan);
+    return aggregate_result(i, &plan) || scalar_memory_result(i);
 }
 
 static bool result_uses_dx(const AggregateResult *plan) {
@@ -257,7 +282,7 @@ static unsigned convention(Instance *i, uint8_t *places) {
 }
 
 unsigned scalar_call_stack(Instance *i) {
-    return (unsigned)scalar_outgoing_size(convention(i, NULL));
+    return (unsigned)scalar_outgoing_size(convention(i, NULL)) + scalar_memory_result(i);
 }
 
 bool scalar_export(Instance *i) {
@@ -433,6 +458,110 @@ static void unpack_result(Encoder *e, Instance *callee, const AggregateResult *p
     }
 }
 
+static void native_result_pointer(Encoder *e, unsigned reg, unsigned offset, bool temporary) {
+    if (temporary) {
+        encode(e, reg >= 8 ? 0x4c : 0x48, 0x8d);
+        address_bytes(e, SP, reg, offset);
+    } else frame_access(e, 0x8d, reg, offset);
+}
+
+static void copy_memory_field(Encoder *e, unsigned offset, Type type, int slot, bool output) {
+    type = unqualified(unit_storage(type)) & ~WRAP;
+    if (floating(type)) {
+        bool single = type == F32;
+        if (output) load_real(e, 2, slot, single);
+        encode(e, single ? 0xf3 : 0xf2, 0x0f, output ? 0x11 : 0x10);
+        address_bytes(e, SI, 2, offset);
+        if (!output) store_real(e, slot, 2, single);
+        return;
+    }
+    if (output) {
+        load_scalar(e, AX, slot);
+        unsigned bytes = (unsigned)layout_size(type, false);
+        if (bytes == 8) byte(e, 0x48);
+        else if (bytes == 2) byte(e, 0x66);
+        byte(e, bytes == 1 ? 0x88 : 0x89);
+    } else switch (type) {
+    case I8: encode(e, 0x48, 0x0f, 0xbe); break;
+    case U8: case BOOL: encode(e, 0x0f, 0xb6); break;
+    case I16: encode(e, 0x48, 0x0f, 0xbf); break;
+    case U16: encode(e, 0x0f, 0xb7); break;
+    case I32: encode(e, 0x48, 0x63); break;
+    case U32: byte(e, 0x8b); break;
+    default: encode(e, 0x48, 0x8b); break;
+    }
+    address_bytes(e, SI, AX, offset);
+    if (!output) store_scalar(e, slot, AX);
+}
+
+static bool memory_word_layout(Record *r, unsigned offset, unsigned first) {
+    for (int j = 0; j < r->count; ++j) {
+        Field f = r->fields[j];
+        unsigned at = offset + f.byte_offset, index = first + (unsigned)f.offset;
+        Record *child = record(f.type);
+        if (child) {
+            if (!memory_word_layout(child, at, index)) return false;
+        } else if (layout_size(f.type, false) != 8 || at != index * 8) return false;
+    }
+    return true;
+}
+
+static bool memory_word_slot(Encoder *e, int slot, Type type) {
+    Storage storage = e->function->storage[slot];
+    return !storage.reg && (storage.offset || storage.zero_offset) &&
+           (!e->scalar || !floating(unit_storage(type)) || !scalar_real(e, slot, false));
+}
+
+static void indexed_word(Encoder *e, unsigned opcode, unsigned base, unsigned offset) {
+    unsigned mode = offset || base == BP ? (offset < 128 ? 0x40 : 0x80) : 0;
+    encode(e, 0x48, opcode, mode | 4, (CX << 3) | base);
+    if (mode == 0x40) byte(e, offset);
+    else if (mode == 0x80) word(e, offset);
+}
+
+static void copy_memory_words(Encoder *e, Record *r, int first, bool output) {
+    for (int j = 0; j < r->slots;) {
+        int slot = first + j, count = 0;
+        unsigned frame = 0;
+        if (memory_word_slot(e, slot, r->flat[j])) {
+            frame = displacement(e, slot);
+            while (j + count < r->slots && memory_word_slot(e, slot + count, r->flat[j + count]) &&
+                   displacement(e, slot + count) == frame + (unsigned)count * 8) ++count;
+        }
+        if (count < 4) {
+            copy_memory_field(e, (unsigned)j * 8, r->flat[j], slot, output);
+            ++j;
+            continue;
+        }
+        if (e->frame_base == SP) frame += e->temporary_stack;
+        unsigned native = (unsigned)j * 8;
+        load_constant(e, CX, 0);
+        Label *loop = allocate(sizeof(Label));
+        mark(e, loop);
+        indexed_word(e, 0x8b, output ? e->frame_base : SI, output ? frame : native);
+        indexed_word(e, 0x89, output ? SI : e->frame_base, output ? native : frame);
+        encode(e, 0x48, 0x83, 0xc1, 8, 0x48, 0x81, 0xf9);
+        word(e, (unsigned)count * 8);
+        branch(e, 0x85, loop);
+        j += count;
+    }
+}
+
+static void copy_memory_result(Encoder *e, Record *r, unsigned offset, int first, bool output) {
+    if (!offset && r->slots > 4 && r->bytes == (size_t)r->slots * 8 && memory_word_layout(r, 0, 0)) {
+        copy_memory_words(e, r, first, output);
+        return;
+    }
+    for (int j = 0; j < r->count; ++j) {
+        Field f = r->fields[j];
+        Record *child = record(f.type);
+        unsigned at = offset + f.byte_offset;
+        int slot = first + f.offset;
+        if (child) copy_memory_result(e, child, at, slot, output);
+        else copy_memory_field(e, at, f.type, slot, output);
+    }
+}
+
 static void aggregate_status(Encoder *e, const AggregateResult *plan) {
     if (!result_uses_dx(plan)) encode(e, 0x85, 0xd2);
     else if (uses_pin(e->function, PIN_STATE)) {
@@ -446,7 +575,8 @@ void scalar_direct_invoke(Encoder *e, Instruction *op) {
     uint8_t places[MAX_ARGS];
     AggregateResult result_plan;
     bool aggregate = aggregate_result(callee, &result_plan);
-    unsigned reserve = (unsigned)scalar_outgoing_size(convention(callee, places));
+    unsigned memory = scalar_memory_result(callee);
+    unsigned reserve = (unsigned)scalar_outgoing_size(convention(callee, places)) + memory;
     if (reserve > e->function->call_stack_bytes || e->temporary_stack) fatal("invalid compact call stack");
     if (op->pins) preserve_pins(e, op->pins, false);
     adjust_frame(e, reserve, true);
@@ -480,9 +610,26 @@ void scalar_direct_invoke(Encoder *e, Instruction *op) {
         }
     }
     transfer(e, pending, count);
+    if (memory) native_result_pointer(e, 11, reserve - memory, true);
     if (uses_pin(e->function, PIN_STATE)) frame_access(e, 0x8b, 10, e->function->frame_bytes - 16);
     else encode(e, 0x4d, 0x89, 0xe2);
     call_instance(e, callee);
+    if (memory) {
+        if (op->pins) preserve_pins(e, op->pins, true);
+        encode(e, 0x85, 0xd2);
+        Label *success = allocate(sizeof(Label));
+        branch(e, 0x84, success);
+        adjust_frame(e, reserve, false);
+        branch(e, 0, op->target);
+        mark(e, success);
+        if (op->dst) {
+            native_result_pointer(e, SI, reserve - memory, true);
+            copy_memory_result(e, record(callee->result), 0, op->dst, false);
+        }
+        adjust_frame(e, reserve, false);
+        e->temporary_stack = 0;
+        return;
+    }
     adjust_frame(e, reserve, false);
     e->temporary_stack = 0;
     if (op->pins) preserve_pins(e, op->pins, true);
@@ -562,8 +709,10 @@ static void invoke(Encoder *e, Instruction *op, ScalarSlot *slots, ScalarFrame l
     unsigned available = op->tail ? convention(e->function, NULL) : e->outgoing;
     AggregateResult result_plan;
     bool aggregate = aggregate_result(callee, &result_plan);
+    unsigned memory = scalar_memory_result(callee);
+    bool forward = op->dst && slots[op->dst].forward;
     unsigned incoming = convention(callee, places);
-    if (incoming > available) fatal("invalid outgoing scalar frame");
+    if (incoming + (forward ? 0 : memory) > available) fatal("invalid outgoing scalar frame");
     Transfer pending[SYSV_GPRS];
     unsigned count = 0;
     for (int j = 0; j < callee->arguments; ++j) {
@@ -594,16 +743,30 @@ static void invoke(Encoder *e, Instruction *op, ScalarSlot *slots, ScalarFrame l
         jump_instance(e, callee);
         return;
     }
+    if (memory) {
+        if (forward) move_scalar(e, 11, 13, false);
+        else native_result_pointer(e, 11, e->outgoing - memory, false);
+    }
     if (e->compact_call) {
         if (!callee->compact_call) fatal("invalid scalar call graph");
         encode(e, 0x4d, 0x89, 0xe2);
     }
     call_instance(e, callee);
+    if (memory) {
+        if (op->pins) preserve_pins(e, op->pins, true);
+        encode(e, 0x85, 0xd2);
+        branch(e, 0x85, e->leave);
+        if (op->dst && !forward) {
+            native_result_pointer(e, SI, e->outgoing - memory, false);
+            copy_memory_result(e, record(callee->result), 0, op->dst, false);
+        }
+        return;
+    }
     if (aggregate) {
         if (op->pins) preserve_pins(e, op->pins, true);
         aggregate_status(e, &result_plan);
         branch(e, 0x85, e->leave);
-        unpack_result(e, callee, &result_plan, op->dst);
+        if (!forward) unpack_result(e, callee, &result_plan, op->dst);
         return;
     }
     if (op->pins) preserve_pins(e, op->pins, true);
@@ -636,13 +799,11 @@ static ScalarSlot *plan_calls(Encoder *e, Instance *i, Instruction *first) {
         if (op->op == FINISH && op->a && scalar_aggregate_result(i))
             for (int j = 1; j < i->results; ++j) access_value(slots + op->a + j);
         if (op->op != INVOKE) continue;
-        unsigned stack = convention(op->callee, NULL);
         if (scalar_aggregate_result(op->callee)) {
             if (op->dst)
                 for (int j = 1; j < op->callee->results; ++j) access_value(slots + op->dst + j);
         }
         if (op->tail) slots[op->dst].forward = true;
-        else if (e->outgoing < stack) e->outgoing = stack;
         for (int j = 1; j < op->callee->arguments; ++j) access_value(slots + op->a + j);
     }
     if (leaf && real) real_registers(i, slots);
@@ -661,11 +822,24 @@ static ScalarSlot *plan_calls(Encoder *e, Instance *i, Instruction *first) {
                 if (slots[j].accesses != 2 || slots[j].source >= op->a) safe = false;
             if (safe) for (int j = op->a; j <= previous; ++j) slots[j].staged = true;
         }
-        if (op->op == INVOKE && op->dst && !scalar_aggregate_result(op->callee) &&
-            slots[op->dst].accesses == 2 && op->next &&
-            op->next->op == FINISH && op->next->a == op->dst && op->imm == op->next->imm)
-            slots[op->dst].forward = true;
+        if (op->op == INVOKE && op->dst && op->next && op->next->op == FINISH &&
+            op->next->a == op->dst && op->imm == op->next->imm) {
+            int count = op->callee->results;
+            bool safe = true;
+            for (int j = 0; j < count; ++j)
+                if (slots[op->dst + j].accesses != 2) safe = false;
+            if (safe) {
+                for (int j = 0; j < count; ++j) slots[op->dst + j].forward = true;
+            }
+        }
         copies = 0;
+    }
+    e->outgoing = 0;
+    for (Instruction *op = first; op; op = op->next) {
+        if (op->op != INVOKE || op->tail) continue;
+        unsigned stack = convention(op->callee, NULL);
+        if (!op->dst || !slots[op->dst].forward) stack += scalar_memory_result(op->callee);
+        if (e->outgoing < stack) e->outgoing = stack;
     }
     return slots;
 }
@@ -772,8 +946,13 @@ static void body(Encoder *e, Instruction *first, ScalarSlot *slots, ScalarFrame 
         }
         case INVOKE: invoke(e, op, slots, layout); break;
         case FINISH:
-            if (op->a && scalar_aggregate_result(e->function)) {
-                pack_result(e, e->function, op->a);
+            if (op->a && scalar_memory_result(e->function)) {
+                if (!slots[op->a].forward) {
+                    move_scalar(e, SI, 13, false);
+                    copy_memory_result(e, record(e->function->result), 0, op->a, true);
+                }
+            } else if (op->a && scalar_aggregate_result(e->function)) {
+                if (!slots[op->a].forward) pack_result(e, e->function, op->a);
             } else if (op->a && !slots[op->a].forward) {
                 Type result = unit_storage(op->imm);
                 if (floating(result)) load_real(e, 0, op->a, unqualified(result) == F32);
@@ -810,7 +989,7 @@ void scalar_function(Encoder *e, Instance *i) {
         slots[j].index = ++words;
     }
     unsigned used = words * 8;
-    bool state = e->compact_call || uses_pin(i, PIN_STATE), result = uses_pin(i, PIN_RESULT);
+    bool state = e->compact_call || uses_pin(i, PIN_STATE), result = uses_pin(i, PIN_RESULT) || scalar_memory_result(i);
     unsigned odd = (i->saved + state + result) & 1;
     bool save_base = used || e->frame_base == SP || (!odd && !e->tagged && calls_helper(i));
     unsigned frame = (unsigned)scalar_aligned_frame(used, save_base, odd);
@@ -821,6 +1000,7 @@ void scalar_function(Encoder *e, Instance *i) {
     if (state) encode(e, 0x41, 0x54);
     if (e->compact_call) encode(e, 0x4d, 0x89, 0xd4);
     if (result) encode(e, 0x41, 0x55);
+    if (scalar_memory_result(i)) encode(e, 0x4d, 0x89, 0xdd);
     if (i->saved >= 1) byte(e, 0x55);
     if (i->saved >= 2) encode(e, 0x41, 0x56);
     if (i->saved >= 3) encode(e, 0x41, 0x57);

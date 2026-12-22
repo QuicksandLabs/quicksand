@@ -133,6 +133,20 @@ static void aggregate_result_fields(void) {
     }
 }
 
+static void memory_result_bounds(void) {
+    size_t args = nondet_size_t(), bytes = nondet_size_t(), slots = nondet_size_t();
+    size_t offset = nondet_size_t(), width = nondet_size_t(), index = nondet_size_t();
+    if (args > MAX_STACK / 2 - 16 || bytes <= SCALAR_AGGREGATE_BYTES || bytes > MAX_STACK / 2 ||
+        slots > MAX_STACK / SLOT_SIZE || offset > UINT32_MAX || width > UINT32_MAX || index > UINT32_MAX)
+        return;
+    size_t start = scalar_outgoing_size(args), reserve = start + scalar_outgoing_size(bytes);
+    assert(start >= args && reserve <= MAX_STACK && reserve % 16 == 0);
+    if (scalar_memory_field((unsigned)bytes, (unsigned)slots, (unsigned)offset, (unsigned)width, (unsigned)index)) {
+        assert(index < slots && offset + width <= bytes);
+        assert(start + offset >= args && start + offset + width <= reserve);
+    }
+}
+
 static void compact_call_bound(void) {
     size_t words = nondet_size_t(), index = nondet_size_t();
     if (words <= MAX_STACK / 8) {
@@ -195,6 +209,7 @@ int main(void) {
     scalar_argument_layout();
     scalar_argument_spans();
     aggregate_result_fields();
+    memory_result_bounds();
     compact_call_bound();
     packed_bound();
     dynamic_slice_bound();

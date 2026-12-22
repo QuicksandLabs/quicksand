@@ -99,7 +99,7 @@ static bool compact_signature(Instance *i) {
     if (i->exported || i->external_variant || i->entry_dispatch || i->thread_entry || i->profile ||
         i->resources || i->pointers || i->recursive || i->tail_loop || i->tail_slots ||
         i->needs_cleanup || i->arrays || i->receiver_result || f->receiver || f->stack || f->heap || f->recursion ||
-        f->inlining == INLINE_CALL || f->test)
+        f->inlining == INLINE_CALL || f->test || (scalar_memory_result(i) && uses_pin(i, PIN_RESULT)))
         return false;
     return compact_result(i) && compact_arguments(i);
 }
@@ -208,7 +208,7 @@ void bound_compact_calls(Program *p) {
             Storage slot = body->storage[j];
             if (!slot.reg && (slot.offset || slot.zero_offset)) ++spill;
         }
-        size_t frame = compact_call_frame(spill + body->call_stack_bytes / 8, body->saved);
+        size_t frame = compact_call_frame(spill + body->call_stack_bytes / 8 + (scalar_memory_result(i) != 0), body->saved);
         if (frame > MAX_STACK) error(i->function->name, "frame exceeds native stack budget");
         body->compact_frame = (unsigned)frame;
         i->compact_frame = body->compact_frame;
