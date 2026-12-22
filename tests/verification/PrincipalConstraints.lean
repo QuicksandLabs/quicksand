@@ -122,4 +122,18 @@ theorem dimensionEncodingRange (n : Nat) (positive : 0 < n) (bounded : n ≤ 214
   unfold dimensionEncoding
   omega
 
+/-- A fixed input is accepted either from an exact static size fact or
+after an equality guard at the call boundary. A failed guard is not a
+successful argument transfer. This is the logical contract, not yet a
+refinement proof of the emitted guard. -/
+inductive FixedInput (expected : Nat) : Nat → Prop
+  | staticallyKnown : FixedInput expected expected
+  | guarded {actual : Nat} : actual = expected → FixedInput expected actual
+
+theorem fixedInputSound {actual expected : Nat}
+    (accepted : FixedInput expected actual) : actual = expected := by
+  cases accepted with
+  | staticallyKnown => rfl
+  | guarded equality => exact equality
+
 end Quicksand.PrincipalConstraints

@@ -1111,6 +1111,26 @@ static void solve_rest_spread(TypeSolver *s, TypeTermId source, const TypeTerm *
     error(site, "a rest spread requires a tuple, list or slice");
 }
 
+/* A constant-size input can be guarded at the call boundary. A statically
+   known fixed array must still match exactly; only an ordinary list needs
+   a dynamic length check. The effect belongs to the caller, not the callee. */
+static void solve_fixed_guard(TypeSolver *s, TypeTermId source, const TypeTerm *guard, Token *site) {
+    const TypeTerm *from = type_term(s, source), *formal = type_term(s, guard->result);
+    TypeTermId target = guard->result;
+    EffectRowId effects = guard->effects;
+    if (formal->kind != LIST_SHAPE || !formal->count) fatal("invalid fixed parameter guard");
+    if (from->kind == LIST_SHAPE && from->count) {
+        type_require_subtype(s, source, target, site);
+        return;
+    }
+    if (from->kind != LIST_SHAPE && !(from->kind == ATOM_SHAPE && type_plain_list(from->atom)))
+        error(site, "a fixed array parameter requires a list in principal inference");
+    TypeTermId plain = type_list_shape(s, formal->result, site);
+    s->nodes[plain].term.fresh = false;
+    type_require_subtype(s, source, plain, site);
+    type_reason_add(s, effects, 1u << P_INDEX);
+}
+
 static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
     for (; i < s->edge_count; ++i) {
         Bound bound = s->edges[i];
@@ -1128,6 +1148,10 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
         if (a->term.kind == SIZE_SHAPE || b->term.kind == SIZE_SHAPE) {
             if (a->term.kind != SIZE_SHAPE || b->term.kind != SIZE_SHAPE || a->term.atom != b->term.atom)
                 error(bound.site, "incompatible generic sizes in principal inference");
+            continue;
+        }
+        if (b->term.kind == FIXED_GUARD_SHAPE) {
+            solve_fixed_guard(s, bound.lower, &b->term, bound.site);
             continue;
         }
         if (b->term.kind == REST_SPREAD_SHAPE) {
@@ -1455,6 +1479,13 @@ TypeTermId type_fixed_list(TypeSolver *s, TypeTermId list, TypeTermId dimension,
     TypeTermId id = type_list_shape(s, item, site);
     s->nodes[id].term.fresh = fresh;
     shape_arguments(&s->nodes[id].term, &dimension, 1);
+    return id;
+}
+
+TypeTermId type_fixed_guard(TypeSolver *s, TypeTermId formal, EffectRowId effects, Token *site) {
+    TypeTermId id = shape(s, FIXED_GUARD_SHAPE, site);
+    s->nodes[id].term.result = formal;
+    s->nodes[id].term.effects = effects;
     return id;
 }
 

@@ -206,6 +206,7 @@ typedef struct {
     bool filled[MAX_ARGS], from_spread[MAX_ARGS];
     Token *sites[MAX_ARGS];
     Type rest_hint;
+    EffectRowId effects;
     int position;
     bool named;
 } PrincipalArguments;
@@ -286,6 +287,12 @@ static void put_term_argument(Inference *s, Function *f, TypeTermId callee, Prin
     }
     if (actual->filled[position] && !actual->from_spread[position])
         error(site, "parameter '%s' supplied twice", f->params[position].name->text);
+    if (f->params[position].shape && !(f->params[position].shape & SHAPE_VARIABLE)) {
+        TypeTermId formal = type_arguments_of(type_term(s->solver, callee))[position];
+        TypeTermId guard = type_fixed_guard(s->solver, formal, actual->effects, site);
+        type_require_subtype(s->solver, term, guard, site);
+        term = formal; // representation after the checked call boundary
+    }
     actual->values[position] = term;
     actual->filled[position] = true;
     actual->from_spread[position] = named_spread;
@@ -298,6 +305,11 @@ static void put_argument(Inference *s, const PrincipalScope *scope, Function *f,
     Type atomic = f->params[position].atomic;
     TypeTermId term = atomic ? principal_atomic_argument(s, scope, value, atomic) :
                               expression_type(s, scope, value, depth + 1);
+    if (f->params[position].shape && value->kind == ARRAY && value->a) {
+        uint32_t length = 0;
+        for (Node *item = value->a; item; item = item->next) ++length;
+        term = type_fixed_list(s->solver, term, type_size(s->solver, length, site), site);
+    }
     put_term_argument(s, f, callee, actual, position, term, site, spread && name);
 }
 
@@ -327,11 +339,13 @@ static bool put_tuple_spread(Inference *s, Function *f, TypeTermId callee, Princ
     return true;
 }
 
+static bool supported_principal_scheme(const Function *f, uint64_t *dimensions);
+
 static unsigned named_arguments(Inference *s, const PrincipalScope *scope, Function *f, TypeTermId callee,
                                 Node *call, TypeTermId *args, unsigned depth) {
     if (f->keywords || (f->rest && f->params[f->rest - 1].rest != TYPED_REST))
         unsupported(call->token, "this kind of rest arguments in principal inference");
-    PrincipalArguments actual = {0};
+    PrincipalArguments actual = {.effects = scope->effects};
     for (Node *arg = call->b; arg; arg = arg->next) {
         if (arg->mode) unsupported(arg->token, "these argument qualifiers in principal inference");
         Node *value = arg->a;
@@ -392,6 +406,7 @@ static unsigned named_arguments(Inference *s, const PrincipalScope *scope, Funct
         }
     }
     PrincipalScope defaults = {.function = f, .parent = scope, .in_default = true, .effects = scope->effects};
+    bool default_dimensions = false;
     int visible = f->count - f->captures;
     for (int j = 0; j < visible; ++j) {
         if (f->params[j].rest == TYPED_REST) {
@@ -403,9 +418,17 @@ static unsigned named_arguments(Inference *s, const PrincipalScope *scope, Funct
             Param *param = &f->params[j];
             if (!param->value) error(call->token, "missing argument '%s'", param->name->text);
             defaults.default_before = j;
+            if (!default_dimensions) {
+                default_dimensions = true;
+                (void)supported_principal_scheme(f, &defaults.dimensions);
+            }
             TypeTermId value = expression_type(s, &defaults, param->value, depth + 1);
-            actual.values[j] = value;
-            actual.sites[j] = param->name;
+            if (param->shape && param->value->kind == ARRAY && param->value->a) {
+                uint32_t length = 0;
+                for (Node *item = param->value->a; item; item = item->next) ++length;
+                value = type_fixed_list(s->solver, value, type_size(s->solver, length, param->name), param->name);
+            }
+            put_term_argument(s, f, callee, &actual, j, value, param->name, false);
         }
         TypeTermId formal = type_arguments_of(type_term(s->solver, callee))[j];
         if (f->params[j].rest != TYPED_REST) {
@@ -1298,6 +1321,10 @@ static void print_shape(const Inference *s, unsigned id) {
         printf(") -> ");
         print_shape(s, t->result);
         break;
+    case FIXED_GUARD_SHAPE:
+        printf("checked fixed-array input -> ");
+        print_shape(s, t->result);
+        break;
     case SIZE_SHAPE:
         printf("%u", t->atom & ~SIZE_ARGUMENT);
         break;
@@ -2127,7 +2154,16 @@ static bool supported_principal_scheme(const Function *f, uint64_t *dimensions) 
     bool typed[MAX_ARGS] = {0}, sized[MAX_ARGS] = {0}, application = false;
     unsigned budget = PRINCIPAL_DEPTH * 2;
     for (int j = 0; j < f->count; ++j) {
-        if (f->params[j].shape) return false; // bare fixed-array parameters need distinct shape inputs
+        const Param *parameter = &f->params[j];
+        if (parameter->shape) {
+            Type layout = scheme->parameters[j].variable ? scheme->parameters[j].variable : parameter->type;
+            if (!list_depth(layout) || string(layout)) return false;
+            if (parameter->shape & SHAPE_VARIABLE) {
+                unsigned index = parameter->shape & ~SHAPE_VARIABLE;
+                if (index >= scheme->count) return false;
+                sized[index] = true;
+            }
+        }
         Type app = scheme->parameters[j].application;
         if (!app) continue;
         if (!principal_application(app, scheme->count, typed, sized, &budget)) return false;
@@ -2260,6 +2296,12 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
         else if (a->atomic) scope.parameters[j] = type_atom(s->solver, ATOMIC_REF, a->name);
         else if (a->type) scope.parameters[j] = concrete_shape(s, a->type, f->module, a->name, depth + 1);
         else scope.parameters[j] = type_variable(s->solver, a->name);
+        if (a->shape) {
+            if (string(a->type)) unsupported(a->name, "a fixed string capacity in principal inference");
+            TypeTermId dimension = a->shape & SHAPE_VARIABLE ? formals[a->shape & ~SHAPE_VARIABLE] :
+                type_size(s->solver, a->shape, a->name);
+            scope.parameters[j] = type_fixed_list(s->solver, scope.parameters[j], dimension, a->name);
+        }
     }
     const FlowBinding *receiver_fields = NULL;
     if (instance_method(f) && updates_receiver(f) && f->count) {
@@ -2429,7 +2471,8 @@ static void solve_inference(Inference *s, const TypeTerm *type, Token *site) {
         error(site, "recursive principal inference needs a result grounded in a parameter or concrete type");
 }
 
-static Type call_shape(Program *p, Function *f, const Type *args, TypeSolver *solver, bool *recursive) {
+static Type call_shape(Program *p, Function *f, const Type *args, const Type *size_inputs,
+                       TypeSolver *solver, bool *recursive) {
     Inference s = {.solver = solver, .program = p};
     TypeTerm scheme = *type_term(s.solver, infer_function(&s, f, NULL, 0, NULL));
     Type bindings[MAX_ARGS] = {0};
@@ -2438,6 +2481,16 @@ static Type call_shape(Program *p, Function *f, const Type *args, TypeSolver *so
         TypeTermId actual = f->params[j].atomic && args[j] == ATOMIC_REF ? type_atom(s.solver, ATOMIC_REF, site) :
                                                                             concrete_shape(&s, args[j], f->module, site, 0);
         unsigned bound = type_arguments_of(&scheme)[j];
+        if (f->params[j].shape) {
+            uint32_t length = f->params[j].shape;
+            if (length & SHAPE_VARIABLE) {
+                unsigned index = length & ~SHAPE_VARIABLE;
+                if (!size_inputs || !(size_inputs[index] & SIZE_ARGUMENT))
+                    unsupported(site, "an unresolved fixed-array specialization size in principal inference");
+                length = size_inputs[index] & ~SIZE_ARGUMENT;
+            }
+            actual = type_fixed_list(s.solver, actual, type_size(s.solver, length, site), site);
+        }
         type_require_subtype(s.solver, actual, bound, site);
         if (f->scheme && f->scheme->parameters[j].variable) {
             Type template = f->scheme->parameters[j].variable;
@@ -2461,8 +2514,8 @@ static Type call_shape(Program *p, Function *f, const Type *args, TypeSolver *so
     return type_single_atom(s.solver, scheme.result);
 }
 
-void principal_check_call(Program *p, Function *f, const Type *args) {
-    (void)call_shape(p, f, args, type_solver(), NULL);
+void principal_check_call(Program *p, Function *f, const Type *args, const Type *bindings) {
+    (void)call_shape(p, f, args, bindings, type_solver(), NULL);
 }
 
 Type principal_recursive_seed(Program *p, Function *f, const Type *args) {
@@ -2475,7 +2528,7 @@ Type principal_recursive_seed(Program *p, Function *f, const Type *args) {
         return UNKNOWN;
     }
     bool recursive = false;
-    Type result = call_shape(p, f, args, type_solver_reserved(32, 64), &recursive);
+    Type result = call_shape(p, f, args, NULL, type_solver_reserved(32, 64), &recursive);
     catch_errors(previous);
     return recursive ? result : UNKNOWN;
 }

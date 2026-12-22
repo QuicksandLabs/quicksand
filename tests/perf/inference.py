@@ -25,6 +25,10 @@ def workloads(scale):
         "pair(x) { return Pair(1,x) }\n" +
         "\n".join(f"print(make(Box({n}), {n}).content.item, pair({n}).first)"
                   for n in range(180 * scale)),
+        "fixed generic parameters": "generic T,N\nfirst(T xs[N]) { return xs[0] }\n"
+        "generic N\nlength(int xs[N], n=N) { return n }\n"
+        "call(int n) { return first([n,n+1,n+2]),length([n,n+1,n+2]) }\n" +
+        "\n".join(f"print(call({n}))" for n in range(180 * scale)),
         "size-generic records": "generic T,N\nstruct Packet { T items[N] }\n"
         "generic T,N\nlength(Packet(T,N) p) { return N }\n"
         "generic T,N\nfirst(Packet(T,N) p) { return p.items[0] }\n"

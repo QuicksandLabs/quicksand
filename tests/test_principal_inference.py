@@ -1372,6 +1372,72 @@ print(get(make()))
         bad = "struct Fixed { int values[3] }\nbad() { return Fixed([1,2]) }"
         self.assertIn(b"incompatible generic sizes", self.report(bad, "bad", 1).stderr)
 
+    def test_principal_fixed_generic_parameters(self):
+        source = """
+generic T,N
+first(T values[N]) { return values[0] }
+generic N
+length(int values[N]) { return N }
+generic T,N
+same(T a[N], T b[N]) { return N }
+call() { return first([true,false]),length([1,2,3]),same([1,2],[3,4]) }
+print(call(),length([1,2]))
+"""
+        self.source(source)
+        expected = b"(true, 3, 2) 2\n"
+        self.assertEqual(self.command("run").stdout, expected)
+        for name in ("call", "first", "length", "same"):
+            self.assertEqual(self.command("run", "--check-principal", name).stdout, expected)
+        bad = "generic N\nsame(int a[N], int b[N]) { return N }\nbad() { return same([1],[2,3]) }"
+        self.assertIn(b"incompatible generic sizes", self.report(bad, "bad", 1).stderr)
+        bad = "generic N\nlength(int values[N]) { return N }\nbad(list(int) values) { return length(values) }"
+        self.assertIn(b"generic size requires a fixed array", self.report(bad, "bad", 1).stderr)
+
+    def test_principal_fixed_parameters_project_from_record(self):
+        source = """
+generic T,N
+struct Packet { T items[N] }
+generic T,N
+first(T values[N]) { return values[0] }
+generic T,N
+call(Packet(T,N) packet) { return first(packet.items) }
+int chosen(int values[3]) { return values[1] }
+relay() { return chosen([1,2,3]) }
+print(call(Packet([8,9])), relay())
+"""
+        self.source(source)
+        expected = b"8 2\n"
+        self.assertEqual(self.command("run").stdout, expected)
+        for name in ("call", "relay", "chosen"):
+            self.assertEqual(self.command("run", "--check-principal", name).stdout, expected)
+        bad = "int chosen(int values[3]) { return values[0] }\nbad() { return chosen([1,2]) }"
+        self.assertIn(b"incompatible generic sizes", self.report(bad, "bad", 1).stderr)
+
+    def test_principal_constant_fixed_parameter_guard_has_caller_outcome(self):
+        source = """
+int chosen(int values[3]) { return values[1] }
+caller(list(int) values) { return chosen(values) }
+print(caller([1,2,3]))
+match caller([1,2]) { panic(e) => print(e) ok(v) => print(v) }
+"""
+        self.source(source)
+        self.assertEqual(self.command("run").stdout, b"2\nOutOfBounds\n")
+        self.assertIn(b"OutOfBounds", self.report(source, "caller").stdout)
+        self.assertEqual(self.command("run", "--check-principal", "caller").stdout, b"2\nOutOfBounds\n")
+        bad = "int chosen(int values[3]) { return values[1] }\nint bad(list(int) values) { return chosen(values) }"
+        self.assertIn(b"an outcome exceeds the principal outcome bound", self.report(bad, "bad", 1).stderr)
+
+    def test_principal_fixed_size_defaults(self):
+        source = """
+generic N
+size(int values[N], n=N) { return n }
+call() { return size([1,2,3]), size([1,2],n=7) }
+print(call())
+"""
+        self.source(source)
+        self.assertEqual(self.command("run").stdout, b"(3, 7)\n")
+        self.assertEqual(self.command("run", "--check-principal", "call").stdout, b"(3, 7)\n")
+
     def test_nominal_generic_values_keep_the_same_layout(self):
         self.source("""
 class Item { int id }
