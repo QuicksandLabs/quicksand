@@ -192,6 +192,7 @@ static Ref aggregate_text(Check *s, Token *t, Ref v) {
 }
 
 Ref format_value(Check *s, Token *t, Ref v) {
+    v = refined_value(v);
     if (quantity(v.type)) return quantity_format(s, t, v);
     if (pointer_type(v.type)) error(t, "cannot format a safe pointer, dereference it first");
     Type type = unqualified(v.type), taint = v.type & TAINT;
@@ -222,6 +223,7 @@ Ref interpolate(Check *s, Node *n) {
     for (Node *part = n->a; part; part = part->next) {
         Ref v = temporary_value(s, part, UNKNOWN);
         if (pointer_type(v.type)) error(part->token, "cannot interpolate a safe pointer, dereference it first");
+        v = refined_value(v);
         Quantity *q = quantity(v.type);
         if (q) v = quantity_scalar(v);
         if (row_record(v.type)) unsupported(part->token, "interpolating a list of records");

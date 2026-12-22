@@ -527,7 +527,7 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
             statement(s, consumer->d);
             leave(s, scope);
         } else if (sum) {
-            Ref yielded = value(s, output->a, UNKNOWN);
+            Ref yielded = refined_value(value(s, output->a, UNKNOWN));
             if (!integer(yielded.type) && !floating(yielded.type))
                 error(output->a->token, "sum over a generator requires numeric values");
             result.type = yielded.type | taint;

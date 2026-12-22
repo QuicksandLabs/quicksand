@@ -37,7 +37,8 @@ static void prove(Check *s, Node *clause, Token *site) {
     }
 }
 
-static void clause_at(Check *s, Node *clause, Reason reason, Token *site, bool constant) {
+static void clause_at(Check *s, Node *clause, Reason reason, Token *site, bool constant, const char *violation,
+                      Token *failing) {
     Reason previous = s->contract;
     s->contract = reason;
     if (clause->mode) prove(s, clause, site);
@@ -46,12 +47,14 @@ static void clause_at(Check *s, Node *clause, Reason reason, Token *site, bool c
         Label *passed = label();
         Ref cond = compound ? branch_condition(s, clause->token, IF_TRUE, clause->a, passed, 0) :
                               predicate(s, clause->a);
-        if (constant && cond.known && !cond.bits && !s->unevaluated)
+        if (constant && cond.known && !cond.bits && !s->unevaluated) {
+            if (violation) error(site, "%s", violation);
             error(site, "constant construction violates the invariant at line %u", clause->token->line);
+        }
         Instruction *fail = NULL;
         if (!cond.known || !cond.bits) {
             if (!compound) jump(s, clause->token, IF_TRUE, cond.slot, passed);
-            fail = emit(s, clause->token, FAIL, 0, 0, 0, 0);
+            fail = emit(s, failing ? failing : clause->token, FAIL, 0, 0, 0, 0);
             fail->reasons = 1u << reason;
             fallible(s, fail, PANIC);
         }
@@ -68,17 +71,21 @@ static void clause_at(Check *s, Node *clause, Reason reason, Token *site, bool c
 }
 
 void check_clause(Check *s, Node *clause, Reason reason) {
-    clause_at(s, clause, reason, clause->token, false);
+    clause_at(s, clause, reason, clause->token, false, NULL, NULL);
 }
 
 void check_invariant(Check *s, Node *clause, Token *site, bool constant) {
-    clause_at(s, clause, P_INVARIANT, site, constant);
+    clause_at(s, clause, P_INVARIANT, site, constant, NULL, NULL);
+}
+
+void check_refinement(Check *s, Node *clause, Token *site, bool constant, const char *violation) {
+    clause_at(s, clause, P_INVARIANT, site, constant, violation, site);
 }
 
 void check_preconditions(Check *s, Function *f, Token *caller) {
     for (Node *n = f->contracts; n; n = n->next) {
         if (is(n->token, "requires") && n->mode == (caller != NULL))
-            clause_at(s, n, P_PRE, caller ? caller : n->token, false);
+            clause_at(s, n, P_PRE, caller ? caller : n->token, false, NULL, NULL);
     }
 }
 

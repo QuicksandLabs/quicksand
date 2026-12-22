@@ -279,6 +279,9 @@ void validate_invariants(Program *program);
 void check_mutation(Check *s, Token *site, Variable *root, Node *target);
 void check_tuple_mutation(Check *s, Node *pattern, Variable **roots);
 void check_invariant(Check *s, Node *clause, Token *site, bool constant);
+void check_refinement(Check *s, Node *clause, Token *site, bool constant, const char *violation);
+Ref refined_value(Ref v);
+Ref refine_value(Check *s, Token *site, Ref v, Type target, bool cast);
 Ref invoke_values(Check *s, Node *n, Function *f, Ref receiver, const Ref *values);
 Function *typed_operator_candidate(Module *module, Token *site, Operator op, Type left, Type right,
                                    Type *arguments);

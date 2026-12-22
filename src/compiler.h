@@ -168,7 +168,7 @@ struct Record {
     Function *properties, *constructor, *callable;
     struct CallableEntry *entries;
     Context *callable_context;
-    Node *invariants;
+    Node *invariants, *refinement;
     Token *self;
     unsigned method_count;
     bool transferable, view_capture;

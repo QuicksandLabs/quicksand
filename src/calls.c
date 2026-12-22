@@ -476,6 +476,7 @@ Ref invoke_values(Check *s, Node *n, Function *f, Ref receiver, const Ref *value
 static void print_value(Check *s, Token *t, int display, Ref v) {
     if (record(list_leaf(v.type)) && record(list_leaf(v.type))->callable) error(t, "cannot print a function value");
     if (pointer_type(v.type)) error(t, "cannot print a safe pointer, dereference it first");
+    v = refined_value(v);
     Quantity *q = quantity(v.type);
     if (q) {
         if (display) print_value(s, t, display, quantity_format(s, t, v));
@@ -1070,6 +1071,7 @@ Ref call(Check *s, Node *n, Type expected) {
         return convert(s, name, value, constructor, false);
     }
     Record *r = constructor ? record(constructor) : find_record(s->module, name);
+    if (r && r->refinement) return convert(s, name, single_argument(s, n, UNKNOWN), r->type, false);
     if (r) {
         if (generic_record(r) && expected && record_model(record(expected)) == r)
             r = record(expected);
@@ -1411,6 +1413,7 @@ Ref method(Check *s, Node *n, Type expected) {
                      is(t, "startswith") || is(t, "endswith");
     Ref v = temporary ? temporary_value(s, n->a, UNKNOWN) :
             is(t, "tag") && !n->b ? variant_source(s, n->a, UNKNOWN) : value(s, n->a, UNKNOWN);
+    v = refined_value(v);
     if (quantity(v.type)) return quantity_method(s, n, v);
     if (table_type(v.type)) {
         if (is(t, "join")) {
