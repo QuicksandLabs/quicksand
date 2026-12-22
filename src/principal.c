@@ -416,14 +416,42 @@ static Record *aggregate_target(const PrincipalScope *scope, Node *call, int *va
     return NULL;
 }
 
+static bool principal_application(Type type, unsigned count, bool *typed, unsigned *budget);
+static TypeTermId generic_application(Inference *s, Type pattern, const TypeTermId *formals,
+                                      Module *module, Token *site, unsigned depth);
+
 static unsigned principal_aggregate(Inference *s, const PrincipalScope *scope, Node *call,
                                     Record *result, int variant, unsigned depth) {
     Record *shape = variant < 0 ? result : record(result->fields[variant].type);
-    if (!shape || generic_record(result) || (result->application && result->application->open) ||
+    bool generic = generic_record(result);
+    if (!shape || (!generic && result->application && result->application->open) ||
         result->constructor || result->capability || result->view_of || result->pool || result->links ||
         result->base || result->invariants || result->destroyers || (result->tag_type && variant < 0) ||
         shape->count > MAX_ARGS)
         unsupported(call->token, "this aggregate constructor in principal inference");
+    TypeTermId formals[MAX_ARGS] = {0};
+    Type pattern = UNKNOWN;
+    unsigned formal_count = 0;
+    if (generic) {
+        const Scheme *scheme = model_scheme(result);
+        if (!scheme || scheme->dimensions || scheme->count > MAX_ARGS)
+            unsupported(call->token, "this generic aggregate constructor in principal inference");
+        formal_count = scheme->count;
+        pattern = receiver_pattern(result);
+        bool typed[MAX_ARGS] = {0};
+        unsigned budget = PRINCIPAL_DEPTH * 2;
+        if (!principal_application(pattern, formal_count, typed, &budget))
+            unsupported(call->token, "this generic aggregate constructor in principal inference");
+        bool seen[MAX_ARGS] = {0};
+        for (int j = 0; j < shape->count; ++j) {
+            Type type = shape->fields[j].type;
+            if (!open_type(type)) continue;
+            if (!(type & TYPE_VARIABLE) || list_depth(type) || pointer_type(type) ||
+                variable_index(type) >= formal_count || seen[variable_index(type)])
+                unsupported(call->token, "this shared or compound generic constructor field in principal inference");
+            seen[variable_index(type)] = true;
+        }
+    }
     bool provided[MAX_ARGS] = {0};
     unsigned count = 0;
     for (Node *arg = call->b; arg; arg = arg->next) {
@@ -439,10 +467,21 @@ static unsigned principal_aggregate(Inference *s, const PrincipalScope *scope, N
             error(arg->token, "cannot construct a record with a private field");
         if (field->shape) unsupported(arg->token, "this fixed field in principal inference");
         unsigned actual = expression_type(s, scope, arg->a, depth + 1);
-        unsigned expected = concrete_shape(s, field->type, scope->function->module, arg->token, depth + 1);
-        type_require_subtype(s->solver, actual, expected, arg->token);
+        if (generic && open_type(field->type)) {
+            if (type_term(s->solver, actual)->kind == LITERAL_SHAPE)
+                unsupported(arg->token, "this contextual generic constructor literal in principal inference");
+            formals[variable_index(field->type)] = actual;
+        } else {
+            unsigned expected = concrete_shape(s, field->type, scope->function->module, arg->token, depth + 1);
+            type_require_subtype(s->solver, actual, expected, arg->token);
+        }
     }
     if (count != (unsigned)shape->count) error(call->token, "missing field in constructor");
+    if (generic) {
+        for (unsigned j = 0; j < formal_count; ++j)
+            if (!formals[j]) unsupported(call->token, "this unbound generic constructor argument in principal inference");
+        return generic_application(s, pattern, formals, scope->function->module, call->token, depth + 1);
+    }
     return concrete_shape(s, result->type, scope->function->module, call->token, depth + 1);
 }
 

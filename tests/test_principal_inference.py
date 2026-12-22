@@ -1054,6 +1054,53 @@ bad(Envelope(int,bool) envelope) { return wrong(envelope) }
 """
         self.assertIn(b"incompatible types", self.report(wrong, "bad", 1).stderr)
 
+    def test_generic_aggregate_construction_infers_fields_and_fresh_nominal_arguments(self):
+        source = """
+generic T
+struct Box { T item; int serial }
+make(x, int serial) { return Box(item = x, serial = serial) }
+generic T
+T unwrap(Box(T) box) { return box.item }
+generic T
+T relay(T value) { return unwrap(make(value, 7)) }
+result(int n, bool flag) {
+    print(relay(n), unwrap(make(flag, 2)), make(n, 3).serial)
+}
+result(12, true)
+"""
+        report = self.report(source, "make").stdout
+        self.assertIn(b"make(x: t0, serial: int) -> Box(t0)", report)
+        self.assertEqual(self.command("lower", "--principal", "make", "--no-cache", "-j4").stdout, report)
+        self.assertEqual(self.command("run").stdout, b"12 true 3\n")
+        self.assertEqual(self.command("run", "--check-principal", "result").stdout, b"12 true 3\n")
+
+    def test_generic_aggregate_construction_rejects_invalid_fields_and_nominal_mismatch(self):
+        source = """
+generic T
+struct Box { T item; int serial }
+generic T
+struct Other { T item; int serial }
+generic T
+T other(Other(T) box) { return box.item }
+"""
+        for body, diagnostic in (
+            ("bad(x) { return Box(x, false) }", b"incompatible types"),
+            ("bad(x) { return Box(item = x, item = x) }", b"duplicate field"),
+            ("bad(x) { return Box(x) }", b"missing field"),
+            ("bad(x) { return other(Box(x, 1)) }", b"incompatible generic record applications"),
+        ):
+            with self.subTest(body=body):
+                self.assertIn(diagnostic, self.report(source + body, "bad", 1).stderr)
+
+    def test_generic_aggregate_construction_leaves_contextual_literals_and_shared_fields_unresolved(self):
+        for source in (
+            "generic T\nstruct Box { T item }\nmake() { return Box(4) }\nprint(make().item)",
+            "generic T\nstruct Pair { T first; T second }\nmake(x) { return Pair(x, x) }\nprint(make(4).first)",
+        ):
+            self.source(source)
+            self.assertEqual(self.command("run").stdout, b"4\n")
+            self.assertIn(b"unsupported feature", self.report(source, "make", 1).stderr)
+
     def test_principal_generic_record_applications_do_not_accept_size_parameters(self):
         source = """
 generic T, N
