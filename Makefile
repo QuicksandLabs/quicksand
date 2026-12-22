@@ -7,6 +7,7 @@ THREADS = -pthread
 TEST_JOBS ?= 1
 FUZZ_JOBS ?= 4
 FUZZ_MODE ?= fork
+FUZZ_RESULTS ?=
 ifneq ($(FUZZ_MODE),fork)
 ifneq ($(FUZZ_MODE),exec)
 $(error FUZZ_MODE must be fork or exec)
@@ -265,7 +266,7 @@ release-check:
 	python3 -B tests/release.py $(RELEASE_ARGS)
 
 fuzz: build/qs-sanitize $(FUZZ_DRIVER)
-	QS=build/qs-sanitize python3 -B tests/fuzz.py --cases $(FUZZ_CASES) --jobs $(FUZZ_JOBS) $(if $(FUZZ_DRIVER),--fork-driver $(FUZZ_DRIVER))
+	QS=build/qs-sanitize python3 -B tests/fuzz.py --cases $(FUZZ_CASES) --jobs $(FUZZ_JOBS) $(if $(FUZZ_DRIVER),--fork-driver $(FUZZ_DRIVER)) $(if $(FUZZ_RESULTS),--results "$(FUZZ_RESULTS)")
 
 examples: qs
 	python3 -B tests/example_runner.py $(EXAMPLE_ARGS)

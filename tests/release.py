@@ -186,7 +186,8 @@ def main():
         split = worker_counts(names, args.jobs, args.fuzz_mode)
         checks = [
             ("fuzz", gcc, [*make, "-j1", gcc_cc, "fuzz", f"FUZZ_JOBS={split['fuzz']}",
-                           "FUZZ_CASES=256" if args.smoke else "FUZZ_CASES=50000", f"FUZZ_MODE={args.fuzz_mode}"]),
+                           "FUZZ_CASES=256" if args.smoke else "FUZZ_CASES=50000", f"FUZZ_MODE={args.fuzz_mode}",
+                           f"FUZZ_RESULTS={logs / 'fuzz-status.bin'}"]),
             ("sanitize", gcc, [*make, "-j1", gcc_cc, "sanitize", f"TEST_JOBS={split['sanitize']}"]),
             ("gcc-test", gcc, [*make, "-j1", gcc_cc, "test", f"TEST_JOBS={split['gcc-test']}"]),
         ]
