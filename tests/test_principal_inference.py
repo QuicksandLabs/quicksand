@@ -2026,6 +2026,57 @@ print(unpack(17, true), unpack(5, false), typed((8, true)))
         self.assertEqual(self.command("run", "--check-principal", "unpack").stdout, b"17 5 8\n")
         self.assertEqual(self.command("run", "--check-principal", "typed").stdout, b"17 5 8\n")
 
+    def test_named_tuple_symbols_projection_destructuring_and_spread(self):
+        self.source("""
+pair(x, flag) { return (value=x, chosen=flag) }
+unpack(x, flag) {
+    let result = pair(x, flag)
+    let number, selected = result
+    return result.value if selected else number
+}
+typed((int value, bool chosen) argument) { return argument.value }
+plain((int, bool) argument) { return argument.0 }
+combine(int x, int y=9) { return x*10+y }
+spread(int n) {
+    let opts=(y=n,x=2)
+    return combine(...opts, x=7)
+}
+invoke_named(f, int n) {
+    let opts=(y=n,x=2)
+    return f(...opts, x=7)
+}
+options(int n) { return (y=n,x=2) }
+computed(int n) { return combine(...options(n), x=7) }
+forward_opts(values) { return combine(...values, x=7) }
+relay(int n) { return forward_opts(options(n)) }
+print(unpack(17,true),unpack(5,false),typed((value=8,chosen=true)),
+      plain((value=6,chosen=false)),spread(3),invoke_named(combine,4),computed(5),forward_opts((y=6,x=2)),relay(7))
+""")
+        proof = self.command("lower", "--principal", "pair").stdout
+        self.assertIn(b"-> (value: t0, chosen: t1)", proof)
+        pending=self.command("lower","--principal","forward_opts").stdout
+        self.assertIn(b"deferred spread combine",pending)
+        self.assertIn(b"effects ...",pending)
+        expected=b"17 5 8 6 73 74 75 76 77\n"
+        for name in ("unpack","typed","plain","spread","invoke_named","computed","forward_opts","relay"):
+            self.assertEqual(self.command("run", "--check-principal", name).stdout, expected)
+
+    def test_named_tuple_symbolic_labels_reject_mismatch(self):
+        for code, diagnostic in (
+            ("bad(x) { return (value=x, chosen=true).missing }", b"tuple requires field 'missing'"),
+            ("bad(x) { return (value=x, value=true) }", b"duplicate tuple field"),
+            ("bad(x) { return (value=x, true) }", b"positional argument after named argument"),
+        ):
+            with self.subTest(source=code):
+                result=self.report(code, "bad", 1)
+                self.assertIn(diagnostic,result.stderr)
+        self.source("""
+expect((int first, int second) value) { return value.first }
+bad(int x) { return expect((second=x,first=2)) }
+print(bad(3))
+""")
+        self.assertIn(b"tuple field names differ",self.command("check","--check-principal","bad",status=1).stderr)
+
     def test_principal_tuple_positions_are_checked(self):
         out = self.report("bad(x) { return (x, true).2 }", "bad", 1)
         self.assertIn(b"tuple position out of range", out.stderr)

@@ -56,6 +56,11 @@ def workloads(scale):
         "relay(list(int) xs) { return rest(3,...xs,7) }\n"
         "pair(int x, int y) { let values=(x,y); return combine(1,...values) }\n" +
         "\n".join(f"print(relay([{n},{n+1}]),pair({n},{n+1}))" for n in range(180 * scale)),
+        "computed named tuple spreads": "options(int n) { return (step=n,value=2) }\n"
+        "combine(int value,int step=9) { return value*10+step }\n"
+        "forward(opts) { return combine(...opts,value=7) }\n"
+        "run(int n) { let pair=options(n); return pair.step,forward(pair),combine(...options(n),value=8) }\n" +
+        "\n".join(f"print(run({n}))" for n in range(180 * scale)),
         "chains of named calls": "id(x) { return x }\n" +
         "\n".join(f"relay{n}(x) {{ return id(id(x)) }}\nprint(relay{n}({n}))"
                   for n in range(180 * scale)),

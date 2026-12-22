@@ -23,7 +23,7 @@ typedef struct {
     TypeTermId result, inline_args[TYPE_INLINE_ARGUMENTS];
     const TypeTermId *extra_args;
     union { Token *field; const TypeCallArgument *call_arguments; };
-    Node *literal;
+    union { Node *literal; Token *const *tuple_names; };
     Module *scope;
     const struct TypeRule *rule;
     bool writable, fresh, dictionary, flat, member, indexed, integer_index, write_value, fixed_scalar, call_application;
@@ -141,6 +141,8 @@ TypeTermId type_predicate_join(TypeSolver *s, TypeTermId left, TypeTermId right,
 TypeTermId type_generator_sum(TypeSolver *s, TypeTermId item, EffectRowId effects, Module *module, Token *site);
 TypeTermId type_range_operation(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site);
 TypeTermId type_tuple_shape(TypeSolver *s, const TypeTermId *fields, unsigned count, Token *site);
+TypeTermId type_positional_spread_shape(TypeSolver *s, const TypeTermId *fields, unsigned count, Token *site);
+TypeTermId type_named_tuple_shape(TypeSolver *s, const TypeTermId *fields, Token *const *names, unsigned count, Token *site);
 TypeTermId type_rest_spread(TypeSolver *s, TypeTermId list, TypeTermId item, bool exact, Token *site);
 TypeTermId type_variant_shape(TypeSolver *s, Token *variant, Module *scope, const TypeTermId *fields, unsigned count);
 TypeTermId type_pattern_binding(TypeSolver *s, Token *name, TypeTermId result);

@@ -71,13 +71,20 @@ typedef struct PrincipalCallable {
     struct PrincipalCallable *next;
 } PrincipalCallable;
 
+typedef struct PrincipalOpenCall {
+    Function *function;
+    TypeTermId application;
+    struct PrincipalOpenCall *next;
+} PrincipalOpenCall;
+
 typedef struct {
     TypeSolver *solver;
     Program *program;
     OperatorSpecialization *operators;
     PrincipalMethod *methods;
     PrincipalCallable *callables;
-    bool cyclic;
+    PrincipalOpenCall *open_calls;
+    bool cyclic, concrete;
 } Inference;
 
 typedef struct {
@@ -357,11 +364,13 @@ static bool put_tuple_spread(Inference *s, Function *f, TypeTermId callee, Princ
     if (term->kind == TUPLE_SHAPE) {
         unsigned count = term->count;
         TypeTermId fields[MAX_ARGS];
+        Token *const *names = term->tuple_names;
         if (count > MAX_ARGS) error(site, "too many spread arguments");
         for (unsigned j = 0; j < count; ++j) fields[j] = type_arguments_of(term)[j];
         for (unsigned j = 0; j < count; ++j) {
-            int position = argument_position(f, actual, NULL, site);
-            put_term_argument(s, f, callee, actual, position, fields[j], site, false);
+            Token *name = names ? names[j] : NULL;
+            int position = argument_position(f, actual, name, site);
+            put_term_argument(s, f, callee, actual, position, fields[j], site, name != NULL);
         }
         return true;
     }
@@ -458,7 +467,7 @@ static bool put_spread_requirement(Inference *s, Function *f, TypeTermId callee,
                 int position = argument_position(f, actual, NULL, site);
                 put_term_argument(s, f, callee, actual, position, items[j], site, false);
             }
-            TypeTermId tuple = type_tuple_shape(s->solver, items, remaining, site);
+            TypeTermId tuple = type_positional_spread_shape(s->solver, items, remaining, site);
             type_require_subtype(s->solver, spread, tuple, site);
             return true;
         }
@@ -1090,7 +1099,8 @@ static unsigned application_arguments(Inference *s, const PrincipalScope *scope,
         const TypeTerm *term = type_term(s->solver, spread);
         if (term->kind == TUPLE_SHAPE) {
             for (unsigned j = 0; j < term->count; ++j)
-                add_application_argument(args, metadata, &count, type_arguments_of(term)[j], NULL, arg->token, true);
+                add_application_argument(args, metadata, &count, type_arguments_of(term)[j],
+                                         term->tuple_names ? term->tuple_names[j] : NULL, arg->token, true);
             continue;
         }
         Type atom = type_single_atom(s->solver, spread);
@@ -1107,6 +1117,22 @@ static unsigned application_arguments(Inference *s, const PrincipalScope *scope,
         }
     }
     return count;
+}
+
+static bool deferred_named_spread(const PrincipalScope *scope, const Function *f, Node *call,
+                                  const PrincipalCallable *closure) {
+    if (f->keywords || (f->captures && !closure) || (f->rest && f->params[f->rest - 1].rest != TYPED_REST))
+        return false;
+    for (const PrincipalScope *p = scope; p; p = p->parent)
+        if (p->function == f) return false;
+    for (int j = 0; j < f->count; ++j)
+        if (f->params[j].atomic || f->params[j].shape) return false;
+    bool spread = false;
+    for (Node *arg = call->b; arg; arg = arg->next) {
+        if (arg->mode) return false;
+        if (arg->a->kind == SPREAD && arg->a->a->kind != TUPLE) spread = true;
+    }
+    return spread;
 }
 
 static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
@@ -1259,12 +1285,14 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
     }
     case TUPLE: {
         TypeTermId fields[MAX_ARGS];
+        Token *names[MAX_ARGS];
         unsigned count = 0;
         for (Node *item = n->a; item; item = item->next) {
-            if (count == MAX_ARGS || item->name) unsupported(item->token, "this tuple item in principal inference");
+            if (count == MAX_ARGS) error(item->token, "too many tuple fields");
+            names[count] = item->name;
             fields[count++] = expression_type(s, scope, item->a, depth + 1);
         }
-        return type_tuple_shape(s->solver, fields, count, n->token);
+        return type_named_tuple_shape(s->solver, fields, names, count, n->token);
     }
     case GENERATOR: case COMPREHENSION: case QUANTIFIER:
         return principal_generator(s, scope, n, depth, false);
@@ -1425,9 +1453,12 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         TypeTermId args[MAX_ARGS];
         TypeCallArgument metadata[MAX_ARGS];
         unsigned count = 0;
-        if (named) {
+        bool deferred = named && deferred_named_spread(scope, named, n, closure);
+        if (named && !deferred) {
             count = named_arguments(s, scope, named, callee, n, args, depth, closure);
-        } else if (n->kind != METHOD) {
+        } else if (deferred || n->kind != METHOD) {
+            if (deferred)
+                remember_callable(s, callee, named, closure ? closure->captures : NULL, closure ? closure->writable : NULL);
             count = application_arguments(s, scope, n, args, metadata, depth);
         } else {
             for (Node *arg = n->b; arg; arg = arg->next) {
@@ -1469,7 +1500,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         EffectRowId effects = type_effect_row(s->solver, n->token);
         if (!named && type_term(s->solver, callee)->kind != FUNCTION_SHAPE)
             type_defer_callable_effect(s->solver, callee, effects);
-        TypeTermId callable = named ? type_function(s->solver, args, count, result, effects, n->token) :
+        TypeTermId callable = named && !deferred ? type_function(s->solver, args, count, result, effects, n->token) :
             type_function_application(s->solver, args, metadata, count, result, effects, n->token);
         type_require_subtype(s->solver, callee, callable, n->token);
         type_effect_include(s->solver, effects, scope->effects, n->token);
@@ -1619,6 +1650,7 @@ static void print_shape(const Inference *s, unsigned id) {
         printf("(");
         for (unsigned i = 0; i < t->count; ++i) {
             if (i) printf(", ");
+            if (t->tuple_names) printf("%s: ", t->tuple_names[i]->text);
             print_shape(s, type_arguments_of(t)[i]);
         }
         printf(")");
@@ -2898,7 +2930,13 @@ static bool infer_callable_application(void *context, TypeTermId arrow, TypeTerm
             }
             if (put_spread_requirement(s, f, fresh, &actual, type_arguments_of(&call)[j],
                                        arg.site, trailing, exact_trailing)) continue;
-            unsupported(arg.site, "this unresolved higher-order argument spread in principal inference");
+            if (s->concrete || type_single_atom(s->solver, type_arguments_of(&call)[j]))
+                unsupported(arg.site, "this unresolved higher-order argument spread in principal inference");
+            PrincipalOpenCall *pending = allocate(sizeof(*pending));
+            *pending = (PrincipalOpenCall){f, application, s->open_calls};
+            s->open_calls = pending;
+            type_effect_add(s->solver, call.effects, 0, true);
+            return true;
         }
         int position = argument_position(f, &actual, arg.name, arg.site);
         if (f->params[position].atomic)
@@ -2925,7 +2963,7 @@ static void solve_inference(Inference *s, const TypeTerm *type, Token *site) {
 
 static Type call_shape(Program *p, Function *f, const Type *args, const Type *size_inputs,
                        TypeSolver *solver, bool *recursive) {
-    Inference s = {.solver = solver, .program = p};
+    Inference s = {.solver = solver, .program = p, .concrete = true};
     TypeTerm scheme = *type_term(s.solver, infer_function(&s, f, NULL, 0, NULL, NULL));
     Type bindings[MAX_ARGS] = {0};
     for (unsigned j = 0; j < scheme.count; ++j) {
@@ -3318,6 +3356,11 @@ void principal_type(Program *p, const char *name) {
         print_shape(s, edge.lower);
         printf(" <: ");
         print_shape(s, edge.upper);
+        printf("\n");
+    }
+    for (const PrincipalOpenCall *call = s->open_calls; call; call = call->next) {
+        printf("  deferred spread %s: ", call->function->name->text);
+        print_shape(s, call->application);
         printf("\n");
     }
     for (const ComputedSize *size = type_computed_sizes(s->solver); size; size = size->next) {

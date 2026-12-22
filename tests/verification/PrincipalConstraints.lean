@@ -246,4 +246,29 @@ theorem distinctLabelWritesCommute (slots : Nat → Option LabelBinding)
   · exact absurd (ki.symm.trans kj) different
   all_goals simp [writeLabel, ki, kj, different, Ne.symm different]
 
+def tupleLabelsAdmit : List (Option Nat) → List (Option Nat) → Bool
+  | [], [] => true
+  | source :: sources, target :: targets =>
+      (target.isNone || source == target) && tupleLabelsAdmit sources targets
+  | _, _ => false
+
+theorem namedTupleLabelOrder (source target : List Nat) :
+    tupleLabelsAdmit (source.map some) (target.map some) = true ↔ source = target := by
+  induction source generalizing target with
+  | nil => cases target <;> simp [tupleLabelsAdmit]
+  | cons source sources ih =>
+      cases target with
+      | nil => simp [tupleLabelsAdmit]
+      | cons target targets => simp [tupleLabelsAdmit, ih]
+
+theorem namedTupleErasesLabels (names : List Nat) :
+    tupleLabelsAdmit (names.map some) (names.map (fun _ => none)) = true := by
+  induction names with
+  | nil => rfl
+  | cons name names ih => simp [tupleLabelsAdmit, ih]
+
+theorem positionalTupleCannotInventLabel (name : Nat) (source target : List (Option Nat)) :
+    tupleLabelsAdmit (none :: source) (some name :: target) = false := by
+  simp [tupleLabelsAdmit]
+
 end Quicksand.PrincipalConstraints

@@ -49,6 +49,11 @@ typedef struct TextCapacityGuard {
     struct TextCapacityGuard *next;
 } TextCapacityGuard;
 
+typedef struct DeferredApplication {
+    Bound bound;
+    struct DeferredApplication *next;
+} DeferredApplication;
+
 typedef struct CallableEffect {
     TypeTermId callee;
     EffectRowId row;
@@ -60,6 +65,7 @@ struct TypeSolver {
     Bound *edges;
     EffectRow *rows;
     CallableEffect *call_effects;
+    DeferredApplication *deferred_applications;
     unsigned row_count, row_capacity;
     TypeStore *stores, *last_store;
     TypeEquality *same;
@@ -923,6 +929,10 @@ static Record *tuple_atom(const TypeTerm *term) {
     return record_type && record_type->type == term->atom && record_type->tuple ? record_type : NULL;
 }
 
+static Token *tuple_label(const TypeTerm *term, const Record *tuple, unsigned position) {
+    return tuple ? tuple->fields[position].name : term->tuple_names ? term->tuple_names[position] : NULL;
+}
+
 static void solve_tuple(TypeSolver *s, const TypeTerm *lower, const TypeTerm *upper, Token *site) {
     Record *a = tuple_atom(lower), *b = tuple_atom(upper);
     unsigned left_count = a ? (unsigned)a->count : lower->count;
@@ -930,6 +940,11 @@ static void solve_tuple(TypeSolver *s, const TypeTerm *lower, const TypeTerm *up
     if (left_count != right_count) error(site, "tuple shapes have different arities");
     const TypeTermId *left = type_arguments_of(lower), *right = type_arguments_of(upper);
     for (unsigned j = 0; j < left_count; ++j) {
+        Token *source_name = tuple_label(lower, a, j), *target_name = tuple_label(upper, b, j);
+        if (target_name && (!source_name || !is(source_name, target_name->text)))
+            error(site, "tuple field names differ in principal inference");
+        if (!b && upper->call_application && source_name)
+            unsupported(site, "a named tuple spread whose labels are not yet resolved in principal inference");
         unsigned from = a ? type_atom(s, a->fields[j].type, site) : left[j];
         unsigned to = b ? type_atom(s, b->fields[j].type, site) : right[j];
         type_require_subtype(s, from, to, site);
@@ -940,19 +955,21 @@ static bool solve_tuple_access(TypeSolver *s, const TypeTerm *from, const TypeTe
     Record *tuple = tuple_atom(from);
     if (to->kind != FIELD_SHAPE || (!tuple && from->kind != TUPLE_SHAPE)) return false;
     const Token *field = to->field;
-    if (field->kind != NUMBER) {
-        if (!tuple) error(site, "an unnamed tuple requires a positional field");
-        int position = lookup_field(tuple, to->field);
-        if (position < 0) error(site, "tuple requires field '%s'", field->text);
-        unsigned target = to->result;
-        unsigned item = type_atom(s, tuple->fields[position].type, site);
-        type_require_subtype(s, item, target, site);
-        return true;
-    }
-    char *end;
-    unsigned long position = strtoul(field->text, &end, 10);
     unsigned count = tuple ? (unsigned)tuple->count : from->count;
-    if (*end || position >= count) error(site, "tuple position out of range");
+    unsigned long position = count;
+    if (field->kind != NUMBER) {
+        if (!count || !tuple_label(from, tuple, 0)) error(site, "an unnamed tuple requires a positional field");
+        for (unsigned j = 0; j < count; ++j)
+            if (is(field, tuple_label(from, tuple, j)->text)) {
+                position = j;
+                break;
+            }
+        if (position == count) error(site, "tuple requires field '%s'", field->text);
+    } else {
+        char *end;
+        position = strtoul(field->text, &end, 10);
+        if (*end || position >= count) error(site, "tuple position out of range");
+    }
     unsigned target = to->result;
     unsigned element = tuple ? type_atom(s, tuple->fields[position].type, site) : type_arguments_of(from)[position];
     type_require_subtype(s, element, target, site);
@@ -1155,7 +1172,7 @@ static void solve_rest_spread(TypeSolver *s, TypeTermId source, const TypeTerm *
         if (count > MAX_ARGS) error(site, "too many spread arguments");
         if (!tuple) for (unsigned j = 0; j < count; ++j) fields[j] = type_arguments_of(from)[j];
         for (unsigned j = 0; j < count; ++j) {
-            if (tuple && tuple->fields[j].name) error(site, "a named spread needs named parameters");
+            if (tuple_label(from, tuple, j)) error(site, "a named spread needs named parameters");
             TypeTermId value = tuple ? type_atom(s, tuple->fields[j].type, site) : fields[j];
             if (exact) type_require_same(s, value, item, site);
             else type_require_subtype(s, value, item, site);
@@ -1261,6 +1278,38 @@ static void solve_fixed_guard(TypeSolver *s, TypeTermId source, const TypeTerm *
     type_reason_add(s, effects, 1u << P_INDEX);
 }
 
+static bool application_has_spread(const TypeTerm *term) {
+    if (!term->call_arguments) return false;
+    for (unsigned j = 0; j < term->count; ++j)
+        if (term->call_arguments[j].spread) return true;
+    return false;
+}
+
+static bool spread_application_grounded(TypeSolver *s, const TypeTerm *term) {
+    for (unsigned j = 0; j < term->count; ++j) {
+        if (!term->call_arguments[j].spread) continue;
+        TypeTermId id = type_arguments_of(term)[j];
+        const TypeTerm *value = type_term(s, id);
+        if (value->kind != TUPLE_SHAPE && value->kind != LIST_SHAPE && !type_single_atom(s, id))
+            return false;
+    }
+    return true;
+}
+
+static bool solve_deferred_application(TypeSolver *s, bool force) {
+    for (DeferredApplication **link = &s->deferred_applications; *link; link = &(*link)->next) {
+        DeferredApplication *entry = *link;
+        if (++s->work > SOLVER_WORK) error(entry->bound.site, "type solver work limit reached");
+        Bound bound = entry->bound;
+        if (!force && !spread_application_grounded(s, type_term(s, bound.upper))) continue;
+        *link = entry->next;
+        if (!s->callable_inference(s->callable_context, bound.lower, bound.upper, bound.site))
+            unsupported(bound.site, "an argument spread without a resolved callable signature in principal inference");
+        return true;
+    }
+    return false;
+}
+
 static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
     for (; i < s->edge_count; ++i) {
         Bound bound = s->edges[i];
@@ -1358,8 +1407,15 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
             continue;
         }
         if (a->term.kind == FUNCTION_SHAPE && b->term.kind == FUNCTION_SHAPE && b->term.call_application &&
-            s->callable_inference &&
-            s->callable_inference(s->callable_context, bound.lower, bound.upper, bound.site)) continue;
+            s->callable_inference) {
+            if (application_has_spread(&b->term)) {
+                DeferredApplication *entry = allocate(sizeof(*entry));
+                *entry = (DeferredApplication){bound, s->deferred_applications};
+                s->deferred_applications = entry;
+                continue;
+            }
+            if (s->callable_inference(s->callable_context, bound.lower, bound.upper, bound.site)) continue;
+        }
         // A named application is not a positional function subtyping
         // relation. Only a resolved lexical callable can associate names
         // with formals; never silently treat an unknown label as a position.
@@ -1492,7 +1548,8 @@ void type_solve(TypeSolver *s) {
     do {
         do {
             next = solve_type_edges(s, next);
-        } while (solve_dimensions(s) || solve_operations(s, false) || solve_operations(s, true));
+        } while (solve_dimensions(s) || solve_operations(s, false) || solve_operations(s, true) ||
+                 solve_deferred_application(s, false));
         defaulted = false;
         for (TypeDefault *entry = s->defaults; entry; entry = entry->next) {
             TypeSlot *slot = &s->nodes[entry->term];
@@ -1517,6 +1574,7 @@ void type_solve(TypeSolver *s) {
             }
             defaulted = true;
         }
+        if (!defaulted) defaulted = solve_deferred_application(s, true);
     } while (defaulted);
     // A known input can seed a monomorphic cycle, but further bounds must not
     // change the representation assumed when its operators were discharged.
@@ -1666,10 +1724,34 @@ TypeTermId type_rest_spread(TypeSolver *s, TypeTermId list, TypeTermId item, boo
     return id;
 }
 
-TypeTermId type_tuple_shape(TypeSolver *s, const TypeTermId *fields, unsigned count, Token *site) {
+TypeTermId type_named_tuple_shape(TypeSolver *s, const TypeTermId *fields, Token *const *names, unsigned count, Token *site) {
     if (count > MAX_ARGS) error(site, "too many tuple fields");
     TypeTermId id = shape(s, TUPLE_SHAPE, site);
-    shape_arguments(&s->nodes[id].term, fields, count);
+    TypeTerm *term = &s->nodes[id].term;
+    shape_arguments(term, fields, count);
+    term->field = site;
+    if (names && count) {
+        for (unsigned j = 0; j < count; ++j) {
+            if (!!names[j] != !!names[0]) error(site, "tuple elements must all be named or all positional");
+            for (unsigned k = 0; names[j] && k < j; ++k)
+                if (is(names[j], names[k]->text)) error(names[j], "duplicate tuple field");
+        }
+        if (names[0]) {
+            Token **labels = allocate((size_t)count * sizeof(*labels));
+            memcpy(labels, names, (size_t)count * sizeof(*labels));
+            term->tuple_names = labels;
+        }
+    }
+    return id;
+}
+
+TypeTermId type_tuple_shape(TypeSolver *s, const TypeTermId *fields, unsigned count, Token *site) {
+    return type_named_tuple_shape(s, fields, NULL, count, site);
+}
+
+TypeTermId type_positional_spread_shape(TypeSolver *s, const TypeTermId *fields, unsigned count, Token *site) {
+    TypeTermId id = type_tuple_shape(s, fields, count, site);
+    s->nodes[id].term.call_application = true;
     return id;
 }
 
@@ -1991,6 +2073,15 @@ static Type concrete_lower_bound(const TypeSolver *s, TypeTermId id, unsigned de
         slot->term.kind == RECORD_SHAPE || slot->term.kind == SIZE_SHAPE ||
         slot->term.kind == TEXT_CAPACITY_SHAPE)
         return slot->term.atom;
+    if (slot->term.kind == TUPLE_SHAPE) {
+        Field fields[MAX_ARGS];
+        for (unsigned j = 0; j < slot->term.count; ++j) {
+            Type item = concrete_lower_bound(s, type_arguments_of(&slot->term)[j], depth + 1);
+            if (!item || item == VOID || item == NEVER || item & SIZE_ARGUMENT) return UNKNOWN;
+            fields[j] = (Field){.type = item, .name = tuple_label(&slot->term, NULL, j)};
+        }
+        return tuple_type(slot->term.field, fields, (int)slot->term.count);
+    }
     if (slot->term.kind == LIST_SHAPE) {
         Type item = concrete_lower_bound(s, slot->term.result, depth + 1);
         return type_plain_list(item) || type_atom_set(unqualified(item)) || integer(item) || string(item) ?
