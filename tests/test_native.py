@@ -726,6 +726,77 @@ inspect(read_line(stdin))
         self.assertNotIn(b"noinline inspect, typed argument frame ABI", self.command("lower").stdout)
         self.assertEqual(self.command("run", stdin=b"aaaa\n").stdout, b"true 4 2\n")
 
+    def test_whole_text_forwarding_across_call_graph(self):
+        source = """
+noinline parse_number(tainted str text) { return int.parse(text) }
+noinline relay(tainted str text, tainted bool select) {
+    saved = text
+    if select { saved = "7" }
+    return parse_number(saved)
+}
+noinline first(tainted str text, tainted bool select) { return relay(text, select) }
+run() {
+    text = read_line(stdin)
+    select = text.len() > 2
+    print(first(text, select), relay(text, false))
+}
+run()
+"""
+        self.source(source)
+        report = self.command("lower").stdout
+        for name in (b"parse_number", b"relay", b"first"):
+            self.assertIn(b"noinline " + name + b", typed argument frame ABI", report)
+        self.assertEqual(self.command("run", stdin=b"12\n").stdout, b"12 12\n")
+        self.assertEqual(self.command("run", stdin=b"123\n").stdout, b"7 123\n")
+        self.source(source.replace("relay(text, false)", "relay(text[::2], false)"))
+        report = self.command("lower").stdout
+        for name in (b"parse_number", b"relay", b"first"):
+            self.assertNotIn(b"noinline " + name + b", typed argument frame ABI", report)
+        self.assertEqual(self.command("run", stdin=b"123\n").stdout, b"7 13\n")
+
+    def test_whole_text_forwarding_dependency_preserves_independent_calls(self):
+        self.source("""
+noinline from_text(tainted str text) { return int.parse(text) }
+noinline from_literal(str text) { return int.parse(text) }
+noinline relay(tainted str text) { return from_text(text) + from_literal("5") }
+run() {
+    text = read_line(stdin)
+    print(relay(text[::2]))
+}
+run()
+""")
+        report = self.command("lower").stdout
+        for name in (b"from_text", b"relay"):
+            self.assertNotIn(b"noinline " + name + b", typed argument frame ABI", report)
+        self.assertIn(b"noinline from_literal, typed argument frame ABI", report)
+        self.assertEqual(self.command("run", stdin=b"123\n").stdout, b"18\n")
+
+    def test_whole_text_forwarding_mixed_owned_alias_fallback(self):
+        self.source("""
+noinline parse_number(tainted str text) { return int.parse(text) }
+noinline relay(tainted str text) {
+    saved = text
+    saved = read_line(stdin)
+    return parse_number(saved)
+}
+run() { print(relay(read_line(stdin))) }
+run()
+""")
+        report = self.command("lower").stdout
+        self.assertNotIn(b"noinline relay, typed argument frame ABI", report)
+        self.assertEqual(self.command("run", stdin=b"12\n7\n").stdout, b"7\n")
+
+    def test_whole_text_forwarding_rejects_owned_escape(self):
+        self.source("""
+noinline echo(str text) { return text }
+noinline outer(str text) { return echo(text).len() }
+print(outer("abc"))
+""")
+        report = self.command("lower").stdout
+        self.assertNotIn(b"noinline echo, typed argument frame ABI", report)
+        self.assertNotIn(b"noinline outer, typed argument frame ABI", report)
+        self.assertEqual(self.command("run").stdout, b"3\n")
+
     def test_owned_scalar_list_layout_and_copy_on_write(self):
         self.source("""
 scan(int n) {

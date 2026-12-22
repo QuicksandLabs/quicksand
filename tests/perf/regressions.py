@@ -426,6 +426,18 @@ consume() {{
 }}
 consume()
 """, f"{(size * 42) & 0x7fffffff} 2\n".encode(), b"42\n"),
+        "whole-text-forwarding-frames": Case(f"""
+noinline parse_number(tainted str text) {{ return int.parse(text) }}
+noinline relay(tainted str text) {{ return parse_number(text) }}
+noinline measure(tainted str text) {{ return relay(text) + 1 }}
+consume() {{
+    text = read_line(stdin)
+    wrap int total = 0
+    for i in 1..{size} {{ total += (wrap int)measure(text) }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(size * 43) & 0x7fffffff}\n".encode(), b"42\n"),
         "whole-text-predicate-frames": Case(f"""
 noinline classify(tainted str text, str query) {{
     if text.startswith(query) && query in text && text.count(query) == 2 {{ return 1 }}

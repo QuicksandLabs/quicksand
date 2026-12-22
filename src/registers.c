@@ -9,6 +9,7 @@
 #include "rows.h"
 #include "unit.h"
 #include "text_origin.h"
+#include "argument_layout.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -221,6 +222,27 @@ static int argument_inputs(Instruction *op) {
     return 1;
 }
 
+typedef struct {
+    ArgumentLayout *layouts;
+    ArgumentDependency *edges;
+    size_t edge_count, capacity;
+} ArgumentGraph;
+
+static void argument_dependency(ArgumentGraph *graph, Instance *required, Instance *dependent) {
+    if (required == dependent) return;
+    if (graph->edge_count >= graph->capacity) fatal("invalid typed argument dependency count");
+    require_argument_layout(graph->layouts, graph->edges, graph->edge_count++, required->ordinal, dependent->ordinal);
+}
+
+static bool candidate_text_slot(Instance *i, int slot) {
+    return slot > 0 && slot <= i->arguments && slot <= 64 &&
+           (i->typed_text_arguments & (UINT64_C(1) << (slot - 1)));
+}
+
+static bool direct_argument_edge(Instruction *op) {
+    return op->op == INVOKE && !op->dispatch && !op->tail && !op->writes_receiver;
+}
+
 static bool text_predicate_shape(Instance *i, Instruction *op) {
     TextKernel kernel = text_kernel(op);
     return ((kernel == TEXT_FIND && op->target) ||
@@ -229,9 +251,10 @@ static bool text_predicate_shape(Instance *i, Instruction *op) {
            op->a > 0 && op->a < i->slots && op->b > 0 && op->b < i->slots;
 }
 
-static bool local_whole_copy(Instance *i, Instruction *op) {
-    return op->op == COPY && byte_string((Type)op->imm) && op->a > i->arguments &&
-           op->dst > i->arguments && !op->b && !op->c && !op->target && !op->reasons;
+static bool candidate_whole_copy(Instance *i, Instruction *op) {
+    return op->op == COPY && byte_string((Type)op->imm) &&
+           (op->a > i->arguments || candidate_text_slot(i, op->a)) && op->a < i->slots &&
+           op->dst > i->arguments && op->dst < i->slots && !op->b && !op->c && !op->target && !op->reasons;
 }
 
 static bool text_argument_member(TextOrigin *groups, int slot) {
@@ -246,7 +269,8 @@ static bool text_argument_range(TextOrigin *groups, int slots, int first, int co
     return false;
 }
 
-static bool read_whole_arguments(Instance *i, uint64_t mask) {
+static bool read_whole_arguments(Instance *i, ArgumentGraph *graph) {
+    uint64_t mask = i->typed_text_arguments;
     if (!mask) return true;
     TextOrigin *groups = allocate((size_t)i->slots * sizeof(*groups));
     TextOrigin *aliases = allocate((size_t)i->slots * sizeof(*aliases));
@@ -258,13 +282,17 @@ static bool read_whole_arguments(Instance *i, uint64_t mask) {
             op->op == ACQUIRE || op->op == GROUP_ENTER || op->op == SCHED_OPEN || op->op == UNWIND_DUTIES)
             whole_owner = false;
         if (text_predicate_shape(i, op)) text_origin_link(groups, op->a, op->b);
-        if (local_whole_copy(i, op)) {
+        if (candidate_whole_copy(i, op)) {
             text_origin_link(groups, op->a, op->dst);
             text_origin_link(aliases, op->a, op->dst);
         }
     }
-    for (int j = 1; j <= i->arguments; ++j)
-        if (mask & (UINT64_C(1) << (j - 1))) text_origin_mark(groups, j);
+    for (int j = 1; j <= i->arguments; ++j) {
+        if (!(mask & (UINT64_C(1) << (j - 1)))) continue;
+        text_origin_mark(groups, j);
+        aliases[j].defined = true;
+        kinds[text_origin_root(aliases, j)] = 1;
+    }
     for (int j = 1; j <= i->arguments; ++j)
         if (text_argument_member(groups, j) && !(mask & (UINT64_C(1) << (j - 1)))) return false;
     for (Instruction *op = i->first; op; op = op->next) {
@@ -272,7 +300,7 @@ static bool read_whole_arguments(Instance *i, uint64_t mask) {
         if (text_argument_range(groups, i->slots, op->dst, argument_outputs(op))) {
             if (op->dst <= i->arguments || argument_outputs(op) != 1) return false;
             int root = text_origin_root(aliases, op->dst);
-            if (!whole_owner || !local_whole_copy(i, op)) {
+            if (!whole_owner || !candidate_whole_copy(i, op)) {
                 unsigned char kind = op->op == TEXT && !op->target && !op->reasons ? 1 :
                                      whole_owner && op->op == INPUT && !op->a && !op->b && !op->c ? 2 : 0;
                 if (!kind || (kinds[root] && kinds[root] != kind)) return false;
@@ -288,7 +316,15 @@ static bool read_whole_arguments(Instance *i, uint64_t mask) {
         if (text_argument_range(groups, i->slots, op->c, third)) return false;
         if (!a && !b) continue;
         if (whole_owner && text_predicate_shape(i, op) && argument_inputs(op) == 1 && other == 1 && a && b) continue;
-        if (whole_owner && local_whole_copy(i, op) && a && !b) continue;
+        if (whole_owner && candidate_whole_copy(i, op) && a && !b) continue;
+        if (whole_owner && direct_argument_edge(op) && a && !b && op->callee->typed_text_arguments) {
+            int count = argument_inputs(op);
+            if (op->a <= 0 || op->a >= i->slots || count > i->slots - op->a) return false;
+            for (int j = 0; j < count; ++j)
+                if (text_argument_member(groups, op->a + j) && !candidate_text_slot(op->callee, j + 1)) return false;
+            argument_dependency(graph, op->callee, i);
+            continue;
+        }
         if (b || argument_inputs(op) != 1) return false;
         if (op->op == LENGTH || (op->op == COUNT && !op->b && byte_string(instruction_type(op->imm))) ||
             (op->op == PRINT && byte_string((Type)op->imm)) || (op->op == PARSE_INT && !op->b)) continue;
@@ -319,7 +355,7 @@ static bool frame_argument_types(Instance *i) {
         if (!r || !plain_result(type) || r->has_subclass || r->bytes > 16) return false;
         slots += r->slots;
     }
-    if (slots != i->arguments || !read_whole_arguments(i, whole)) return false;
+    if (slots != i->arguments) return false;
     i->typed_text_arguments = whole;
     return true;
 }
@@ -328,7 +364,10 @@ static TextOrigin *text_origins(Instance *i) {
     if (i->pointers || i->resources) return NULL;
     TextOrigin *origins = allocate((size_t)i->slots * sizeof(*origins));
     for (int j = 0; j < i->slots; ++j) origins[j].parent = j;
-    for (int j = 1; j <= i->arguments; ++j) origins[j].blocked = true;
+    for (int j = 1; j <= i->arguments; ++j) {
+        if (candidate_text_slot(i, j)) origins[j].defined = origins[j].whole = true;
+        else origins[j].blocked = true;
+    }
     for (Instruction *op = i->first; op; op = op->next) {
         if (!op->dst || op->op == DROP || op->op >= KEEP_ALIVE) continue;
         TextOrigin *dst = origins + op->dst;
@@ -389,43 +428,78 @@ static bool mixed_argument_program(Program *p) {
 void select_typed_arguments(Program *p) {
     if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library || p->has_tasks ||
         p->contexts || p->cpu_regions || !mixed_argument_program(p)) return;
-    bool any = false;
+    bool any = false, any_text = false;
     for (Instance *i = p->instances; i; i = i->next) {
         i->compact_visit = 0;
         i->typed_text_arguments = 0;
         i->typed_arguments = i != p->main && argument_frame(i);
         if (!i->typed_arguments) i->typed_text_arguments = 0;
         any |= i->typed_arguments;
+        any_text |= i->typed_text_arguments != 0;
     }
     if (!any) return;
+    unsigned count = 0;
+    ArgumentGraph graph = {0};
+    unsigned *ordinals = NULL;
+    size_t *queue = NULL;
+    if (any_text) {
+        graph.layouts = allocate((size_t)p->instance_count * sizeof(*graph.layouts));
+        ordinals = allocate((size_t)p->instance_count * sizeof(*ordinals));
+        queue = allocate((size_t)p->instance_count * sizeof(*queue));
+        for (Instance *i = p->instances; i; i = i->next) {
+            if (count >= (unsigned)p->instance_count) fatal("invalid typed argument graph");
+            ordinals[count] = i->ordinal;
+            i->ordinal = count++;
+            for (Instruction *op = i->first; op; op = op->next)
+                if (direct_argument_edge(op) && op->callee->typed_text_arguments) ++graph.capacity;
+        }
+        if (graph.capacity > (SIZE_MAX / sizeof(*graph.edges) - 1) / 2) fatal("typed argument graph is too large");
+        graph.capacity = 2 * graph.capacity + 1;
+        graph.edges = allocate(graph.capacity * sizeof(*graph.edges));
+        graph.edge_count = 1;
+        for (Instance *i = p->instances; i; i = i->next)
+            if (i->typed_arguments && !read_whole_arguments(i, &graph)) i->typed_arguments = false;
+    }
     for (Instance *i = p->instances; i; i = i->next) {
         TextOrigin *origins = NULL;
         bool inspected = false;
         for (Resource *r = i->resources; r; r = r->next)
             if (r->cleanup) r->cleanup->typed_arguments = false;
         for (Instruction *op = i->first; op; op = op->next) {
-            if (op->op == INVOKE && !op->dispatch && !op->tail && !op->writes_receiver) {
+            if (direct_argument_edge(op)) {
                 Instance *callee = op->callee;
                 callee->compact_visit = 3;
-                if (callee->typed_arguments && callee->typed_text_arguments) {
+                if (callee->typed_text_arguments) {
                     if (!inspected) {
                         origins = text_origins(i);
                         inspected = true;
                     }
                     uint64_t whole = callee->typed_text_arguments;
+                    bool borrowed = false;
                     while (whole) {
                         unsigned j = (unsigned)__builtin_ctzll(whole);
                         whole &= whole - 1;
-                        if (!origins || !text_origin_whole(origins, op->a + (int)j)) callee->typed_arguments = false;
+                        int slot = op->a + (int)j;
+                        if (!origins || !text_origin_whole(origins, slot)) callee->typed_arguments = false;
+                        else if (text_origin_root(origins, slot) <= i->arguments) borrowed = true;
                     }
+                    if (borrowed) argument_dependency(&graph, i, callee);
                 }
                 continue;
             }
             for (size_t j = 0; j < target_count(op); ++j) target_at(op, j)->typed_arguments = false;
         }
     }
+    if (graph.layouts) {
+        for (Instance *i = p->instances; i; i = i->next)
+            graph.layouts[i->ordinal].enabled = i->typed_arguments && i->compact_visit == 3;
+        close_argument_layouts(graph.layouts, graph.edges, count, queue);
+    }
     for (Instance *i = p->instances; i; i = i->next) {
-        i->typed_arguments &= i->compact_visit == 3;
+        if (graph.layouts) {
+            i->typed_arguments = graph.layouts[i->ordinal].enabled;
+            i->ordinal = ordinals[i->ordinal];
+        } else i->typed_arguments &= i->compact_visit == 3;
         if (!i->typed_arguments) i->typed_text_arguments = 0;
         if (i->typed_arguments && i->storage) {
             i->storage = NULL;
@@ -686,7 +760,7 @@ static void link_layout(Range *ranges, int dst, int src) {
 }
 
 static bool whole_copy(Instance *fn, Instruction *op) {
-    return local_whole_copy(fn, op);
+    return candidate_whole_copy(fn, op);
 }
 
 static bool whole_text_operation(Instance *fn, Instruction *op) {
@@ -1050,6 +1124,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
     fn->reads_cpu |= entry_cpu(fn);
     pc = 0;
     ranges[0].pinned = true;
+    for (int j = 1; j <= fn->arguments; ++j)
+        if (typed_text_argument(fn, j - 1)) ranges[j].text_literal = true;
     for (Instruction *op = fn->first; op; op = op->next) {
         ++pc;
         if (loops) {
@@ -1243,7 +1319,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             slot->text_home = TEXT_HOME_VALUE;
         }
     }
-    for (int j = fn->arguments + 1; copied_text && j < fn->slots; ++j) {
+    for (int j = fn->typed_text_arguments ? 1 : fn->arguments + 1; copied_text && j < fn->slots; ++j) {
         Range *r = &ranges[j];
         if (!r->text_group) continue;
         Range *root = &ranges[layout_root(ranges, j)];
@@ -1251,7 +1327,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         if (r->text_literal) root->text_literal = true;
         if (r->pinned || !fn->storage[j].text_home) root->pinned = true;
     }
-    for (int j = fn->arguments + 1; copied_text && j < fn->slots; ++j) {
+    for (int j = fn->typed_text_arguments ? 1 : fn->arguments + 1; copied_text && j < fn->slots; ++j) {
         Range *r = &ranges[j];
         if (!r->text_group) continue;
         Range *root = &ranges[layout_root(ranges, j)];
