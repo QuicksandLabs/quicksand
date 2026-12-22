@@ -1552,6 +1552,27 @@ print(pad("xyz"),scratch([9,8,7]))
             self.assertEqual(self.command("run", "--check-principal", name).stdout, expected)
         self.assertIn(b"(checked positive integer)", self.report(source, "scratch").stdout)
 
+    def test_principal_fixed_sizes_from_immutable_local_constants(self):
+        source = """
+generic N
+scratch(int values[N]) {
+    const extra = 2
+    let capacity = N + extra
+    mut int buffer[capacity] = 0
+    buffer[0] = values[0]
+    return buffer.len(),buffer[0]
+}
+local() { const n = 257; int values[n+1] = 0; return sizeof values }
+print(scratch([9,8,7]),local())
+"""
+        self.source(source)
+        expected = b"(5, 9) 1032\n"
+        self.assertEqual(self.command("run").stdout, expected)
+        for name in ("scratch", "local"):
+            self.assertEqual(self.command("run", "--check-principal", name).stdout, expected)
+        bad = "bad(int n) { let capacity=n; mut int values[capacity]=0; return values }"
+        self.assertIn(b"compile-time expression", self.report(bad,"bad",1).stderr)
+
     def test_principal_computed_fixed_size_errors(self):
         for expression in ("2 - 2", "floordiv(1, 0)", "2147483647 + 1"):
             source = f"bad() {{ int values[{expression}] = 0; return values }}"

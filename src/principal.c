@@ -17,6 +17,7 @@ typedef struct FlowBinding {
     Token *name;
     unsigned type;
     const struct FlowBinding *previous;
+    Node *constant;
     bool writable, table_value, fixed;
     Type atomic;
 } FlowBinding;
@@ -37,7 +38,7 @@ static bool principal_atom(Type type) {
 }
 
 static bool plain_binding(Node *n) {
-    return n->kind == ASSIGN && n->mode <= 2 && !n->name && !n->bound &&
+    return n->kind == ASSIGN && n->mode <= 3 && !n->name && !n->bound &&
            (!n->type || (n->mode && principal_atom(n->type))) && !n->row_layout && n->a->kind == IDENT && !is(n->a->token, "_");
 }
 
@@ -1625,7 +1626,8 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
                 type = driver->freeze(driver_state, type, name);
             }
             FlowBinding *entry = count < INLINE_LOCALS ? &locals[count++] : allocate(sizeof(*entry));
-            *entry = (FlowBinding){.name = name, .type = type, .previous = bindings, .writable = n->mode == 2};
+            *entry = (FlowBinding){.name = name, .type = type, .previous = bindings, .writable = n->mode == 2,
+                                   .constant = n->mode != 2 && (!n->type || n->type == I32) ? n->b : NULL};
             bindings = entry;
         } else if (((n->kind == ASSIGN && !n->mode && !n->type && !n->name && !n->bound) || n->kind == UPDATE) &&
                    (n->a->kind == INDEX || n->a->kind == FIELD || n->a->kind == DEREFERENCE) &&
@@ -1819,6 +1821,14 @@ static const DimensionExpression *dimension_expression(const PrincipalScope *sco
             value->kind = DIMENSION_FORMAL;
             value->formal = scope->formals[index];
             return value;
+        }
+    }
+    if (n->kind == IDENT) {
+        const FlowBinding *local = local_binding(scope->locals, n->token);
+        if (local && local->constant && !local->writable) {
+            PrincipalScope declaration = *scope;
+            declaration.locals = local->previous;
+            return dimension_expression(&declaration, local->constant, depth + 1);
         }
     }
     if (n->kind == LITERAL && n->token->kind == NUMBER && !n->name) {
