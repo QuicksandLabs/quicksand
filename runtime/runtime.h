@@ -547,6 +547,25 @@ void sort_cells64(State *, unsigned char *, size_t, Type);
 int rt_sort_packed64(State *, PackedList *, Type);
 int rt_sort_slice64(State *, PackedSlice *, Type);
 int rt_sort_dynamic_slice64(State *, DynamicSlice *, Type);
+
+
+#define DECLARE_PACKED_COMPARE(name) \
+uint64_t rt_compare_pp_##name(State *, const PackedList *, const PackedList *, unsigned); \
+uint64_t rt_compare_pv_##name(State *, const PackedList *, const void *, int32_t, unsigned); \
+uint64_t rt_compare_vp_##name(State *, const void *, const PackedList *, int32_t, unsigned); \
+uint64_t rt_compare_vv_##name(State *, const void *, const void *, int32_t, int32_t, unsigned);
+DECLARE_PACKED_COMPARE(bool)
+DECLARE_PACKED_COMPARE(i8)
+DECLARE_PACKED_COMPARE(u8)
+DECLARE_PACKED_COMPARE(i16)
+DECLARE_PACKED_COMPARE(u16)
+DECLARE_PACKED_COMPARE(i32)
+DECLARE_PACKED_COMPARE(u32)
+DECLARE_PACKED_COMPARE(i64)
+DECLARE_PACKED_COMPARE(u64)
+DECLARE_PACKED_COMPARE(f32)
+DECLARE_PACKED_COMPARE(f64)
+#undef DECLARE_PACKED_COMPARE
 int rt_new_dynamic_slice(State *s, DynamicSlice *dst, unsigned info);
 int rt_clone_dynamic_slice(State *s, DynamicSlice *dst, const DynamicSlice *src, Type type);
 int rt_push_dynamic_slice(State *s, DynamicSlice *slice, uint64_t bits, Type type);

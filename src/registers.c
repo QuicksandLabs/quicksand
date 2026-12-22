@@ -508,7 +508,7 @@ typedef struct {
 enum { DYNAMIC_BYTE_STRIDE = INT32_MIN };
 
 static void packed_list_homes(Instance *fn, Range *ranges) {
-    unsigned view_count = 0, extensions = 0;
+    unsigned view_count = 0, pairs = 0;
     for (int j = 1; j < fn->slots; ++j) ranges[j].available = 0;
     for (Instruction *op = fn->first; op; op = op->next) {
         Type type = instruction_type(op->imm);
@@ -542,13 +542,22 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
             mark_list_width(&ranges[op->a], width);
             continue;
         }
+        if (packed_comparison(op) && op->a > fn->arguments && op->b > fn->arguments) {
+            mark_list_width(&ranges[op->a], width);
+            mark_list_width(&ranges[op->b], width);
+            pin_layout(ranges, op->dst, 1, true);
+            layout_root(ranges, op->a);
+            layout_root(ranges, op->b);
+            ++pairs;
+            continue;
+        }
         if (packed_extension(op) && op->a > fn->arguments && op->dst > fn->arguments) {
             ranges[op->dst].contiguous_only = true;
             mark_list_width(&ranges[op->dst], width);
             mark_list_width(&ranges[op->a], width);
             layout_root(ranges, op->dst);
             layout_root(ranges, op->a);
-            ++extensions;
+            ++pairs;
             continue;
         }
         int mutated = packed_mutation_list(op);
@@ -606,7 +615,7 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
     int *parents = NULL;
     bool *blocked = NULL;
     int32_t *strides = NULL;
-    if (view_count || extensions) {
+    if (view_count || pairs) {
         size_t slots = (size_t)fn->slots;
         parents = allocate(slots * sizeof(*parents));
         blocked = allocate(slots * sizeof(*blocked));
@@ -619,6 +628,10 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
         SliceEdge *edges = allocate(((size_t)view_count + 1) * sizeof(*edges));
         unsigned edge_count = 0, begin = 0, end = 0;
         for (Instruction *op = fn->first; op; op = op->next) {
+            if (packed_comparison(op) && op->a > fn->arguments && op->b > fn->arguments) {
+                link_dependency(parents, layout_root(ranges, op->a), layout_root(ranges, op->b));
+                continue;
+            }
             if (packed_extension(op) && op->a > fn->arguments && op->dst > fn->arguments) {
                 link_dependency(parents, layout_root(ranges, op->a), layout_root(ranges, op->dst));
                 continue;
@@ -847,6 +860,9 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 }
                 if (op->b) ranges[op->b].pinned = true;
                 touch(&ranges[op->dst], pc, block + 1, weight, true);
+            } else if (whole_owner && packed_lists && packed_comparison(op)) {
+                ranges[op->a].pinned = ranges[op->b].pinned = true;
+                touch(&ranges[op->dst], pc, block + 1, weight, true);
             } else if (whole_owner && packed_lists && packed_extension(op)) {
                 ranges[op->a].pinned = ranges[op->dst].pinned = true;
             } else if (whole_owner && packed_lists && packed_mutation_list(op)) {
@@ -1034,6 +1050,9 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 if (op->op == REMOVE || op->op == INSERT) ranges[op->b].pinned = true;
                 if (op->op == INSERT) ranges[op->a].pinned = true;
             }
+            if (packed_comparison(op) && (!compact_list_storage(&fn->storage[op->a]) ||
+                                           !compact_list_storage(&fn->storage[op->b])))
+                ranges[op->dst].pinned = true;
             int searched = packed_search_list(op);
             if (searched && !compact_list_storage(&fn->storage[searched])) {
                 ranges[op->dst].pinned = true;
@@ -1546,6 +1565,8 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (!op->native || vector_op(op)) return false;
             break;
         case COMPARE: case STRING_OP: case FIND: case COUNT: case SUBSTRING:
+            if (packed_comparison(op) && compact_list_storage(&fn->storage[op->a]) &&
+                compact_list_storage(&fn->storage[op->b])) break;
             if (packed_search_list(op) && compact_list_storage(&fn->storage[packed_search_list(op)])) break;
             if (whole_text_predicate(fn, op) && whole_storage(fn, op->a) && whole_storage(fn, op->b)) break;
             if (!op->native || vector_op(op)) return false;

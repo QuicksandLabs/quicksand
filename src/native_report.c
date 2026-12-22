@@ -415,6 +415,15 @@ void native_report(Program *p, Instance *i) {
             if (searched && (i->storage[searched].list_home || i->storage[searched].slice_home))
                 name = format("typed %s scalar list %s", i->storage[searched].packed || i->storage[searched].list_home ?
                               "contiguous" : "strided", op->op == COUNT ? "count" : op->op == FIND ? "index" : "membership");
+            if (packed_comparison(op) && (i->storage[op->a].list_home || i->storage[op->a].slice_home) &&
+                (i->storage[op->b].list_home || i->storage[op->b].slice_home))
+                name = "typed scalar list comparison";
+            if (packed_extension(op) && (i->storage[op->a].list_home || i->storage[op->a].slice_home) &&
+                (i->storage[op->dst].list_home || i->storage[op->dst].slice_home))
+                name = "typed scalar list extension, copy on write";
+            int mutated = packed_mutation_list(op);
+            if (mutated && (i->storage[mutated].list_home || i->storage[mutated].slice_home) && name)
+                name = format("%s, typed scalar list", name);
             TextKernel kernel = text_kernel(op);
             if (name && (kernel == TEXT_FIND || kernel == TEXT_COUNT || kernel == TEXT_CONTAINS) &&
                 i->storage[op->a].text_home && (!op->b || i->storage[op->b].text_home))

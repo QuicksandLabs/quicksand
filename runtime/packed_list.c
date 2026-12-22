@@ -594,3 +594,55 @@ PACKED_SORT(name, Home, room, 64, 8)
 PACKED_SORT_WIDTHS(packed, PackedList, packed_mutation_room)
 PACKED_SORT_WIDTHS(slice, PackedSlice, slice_mutation_room)
 PACKED_SORT_WIDTHS(dynamic_slice, DynamicSlice, dynamic_room)
+
+typedef struct {
+    const unsigned char *data;
+    size_t length;
+} CellSpan;
+
+static inline CellSpan list_cells(const PackedList *list) {
+    return (CellSpan){packed_data(list), list->length};
+}
+
+static inline CellSpan view_cells(const void *source) {
+    PackedSlice view;
+    __builtin_memcpy(&view, source, sizeof(view));
+    return (CellSpan){view.allocation ? view.allocation->data + view.offset : NULL, view.length};
+}
+
+#define PACKED_COMPARE(name, item) \
+uint64_t rt_compare_pp_##name(State *s, const PackedList *a, const PackedList *b, unsigned op) { \
+    (void)s; \
+    CellSpan left = list_cells(a), right = list_cells(b); \
+    int32_t width = (int32_t)element_bytes(item); \
+    return relation((Operator)op, scalar_span_order(left.data, left.length, width, right.data, right.length, width, item)); \
+} \
+uint64_t rt_compare_pv_##name(State *s, const PackedList *a, const void *b, int32_t sb, unsigned op) { \
+    (void)s; \
+    CellSpan left = list_cells(a), right = view_cells(b); \
+    return relation((Operator)op, scalar_span_order(left.data, left.length, (int32_t)element_bytes(item), \
+                                                   right.data, right.length, sb, item)); \
+} \
+uint64_t rt_compare_vp_##name(State *s, const void *a, const PackedList *b, int32_t sa, unsigned op) { \
+    (void)s; \
+    CellSpan left = view_cells(a), right = list_cells(b); \
+    return relation((Operator)op, scalar_span_order(left.data, left.length, sa, \
+                                                   right.data, right.length, (int32_t)element_bytes(item), item)); \
+} \
+uint64_t rt_compare_vv_##name(State *s, const void *a, const void *b, int32_t sa, int32_t sb, unsigned op) { \
+    (void)s; \
+    CellSpan left = view_cells(a), right = view_cells(b); \
+    return relation((Operator)op, scalar_span_order(left.data, left.length, sa, right.data, right.length, sb, item)); \
+}
+
+PACKED_COMPARE(bool, BOOL)
+PACKED_COMPARE(i8, I8)
+PACKED_COMPARE(u8, U8)
+PACKED_COMPARE(i16, I16)
+PACKED_COMPARE(u16, U16)
+PACKED_COMPARE(i32, I32)
+PACKED_COMPARE(u32, U32)
+PACKED_COMPARE(i64, I64)
+PACKED_COMPARE(u64, U64)
+PACKED_COMPARE(f32, F32)
+PACKED_COMPARE(f64, F64)

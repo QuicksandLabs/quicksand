@@ -80,4 +80,15 @@ static inline bool scalar_mutation_index(uint32_t length, uint64_t bits, bool re
     return true;
 }
 
+static inline __attribute__((always_inline)) int scalar_span_order(const unsigned char *a, size_t na, int32_t sa,
+                                                        const unsigned char *b, size_t nb, int32_t sb, Type item) {
+    size_t length = na < nb ? na : nb;
+    for (size_t i = 0; i < length; ++i) {
+        int order = compare_numbers(item, scalar_cell_bits(a + (int64_t)i * sa, item),
+                                     scalar_cell_bits(b + (int64_t)i * sb, item));
+        if (order) return order;
+    }
+    return (na > nb) - (na < nb);
+}
+
 #endif

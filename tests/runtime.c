@@ -1433,6 +1433,71 @@ static void compact_slice_mutations(void) {
     shutdown_heap(&ref);
 }
 
+static void scalar_list_compare(void) {
+    State s = {.limit = MAX_HEAP}, ref = {.limit = MAX_HEAP};
+    for (Type item = BOOL; item <= F64; ++item) {
+        Type type = LIST | item;
+        int32_t width = (int32_t)element_bytes(item);
+        PackedList first = {0}, second = {0}, empty = {0};
+        Value a = {0}, b = {0}, u = {0}, v = {0};
+        assert(!allocate_value(&ref, &a, 0, type));
+        assert(!allocate_value(&ref, &b, 0, type));
+        for (unsigned i = 0; i < 13; ++i) {
+            uint64_t bits = item == BOOL ? i & 1u : floating(item) ?
+                bits_real(i == 3 ? __builtin_nan("") : i == 4 ? -0.0 : (double)(i % 7)-3.0) :
+                normalize(item, (uint64_t)((int)(i % 7)-3));
+            assert(!rt_push_packed(&s, &first, bits, type));
+            assert(!rt_append(&ref, &a, &(Value){.bits = bits}, NULL, type));
+            if (i < 12) {
+                assert(!rt_push_packed(&s, &second, bits, type));
+                assert(!rt_append(&ref, &b, &(Value){.bits = bits}, NULL, type));
+            }
+        }
+        PackedSlice left = {0};
+        DynamicSlice right = {0}, blank = {0};
+        const int64_t ab[] = {1, 10, 1}, bb[] = {0, 0, -2};
+        assert(!rt_view_packed(&s, &left, &first, ab, type));
+        assert(!rt_view_words(&ref, &u, &a, ab, type));
+        assert(!rt_view_dynamic_packed(&s, &right, &second, bb, type | OMIT_START | OMIT_END | REL_STEP));
+        assert(!rt_view_words(&ref, &v, &b, bb, type | OMIT_START | OMIT_END | REL_STEP));
+#define CHECK_COMPARISONS(name) do { \
+    for (Operator op = EQ; op <= GE; ++op) { \
+        assert(rt_compare_pp_##name(&s, &first, &second, op) == relation(op, compare_value(type, a, b))); \
+        assert(rt_compare_pv_##name(&s, &first, &right, right.stride, op) == relation(op, compare_value(type, a, v))); \
+        assert(rt_compare_vp_##name(&s, &left, &second, width, op) == relation(op, compare_value(type, u, b))); \
+        assert(rt_compare_vv_##name(&s, &left, &right, width, right.stride, op) == relation(op, compare_value(type, u, v))); \
+        assert(rt_compare_pv_##name(&s, &empty, &blank, width, op) == relation(op, 0)); \
+        assert(rt_compare_vp_##name(&s, &right, &empty, right.stride, op) == relation(op, 1)); \
+    } \
+} while (0)
+        switch (item) {
+        case BOOL: CHECK_COMPARISONS(bool); break;
+        case I8: CHECK_COMPARISONS(i8); break;
+        case U8: CHECK_COMPARISONS(u8); break;
+        case I16: CHECK_COMPARISONS(i16); break;
+        case U16: CHECK_COMPARISONS(u16); break;
+        case I32: CHECK_COMPARISONS(i32); break;
+        case U32: CHECK_COMPARISONS(u32); break;
+        case I64: CHECK_COMPARISONS(i64); break;
+        case U64: CHECK_COMPARISONS(u64); break;
+        case F32: CHECK_COMPARISONS(f32); break;
+        case F64: CHECK_COMPARISONS(f64); break;
+        }
+#undef CHECK_COMPARISONS
+        rt_drop_slice(&left);
+        rt_drop_dynamic_slice(&right);
+        rt_drop_packed(&first);
+        rt_drop_packed(&second);
+        release(u);
+        release(v);
+        release(a);
+        release(b);
+        assert(!s.heap && !ref.heap);
+    }
+    shutdown_heap(&s);
+    shutdown_heap(&ref);
+}
+
 static void scalar_list_extend_sort(void) {
     State s = {.limit = MAX_HEAP}, ref = {.limit = MAX_HEAP};
     Operation *sorts[] = {[1] = rt_sort8, [2] = rt_sort16, [4] = rt_sort32, [8] = rt_sort64};
@@ -2868,6 +2933,7 @@ int main(void) {
     scalar_list_search();
     scalar_list_mutations();
     scalar_list_extend_sort();
+    scalar_list_compare();
     compact_slices();
     compact_slice_mutations();
     compact_slice_last_use();

@@ -942,6 +942,30 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             return;
         }
     }
+    if (packed_comparison(op)) {
+        Storage left = e->function->storage[op->a], right = e->function->storage[op->b];
+        if ((left.list_home || left.slice_home) && (right.list_home || right.slice_home)) {
+            Type item = unqualified(element(instruction_type(op->imm))) & ~WRAP;
+            if (item < BOOL || item > F64) fatal("non-scalar packed comparison");
+#define COMPARE_ENTRIES(name) {rt_compare_pp_##name, rt_compare_pv_##name, rt_compare_vp_##name, rt_compare_vv_##name}
+            static const size_t routines[][4] = {
+                COMPARE_ENTRIES(bool), COMPARE_ENTRIES(i8), COMPARE_ENTRIES(u8), COMPARE_ENTRIES(i16),
+                COMPARE_ENTRIES(u16), COMPARE_ENTRIES(i32), COMPARE_ENTRIES(u32), COMPARE_ENTRIES(i64),
+                COMPARE_ENTRIES(u64), COMPARE_ENTRIES(f32), COMPARE_ENTRIES(f64)
+            };
+#undef COMPARE_ENTRIES
+            runtime_context(e, op);
+            address(e, SI, op->a);
+            address(e, DX, op->b);
+            if (left.slice_home) load_slice_stride(e, CX, op->a);
+            if (right.slice_home) load_slice_stride(e, left.slice_home ? 8 : CX, op->b);
+            unsigned flags = left.slice_home && right.slice_home ? 9 : left.slice_home || right.slice_home ? 8 : CX;
+            load_constant(e, flags, (op->imm >> 8) & 255);
+            invoke_helper(e, op, routines[item - BOOL][2 * left.slice_home + right.slice_home]);
+            store_scalar(e, op->dst, AX);
+            return;
+        }
+    }
     int searched = packed_search_list(op);
     if (searched && (e->function->storage[searched].list_home || e->function->storage[searched].slice_home)) {
         Storage source = e->function->storage[searched];

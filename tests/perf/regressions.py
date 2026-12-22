@@ -271,6 +271,24 @@ scan(int n) {{
 }}
 scan({loops})
 """, f"{sum(2 * sum(range(i % 8 + 1, i % 8 + 17, 2 + i % 2)) + 5 for i in range(1, loops + 1))}\n".encode()),
+        "scalar-list-compare": Case(f"""
+scan(int n) {{
+    values = [i % 7 for i in 1..64]
+    other = [i % 7 for i in 1..64]
+    int64 total = 0
+    for i in 1..n {{
+        start = i % 8
+        step = 2 + i % 2
+        a = values[start:start+16:step]
+        b = other[start:start+16:step]
+        c = other[start+1:start+17:step]
+        if a == b {{ total += a.len() }}
+        if a != c {{ total += 1 }}
+    }}
+    print(total)
+}}
+scan({loops})
+""", f"{sum(len(a) + (a != c) for i in range(1, loops+1) for a,c in [([j%7 for j in range(i%8+1,i%8+17,2+i%2)], [j%7 for j in range(i%8+2,i%8+18,2+i%2)])])}\n".encode()),
         "scalar-list-extend-sort": Case(f"""
 scan(int n) {{
     values = [64-i for i in 1..64]

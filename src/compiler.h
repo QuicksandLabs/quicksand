@@ -463,6 +463,12 @@ static inline bool packed_extension(Instruction *op) {
            op->a && op->dst && !op->b && !op->c && !op->contract;
 }
 
+static inline bool packed_comparison(Instruction *op) {
+    Type type = instruction_type(op->imm);
+    return op->op == COMPARE && ((op->imm >> 8) & 255) != CONTAINS && (type & LIST) &&
+           element_bytes(element(type)) < SLOT_SIZE && op->a && op->b && !op->c;
+}
+
 static inline int packed_search_list(Instruction *op) {
     Type type = instruction_type(op->imm);
     if (!(type & LIST) || element_bytes(element(type)) == SLOT_SIZE || !op->a || !op->b || op->c) return 0;

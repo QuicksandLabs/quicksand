@@ -820,6 +820,36 @@ scan(6, 3)
             if level < 4:
                 self.assertEqual(self.command("run", target).stdout, output)
 
+    def test_scalar_list_comparison_uses_typed_layout_pairs(self):
+        self.source("""
+scan(int step) {
+    root = [1, 2, 3, 4, 5, 6]
+    a = copy(root)
+    unit = root[1:5]
+    spaced = root[::step]
+    print(root == a, root != unit, unit != root, root == spaced, spaced != root)
+    print(unit == spaced, spaced != unit, root != spaced, unit != spaced)
+}
+scan(2)
+scan(3)
+""")
+        expected = []
+        root = [1, 2, 3, 4, 5, 6]
+        unit = root[1:5]
+        for step in (2, 3):
+            spaced = root[::step]
+            expected.append(" ".join(str(x).lower() for x in (True, root != unit, unit != root, root == spaced, spaced != root)))
+            expected.append(" ".join(str(x).lower() for x in (unit == spaced, spaced != unit, root != spaced, unit != spaced)))
+        output = ("\n".join(expected) + "\n").encode()
+        for level in (1, 2, 3, 4):
+            target = f"--target=v{level}"
+            asm = self.command("build", "--asm", "--no-cache", target).stdout
+            for pair in ("pp", "pv", "vp", "vv"):
+                self.assertIn(f"<rt_compare_{pair}_i32>".encode(), asm)
+            self.assertNotIn(b"<rt_compare_numbers>", asm)
+            if level < 4:
+                self.assertEqual(self.command("run", target).stdout, output)
+
     def test_scalar_list_extend_and_sort_typed_homes(self):
         self.source("""
 scan(int step) {
