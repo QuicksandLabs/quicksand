@@ -213,4 +213,37 @@ theorem ungroundedForwardKeepsOpen {isVariable isArrow : Nat → Prop}
   intro call
   exact ungrounded (closedCallGroundsDerived includes closed call alternative forwarded)
 
+/-- Abstract binding state for a labelled application. An explicit argument
+can replace an earlier named spread but cannot replace another explicit
+argument. Constraints are published from the final binding, after each
+lexical origin resolves its own parameter positions. -/
+structure LabelBinding where
+  value : Nat
+  fromSpread : Bool
+  deriving DecidableEq
+
+def bindLabel (old : Option LabelBinding) (value : Nat) (spread : Bool) :
+    Option LabelBinding :=
+  match old with
+  | none => some ⟨value, spread⟩
+  | some previous => if previous.fromSpread then some ⟨value, spread⟩ else none
+
+theorem explicitOverridesSpread (first last : Nat) :
+    bindLabel (bindLabel none first true) last false = some ⟨last, false⟩ := rfl
+
+theorem duplicateExplicitRejected (first last : Nat) :
+    bindLabel (bindLabel none first false) last false = none := rfl
+
+def writeLabel (slots : Nat → Option LabelBinding) (index : Nat)
+    (value : Option LabelBinding) : Nat → Option LabelBinding :=
+  fun j => if j = index then value else slots j
+
+theorem distinctLabelWritesCommute (slots : Nat → Option LabelBinding)
+    (i j : Nat) (a b : Option LabelBinding) (different : i ≠ j) :
+    writeLabel (writeLabel slots i a) j b = writeLabel (writeLabel slots j b) i a := by
+  funext k
+  by_cases ki : k = i <;> by_cases kj : k = j
+  · exact absurd (ki.symm.trans kj) different
+  all_goals simp [writeLabel, ki, kj, different, Ne.symm different]
+
 end Quicksand.PrincipalConstraints

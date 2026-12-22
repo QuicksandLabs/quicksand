@@ -1360,6 +1360,15 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
         if (a->term.kind == FUNCTION_SHAPE && b->term.kind == FUNCTION_SHAPE && b->term.call_application &&
             s->callable_inference &&
             s->callable_inference(s->callable_context, bound.lower, bound.upper, bound.site)) continue;
+        // A named application is not a positional function subtyping
+        // relation. Only a resolved lexical callable can associate names
+        // with formals; never silently treat an unknown label as a position.
+        if (a->term.kind == FUNCTION_SHAPE && b->term.kind == FUNCTION_SHAPE &&
+            b->term.call_application && b->term.call_arguments) {
+            for (unsigned j = 0; j < b->term.count; ++j)
+                if (b->term.call_arguments[j].name || b->term.call_arguments[j].spread)
+                    unsupported(bound.site, "named or spread arguments without a resolved callable signature in principal inference");
+        }
         if (a->term.kind == FUNCTION_SHAPE && b->term.kind == FUNCTION_SHAPE && a->term.count == b->term.count) {
             for (unsigned j = 0; j < a->term.count; ++j)
                 type_require_subtype(s, type_arguments_of(&b->term)[j], type_arguments_of(&a->term)[j], bound.site);
@@ -1595,10 +1604,20 @@ TypeTermId type_function(TypeSolver *s, const TypeTermId *args, unsigned count, 
     return id;
 }
 
-TypeTermId type_function_application(TypeSolver *s, const TypeTermId *args, unsigned count, TypeTermId result,
-                                     EffectRowId effects, Token *site) {
+TypeTermId type_function_application(TypeSolver *s, const TypeTermId *args, const TypeCallArgument *metadata,
+                                     unsigned count, TypeTermId result, EffectRowId effects, Token *site) {
     TypeTermId id = type_function(s, args, count, result, effects, site);
-    s->nodes[id].term.call_application = true;
+    TypeTerm *term = &s->nodes[id].term;
+    term->call_application = true;
+    // Keep ordinary positional constraints as compact as before. Labelled
+    // applications share the field-name union already reserved in every term.
+    if (metadata) for (unsigned j = 0; j < count; ++j) {
+        if (!metadata[j].name && !metadata[j].named_spread && !metadata[j].spread) continue;
+        TypeCallArgument *copy = allocate(count * sizeof(*copy));
+        memcpy(copy, metadata, count * sizeof(*copy));
+        term->call_arguments = copy;
+        break;
+    }
     return id;
 }
 

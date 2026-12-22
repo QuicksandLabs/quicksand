@@ -1720,6 +1720,44 @@ run() {
 """
         self.assertIn(b"incompatible types",self.report(source,"run",1).stderr)
 
+    def test_higher_order_named_and_deferred_spread_application(self):
+        source = """
+apply_named(f,x) { return f(step=5,x=x),f(...(x=x,step=1),step=7),f(x=x) }
+inc(int x, step=2) { return x+step }
+identity(x) { return x }
+apply_poly(f) { return f(x=3),f(x=true) }
+combine(int x,int y) { return x+y }
+apply_tuple(f, values) { return f(...values) }
+sum_rest(int ...xs) { return xs.sum() }
+apply_rest(f,list(int) values) { return f(...values) }
+run(int x) { return apply_named(inc,x),apply_poly(identity),apply_tuple(combine,(x,9)),apply_rest(sum_rest,[x,2,3]) }
+print(run(3))
+"""
+        self.source(source)
+        expected=b"((8, 10, 5), (3, true), 12, 8)\n"
+        self.assertEqual(self.command("run").stdout,expected)
+        self.assertEqual(self.command("run","--check-principal","run").stdout,expected)
+        names=self.report(source,"apply_named").stdout
+        self.assertIn(b"step=int, x=",names)
+        self.assertIn(b"...step=int, step=int",names)
+        self.assertIn(b"...t1",self.report(source,"apply_tuple").stdout)
+        self.assertIn(b"...",self.report(source,"apply_rest").stdout)
+
+    def test_higher_order_label_and_spread_mismatches_fail_closed(self):
+        for expression, diagnostic in (
+            ("f(wrong=3)", b"unknown"),
+            ("f(x=true)", b"incompatible types"),
+            ("f(x=1,x=2)", b"supplied twice"),
+        ):
+            source=f"apply_cb(f) {{ return {expression} }}\ninc(int x) {{ return x+1 }}\nrun() {{ return apply_cb(inc) }}"
+            self.assertIn(diagnostic,self.report(source,"run",1).stderr)
+        source="""
+apply_tuple(f, values) { return f(...values) }
+combine(int x,int y) { return x+y }
+run() { return apply_tuple(combine,(1,2,3)) }
+"""
+        self.assertNotEqual(self.report(source,"run",1).stderr,b"")
+
     def test_principal_named_function_value_can_use_default(self):
         source = """
 inc(int x, step=2) { return x+step }
