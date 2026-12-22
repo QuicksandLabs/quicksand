@@ -3395,12 +3395,14 @@ static void select_fixed_arrays(Instance *fn, Range *ranges, Program *program) {
         bool drop = op->op == DROP && !op->target && !op->reasons && !op->pins;
         bool write = op->op == SET && op->native && !op->contract && !path_indices(op) && !op->c &&
                      scalar_list_type(instruction_type(op->imm));
-        bool read = op->native && !op->c && (op->op == GET || op->op == CHECK_INDEX ||
-                    op->op == PREFETCH || op->op == LENGTH || op->op == ITER_BEGIN ||
-                    op->op == ITER_END || op->op == ITER_LOAD || op->op == ITER_NEXT);
+        int searched = packed_search_list(op);
+        bool read = (op->native && !op->c && (op->op == GET || op->op == CHECK_INDEX ||
+                     op->op == PREFETCH || op->op == LENGTH || op->op == ITER_BEGIN ||
+                     op->op == ITER_END || op->op == ITER_LOAD || op->op == ITER_NEXT)) ||
+                    packed_reduction(op) || (searched && searched == op->a);
         if (!origin_definition && !drop && !write) fixed_block_range(groups, fn->slots, op->dst, output);
         if (!read) fixed_block_range(groups, fn->slots, op->a, input);
-        fixed_block_range(groups, fn->slots, op->b, other);
+        if (!searched || searched != op->b) fixed_block_range(groups, fn->slots, op->b, other);
         fixed_block_range(groups, fn->slots, op->c, third);
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
@@ -3468,7 +3470,7 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
                 !compact_list_storage(&fn->storage[op->dst])) return false;
             break;
         case REDUCE:
-            if (!packed_reduction(op) || !compact_list_storage(&fn->storage[op->a])) return false;
+            if (!packed_reduction(op) || (!compact_list_storage(&fn->storage[op->a]) && !fn->storage[op->a].fixed_array)) return false;
             break;
         case GET: case CHECK_INDEX: case PREFETCH: case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT:
             if ((!compact_list_storage(&fn->storage[op->a]) && !fn->storage[op->a].fixed_array) || !op->native) return false;
@@ -3527,7 +3529,8 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
                 fn->storage[op->dst].text_home == TEXT_HOME_OWNED && whole_storage(fn, op->a)) break;
             if (packed_comparison(op) && compact_list_storage(&fn->storage[op->a]) &&
                 compact_list_storage(&fn->storage[op->b])) break;
-            if (packed_search_list(op) && compact_list_storage(&fn->storage[packed_search_list(op)])) break;
+            if (packed_search_list(op) && (compact_list_storage(&fn->storage[packed_search_list(op)]) ||
+                fn->storage[packed_search_list(op)].fixed_array)) break;
             if (whole_text_predicate(fn, op) && whole_storage(fn, op->a) && whole_storage(fn, op->b)) break;
             if (!op->native || vector_op(op)) return false;
             break;

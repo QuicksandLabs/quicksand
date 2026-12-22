@@ -43,6 +43,44 @@ print(work(99),repeat())
         self.assertEqual(self.command("run","--no-cache").stdout,b"(2, 99) 15\n")
         self.assertNotIn(b"descriptor-free frame", self.command("lower").stdout)
 
+    def test_direct_fixed_array_reductions_and_searches(self):
+        self.source("""
+inspect(int n) {
+    int values[4] = [n,4,4,8]
+    return values.sum(),values.min() ?? 0,values.max() ?? 0,values.count(4),
+           values.index(n) ?? -1,4 in values,9 not in values
+}
+flags() {
+    bool values[4] = [true,false,true,true]
+    return values.count(true),values.index(false) ?? -1,false in values
+}
+print(inspect(3),inspect(9),flags())
+""")
+        expected = b"(19, 3, 8, 2, 0, true, true) (25, 4, 9, 2, 0, true, false) (3, 1, true)\n"
+        for version in ("v1", "v2", "v3"):
+            self.assertEqual(self.command("run","--target="+version).stdout,expected)
+        report = self.command("lower").stdout
+        self.assertIn(b"direct fixed-array span",report)
+        self.assertIn(b"direct fixed-array count",report)
+        self.assertIn(b"direct fixed-array index",report)
+        self.assertIn(b"direct fixed-array membership",report)
+
+    def test_direct_fixed_array_checked_overflow_and_signed_zero(self):
+        self.source("""
+sum(int n) {
+    int values[2] = [n,1]
+    return values.sum()
+}
+floats(double x) {
+    double values[3] = [x,0.0,2.5]
+    return values.sum(),values.min() ?? 99.0,values.count(0.0)
+}
+match sum(2147483647) { panic(e) => print(e) ok(v) => print(v) }
+print(sum(8),floats(-0.0))
+""")
+        self.assertEqual(self.command("run").stdout,b"IntegerOverflow\n9 (2.5, -0.0, 2)\n")
+        self.assertIn(b"direct fixed-array span",self.command("lower").stdout)
+
     def test_native_initialization_of_scalars_and_zeroes(self):
         cases = [
             ("bool", "true, false, true"),

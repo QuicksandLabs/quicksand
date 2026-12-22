@@ -1,4 +1,5 @@
 #include "row_layout.h"
+#include "direct_array_layout.h"
 #include <assert.h>
 #include <stdio.h>
 
@@ -84,7 +85,30 @@ static void check_rows(const RowLayout *layout) {
     assert(row_payload(layout, SIZE_MAX) == SIZE_MAX);
 }
 
+static void check_direct_array_boundaries(void) {
+    const size_t widths[] = {1, 2, 4, 8};
+    for (unsigned i = 0; i < sizeof(widths) / sizeof(*widths); ++i) {
+        size_t width = widths[i], bytes;
+        for (size_t count = 1; count <= 65; ++count) {
+            size_t payload = count * width;
+            assert(direct_array_bytes(count, width, &bytes));
+            assert(bytes == ((payload + 15) / 16) * 16 && bytes >= payload);
+        }
+        assert(direct_array_bytes(MAX_STACK / width, width, &bytes) && bytes == MAX_STACK);
+        bytes = 0x5a;
+        assert(!direct_array_bytes(MAX_STACK / width + 1, width, &bytes) && bytes == 0x5a);
+        assert(!direct_array_bytes(0, width, &bytes) && bytes == 0x5a);
+        assert(!direct_array_bytes(SIZE_MAX, width, &bytes) && bytes == 0x5a);
+    }
+    const size_t invalid[] = {0, 3, 5, 16, SIZE_MAX};
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i) {
+        size_t bytes = 0x5a;
+        assert(!direct_array_bytes(1, invalid[i], &bytes) && bytes == 0x5a);
+    }
+}
+
 int main(void) {
+    check_direct_array_boundaries();
     small_allocations();
     check_direct_boundaries();
     check_pool_boundaries();
@@ -94,6 +118,6 @@ int main(void) {
     check_rows(&quantum);
     check_rows(&block8);
     check_rows(&block16);
-    puts("Shared heap classes, direct page boundaries, pool orders and row capacities passed");
+    puts("Direct fixed array bounds, shared heap classes, direct page boundaries, pool orders and row capacities passed");
     return 0;
 }

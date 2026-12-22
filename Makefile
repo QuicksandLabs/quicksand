@@ -145,10 +145,10 @@ build/quartz-test: $(QUARTZ_TEST) src/quartz_linear.h | build
 build/digest-test: tests/digest.c build/digest.o build/core.o
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(THREADS) $^ -o $@
 
-build/heap-layout-test: tests/heap_layout.c src/row_layout.h src/heap_layout.h src/types.h Makefile | build
+build/heap-layout-test: tests/heap_layout.c src/row_layout.h src/heap_layout.h src/direct_array_layout.h src/types.h Makefile | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $< -o $@
 
-build/heap-layout-sanitize: tests/heap_layout.c src/row_layout.h src/heap_layout.h src/types.h Makefile | build
+build/heap-layout-sanitize: tests/heap_layout.c src/row_layout.h src/heap_layout.h src/direct_array_layout.h src/types.h Makefile | build
 	$(CC) $(CPPFLAGS) $(WARN) $(SAN) -no-pie $< -o $@
 
 SAMPLE_LAYOUT_TEST_HEADERS = src/sample_layout.h src/types.h Makefile

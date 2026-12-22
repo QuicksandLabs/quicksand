@@ -384,6 +384,12 @@ static void borrowed_span_words(Encoder *e, int slot, int32_t stride, unsigned w
 }
 
 static void packed_span(Encoder *e, int slot) {
+    if (e->function->storage[slot].fixed_array) {
+        const Instruction *origin = e->function->storage[slot].fixed_origin;
+        frame_access(e, 0x8d, SI, origin->scratch);
+        load_constant(e, DX, origin->imm >> 32);
+        return;
+    }
     unsigned base = displacement(e, slot);
     frame_access(e, 0x8b, SI, base);
     if (!e->function->storage[slot].borrowed_list) encode(e, 0x48, 0x83, 0xc6, ALLOCATION_HEADER);
@@ -1402,7 +1408,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         }
     }
     int searched = packed_search_list(op);
-    if (searched && (e->function->storage[searched].list_home || e->function->storage[searched].slice_home)) {
+    if (searched && (e->function->storage[searched].list_home || e->function->storage[searched].slice_home ||
+                     e->function->storage[searched].fixed_array)) {
         Storage source = e->function->storage[searched];
         bool strided = (source.slice_home || source.borrowed_list) && !source.packed;
         Type item = unqualified(element(instruction_type(op->imm))) & ~WRAP;
@@ -1434,7 +1441,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         store_scalar(e, op->dst, AX);
         return;
     }
-    if (op->op == REDUCE && (e->function->storage[op->a].list_home || e->function->storage[op->a].slice_home)) {
+    if (op->op == REDUCE && (e->function->storage[op->a].list_home || e->function->storage[op->a].slice_home ||
+                            e->function->storage[op->a].fixed_array)) {
         unsigned reduction = (unsigned)(op->imm >> 8);
         if ((reduction != SUM && reduction != MINIMUM && reduction != MAXIMUM) || op->b || op->c)
             fatal("invalid packed list reduction");
