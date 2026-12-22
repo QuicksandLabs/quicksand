@@ -32,6 +32,17 @@ static inline bool packet_writes_slot(int first, int count, int slot) {
     return first > 0 && count > 0 && slot >= first && slot - first < count;
 }
 
+typedef enum { SCALAR_DX_FIRST, SCALAR_CX_FIRST, SCALAR_SWAP } PacketScalarOrder;
+
+// Source register numbers may include unrelated registers or a memory home.
+// The two destination registers are distinct; only a source in the other
+// destination creates an ordering dependency.
+static inline PacketScalarOrder packet_scalar_order(unsigned dx_source, unsigned cx_source,
+                                                    unsigned dx, unsigned cx) {
+    if (cx_source != dx) return SCALAR_DX_FIRST;
+    return dx_source == cx ? SCALAR_SWAP : SCALAR_CX_FIRST;
+}
+
 typedef struct {
     size_t dependent, next;
 } ArgumentDependency;

@@ -180,6 +180,24 @@ match run([1,2]) { panic(e) => print(e) ok(v) => print(v) }
         self.assertEqual((self.work/"main").read_bytes(),image)
         self.assertEqual(self.command("run","--no-cache").stdout,changed)
 
+    def test_fixed_borrow_search_uses_computed_needle_before_helper_arguments(self):
+        self.source("""
+noinline inspect(int values[5]) {
+    return values[0],values.sum(),values[2],values.count(values[2]),
+           values.index(values[2]) ?? -1,values[3] in values
+}
+noinline sample(int n) {
+    int values[5]=[n,n+1,n+2,n+3,n+4]
+    return inspect(values)
+}
+print(sample(1),sample(2))
+""")
+        expected=b"(1, 15, 3, 1, 2, true) (2, 20, 4, 1, 2, true)\n"
+        for version in ("v1","v2","v3"):
+            self.assertEqual(self.command("run","--target="+version).stdout,expected)
+        self.assertEqual(self.command("run","--no-cache").stdout,expected)
+        self.assertIn(b"pointer-only fixed array arguments",self.command("lower").stdout)
+
     def test_native_initialization_of_scalars_and_zeroes(self):
         cases = [
             ("bool", "true, false, true"),

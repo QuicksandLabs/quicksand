@@ -1,3 +1,4 @@
+#include "argument_layout.h"
 #include "amd64.h"
 #include "artifact.h"
 #include "relocation.h"
@@ -774,6 +775,30 @@ static void runtime_context(Encoder *e, Instruction *op) {
     context(e);
 }
 
+// Marshal register-resident scalar operands before setting the runtime
+// state pointer in RDI or loading span pointers. Explicit register pins may
+// also require a simultaneous RDX/RCX move; save them before any clobber.
+static void runtime_scalar_context(Encoder *e, Instruction *op, int dx, int cx) {
+    if (op->pins) preserve_pins(e, op->pins, false);
+    PacketScalarOrder order = dx && cx ? packet_scalar_order(e->function->storage[dx].reg,
+                                                                e->function->storage[cx].reg, DX, CX) :
+                                            SCALAR_DX_FIRST;
+    if (order != SCALAR_DX_FIRST) {
+        if (order == SCALAR_SWAP) {
+            load_scalar(e, AX, dx);
+            load_scalar(e, CX, cx);
+            move_scalar(e, DX, AX, false);
+        } else {
+            load_scalar(e, CX, cx);
+            load_scalar(e, DX, dx);
+        }
+    } else {
+        if (dx) load_scalar(e, DX, dx);
+        if (cx) load_scalar(e, CX, cx);
+    }
+    context(e);
+}
+
 static void invoke_helper(Encoder *e, Instruction *op, size_t id) {
     helper(e, id);
     if (op->pins) preserve_pins(e, op->pins, true);
@@ -1367,12 +1392,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             {rt_sort_packed32, rt_sort_slice32, rt_sort_dynamic_slice32},
             {rt_sort_packed64, rt_sort_slice64, rt_sort_dynamic_slice64}
         };
+        if (op->op == INSERT) runtime_scalar_context(e, op, op->a, op->b);
+        else if (op->op == REMOVE) runtime_scalar_context(e, op, op->b, 0);
+        else runtime_context(e, op);
         location(e, op->token);
-        runtime_context(e, op);
         address(e, SI, mutated);
         if (op->op == INSERT) {
-            load_scalar(e, DX, op->a);
-            load_scalar(e, CX, op->b);
             load_constant(e, 8, (unsigned)op->imm);
             invoke_helper(e, op, inserts[layout]);
             check(e, op->target);
@@ -1383,7 +1408,6 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             check(e, op->target);
         } else {
             if (op->op == REMOVE) {
-                load_scalar(e, DX, op->b);
                 load_constant(e, CX, (unsigned)op->imm);
                 invoke_helper(e, op, removes[layout]);
             } else {
@@ -1455,9 +1479,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             SEARCH_ENTRIES(u64), SEARCH_ENTRIES(f32), SEARCH_ENTRIES(f64)
         };
 #undef SEARCH_ENTRIES
-        runtime_context(e, op);
+        runtime_scalar_context(e, op, 0, packed_search_needle(op));
         packed_span(e, searched);
-        load_scalar(e, CX, packed_search_needle(op));
         if (strided) load_slice_stride(e, 8, searched);
         invoke_helper(e, op, routines[item - BOOL][(op->op == COUNT ? 2 : 0) + strided]);
         if (op->op == FIND) {

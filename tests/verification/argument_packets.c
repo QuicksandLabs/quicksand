@@ -8,6 +8,10 @@
 
 extern uint64_t nondet_uint64_t(void);
 
+static uint64_t scalar_value(unsigned source, uint64_t dx, uint64_t cx, uint64_t other) {
+    return source == 1 ? dx : source == 2 ? cx : other;
+}
+
 int main(void) {
     uint64_t mask = nondet_uint64_t() & ((UINT64_C(1) << PACKET_SLOTS) - 1);
     uint64_t fixed = nondet_uint64_t() & mask;
@@ -54,5 +58,24 @@ int main(void) {
     assert((uint32_t)word == length);
     assert((uint32_t)(word >> 32) == (uint32_t)a);
     assert((int32_t)(uint32_t)(word >> 32) == a);
+    unsigned dx_source = (unsigned)(nondet_uint64_t() & 3);
+    unsigned cx_source = (unsigned)(nondet_uint64_t() & 3);
+    uint64_t dx = nondet_uint64_t(), cx = nondet_uint64_t();
+    uint64_t dx_other = nondet_uint64_t(), cx_other = nondet_uint64_t();
+    uint64_t expected_dx = scalar_value(dx_source, dx, cx, dx_other);
+    uint64_t expected_cx = scalar_value(cx_source, dx, cx, cx_other);
+    PacketScalarOrder order = packet_scalar_order(dx_source, cx_source, 1, 2);
+    if (order == SCALAR_SWAP) {
+        uint64_t temp = scalar_value(dx_source, dx, cx, dx_other);
+        cx = scalar_value(cx_source, dx, cx, cx_other);
+        dx = temp;
+    } else if (order == SCALAR_CX_FIRST) {
+        cx = scalar_value(cx_source, dx, cx, cx_other);
+        dx = scalar_value(dx_source, dx, cx, dx_other);
+    } else {
+        dx = scalar_value(dx_source, dx, cx, dx_other);
+        cx = scalar_value(cx_source, dx, cx, cx_other);
+    }
+    assert(dx == expected_dx && cx == expected_cx);
     return 0;
 }

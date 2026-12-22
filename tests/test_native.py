@@ -2753,6 +2753,29 @@ scan(0, 2)
         self.assertIn(b"<rt_extreme_strided_i32>", asm)
         self.assertNotIn(b"<rt_extreme>", asm)
 
+    def test_packed_collection_helpers_preserve_computed_scalar_arguments(self):
+        self.source("""
+work(int n) {
+    xs=[n,n+1,n+2]
+    xs.insert(n&1,n*3)
+    print(xs)
+    item = xs.remove(n&1)
+    print(item,xs)
+    rev=xs[::-1]
+    print(xs.count(xs[1]),xs.index(xs[2]) ?? -1,xs[0] in xs,
+          rev.count(rev[0]),rev.index(rev[1]) ?? -1,rev[2] in rev)
+}
+work(3)
+""")
+        expected=b"[3, 9, 4, 5]\n9 [3, 4, 5]\n1 2 true 1 1 true\n"
+        for version in ("v1","v2","v3"):
+            self.assertEqual(self.command("run","--target="+version).stdout,expected)
+        self.assertEqual(self.command("run","--no-cache").stdout,expected)
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_insert_packed>",asm)
+        self.assertIn(b"<rt_count_packed_i32>",asm)
+        self.assertIn(b"<rt_count_strided_i32>",asm)
+
     def test_scalar_list_insert_remove_reverse_pop_typed_homes(self):
         self.source("""
 scan(int n, int step) {
