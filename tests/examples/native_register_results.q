@@ -1,4 +1,5 @@
 // TARGETS: x86-64
+// EXPECT: read_long: no alloc
 noinline read_long(int64 xs[2], int index) { return xs[index] }
 noinline read_float(double xs[2], int index) { return xs[index] }
 noinline read_flag(bool xs[2], int index) { return xs[index] }
