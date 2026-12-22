@@ -177,12 +177,18 @@ const TypeStore *type_stores(const TypeSolver *s) {
     return s->stores;
 }
 
+static bool principal_subtype(Type from, Type to) {
+    if (record(to) && record(to)->refinement)
+        return unqualified(from) == unqualified(to) && !(from & ~to & TAINT);
+    return type_concrete_subtype(refined_value((Ref){.type = from}).type, to);
+}
+
 void type_check_stores(TypeSolver *s, bool concrete) {
     for (const TypeStore *bound = s->stores; bound; bound = bound->next) {
         Type value = type_single_atom(s, bound->edge.lower);
         Type storage = type_single_atom(s, bound->edge.upper);
         const TypeTerm *source = type_term(s, bound->edge.lower);
-        if (storage && source->kind == LITERAL_SHAPE)
+        if (storage && source->kind == LITERAL_SHAPE && !(record(storage) && record(storage)->refinement))
             value = parse_literal(source->literal, storage, UNKNOWN).type;
         /*
          * Storage was fixed by the initializer. Checking separately avoids
@@ -190,7 +196,7 @@ void type_check_stores(TypeSolver *s, bool concrete) {
          */
         if (!value || !storage) {
             if (concrete) unsupported(bound->site, "unresolved mutable storage type in principal inference");
-        } else if (!type_concrete_subtype(value, storage)) {
+        } else if (!principal_subtype(value, storage)) {
             error(bound->site, "incompatible store type in algebraic inference");
         }
     }
@@ -518,6 +524,7 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
         return type_concrete_join(left, right, op->site);
     }
     if (op->formatting) {
+        left = refined_value((Ref){.type = left}).type;
         if (string(left)) return left;
         if (integer(left) || floating(left) || unqualified(left) == BOOL) return ASCII | (left & TAINT);
         if (type_plain_list(left)) return STR | (left & TAINT);
@@ -525,11 +532,15 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
     }
     if (op->cast_target) {
         Type target = op->cast_target | (left & TAINT);
-        if (((integer(left) || floating(left)) && (integer(target) || floating(target))) ||
-            type_concrete_subtype(left, target))
+        Type a = refined_value((Ref){.type = left}).type;
+        Type b = refined_value((Ref){.type = target}).type;
+        if (((integer(a) || floating(a)) && (integer(b) || floating(b))) ||
+            principal_subtype(left, target))
             return target;
         return UNKNOWN;
     }
+    left = refined_value((Ref){.type = left}).type;
+    right = refined_value((Ref){.type = right}).type;
     bool left_scalar = integer(left) || floating(left) || unqualified(left) == BOOL;
     bool right_scalar = integer(right) || floating(right) || unqualified(right) == BOOL;
     if (!left_scalar || (op->binary && !right_scalar)) {
@@ -568,6 +579,8 @@ static Function *body_operator_candidate(const TypeSolver *s, const TypeOperatio
     if (op->method || op->cast_target || op->formatting || op->range || op->address || op->predicate_join) return NULL;
     Type left = type_single_atom(s, op->left);
     Type right = op->binary ? type_single_atom(s, op->right) : UNKNOWN;
+    left = refined_value((Ref){.type = left}).type;
+    right = refined_value((Ref){.type = right}).type;
     if (!left || (op->binary && !right) || (!record(left) && !record(right))) return NULL;
     Check lookup = {.module = op->module};
     if (op->binary && type_term(s, op->left)->kind == LITERAL_SHAPE) {
@@ -595,7 +608,7 @@ static Function *body_operation_candidate(const TypeSolver *s, const TypeOperati
             Type actual = type_single_atom(s, op->arguments[j]);
             Type target = method_parameter(op, method, offset, j);
             if (arg->kind == LITERAL_SHAPE) actual = parse_literal(arg->literal, target, UNKNOWN).type;
-            if (!actual || !type_concrete_subtype(actual, target)) return NULL;
+            if (!actual || !principal_subtype(actual, target)) return NULL;
             args[offset + j] = target;
         }
         *count = offset + op->count;
@@ -960,10 +973,11 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
         } else {
             unsigned lower_kind = a->term.kind;
             Type source = a->term.atom;
-            if (lower_kind == LITERAL_SHAPE && b->term.kind == ATOM_SHAPE)
+            if (lower_kind == LITERAL_SHAPE && b->term.kind == ATOM_SHAPE &&
+                !(record(b->term.atom) && record(b->term.atom)->refinement))
                 source = parse_literal(a->term.literal, b->term.atom, UNKNOWN).type;
             if ((lower_kind != ATOM_SHAPE && lower_kind != LITERAL_SHAPE) || b->term.kind != ATOM_SHAPE ||
-                !type_concrete_subtype(source, b->term.atom))
+                !principal_subtype(source, b->term.atom))
                 error(bound.site, "incompatible types in algebraic inference");
         }
     }

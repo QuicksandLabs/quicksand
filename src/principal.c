@@ -663,7 +663,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         return result;
     }
     case CAST: {
-        if (!principal_atom(n->type) || (n->type & LIST) || record(n->type))
+        if (!principal_atom(n->type) || (n->type & LIST) || (record(n->type) && !record(n->type)->refinement))
             unsupported(n->token, "this explicit cast in principal inference");
         unsigned source = expression_type(s, scope, n->a, depth + 1);
         type_effect_add(s->solver, scope->effects, 0, true);
@@ -1806,7 +1806,7 @@ static TypeTermId concrete_shape(Inference *s, Type type, Module *scope, Token *
     TypeRule *view = callable_view_rule(type);
     if (view) return callable_shape(s, view, scope, site, depth);
     Record *r = record(type);
-    if (r && r->type == type && (r->tag_type || r->tuple) && !r->capability && !r->view_of && !r->active)
+    if (r && r->type == type && (r->tag_type || r->tuple || r->refinement) && !r->capability && !r->view_of && !r->active)
         return type_atom(s->solver, type, site);
     if (r && r->type == type && r->callable && !r->callable_context && r->count == r->callable->captures &&
         r->count <= MAX_ARGS && !r->view_capture) {

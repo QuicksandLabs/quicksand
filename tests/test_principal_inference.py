@@ -1857,6 +1857,49 @@ read(Reading input) {
 """, "read", 1)
         self.assertIn(b"unknown parameter or local-module function", result.stderr)
 
+    def test_refined_arithmetic_keeps_nominal_values_at_call_boundaries(self):
+        source = """
+distinct type UserId = int where self > 0
+type Port = int where self > 0
+relay(UserId id) { return id }
+label(UserId id) { return id + 1 }
+promote(long long value) { return value }
+score(UserId id, Port port) { return promote(label(relay(id))) + promote(port) }
+print(score((UserId) 7, (Port) 22))
+"""
+        report = self.report(source, "score").stdout
+        self.assertIn(b"score(id: UserId, port: Port)", report)
+        self.assertIn(b"int64 <: ", report)
+        self.assertEqual(self.command("run", "--check-principal", "score").stdout, b"30\n")
+
+    def test_refined_cast_retains_the_target_and_native_check(self):
+        source = """
+distinct type Ratio = double where 0.0 <= self && self <= 1.0
+measure(double value) { return (Ratio) value }
+scaled(Ratio value) { return value * 4.0 }
+print(scaled(measure(0.5)))
+match measure(2.0) {
+    ok(v) => print(v)
+    panic(InvariantFailed _) => print("invalid ratio")
+}
+"""
+        self.assertIn(b"Ratio <: ", self.report(source, "measure").stdout)
+        self.assertEqual(self.command("run", "--check-principal", "measure").stdout,
+                         b"2.0\ninvalid ratio\n")
+
+    def test_refined_boundaries_reject_implicit_identity_changes(self):
+        kinds = """
+distinct type UserId = int where self > 0
+distinct type OrderId = int where self > 0
+relay(UserId value) { return value }
+accept(OrderId value) { return value }
+"""
+        for body in ("return accept(relay(value))", "return accept(7)",
+                     "mut UserId id = value; id = value + 1; return id"):
+            with self.subTest(body=body):
+                bad = self.report(kinds + "bad(UserId value) { " + body + " }", "bad", 1)
+                self.assertIn(b"incompatible", bad.stderr)
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("parts(xs) { return xs[1, 2] }", "parts", 1)
         self.assertIn(b"multi-index access", failure.stderr)
