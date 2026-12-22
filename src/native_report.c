@@ -429,7 +429,11 @@ void native_report(Program *p, Instance *i) {
     if (i->lowered) printf("  expanded to %u operations\n", i->lowered->count);
     for (Instruction *op = i->first; op; op = op->next) {
         const char *name = native_decision(p, op);
-        if (typed_scalar_format(op) && i->storage && i->storage[op->dst].text_home == TEXT_HOME_OWNED)
+        if (native_format_words(op) && i->storage && i->storage[op->dst].text_home ==
+            (op->imm >> 16 ? TEXT_HOME_STATIC : TEXT_HOME_OWNED))
+            name = op->imm >> 16 ? "interpolate using native packet and fixed stack buffer" :
+                                    "interpolate using native scalar and byte-span packet";
+        else if (typed_scalar_format(op) && i->storage && i->storage[op->dst].text_home == TEXT_HOME_OWNED)
             name = "scalar formatting into native whole-text header";
         else if (op->op == VIEW && i->storage && i->storage[op->dst].text_home == TEXT_HOME_SPAN)
             name = "16-byte borrowed text subview";

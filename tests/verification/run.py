@@ -36,7 +36,7 @@ INVENTORY = (
      "Sound invalidation and validated reuse relative to clean compilation"),
     ("Allocator and row representation", "Lean layout models, bounded ESBMC C layout harnesses and direct C tests",
      "Relate full allocator, ownership, lifetimes and row operations to the models"),
-    ("Runtime text, collections and I/O", "C and executable conformance tests; Lean output-buffer arithmetic and bounded C span-fit, scalar cell decoding and contiguous and fixed-stride slice-layout checks, owned byte-text nested window and reference transfer arithmetic, bounded backward-control-flow closure for local text loans, dynamic stride composition with representative source strides, bounded scalar short-pattern search and nonoverlapping counts, scalar-cell index, count and extrema with signed stride and mutation index/span bounds, extension span model, bounded lexicographic scalar comparison with signed strides",
+    ("Runtime text, collections and I/O", "C and executable conformance tests; Lean output-buffer arithmetic and bounded C span-fit, scalar cell decoding and contiguous and fixed-stride slice-layout checks, owned byte-text nested window and reference transfer arithmetic, native format packet and capacity checks, bounded backward-control-flow closure for local text loans, dynamic stride composition with representative source strides, bounded scalar short-pattern search and nonoverlapping counts, scalar-cell index, count and extrema with signed stride and mutation index/span bounds, extension span model, bounded lexicographic scalar comparison with signed strides",
      "Specify and verify runtime state, bounds, failure paths and host contracts"),
     ("Concurrency and task runtime", "Deterministic, sanitizer and race regression tests",
      "Memory model, scheduler assumptions and concurrent ownership"),
@@ -82,6 +82,7 @@ def commands(tool, large):
         yield [*checked, "--multi-property", "-D", f"WINDOW_LIMIT={16 if large else 8}", "tests/verification/borrowed_windows.c"]
         yield [*checked, "--multi-property", "-D", f"TEXT_WINDOW_LIMIT={16 if large else 8}", "tests/verification/borrowed_text_windows.c"]
         yield [*checked, "--multi-property", "-D", f"LOAN_OPS={7 if large else 5}", "tests/verification/text_loans.c"]
+        yield [*checked, "--multi-property", "-D", f"FORMAT_PART_LIMIT={16 if large else 8}", "tests/verification/formats.c"]
         for width in (0, 1, 2, 4, 8):
             yield [*checked, "--multi-property", "-D", f"SLICE_WIDTH={width}", "tests/verification/slices.c"]
         for step in (-8, -3, -2, -1, 1, 2, 3, 8):

@@ -918,6 +918,43 @@ consume()
         self.assertIn(b"<rt_extend_text_spans>", listing)
         self.assertEqual(self.command("run", stdin=b"abcabc\n").stdout, b"[bca]bca [abcabc]abcabc\n")
 
+    def test_native_interpolation_packet_mixed_scalars_and_borrowed_text(self):
+        self.source("""
+noinline render(int n, double x, tainted str name, bool flag) {
+    return f"{name}={n}, {x} {flag}"
+}
+consume() {
+    text = read_line(stdin)
+    print(render(-42,1.25,text[1:4],true))
+    print(render(5,-2.5,text,false))
+}
+consume()
+""")
+        report = self.command("lower").stdout
+        self.assertIn(b"noinline render, typed argument frame ABI, whole-text result", report)
+        self.assertIn(b"16-byte borrowed text span", report)
+        self.assertIn(b"interpolate using native scalar and byte-span packet", report)
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_format_native_parts>", listing)
+        self.assertNotIn(b"<rt_format_parts>", listing)
+        self.assertEqual(self.command("run", stdin=b"xabcx\n").stdout,
+                         b"abc=-42, 1.25 true\nxabcx=5, -2.5 false\n")
+
+    def test_native_interpolation_heap_limit_and_fixed_fallback(self):
+        self.source("""
+noinline escape(int n) heap(0) { return f"n={n}" }
+match escape(42) { err(e) => print(e) ok(x) => print(x) }
+""")
+        self.assertIn(b"interpolate using native scalar and byte-span packet", self.command("lower").stdout)
+        self.assertEqual(self.command("run").stdout, b"OutOfMemory\n")
+        self.source("""
+display(int n) heap(0) { print(f"n={n}") }
+display(42)
+""")
+        self.assertIn(b"interpolate using native packet and fixed stack buffer", self.command("lower").stdout)
+        self.assertIn(b"<rt_format_native_fixed_plain>", self.command("build", "--asm", "--no-cache").stdout)
+        self.assertEqual(self.command("run").stdout, b"n=42\n")
+
     def test_scalar_formatting_uses_native_text_header_and_result(self):
         self.source("""
 noinline render(int64 x) { return str(x) }

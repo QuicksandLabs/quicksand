@@ -36,7 +36,7 @@ class Verification(unittest.TestCase):
 
     def test_esbmc_covers_the_whole_window(self):
         for large in (False, True):
-            relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, *views, search, scalar_search, comparison, mutation, divide = commands("esbmc", large)
+            relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, formats, *views, search, scalar_search, comparison, mutation, divide = commands("esbmc", large)
             size = int(relocation[relocation.index("-D") + 1].split("=")[1])
             self.assertEqual(size, 32 if large else 8)
             self.assertGreater(int(relocation[relocation.index("--unwind") + 1]), size)
@@ -61,6 +61,8 @@ class Verification(unittest.TestCase):
             self.assertEqual(len(slices), 5)
             self.assertEqual(len(strided), 8)
             self.assertEqual(len(offsets), 8)
+            self.assertEqual(formats[-1], "tests/verification/formats.c")
+            self.assertIn(f"FORMAT_PART_LIMIT={16 if large else 8}", formats)
             self.assertEqual(text_loans[-1], "tests/verification/text_loans.c")
             self.assertIn(f"LOAN_OPS={7 if large else 5}", text_loans)
             self.assertEqual(len(dynamic), 9)
@@ -84,9 +86,9 @@ class Verification(unittest.TestCase):
             for width, cmd in zip((0, 1, 2, 4, 8), slices):
                 self.assertEqual(cmd[-1], "tests/verification/slices.c")
                 self.assertIn(f"SLICE_WIDTH={width}", cmd)
-            for cmd in (relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, *views, search, scalar_search, comparison, mutation):
+            for cmd in (relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, formats, *views, search, scalar_search, comparison, mutation):
                 self.assertIn("--unsigned-overflow-check", cmd)
-            for cmd in (relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, *views, search, scalar_search, comparison, mutation, divide):
+            for cmd in (relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, formats, *views, search, scalar_search, comparison, mutation, divide):
                 self.assertIn("--overflow-check", cmd)
                 self.assertNotIn("--no-unwinding-assertions", cmd)
 

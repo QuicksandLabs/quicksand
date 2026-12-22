@@ -440,6 +440,11 @@ theorem borrowedContiguousSpanAccess (owner header offset first index count leng
     simp only [Nat.add_mul, Nat.one_mul] at scaled
     omega
 
+theorem nativeFormatPacketStep (words width parts : Nat)
+    (previous : words ≤ 2 * parts) (partWidth : width ≤ 2) :
+    words + width ≤ 2 * (parts + 1) := by
+  omega
+
 theorem ownedTextNestedSliceBounds (capacity offset length first count next result : Nat)
     (base : offset + length ≤ capacity) (outer : first + count ≤ length)
     (inner : next + result ≤ count) :

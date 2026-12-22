@@ -442,6 +442,26 @@ consume() {{
 }}
 consume()
 """, f"{(3 * size) & 0x7fffffff} abcabc\n".encode(), b"abcabc\n"),
+        "native-fixed-interpolation-frames": Case(f"""
+run(int n) heap(0) {{
+    wrap int total = 0
+    for i in 1..{size} {{
+        label = f"#{{n}}"
+        total += (wrap int)label.len()
+    }}
+    print(total & 2147483647)
+}}
+run(42)
+""", f"{(3 * size) & 0x7fffffff}\n".encode()),
+        "native-interpolation-frames": Case(f"""
+noinline render(int n, str prefix) {{ return f"{{prefix}}={{n}}!" }}
+run(int n) {{
+    wrap int total = 0
+    for i in 1..{loops} {{ total += (wrap int)render(n,"id").len() }}
+    print(total & 2147483647)
+}}
+run(42)
+""", f"{(6 * loops) & 0x7fffffff}\n".encode()),
         "scalar-format-header-frames": Case(f"""
 noinline render(int n) {{ return str(n) }}
 consume() {{

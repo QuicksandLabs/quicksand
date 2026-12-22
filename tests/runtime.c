@@ -13,6 +13,8 @@ int rt_get(State *, Value *, Value *, Value *, unsigned);
 Value *rt_list_path(State *, Value *, Value *, unsigned, Type);
 int rt_set(State *, Value *, Value *, Value *, unsigned);
 int rt_format(State *, Value *, Value *, Value *, unsigned);
+int rt_format_parts(State *, Value *, Value *, Value *, unsigned, const unsigned char *);
+int rt_format_parts_plain(State *, Value *, Value *, Value *, unsigned, const unsigned char *);
 int rt_extend(State *, Value *, Value *, Value *, unsigned);
 int rt_pop(State *, Value *, Value *, Value *, unsigned);
 int rt_insert(State *, Value *, Value *, Value *, unsigned);
@@ -888,6 +890,55 @@ static void owned_text_slices(State *s) {
     assert(rt_view_text_owned_whole(s, &first, NULL, empty, UTF8) == OK);
     assert(!first.allocation && !first.length);
     rt_drop_slice(&first);
+}
+
+static void native_interpolation_parts(State *s) {
+    static const unsigned char text[] = {'a', 0, 'b'};
+    unsigned char types[] = {STR, I64, BOOL, F64};
+    Value generic_parts[] = {bytes(text, sizeof(text)), number((uint64_t)-42), number(1),
+                              number(bits_real(1.25))};
+    uint64_t parts[] = {(uintptr_t)text, sizeof(text), (uint64_t)-42, 1, bits_real(1.25)};
+    for (unsigned real = 0; real <= 1; ++real) {
+        unsigned count = real ? 4 : 3;
+        Value generic = {0};
+        int status = real ? rt_format_parts(s, &generic, generic_parts, NULL, count, types) :
+                            rt_format_parts_plain(s, &generic, generic_parts, NULL, count, types);
+        assert(status == OK);
+        unsigned char expected[48];
+        size_t length = (size_t)generic.length, used = s->heap;
+        assert(length < sizeof(expected));
+        memcpy(expected, data(generic), length + 1);
+        release(generic);
+        assert(!s->heap);
+        unsigned char *whole = NULL;
+        status = real ? rt_format_native_parts(s, &whole, parts, count, types) :
+                        rt_format_native_parts_plain(s, &whole, parts, count, types);
+        assert(status == OK && whole_text_length(whole) == length && s->heap == used);
+        assert(!memcmp(whole_text_chars(whole), expected, length + 1));
+        unsigned char *saved = whole;
+        size_t limit = *heap_limit(s);
+        *heap_limit(s) = used;
+        assert(rt_format_native_parts_plain(s, &whole, parts, 3, types) == ERROR && s->problem == E_MEMORY);
+        assert(whole == saved && s->heap == used && !memcmp(whole_text_chars(whole), expected, length + 1));
+        rt_catch(s, NULL);
+        *heap_limit(s) = limit;
+        uint64_t oversized[] = {0, (uint64_t)MAX_LENGTH + 1};
+        assert(rt_format_native_parts_plain(s, &whole, oversized, 1, types) == ERROR && s->problem == E_MEMORY);
+        assert(whole == saved && s->heap == used);
+        rt_catch(s, NULL);
+        rt_drop_whole_text(&whole);
+        assert(!s->heap);
+        unsigned char fixed[64], small[16];
+        unsigned char *header = NULL;
+        unsigned info = (4u << 16) | count;
+        status = real ? rt_format_native_fixed(s, &header, parts, fixed, info, types) :
+                        rt_format_native_fixed_plain(s, &header, parts, fixed, info, types);
+        assert(status == OK && header == fixed && whole_text_length(header) == length && !s->heap);
+        assert(!memcmp(whole_text_chars(header), expected, length + 1));
+        assert(rt_format_native_fixed_plain(s, &header, parts, small, (1u << 16) | 3, types) == PANIC);
+        assert(s->problem == P_STACK && header == fixed && !s->heap);
+        rt_catch(s, NULL);
+    }
 }
 
 static void scalar_whole_formats(State *s) {
@@ -3099,6 +3150,7 @@ int main(void) {
     whole_input(&s);
     whole_text_operations(&s);
     scalar_whole_formats(&s);
+    native_interpolation_parts(&s);
     whole_text_comparisons(&s);
     borrowed_text_spans(&s);
     owned_text_slices(&s);

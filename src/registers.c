@@ -370,6 +370,7 @@ static unsigned text_result_kind(Instance *i, unsigned depth) {
         if (op->op == TEXT) kind = RESULT_STATIC;
         else if (op->op == VIEW && byte_string(instruction_type(op->imm)) && !op->c) kind = RESULT_SLICE;
         else if ((op->op == INPUT && !op->a && !op->b && !op->c) || typed_scalar_format(op) ||
+                 (native_format_shape_words(op) && !(op->imm >> 16)) ||
                  (op->op == CONCAT && !op->imm && !op->c) ||
                  (op->op == TEXT_JOIN && !(op->imm & (WIDE_TEXT | GROW_TEXT)))) kind = RESULT_OWNED;
         else if ((op->op == TEXT_EXTEND && op->a == op->dst && !op->imm && !op->c) ||
@@ -494,6 +495,9 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
         }
         unsigned parts = whole_join_parts(i, op);
         for (unsigned j = 0; j < parts; ++j) text_origin_link(groups, op->dst, op->a + (int)j);
+        if (native_format_shape_words(op))
+            for (unsigned j = 0; j < (op->imm & TEXT_PARTS); ++j)
+                if (byte_string((unsigned char)op->text[j])) text_origin_link(groups, op->dst, op->a + (int)j);
         if (candidate_whole_copy(i, op)) {
             text_origin_link(groups, op->a, op->dst);
             text_origin_link(aliases, op->a, op->dst);
@@ -514,6 +518,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
         if (i->typed_text_result && op->op == FINISH && op->a) {
             if (!whole_owner || !byte_string(op->imm) || op->split_result || op->a >= i->slots) return false;
             text_origin_mark(groups, op->a);
+            aliases[text_origin_root(aliases, op->a)].result = true;
         }
     }
     for (int j = 1; j <= i->arguments; ++j)
@@ -537,8 +542,9 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
                                      whole_owner && text_result_call(op) ?
                                          (op->callee->typed_text_result == TEXT_HOME_STATIC ? 1 :
                                           op->callee->typed_text_result == TEXT_HOME_SLICE ? 3 : 2) :
-                                     whole_owner && ((op->op == INPUT && !op->a && !op->b && !op->c) || typed_scalar_format(op) ||
-                                                     parts || (binary && op->op == CONCAT)) ? 2 : 0;
+                                     whole_owner && native_format_words(op) && (op->imm >> 16) ? 1 :
+                                     whole_owner && ((op->op == INPUT && !op->a && !op->b && !op->c) || typed_scalar_format(op) || native_format_words(op) ||
+                                                     (native_format_shape_words(op) && aliases[root].result) || parts || (binary && op->op == CONCAT)) ? 2 : 0;
                 if (!kind || (kinds[root] && kinds[root] != kind)) return false;
                 kinds[root] = kind;
             }
@@ -553,6 +559,13 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
         if (!a && !b) continue;
         if (i->typed_text_result && op->op == FINISH && a && !b && argument_inputs(op) == 1) continue;
         if (whole_owner && text_predicate_shape(i, op) && argument_inputs(op) == 1 && other == 1 && a && b) continue;
+        if (whole_owner && a && !b &&
+            (native_format_words(op) || (native_format_shape_words(op) && aliases[text_origin_root(aliases, op->dst)].result))) {
+            for (unsigned j = 0; j < (op->imm & TEXT_PARTS); ++j)
+                if (text_argument_member(groups, op->a + (int)j) && !byte_string((unsigned char)op->text[j]))
+                    return false;
+            continue;
+        }
         if (whole_owner && whole_join_parts(i, op) && a) continue;
         if (whole_owner && whole_binary_text(i, op) && a && b) continue;
         if (whole_owner && (candidate_whole_copy(i, op) || candidate_text_view(i, op, definitions)) && a && !b) continue;
@@ -1036,7 +1049,7 @@ static TextOrigin *text_origins(Instance *i, bool text_views) {
             text_origin_link(origins, op->a, op->dst);
         } else if (text_result_call(op)) {
             dst->defined = dst->whole = dst->result = true;
-        } else if (op->op == TEXT || (op->op == INPUT && !op->a && !op->b && !op->c) || typed_scalar_format(op) ||
+        } else if (op->op == TEXT || (op->op == INPUT && !op->a && !op->b && !op->c) || typed_scalar_format(op) || native_format_shape_words(op) ||
                    (op->op == CONCAT && !op->imm && !op->c) ||
                    whole_binary_text(i, op) || whole_join_parts(i, op)) {
             dst->defined = dst->whole = true;
@@ -2502,6 +2515,22 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 else if (slot->text_home != TEXT_HOME_OWNED) slot->text_home = TEXT_HOME_STATIC;
                 link_layout(ranges, op->dst, op->a);
                 copied_text = true;
+            } else if (whole_owner && op->dst > fn->arguments && native_format_words(op)) {
+                Range *r = &ranges[op->dst];
+                bool fixed = op->imm >> 16;
+                r->text_use = true;
+                if (fixed) r->text_literal = true;
+                else r->text_owned = true;
+                if ((r->text_literal && r->text_owned) || r->scalar || r->pinned) r->pinned = true;
+                else fn->storage[op->dst].text_home = fixed ? TEXT_HOME_STATIC : TEXT_HOME_OWNED;
+                for (unsigned j = 0; j < (op->imm & TEXT_PARTS); ++j) {
+                    Range *input = &ranges[op->a + (int)j];
+                    if (byte_string((unsigned char)op->text[j])) input->text_use = true;
+                    else touch(input, pc, block, weight, false);
+                }
+                unsigned outgoing = (unsigned)typed_argument_bytes(native_format_words(op));
+                if (fn->call_stack_bytes < outgoing) fn->call_stack_bytes = outgoing;
+                combined_text = true;
             } else if (whole_owner && op->dst > fn->arguments && typed_scalar_format(op)) {
                 Range *r = &ranges[op->dst];
                 r->text_use = r->text_owned = true;
@@ -2604,6 +2633,13 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 link_layout(ranges, op->a, op->b);
                 continue;
             }
+            if (native_format_words(op)) {
+                for (unsigned j = 0; j < (op->imm & TEXT_PARTS); ++j)
+                    if (byte_string((unsigned char)op->text[j])) link_layout(ranges, op->dst, op->a + (int)j);
+                unsigned home = op->imm >> 16 ? TEXT_HOME_STATIC : TEXT_HOME_OWNED;
+                if (fn->storage[op->dst].text_home != home) ranges[op->dst].pinned = true;
+                continue;
+            }
             unsigned parts = whole_join_parts(fn, op);
             if (parts) {
                 for (unsigned j = 0; j < parts; ++j) link_layout(ranges, op->dst, op->a + (int)j);
@@ -2634,9 +2670,17 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         }
     }
     if (whole_owner)
-        for (Instruction *op = fn->first; op; op = op->next)
-            if (typed_scalar_format(op) && fn->storage[op->dst].text_home != TEXT_HOME_OWNED)
-                ranges[op->a].pinned = true;
+        for (Instruction *op = fn->first; op; op = op->next) {
+            bool scalar_format = typed_scalar_format(op);
+            unsigned words = native_format_words(op);
+            if (!scalar_format && !words) continue;
+            unsigned home = words && (op->imm >> 16) ? TEXT_HOME_STATIC : TEXT_HOME_OWNED;
+            if (fn->storage[op->dst].text_home == home) continue;
+            if (scalar_format) ranges[op->a].pinned = true;
+            else
+                for (unsigned j = 0; j < (op->imm & TEXT_PARTS); ++j)
+                    if (!byte_string((unsigned char)op->text[j])) ranges[op->a + (int)j].pinned = true;
+        }
     if (whole_text && (fn->typed_text_spans || text_views || slice_results)) {
         borrowed_text_homes(fn, ranges);
         if (whole_owner && text_views) borrow_local_text_views(fn, n);
@@ -3173,6 +3217,12 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
         case GET: case CHECK_INDEX: case PREFETCH: case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT:
             if (!compact_list_storage(&fn->storage[op->a]) || !op->native) return false;
             break;
+        case TEXT_FORMAT:
+            if (!native_format_words(op) || fn->storage[op->dst].text_home !=
+                (op->imm >> 16 ? TEXT_HOME_STATIC : TEXT_HOME_OWNED)) return false;
+            for (unsigned j = 0; j < (op->imm & TEXT_PARTS); ++j)
+                if (byte_string((unsigned char)op->text[j]) && !whole_storage(fn, op->a + (int)j)) return false;
+            break;
         case FORMAT:
             if (!typed_scalar_format(op) || fn->storage[op->dst].text_home != TEXT_HOME_OWNED) return false;
             break;
@@ -3269,6 +3319,9 @@ static void outgoing_frames(Instance *fn) {
         unsigned bytes = 0;
         unsigned parts = text_span_parts(fn, op);
         if (parts) bytes = (unsigned)typed_argument_bytes(2 * parts);
+        else if (native_format_words(op) && fn->storage[op->dst].text_home ==
+                 (op->imm >> 16 ? TEXT_HOME_STATIC : TEXT_HOME_OWNED))
+            bytes = (unsigned)typed_argument_bytes(native_format_words(op));
         else if (op->op == VIEW && (fn->storage[op->dst].borrowed_list ||
                                       text_range_home(fn->storage[op->dst])) && !op->scratch) bytes = 32;
         else if (op->op == TEXT_JOIN && fn->storage[op->dst].text_home == TEXT_HOME_OWNED && !whole_join_direct(fn, op))

@@ -962,6 +962,53 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         check(e, op->target);
         return;
     }
+    unsigned format_words = native_format_words(op);
+    bool fixed_format = format_words && (op->imm >> 16);
+    if (format_words && e->function->storage[op->dst].text_home ==
+        (fixed_format ? TEXT_HOME_STATIC : TEXT_HOME_OWNED)) {
+        unsigned reserve = (unsigned)typed_argument_bytes(format_words), word = 0;
+        unsigned count = (unsigned)(op->imm & TEXT_PARTS);
+        if (reserve > e->function->call_stack_bytes || e->temporary_stack) fatal("invalid native interpolation packet");
+        adjust_frame(e, reserve, true);
+        e->temporary_stack = reserve;
+        bool real = false;
+        for (unsigned j = 0; j < count; ++j) {
+            Type type = (unsigned char)op->text[j];
+            int slot = op->a + (int)j;
+            if (byte_string(type)) {
+                if (!e->function->storage[slot].text_home) fatal("invalid native interpolation text source");
+                text_span_words(e, slot, AX, DX);
+                encode(e, 0x48, 0x89);
+                address_bytes(e, SP, AX, word++ * 8);
+                encode(e, 0x48, 0x89);
+                address_bytes(e, SP, DX, word++ * 8);
+            } else {
+                real |= floating(type);
+                load_scalar(e, AX, slot);
+                encode(e, 0x48, 0x89);
+                address_bytes(e, SP, AX, word++ * 8);
+            }
+        }
+        if (word != format_words) fatal("invalid native interpolation layout");
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        encode(e, 0x48, 0x89, 0xe2);
+        if (fixed_format) {
+            frame_access(e, 0x8d, CX, op->scratch);
+            load_constant(e, 8, (unsigned)op->imm);
+            literal_address(e, 9, op->text, count);
+            invoke_helper(e, op, real ? rt_format_native_fixed : rt_format_native_fixed_plain);
+        } else {
+            load_constant(e, CX, count);
+            literal_address(e, 8, op->text, count);
+            invoke_helper(e, op, real ? rt_format_native_parts : rt_format_native_parts_plain);
+        }
+        adjust_frame(e, reserve, false);
+        e->temporary_stack = 0;
+        check(e, op->target);
+        return;
+    }
     unsigned span_parts = text_span_parts(e->function, op);
     if (span_parts) {
         unsigned reserve = (unsigned)typed_argument_bytes(2 * span_parts);

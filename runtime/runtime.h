@@ -623,6 +623,14 @@ void release_whole_text(unsigned char *header);
 void rt_drop_whole_text(unsigned char **header);
 void rt_copy_whole_text(unsigned char **dst, unsigned char **src);
 void rt_move_whole_text(unsigned char **dst, unsigned char **src);
+int rt_format_native_fixed_plain(State *s, unsigned char **dst, const uint64_t *parts, unsigned char *scratch,
+                                 unsigned info, const unsigned char *types);
+int rt_format_native_fixed(State *s, unsigned char **dst, const uint64_t *parts, unsigned char *scratch,
+                           unsigned info, const unsigned char *types);
+int rt_format_native_parts_plain(State *s, unsigned char **dst, const uint64_t *parts,
+                                 unsigned count, const unsigned char *types);
+int rt_format_native_parts(State *s, unsigned char **dst, const uint64_t *parts,
+                           unsigned count, const unsigned char *types);
 int rt_format_whole_integer(State *s, unsigned char **dst, uint64_t bits, unsigned is_signed);
 int rt_format_whole_flag(State *s, unsigned char **dst, uint64_t bits);
 int rt_format_whole_float(State *s, unsigned char **dst, uint64_t bits, unsigned single);
