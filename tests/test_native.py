@@ -811,7 +811,7 @@ cut("hé","llo",3)
         self.assertIn(b"16-byte owned text slice", self.command("lower").stdout)
         self.assertEqual(self.command("run").stdout, "InvalidEncoding\nhéllo\nhé\nhéllo\n".encode())
 
-    def test_owned_text_nested_windows_against_byte_slices(self):
+    def test_local_borrowed_text_nested_windows_against_byte_slices(self):
         self.source("""
 consume() {
     text = read_line(stdin)
@@ -827,7 +827,12 @@ consume() {
 }
 consume()
 """)
-        self.assertEqual(self.command("lower").stdout.count(b"16-byte owned text slice"), 2)
+        self.assertEqual(self.command("lower").stdout.count(b"16-byte borrowed text subview"), 2)
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertNotIn(b"<rt_view_text_owned_whole>", listing)
+        self.assertNotIn(b"<rt_view_text_owned_slice>", listing)
+        self.assertNotIn(b"<rt_copy_slice>", listing)
+        self.assertNotIn(b"<rt_drop_slice>", listing)
         text = b"abcabc"
         expected = []
         for lo in range(8):
@@ -838,6 +843,25 @@ consume()
                     expected.append(f"{len(first)} {len(second)} {second.count(b'b')}\n".encode())
         for target in ("--target=x86-64-v1", "--target=x86-64-v3"):
             self.assertEqual(self.command("run", target, stdin=text + b"\n").stdout, b"".join(expected))
+
+    def test_local_text_loan_rejects_owner_replacement_across_iterations(self):
+        self.source("""
+consume() {
+    text = read_line(stdin)
+    saved = text[1:4]
+    for i in 1..2 {
+        text = read_line(stdin)
+        print(saved,text)
+        saved = text[1:4]
+    }
+    print(saved)
+}
+consume()
+""")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_move_view_text_owned_whole>", listing)
+        self.assertEqual(self.command("run", stdin=b"abcdef\nghijkl\nmnopqr\n").stdout,
+                         b"bcd ghijkl\nhij mnopqr\nnop\n")
 
     def test_borrowed_utf8_span_keeps_encoding_checks(self):
         self.source("""

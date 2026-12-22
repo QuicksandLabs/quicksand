@@ -9,6 +9,7 @@
 #include "rows.h"
 #include "unit.h"
 #include "text_origin.h"
+#include "text_loan.h"
 #include "argument_layout.h"
 #include "text_result.h"
 #include <stdlib.h>
@@ -2191,6 +2192,89 @@ static void borrowed_text_homes(Instance *fn, Range *ranges) {
     }
 }
 
+typedef struct {
+    int owner, first, last, write, drop;
+    bool blocked;
+} LocalTextLoan;
+
+static void record_text_loan(Instance *fn, TextOrigin *groups, LocalTextLoan *loans,
+                             int first, int count, int pc, bool output, bool drop) {
+    if (!first) return;
+    if (first < 0 || first >= fn->slots || count < 0 || count > fn->slots - first)
+        fatal("invalid text loan range");
+    for (int j = first; j < first + count; ++j) {
+        unsigned home = fn->storage[j].text_home;
+        if (home != TEXT_HOME_SLICE && home != TEXT_HOME_OWNED) continue;
+        LocalTextLoan *loan = &loans[text_origin_root(groups, j)];
+        if (!loan->owner) continue;
+        if (home == TEXT_HOME_SLICE) {
+            if (!loan->first) loan->first = pc;
+            loan->last = pc;
+        } else if (output) {
+            if (drop) {
+                if (!loan->drop) loan->drop = pc;
+            } else {
+                if (loan->write) loan->blocked = true;
+                loan->write = pc;
+            }
+        }
+    }
+}
+
+static void borrow_local_text_views(Instance *fn, int operations) {
+    bool any = false;
+    for (Instruction *op = fn->first; op; op = op->next)
+        if (op->op == VIEW && fn->storage[op->dst].text_home == TEXT_HOME_SLICE) {
+            any = true;
+            break;
+        }
+    if (!any) return;
+    TextOrigin *groups = allocate((size_t)fn->slots * sizeof(*groups));
+    LocalTextLoan *loans = allocate((size_t)fn->slots * sizeof(*loans));
+    int *rewind = allocate(((size_t)operations + 1) * sizeof(*rewind));
+    for (int j = 0; j < fn->slots; ++j) groups[j].parent = j;
+    for (Instruction *op = fn->first; op; op = op->next)
+        if ((op->op == VIEW || op->op == COPY) && fn->storage[op->dst].text_home == TEXT_HOME_SLICE) {
+            unsigned source = fn->storage[op->a].text_home;
+            if (source != TEXT_HOME_OWNED && source != TEXT_HOME_SLICE) fatal("inconsistent text slice origin");
+            text_origin_link(groups, op->dst, op->a);
+        }
+    for (int j = 1; j < fn->slots; ++j)
+        if (fn->storage[j].text_home == TEXT_HOME_SLICE) text_origin_mark(groups, j);
+    for (int j = 1; j < fn->slots; ++j) {
+        if (fn->storage[j].text_home != TEXT_HOME_OWNED || !text_origin_marked(groups, j)) continue;
+        LocalTextLoan *loan = &loans[text_origin_root(groups, j)];
+        if (loan->owner) loan->blocked = true;
+        loan->owner = j;
+    }
+    int pc = 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        if (op->target && op->op != LABEL && op->target->position < (size_t)pc)
+            rewind[op->target->position] = pc;
+        if (op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
+        record_text_loan(fn, groups, loans, op->dst, argument_outputs(op), pc, true, op->op == DROP);
+        record_text_loan(fn, groups, loans, op->a, argument_inputs(op), pc, false, false);
+        int other = op->op == DB_WRITE ? (int)op->imm :
+                    op->op == VIEW || op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+        int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+        record_text_loan(fn, groups, loans, op->b, other, pc, false, false);
+        record_text_loan(fn, groups, loans, op->c, third, pc, false, false);
+    }
+    if (pc != operations) fatal("invalid text loan operation count");
+    text_loan_rewinds(rewind, operations);
+    for (int j = 1; j < fn->slots; ++j) {
+        Storage *slot = &fn->storage[j];
+        if (slot->text_home != TEXT_HOME_SLICE) continue;
+        LocalTextLoan *loan = &loans[text_origin_root(groups, j)];
+        if (!loan->owner || loan->blocked ||
+            !text_loan_interval(loan->first, loan->last, loan->write, loan->drop,
+                                rewind[loan->write], rewind[loan->last])) continue;
+        slot->text_home = TEXT_HOME_SPAN;
+        slot->slice_home = false;
+    }
+}
+
 static void mark_text_views(Instance *fn, Range *ranges) {
     Instruction **definitions = text_view_definitions(fn);
     if (!definitions) return;
@@ -2533,7 +2617,10 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 ranges[op->dst].pinned = true;
         }
     }
-    if (whole_text && (fn->typed_text_spans || text_views)) borrowed_text_homes(fn, ranges);
+    if (whole_text && (fn->typed_text_spans || text_views)) {
+        borrowed_text_homes(fn, ranges);
+        if (whole_owner && text_views) borrow_local_text_views(fn, n);
+    }
     if (whole_owner) project_borrowed_packets(fn, ranges, packed_lists, whole_text);
     if (whole_text) {
         for (Instruction *op = fn->first; op; op = op->next) {

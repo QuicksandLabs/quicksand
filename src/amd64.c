@@ -1299,7 +1299,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     if (op->op == VIEW && e->function->storage[op->dst].text_home == TEXT_HOME_SPAN) {
         Storage source = e->function->storage[op->a];
-        if (source.text_home == TEXT_HOME_VALUE || source.text_home == TEXT_HOME_OWNED || e->coverage)
+        if (source.text_home == TEXT_HOME_VALUE || source.text_home == TEXT_HOME_SLICE || e->coverage)
             fatal("invalid borrowed text subview");
         if ((op->imm & (OMIT_START | OMIT_END)) == (OMIT_START | OMIT_END)) {
             unsigned dst = displacement(e, op->dst);
