@@ -47,12 +47,54 @@ def workloads(scale):
     }
 
 
-def compare(qs, reference, work, repeats, scale):
+def composite_recursion_workloads(scale):
+    templates = (
+        ("recursive list inputs", "int panic ", """
+{fn}(list(int) xs,int n) {{
+    if n > 0 {{ return xs[n-1] + {fn}(xs,n-1) }}
+    return 0
+}}
+print({fn}([1,2,3],3))
+"""),
+        ("recursive text results", "str err panic ", """
+{fn}(str text,int n) {{
+    if n > 0 {{ return text + {fn}(text,n-1) }}
+    return ""
+}}
+print({fn}("ab",3))
+"""),
+        ("recursive collection results", "list(int) err panic ", """
+{fn}(list(int) xs,int n) {{
+    if n > 0 {{
+        mut tail = {fn}(xs,n-1)
+        tail.append(xs[n-1])
+        return tail
+    }}
+    let list(int) empty = []
+    return empty
+}}
+print({fn}([1,2,3],3))
+"""),
+    )
+    result = {}
+    for name, annotation, template in templates:
+        inferred, explicit = [], []
+        for index in range(60 * scale):
+            function = "recursive" + str(index)
+            source = template.format(fn=function).lstrip()
+            inferred.append(source)
+            explicit.append(annotation + source)
+        result[name] = ("\n".join(explicit), "\n".join(inferred))
+    return result
+
+
+def compare(qs, reference, work, repeats, scale, composite=False):
     rng = random.Random(781991)
     source = work / "main.q"
     (work / "helper.q").write_text("select(flag, a, b) { return a if flag else b }\n")
-    for name, text in workloads(scale).items():
-        source.write_text(text + "\n")
+    cases = composite_recursion_workloads(scale) if composite else workloads(scale)
+    for name, text in cases.items():
+        texts = text if composite else (text, text)
         times = ([], [])
         images = {}
         for trial in range(repeats + 3):
@@ -62,6 +104,7 @@ def compare(qs, reference, work, repeats, scale):
                 compiler = qs if mode or reference is None else reference
                 options = ["--no-type-seed"] if not mode and reference is None else []
                 image = work / f"image-{mode}"
+                source.write_text(texts[mode] + "\n")
                 start = time.monotonic_ns()
                 result = subprocess.run([compiler, "build", "--no-cache", "-j1", *options, source, "-o", image],
                                         cwd=work, capture_output=True, timeout=60)
@@ -89,6 +132,7 @@ def compare_examples(qs, reference, work):
     from example_checks import directives
 
     count = {}
+    seeded = {}
     for source in sorted((tests / "examples").rglob("*.q")):
         targets, _ = directives(source.read_text(encoding="utf-8"))
         for target in targets:
@@ -99,20 +143,31 @@ def compare_examples(qs, reference, work):
                 command = [compiler, "build", "--no-cache", "-j1", *target_option, *mode, source, "-o", binary]
                 result = subprocess.run(command, cwd=work, capture_output=True, timeout=60)
                 if result.returncode:
+                    if not images and "Requires principal recursive seed" in source.read_text(encoding="utf-8") and                             b"recursive result is unresolved" in result.stderr:
+                        images.append(None)
+                        continue
                     raise SystemExit(f"{source.name} ({target}): {result.stderr.decode(errors='replace')}")
                 images.append(binary.read_bytes())
+            if images[0] is None:
+                seeded[target] = seeded.get(target, 0) + 1
+                continue
             if images[0] != images[1]:
                 raise SystemExit(f"{source.name} ({target}): emitted bytes differ between inference modes")
             count[target] = count.get(target, 0) + 1
     result = ", ".join(f"{target}: {n}" for target, n in sorted(count.items()))
     print(f"{sum(count.values())} byte-identical example builds ({result})")
+    if seeded:
+        print(f"{sum(seeded.values())} additional example builds requiring recursive principal inference")
 
 
 def main():
     cli = argparse.ArgumentParser(description="Compare two compiler binaries on the same host")
     cli.add_argument("--qs", type=Path, default=Path(__file__).resolve().parents[2] / "qs")
     cli.add_argument("--reference-qs", type=Path, help="Baseline compiler; without this, compare with recursion seeding disabled")
-    cli.add_argument("--examples", action="store_true", help="Compare actual examples instead of timing workloads")
+    modes = cli.add_mutually_exclusive_group()
+    modes.add_argument("--examples", action="store_true", help="Compare actual examples instead of timing workloads")
+    modes.add_argument("--composite-recursion", action="store_true",
+                       help="Compare composite recursive inference with explicit result annotations")
     cli.add_argument("--repeats", type=int, default=11)
     cli.add_argument("--scale", type=int, choices=(1, 2, 4), default=1)
     args = cli.parse_args()
@@ -123,7 +178,7 @@ def main():
         if args.examples:
             compare_examples(args.qs.resolve(), reference, Path(name))
         else:
-            compare(args.qs.resolve(), reference, Path(name), args.repeats, args.scale)
+            compare(args.qs.resolve(), reference, Path(name), args.repeats, args.scale, args.composite_recursion)
 
 
 if __name__ == "__main__":

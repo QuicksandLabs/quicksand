@@ -2171,7 +2171,7 @@ Type principal_recursive_seed(Program *p, Function *f, const Type *args) {
         return UNKNOWN;
     }
     bool recursive = false;
-    Type result = call_shape(p, f, args, type_solver(), &recursive);
+    Type result = call_shape(p, f, args, type_solver_reserved(32, 64), &recursive);
     catch_errors(previous);
     return recursive ? result : UNKNOWN;
 }

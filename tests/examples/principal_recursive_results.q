@@ -1,4 +1,5 @@
 // TARGETS: x86-64
+// Requires principal recursive seed
 // CHECK: <total>
 total(list(int) xs,int n) {
     if n > 0 { return xs[n-1] + total(xs,n-1) }
