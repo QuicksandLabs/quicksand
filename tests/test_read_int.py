@@ -34,8 +34,8 @@ show([7])
                 self.assertIsNotNone(frame)
                 self.assertLessEqual(int(frame[1]), 480)
                 listing = self.command("build", "--asm", "--no-cache", target).stdout
-                self.assertIn(b"<rt_input_int>", listing)
-                self.assertIn(b"<rt_parse_int>", listing)
+                for helper in (b"rt_input_int", b"rt_parse_int"):
+                    self.assertRegex(listing, rb"<" + helper + rb">\n[^\n]+test edx, edx")
                 if level <= 3:
                     self.assertEqual(self.command("run", target, stdin=data).stdout, b"-5 123 true\n")
                 first = (self.work / "main").read_bytes()
@@ -55,6 +55,26 @@ while true {
 """)
         result = self.command("run", stdin=b"255\r\n256\n-0\n+7\n\r\n+\n0\0\nZ123\n18\r\r\n9")
         self.assertEqual(result.stdout, b"255\ninvalid\ninvalid\n7\ninvalid\ninvalid\ninvalid\nlong\ninvalid\n9\n")
+
+    def test_limit_recovery_alternates_typed_and_materialized_reads(self):
+        self.source("""
+match uint8.read_int(stdin, max=3) {
+    err(TooLong _) => print("long")
+    ok(n) => print(n)
+    none => print("premature EOF")
+}
+print(read_line(stdin))
+print(uint64.read_int(stdin))
+match read_int(stdin) {
+    none => print("none")
+    ok(n) => print(n)
+}
+""")
+        for length in (4094, 4095, 4096, 8191):
+            with self.subTest(length=length):
+                data = b"Z" + b"0" * (length - 1) + b"\r\nlabel\n42"
+                result = self.command("run", "--target=v1", stdin=data)
+                self.assertEqual((result.stdout, result.stderr), (b"long\nlabel\n42\nnone\n", b""))
 
     def test_all_integer_widths_and_split_crlf(self):
         self.source("""
