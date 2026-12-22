@@ -605,6 +605,16 @@ static void zero_upper(Encoder *e, Instruction *op, const char *where) {
     e->upper_dirty = false;
 }
 
+static bool tight_native_loop(const Instruction *head) {
+    if (!head->target->counted || head->target->alignment) return false;
+    unsigned remaining = 32;
+    for (const Instruction *op = head->next; op && remaining; op = op->next, --remaining) {
+        if ((op->op == JUMP || op->op == IF_COMPARE) && op->target == head->target) return true;
+        if (!op->native && op->op != LABEL && op->op != JUMP && op->op != CHECK_SCOPE) return false;
+    }
+    return false;
+}
+
 static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (omitted_check(op)) return;
     if (op->op == DROP && e->frame_mode != FULL_FRAME) return;
@@ -764,6 +774,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         invoke_helper(e, op, rt_cover_sample);
         return;
     case LABEL:
+        if (e->frame_mode == FULL_FRAME && !e->function->function->optimize_size && tight_native_loop(op))
+            align_loop(e, 32);
         mark(e, op->target);
         return;
     case JUMP: case PROPAGATE:
