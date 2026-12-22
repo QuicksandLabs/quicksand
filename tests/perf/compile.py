@@ -11,20 +11,41 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def program(go, count, edit):
+def program(go, count, edit, text=False, list_mode=False):
     lines = ["package main"] if go else []
+    qs_parameters = "int x, str text" if text else "int x"
+    go_parameters = "x int32, text string" if text else "x int32"
+    arguments = "x, text" if text else "x"
+    decoration = "noinline " if text or list_mode else ""
+    extra = " + int32(len(text))" if text and go else " + text.len()" if text else ""
+    if list_mode:
+        qs_parameters = "int x, list(int) values"
+        go_parameters = "x int32, values []int32"
+        arguments = "x, values"
+        extra = " + int32(len(values)) + values[1]" if go else " + values.len() + values[1]"
     for i in range(count):
-        head = f"func f{i}(x int32) int32" if go else f"f{i}(int x)"
-        lines.extend([head + " {", f"    return x + {i + (edit if i == 0 else 0)}", "}"])
+        if go and (text or list_mode):
+            lines.append("//go:noinline")
+        head = f"func f{i}({go_parameters}) int32" if go else f"{decoration}f{i}({qs_parameters})"
+        lines.extend([head + " {", f"    return x + {i + (edit if i == 0 else 0)}{extra}", "}"])
     groups = range(0, count, 64)
     for start in groups:
-        head = f"func g{start}(x int32) int32" if go else f"g{start}(int x)"
+        if go and (text or list_mode):
+            lines.append("//go:noinline")
+        head = f"func g{start}({go_parameters}) int32" if go else f"{decoration}g{start}({qs_parameters})"
         lines.append(head + " {")
-        lines.extend(f"    x = f{i}(x)" for i in range(start, min(count, start + 64)))
+        lines.extend(f"    x = f{i}({arguments})" for i in range(start, min(count, start + 64)))
         lines.extend(["    return x", "}"])
     lines.append("func main() {" if go else "main() {")
     lines.append("    x := int32(0)" if go else "    x = 0")
-    lines.extend(f"    x = g{i}(x)" for i in groups)
+    if text:
+        lines.append('    text := "12"' if go else '    text = "12"')
+    if list_mode:
+        if go:
+            lines.append("    values := []int32{1,3,5}")
+        else:
+            lines.extend(["    original = [1,2,3,4,5]", "    values = original[::2]"])
+    lines.extend(f"    x = g{i}({arguments})" for i in groups)
     lines.extend(["    println(x)" if go else "    print(x)", "}"])
     return "\n".join(lines) + "\n"
 
@@ -61,7 +82,7 @@ def benchmark(options, workspace):
     sizes = {}
     print(f"{options.jobs} workers, amd64 {target}, {options.count} leaf functions, {options.repeat} trials")
     print(f"{'compiler':<24} {'lines':>8} {'fresh ms':>11} {'edit ms':>11} {'unchanged ms':>14} {'direct ms':>11} {'bytes':>10}")
-    original = options.count * (options.count - 1) // 2
+    original = options.count * (options.count - 1) // 2 + (2 if options.text else 6 if options.list_mode else 0) * options.count
     for trial in range(options.repeat):
         for index, tool in enumerate(tools if trial % 2 == 0 else reversed(tools)):
             compiler, go = tool
@@ -76,14 +97,14 @@ def benchmark(options, workspace):
                     continue
                 update = trial * 2 + offset
                 if stage in ("fresh", "edit"):
-                    source.write_text(program(go, options.count, update))
+                    source.write_text(program(go, options.count, update, options.text, options.list_mode))
                 cmd = build + (["--no-cache"] if stage == "direct" else [])
                 elapsed, size = timed_build(cmd, env, folder, output, original + update)
                 samples[tool][stage].append(elapsed)
                 sizes[tool] = size
     for tool, stages in samples.items():
         compiler, go = tool
-        count = program(go, options.count, 0).count("\n")
+        count = program(go, options.count, 0, options.text, options.list_mode).count("\n")
         medians = [f"{statistics.median(rows):.2f}" if rows else "-" for rows in stages.values()]
         print(f"{Path(compiler).name:<24} {count:8} {medians[0]:>11} {medians[1]:>11} "
               f"{medians[2]:>14} {medians[3]:>11} {sizes[tool]:10}")
@@ -93,6 +114,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", action="append")
     parser.add_argument("--go")
+    shapes = parser.add_mutually_exclusive_group()
+    shapes.add_argument("--text", action="store_true", help="compile a typed text forwarding call graph")
+    shapes.add_argument("--list", dest="list_mode", action="store_true", help="compile a strided list forwarding call graph")
     parser.add_argument("--level", type=int, choices=(1, 2, 3), default=3)
     parser.add_argument("--count", type=int, default=10000)
     parser.add_argument("--repeat", type=int, default=5)

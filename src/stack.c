@@ -120,6 +120,44 @@ static size_t combine(size_t frames, size_t children) {
     return frames > SIZE_MAX - children ? SIZE_MAX : frames + children;
 }
 
+typedef struct {
+    Instance *restriction, *open;
+} DatabaseStack;
+
+static Instance *larger_frame(Instance *a, Instance *b) {
+    if (!a || (b && frame_size(b) > frame_size(a))) return b;
+    return a;
+}
+
+static DatabaseStack database_stack(Program *program) {
+    DatabaseStack result = {0};
+    if (!program->catalogs) return result;
+    for (Instance *i = program->instances; i; i = i->next) {
+        for (Instruction *op = i->first; op; op = op->next) {
+            if (op->inactive) continue;
+            if (op->op == DB_RESTRICT) result.restriction = larger_frame(result.restriction, op->callee);
+            else if (op->op == DB_PROTECT) result.open = larger_frame(result.open, op->callee);
+        }
+    }
+    result.open = larger_frame(result.open, result.restriction);
+    return result;
+}
+
+static Instance *database_callback(Instance *i, DatabaseStack callbacks, Token **site) {
+    Instance *peak = NULL;
+    if (!callbacks.open) return NULL;
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (op->inactive) continue;
+        Instance *target = op->op == DB_OPEN ? callbacks.open :
+                           op->op == DB_READ || op->op == DB_CAP ? callbacks.restriction : NULL;
+        if (target && larger_frame(peak, target) != peak) {
+            peak = target;
+            if (site) *site = op->token;
+        }
+    }
+    return peak;
+}
+
 static void measure(Program *program, Instance **queue) {
     Chain *chains = NULL;
     for (Instance *i = program->instances; i; i = i->next) {
@@ -128,7 +166,10 @@ static void measure(Program *program, Instance **queue) {
         break;
     }
     StackNode *nodes = allocate((size_t)program->instance_count * sizeof(*nodes));
+    DatabaseStack callbacks = database_stack(program);
     for (Instance *i = program->instances; i; i = i->next) {
+        Instance *callback = database_callback(i, callbacks, NULL);
+        if (callback) nodes[i->ordinal].children = frame_size(callback);
         for (unsigned j = 0; j < i->caller_count; ++j) {
             Caller via = i->callers[j];
             if (separate_call(via.op)) continue;
@@ -222,6 +263,12 @@ typedef struct {
 
 static Peak *limiting_calls(Program *program) {
     Peak *peaks = allocate((size_t)program->instance_count * sizeof(*peaks));
+    DatabaseStack callbacks = database_stack(program);
+    for (Instance *i = program->instances; i; i = i->next) {
+        Token *site = NULL;
+        Instance *callback = database_callback(i, callbacks, &site);
+        if (callback) peaks[i->ordinal] = (Peak){callback, site, frame_size(callback), false, false};
+    }
     for (Instance *i = program->instances; i; i = i->next) {
         for (unsigned k = 0; k < i->caller_count; ++k) {
             Caller via = i->callers[k];

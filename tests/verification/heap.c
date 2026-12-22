@@ -4,6 +4,15 @@
 extern size_t nondet_size_t(void);
 
 int main(void) {
+    size_t length = nondet_size_t(), width = nondet_size_t(), text = 37;
+    bool fits = (width == 1 || width == 2) && length <= MAX_LENGTH &&
+                length + 1 <= (width == 2 ? (SIZE_MAX - TEXT_PREFIX) / 2 : SIZE_MAX - TEXT_PREFIX);
+    assert(checked_text_storage(length, width, &text) == fits);
+    if (fits) {
+        assert(text == TEXT_PREFIX + (length + 1) * width);
+        assert(TEXT_PREFIX + length * width < text);
+        assert(TEXT_PREFIX + length * width + width == text);
+    } else assert(text == 37);
     size_t payload = nondet_size_t();
     size_t prefix = nondet_size_t() ? LOCAL_DIRECT_PREFIX : TEAM_DIRECT_PREFIX;
     size_t storage = heap_storage_bytes(payload, prefix);

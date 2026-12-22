@@ -1,0 +1,290 @@
+"""Kernel-check concrete final ELF bytes against a narrow Rattle model predicate.
+
+This is not full C16 evidence. It kernel-checks a conditional model program
+theorem for literal and closed checked arithmetic main exits with a valid loaded state, one mapped private
+stack slot, passed syscalls and a passive world. Compiler correctness and
+other executions/source constructs remain open.
+"""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+MODEL = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+VERSION = "4.33.1"
+LEAN_COMMIT = "819816b2e0a3bf405af45ae5c7af2491d8f5bee6"
+TARGETS = ("x86-64-v1", "x86-64-v2", "x86-64-v3", "x86-64-v4")
+SOURCE = re.compile(rb"main\(\) \{ return (-?(?:0|[1-9][0-9]*)) \}\n?")
+
+
+def source_literal(source):
+    match = SOURCE.fullmatch(source)
+    if match is None:
+        raise ValueError("unsupported source: requires a single literal main return")
+    # Bound conversion and match the current default int literal range.
+    if len(match[1]) > 11:
+        raise ValueError("unsupported integer")
+    value = int(match[1])
+    if not -(1 << 31) <= value < (1 << 31):
+        raise ValueError("unsupported integer")
+    return value
+
+
+EXPR_PREFIX = b"main() { return "
+EXPR_SUFFIX = b" }"
+INT_TOKEN = re.compile(rb"-?(?:0|[1-9][0-9]*)")
+OPS = {b" + ": "add", b" - ": "sub", b" * ": "mul"}
+
+
+def source_arithmetic(source):
+    """Find an untrusted witness. Lean independently recognizes exact bytes
+    and evaluates the canonical AST, checking every 32-bit operation."""
+    if len(source) > 2048:
+        raise ValueError("arithmetic source exceeds certificate limit")
+    body = source.removesuffix(b"\n")
+    if not body.startswith(EXPR_PREFIX) or not body.endswith(EXPR_SUFFIX):
+        raise ValueError("unsupported arithmetic main")
+    data = body[len(EXPR_PREFIX):-len(EXPR_SUFFIX)]
+
+    def checked(n):
+        if not -(1 << 31) <= n < (1 << 31):
+            raise ValueError("arithmetic operation outside checked int range")
+        return n
+
+    def parse(pos, depth):
+        if depth > 32 or pos >= len(data):
+            raise ValueError("arithmetic nesting or syntax")
+        if data[pos:pos + 1] != b"(":
+            match = INT_TOKEN.match(data, pos)
+            if match is None or len(match[0]) > 11:
+                raise ValueError("unsupported integer")
+            n = checked(int(match[0]))
+            if str(n).encode() != match[0]:
+                raise ValueError("noncanonical integer")
+            return n, n, match.end()
+        left, a, pos = parse(pos + 1, depth + 1)
+        op = OPS.get(data[pos:pos + 3])
+        if op is None:
+            raise ValueError("unsupported arithmetic operator")
+        right, b, pos = parse(pos + 3, depth + 1)
+        if data[pos:pos + 1] != b")":
+            raise ValueError("missing arithmetic parenthesis")
+        n = checked(a + b if op == "add" else a - b if op == "sub" else a * b)
+        return (op, left, right), n, pos + 1
+
+    expr, value, end = parse(0, 0)
+    if end != len(data) or isinstance(expr, int):
+        raise ValueError("unsupported or noncanonical arithmetic expression")
+    return expr, value
+
+
+def lean_expression(expr):
+    if isinstance(expr, int):
+        return f"(ClosedIntExpr.literal ({expr}))"
+    op, left, right = expr
+    if op not in OPS.values():
+        raise ValueError("unsupported arithmetic witness")
+    return f"(ClosedIntExpr.{op} {lean_expression(left)} {lean_expression(right)})"
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def run(args, **kwargs):
+    result = subprocess.run(list(map(str, args)), capture_output=True, text=True,
+                            timeout=180, **kwargs)
+    if result.returncode:
+        raise RuntimeError(f"{args[0]} exited {result.returncode}\n"
+                           f"{result.stdout[-6000:]}\n{result.stderr[-6000:]}")
+    return result.stdout.strip()
+
+
+def model_environment(model, lean, work):
+    if run(["git", "-C", model, "rev-parse", "HEAD"]) != MODEL:
+        raise ValueError("Rattle checkout does not match pinned model")
+    if run(["git", "-C", model, "status", "--porcelain", "--untracked-files=no", "--", "."]):
+        raise ValueError("Rattle model checkout has tracked modifications")
+    version = run([lean, "--version"])
+    if f"version {VERSION}," not in version or f"commit {LEAN_COMMIT}," not in version:
+        raise ValueError(f"expected pinned Lean {VERSION} commit {LEAN_COMMIT} for Rattle")
+    # Ask Lake to validate dependency traces without compiling, downloading
+    # caches, updating the checkout, or accepting stale model build objects.
+    lake = lean.parent / "lake"
+    build_env = dict(os.environ, PATH=str(lean.parent) + os.pathsep + os.environ.get("PATH", ""))
+    build_env.pop("LEAN_PATH", None)
+    for package, target in (("x86/lean", "X86.Proofs.Instances"), ("x86-demo", "X86Demo")):
+        run([lake, "--no-build", "--no-cache", "build", target],
+            cwd=model / package, env=build_env)
+    paths = [model / p / ".lake/build/lib/lean" for p in ("x86/lean", "x86-user/lean", "x86-demo")]
+    if any(not p.is_dir() for p in paths):
+        raise ValueError("build the pinned x86-model Lean libraries with lake first")
+    # Do not inherit arbitrary other model search paths.
+    return dict(os.environ, LEAN_PATH=os.pathsep.join(map(str, [work, *paths])))
+
+
+def fixture(bytes_, literal, accepted, name, source=None, expression=None):
+    # Embed the entire file in the term, not compiler-produced assembly or IR.
+    if len(bytes_) > 4096:
+        raise ValueError("image outside this small validator's scope")
+    values = ", ".join(f"{b}#8" for b in bytes_)
+    term = f"def {name} : List X86.Byte := [{values}]\n"
+    if expression is not None:
+        if source is None:
+            raise ValueError("arithmetic witness requires source bytes")
+        source_values = ", ".join(f"{b}#8" for b in source)
+        expr = lean_expression(expression)
+        predicate = f"checkArithmetic [{source_values}] {name} {expr} ({literal})"
+        if accepted:
+            return term + (f"theorem {name}_checked : {predicate} = true := by decide +kernel\n"
+                           f"theorem {name}_execution : ArithmeticProgramTheorem [{source_values}] "
+                           f"{name} {expr} ({literal}) := checkedArithmeticProgram {name}_checked\n"
+                           f"#print axioms {name}_execution\n")
+        return term + f"example : {predicate} = false := by decide +kernel\n"
+    if source is not None:
+        source_values = ", ".join(f"{b}#8" for b in source)
+        if accepted:
+            term += (f"theorem {name}_checked : checkSource [{source_values}] "
+                     f"{name} ({literal}) = true := by decide +kernel\n"
+                     f"theorem {name}_execution : LiteralProgramTheorem [{source_values}] "
+                     f"{name} ({literal}) := checkedLiteralProgram {name}_checked\n"
+                     f"#print axioms {name}_execution\n")
+            return term
+        term += f"example : checkSource [{source_values}] {name} ({literal}) = "
+    else:
+        term += f"example : check {name} {literal % 256}#8 = "
+    return term + f"{str(accepted).lower()} := by decide +kernel\n"
+
+
+def changed(data, offset, value):
+    result = bytearray(data)
+    result[offset] = value
+    return bytes(result)
+
+
+def cases(compiler, work):
+    env = dict(os.environ, XDG_CACHE_HOME=str(work / "cache"),
+               XDG_STATE_HOME=str(work / "state"))
+    result = []
+    # Exhaust the different target tags; exercise the sign-extension boundary.
+    for target in TARGETS:
+        for n in (0, 1, 42, 127, 128, 255, -1, 256):
+            source = f"main() {{ return {n} }}\n".encode()
+            name = f"exit_{target[-2:]}_{str(n).replace('-', 'neg')}"
+            q = work / f"{name}.q"
+            q.write_bytes(source)
+            image = work / name
+            run([compiler, "build", q, "-o", image, f"--target={target}"], env=env, cwd=work)
+            data = image.read_bytes()
+            result.append((data, source_literal(source), True, name, source))
+            if target == "x86-64-v3" and n == 42:
+                # Corrupt checked structure or an executed instruction. No
+                # mutated image is ever executed, even by the model runner.
+                for label, offset, byte in (
+                    ("magic", 0, 0), ("machine", 18, 0), ("entry", 24, 177),
+                    ("phoff", 32, 65), ("phnum", 56, 1), ("ph_type", 64, 2),
+                    ("permissions", 68, 7), ("filesize", 96, 0),
+                    ("stack_exec", 124, 7), ("opcode", 176, 0x90),
+                    ("immediate", 177, 43), ("pop", 178, 0x58),
+                    ("syscall_number", 180, 61), ("syscall", 182, 0x90),
+                ):
+                    result.append((changed(data, offset, byte), 42, False, "reject_" + label, None))
+                result.append((data, 43, False, "reject_wrong_expected", None))
+                result.append((data[:182], 42, False, "reject_truncated", None))
+                result.append((data, 42, False, "reject_source_changed", b"main() { return 43 }\n"))
+                result.append((data, 42, False, "reject_source_extra", source + b"print(42)\n"))
+    arithmetic = (
+        "(2 + (3 * 4))", "((7 - 9) * 64)", "((2147483647 - 2147483646) - 1)",
+        "((1 - 2) * -1)", "((127 + 1) * 2)", "(-2147483648 + 1)",
+    )
+    for target in TARGETS:
+        for j, expression in enumerate(arithmetic):
+            source = f"main() {{ return {expression} }}\n".encode()
+            expr, n = source_arithmetic(source)
+            name = f"arithmetic_{target[-2:]}_{j}"
+            q = work / f"{name}.q"
+            q.write_bytes(source)
+            image = work / name
+            run([compiler, "build", q, "-o", image, f"--target={target}"], env=env, cwd=work)
+            data = image.read_bytes()
+            result.append((data, n, True, name, source, expr))
+            if target == "x86-64-v3" and j == 0:
+                result.extend([
+                    (data, n + 256, False, "reject_arithmetic_exact_value", source, expr),
+                    (data, n, False, "reject_arithmetic_extra", source + b"print(1)\n", expr),
+                    (data, n, False, "reject_arithmetic_source", b"main() { return (2 + (3 * 5)) }\n", expr),
+                    (changed(data, 177, 15), n, False, "reject_arithmetic_image", source, expr),
+                    (data, 14, False, "reject_arithmetic_overflow",
+                     b"main() { return ((2147483647 + 1) - 2147483634) }\n",
+                     ("sub", ("add", 2147483647, 1), 2147483634)),
+                ])
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", type=Path, required=True, help="pinned Rattle x86-model directory")
+    parser.add_argument("--lean", type=Path, required=True, help="Lean 4.33.1 executable")
+    parser.add_argument("--compiler", type=Path, default=ROOT / "qs")
+    parser.add_argument("--jobs", type=int, default=2, help="parallel independent proof files")
+    parser.add_argument("--source", type=Path)
+    parser.add_argument("--binary", type=Path)
+    parser.add_argument("--certificate", type=Path, help="save the checked Lean source for a supplied pair")
+    args = parser.parse_args()
+    if args.jobs < 1 or args.jobs > 16:
+        parser.error("--jobs must be between 1 and 16")
+    if bool(args.source) != bool(args.binary):
+        parser.error("--source and --binary must be supplied together")
+    if args.certificate and not args.source:
+        parser.error("--certificate requires --source and --binary")
+    model, lean = args.model.resolve(), args.lean.resolve()
+    with tempfile.TemporaryDirectory(prefix="qs-rattle-final-") as directory:
+        work = Path(directory)
+        env = model_environment(model, lean, work)
+        for name in ("RattleFinal", "RattleExecution", "RattleExitPlan", "RattleArithmetic"):
+            module = work / f"{name}.lean"
+            module.write_bytes((ROOT / "tests/verification" / module.name).read_bytes())
+            run([lean, "-DwarningAsError=true", "-o", work / f"{name}.olean",
+                 module], cwd=work, env=env)
+        if args.source:
+            source = args.source.read_bytes()
+            image = args.binary.read_bytes()
+            try:
+                trials = [(image, source_literal(source), True, "supplied_image", source)]
+            except ValueError:
+                expr, result = source_arithmetic(source)
+                trials = [(image, result, True, "supplied_image", source, expr)]
+            print(f"source SHA256 {digest(source)}; image SHA256 {digest(image)}", flush=True)
+        else:
+            trials = cases(args.compiler.resolve(), work)
+        # Compile small proof files independently to avoid retaining all
+        # reduction terms at once. Every concrete theorem is kernel-checked.
+        def prove(trial):
+            data, literal, accepted, name, source, *expression = trial
+            path = work / f"{name}.lean"
+            path.write_text("import RattleArithmetic\nopen Quicksand.FinalImage\n"
+                            "set_option maxRecDepth 4096\nset_option maxHeartbeats 4000000\n"
+                            + fixture(data, literal, accepted, name, source, *expression))
+            report = run([lean, "-DwarningAsError=true", path], cwd=work, env=env)
+            if accepted and source is not None:
+                expected = f"'{name}_execution' depends on axioms: [propext, Classical.choice, Quot.sound]"
+                if report != expected:
+                    raise RuntimeError(f"unexpected theorem assumptions for {name}: {report}")
+            if args.certificate:
+                with args.certificate.open("xb") as output:
+                    output.write(path.read_bytes())
+            return f"PASS {name}: {'valid' if accepted else 'rejected'} sha256={digest(data)}"
+
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            for report in pool.map(prove, trials):
+                print(report, flush=True)
+        print(f"{len(trials)} exact-byte model checks; literal and closed checked arithmetic exits have conditional model theorems; C16 remains open")
+
+
+if __name__ == "__main__":
+    main()

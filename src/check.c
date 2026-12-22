@@ -954,7 +954,8 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
                 for (ReceiverWrite *write = writes; write != start; write = write->next)
                     emit(s, arm->token, MOVE_BINDING, write->slot, 0, 0, 1);
             }
-            int slot = slots(s, arm->token, 1);
+            bool binding = arm->b || (arm->name && !is(arm->name, "_"));
+            int slot = binding ? slots(s, arm->token, 1) : 0;
             emit(s, arm->token, CATCH, slot, 0, 0, 0);
             payload = reference(slot, STR);
         }

@@ -32,6 +32,32 @@ void release(Value v) {
     reclaim(p);
 }
 
+void release_whole_text(unsigned char *header) {
+    Allocation *owner = whole_text_owner(header);
+    if (owner && drop_reference(owner)) reclaim(owner);
+}
+
+void rt_drop_whole_text(unsigned char **header) {
+    release_whole_text(*header);
+    *header = NULL;
+}
+
+void rt_copy_whole_text(unsigned char **dst, unsigned char **src) {
+    if (dst == src) return;
+    unsigned char *header = *src;
+    retain_reference(whole_text_owner(header));
+    release_whole_text(*dst);
+    *dst = header;
+}
+
+void rt_move_whole_text(unsigned char **dst, unsigned char **src) {
+    if (dst == src) return;
+    unsigned char *header = *src;
+    *src = NULL;
+    release_whole_text(*dst);
+    *dst = header;
+}
+
 void replace(Value *slot, Value v) {
     release(*slot);
     *slot = v;
@@ -55,11 +81,15 @@ Value reason_view(unsigned problem, const Value *payload) {
     return bytes(text.bytes, (int64_t)text.length);
 }
 
-int failure(State *s, Reason problem) {
+int rt_fail_code(State *s, Reason problem) {
     if (custom_reason(s->problem)) replace(&s->reason, (Value){0});
     s->problem = problem;
     s->tag = families(1u << problem);
     return (int)s->tag;
+}
+
+ScalarCallResult rt_fail_code_scalar(State *s, Reason problem) {
+    return (ScalarCallResult){.status = (unsigned)rt_fail_code(s, problem)};
 }
 
 int allocate_value(State *s, Value *dst, size_t length, Type type) {
@@ -166,6 +196,10 @@ int rt_stack_probe(State *s, size_t size) {
     return OK;
 }
 
+ScalarCallResult rt_stack_probe_scalar(State *s, size_t size) {
+    return (ScalarCallResult){.status = (unsigned)rt_stack_probe(s, size)};
+}
+
 int rt_reserve_default(State *s, size_t size, Frame *frame) {
     size_t ceiling = stack_ceiling(s);
     if (s->stack > ceiling || size > ceiling - s->stack) return failure(s, P_STACK);
@@ -267,17 +301,77 @@ void rt_unwind(State *s, Value *checkpoint) {
     cleanup(s, checkpoint->bits);
 }
 
-int rt_leave_plain(State *s, Value *frame, size_t slots) {
-    for (size_t i = 0; i < slots; ++i) release(frame[i]);
+static inline __attribute__((always_inline)) int leave_frame(State *s) {
     *heap_limit(s) = s->frame->previous_heap;
     s->stack = s->frame->entry_stack;
     s->frame = s->frame->parent;
     return (int)s->tag;
 }
 
+int rt_leave_plain(State *s, Value *frame, size_t slots) {
+    for (size_t i = 0; i < slots; ++i) release(frame[i]);
+    return leave_frame(s);
+}
+
+int rt_leave_empty(State *s) {
+    return leave_frame(s);
+}
+
+int rt_leave_owned(State *s, unsigned char **owned, size_t whole) {
+    for (size_t i = 0; i < whole; ++i) release_whole_text(owned[i]);
+    return leave_frame(s);
+}
+
 int rt_leave(State *s, Value *frame, size_t slots) {
     if (s->tag && s->frame->duties) cleanup(s, 0);
     return rt_leave_plain(s, frame, slots);
+}
+
+int rt_leave_whole_plain(State *s, Value *frame, size_t slots, size_t whole) {
+    _Static_assert(sizeof(unsigned char *) == WHOLE_SLOT_SIZE, "whole text slots hold one pointer");
+    unsigned char **owned = (unsigned char **)(uintptr_t)((uintptr_t)frame + whole_slot_offset(slots, 0));
+    for (size_t i = 0; i < whole; ++i) release_whole_text(owned[i]);
+    return rt_leave_plain(s, frame, slots);
+}
+
+int rt_leave_whole(State *s, Value *frame, size_t slots, size_t whole) {
+    if (s->tag && s->frame->duties) cleanup(s, 0);
+    return rt_leave_whole_plain(s, frame, slots, whole);
+}
+
+int rt_leave_packed_plain(State *s, Value *frame, size_t slots, size_t whole, size_t packed) {
+    const void *lists = (const void *)(uintptr_t)((uintptr_t)frame + packed_slot_offset(slots, whole, 0));
+    release_packed_frame(lists, packed);
+    return rt_leave_whole_plain(s, frame, slots, whole);
+}
+
+int rt_leave_packed(State *s, Value *frame, size_t slots, size_t whole, size_t packed) {
+    if (s->tag && s->frame->duties) cleanup(s, 0);
+    return rt_leave_packed_plain(s, frame, slots, whole, packed);
+}
+
+int rt_leave_packed_only(State *s, unsigned char **frame, size_t whole, size_t packed) {
+    const void *lists = (const void *)(uintptr_t)((uintptr_t)frame + packed_slot_offset(0, whole, 0));
+    release_packed_frame(lists, packed);
+    for (size_t i = 0; i < whole; ++i) release_whole_text(frame[i]);
+    return leave_frame(s);
+}
+
+int rt_leave_dynamic_plain(State *s, Value *frame, size_t slots, size_t whole, size_t packed, size_t dynamic) {
+    const void *views = (const void *)(uintptr_t)((uintptr_t)frame + dynamic_slice_slot_offset(slots, whole, packed, 0));
+    release_dynamic_frame(views, dynamic);
+    return rt_leave_packed_plain(s, frame, slots, whole, packed);
+}
+
+int rt_leave_dynamic(State *s, Value *frame, size_t slots, size_t whole, size_t packed, size_t dynamic) {
+    if (s->tag && s->frame->duties) cleanup(s, 0);
+    return rt_leave_dynamic_plain(s, frame, slots, whole, packed, dynamic);
+}
+
+int rt_leave_dynamic_only(State *s, unsigned char **frame, size_t whole, size_t packed, size_t dynamic) {
+    const void *views = (const void *)(uintptr_t)((uintptr_t)frame + dynamic_slice_slot_offset(0, whole, packed, 0));
+    release_dynamic_frame(views, dynamic);
+    return rt_leave_packed_only(s, frame, whole, packed);
 }
 
 int rt_fail(State *s, Value *unused, Value *reason, Value *other, unsigned problem) {
@@ -290,14 +384,26 @@ int rt_fail(State *s, Value *unused, Value *reason, Value *other, unsigned probl
     return (int)s->tag;
 }
 
-void rt_catch(State *s, Value *dst) {
-    if (dst) replace(dst, reason_view(s->problem, &s->reason));
-    else if (custom_reason(s->problem)) release(s->reason);
+static inline __attribute__((always_inline)) void clear_caught(State *s) {
     s->reason = (Value){0};
     release(s->secondary.reason);
     s->secondary = (Diagnostic){0};
     s->tag = OK;
     s->problem = R_OK;
+}
+
+void rt_catch_discard(State *s) {
+    if (custom_reason(s->problem)) release(s->reason);
+    clear_caught(s);
+}
+
+void rt_catch(State *s, Value *dst) {
+    if (!dst) {
+        rt_catch_discard(s);
+        return;
+    }
+    replace(dst, reason_view(s->problem, &s->reason));
+    clear_caught(s);
 }
 
 void rt_copy(State *s, Value *dst, Value *src) {

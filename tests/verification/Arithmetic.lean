@@ -6,6 +6,62 @@ theorem writeWindow (offset size : Nat) :
     4 ≤ size ∧ offset ≤ size - 4 ↔ offset + 4 ≤ size := by
   omega
 
+theorem bufferedOutput (capacity used incoming : Nat) :
+    used ≤ capacity ∧ incoming ≤ capacity - used ↔ used + incoming ≤ capacity := by
+  omega
+
+theorem bufferedOutputByte (capacity used incoming byte : Nat)
+    (fits : used + incoming ≤ capacity) (index : byte < incoming) :
+    used + byte < capacity := by
+  omega
+
+theorem contiguousSliceBounds (length first stop : Nat)
+    (firstBound : first ≤ length) (stopBound : stop ≤ length) :
+    first + (stop - first) ≤ length := by
+  omega
+
+theorem typedSliceByteBounds (length first count offset width : Nat)
+    (inside : first + count ≤ length) :
+    offset + first * width + count * width ≤ offset + length * width := by
+  rw [Nat.add_assoc, ← Nat.add_mul]
+  exact Nat.add_le_add_left (Nat.mul_le_mul_right width inside) offset
+
+theorem stridedCountBound (span step : Nat) :
+    ((span - 1) / step) * step ≤ span - 1 := Nat.div_mul_le_self _ _
+
+theorem forwardStridedLast (first stop length step : Nat)
+    (ordered : first < stop) (bound : stop ≤ length) :
+    first + ((stop - first - 1) / step) * step < length := by
+  have fit := stridedCountBound (stop - first) step
+  omega
+
+theorem reverseStridedLast (first span step : Nat)
+    (bound : span ≤ first + 1) :
+    ((span - 1) / step) * step ≤ first := by
+  have fit := stridedCountBound span step
+  omega
+
+theorem forwardAffineAddress (offset stride : Int) (index last : Nat)
+    (ordered : index ≤ last) (positive : 0 ≤ stride) :
+    offset ≤ offset + (index : Int) * stride ∧
+      offset + (index : Int) * stride ≤ offset + (last : Int) * stride := by
+  have lower : 0 ≤ (index : Int) * stride := Int.mul_nonneg (by omega) positive
+  have upper := Int.mul_le_mul_of_nonneg_right (show (index : Int) ≤ (last : Int) by omega) positive
+  omega
+
+theorem reverseAffineAddress (offset stride : Int) (index last : Nat)
+    (ordered : index ≤ last) (negative : stride ≤ 0) :
+    offset + (last : Int) * stride ≤ offset + (index : Int) * stride ∧
+      offset + (index : Int) * stride ≤ offset := by
+  have upper : (index : Int) * stride ≤ 0 := Int.mul_nonpos_of_nonneg_of_nonpos (by omega) negative
+  have lower := Int.mul_le_mul_of_nonpos_right (show (index : Int) ≤ (last : Int) by omega) negative
+  omega
+
+theorem composedAffineAddress (offset first index step stride : Int) :
+    offset + (first + index * step) * stride =
+      offset + first * stride + index * (step * stride) := by
+  simp [Int.add_mul, Int.mul_assoc, Int.add_assoc]
+
 theorem displacementRange (origin target : Nat) :
     (if target ≥ origin then target - origin ≤ 2147483647 else origin - target ≤ 2147483648) ↔
       -2147483648 ≤ (target : Int) - origin ∧ (target : Int) - origin ≤ 2147483647 := by
@@ -75,5 +131,398 @@ theorem inclusiveRangeTerminal (cursor endpoint : Int)
     (active : cursor ≤ endpoint) (terminal : ¬ cursor < endpoint) :
     cursor = endpoint := by
   omega
+
+def wholeSlotOffset (generic index : Nat) : Nat :=
+  generic * 32 + index * 8
+
+theorem wholeSlotsDisjoint (generic left right : Nat) (order : left < right) :
+    wholeSlotOffset generic left + 8 ≤ wholeSlotOffset generic right := by
+  unfold wholeSlotOffset
+  omega
+
+theorem genericSlotsBeforeWhole (generic index whole : Nat) (bound : index < generic) :
+    index * 32 + 32 ≤ wholeSlotOffset generic whole := by
+  unfold wholeSlotOffset
+  omega
+
+theorem wholeSlotWithinFrame (generic count index : Nat) (bound : index < count) :
+    wholeSlotOffset generic index + 8 ≤ wholeSlotOffset generic count := by
+  exact wholeSlotsDisjoint generic index count bound
+
+theorem wholeFrameZeroWords (generic count : Nat) :
+    wholeSlotOffset generic count / 8 * 8 = wholeSlotOffset generic count := by
+  unfold wholeSlotOffset
+  omega
+
+theorem wholeFrameNoLarger (generic count : Nat) :
+    wholeSlotOffset generic count ≤ (generic + count) * 32 := by
+  unfold wholeSlotOffset
+  omega
+
+def alignedScalarFrame (used alignment : Nat) : Nat :=
+  ((used + alignment + 15) / 16) * 16 - alignment
+
+theorem scalarAbiClassesDisjoint (gp fp stack : Nat) (gpBound : gp < 16) (fpBound : fp < 8) :
+    gp < 16 + fp ∧ 16 + fp < 24 + stack := by
+  omega
+
+theorem scalarStackArgumentsDisjoint (i j : Nat) (order : i < j) :
+    i * 8 + 8 ≤ j * 8 := by
+  omega
+
+theorem scalarOutgoingBounds (words index : Nat) (bound : index < words) :
+    index * 8 + 8 ≤ ((words * 8 + 15) / 16) * 16 := by
+  omega
+
+def compactCallFrame (spills saved : Nat) : Nat :=
+  ((spills * 8 + 23) / 16) * 16 + 8 * (3 + saved) + 128
+
+theorem compactCallBounds (actual spills saved alignment pushes : Nat)
+    (spillBound : actual ≤ spills) (alignmentBound : alignment ≤ 8)
+    (pushBound : pushes ≤ 3 + saved) :
+    alignedScalarFrame (actual * 8) alignment + 8 * pushes + 128 ≤ compactCallFrame spills saved := by
+  unfold alignedScalarFrame compactCallFrame
+  omega
+
+def packedSlotOffset (generic whole packed : Nat) : Nat :=
+  wholeSlotOffset generic (whole + 2 * packed)
+
+theorem packedSlotDisjoint (generic whole i j : Nat) (order : i < j) :
+    packedSlotOffset generic whole i + 16 ≤ packedSlotOffset generic whole j := by
+  unfold packedSlotOffset wholeSlotOffset
+  omega
+
+theorem packedSlotAfterWhole (generic whole i : Nat) :
+    wholeSlotOffset generic whole ≤ packedSlotOffset generic whole i := by
+  unfold packedSlotOffset wholeSlotOffset
+  omega
+
+theorem descriptorFreeWholeStartsAtZero (count : Nat) :
+    wholeSlotOffset 0 count = count * 8 := by
+  simp [wholeSlotOffset]
+
+theorem omitDummySlot (count : Nat) :
+    wholeSlotOffset 1 count = wholeSlotOffset 0 count + 32 := by
+  unfold wholeSlotOffset
+  omega
+
+theorem descriptorFreeSpillsDisjoint (owned left right : Nat) (order : left < right) :
+    wholeSlotOffset 0 owned + left * 8 + 8 ≤ wholeSlotOffset 0 owned + right * 8 := by
+  omega
+
+def wholeOwnerContribution (owner : Nat) (slot : Option Nat) : Nat :=
+  if slot = some owner then 1 else 0
+
+theorem wholeCopyReferences (owner : Nat) (source destination : Option Nat) :
+    wholeOwnerContribution owner source + wholeOwnerContribution owner destination +
+      wholeOwnerContribution owner source - wholeOwnerContribution owner destination =
+    wholeOwnerContribution owner source + wholeOwnerContribution owner source := by
+  omega
+
+theorem wholeMoveReferences (owner : Nat) (source destination : Option Nat) :
+    wholeOwnerContribution owner source + wholeOwnerContribution owner destination -
+      wholeOwnerContribution owner destination =
+    wholeOwnerContribution owner none + wholeOwnerContribution owner source := by
+  simp [wholeOwnerContribution]
+
+theorem sliceLastUseReferenceBalance (owner : Nat) (source destination : Option Nat) :
+    wholeOwnerContribution owner source + wholeOwnerContribution owner destination +
+      wholeOwnerContribution owner source - wholeOwnerContribution owner destination -
+      wholeOwnerContribution owner source =
+    wholeOwnerContribution owner source + wholeOwnerContribution owner destination -
+      wholeOwnerContribution owner destination := by
+  omega
+
+theorem staticTextAfterOwners (generic owned index : Nat) :
+    wholeSlotOffset generic owned ≤ wholeSlotOffset generic (owned + index) := by
+  unfold wholeSlotOffset
+  omega
+
+theorem staticTextWithinFrame (generic owned staticCount index : Nat) (bound : index < staticCount) :
+    wholeSlotOffset generic (owned + index) + 8 ≤ wholeSlotOffset generic (owned + staticCount) := by
+  unfold wholeSlotOffset
+  omega
+
+theorem wholeCombinedLengthBound (maximum first second : Nat)
+    (firstBound : first ≤ maximum) (secondBound : second ≤ maximum - first) :
+    first + second ≤ maximum := by
+  omega
+
+theorem wholeAppendWithinDestination (old added index : Nat) (bound : index < added) :
+    old + index < old + added := by
+  omega
+
+theorem wholeSelfAppendDisjoint (length source destination : Nat) (sourceBound : source < length) :
+    source < length + destination := by
+  omega
+
+structure CaughtOutcome where
+  tag : Nat
+  reason : Nat
+  primaryOwner : Bool
+  secondaryOwner : Bool
+
+def discardCaught (outcome : CaughtOutcome) : CaughtOutcome × Nat :=
+  (⟨0, 0, false, false⟩,
+    (if outcome.primaryOwner then 1 else 0) + (if outcome.secondaryOwner then 1 else 0))
+
+theorem discardCaughtResets (outcome : CaughtOutcome) :
+    (discardCaught outcome).1.tag = 0 ∧ (discardCaught outcome).1.reason = 0 ∧
+    (discardCaught outcome).1.primaryOwner = false ∧ (discardCaught outcome).1.secondaryOwner = false := by
+  simp [discardCaught]
+
+theorem discardCaughtOwnerBound (outcome : CaughtOutcome) :
+    (discardCaught outcome).2 ≤ 2 := by
+  cases outcome with
+  | mk tag reason primary secondary =>
+    cases primary <;> cases secondary <;> simp [discardCaught]
+
+theorem wholeSuffixRange (length count : Nat) (bound : count ≤ length) :
+    length - count + count = length := by
+  omega
+
+theorem wholeSuffixByte (length count index : Nat)
+    (bound : count ≤ length) (byteBound : index < count) :
+    length - count + index < length := by
+  omega
+
+def dynamicSliceSlotOffset (generic whole packed index : Nat) : Nat :=
+  packedSlotOffset generic whole packed + 24 * index
+
+theorem dynamicSlicesAfterPacked (generic whole packed index : Nat) :
+    packedSlotOffset generic whole packed ≤ dynamicSliceSlotOffset generic whole packed index := by
+  unfold dynamicSliceSlotOffset
+  omega
+
+theorem dynamicSliceSlotsDisjoint (generic whole packed i j : Nat) (ordered : i < j) :
+    dynamicSliceSlotOffset generic whole packed i + 24 ≤ dynamicSliceSlotOffset generic whole packed j := by
+  unfold dynamicSliceSlotOffset
+  omega
+
+theorem dynamicSliceSlotWithinFrame (generic whole packed count index : Nat) (bound : index < count) :
+    dynamicSliceSlotOffset generic whole packed index + 24 ≤ dynamicSliceSlotOffset generic whole packed count := by
+  unfold dynamicSliceSlotOffset
+  omega
+
+theorem searchMatchByteWithinText (length count start index : Nat)
+    (fits : start + count ≤ length) (inside : index < count) :
+    start + index < length := by
+  omega
+
+theorem searchNonoverlappingAdvance (length count start : Nat)
+    (nonempty : 0 < count) (fits : start + count ≤ length) :
+    start < start + count ∧ start + count ≤ length := by
+  omega
+
+theorem searchEmptyPatternCount (length maximum : Nat) (bounded : length ≤ maximum) :
+    length + 1 ≤ maximum + 1 := by
+  omega
+
+theorem scalarInsertionTail (length index width : Nat) (bound : index ≤ length) :
+    index * width + width + (length - index) * width = (length + 1) * width := by
+  have h : index + (length - index) = length := by omega
+  calc
+    index * width + width + (length - index) * width =
+        (index + (length - index)) * width + width := by rw [Nat.add_mul]; omega
+    _ = length * width + width := by rw [h]
+    _ = (length + 1) * width := by simp [Nat.add_mul]
+
+theorem scalarRemovalTail (length index width : Nat) (bound : index < length) :
+    index * width + (length - index - 1) * width = (length - 1) * width := by
+  have h : index + (length - index - 1) = length - 1 := by omega
+  rw [← Nat.add_mul, h]
+
+theorem scalarSelfExtensionDisjoint (length width index : Nat) (source : index < length) :
+    index * width + width ≤ length * width := by
+  have h : index + 1 ≤ length := by omega
+  have product := Nat.mul_le_mul_right width h
+  simpa [Nat.add_mul] using product
+
+theorem scalarExtensionTailWithin (length added width index : Nat) (source : index < added) :
+    (length + index) * width + width ≤ (length + added) * width := by
+  have h : length + index + 1 ≤ length + added := by omega
+  have product := Nat.mul_le_mul_right width h
+  simpa [Nat.add_mul, Nat.add_assoc] using product
+
+
+theorem argumentSpanRelative (prior fields index : Nat)
+    (lower : prior ≤ index) (upper : index < prior + fields) :
+    index - prior < fields ∧ prior + (index - prior) = index := by
+  omega
+
+theorem argumentSpanSkip (prior fields remaining index : Nat)
+    (lower : prior + fields ≤ index)
+    (upper : index < prior + fields + remaining) :
+    (index - prior) - fields = index - (prior + fields) ∧
+      index - (prior + fields) < remaining := by
+  omega
+
+
+theorem aggregateResultWord (offset width index : Nat)
+    (fits : offset + width ≤ 16) (inside : index < width)
+    (oneWord : offset / 8 = (offset + width - 1) / 8) :
+    offset + index < 16 ∧ (offset + index) / 8 = offset / 8 := by
+  omega
+
+theorem aggregateResultShift (offset width : Nat)
+    (oneWord : offset / 8 = (offset + width - 1) / 8) :
+    offset % 8 * 8 + width * 8 ≤ 64 := by
+  omega
+
+
+theorem memoryResultDisjoint (outgoing start bytes reserved offset width : Nat)
+    (argumentBound : outgoing ≤ start) (sizeBound : bytes ≤ reserved)
+    (fieldBound : offset + width ≤ bytes) :
+    outgoing ≤ start + offset ∧ start + offset + width ≤ start + reserved := by
+  omega
+
+
+theorem typedArgumentPacketDisjoint (count i j reserved : Nat)
+    (bound : count * 8 ≤ reserved) (ordered : i < j) (inside : j < count) :
+    8 * i + 8 ≤ 8 * j ∧ 8 * j + 8 ≤ reserved := by
+  omega
+
+
+theorem wholeTextArgumentHeader (header headerBytes : Nat) :
+    header + headerBytes - headerBytes = header := by
+  omega
+
+
+def checkedJoinLength (limit : Nat) : Nat → List Nat → Option Nat
+  | length, [] => some length
+  | length, part :: rest =>
+    if length ≤ limit ∧ part ≤ limit - length then checkedJoinLength limit (length + part) rest
+    else none
+
+theorem checkedJoinLength_correct (limit length : Nat) (parts : List Nat)
+    (startBound : length ≤ limit) :
+    checkedJoinLength limit length parts =
+      if length + parts.sum ≤ limit then some (length + parts.sum) else none := by
+  induction parts generalizing length with
+  | nil => simp [checkedJoinLength, startBound]
+  | cons part rest ih =>
+    by_cases step : length ≤ limit ∧ part ≤ limit - length
+    · have nextBound : length + part ≤ limit := by omega
+      simp only [checkedJoinLength, if_pos step, List.sum_cons]
+      rw [ih (length + part) nextBound]
+      rw [Nat.add_assoc]
+    · have exceeds : ¬ length + (part + rest.sum) ≤ limit := by omega
+      simp [checkedJoinLength, step, exceeds]
+
+theorem wholeTextJoinCopyWithin (start part rest total index : Nat)
+    (length : start + part + rest = total) (inside : index < part) :
+    start + index < total := by omega
+
+theorem localArgumentPacketRegionsDisjoint (base firstCount index nextIndex : Nat)
+    (inFirst : index < firstCount) :
+    base + index * 8 + 8 ≤ base + firstCount * 8 + nextIndex * 8 := by omega
+theorem argumentLayoutNodesWithin (index count : Nat) (inside : index < count) :
+    2 * index < 2 * count ∧ 2 * index + 1 < 2 * count := by omega
+
+theorem argumentLayoutNodesDisjoint (left right : Nat) (distinct : left ≠ right) :
+    2 * left ≠ 2 * right ∧ 2 * left + 1 ≠ 2 * right + 1 ∧ 2 * left ≠ 2 * right + 1 := by omega
+
+theorem variableArgumentPacketAdjacent (index pairs : Nat) (pair : Bool) :
+    (index + pairs) * 8 + (if pair then 16 else 8) =
+    (index + 1 + pairs + (if pair then 1 else 0)) * 8 := by
+  cases pair <;> simp <;> omega
+
+theorem borrowedContiguousSpanAccess (owner header offset first index count length width : Nat)
+    (window : first + count ≤ length) (inside : index < count) :
+    (owner + header + offset + first * width) + index * width + width =
+      owner + header + offset + (first + index + 1) * width ∧
+    (owner + header + offset + first * width) + index * width + width ≤
+      owner + header + offset + length * width := by
+  constructor
+  · simp [Nat.add_mul, Nat.add_assoc]
+  · have bound : first + index + 1 ≤ length := by omega
+    have scaled := Nat.mul_le_mul_right width bound
+    simp only [Nat.add_mul, Nat.one_mul] at scaled
+    omega
+
+theorem nativeFormatPacketStep (words width parts : Nat)
+    (previous : words ≤ 2 * parts) (partWidth : width ≤ 2) :
+    words + width ≤ 2 * (parts + 1) := by
+  omega
+
+theorem ownedTextNestedSliceBounds (capacity offset length first count next result : Nat)
+    (base : offset + length ≤ capacity) (outer : first + count ≤ length)
+    (inner : next + result ≤ count) :
+    offset + first + next + result ≤ capacity := by
+  omega
+
+theorem ownedTextEmptySliceOffset (capacity offset length : Nat)
+    (base : offset + length ≤ capacity) : offset + 0 ≤ capacity := by
+  omega
+
+theorem borrowedPacketOwnerOutsideWrite (first count owner : Nat) :
+    (0 < first ∧ first ≤ owner ∧ owner - first < count) ↔
+    (0 < first ∧ first ≤ owner ∧ owner < first + count) := by omega
+
+theorem readOnlyBorrowedCopiesPreserveReferenceBalance (live copies : Nat) :
+    live + copies - copies = live := by omega
+
+def borrowedStrideWord (length strideBits : Nat) : Nat :=
+    length + strideBits * 4294967296
+
+theorem borrowedStrideWordLength (length strideBits : Nat)
+    (bound : length < 4294967296) :
+    borrowedStrideWord length strideBits % 4294967296 = length := by
+  unfold borrowedStrideWord
+  omega
+
+theorem borrowedStrideWordStride (length strideBits : Nat)
+    (bound : length < 4294967296) :
+    borrowedStrideWord length strideBits / 4294967296 = strideBits := by
+  unfold borrowedStrideWord
+  omega
+
+theorem borrowedSubviewByteAccess (base first stride step index : Int) :
+    (base + first * stride) + index * (stride * step) =
+      base + (first + index * step) * stride := by
+  simp only [Int.add_mul]
+  rw [Int.add_assoc, Int.mul_assoc, Int.mul_comm stride step]
+
+theorem textSpanJoinRebasedAliasWithin (base before after offset count index : Nat)
+    (preserved : before ≤ after) (sourceWithin : offset + count ≤ before) (inside : index < count) :
+    base + offset + index < base + after := by omega
+
+theorem nativeTextAllocation64 (length width : Nat)
+    (bounded : length ≤ 2147483647) (unitWidth : width = 1 ∨ width = 2) :
+    8 + (length + 1) * width < 2 ^ 64 := by
+  rcases unitWidth with rfl | rfl <;> omega
+
+theorem nativeTextTerminator (length width byte : Nat)
+    (unitWidth : width = 1 ∨ width = 2) (within : byte < width) :
+    8 + length * width + byte < 8 + (length + 1) * width := by
+  rcases unitWidth with rfl | rfl <;> omega
+
+theorem wideAffixByteBounds (length count offset : Nat)
+    (inside : offset + count ≤ length) : 2 * offset + 2 * count ≤ 2 * length := by omega
+
+theorem wideTextViewOffset (offset first count length : Nat)
+    (inside : first + count ≤ length) :
+    offset + 2 * first + 2 * count ≤ offset + 2 * length := by omega
+
+-- A Unicode case mapping emits at most three scalars; each UTF-8
+-- encoded scalar occupies at most four bytes. The UTF-16 bound is tighter.
+theorem caseConversionCountStep (position consumed produced emitted : Nat)
+    (previous : produced ≤ 12 * position) (nonzero : 0 < consumed) (mapped : emitted ≤ 12) :
+    produced + emitted ≤ 12 * (position + consumed) := by omega
+
+theorem caseConversionCount64 (input output : Nat)
+    (bounded : input ≤ 2147483647) (expansion : output ≤ 12 * input) :
+    output < 2 ^ 64 := by omega
+
+-- Progress of a validated scalar or ASCII run, assuming that the
+-- decoder/scan has established the returned width and bounds.
+theorem nativeValidationProgress (position length decoded : Nat)
+    (remaining : decoded ≤ length - position) (inside : position < length)
+    (nonzero : 0 < decoded) :
+    position < position + decoded ∧ position + decoded ≤ length := by omega
+
+theorem nativeTrimWindowFits (length start finish : Nat)
+    (ordered : start ≤ finish) (within : finish ≤ length) :
+    start + (finish - start) ≤ length := by omega
 
 end Quicksand

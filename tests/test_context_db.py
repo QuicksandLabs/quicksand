@@ -1,3 +1,5 @@
+import re
+
 from support import CompilerCase
 
 
@@ -199,6 +201,13 @@ apply (authority = lower) {
 }
 print(read(shop, 17), read(shop, 18))
 """, "-1 3 5 -2\n-1 3 -1\n-1 5\n-1 -1\n3 -1 -1 -1\n-1 -1\n3 5\n")
+        report = self.command("stack").stdout
+        quantity = re.search(rb"quantity: frame (\d+) bytes, peak (\d+) bytes", report)
+        predicate = re.search(rb"positive: frame (\d+) bytes", report)
+        self.assertIsNotNone(quantity)
+        self.assertIsNotNone(predicate)
+        self.assertGreaterEqual(int(quantity[2]), int(quantity[1]) + int(predicate[1]))
+
 
     def test_failed_composition_preserves_original(self):
         self.output(SCHEMA + """

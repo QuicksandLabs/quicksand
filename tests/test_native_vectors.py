@@ -47,8 +47,9 @@ print(indices([10,20,30,40], 1))
 print(indices([10,20,30,40], 4))
 """)
         listing = self.command("lower").stdout
-        self.assertEqual(listing.count(b"proved OutOfBounds"), 2)
-        self.assertEqual(listing.count(b"check OutOfBounds"), 1)
+        loads = [line for line in listing.splitlines() if b"indexed load" in line]
+        self.assertEqual(sum(b"proved OutOfBounds" in line for line in loads), 2)
+        self.assertEqual(sum(b"check OutOfBounds" in line for line in loads), 1)
         result = self.command("run", status=1)
         self.assertEqual(result.stdout, b"30 40\n20\n30 40\n")
         self.assertIn(b"OutOfBounds", result.stderr)

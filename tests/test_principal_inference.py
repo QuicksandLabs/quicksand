@@ -83,6 +83,65 @@ print(first(true, 7), second(true, false))
         old = self.command("check", "--no-type-seed", status=1)
         self.assertIn(b"recursive result is unresolved", old.stderr)
 
+    def test_default_recursive_solver_infers_lists_records_and_text_without_annotation(self):
+        source = """
+struct Box { int n }
+total(list(int) xs, int n) {
+    if n > 0 { return xs[n-1] + total(xs,n-1) }
+    return 0
+}
+record_total(Box box, int n) {
+    if n > 0 { return box.n + record_total(box,n-1) }
+    return 0
+}
+repeat(str text, int n) {
+    if n > 0 { return text + repeat(text,n-1) }
+    return ""
+}
+build(list(int) xs, int n) {
+    if n > 0 {
+        mut tail = build(xs,n-1)
+        tail.append(xs[n-1])
+        return tail
+    }
+    let list(int) empty = []
+    return empty
+}
+print(total([1,2,3],3),record_total(Box(4),3),repeat("ab",3),build([1,2,3],3))
+"""
+        self.source(source)
+        report = self.command("lower", "--inference").stdout
+        for name, type in ((b"total", b"int"), (b"record_total", b"int"),
+                           (b"repeat", b"str"), (b"build", b"list(int)")):
+            self.assertIn(name + b": recursive seed result " + type, report)
+        self.assertEqual(self.command("run", "--no-cache").stdout, b"6 12 ababab [1, 2, 3]\n")
+        self.assertIn(b"recursive result is unresolved", self.command("check", "--no-type-seed", status=1).stderr)
+
+    def test_default_recursive_solver_handles_mutual_collection_input_and_fails_closed(self):
+        self.source("""
+first(list(int) xs,int n) {
+    if n > 0 { return xs[n-1] + second(xs,n-1) }
+    return 0
+}
+second(list(int) xs,int n) {
+    if n > 0 { return xs[n-1] + first(xs,n-1) }
+    return 0
+}
+print(first([1,2,3,4],4))
+""")
+        self.assertEqual(self.command("run").stdout, b"10\n")
+        self.source("bad(list(int) xs) { return bad(xs)+1 }\nprint(bad([1]))")
+        self.assertIn(b"recursive result is unresolved", self.command("check", status=1).stderr)
+        self.source("""
+bad(list(int) xs,int n) {
+    if n > 0 { return xs[n-1]+bad(xs,n-1) }
+    if n == 0 { return 0 }
+    return true
+}
+print(bad([1],1))
+""")
+        self.assertIn(b"recursive result is unresolved", self.command("check", status=1).stderr)
+
     def test_recursive_results_after_the_base_case_match_existing_binaries(self):
         self.source("""
 first(flag, value) {
@@ -788,8 +847,7 @@ replace(xs, i, value) {
 }
 """
         report = self.report(source, "replace").stdout
-        self.assertIn(b"t0 <: writable[t1] -> t3", report)
-        self.assertIn(b"store t2 into t3", report)
+        self.assertIn(b"t0 <: writable[t1] = t2 -> t3", report)
         self.source(source + "print(replace([(int8) 1, (int8) 2], 1, (int8) 9))")
         self.assertEqual(self.command("run", "--check-principal", "replace").stdout, b"9\n")
         self.source(source + "print(replace([(int8) 1, (int8) 2], 1, (int64) 512))")
@@ -943,6 +1001,377 @@ both(flag, n) { return choose(n, 2) if choose(flag, false) else choose(3, 4) }
         error = self.command("check", "--check-principal", "wrong", status=1).stderr
         self.assertIn(b"incompatible types", error)
 
+    def test_explicit_generic_record_parameters_instantiate_at_each_call(self):
+        source = """
+generic U
+struct Box { U item }
+generic T
+T unwrap(Box(T) box) { return box.item }
+generic T
+T pick(Box(T) first, Box(T) second) { return first.item }
+generic T
+T relay(Box(T) box) { return unwrap(box) }
+show(Box(int) count, Box(bool) ready) {
+    print(relay(count), relay(ready), pick(count, count))
+}
+show(Box(12), Box(true))
+"""
+        unwrap = self.report(source, "unwrap").stdout
+        self.assertIn(b"unwrap(box: Box(t0)) -> t0", unwrap)
+        self.assertEqual(self.command("lower", "--principal", "unwrap", "--no-cache", "-j4").stdout, unwrap)
+        pick = self.report(source, "pick").stdout
+        self.assertIn(b"pick(first: Box(t0), second: Box(t0)) -> t0", pick)
+        relay = self.report(source, "relay").stdout
+        self.assertIn(b"relay(box: Box(t0)) -> t0", relay)
+        self.report(source, "show")
+        self.assertEqual(self.command("run").stdout, b"12 true 12\n")
+        self.assertEqual(self.command("run", "--check-principal", "show").stdout, b"12 true 12\n")
+
+    def test_generic_record_parameters_share_arguments_and_require_the_nominal_model(self):
+        source = """
+generic U
+struct Box { U item }
+generic U
+struct Other { U item }
+generic T
+T pick(Box(T) first, Box(T) second) { return first.item }
+"""
+        mixed = "bad(Box(int) a, Box(bool) b) { return pick(a, b) }"
+        different = "bad(Box(int) a, Other(int) b) { return pick(a, b) }"
+        self.assertIn(b"incompatible types", self.report(source + mixed, "bad", 1).stderr)
+        self.assertIn(b"incompatible generic record applications", self.report(source + different, "bad", 1).stderr)
+
+    def test_nested_generic_record_arguments_and_results_preserve_the_model(self):
+        source = """
+generic U
+struct Box { U item }
+generic T
+T nested(Box(Box(T)) box) { return box.item.item }
+generic T
+Box(T) keep_box(Box(T) box) { return box }
+show(Box(Box(int)) count, Box(Box(bool)) ready) {
+    print(nested(count), nested(ready), keep_box(count).item.item)
+}
+show(Box(Box(12)), Box(Box(true)))
+"""
+        nested = self.report(source, "nested").stdout
+        self.assertIn(b"nested(box: Box(Box(t0))) -> t0", nested)
+        kept = self.report(source, "keep_box").stdout
+        self.assertIn(b"keep_box(box: Box(t0)) -> Box(t0)", kept)
+        self.assertEqual(self.command("lower", "--principal", "keep_box", "--no-cache", "-j4").stdout, kept)
+        self.assertEqual(self.command("run").stdout, b"12 true 12\n")
+        self.assertEqual(self.command("run", "--check-principal", "show").stdout, b"12 true 12\n")
+
+    def test_nested_generic_records_reject_wrong_inner_models_or_result_types(self):
+        source = """
+generic U
+struct Box { U item }
+generic U
+struct Other { U item }
+generic T
+T nested(Box(Box(T)) box) { return box.item.item }
+"""
+        cases = (
+            "bad(Box(Other(int)) box) { return nested(box) }",
+            "generic T\nBox(T) bad(Box(T) box) { return false }",
+            "generic T\nBox(Box(T)) bad(Box(T) box) { return box }\ncall_bad(Box(int) box) { return bad(box) }",
+        )
+        for body, name in zip(cases, ("bad", "bad", "call_bad")):
+            with self.subTest(body=body):
+                self.assertIn(b"incompatible generic record applications", self.report(source + body, name, 1).stderr)
+
+    def test_principal_nested_generic_fields_substitute_the_models_type_arguments(self):
+        source = """
+generic A, B
+struct Pair { A first; B second }
+generic X, Y
+struct Envelope { Pair(Y,X) content }
+generic X, Y
+X original_first(Envelope(X,Y) envelope) { return envelope.content.second }
+generic X, Y
+Y original_second(Envelope(X,Y) envelope) { return envelope.content.first }
+generic X, Y
+Pair(Y,X) unwrap(Envelope(X,Y) envelope) { return envelope.content }
+show(Envelope(int,bool) envelope) {
+    print(original_first(envelope), original_second(envelope), unwrap(envelope).second)
+}
+show(Envelope(Pair(true, 12)))
+"""
+        first = self.report(source, "original_first").stdout
+        self.assertIn(b"original_first(envelope: Envelope(t0, t1)) -> t0", first)
+        self.assertIn(b"Pair(t1, t0)", first)
+        second = self.report(source, "original_second").stdout
+        self.assertIn(b"original_second(envelope: Envelope(t0, t1)) -> t1", second)
+        self.assertIn(b"unwrap(envelope: Envelope(t0, t1)) -> Pair(t1, t0)", self.report(source, "unwrap").stdout)
+        self.assertEqual(self.command("run").stdout, b"12 true 12\n")
+        self.assertEqual(self.command("run", "--check-principal", "show").stdout, b"12 true 12\n")
+        wrong = source + """
+generic X, Y
+Pair(X,Y) wrong(Envelope(X,Y) envelope) { return envelope.content }
+bad(Envelope(int,bool) envelope) { return wrong(envelope) }
+"""
+        self.assertIn(b"incompatible types", self.report(wrong, "bad", 1).stderr)
+
+    def test_generic_aggregate_construction_infers_fields_and_fresh_nominal_arguments(self):
+        source = """
+generic T
+struct Box { T item; int serial }
+make(x, int serial) { return Box(item = x, serial = serial) }
+generic T
+T unwrap(Box(T) box) { return box.item }
+generic T
+T relay(T value) { return unwrap(make(value, 7)) }
+result(int n, bool flag) {
+    print(relay(n), unwrap(make(flag, 2)), make(n, 3).serial)
+}
+result(12, true)
+"""
+        report = self.report(source, "make").stdout
+        self.assertIn(b"make(x: t0, serial: int) -> Box(t0)", report)
+        self.assertEqual(self.command("lower", "--principal", "make", "--no-cache", "-j4").stdout, report)
+        self.assertEqual(self.command("run").stdout, b"12 true 3\n")
+        self.assertEqual(self.command("run", "--check-principal", "result").stdout, b"12 true 3\n")
+
+    def test_generic_constructor_infers_nested_applications_lists_and_literals(self):
+        source = """
+generic T
+struct Box { T item }
+generic T
+struct Envelope { Box(T) content; T key }
+generic T
+struct Batch { list(T) items; T first }
+make(box, key) { return Envelope(content=box, key=key) }
+make_list(items, first) { return Batch(items,first) }
+literal() { return Box(42) }
+show(int n, bool flag, list(int) numbers) {
+    print(make(Box(n), n).content.item, make(Box(flag), flag).key, literal().item)
+    print(make_list(numbers,n).first, make_list(numbers,n).items[1])
+}
+show(12, true, [12,34])
+"""
+        report = self.report(source, "make").stdout
+        self.assertIn(b"make(box: t0, key: t1) -> Envelope(t2)", report)
+        self.assertIn(b"t0 <: Box(t2)", report)
+        self.assertIn(b"same t1 = t2", report)
+        report = self.report(source, "make_list").stdout
+        self.assertIn(b"make_list(items: t0, first: t1) -> Batch(t2)", report)
+        self.assertIn(b"t0 <: list(t2)", report)
+        self.assertIn(b"literal() -> Box(int)", self.report(source, "literal").stdout)
+        self.assertEqual(self.command("run").stdout, b"12 true 42\n12 34\n")
+        self.assertEqual(self.command("run", "--check-principal", "show").stdout, b"12 true 42\n12 34\n")
+
+    def test_generic_constructor_compound_constraints_reject_mismatches(self):
+        source = """
+generic T
+struct Box { T item }
+generic T
+struct Other { T item }
+generic T
+struct Envelope { Box(T) content; T key }
+generic T
+struct Batch { list(T) items; T first }
+"""
+        for body, diagnostic in (
+            ("bad(Box(bool) box, int key) { return Envelope(box,key) }", b"incompatible types"),
+            ("bad(Other(int) box, int key) { return Envelope(box,key) }", b"incompatible generic record applications"),
+            ("bad(list(bool) items, int first) { return Batch(items,first) }", b"incompatible types"),
+        ):
+            with self.subTest(body=body):
+                self.assertIn(diagnostic, self.report(source + body, "bad", 1).stderr)
+
+    def test_generic_constructor_contextual_shared_literals_do_not_widen_fields(self):
+        source = """
+generic T
+struct Pair { T first; T second }
+make(x) { return Pair(1,x) }
+backwards(x) { return Pair(second=x,first=2) }
+literal() { return Pair(1,2) }
+real_pair() { return Pair(1,2.5) }
+show(uint8 n) {
+    print(make(n).first, make(n).second, backwards(n).first, literal().second, real_pair().first)
+}
+show(7)
+"""
+        self.assertIn(b"make(x: t0) -> Pair(t0)", self.report(source, "make").stdout)
+        self.assertIn(b"store int into t0", self.report(source, "make").stdout)
+        self.assertIn(b"literal() -> Pair(int)", self.report(source, "literal").stdout)
+        self.assertIn(b"real_pair() -> Pair(double)", self.report(source, "real_pair").stdout)
+        self.assertEqual(self.command("run").stdout, b"1 7 2 2 1.0\n")
+        self.assertEqual(self.command("run", "--check-principal", "show").stdout, b"1 7 2 2 1.0\n")
+        bad = "generic T\nstruct Pair { T first; T second }\nbad(uint8 x) { return Pair(256,x) }"
+        self.assertIn(b"literal does not fit uint8", self.report(bad, "bad", 1).stderr)
+
+    def test_generic_aggregate_construction_rejects_invalid_fields_and_nominal_mismatch(self):
+        source = """
+generic T
+struct Box { T item; int serial }
+generic T
+struct Other { T item; int serial }
+generic T
+T other(Other(T) box) { return box.item }
+"""
+        for body, diagnostic in (
+            ("bad(x) { return Box(x, false) }", b"incompatible types"),
+            ("bad(x) { return Box(item = x, item = x) }", b"duplicate field"),
+            ("bad(x) { return Box(x) }", b"missing field"),
+            ("bad(x) { return other(Box(x, 1)) }", b"incompatible generic record applications"),
+        ):
+            with self.subTest(body=body):
+                self.assertIn(diagnostic, self.report(source + body, "bad", 1).stderr)
+
+    def test_generic_aggregate_construction_shares_formals_and_freshens_calls(self):
+        source = """
+generic T
+struct Pair { T first; T second }
+make(a, b) { return Pair(a, b) }
+backwards(a, b) { return Pair(second=b, first=a) }
+same(x) { return Pair(x, x) }
+show(int a, int b, bool p, bool q) {
+    print(make(a,b).first, make(a,b).second, backwards(p,q).first, backwards(p,q).second, same(a).second)
+}
+show(12,34,true,false)
+"""
+        report = self.report(source, "make").stdout
+        self.assertIn(b"make(a: t0, b: t1) -> Pair(t0)", report)
+        self.assertIn(b"same t1 = t0", report)
+        self.assertIn(b"t1 <: t0", report)
+        self.assertIn(b"t0 <: t1", report)
+        self.assertEqual(self.command("lower", "--principal", "make", "--no-cache", "-j4").stdout, report)
+        self.assertIn(b"backwards(a: t0, b: t1) -> Pair(t1)", self.report(source, "backwards").stdout)
+        self.assertIn(b"same(x: t0) -> Pair(t0)", self.report(source, "same").stdout)
+        self.assertEqual(self.command("run").stdout, b"12 34 true false 12\n")
+        self.assertEqual(self.command("run", "--check-principal", "show").stdout, b"12 34 true false 12\n")
+
+    def test_generic_aggregate_construction_rejects_unequal_shared_formals(self):
+        source = """
+generic T
+struct Pair { T first; T second }
+make(a, b) { return Pair(a, b) }
+"""
+        for body in (
+            "bad(int a, bool b) { return Pair(a,b) }",
+            "bad(int a, bool b) { return Pair(second=b, first=a) }",
+            "bad(int a, bool b) { return make(a,b) }",
+            "bad(int a, uint8 b) { return make(a,b) }",
+        ):
+            self.assertIn(b"incompatible types", self.report(source + body, "bad", 1).stderr)
+            self.source(source + body + ("\nprint(bad(12,3).first)" if "uint8" in body else "\nprint(bad(12,true).first)"))
+            self.assertIn(b"requires the same type", self.command("run", status=1).stderr)
+
+    def test_generic_aggregate_construction_accepts_a_boolean_type_term(self):
+        source = """
+generic T
+struct Pair { T first; T second }
+make() { return Pair(true, false) }
+print(make().first, make().second)
+"""
+        self.assertIn(b"make() -> Pair(bool)", self.report(source, "make").stdout)
+        self.assertEqual(self.command("run").stdout, b"true false\n")
+        self.assertEqual(self.command("run", "--check-principal", "make").stdout, b"true false\n")
+
+    def test_generic_aggregate_construction_contextual_literals(self):
+        for declaration, inferred in (("make() { return Box(4) }", b"make() -> Box(int)"),
+                                     ("Box(uint8) make() { return Box(4) }", b"make() -> Box(uint8)")):
+            source = "generic T\nstruct Box { T item }\n" + declaration + "\nprint(make().item)"
+            self.assertIn(inferred, self.report(source, "make").stdout)
+            self.assertEqual(self.command("run").stdout, b"4\n")
+            self.assertEqual(self.command("run", "--check-principal", "make").stdout, b"4\n")
+        source = """
+generic T
+struct Box { T item }
+accept(Box(uint8) box) { return box.item }
+make() { return accept(Box(4)) }
+print(make())
+"""
+        self.assertIn(b"uint8", self.report(source, "make").stdout)
+        self.assertEqual(self.command("run", "--check-principal", "make").stdout, b"4\n")
+        bad = "generic T\nstruct Box { T item }\nBox(uint8) bad() { return Box(256) }"
+        self.assertIn(b"literal does not fit uint8", self.report(bad, "bad", 1).stderr)
+
+    def test_principal_generic_record_size_parameters(self):
+        source = """
+generic T, N
+struct Packet { T items[N] }
+generic T, N
+length(Packet(T,N) packet) { return N }
+generic T, N
+first(Packet(T,N) packet) { return packet.items[0] }
+make() { return Packet([1,2,3]) }
+relay() { return length(make()), first(make()) }
+print(relay(), length(Packet([true,false])))
+"""
+        self.source(source)
+        expected = b"(3, 1) 2\n"
+        self.assertEqual(self.command("run").stdout, expected)
+        self.assertIn(b"-> int", self.report(source, "length").stdout)
+        for name in ("make", "relay", "length", "first"):
+            self.assertEqual(self.command("run", "--check-principal", name).stdout, expected)
+
+    def test_principal_same_size_bounds_and_fixed_field_projection(self):
+        source = """
+generic T,N
+struct Packet { T items[N] }
+generic T,N
+same(Packet(T,N) a, Packet(T,N) b) { return N }
+generic T,N
+repack(Packet(T,N) p) { return Packet(p.items) }
+make() { return same(repack(Packet([1,2,3])), Packet([4,5,6])) }
+print(make())
+"""
+        self.source(source)
+        self.assertEqual(self.command("run").stdout, b"3\n")
+        self.assertEqual(self.command("run", "--check-principal", "make").stdout, b"3\n")
+        bad = """
+generic T,N
+struct Packet { T items[N] }
+generic T,N
+same(Packet(T,N) a, Packet(T,N) b) { return N }
+bad() { return same(Packet([1,2]), Packet([3,4,5])) }
+"""
+        self.assertIn(b"incompatible generic sizes", self.report(bad, "bad", 1).stderr)
+        bad = "generic T,N\nstruct Packet { T items[N] }\nbad(list(int) xs) { return Packet(xs) }"
+        self.assertIn(b"generic size requires a fixed array", self.report(bad, "bad", 1).stderr)
+
+    def test_principal_shared_and_nested_fixed_sizes(self):
+        source = """
+generic T,N
+struct Packet { T items[N] }
+generic T,N
+struct Pair { T a[N]; T b[N] }
+generic T,N
+struct Envelope { Packet(T,N) content; T key }
+generic T,N
+length(Envelope(T,N) frame) { return N }
+make() { return length(Envelope(Packet([1,2,3]),4)) }
+pair() { return Pair([1,2],[3,4]) }
+Packet(uint8,3) err narrowed() { return Packet([1,2,3]) }
+print(make(),pair().a[1],narrowed().items[2])
+"""
+        self.source(source)
+        expected = b"3 2 3\n"
+        self.assertEqual(self.command("run").stdout, expected)
+        for name in ("make", "pair", "narrowed"):
+            self.assertEqual(self.command("run", "--check-principal", name).stdout, expected)
+        bad = "generic T,N\nstruct Pair { T a[N]; T b[N] }\nbad() { return Pair([1],[2,3]) }"
+        self.assertIn(b"incompatible generic sizes", self.report(bad, "bad", 1).stderr)
+        bad = "generic T,N\nstruct Packet { T items[N] }\nPacket(uint8,3) err bad() { return Packet([1,2]) }"
+        self.assertIn(b"incompatible generic sizes", self.report(bad, "bad", 1).stderr)
+        bad = "generic T,N\nstruct Packet { T items[N] }\nPacket(uint8,3) err bad() { return Packet([1,2,256]) }"
+        self.assertIn(b"literal does not fit uint8", self.report(bad, "bad", 1).stderr)
+
+    def test_principal_concrete_fixed_record_fields(self):
+        source = """
+struct Fixed { int values[3] }
+get(Fixed p) { return p.values[1] }
+make() { return Fixed([1,2,3]) }
+print(get(make()))
+"""
+        self.source(source)
+        self.assertEqual(self.command("run", "--check-principal", "get").stdout, b"2\n")
+        self.assertEqual(self.command("run", "--check-principal", "make").stdout, b"2\n")
+        bad = "struct Fixed { int values[3] }\nbad() { return Fixed([1,2]) }"
+        self.assertIn(b"incompatible generic sizes", self.report(bad, "bad", 1).stderr)
+
     def test_nominal_generic_values_keep_the_same_layout(self):
         self.source("""
 class Item { int id }
@@ -1056,6 +1485,76 @@ print(spread())
         self.source(source)
         self.assertEqual(self.command("run", "--check-principal", "spread").stdout, b"4\n")
         self.assertEqual(self.command("run", "--check-principal", "first").stdout, b"4\n")
+
+    def test_principal_spread_from_values_and_typed_rest(self):
+        source = """
+sum_rest(int ...xs) { return xs.sum() }
+combine(int a, int b, int c) { return a+b+c }
+make(int a, int b) { return a,b }
+relay(list(int) xs) { return sum_rest(3,...xs,7) }
+pair(int x, int y) {
+    let values = (x,y)
+    return combine(1,...values)
+}
+spread_result(int x, int y) { return combine(...make(x,y), 4) }
+print(relay([1,2]), pair(8,9), spread_result(2,3))
+"""
+        self.source(source)
+        expected = b"13 18 9\n"
+        self.assertEqual(self.command("run").stdout, expected)
+        for name in ("relay", "pair", "spread_result"):
+            self.assertEqual(self.command("run", "--check-principal", name).stdout, expected)
+        source = """
+first(int ...xs) { return xs[0] }
+relay(xs) { return first(...xs) }
+print(relay([8,9]), relay((6,7)))
+"""
+        self.source(source)
+        self.assertIn(b"typed rest spread", self.report(source, "relay").stdout)
+        self.assertEqual(self.command("run", "--check-principal", "relay").stdout, b"8 6\n")
+
+    def test_principal_generic_rest_retains_element_constraints(self):
+        source = """
+generic T
+first(T ...xs) { return xs[0] }
+relay(list(uint8) values) { return first(...values) }
+let list(uint8) values = [3,7]
+print(relay(values), first(true,false))
+"""
+        self.source(source)
+        self.assertEqual(self.command("run").stdout, b"3 true\n")
+        self.assertEqual(self.command("run", "--check-principal", "relay").stdout, b"3 true\n")
+        source = """
+generic T
+first(T ...xs) { return xs[0] }
+generic T
+pair(T x, T ...xs) { return x,xs[0] }
+mixed() { return first(1,2.5) }
+narrow(uint8 n) { return first(1,n,2) }
+shared() { return pair(1,2.5) }
+print(mixed(),narrow(3),shared())
+"""
+        self.source(source)
+        expected = b"1.0 1 (1.0, 2.5)\n"
+        for name in ("mixed", "narrow", "shared"):
+            self.assertEqual(self.command("run", "--check-principal", name).stdout, expected)
+        bad_literal = "generic T\nfirst(T ...xs) { return xs[0] }\nwrong(uint8 n) { return first(256,n) }"
+        self.assertIn(b"literal does not fit uint8", self.report(bad_literal, "wrong", 1).stderr)
+        bad = "first(int ...xs) { return xs[0] }\nwrong(list(bool) flags) { return first(...flags) }"
+        self.assertIn(b"incompatible types", self.report(bad, "wrong", 1).stderr)
+        bad = "first(int ...xs) { return xs[0] }\nwrong(int flag) { return first(...flag) }"
+        self.assertIn(b"a rest spread requires a tuple, list or slice", self.report(bad, "wrong", 1).stderr)
+
+    def test_principal_named_spread_override_uses_final_binding(self):
+        source = """
+generic T
+identity(T x) { return x }
+call() { return identity(...(x=1,), x=false) }
+print(call())
+"""
+        self.source(source)
+        self.assertEqual(self.command("run").stdout, b"false\n")
+        self.assertEqual(self.command("run", "--check-principal", "call").stdout, b"false\n")
 
     def test_absence_fallback_consumes_only_absence(self):
         source = """
@@ -1433,7 +1932,939 @@ print(read_it({"x": 12}, "x"), read_it({"x": 12}, "y"), count_it([2, 4]))
         self.assertEqual(self.command("run", "--check-principal", "read_it").stdout, expected)
         self.assertEqual(self.command("run", "--check-principal", "count_it").stdout, expected)
 
-    def test_reports_outside_subset_are_not_silently_inferred(self):
-        failure = self.report("parts(xs) { return xs[1:] }", "parts", 1)
-        self.assertIn(b"this expression in principal inference", failure.stderr)
+    def test_atomic_cells_infer_storage_inputs_results_and_effects(self):
+        source = """
+atomic bool ready
+swap_local(seed, next) {
+    atomic int16 n = seed
+    n.store(next, order = release)
+    return n.swap(n.load(acquire), acq_rel)
+}
+publish(value) { return ready.cas(false, value, release) }
+print(swap_local((int16) 1, (int16) 42), publish(true), ready.load())
+"""
+        out = self.report(source, "swap_local").stdout
+        self.assertIn(b") -> int16", out)
+        self.assertIn(b"t0 <: int16", out)
+        self.assertIn(b"t1 <: int16", out)
+        self.assertIn(b"  effects thread.atomic\n", out)
+        self.assertEqual(out, self.command("lower", "--principal", "swap_local", "-j4", "--no-cache").stdout)
+        out = self.report(source, "publish").stdout
+        self.assertIn(b") -> bool", out)
+        self.assertIn(b"t0 <: bool", out)
+        self.assertIn(b"  effects thread.atomic\n", out)
+        self.assertEqual(self.command("run", "--check-principal", "swap_local").stdout, b"42 true true\n")
+        self.assertEqual(self.command("run", "--check-principal", "publish").stdout, b"42 true true\n")
+
+    def test_atomic_effects_flow_through_calls_and_distinguish_wrapping(self):
+        source = """
+atomic int8 checked
+atomic wrap uint8 wrapped = 255
+increment() { return checked.fetch_add(1) }
+wrap_next() { return wrapped.add(1) }
+forward() { return increment() }
+"""
+        out = self.report(source, "forward").stdout
+        self.assertIn(b"  effects panic thread.atomic\n", out)
+        self.assertIn(b"IntegerOverflow", out)
+        out = self.report(source, "wrap_next").stdout
+        self.assertIn(b"  effects thread.atomic\n", out)
+        self.assertNotIn(b"IntegerOverflow", out)
+        result = self.report("atomic int n\npure bad() { return n.load() }", "bad", 1)
+        self.assertIn(b"thread.atomic", result.stderr)
+
+    def test_atomic_inference_checks_invalid_operands_orders_and_access(self):
+        for body, diagnostic in (
+            ("return n", b"atomic operation"),
+            ("return n.load(release)", b"invalid memory order"),
+            ("return n.add(true)", b"incompatible types"),
+            ("return n.cas(1)", b"expects 2 positional values"),
+            ("return n.some_other_method()", b"unknown atomic operation"),
+            ("atomic int initial = true; return initial.load()", b"incompatible types"),
+            ("atomic bool flag; return flag.fetch_sub(false)", b"atomic arithmetic needs an integer"),
+        ):
+            with self.subTest(body=body):
+                result = self.report(f"atomic int n\nbad() {{ {body} }}", "bad", 1)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertEqual(result.stdout, b"")
+
+    def test_slice_shape_is_polymorphic_over_sequence_layouts(self):
+        source = """
+sample(xs, start, step) { return xs[start::step][0] }
+print(sample([10, 20, 30, 40], 1, 2), sample("abcdef", 2, 2))
+"""
+        out = self.report(source, "sample").stdout
+        self.assertIn(b"t0 <: slice[t1::t2] -> ", out)
+        self.assertIn(b"readable[", out)
+        self.assertEqual(self.command("lower", "--principal", "sample", "--no-cache", "-j4").stdout, out)
+        self.assertEqual(self.command("run", "--check-principal", "sample").stdout, b"20 99\n")
+
+    def test_slice_preserves_element_width_and_string_encoding(self):
+        source = """
+window(xs, start, stop) { return xs[start:stop] }
+head(utf16 text) { return text[1:][0] }
+utf16 text = "aéz"
+print(window(text, 1, 2), head(text))
+"""
+        self.assertIn(b"uint16 <: ", self.report(source, "head").stdout)
+        self.assertEqual(self.command("run", "--check-principal", "head").stdout, "é 233\n".encode())
+        self.assertEqual(self.command("run", "--check-principal", "window").stdout, "é 233\n".encode())
+
+    def test_slice_checks_bounds_zero_steps_and_unsupported_receiver_layouts(self):
+        for source, diagnostic in (
+            ("bad(xs) { return xs[::0] }", b"step cannot be zero"),
+            ("bad(xs) { return xs[-0:] }", b"negative zero"),
+            ("bad(xs) { return xs[true:] }", b"integer with checked arithmetic"),
+            ("bad(utf8 xs) { return xs[::-1] }", b"require a step of one"),
+            ("bad(utf16 xs) { return xs[::2] }", b"require a step of one"),
+            ("bad() { return {1: 2}[:] }", b"this sliced sequence"),
+        ):
+            with self.subTest(source=source):
+                self.assertIn(diagnostic, self.report(source, "bad", 1).stderr)
+
+    def test_comparison_chain_uses_one_middle_operand_and_preserves_short_circuit(self):
+        source = """
+atomic wrap int calls
+next_value(int value) { calls.add(1); return value }
+run_chain(lo, hi) { return lo < next_value(2) < next_value(hi) }
+print(run_chain(3, 4), calls.load())
+print(run_chain(1, 4), calls.load())
+"""
+        out = self.report(source, "run_chain").stdout
+        self.assertIn(b"  predicate < (", out)
+        self.assertIn(b"thread.atomic", out)
+        self.assertEqual(self.command("run", "--check-principal", "run_chain").stdout, b"false 1\ntrue 3\n")
+
+    def test_comparison_chain_shares_the_middle_type_variable(self):
+        out = self.report("in_range(low, value, high) { return low <= value < high }", "in_range").stdout
+        self.assertIn(b"operator <= (t0, t1)", out)
+        self.assertIn(b"operator < (t1, t2)", out)
+        self.assertIn(b"predicate <", out)
+        self.assertEqual(self.command("lower", "--principal", "in_range", "-j4", "--no-cache").stdout, out)
+
+    def test_comparison_chain_checks_each_link_and_keeps_taint(self):
+        result = self.report("bad(int x) { return 0 < x < false }", "bad", 1)
+        self.assertIn(b"incompatible", result.stderr)
+        source = """
+check_chain(int low, int mid, tainted int high) { return low <= mid < high }
+"""
+        out = self.report(source, "check_chain").stdout
+        self.assertIn(b"tainted bool <: ", out)
+
+    def test_comparison_chain_in_a_proof_clause(self):
+        source = """
+int accept(int n) prove requires 0 <= n < 10 { return n }
+print(accept(3))
+"""
+        out = self.report(source, "accept").stdout
+        self.assertIn(b"accept(n: int)", out)
+        self.assertEqual(self.command("run", "--check-principal", "accept").stdout, b"3\n")
+
+    def test_coalescing_return_separates_the_present_type_and_preserves_failures(self):
+        source = """
+bool? err(str) available(int mode) {
+    if mode == 0 { return none }
+    if mode == 1 { return err("original") }
+    return true
+}
+int err(str) score(int mode) {
+    let present = available(mode) ?? return 99
+    return 7 if present else 0
+}
+print(score(0), score(2))
+match score(1) { ok(x) => print(x), err(e) => print(e) }
+"""
+        out = self.report(source, "score").stdout
+        self.assertIn(b"reasons err(str)", out)
+        self.assertNotIn(b"none", out)
+        self.assertEqual(self.command("run", "--check-principal", "score").stdout, b"99 7\noriginal\n")
+
+    def test_nested_outcome_handlers_reject_an_unmodelled_early_return(self):
+        source = """
+bool? find(bool present) { return true if present else none }
+bool? select(bool present) { return (find(present) ?? return none) ?? false }
+"""
+        result = self.report(source, "select", 1)
+        self.assertIn(b"this early return in principal inference", result.stderr)
+
+    def test_early_coalescing_return_constrains_the_function_result(self):
+        bad = self.report("""
+bool? find(bool present) { return true if present else none }
+int bad(bool present) {
+    let hit = find(present) ?? return false
+    return 1 if hit else 0
+}
+""", "bad", 1)
+        self.assertIn(b"incompatible types", bad.stderr)
+
+    def test_precheck_binds_options_in_order_and_converts_only_absence(self):
+        source = """
+int? err(str) maybe(int mode) {
+    if mode == 0 { return none }
+    if mode == 1 { return err("original") }
+    return 7
+}
+take(int mode) {
+    precheck (first = maybe(mode), second = maybe(first), second == 7) { return second }
+}
+print(take(2))
+match take(0) { panic(reason) => print(reason) }
+match take(1) { err(reason) => print(reason) }
+"""
+        out = self.report(source, "take").stdout
+        self.assertIn(b"PrecheckFailed", out)
+        self.assertIn(b"err(str)", out)
+        self.assertNotIn(b"reasons none", out)
+        self.assertEqual(self.command("run", "--check-principal", "take").stdout,
+                         b"7\nPrecheckFailed\noriginal\n")
+
+    def test_precheck_rejects_non_boolean_predicates_and_keeps_bindings_local(self):
+        bad = self.report("bad() { precheck (10) { return true } }", "bad", 1)
+        self.assertIn(b"incompatible types", bad.stderr)
+        bad = self.report("""
+int? maybe() { return none }
+bad() {
+    precheck (choice = maybe()) { print(choice) }
+    return choice
+}
+""", "bad", 1)
+        self.assertIn(b"unknown parameter or local-module function", bad.stderr)
+
+    def test_become_joins_recursive_and_sibling_result_constraints(self):
+        source = """
+step(int n, int value) {
+    if n <= 0 { return value }
+    become step(n - 1, value + 1)
+}
+forward(int n) { become step(n, 5) }
+print(forward(100000))
+"""
+        self.assertIn(b"forward(n: int)", self.report(source, "forward").stdout)
+        self.assertEqual(self.command("run", "--check-principal", "forward").stdout, b"100005\n")
+        self.assertIn(b"tail loop step", self.command("lower").stdout)
+
+    def test_become_cannot_bypass_a_postcondition(self):
+        result = self.report("""
+int done(int n) { return n }
+int invalid(int n) ensures result == n { become done(n) }
+""", "invalid", 1)
+        self.assertIn(b"become is not in tail position before a postcondition", result.stderr)
+
+    def test_coalescing_loop_exits_keep_invariant_checks(self):
+        for control in ("break", "continue"):
+            with self.subTest(control=control):
+                source = f"""
+int? lookup(bool present) {{ return 7 if present else none }}
+scan(bool present) {{
+    mut i = 0
+    while i == 0 invariant i == 0 {{
+        i = 1
+        let value = lookup(present) ?? {control}
+        i = 0
+        return value
+    }}
+    return i
+}}
+print(scan(true))
+match scan(false) {{ ok(x) => print(x), panic(reason) => print(reason) }}
+"""
+                out = self.report(source, "scan").stdout
+                self.assertNotIn(b"reasons none", out)
+                self.assertEqual(self.command("run", "--check-principal", "scan").stdout,
+                                 b"7\nInvariantFailed\n")
+
+    def test_coalescing_continue_runs_the_counted_loop_increment(self):
+        source = """
+int? value(int i) { return i if i != 1 else none }
+collect() {
+    mut total = 0
+    for (mut i = 0; i < 4; i += 1) {
+        let next = value(i) ?? continue
+        total += next
+    }
+    return total
+}
+print(collect())
+"""
+        out = self.report(source, "collect").stdout
+        self.assertNotIn(b"reasons none", out)
+        self.assertEqual(self.command("run", "--check-principal", "collect").stdout, b"5\n")
+
+    def test_coalescing_loop_exits_reject_use_outside_the_loop_body(self):
+        for control in ("break", "continue"):
+            source = f"bad() {{ return none ?? {control} }}"
+            self.assertIn(b"requires an enclosing loop body", self.report(source, "bad", 1).stderr)
+
+    def test_dictionary_item_iteration_preserves_distinct_key_and_value_types(self):
+        source = """
+count(table) {
+    mut total = 0
+    for key, value in table.items() {
+        if key { total += value }
+    }
+    return total
+}
+print(count({false: 100, true: 7}))
+"""
+        out = self.report(source, "count").stdout
+        self.assertIn(b"t0 <: dictionary items -> ", out)
+        self.assertEqual(self.command("run", "--check-principal", "count").stdout, b"7\n")
+        self.assertEqual(self.command("lower", "--principal", "count", "-j4", "--no-cache").stdout, out)
+
+    def test_dictionary_projection_lists_and_comprehensions(self):
+        source = """
+keys(table) { return table.keys() }
+values(table) { return table.values() }
+select_values(table) { return [v + 10 for k, v in table.items() if k] }
+table = {false: 1, true: 2}
+print(keys(table).len(), values(table).len(), select_values(table))
+"""
+        for name in ("keys", "values", "select_values"):
+            with self.subTest(name=name):
+                self.source(source)
+                self.assertEqual(self.command("run", "--check-principal", name).stdout, b"2 2 [12]\n")
+
+    def test_dictionary_reads_distinguish_absence_from_projection_failure(self):
+        source = """
+lookup(dict(str,int) table, str key) { return table.get(key) }
+indexed(dict(str,int) table, str key) { return table[key] }
+key_list(dict(str,int) table) { return table.keys() }
+value_list(dict(str,int) table) { return table.values() }
+member(dict(str,int) table, str key) { return key in table }
+with_fallback(dict(str,int) table, str key) { return table.get(key) ?? value_list(table).len() }
+checked(FlatDict(str,int) table, str key) { return table.get(key) }
+deny(dict(str,int) table) heap(0) { return value_list(table) }
+find(dict(str,int) table, str key) {
+    return (indexed(table, key) ?? 0) + (lookup(table, key) ?? 0)
+}
+table = {"west": 3, "east": 7}
+print(find(table, "east"), find(table, "north"), member(table, "east"))
+print(key_list(table), value_list(table))
+match deny(table) {
+    ok(unexpected) => print(unexpected)
+    err(OutOfMemory _) => print("no memory", table)
+}
+"""
+        for name in ("lookup", "indexed", "checked"):
+            with self.subTest(name=name):
+                report = self.report(source, name).stdout
+                self.assertIn(b"outcomes none", report)
+                self.assertNotIn(b"effects alloc", report)
+        for name in ("key_list", "value_list"):
+            with self.subTest(name=name):
+                report = self.report(source, name).stdout
+                self.assertIn(b"effects alloc", report)
+                self.assertIn(b"reasons err(OutOfMemory)", report)
+        for name in ("find", "member"):
+            self.assertNotIn(b"outcomes none", self.report(source, name).stdout)
+        fallback = self.report(source, "with_fallback").stdout
+        self.assertNotIn(b"outcomes none", fallback)
+        self.assertIn(b"reasons err(OutOfMemory)", fallback)
+        expected = b"14 0 true\n[west, east] [3, 7]\nno memory {west: 3, east: 7}\n"
+        self.assertEqual(self.command("run").stdout, expected)
+        self.assertEqual(self.command("run", "--check-principal", "find").stdout, expected)
+        self.assertEqual(self.command("run", "--check-principal", "value_list").stdout, expected)
+
+    def test_dictionary_reads_require_declared_outcomes_and_compatible_keys(self):
+        for method in ('table.get("a")', 'table["a"]'):
+            source = f"int bad(dict(str,int) table) {{ return {method} }}"
+            self.assertIn(b"principal outcome bound", self.report(source, "bad", 1).stderr)
+        for method in ("keys", "values"):
+            source = f"bad(dict(str,int) table) {{ return table.{method}(1) }}"
+            self.assertIn(b"expected no arguments", self.report(source, "bad", 1).stderr)
+        source = 'bad(dict(str,int) table) { return table.get(false) }'
+        self.assertIn(b"incompatible store type", self.report(source, "bad", 1).stderr)
+
+    def test_dictionary_items_require_a_dictionary_and_exactly_two_bindings(self):
+        for source, diagnostic in (
+            ("bad() { for k, v in {1, 2}.items() { print(k, v) } }", b"requires a dictionary"),
+            ("bad(d) { for k, v, w in d.items() { print(k, v, w) } }", b"requires a key and a value"),
+            ("bad(d) { for k, v in d.items() { k = true; print(v) } }", b"assignment to this binding"),
+        ):
+            with self.subTest(source=source):
+                self.assertIn(diagnostic, self.report(source, "bad", 1).stderr)
+
+    def test_dictionary_value_writeback_retains_the_previous_copy(self):
+        source = """
+adjust(key) {
+    mut table = {"x": 1, "y": 2}
+    let saved = copy(table)
+    for k, v in table.items() {
+        if k == key { v += 5 }
+        else { v = 8 }
+    }
+    return table["x"] ?? 0, table["y"] ?? 0, saved["x"] ?? 0, saved["y"] ?? 0
+}
+print(adjust("x"))
+"""
+        self.assertIn(b"store", self.report(source, "adjust").stdout)
+        self.assertEqual(self.command("run", "--check-principal", "adjust").stdout, b"(6, 8, 1, 2)\n")
+
+    def test_flat_dictionary_value_writeback_checks_narrow_storage(self):
+        source = """
+adjust(int8 replacement) {
+    mut FlatDict(str, int8) table = FlatDict()
+    table["x"] = (int8) 5
+    for k, value in table.items() { value = replacement }
+    return table["x"] ?? (int8) 0
+}
+print(adjust((int8) 7))
+"""
+        self.source(source)
+        self.assertEqual(self.command("run", "--check-principal", "adjust").stdout, b"7\n")
+        bad = self.report(source.replace("int8 replacement", "int replacement"), "adjust", 1)
+        self.assertIn(b"incompatible store type", bad.stderr)
+
+    def test_dictionary_writeback_keeps_keys_read_only_and_rejects_insertions(self):
+        bind = 'mut table = {"x": 1}'
+        for statement, expected in (
+            ('k = "y"; print(v)', b"assignment to this binding"),
+            ('v = 4; print(k)', b"assignment to this binding"),
+        ):
+            assignment = bind if statement.startswith("k ") else bind.replace("mut ", "let ")
+            bad = self.report(f"change() {{ {assignment}; for k, v in table.items() {{ {statement} }} }}",
+                              "change", 1)
+            self.assertIn(expected, bad.stderr)
+        self.source(f'change() {{ {bind}; for k, v in table.items() {{ table["other"] = v; print(k) }} }}\nchange()')
+        result = self.command("check", "--check-principal", "change", status=1)
+        self.assertIn(b"borrowed", result.stderr)
+
+    def test_logical_composition_preserves_tainted_booleans(self):
+        source = """
+tainted bool both(tainted bool left, bool right) { return left && right }
+tainted bool either(bool left, tainted bool right) { return left || right }
+"""
+        for name in ("both", "either"):
+            with self.subTest(name=name):
+                out = self.report(source, name).stdout
+                self.assertIn(b"-> tainted bool", out)
+        bad = self.report("bool bad(tainted bool a) { return a || false }", "bad", 1)
+        self.assertIn(b"incompatible types", bad.stderr)
+        bad = self.report("bad() { return true && 2 }", "bad", 1)
+        self.assertIn(b"incompatible types", bad.stderr)
+
+    def test_logical_composition_preserves_runtime_short_circuiting(self):
+        source = """
+atomic wrap int calls
+bool tested() { calls.add(1); return true }
+gate(bool first) { return first && tested() }
+combine(bool first) { return first || tested() }
+print(gate(false), combine(true), calls.load())
+print(gate(true), combine(false), calls.load())
+"""
+        self.source(source)
+        for name in ("gate", "combine"):
+            with self.subTest(name=name):
+                expected = b"false true 0\ntrue true 2\n"
+                self.assertEqual(self.command("run", "--check-principal", name).stdout, expected)
+
+    def test_statement_patterns_share_guarded_variant_bindings_and_return_bounds(self):
+        source = """
+union Reading { First(int amount); Second(int amount); Missing() }
+read(Reading input) {
+    match input {
+        First(amount) | Second(amount) if amount > 0 => { return amount }
+        First(_) | Second(_) => { return 0 }
+        Missing() => { return -1 }
+    }
+}
+print(read(First(8)), read(Second(-2)), read(Missing()))
+"""
+        out = self.report(source, "read").stdout
+        self.assertIn(b"read(input: Reading)", out)
+        self.assertIn(b"<: bind amount:", out)
+        self.assertEqual(self.command("run", "--check-principal", "read").stdout, b"8 0 -1\n")
+
+    def test_statement_pattern_nonreturning_arms_rejoin_later_statements(self):
+        source = """
+choose(bool flag) {
+    mut selected = 4
+    match flag {
+        true => { selected = 6 }
+        false => { return 2 }
+    }
+    return selected
+}
+print(choose(true), choose(false))
+"""
+        self.report(source, "choose")
+        self.assertEqual(self.command("run", "--check-principal", "choose").stdout, b"6 2\n")
+
+    def test_statement_matches_still_require_native_exhaustiveness_and_lexical_scope(self):
+        self.source("""
+choose(bool flag) {
+    match flag { true => { return 1 } }
+}
+print(choose(false))
+""")
+        self.assertIn(b"non-exhaustive", self.command("check", "--check-principal", "choose", status=1).stderr)
+        result = self.report("""
+union Reading { First(int amount); Missing() }
+read(Reading input) {
+    match input { First(amount) => { print(amount) }; Missing() => { print(0) } }
+    return amount
+}
+""", "read", 1)
+        self.assertIn(b"unknown parameter or local-module function", result.stderr)
+
+    def test_refined_arithmetic_keeps_nominal_values_at_call_boundaries(self):
+        source = """
+distinct type UserId = int where self > 0
+type Port = int where self > 0
+relay(UserId id) { return id }
+label(UserId id) { return id + 1 }
+promote(long long value) { return value }
+score(UserId id, Port port) { return promote(label(relay(id))) + promote(port) }
+print(score((UserId) 7, (Port) 22))
+"""
+        report = self.report(source, "score").stdout
+        self.assertIn(b"score(id: UserId, port: Port)", report)
+        self.assertIn(b"int64 <: ", report)
+        self.assertEqual(self.command("run", "--check-principal", "score").stdout, b"30\n")
+
+    def test_refined_cast_retains_the_target_and_native_check(self):
+        source = """
+distinct type Ratio = double where 0.0 <= self && self <= 1.0
+measure(double value) { return (Ratio) value }
+scaled(Ratio value) { return value * 4.0 }
+print(scaled(measure(0.5)))
+match measure(2.0) {
+    ok(v) => print(v)
+    panic(InvariantFailed _) => print("invalid ratio")
+}
+"""
+        self.assertIn(b"Ratio <: ", self.report(source, "measure").stdout)
+        self.assertEqual(self.command("run", "--check-principal", "measure").stdout,
+                         b"2.0\ninvalid ratio\n")
+
+    def test_refined_boundaries_reject_implicit_identity_changes(self):
+        kinds = """
+distinct type UserId = int where self > 0
+distinct type OrderId = int where self > 0
+relay(UserId value) { return value }
+accept(OrderId value) { return value }
+"""
+        for body in ("return accept(relay(value))", "return accept(7)",
+                     "mut UserId id = value; id = value + 1; return id"):
+            with self.subTest(body=body):
+                bad = self.report(kinds + "bad(UserId value) { " + body + " }", "bad", 1)
+                self.assertIn(b"incompatible", bad.stderr)
+
+    def test_sequence_search_specializes_from_the_receiver(self):
+        source = """
+occurrences(values, needle) { return values.count(needle) }
+position(values, needle) { return values.index(needle) }
+work(list(int8) values, str text) {
+    let int8 target = 4
+    let first = position(values, target) ?? -1
+    let absent = position(text, "missing") ?? -1
+    return occurrences(values, target) + occurrences(text, "ab") + first + absent
+}
+print(work([2, 4, 4], "abab"))
+print(work([], ""))
+"""
+        report = self.report(source, "work").stdout
+        self.assertNotIn(b"outcomes none", report)
+        self.assertEqual(self.command("run", "--check-principal", "work").stdout, b"4\n-2\n")
+
+    def test_sequence_search_propagates_only_index_absence(self):
+        source = """
+find(list(int8) values, int8 item) { return values.index(item) }
+count_matches(list(int8) values, int8 item) { return values.count(item) }
+"""
+        self.assertIn(b"outcomes none", self.report(source, "find").stdout)
+        self.assertNotIn(b"outcomes none", self.report(source, "count_matches").stdout)
+        cases = [("values.index()", b"expected one positional argument"),
+                 ("values.count(2, 3)", b"expected one positional argument"),
+                 ("values.count(128)", b"literal does not fit int8"),
+                 ('values.index("2")', b"incompatible types")]
+        for expression, diagnostic in cases:
+            with self.subTest(expression=expression):
+                bad = self.report("bad(list(int8) values) { return " + expression + " }", "bad", 1)
+                self.assertIn(diagnostic, bad.stderr)
+
+    def test_sequence_search_preserves_text_taint_and_ordinary_method_dispatch(self):
+        source = """
+tainted int count_input(tainted str text) { return text.count("x") }
+class Fixed { int value; int index(int bias) { return this.value } }
+lookup(Fixed value) { return value.index(3) }
+print(lookup(Fixed(4)), count_input("xx"))
+"""
+        self.assertIn(b"-> tainted int", self.report(source, "count_input").stdout)
+        self.assertNotIn(b"outcomes none", self.report(source, "lookup").stdout)
+        self.assertEqual(self.command("run", "--check-principal", "lookup").stdout, b"4 2\n")
+        bad = self.report('int bad(tainted str text) { return text.count("x") }', "bad", 1)
+        self.assertIn(b"incompatible types", bad.stderr)
+
+    def test_principal_list_mutators_preserve_storage_and_effects(self):
+        self.source("""
+change(int n) {
+    mut data = [1,2]
+    data.append(n)
+    data.extend([4,5])
+    data.insert(1,9)
+    let old = data.remove(1)
+    let last = data.pop()
+    data.reverse()
+    data.sort()
+    print(data,old,last)
+    data.clear()
+    return data.len()
+}
+print(change(3))
+""")
+        report = self.command("lower", "--principal", "change").stdout
+        self.assertIn(b"err(OutOfMemory)", report)
+        self.assertIn(b"panic(OutOfBounds)", report)
+        self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"[1, 2, 3, 4] 9 5\n0\n")
+        self.source("bad(list(int8) xs) { mut data = xs; data.append((int64)256); return data }\nprint(bad([(int8)1]))")
+        self.assertIn(b"incompatible store type", self.command("check", "--check-principal", "bad", status=1).stderr)
+        self.source("bad(list(int) xs) { let data = xs; data.append(1); return data }\nprint(bad([1]))")
+        self.assertIn(b"immutable list storage", self.command("check", "--check-principal", "bad", status=1).stderr)
+
+    def test_sorted_preserves_narrow_layout_and_leaves_source_unchanged(self):
+        source = """
+copy_sorted(list(int8) values) { return values.sorted() }
+int8 panic smallest(list(int8) values) { return values[0] }
+deny(list(int8) values) heap(0) { return copy_sorted(values) }
+let list(int8) original = [4, -1, 4, 2]
+let result = copy_sorted(original)
+print(smallest(result), result, original)
+match deny(original) {
+    ok(unexpected) => print(unexpected)
+    err(OutOfMemory _) => print("no memory", original)
+}
+"""
+        report = self.report(source, "copy_sorted").stdout
+        self.assertIn(b"list(int8) <: ", report)
+        self.assertIn(b"effects alloc", report)
+        self.assertIn(b"reasons err(OutOfMemory)", report)
+        self.assertEqual(self.command("run", "--check-principal", "copy_sorted").stdout,
+                         b"-1 [-1, 2, 4, 4] [4, -1, 4, 2]\nno memory [4, -1, 4, 2]\n")
+
+    def test_sorted_does_not_drop_allocation_or_claim_options(self):
+        bad = self.report("list(int) bad(list(int) values) { return values.sorted() }", "bad", 1)
+        self.assertIn(b"an outcome exceeds the principal outcome bound", bad.stderr)
+        source = "bad(list(int) values) { return values.sorted(reverse = true) }"
+        self.assertIn(b"unsupported feature", self.report(source, "bad", 1).stderr)
+        source = "bad(list(list(int)) rows) { return rows.sorted() }\nprint(bad([[2], [1]]))"
+        self.source(source)
+        rejected = self.command("check", "--check-principal", "bad", status=1)
+        self.assertIn(b"this unresolved method in principal inference", rejected.stderr)
+
+    def test_user_sorted_method_does_not_acquire_builtin_effects(self):
+        source = """
+class Order { int value; int sorted() { return this.value } }
+read_order(Order item) { return item.sorted() }
+print(read_order(Order(7)))
+"""
+        report = self.report(source, "read_order").stdout
+        self.assertNotIn(b"alloc", report)
+        self.assertNotIn(b"outcomes err", report)
+        self.assertEqual(self.command("run", "--check-principal", "read_order").stdout, b"7\n")
+
+    def test_atomic_borrow_inference_tracks_forwarding_and_cell_effects(self):
+        source = """
+sample(atomic int *cell) { return cell->load(acquire) }
+change(atomic int *cell, int next) {
+    cell->store(next, release)
+    return sample(cell)
+}
+atomic int status = 9
+demo() {
+    atomic int count = 6
+    print(change(&count, 18), count.load(), change(&status, 21), status.load())
+}
+demo()
+"""
+        for name in ("sample", "change", "demo"):
+            with self.subTest(name=name):
+                report = self.report(source, name).stdout
+                self.assertIn(b"thread.atomic", report)
+                if name != "demo":
+                    self.assertIn(b"cell: atomic int *", report)
+                self.assertEqual(self.command("run", "--check-principal", name).stdout, b"18 18 21 21\n")
+
+    def test_atomic_borrow_inference_rejects_wrong_storage_and_escape(self):
+        read = "read(atomic int *p) { return p->load() }\n"
+        for bad, diagnostic in (
+            ("bad() { atomic uint32 n; return read(&n) }", "expected a pointer to atomic int"),
+            ("bad() { atomic wrap int n; return read(&n) }", "expected a pointer to atomic int"),
+            ("bad() { let n = 2; return read(&n) }", "expected an atomic address"),
+            ("bad() { atomic int n; return read(n) }", "use '&'"),
+            ("bad(atomic int *n) { return read(&n) }", "address of an atomic pointer"),
+            ("bad(atomic int *n) { return n }", "use an atomic operation"),
+            ("bad(atomic int *n) { return n.load() }", "use '->'"),
+            ("bad(atomic int *n) { return read }", "atomic borrower as a first-class callable"),
+            ("bad() { atomic int n; become read(&n) }", "borrowed arguments"),
+        ):
+            with self.subTest(bad=bad):
+                result = self.report(read + bad, "bad", 1)
+                self.assertIn(diagnostic.encode(), result.stderr)
+
+    def test_multiple_iteration_clauses_share_lexical_bounds(self):
+        source = """
+pairs(list(int) counts) {
+    return [x * y for x in counts if x > 0 for y in 1..x if y < x]
+}
+total(list(int) counts) {
+    return sum(x * y for x in counts if x > 0 for y in 1..x if y < x)
+}
+mapping(list(int) counts) {
+    return {x * 10 + y: y for x in counts if x > 0 for y in 1..x}
+}
+print(pairs([0, 1, 3]), total([0, 1, 3]), mapping([0, 1, 3])[32])
+print(pairs([]), total([]))
+"""
+        for name in ("pairs", "total", "mapping"):
+            with self.subTest(name=name):
+                self.report(source, name)
+                self.assertEqual(self.command("run", "--check-principal", name).stdout,
+                                 b"[3, 6] 9 2\n[] 0\n")
+
+    def test_multiple_iteration_clauses_keep_filter_order_and_inner_effects(self):
+        source = """
+atomic wrap int attempts
+seen(int n) { attempts.add(1); return n }
+total(list(int) counts) {
+    return sum(y for x in counts if x > 0 for y in 1..seen(x) if y > 1)
+}
+print(total([0, 3, -2, 2]), attempts.load())
+"""
+        self.assertIn(b"thread.atomic", self.report(source, "total").stdout)
+        self.assertEqual(self.command("run", "--check-principal", "total").stdout, b"7 2\n")
+
+    def test_multiple_iteration_clauses_require_valid_scope_and_consumers(self):
+        for source, diagnostic in (
+            ("bad() { return [y for x in [1] if x for y in [x]] }", b"incompatible types"),
+            ("bad() { return sum(y for x in [1] if y > 0 for y in [x]) }", b"unknown parameter"),
+            ("bad() { return list(y for x in [1] for y in [x]) }", b"more than one for clause"),
+        ):
+            with self.subTest(source=source):
+                self.assertIn(diagnostic, self.report(source, "bad", 1).stderr)
+
+    def test_text_methods_preserve_encoding_and_allocation_outcomes(self):
+        source = """
+matches(utf16 text, utf16 begin, utf16 end) {
+    return text.startswith(begin) && text.endswith(end)
+}
+normalize(utf16 text, utf16 trim) {
+    return text.strip(trim).upper().lower()
+}
+denied(utf16 text, utf16 trim) heap(0) { return normalize(text, trim) }
+let utf16 value = "éß𐐨é"
+let utf16 decoration = "é"
+let utf16 suffix = "𐐨é"
+print(matches(value, decoration, suffix), normalize(value, decoration), value)
+match denied(value, decoration) {
+    ok(v) => print(v)
+    err(OutOfMemory _) => print("no memory", value)
+}
+"""
+        predicates = self.report(source, "matches").stdout
+        self.assertNotIn(b"alloc", predicates)
+        self.assertNotIn(b"outcomes err", predicates)
+        transforms = self.report(source, "normalize").stdout
+        self.assertIn(b"utf16 <: ", transforms)
+        self.assertIn(b"reasons err(OutOfMemory)", transforms)
+        expected = "true ss𐐨 éß𐐨é\nno memory éß𐐨é\n".encode()
+        for name in ("matches", "normalize"):
+            with self.subTest(name=name):
+                self.assertEqual(self.command("run", "--check-principal", name).stdout, expected)
+
+    def test_text_methods_preserve_taint_and_validate_arguments(self):
+        source = 'tainted bool starts(tainted str text) { return text.lstrip().startswith("x") }'
+        self.assertIn(b"-> tainted bool", self.report(source, "starts").stdout)
+        for source, diagnostic in (
+            ('bool bad(tainted str text) { return text.endswith("x") }', b"incompatible types"),
+            ('bad(utf16 text, str pattern) { return text.startswith(pattern) }', b"incompatible types"),
+            ('bad(str text) { return text.endswith() }', b"expected one positional argument"),
+            ('bad(str text) { return text.strip("x", "y") }', b"expected at most one positional argument"),
+            ('bad(str text) { return text.lower("x") }', b"expected no arguments"),
+        ):
+            with self.subTest(source=source):
+                self.assertIn(diagnostic, self.report(source, "bad", 1).stderr)
+
+    def test_list_reductions_report_native_absence_and_overflow(self):
+        source = """
+lowest(list(int8) samples) { return samples.min() }
+highest(list(int8) samples) { return samples.max() }
+total(list(int8) samples) { return samples.sum() }
+wrapping(list(wrap int8) samples) { return samples.sum() }
+render(list(int8) samples) {
+    print(lowest(samples) ?? -1, highest(samples) ?? -1)
+}
+render([2, -5, 4])
+render([])
+match total([100, 100]) {
+    ok(v) => print(v)
+    panic(IntegerOverflow _) => print("overflow")
+}
+print(wrapping([100, 100]), total([]))
+"""
+        for name in ("lowest", "highest"):
+            self.assertIn(b"outcomes none", self.report(source, name).stdout)
+        self.assertIn(b"reasons panic(IntegerOverflow)", self.report(source, "total").stdout)
+        self.assertNotIn(b"reasons panic", self.report(source, "wrapping").stdout)
+        self.assertNotIn(b"outcomes none", self.report(source, "render").stdout)
+        expected = b"-5 4\n-1 -1\noverflow\n-56 0\n"
+        self.assertEqual(self.command("run", "--check-principal", "render").stdout, expected)
+        invalid = self.report("int8 bad(list(int8) xs) { return xs.min() }", "bad", 1)
+        self.assertIn(b"principal outcome bound", invalid.stderr)
+
+    def test_streaming_sum_tracks_accumulator_overflow_at_the_element_width(self):
+        source = """
+checked_sum(list(int8) samples) { return sum(x for x in samples if x > 0) }
+wrapping_sum(list(wrap int8) samples) { return sum(x for x in samples) }
+floating_sum(list(double) samples) { return sum(x for x in samples) }
+print(checked_sum([12, -3, 4]), checked_sum([]))
+match checked_sum([100, 100]) {
+    ok(v) => print(v)
+    panic(IntegerOverflow _) => print("overflow")
+}
+print(wrapping_sum([100, 100]), floating_sum([1.5, 2.5]) == 4.0)
+"""
+        checked = self.report(source, "checked_sum").stdout
+        self.assertIn(b"reasons panic(IntegerOverflow)", checked)
+        self.assertNotIn(b"effects alloc", checked)
+        self.assertNotIn(b"reasons panic", self.report(source, "wrapping_sum").stdout)
+        self.assertNotIn(b"reasons panic", self.report(source, "floating_sum").stdout)
+        expected = b"16 0\noverflow\n-56 true\n"
+        self.assertEqual(self.command("run").stdout, expected)
+        for name in ("checked_sum", "wrapping_sum", "floating_sum"):
+            self.assertEqual(self.command("run", "--check-principal", name).stdout, expected)
+
+    def test_streaming_sum_keeps_yield_failures_and_checks_numeric_results(self):
+        source = """
+count(dict(str,int8) table, list(str) keys) {
+    return sum(table.get(key) for key in keys)
+}
+let dict(str,int8) table = {"east": 7, "west": 3}
+print(count(table, ["east", "west"]) ?? -1, count(table, ["east", "north"]) ?? -1)
+"""
+        report = self.report(source, "count").stdout
+        self.assertIn(b"outcomes none panic", report)
+        self.assertIn(b"reasons panic(IntegerOverflow)", report)
+        self.assertEqual(self.command("run", "--check-principal", "count").stdout, b"10 -1\n")
+        bad = self.report("int8 bad(list(int8) xs) { return sum(x for x in xs) }", "bad", 1)
+        self.assertIn(b"principal outcome bound: panic(IntegerOverflow)", bad.stderr)
+        bad = self.report("bad(list(bool) xs) { return sum(x for x in xs) }", "bad", 1)
+        self.assertIn(b"sum over a generator requires numeric values", bad.stderr)
+
+    def test_principal_multi_index_operator_and_contextual_literals(self):
+        report = self.report("parts(xs) { return xs[1, 2] }", "parts")
+        self.assertIn(b"readable[int, int]", report.stdout)
+        self.source("""
+struct Grid {
+    list(int) cells
+    int width
+    get operator [](uint8 row, uint8 col) { return cells[(int)row * width + (int)col] }
+}
+parts(xs) { return xs[1,1] }
+print(parts(Grid([0,1,2,3],2)))
+""")
+        self.assertEqual(self.command("run", "--check-principal", "parts").stdout, b"3\n")
+        self.source("""
+struct Grid {
+    int value
+    int get operator [](uint8 row, uint8 col) { return value }
+}
+parts(xs) { return xs[1,2] }
+print(parts(Grid(7)))
+""")
+        self.assertEqual(self.command("run", "--check-principal", "parts").stdout, b"7\n")
+
+    def test_principal_index_setter_and_compound_update(self):
+        source = """
+class Grid {
+    list(int) cells
+    int width
+    get operator [](int row, int col) { return cells[row * width + col] }
+    set operator [](int row, int col, value) { cells[row * width + col] = value }
+}
+change(int n) {
+    mut g = Grid([0,1,2,3],2)
+    g[1,1] = n
+    g[1,1] += 1
+    return g[1,1]
+}
+print(change(7))
+"""
+        self.source(source)
+        self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"8\n")
+        self.source("""
+struct Sink {
+    int value
+    set operator [](int position, bool flag) { value = 1 if flag else 0 }
+}
+change(bool flag) {
+    mut sink = Sink(0)
+    sink[0] = flag
+    return sink.value
+}
+print(change(true),change(false))
+""")
+        self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"1 0\n")
+        self.source("""
+struct Sink {
+    int value
+    set operator [](int position, bool flag) { value = 1 if flag else 0 }
+}
+change(int n) {
+    mut sink = Sink(0)
+    sink[0] = n
+    return sink.value
+}
+print(change(1))
+""")
+        self.assertIn(b"unresolved set operator []",
+                      self.command("check", "--check-principal", "change", status=1).stderr)
+        self.source("bad(list(int) xs) { mut data = xs; data[0] = true; return data[0] }\nprint(bad([1]))")
+        self.assertIn(b"incompatible store type",
+                      self.command("check", "--check-principal", "bad", status=1).stderr)
+
+    def test_principal_string_index_writes_use_the_native_unit_type(self):
+        self.source("""
+edit(str text, uint8 unit) {
+    mut value = text
+    value[1] = unit
+    return value
+}
+print(edit("abc",(uint8)88))
+""")
+        self.assertEqual(self.command("run", "--check-principal", "edit").stdout, b"aXc\n")
+        self.source("""
+edit(utf16 text, uint16 unit) {
+    mut value = text
+    value[1] = unit
+    return value
+}
+utf16 text = "abc"
+print(edit(text,(uint16)88))
+""")
+        self.assertEqual(self.command("run", "--check-principal", "edit").stdout, b"aXc\n")
+        self.source("""
+edit(str text, uint16 unit) {
+    mut value = text
+    value[1] = unit
+    return value
+}
+print(edit("abc",(uint16)256))
+""")
+        self.assertIn(b"incompatible store type",
+                      self.command("check", "--check-principal", "edit", status=1).stderr)
+
+    def test_principal_single_index_operator_and_wrong_builtin_arity(self):
+        self.source("""
+struct Box {
+    int value
+    get operator [](uint8 n) { print("read"); return value + (int)n }
+}
+get(x) { return x[2] }
+print(get(Box(8)))
+""")
+        self.assertEqual(self.command("run", "--check-principal", "get").stdout, b"read\n10\n")
+        self.source("parts(xs) { return xs[1, 2] }\nprint(parts([1,2,3]))")
+        self.assertIn(b"built-in indexing requires exactly one index",
+                      self.command("check", "--check-principal", "parts", status=1).stderr)
         self.output("increment(x) { return x + 1 }\nprint(increment(4))", "5\n")

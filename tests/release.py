@@ -14,15 +14,17 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 MARKER = ".quicksand-release-snapshot"
 CLANG_TESTS = ("test_compiler", "test_lambdas", "test_native_integer",
-               "test_stored_generators", "test_static_text", "test_verification", "test_release_runner")
+               "test_stored_generators", "test_static_text", "test_verification", "test_release_runner", "test_runtime_sections")
 
 
 def worker_counts(lanes, capacity):
     counts = {name: 1 for name in lanes}
-    heavy = [name for name in ("fuzz", "sanitize", "gcc-test", "proof") if name in counts]
+    weights = {"fuzz": 7, "sanitize": 4, "gcc-test": 2, "proof": 3}
+    heavy = [name for name in weights if name in counts]
     if heavy:
-        for i in range(max(0, capacity - len(lanes))):
-            counts[heavy[i % len(heavy)]] += 1
+        for _ in range(max(0, capacity - len(lanes))):
+            lane = max(heavy, key=lambda name: weights[name] / counts[name])
+            counts[lane] += 1
     return counts
 
 
@@ -105,11 +107,14 @@ def main():
     parser.add_argument("--ccache", help="path to an optional local compiler cache")
     parser.add_argument("--verify", action="store_true")
     parser.add_argument("--verify-large", action="store_true")
+    parser.add_argument("--verify-cache", action="store_true", help="reuse checked ESBMC results in the release output cache")
     parser.add_argument("--build-only", action="store_true", help="prepare cached objects; do not run tests")
     parser.add_argument("--smoke", action="store_true", help="only 256 mutations; not a release pass")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("jobs must be positive")
+    if args.verify_cache and not (args.verify or args.verify_large):
+        parser.error("--verify-cache requires --verify or --verify-large")
     cache = shutil.which(args.ccache) if args.ccache else None
     if args.ccache and not cache:
         parser.error("compiler cache executable not found")
@@ -165,6 +170,8 @@ def main():
         ]
         if args.verify or args.verify_large:
             options = "--jobs " + str(split["proof"])
+            if args.verify_cache:
+                options += " --cache-dir " + shlex.quote(str(work / "verification-cache"))
             checks.append(("proof", gcc, ["make", "-j1", gcc_cc, "verify", "VERIFY_ARGS=" + options]))
             if args.verify_large:
                 checks.append(("proof-large", gcc, ["make", "-j1", gcc_cc, "verify", "VERIFY_ARGS=" + options + " --large"]))

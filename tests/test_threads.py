@@ -458,6 +458,21 @@ print("done")
             self.assertEqual(len(result), len(expected))
             self.assertEqual(set(result), expected)
 
+    def test_literal_empty_end_releases_output_lock(self):
+        self.source("""
+worker(int id) {
+    print("", end="")
+    print(id, end="")
+    print("", end="")
+}
+thread.scope { for n in 0..7 { thread.start(worker, n) } }
+""")
+        for _ in range(3):
+            result = self.command("run")
+            self.assertEqual(sorted(result.stdout), list(b"01234567"))
+        asm = self.command("build", "--asm").stdout
+        self.assertIn(b"\nrt_thread_print_whole_end:", asm)
+
     def test_parallel_read_preserves_buffered_lines(self):
         self.source("""
 worker() {
@@ -474,15 +489,17 @@ thread.scope { for n in 0..7 { thread.start(worker) } }
         self.assertEqual(sorted(observed), sorted(lines))
 
     def test_output_failure_releases_waiters(self):
-        self.source("""
-worker() { match print("hello", 123) { err(_) => {} } }
-thread.scope { for n in 0..15 { thread.start(worker) } }
+        for expression in ('"hello", n', 'n, "hello"'):
+            with self.subTest(expression=expression):
+                self.source(f"""
+worker(int n) {{ match print({expression}) {{ err(_) => {{}} }} }}
+thread.scope {{ for n in 0..15 {{ thread.start(worker, n) }} }}
 """)
-        self.command("build")
-        with open("/dev/full", "wb") as sink:
-            run = subprocess.run(["./main"], cwd=self.work, timeout=10, stdout=sink, stderr=subprocess.PIPE)
-        self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertEqual(run.stderr, b"")
+                self.command("build")
+                with open("/dev/full", "wb") as sink:
+                    run = subprocess.run(["./main"], cwd=self.work, timeout=10, stdout=sink, stderr=subprocess.PIPE)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(run.stderr, b"")
 
     def test_allocator_selection_does_not_link_worker_stubs(self):
         for setting, name in (("true", "multithreaded"), ("false", "single-threaded")):

@@ -1,6 +1,5 @@
 #include "runtime.h"
 #include "decimal_integer.h"
-#include "scalar_input.h"
 
 static Reason refill_input(unsigned char *data, unsigned *begin, unsigned *end) {
     if (!data) return E_READ;
@@ -13,40 +12,41 @@ static Reason refill_input(unsigned char *data, unsigned *begin, unsigned *end) 
     return n ? R_OK : R_ABSENT;
 }
 
-static Reason append_line(State *s, Value *line, bool carriage, const unsigned char *p, size_t n, unsigned max) {
+static Reason append_line(State *s, unsigned char **line, bool carriage, const unsigned char *p,
+                          size_t n, unsigned max) {
     if (!n && !carriage) return R_OK;
-    size_t start = (size_t)line->length;
+    size_t start = whole_text_length(*line);
     size_t needed = start + carriage + n;
     if (needed > max) return E_LONG;
-    if (!reserve_text(s, line, needed, max)) return E_MEMORY;
-    if (carriage) data(*line)[start++] = '\r';
-    move_bytes(data(*line) + start, p, n);
-    line->length = (int64_t)needed;
+    if (!reserve_whole_text(s, line, needed, max)) return E_MEMORY;
+    unsigned char *out = whole_text_chars(*line);
+    if (carriage) out[start++] = '\r';
+    move_bytes(out + start, p, n);
+    __builtin_memcpy(*line, &needed, TEXT_PREFIX);
+    out[needed] = 0;
     return R_OK;
 }
 
-int rt_input(State *s, Value *dst, Value *unused, Value *other, unsigned max) {
-    (void)unused;
-    (void)other;
-    if (s->request) return failure(s, s->request->revoked ? E_REVOKED : E_DENIED);
+static Reason read_whole_line(State *s, unsigned char **result, unsigned max) {
+    if (s->request) return s->request->revoked ? E_REVOKED : E_DENIED;
     State *input = s;
 #ifdef QS_THREADS
     input = heap_root(s);
     stream_lock(&input->input_lock);
 #endif
-    Value line = bytes("", 0);
+    unsigned char *line = NULL;
     Reason problem;
     bool carriage = false;
     for (;;) {
         if (input->begin == input->end) {
             problem = refill_input(input->input, &input->begin, &input->end);
             if (problem == E_READ) {
-                input->discard_input |= carriage || line.length != 0;
+                input->discard_input |= carriage || whole_text_length(line) != 0;
                 break;
             }
             if (problem == R_ABSENT) {
                 input->discard_input = false;
-                if (carriage || line.length) problem = append_line(s, &line, carriage, NULL, 0, max);
+                if (carriage || whole_text_length(line)) problem = append_line(s, &line, carriage, NULL, 0, max);
                 break;
             }
         }
@@ -71,22 +71,43 @@ int rt_input(State *s, Value *dst, Value *unused, Value *other, unsigned max) {
 #ifdef QS_THREADS
     stream_unlock(&input->input_lock);
 #endif
-    if (problem != R_OK) {
-        release(line);
-        return failure(s, problem);
-    }
-    if (line.owner) terminate_text(line);
-    replace(dst, line);
+    if (problem != R_OK) release_whole_text(line);
+    else *result = line;
+    return problem;
+}
+
+int rt_input_whole(State *s, unsigned char **dst, unsigned max) {
+    unsigned char *line = NULL;
+    Reason problem = read_whole_line(s, &line, max);
+    if (problem != R_OK) return failure(s, problem);
+    release_whole_text(*dst);
+    *dst = line;
     return OK;
 }
 
-int rt_parse_int(State *s, Value *dst, Value *text, Value *unused, unsigned type) {
+int rt_input(State *s, Value *dst, Value *unused, Value *other, unsigned max) {
     (void)unused;
-    uint64_t bits;
-    if (!parse_decimal_integer(data(*text), text->length, text->stride, type, &bits))
-        return failure(s, E_INTEGER);
-    replace(dst, number(bits));
+    (void)other;
+    unsigned char *line = NULL;
+    Reason problem = read_whole_line(s, &line, max);
+    if (problem != R_OK) return failure(s, problem);
+    Value value = line ? (Value){.bits = (uintptr_t)whole_text_chars(line), .owner = whole_text_owner(line),
+                                .length = (int64_t)whole_text_length(line), .stride = 1} : bytes("", 0);
+    replace(dst, value);
     return OK;
+}
+
+ScalarNumber rt_parse_int(State *s, const unsigned char *text, int64_t length, int64_t stride, Type type) {
+    ScalarNumber result = {0};
+    if (!parse_decimal_integer(text, length, stride, type, &result.bits)) {
+        result.reason = E_INTEGER;
+        failure(s, result.reason);
+    }
+    return result;
+}
+
+ScalarNumber rt_parse_whole_int(State *s, unsigned char *header, Type type) {
+    return rt_parse_int(s, whole_text_chars(header), (int64_t)whole_text_length(header), 1, type);
 }
 
 typedef struct {
@@ -155,22 +176,23 @@ ScalarNumber rt_scalar_read_integer(ScalarInput *input, Type type, unsigned max)
     return number;
 }
 
-int rt_input_int(State *s, Value *dst, Value *unused, Value *other, unsigned info) {
-    (void)unused;
-    (void)other;
-    if (s->request) return failure(s, s->request->revoked ? E_REVOKED : E_DENIED);
+ScalarNumber rt_input_int(State *s, unsigned info) {
+    ScalarNumber result = {0};
+    if (s->request) {
+        result.reason = s->request->revoked ? E_REVOKED : E_DENIED;
+        failure(s, result.reason);
+        return result;
+    }
     State *input = s;
 #ifdef QS_THREADS
     input = heap_root(s);
     stream_lock(&input->input_lock);
 #endif
-    uint64_t bits;
-    Reason problem = read_integer(input->input, &input->begin, &input->end, &input->discard_input,
-                                  info & 255, info >> 8, &bits);
+    result.reason = read_integer(input->input, &input->begin, &input->end, &input->discard_input,
+                                 info & 255, info >> 8, &result.bits);
 #ifdef QS_THREADS
     stream_unlock(&input->input_lock);
 #endif
-    if (problem != R_OK) return failure(s, problem);
-    replace(dst, number(bits));
-    return OK;
+    if (result.reason != R_OK) failure(s, result.reason);
+    return result;
 }

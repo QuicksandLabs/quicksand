@@ -1,3 +1,4 @@
+import re
 import struct
 import subprocess
 
@@ -37,6 +38,31 @@ main() { print(kernel(10, 5)) }
                 report = self.command("lower").stdout
                 self.assertIn(f"align_loop({alignment})".encode(), report)
                 self.assertIn(b"cmp, jcc unlikely", report)
+
+    def test_automatic_alignment_of_tight_full_runtime_loops(self):
+        source = """
+STYLE kernel(int n, wrap int x) heap(0, static) {
+    ALIGN for i in 1..n { x = x * 1664525 + 1013904223 }
+    return x
+}
+print(kernel(10, 5))
+"""
+        for style, align, expected in (("", "", 32), ("", "align_loop(64)", 64),
+                                       ("opt(size)", "", None), ("opt(size)", "align_loop(64)", 64)):
+            with self.subTest(style=style, align=align):
+                self.source(source.replace("STYLE", style).replace("ALIGN", align))
+                assembly = self.command("build", "--asm").stdout
+                kernel = assembly.split(b"kernel:\n", 1)[1].split(b"_start:\n", 1)[0]
+                target = re.search(rb"jle 0x([0-9a-f]+)", kernel)
+                self.assertIsNotNone(target)
+                if expected:
+                    self.assertEqual(int(target[1], 16) % expected, 0)
+                elif not align:
+                    self.assertNotIn(b"nop ", kernel)
+                self.assertEqual(self.command("run").stdout, b"-562468857\n")
+                first = (self.work / "main").read_bytes()
+                self.command("build", "--no-cache", "-j4")
+                self.assertEqual((self.work / "main").read_bytes(), first)
 
     def test_branch_placement(self):
         program = """choose_value(int n) {
@@ -152,7 +178,11 @@ print(xs, ys, items[0])
         self.command("build", "--target=v1")
         image = (self.work / "main").read_bytes()
         for hint in [0, 1, 2, 3]:
-            self.assertIn(bytes([0x0f, 0x18, 0x04 | (hint << 3), 0x8a]), image)
+            self.assertIn(bytes([0x0f, 0x18, 0x44 | (hint << 3), 0x8a, 8]), image)
+        self.assertIn(bytes([0x0f, 0x18, 0x4a, 8]), image)
+        self.assertIn(bytes([0x48, 0x6b, 0xc9, 0xfc]), image)
+        self.assertIn(bytes([0x0f, 0x18, 0x4c, 0x0a, 8]), image)
+        self.assertIn(bytes([0x0f, 0x18, 0x0c, 0x0a]), image)
         self.fails("list(int) xs = []\nprefetch(xs[0])", "OutOfBounds")
 
     def test_comparison_refinement_on_both_edges(self):

@@ -207,7 +207,9 @@ print({total})
                     if annotation:
                         self.assertEqual(code.count("mov qword [r13"), count)
                     elif count > 4:
-                        self.assertRegex(code, r"mov qword \[r13\+rcx\], rax")
+                        self.assertIn("mov r13, r11", code)
+                        if count >= 9:
+                            self.assertRegex(code, r"mov qword \[rsi\+rcx(?:\+0x[0-9a-f]+)?\], rax")
 
     def test_vector_members_and_arrays(self):
         for annotation in ["", "scalar "]:

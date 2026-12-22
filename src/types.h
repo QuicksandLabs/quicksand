@@ -12,11 +12,102 @@ typedef struct {
 } Limits;
 
 enum {
-    SLOT_SIZE = 32, FRAME_HEADER = 48, FRAME_DUTIES = 32, FRAME_RESERVE = 128, MAX_STACK = 512 << 10,
+    SLOT_SIZE = 32, WHOLE_SLOT_SIZE = 8, FRAME_HEADER = 48, FRAME_DUTIES = 32, FRAME_RESERVE = 128, MAX_STACK = 512 << 10,
     STACK_RECOVERY = 16384, CLEANUP_RESERVE = 1024, THREAD_CORES = 8192,
     STACK_GRANULE = 4096, INPUT_BYTES = 4096, START_CPU_MASK = 7, START_READER = 8,
     TASK_RESERVE = 2048, TASK_STATE = 1 << 30
 };
+
+/*@ requires slots <= MAX_STACK / SLOT_SIZE;
+    requires whole <= (MAX_STACK - slots * SLOT_SIZE) / WHOLE_SLOT_SIZE;
+    assigns \nothing;
+    ensures \result == slots * SLOT_SIZE + whole * WHOLE_SLOT_SIZE;
+    ensures \result <= MAX_STACK;
+*/
+static inline size_t whole_slot_offset(size_t slots, size_t whole) {
+    return slots * SLOT_SIZE + whole * WHOLE_SLOT_SIZE;
+}
+
+/*@ requires slots <= MAX_STACK / SLOT_SIZE;
+    requires whole <= (MAX_STACK - slots * SLOT_SIZE) / WHOLE_SLOT_SIZE;
+    assigns \nothing;
+    ensures \result * 8 == slots * SLOT_SIZE + whole * WHOLE_SLOT_SIZE;
+    ensures \result * 8 <= MAX_STACK;
+*/
+static inline size_t frame_zero_words(size_t slots, size_t whole) {
+    return whole_slot_offset(slots, whole) / sizeof(uint64_t);
+}
+
+/*@ requires slots <= MAX_STACK / SLOT_SIZE;
+    requires whole <= (MAX_STACK - slots * SLOT_SIZE) / WHOLE_SLOT_SIZE;
+    requires packed <= ((MAX_STACK - slots * SLOT_SIZE) / WHOLE_SLOT_SIZE - whole) / 2;
+    assigns \nothing;
+    ensures \result == slots * SLOT_SIZE + (whole + packed * 2) * WHOLE_SLOT_SIZE;
+    ensures \result <= MAX_STACK;
+*/
+static inline size_t packed_slot_offset(size_t slots, size_t whole, size_t packed) {
+    return whole_slot_offset(slots, whole + 2 * packed);
+}
+
+/*@ requires slots <= MAX_STACK / SLOT_SIZE;
+    requires whole + 2 * packed + 3 * dynamic <= (MAX_STACK - slots * SLOT_SIZE) / WHOLE_SLOT_SIZE;
+    assigns \nothing;
+    ensures \result == slots * SLOT_SIZE + (whole + 2 * packed + 3 * dynamic) * WHOLE_SLOT_SIZE;
+    ensures \result <= MAX_STACK;
+*/
+static inline size_t dynamic_slice_slot_offset(size_t slots, size_t whole, size_t packed, size_t dynamic) {
+    return whole_slot_offset(slots, whole + 2 * packed + 3 * dynamic);
+}
+
+
+/*@ requires bytes <= MAX_STACK && bytes % 8 == 0;
+    assigns \nothing;
+    ensures \result >= bytes && \result <= bytes + 8;
+    ensures \result % 16 == 0;
+*/
+static inline size_t scalar_outgoing_size(size_t bytes) {
+    return (bytes + 15) & ~(size_t)15;
+}
+
+static inline size_t typed_argument_offset(size_t slot) {
+    return slot * sizeof(uint64_t);
+}
+
+static inline size_t typed_argument_bytes(size_t slots) {
+    return scalar_outgoing_size(typed_argument_offset(slots));
+}
+
+static inline size_t typed_argument_packet_word(uint64_t pairs, size_t slot) {
+    uint64_t prefix = slot >= 64 ? pairs : pairs & ((UINT64_C(1) << slot) - 1);
+    return slot + (size_t)__builtin_popcountll(prefix);
+}
+
+static inline size_t typed_argument_packet_offset(uint64_t pairs, size_t slot) {
+    return typed_argument_offset(typed_argument_packet_word(pairs, slot));
+}
+
+static inline size_t typed_argument_packet_bytes(uint64_t pairs, size_t slots) {
+    return typed_argument_bytes(typed_argument_packet_word(pairs, slots));
+}
+
+/*@ requires used <= MAX_STACK;
+    requires odd <= 1;
+    assigns \nothing;
+    ensures \result >= used && \result < used + 16;
+*/
+static inline size_t scalar_aligned_frame(size_t used, bool save_base, unsigned odd) {
+    unsigned alignment = save_base ? odd * 8 : 0;
+    return ((used + alignment + 15) & ~(size_t)15) - alignment;
+}
+
+/*@ requires spills <= MAX_STACK / 8;
+    requires saved <= 3;
+    assigns \nothing;
+    ensures \result >= spills * 8 + FRAME_RESERVE;
+*/
+static inline size_t compact_call_frame(size_t spills, unsigned saved) {
+    return ((spills * 8 + 23) & ~(size_t)15) + 8 * (3 + saved) + FRAME_RESERVE;
+}
 
 static inline size_t tail_bytes(unsigned slots) {
     return (size_t)slots * SLOT_SIZE + 2 * FRAME_RESERVE;

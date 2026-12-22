@@ -1,16 +1,17 @@
 #include "type_solver.h"
+#include "type_relation_bits.h"
 #include "check.h"
 #include "effects.h"
 #include "links.h"
 #include <string.h>
 #include <stdlib.h>
 
-enum { SOLVER_TYPES = 512, SOLVER_EDGES = 8192, SOLVER_WORK = 1 << 20 };
+enum { SOLVER_TYPES = TYPE_RELATION_TERMS, SOLVER_EDGES = 8192, SOLVER_WORK = 1 << 20 };
 
 typedef struct {
     TypeTerm term;
     unsigned incoming, outgoing;
-    uint64_t seen[SOLVER_TYPES / 64];
+    uint64_t seen[TYPE_RELATION_WORDS];
 } TypeSlot;
 
 typedef struct {
@@ -21,7 +22,7 @@ typedef struct {
 
 typedef struct EffectFlow {
     EffectRowId into;
-    unsigned handled;
+    unsigned handled, replaced, replacement;
     struct EffectFlow *next;
 } EffectFlow;
 
@@ -32,13 +33,22 @@ typedef struct {
     bool open;
 } EffectRow;
 
+typedef struct TypeDefault {
+    TypeTermId term;
+    Type atom;
+    bool resolved;
+    struct TypeDefault *next;
+} TypeDefault;
+
 struct TypeSolver {
     TypeSlot *nodes;
     Bound *edges;
     EffectRow *rows;
     unsigned row_count, row_capacity;
     TypeStore *stores, *last_store;
-    unsigned store_count, operation_count;
+    TypeEquality *same;
+    TypeDefault *defaults;
+    unsigned store_count, operation_count, same_count;
     TypeOperation *operations, *last_operation;
     TypeOverloadInference overload_inference;
     void *overload_context;
@@ -124,8 +134,7 @@ static TypeTermId shape(TypeSolver *s, TypeTermKind kind, Token *site) {
 void type_require_subtype(TypeSolver *s, TypeTermId lower, TypeTermId upper, Token *site) {
     if (++s->work > SOLVER_WORK) error(site, "type solver work limit reached");
     TypeSlot *a = &s->nodes[lower], *b = &s->nodes[upper];
-    uint64_t mask = UINT64_C(1) << (upper % 64);
-    if (lower == upper || (a->seen[upper / 64] & mask)) return;
+    if (lower == upper || type_relation_seen(a->seen, upper)) return;
     if (s->edge_count == SOLVER_EDGES) error(site, "type solver constraint limit reached");
     if (s->edge_count == s->edge_capacity) {
         unsigned capacity = s->edge_capacity * 2;
@@ -135,10 +144,32 @@ void type_require_subtype(TypeSolver *s, TypeTermId lower, TypeTermId upper, Tok
         s->edges = edges;
         s->edge_capacity = capacity;
     }
-    a->seen[upper / 64] |= mask;
+    type_relation_mark(a->seen, upper);
     unsigned edge = s->edge_count++;
     s->edges[edge] = (Bound){lower, upper, b->incoming, a->outgoing, site};
     a->outgoing = b->incoming = edge;
+}
+
+void type_require_same(TypeSolver *s, TypeTermId left, TypeTermId right, Token *site) {
+    if (left == right) return;
+    if (++s->work > SOLVER_WORK || s->same_count == SOLVER_EDGES)
+        error(site, "type solver equality limit reached");
+    ++s->same_count;
+    TypeEquality *bound = allocate(sizeof(*bound));
+    *bound = (TypeEquality){.edge = {left, right}, .site = site, .next = s->same};
+    s->same = bound;
+    type_require_subtype(s, left, right, site);
+    type_require_subtype(s, right, left, site);
+}
+
+/* A literal supplies a representation only if surrounding constraints
+   have not supplied one. Keep this out of the lower-bound relation until
+   those constraints have propagated; otherwise a default could widen a
+   contextually typed generic argument. */
+void type_default_atom(TypeSolver *s, TypeTermId term, Type atom) {
+    TypeDefault *entry = allocate(sizeof(*entry));
+    *entry = (TypeDefault){.term = term, .atom = atom, .next = s->defaults};
+    s->defaults = entry;
 }
 
 void type_require_type_list(TypeSolver *s, TypeTermId value, const TypeRule *rule, Token *site) {
@@ -177,12 +208,18 @@ const TypeStore *type_stores(const TypeSolver *s) {
     return s->stores;
 }
 
+static bool principal_subtype(Type from, Type to) {
+    if (record(to) && record(to)->refinement)
+        return unqualified(from) == unqualified(to) && !(from & ~to & TAINT);
+    return type_concrete_subtype(refined_value((Ref){.type = from}).type, to);
+}
+
 void type_check_stores(TypeSolver *s, bool concrete) {
     for (const TypeStore *bound = s->stores; bound; bound = bound->next) {
         Type value = type_single_atom(s, bound->edge.lower);
         Type storage = type_single_atom(s, bound->edge.upper);
         const TypeTerm *source = type_term(s, bound->edge.lower);
-        if (storage && source->kind == LITERAL_SHAPE)
+        if (storage && source->kind == LITERAL_SHAPE && !(record(storage) && record(storage)->refinement))
             value = parse_literal(source->literal, storage, UNKNOWN).type;
         /*
          * Storage was fixed by the initializer. Checking separately avoids
@@ -190,7 +227,7 @@ void type_check_stores(TypeSolver *s, bool concrete) {
          */
         if (!value || !storage) {
             if (concrete) unsupported(bound->site, "unresolved mutable storage type in principal inference");
-        } else if (!type_concrete_subtype(value, storage)) {
+        } else if (!principal_subtype(value, storage)) {
             error(bound->site, "incompatible store type in algebraic inference");
         }
     }
@@ -213,12 +250,23 @@ void type_effect_add(TypeSolver *s, EffectRowId row, unsigned mask, bool open) {
     s->rows[row].open |= open;
 }
 
-void type_handle_reasons(TypeSolver *s, EffectRowId from, EffectRowId into, unsigned handled, Token *site) {
+static void effect_flow(TypeSolver *s, EffectRowId from, EffectRowId into, unsigned handled,
+                        unsigned replaced, unsigned replacement, Token *site) {
     if (from == into) return;
     if (++s->work > SOLVER_WORK) error(site, "type solver work limit reached");
     EffectFlow *flow = allocate(sizeof(*flow));
-    *flow = (EffectFlow){.into = into, .handled = handled, .next = s->rows[from].uses};
+    *flow = (EffectFlow){.into = into, .handled = handled, .replaced = replaced, .replacement = replacement,
+                         .next = s->rows[from].uses};
     s->rows[from].uses = flow;
+}
+
+void type_handle_reasons(TypeSolver *s, EffectRowId from, EffectRowId into, unsigned handled, Token *site) {
+    effect_flow(s, from, into, handled, 0, 0, site);
+}
+
+void type_replace_reasons(TypeSolver *s, EffectRowId from, EffectRowId into,
+                          unsigned replaced, unsigned replacement, Token *site) {
+    effect_flow(s, from, into, replaced, replaced, replacement, site);
 }
 
 void type_effect_include(TypeSolver *s, EffectRowId from, EffectRowId into, Token *site) {
@@ -270,6 +318,7 @@ static void solve_effect_rows(TypeSolver *s) {
         for (const EffectFlow *flow = from->uses; flow; flow = flow->next) {
             EffectRow *into = &s->rows[flow->into];
             unsigned reasons = from->reasons & ~flow->handled;
+            if (from->reasons & flow->replaced) reasons |= flow->replacement;
             unsigned mask = from->mask;
             if (!(mask & ~into->mask) && !(reasons & ~into->reasons) && (!from->open || into->open)) continue;
             into->mask |= mask;
@@ -311,6 +360,18 @@ TypeTermId type_operator(TypeSolver *s, Operator op, TypeTermId left, TypeTermId
     return operation->result;
 }
 
+TypeTermId type_predicate_join(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site) {
+    TypeTermId allowed = type_atom(s, BOOL | TAINT, site);
+    type_require_subtype(s, left, allowed, site);
+    type_require_subtype(s, right, allowed, site);
+    if (left == right || right == type_boolean()) return left;
+    if (left == type_boolean()) return right;
+    TypeTermId result = type_operator(s, POS, left, right, true, module, site);
+    s->last_operation->predicate_join = true;
+    type_require_subtype(s, result, allowed, site);
+    return result;
+}
+
 TypeTermId type_method_operation(TypeSolver *s, TypeTermId receiver, const TypeTermId *args,
                                  unsigned count, Module *module, Token *method, Token *site) {
     TypeTermId result = type_operator(s, ADD, receiver, 0, false, module, site);
@@ -339,6 +400,13 @@ TypeTermId type_cast_operation(TypeSolver *s, TypeTermId value, Type target, Mod
     return result;
 }
 
+TypeTermId type_generator_sum(TypeSolver *s, TypeTermId item, EffectRowId effects, Module *module, Token *site) {
+    TypeTermId result = type_operator(s, ADD, item, 0, false, module, site);
+    s->last_operation->generator_sum = true;
+    type_operator_effect_row(s, effects);
+    return result;
+}
+
 TypeTermId type_range_operation(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site) {
     TypeTermId result = type_operator(s, ADD, left, right, true, module, site);
     s->last_operation->range = true;
@@ -363,6 +431,11 @@ void type_operator_effect_row(TypeSolver *s, EffectRowId row) {
     s->last_operation->has_evaluation = true;
 }
 
+void type_method_read_only(TypeSolver *s, bool read_only) {
+    if (!s->last_operation || !s->last_operation->method) fatal("invalid method constraint");
+    s->last_operation->read_only = read_only;
+}
+
 void type_infer_overloads(TypeSolver *s, TypeOverloadInference inference, void *context) {
     s->overload_inference = inference;
     s->overload_context = context;
@@ -374,7 +447,9 @@ const TypeOperation *type_operations(const TypeSolver *s) {
 
 void type_check_operators(TypeSolver *s) {
     for (const TypeOperation *operation = s->operations; operation; operation = operation->next)
-        if (!operation->solved) unsupported(operation->site, operation->method ?
+        if (!operation->solved) unsupported(operation->site, operation->index_read ?
+            "this unresolved get operator [] in principal inference" : operation->index_write ?
+            "this unresolved set operator [] in principal inference" : operation->method ?
             "this unresolved method in principal inference" : operation->cast_target ?
             "this unresolved cast in principal inference" : operation->formatting ?
             "this unresolved text interpolation in principal inference" : "this unresolved operator in principal inference");
@@ -435,6 +510,59 @@ static Function *method_signature(const TypeOperation *op, Type receiver, unsign
     return f;
 }
 
+static Type text_method_representation(TypeSolver *s, const TypeOperation *op, Type receiver, bool constrain) {
+    bool edge = is(op->method, "startswith") || is(op->method, "endswith");
+    bool trim = is(op->method, "strip") || is(op->method, "lstrip") || is(op->method, "rstrip");
+    bool case_mapping = is(op->method, "upper") || is(op->method, "lower");
+    if (!edge && !trim && !case_mapping) return UNKNOWN;
+    if (edge && op->count != 1) error(op->site, "expected one positional argument");
+    if (trim && op->count > 1) error(op->site, "expected at most one positional argument");
+    if (case_mapping && op->count) error(op->site, "expected no arguments");
+    if (constrain && op->count) {
+        TypeTermId expected = type_atom(s, receiver, op->site);
+        type_require_subtype(s, op->arguments[0], expected, op->site);
+    }
+    if (case_mapping && constrain && op->has_evaluation) {
+        type_reason_add(s, op->evaluation, 1u << E_MEMORY);
+        type_effect_add(s, op->evaluation, 1u << EFFECT_ALLOC, false);
+    }
+    return edge ? BOOL | (receiver & TAINT) : receiver;
+}
+
+static Type list_mutation_representation(TypeSolver *s, const TypeOperation *op, Type receiver, bool constrain) {
+    bool append = is(op->method, "append"), extend = is(op->method, "extend");
+    bool insert = is(op->method, "insert"), remove = is(op->method, "remove"), pop = is(op->method, "pop");
+    bool clear = is(op->method, "clear"), reverse = is(op->method, "reverse"), sort = is(op->method, "sort");
+    if (!append && !extend && !insert && !remove && !pop && !clear && !reverse && !sort) return UNKNOWN;
+    if (op->read_only) error(op->site, "cannot change immutable list storage in principal inference");
+    unsigned expected = insert ? 2 : append || extend || remove || (pop && op->count) ? 1 : 0;
+    if (op->count != expected) error(op->site, "%s expects %u arguments", op->method->text, expected);
+    Type item = element(receiver);
+    if (sort && (list_depth(receiver) != 1 || (!integer(item) && !floating(item) && !string(item))))
+        return UNKNOWN;
+    bool indexed = insert || remove || (pop && op->count);
+    if (indexed) {
+        Type index = type_single_atom(s, op->arguments[0]);
+        if (!index) return UNKNOWN;
+        if (!integer(index) || (index & WRAP))
+            error(op->site, "index must be an integer with checked arithmetic in principal inference");
+    }
+    if (constrain) {
+        if (append || insert) {
+            TypeTermId target = type_atom(s, item, op->site);
+            type_require_store(s, op->arguments[insert ? 1 : 0], target, op->site);
+        } else if (extend) {
+            TypeTermId target = type_atom(s, receiver, op->site);
+            type_require_store(s, op->arguments[0], target, op->site);
+        }
+        if (op->has_evaluation && !clear) {
+            type_reason_add(s, op->evaluation, (1u << E_MEMORY) | (indexed || pop ? 1u << P_INDEX : 0));
+            type_effect_add(s, op->evaluation, 1u << EFFECT_ALLOC, false);
+        }
+    }
+    return remove || pop ? item : VOID;
+}
+
 static Type method_representation(TypeSolver *s, const TypeOperation *op, bool constrain) {
     Type receiver = type_single_atom(s, op->left);
     if (receiver && is(op->method, "len") && !op->count) {
@@ -443,19 +571,70 @@ static Type method_representation(TypeSolver *s, const TypeOperation *op, bool c
         Record *r = record(receiver);
         if (r && r->tuple) return I32;
     }
-    if (!op->requirement && table_type(receiver) && table_item(receiver) &&
-        is(op->method, "get") && op->count == 1) {
+    if (!op->requirement && string(receiver)) {
+        Type text = text_method_representation(s, op, receiver, constrain);
+        if (text) return text;
+    }
+    bool index = is(op->method, "index");
+    if (!op->requirement && (index || is(op->method, "count")) &&
+        (string(receiver) || (type_plain_list(receiver) && list_depth(receiver) == 1))) {
+        if (op->count != 1) error(op->site, "expected one positional argument");
         if (constrain) {
-            unsigned key = type_atom(s, table_key(receiver), op->site);
-            type_require_store(s, op->arguments[0], key, op->site);
+            Type needle = byte_string(receiver) ? STR | (receiver & TAINT) :
+                          wide_string(receiver) ? receiver : element(receiver);
+            TypeTermId expected = type_atom(s, needle, op->site);
+            type_require_subtype(s, op->arguments[0], expected, op->site);
+            if (index && op->has_evaluation) type_reason_add(s, op->evaluation, ABSENT_MASK);
         }
-        Type key = type_single_atom(s, op->arguments[0]);
-        return table_item(receiver) | table_taint(receiver) | (key & TAINT);
+        return I32 | (receiver & TAINT);
+    }
+    if (!op->requirement && table_type(receiver) && table_item(receiver)) {
+        if (is(op->method, "get")) {
+            if (op->count != 1) error(op->site, "expected one positional argument");
+            if (constrain) {
+                TypeTermId key = type_atom(s, table_key(receiver), op->site);
+                type_require_store(s, op->arguments[0], key, op->site);
+                if (op->has_evaluation) type_reason_add(s, op->evaluation, ABSENT_MASK);
+            }
+            Type key = type_single_atom(s, op->arguments[0]);
+            return table_item(receiver) | table_taint(receiver) | (key & TAINT);
+        }
+        if (is(op->method, "keys") || is(op->method, "values")) {
+            if (op->count) error(op->site, "expected no arguments");
+            Type item = is(op->method, "values") ? table_item(receiver) : table_key(receiver);
+            if (constrain && op->has_evaluation) {
+                type_reason_add(s, op->evaluation, 1u << E_MEMORY);
+                type_effect_add(s, op->evaluation, 1u << EFFECT_ALLOC, false);
+            }
+            return list_type(op->site, item) | table_taint(receiver);
+        }
+    }
+    if (!op->requirement && type_plain_list(receiver)) {
+        Type changed = list_mutation_representation(s, op, receiver, constrain);
+        if (changed) return changed;
     }
     if (!op->requirement && type_plain_list(receiver) && !op->count &&
         (is(op->method, "sum") || is(op->method, "min") || is(op->method, "max"))) {
         Type item = element(receiver);
-        if (integer(item) || floating(item) || (!is(op->method, "sum") && string(item))) return item;
+        bool sum = is(op->method, "sum");
+        if (integer(item) || floating(item) || (!sum && string(item))) {
+            if (constrain && op->has_evaluation) {
+                unsigned reason = !sum ? ABSENT_MASK : integer(item) && !(item & WRAP) ? 1u << P_OVERFLOW : 0;
+                type_reason_add(s, op->evaluation, reason);
+            }
+            return item;
+        }
+    }
+    if (!op->requirement && type_plain_list(receiver) && list_depth(receiver) == 1 &&
+        !op->count && is(op->method, "sorted")) {
+        Type item = element(receiver);
+        if (integer(item) || floating(item) || string(item)) {
+            if (constrain && op->has_evaluation) {
+                type_reason_add(s, op->evaluation, 1u << E_MEMORY);
+                type_effect_add(s, op->evaluation, 1u << EFFECT_ALLOC, false);
+            }
+            return receiver;
+        }
     }
     unsigned offset;
     Function *f = method_signature(op, receiver, &offset);
@@ -473,6 +652,16 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
     Type left = type_single_atom(s, op->left);
     Type right = op->binary ? type_single_atom(s, op->right) : UNKNOWN;
     if (!left || (op->binary && !right)) return UNKNOWN;
+    if (op->predicate_join) {
+        if (unqualified(left) != BOOL || unqualified(right) != BOOL)
+            error(op->site, "a composed predicate requires boolean operands");
+        return BOOL | ((left | right) & TAINT);
+    }
+    if (op->generator_sum) {
+        Type item = refined_value((Ref){.type = left}).type;
+        if (!integer(item) && !floating(item)) error(op->site, "sum over a generator requires numeric values");
+        return item;
+    }
     if (op->address) {
         if (integer(left) || floating(left) || unqualified(left) == BOOL)
             return POINTER_TYPE | left | (op->read_only ? CONST_POINTER : 0);
@@ -484,6 +673,7 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
         return type_concrete_join(left, right, op->site);
     }
     if (op->formatting) {
+        left = refined_value((Ref){.type = left}).type;
         if (string(left)) return left;
         if (integer(left) || floating(left) || unqualified(left) == BOOL) return ASCII | (left & TAINT);
         if (type_plain_list(left)) return STR | (left & TAINT);
@@ -491,11 +681,15 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
     }
     if (op->cast_target) {
         Type target = op->cast_target | (left & TAINT);
-        if (((integer(left) || floating(left)) && (integer(target) || floating(target))) ||
-            type_concrete_subtype(left, target))
+        Type a = refined_value((Ref){.type = left}).type;
+        Type b = refined_value((Ref){.type = target}).type;
+        if (((integer(a) || floating(a)) && (integer(b) || floating(b))) ||
+            principal_subtype(left, target))
             return target;
         return UNKNOWN;
     }
+    left = refined_value((Ref){.type = left}).type;
+    right = refined_value((Ref){.type = right}).type;
     bool left_scalar = integer(left) || floating(left) || unqualified(left) == BOOL;
     bool right_scalar = integer(right) || floating(right) || unqualified(right) == BOOL;
     if (!left_scalar || (op->binary && !right_scalar)) {
@@ -531,9 +725,11 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
 }
 
 static Function *body_operator_candidate(const TypeSolver *s, const TypeOperation *op, Type *arguments) {
-    if (op->method || op->cast_target || op->formatting || op->range || op->address) return NULL;
+    if (op->method || op->index_read || op->index_write || op->cast_target || op->formatting || op->range || op->address || op->predicate_join || op->generator_sum) return NULL;
     Type left = type_single_atom(s, op->left);
     Type right = op->binary ? type_single_atom(s, op->right) : UNKNOWN;
+    left = refined_value((Ref){.type = left}).type;
+    right = refined_value((Ref){.type = right}).type;
     if (!left || (op->binary && !right) || (!record(left) && !record(right))) return NULL;
     Check lookup = {.module = op->module};
     if (op->binary && type_term(s, op->left)->kind == LITERAL_SHAPE) {
@@ -549,6 +745,20 @@ static Function *body_operator_candidate(const TypeSolver *s, const TypeOperatio
 
 static Function *body_operation_candidate(const TypeSolver *s, const TypeOperation *op, Type *args,
                                           unsigned *count) {
+    if (op->index_read || op->index_write) {
+        Type receiver = type_single_atom(s, op->left), indices[MAX_ARGS];
+        Node *literals[MAX_ARGS] = {0};
+        if (!receiver || !record(receiver) || op->count >= MAX_ARGS) return NULL;
+        for (unsigned j = 0; j < op->count; ++j) {
+            const TypeTerm *arg = type_term(s, op->arguments[j]);
+            indices[j] = type_single_atom(s, op->arguments[j]);
+            if (arg->kind == LITERAL_SHAPE) literals[j] = arg->literal;
+            else if (!indices[j]) return NULL;
+        }
+        Function *f = typed_index_candidate(op->module, op->site, receiver, indices, literals, op->count, op->index_write, args);
+        *count = op->count + 1;
+        return f && !f->scheme && !f->result_names && !f->targets && !f->implicit && !f->owner ? f : NULL;
+    }
     if (op->method) {
         unsigned offset;
         Type receiver = type_single_atom(s, op->left);
@@ -561,7 +771,7 @@ static Function *body_operation_candidate(const TypeSolver *s, const TypeOperati
             Type actual = type_single_atom(s, op->arguments[j]);
             Type target = method_parameter(op, method, offset, j);
             if (arg->kind == LITERAL_SHAPE) actual = parse_literal(arg->literal, target, UNKNOWN).type;
-            if (!actual || !type_concrete_subtype(actual, target)) return NULL;
+            if (!actual || !principal_subtype(actual, target)) return NULL;
             args[offset + j] = target;
         }
         *count = offset + op->count;
@@ -598,11 +808,17 @@ static bool solve_operations(TypeSolver *s, bool provisional) {
         if (++s->work > SOLVER_WORK) error(op->site, "type solver work limit reached");
         if (!provisional && (waits_for_operator(s, op->left) ||
             (op->binary && waits_for_operator(s, op->right)))) continue;
+        if (op->index_read || op->index_write) {
+            if (solve_operator_body(s, op)) return true;
+            continue;
+        }
         Type result = op->method ? method_representation(s, op, true) : operator_representation(s, op);
         if (!result) {
             if (solve_operator_body(s, op)) return true;
             continue;
         }
+        if (op->generator_sum && integer(result) && !(result & WRAP))
+            type_reason_add(s, op->evaluation, 1u << P_OVERFLOW);
         TypeTermId bound = type_atom(s, result, op->site);
         type_require_subtype(s, bound, op->result, op->site);
         op->representation = result;
@@ -723,13 +939,39 @@ static void solve_table(TypeSolver *s, const TypeTerm *lower, const TypeTerm *up
 static bool solve_index(TypeSolver *s, const TypeTerm *receiver, TypeTermId id, Token *site) {
     TypeTerm *index = &s->nodes[id].term;
     TypeTermId key = type_arguments_of(index)[0], result = index->result;
-    bool member = index->member;
+    bool member = index->member, writable = index->writable, write_value = index->write_value;
+    EffectRowId effects = index->effects;
+    if (index->scope && !member && (!writable || write_value) && receiver->atom && record(receiver->atom)) {
+        TypeTerm request = *index;
+        TypeTermId base = type_atom(s, receiver->atom, site);
+        TypeTermId value = type_method_operation(s, base, type_arguments_of(&request), request.count,
+                                                 request.scope, NULL, site);
+        s->last_operation->index_read = !request.write_value;
+        s->last_operation->index_write = request.write_value;
+        s->last_operation->has_evaluation = true;
+        s->last_operation->evaluation = request.effects;
+        s->nodes[id].term.indexed = true;
+        type_require_subtype(s, value, result, site);
+        return true;
+    }
+    unsigned keys = index->count - write_value;
+    if (keys != 1) error(site, "built-in indexing requires exactly one index");
+    TypeTermId input = write_value ? type_arguments_of(index)[keys] : 0;
     if (table_term(receiver)) {
         index->indexed = true;
         TableBounds table = table_bounds(s, receiver, site);
         if (!table.dictionary && !member) error(site, "sets have no indexed values; use membership");
         type_require_store(s, key, table.key, site);
+        if (!member && !writable) type_reason_add(s, effects, ABSENT_MASK);
         TypeTermId item = member ? type_boolean() : table.item;
+        if (write_value) type_require_store(s, input, item, site);
+        type_require_subtype(s, item, result, site);
+        return true;
+    }
+    if (!member && (receiver->kind == ATOM_SHAPE || receiver->kind == LITERAL_SHAPE) && string(receiver->atom)) {
+        index->indexed = index->integer_index = true;
+        TypeTermId item = type_atom(s, element(receiver->atom), site);
+        if (write_value) type_require_store(s, input, item, site);
         type_require_subtype(s, item, result, site);
         return true;
     }
@@ -742,11 +984,46 @@ static bool solve_index(TypeSolver *s, const TypeTerm *receiver, TypeTermId id, 
             type_require_store(s, key, item, site);
             type_require_subtype(s, type_boolean(), result, site);
         } else {
+            if (write_value) type_require_store(s, input, item, site);
             type_require_subtype(s, item, result, site);
         }
         return true;
     }
     return false;
+}
+
+static void solve_table_items(TypeSolver *s, TypeTermId source, TypeTermId target, Token *site) {
+    const TypeTerm *receiver = type_term(s, source);
+    if (!table_term(receiver)) error(site, "items() iteration requires a dictionary");
+    TableBounds table = table_bounds(s, receiver, site);
+    if (!table.dictionary) error(site, "items() iteration requires a dictionary");
+    TypeTermId key = table.key;
+    Type type = type_term(s, source)->atom;
+    if (table_type(type) && table_taint(type))
+        key = type_atom(s, table_key(type) | table_taint(type), site);
+    TypeTermId columns[] = {key, table.item};
+    TypeTermId result = type_term(s, target)->result;
+    s->nodes[target].term.indexed = true;
+    TypeTermId pair = type_tuple_shape(s, columns, 2, site);
+    type_require_subtype(s, pair, result, site);
+}
+
+static void solve_slice(TypeSolver *s, TypeTermId source, TypeTermId target, Token *site) {
+    TypeTerm *slice = &s->nodes[target].term;
+    const TypeTerm *receiver = type_term(s, source);
+    Type type = receiver->kind == ATOM_SHAPE || receiver->kind == LITERAL_SHAPE ? receiver->atom : UNKNOWN;
+    if (receiver->kind != LIST_SHAPE && !type_plain_list(type) && !string(type))
+        unsupported(site, "this sliced sequence in principal inference");
+    Node *step = slice->literal->d;
+    if ((wide_string(type) || unqualified(type) == UTF8) && step && literal(step)) {
+        Literal count = parse_literal(step, UNKNOWN, UNKNOWN);
+        if (integer(count.type) && count.bits != 1)
+            error(step->token, "%s slices require a step of one", type_string(type));
+    }
+    TypeTermId result = slice->result;
+    slice->indexed = true;
+    TypeTermId storage = type_freeze_shape(s, source, site);
+    type_require_subtype(s, storage, result, site);
 }
 
 static bool solve_pointer_access(TypeSolver *s, const TypeTerm *from, TypeTermId target, Token *site) {
@@ -774,11 +1051,64 @@ static bool solve_nominal_field(TypeSolver *s, const TypeTerm *from, const TypeT
     const Field *field = &r->fields[index];
     if (field->name && field->scope != request->scope && private_name(field->name))
         error(site, "cannot access a private field in principal inference");
-    if (field->shape || field->merged) return false;
+    if (field->merged || (field->shape && !type_plain_list(field->type))) return false;
     unsigned upper = request->result;
     unsigned lower = type_atom(s, field->type, site);
+    if (field->shape) lower = type_fixed_list(s, lower, type_size(s, field->shape, site), site);
     type_require_subtype(s, lower, upper, site);
     return true;
+}
+
+static void solve_application(TypeSolver *s, const TypeTerm *lower, const TypeTerm *upper, Token *site) {
+    const TypeTerm *application = upper->kind == APPLICATION_SHAPE ? upper : lower;
+    const TypeTerm *other = application == upper ? lower : upper;
+    const TypeTermId *args = type_arguments_of(application);
+    if (other->kind == APPLICATION_SHAPE) {
+        if (other->atom != application->atom || other->count != application->count)
+            error(site, "incompatible generic record applications in principal inference");
+        const TypeTermId *actual = type_arguments_of(other);
+        for (unsigned j = 0; j < application->count; ++j) {
+            type_require_subtype(s, actual[j], args[j], site);
+            type_require_subtype(s, args[j], actual[j], site);
+        }
+        return;
+    }
+    const Record *r = record(other->atom);
+    const RecordApplication *actual = r && r->type == other->atom ? r->application : NULL;
+    if ((other->kind != ATOM_SHAPE && other->kind != RECORD_SHAPE) || !actual || actual->open ||
+        actual->model->type != application->atom || actual->count != application->count)
+        error(site, "incompatible generic record applications in principal inference");
+    for (unsigned j = 0; j < application->count; ++j) {
+        Type arg = actual->arguments[j];
+        TypeTermId term = arg & SIZE_ARGUMENT ? type_size(s, arg & ~SIZE_ARGUMENT, site) : type_atom(s, arg, site);
+        type_require_subtype(s, term, args[j], site);
+        type_require_subtype(s, args[j], term, site);
+    }
+}
+
+static void solve_rest_spread(TypeSolver *s, TypeTermId source, const TypeTerm *target, Token *site) {
+    const TypeTerm *from = type_term(s, source);
+    TypeTermId item = target->result, list = type_arguments_of(target)[0];
+    bool exact = target->writable;
+    Record *tuple = tuple_atom(from);
+    if (tuple || from->kind == TUPLE_SHAPE) {
+        unsigned count = tuple ? (unsigned)tuple->count : from->count;
+        TypeTermId fields[MAX_ARGS];
+        if (count > MAX_ARGS) error(site, "too many spread arguments");
+        if (!tuple) for (unsigned j = 0; j < count; ++j) fields[j] = type_arguments_of(from)[j];
+        for (unsigned j = 0; j < count; ++j) {
+            if (tuple && tuple->fields[j].name) error(site, "a named spread needs named parameters");
+            TypeTermId value = tuple ? type_atom(s, tuple->fields[j].type, site) : fields[j];
+            if (exact) type_require_same(s, value, item, site);
+            else type_require_subtype(s, value, item, site);
+        }
+        return;
+    }
+    if (from->kind == LIST_SHAPE || (from->kind == ATOM_SHAPE && type_plain_list(from->atom))) {
+        type_require_subtype(s, source, list, site);
+        return;
+    }
+    error(site, "a rest spread requires a tuple, list or slice");
 }
 
 static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
@@ -795,6 +1125,15 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
         }
         if (a->term.kind == VARIABLE_SHAPE || b->term.kind == VARIABLE_SHAPE ||
             b->term.kind == TYPE_LIST_SHAPE || (a->term.kind == ATOM_SHAPE && a->term.atom == NEVER)) continue;
+        if (a->term.kind == SIZE_SHAPE || b->term.kind == SIZE_SHAPE) {
+            if (a->term.kind != SIZE_SHAPE || b->term.kind != SIZE_SHAPE || a->term.atom != b->term.atom)
+                error(bound.site, "incompatible generic sizes in principal inference");
+            continue;
+        }
+        if (b->term.kind == REST_SPREAD_SHAPE) {
+            solve_rest_spread(s, bound.lower, &b->term, bound.site);
+            continue;
+        }
         if (b->term.kind == ITERABLE_SHAPE) {
             TypeTermId item = b->term.result;
             if (a->term.kind == LIST_SHAPE || a->term.kind == GENERATOR_SHAPE) {
@@ -842,6 +1181,10 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
                    a->term.atom && a->term.atom == b->term.atom) {
             // A rigid generic binding can require an already known nominal layout.
             continue;
+        } else if (a->term.kind == APPLICATION_SHAPE && b->term.kind == FIELD_SHAPE) {
+            type_require_subtype(s, a->term.result, bound.upper, bound.site);
+        } else if (a->term.kind == APPLICATION_SHAPE || b->term.kind == APPLICATION_SHAPE) {
+            solve_application(s, &a->term, &b->term, bound.site);
         } else if (b->term.kind == DEREF_SHAPE) {
             if (!solve_pointer_access(s, &a->term, bound.upper, bound.site))
                 unsupported(bound.site, "this borrowed pointer in principal inference");
@@ -849,10 +1192,20 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
             continue;
         } else if (table_term(&a->term) && table_term(&b->term)) {
             solve_table(s, &a->term, &b->term, bound.site);
+        } else if (b->term.kind == TABLE_ITEMS_SHAPE) {
+            solve_table_items(s, bound.lower, bound.upper, bound.site);
+        } else if (b->term.kind == SLICE_SHAPE) {
+            solve_slice(s, bound.lower, bound.upper, bound.site);
         } else if (b->term.kind == INDEX_SHAPE) {
             if (!solve_index(s, &a->term, bound.upper, bound.site))
                 unsupported(bound.site, "this indexed storage in principal inference");
         } else if (a->term.kind == LIST_SHAPE && b->term.kind == LIST_SHAPE) {
+            if (b->term.count) {
+                if (!a->term.count) error(bound.site, "generic size requires a fixed array in principal inference");
+                TypeTermId actual = type_arguments_of(&a->term)[0], expected = type_arguments_of(&b->term)[0];
+                type_require_subtype(s, actual, expected, bound.site);
+                type_require_subtype(s, expected, actual, bound.site);
+            }
             type_require_subtype(s, a->term.result, b->term.result, bound.site);
             if (!a->term.fresh) type_require_subtype(s, b->term.result, a->term.result, bound.site);
         } else if (a->term.kind == LIST_SHAPE && b->term.kind == ATOM_SHAPE && type_plain_list(b->term.atom)) {
@@ -862,6 +1215,7 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
             type_require_subtype(s, item, target, bound.site);
             if (!fresh) type_require_subtype(s, target, item, bound.site);
         } else if (a->term.kind == ATOM_SHAPE && type_plain_list(a->term.atom) && b->term.kind == LIST_SHAPE) {
+            if (b->term.count) error(bound.site, "generic size requires a fixed array in principal inference");
             TypeTermId item = b->term.result;
             TypeTermId source = type_atom(s, element(a->term.atom), bound.site);
             type_require_subtype(s, source, item, bound.site);
@@ -881,10 +1235,11 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
         } else {
             unsigned lower_kind = a->term.kind;
             Type source = a->term.atom;
-            if (lower_kind == LITERAL_SHAPE && b->term.kind == ATOM_SHAPE)
+            if (lower_kind == LITERAL_SHAPE && b->term.kind == ATOM_SHAPE &&
+                !(record(b->term.atom) && record(b->term.atom)->refinement))
                 source = parse_literal(a->term.literal, b->term.atom, UNKNOWN).type;
             if ((lower_kind != ATOM_SHAPE && lower_kind != LITERAL_SHAPE) || b->term.kind != ATOM_SHAPE ||
-                !type_concrete_subtype(source, b->term.atom))
+                !principal_subtype(source, b->term.atom))
                 error(bound.site, "incompatible types in algebraic inference");
         }
     }
@@ -893,9 +1248,36 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
 
 void type_solve(TypeSolver *s) {
     unsigned next = 1;
+    bool defaulted;
     do {
-        next = solve_type_edges(s, next);
-    } while (solve_operations(s, false) || solve_operations(s, true));
+        do {
+            next = solve_type_edges(s, next);
+        } while (solve_operations(s, false) || solve_operations(s, true));
+        defaulted = false;
+        for (TypeDefault *entry = s->defaults; entry; entry = entry->next) {
+            TypeSlot *slot = &s->nodes[entry->term];
+            // Invariant/contextual constraints have an incoming edge.
+            // A literal must not default those type arguments. An
+            // unconstrained producer may have outgoing variable consumers
+            // (e.g. a field projection), which inherit its default.
+            if (entry->resolved || slot->term.kind != VARIABLE_SHAPE || slot->incoming) continue;
+            bool context = false;
+            for (unsigned edge = slot->outgoing; edge; edge = s->edges[edge].next_out)
+                context |= s->nodes[s->edges[edge].upper].term.kind != VARIABLE_SHAPE;
+            if (context) continue;
+            entry->resolved = true;
+            if (!slot->outgoing) {
+                slot->term.kind = ATOM_SHAPE;
+                slot->term.atom = entry->atom;
+            } else {
+                Token *site = slot->term.field;
+                TypeTermId atom = type_atom(s, entry->atom, site);
+                type_require_subtype(s, atom, entry->term, site);
+                type_require_subtype(s, entry->term, atom, site);
+            }
+            defaulted = true;
+        }
+    } while (defaulted);
     // A known input can seed a monomorphic cycle, but further bounds must not
     // change the representation assumed when its operators were discharged.
     for (const TypeOperation *op = s->operations; op; op = op->next) {
@@ -1016,6 +1398,15 @@ TypeTermId type_pattern_binding(TypeSolver *s, Token *name, TypeTermId result) {
     return id;
 }
 
+TypeTermId type_rest_spread(TypeSolver *s, TypeTermId list, TypeTermId item, bool exact, Token *site) {
+    TypeTermId id = shape(s, REST_SPREAD_SHAPE, site);
+    TypeTerm *term = &s->nodes[id].term;
+    term->result = item;
+    term->writable = exact;
+    shape_arguments(term, &list, 1);
+    return id;
+}
+
 TypeTermId type_tuple_shape(TypeSolver *s, const TypeTermId *fields, unsigned count, Token *site) {
     if (count > MAX_ARGS) error(site, "too many tuple fields");
     TypeTermId id = shape(s, TUPLE_SHAPE, site);
@@ -1037,6 +1428,33 @@ TypeTermId type_list_shape(TypeSolver *s, TypeTermId element, Token *site) {
     t->result = element;
     t->field = site;
     t->fresh = true;
+    return id;
+}
+
+TypeTermId type_size(TypeSolver *s, uint32_t length, Token *site) {
+    if (!length || length > MAX_LENGTH) error(site, "a fixed size requires a positive constant integer");
+    TypeTermId id = shape(s, SIZE_SHAPE, site);
+    s->nodes[id].term.atom = SIZE_ARGUMENT | length;
+    return id;
+}
+
+TypeTermId type_fixed_list(TypeSolver *s, TypeTermId list, TypeTermId dimension, Token *site) {
+    const TypeTerm *term = type_term(s, list);
+    TypeTermId item;
+    bool fresh = term->kind == LIST_SHAPE && term->fresh;
+    if (term->kind == LIST_SHAPE) {
+        item = term->result;
+        if (term->count) {
+            TypeTermId old = type_arguments_of(term)[0];
+            type_require_subtype(s, old, dimension, site);
+            type_require_subtype(s, dimension, old, site);
+        }
+    } else if (term->kind == ATOM_SHAPE && type_plain_list(term->atom))
+        item = type_atom(s, element(term->atom), site);
+    else unsupported(site, "this fixed array layout in principal inference");
+    TypeTermId id = type_list_shape(s, item, site);
+    s->nodes[id].term.fresh = fresh;
+    shape_arguments(&s->nodes[id].term, &dimension, 1);
     return id;
 }
 
@@ -1080,34 +1498,137 @@ TypeTermId type_deref_shape(TypeSolver *s, TypeTermId result, bool write, Token 
     return id;
 }
 
-TypeTermId type_index_shape(TypeSolver *s, TypeTermId index, TypeTermId result, bool write, bool membership,
-                            Token *site) {
+TypeTermId type_index_shape_many(TypeSolver *s, const TypeTermId *indices, unsigned count,
+                                 TypeTermId result, bool write, bool membership, EffectRowId effects,
+                                 Module *module, Token *site) {
+    if (!count || count >= MAX_ARGS) error(site, "too many indices");
     TypeTermId id = shape(s, INDEX_SHAPE, site);
     TypeTerm *t = &s->nodes[id].term;
     t->result = result;
     t->field = site;
     t->writable = write;
     t->member = membership;
-    shape_arguments(t, &index, 1);
+    t->effects = effects;
+    t->scope = module;
+    shape_arguments(t, indices, count);
     return id;
+}
+
+TypeTermId type_index_write_shape(TypeSolver *s, const TypeTermId *indices, unsigned count,
+                                  TypeTermId value, TypeTermId result, EffectRowId effects,
+                                  Module *module, Token *site) {
+    if (!count || count >= MAX_ARGS - 1) error(site, "too many indices");
+    TypeTermId arguments[MAX_ARGS];
+    memcpy(arguments, indices, count * sizeof(*arguments));
+    arguments[count] = value;
+    TypeTermId id = type_index_shape_many(s, arguments, count + 1, result, true, false, effects, module, site);
+    s->nodes[id].term.write_value = true;
+    return id;
+}
+
+TypeTermId type_index_shape(TypeSolver *s, TypeTermId index, TypeTermId result, bool write, bool membership,
+                            EffectRowId effects, Token *site) {
+    return type_index_shape_many(s, &index, 1, result, write, membership, effects, NULL, site);
+}
+
+TypeTermId type_table_items(TypeSolver *s, TypeTermId result, Token *site) {
+    TypeTermId id = shape(s, TABLE_ITEMS_SHAPE, site);
+    s->nodes[id].term.result = result;
+    s->nodes[id].term.field = site;
+    return id;
+}
+
+TypeTermId type_slice_shape(TypeSolver *s, Node *slice, const TypeTermId *bounds, TypeTermId result) {
+    TypeTermId id = shape(s, SLICE_SHAPE, slice->token);
+    TypeTerm *t = &s->nodes[id].term;
+    t->result = result;
+    t->field = slice->token;
+    t->literal = slice;
+    shape_arguments(t, bounds, 3);
+    return id;
+}
+
+static void check_slice_bounds(TypeSolver *s, const TypeTerm *access, bool concrete) {
+    Node *slice = access->literal;
+    Node *parts[] = {slice->b, slice->c, slice->d};
+    for (unsigned j = 0; j < 3; ++j) {
+        if (!parts[j]) continue;
+        Type bound = type_single_atom(s, type_arguments_of(access)[j]);
+        Token *site = parts[j]->token;
+        if (concrete && !bound) unsupported(site, "an unresolved slice bound in principal inference");
+        if (bound && bound != NEVER && (!integer(bound) || (bound & WRAP)))
+            error(site, "slice bound must be an integer with checked arithmetic in principal inference");
+    }
+    if (concrete && !access->indexed)
+        unsupported(access->field, "an unresolved sliced sequence in principal inference");
+}
+
+/* A fixed array initializer can have several contextual literal lower
+   bounds but one concrete storage bound (for example uint8). Their
+   default literal types are not the array representation. The worklist
+   has already checked each lower bound against this upper bound. */
+static Type fixed_item_representation(const TypeSolver *s, TypeTermId id) {
+    Type exact = type_single_atom(s, id);
+    if (exact || s->nodes[id].term.kind != VARIABLE_SHAPE) return exact;
+    Type storage = UNKNOWN;
+    for (unsigned edge = s->nodes[id].outgoing; edge; edge = s->edges[edge].next_out) {
+        const TypeTerm *upper = type_term(s, s->edges[edge].upper);
+        if (upper->kind != ATOM_SHAPE) continue;
+        Type candidate = upper->atom;
+        if (!integer(candidate) && !floating(candidate) && unqualified(candidate) != BOOL) return UNKNOWN;
+        if (storage && storage != candidate) return UNKNOWN;
+        storage = candidate;
+    }
+    return storage;
 }
 
 void type_check_indexes(TypeSolver *s, bool concrete) {
     for (TypeTermId id = 0; id < s->node_count; ++id) {
         const TypeTerm *access = &s->nodes[id].term;
+        if (access->kind == LIST_SHAPE && access->count) {
+            Type dimension = type_single_atom(s, type_arguments_of(access)[0]);
+            Type item = fixed_item_representation(s, access->result);
+            if (dimension && !(dimension & SIZE_ARGUMENT)) error(access->field, "expected a generic size");
+            if (item && !integer(item) && !floating(item) && unqualified(item) != BOOL)
+                error(access->field, "fixed array requires a scalar element");
+            if (concrete && (!dimension || !item))
+                unsupported(access->field, "an unresolved fixed array layout in principal inference");
+            continue;
+        }
         if (access->kind == DEREF_SHAPE) {
             if (concrete && !access->indexed)
                 unsupported(access->field, "an unresolved borrowed pointer in principal inference");
             continue;
         }
+        if (access->kind == TABLE_ITEMS_SHAPE) {
+            if (concrete && !access->indexed)
+                unsupported(access->field, "an unresolved dictionary in principal inference");
+            continue;
+        }
+        if (access->kind == SLICE_SHAPE) {
+            check_slice_bounds(s, access, concrete);
+            continue;
+        }
         if (access->kind != INDEX_SHAPE) continue;
-        Type index = type_single_atom(s, type_arguments_of(access)[0]);
-        if (concrete && (!index || !access->indexed)) unsupported(access->field, "an unresolved index type in principal inference");
-        if (access->integer_index && index && (!integer(index) || (index & WRAP)))
-            error(access->field, "index must be an integer with checked arithmetic in principal inference");
+        for (unsigned j = 0; j < access->count - access->write_value; ++j) {
+            Type index = type_single_atom(s, type_arguments_of(access)[j]);
+            if (concrete && (!index || !access->indexed)) unsupported(access->field, "an unresolved index type in principal inference");
+            if (access->integer_index && index && (!integer(index) || (index & WRAP)))
+                error(access->field, "index must be an integer with checked arithmetic in principal inference");
+        }
         if (concrete && !type_single_atom(s, access->result))
             unsupported(access->field, "an unresolved indexed storage type in principal inference");
     }
+}
+
+TypeTermId type_application(TypeSolver *s, Type model, const TypeTermId *args, unsigned count,
+                            TypeTermId fields, Token *site) {
+    TypeTermId id = shape(s, APPLICATION_SHAPE, site);
+    TypeTerm *term = &s->nodes[id].term;
+    term->atom = model;
+    term->result = fields;
+    shape_arguments(term, args, count);
+    return id;
 }
 
 TypeTermId type_record(TypeSolver *s, const TypeTermId *fields, unsigned count, Type nominal, Token *site) {
@@ -1132,7 +1653,8 @@ Type type_atom_singleton(TypeAtomSet atoms) {
 static Type concrete_lower_bound(const TypeSolver *s, TypeTermId id, unsigned depth) {
     if (depth == 64) return UNKNOWN;
     const TypeSlot *slot = &s->nodes[id];
-    if (slot->term.kind == ATOM_SHAPE || slot->term.kind == LITERAL_SHAPE || slot->term.kind == RECORD_SHAPE)
+    if (slot->term.kind == ATOM_SHAPE || slot->term.kind == LITERAL_SHAPE ||
+        slot->term.kind == RECORD_SHAPE || slot->term.kind == SIZE_SHAPE)
         return slot->term.atom;
     if (slot->term.kind == LIST_SHAPE) {
         Type item = concrete_lower_bound(s, slot->term.result, depth + 1);
@@ -1166,13 +1688,47 @@ Type type_single_atom(const TypeSolver *s, TypeTermId id) {
     return concrete_lower_bound(s, id, 0);
 }
 
+static Type same_witness(TypeSolver *s, TypeTermId id, Token *site) {
+    const TypeSlot *slot = &s->nodes[id];
+    if (slot->term.kind != VARIABLE_SHAPE) return type_single_atom(s, id);
+    Type witness = UNKNOWN;
+    bool unresolved = false;
+    for (unsigned edge = slot->incoming; edge; edge = s->edges[edge].next_in) {
+        if (++s->work > SOLVER_WORK) error(site, "type solver work limit reached");
+        TypeTermId lower = s->edges[edge].lower;
+        if (s->nodes[lower].term.kind == VARIABLE_SHAPE) continue;
+        Type actual = type_single_atom(s, lower);
+        if (actual == NEVER) continue;
+        if (!actual) unresolved = true;
+        else if (witness && witness != actual)
+            error(site, "incompatible types in exact generic inference");
+        else witness = actual;
+    }
+    return unresolved ? UNKNOWN : witness;
+}
+
+const TypeEquality *type_equalities(const TypeSolver *s) {
+    return s->same;
+}
+
+void type_check_same(TypeSolver *s, bool concrete) {
+    for (const TypeEquality *bound = s->same; bound; bound = bound->next) {
+        Type left = same_witness(s, bound->edge.lower, bound->site);
+        Type right = same_witness(s, bound->edge.upper, bound->site);
+        if (left && right && left != right)
+            error(bound->site, "incompatible types in exact generic inference");
+        if (concrete && (!left || !right))
+            unsupported(bound->site, "an unresolved exact generic argument in principal inference");
+    }
+}
+
 bool type_result_seeded(const TypeSolver *s, TypeTermId result, const TypeTermId *inputs, unsigned count) {
     const TypeSlot *slot = &s->nodes[result];
     if (slot->term.kind != VARIABLE_SHAPE)
         return slot->term.kind != ATOM_SHAPE || slot->term.atom != NEVER;
     for (unsigned j = 0; j < count; ++j) {
         if (inputs[j] == result ||
-            (s->nodes[inputs[j]].seen[result / 64] & (UINT64_C(1) << (result % 64)))) return true;
+            type_relation_seen(s->nodes[inputs[j]].seen, result)) return true;
     }
     for (unsigned edge = slot->incoming; edge; edge = s->edges[edge].next_in)
         if (s->nodes[s->edges[edge].lower].term.kind != VARIABLE_SHAPE &&

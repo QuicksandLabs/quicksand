@@ -285,6 +285,8 @@ Ref refine_value(Check *s, Token *site, Ref v, Type target, bool cast);
 Ref invoke_values(Check *s, Node *n, Function *f, Ref receiver, const Ref *values);
 Function *typed_operator_candidate(Module *module, Token *site, Operator op, Type left, Type right,
                                    Type *arguments);
+Function *typed_index_candidate(Module *module, Token *site, Type receiver, const Type *indices,
+                                Node *const *literals, unsigned count, bool write, Type *arguments);
 Type declared_operator_result(Module *module, Token *site, Operator op, Type left, Type right);
 Ref user_operation(Check *s, Token *t, unsigned code, Ref a, Ref b);
 Type operation_hint(Check *s, unsigned code, Type peer, bool left);
@@ -365,6 +367,11 @@ void connect_tasks(Program *program);
 AtomicCell *global_atomic(Module *module, Token *name);
 void declare_atomic(Check *s, Node *n);
 Ref atomic_argument(Check *s, Node *arg, Type type);
+AtomicAction atomic_action(Token *name, Type type);
+unsigned atomic_arity(AtomicAction action);
+Type atomic_result(AtomicAction action, Type type);
+bool atomic_can_overflow(AtomicAction action, Type type);
+AtomicOrder atomic_order(Node *arg, AtomicAction action);
 Ref atomic_method(Check *s, Node *n, Variable *v, AtomicCell *cell);
 Ref task_expression(Check *s, Node *n);
 Ref begin_task(Check *s, Token *site, Instance *worker, int args, Ref *values);

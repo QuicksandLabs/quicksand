@@ -162,6 +162,11 @@ int rt_format_parts_plain(State *s, Value *dst, Value *parts, Value *unused,
     return allocated_parts(s, dst, parts, info, types, NULL);
 }
 
+static bool write_whole_text(const unsigned char *header) {
+    size_t length = whole_text_length(header);
+    return !length || rt_output_zf(1, header + TEXT_PREFIX, length) > 0;
+}
+
 #ifdef QS_THREADS
 void start_output(State *s) {
     if (!s->writing) {
@@ -188,6 +193,13 @@ int rt_thread_print_end(State *s, Value *dst, Value *v) {
     finish_output(s);
     return ok ? OK : failure(s, E_WRITE);
 }
+
+int rt_thread_print_whole_end(State *s, const unsigned char *header) {
+    start_output(s);
+    bool ok = write_whole_text(header);
+    finish_output(s);
+    return ok ? OK : failure(s, E_WRITE);
+}
 #else
 static void start_output(State *s) {
     (void)s;
@@ -198,30 +210,30 @@ static int print_result(State *s, bool ok) {
 }
 #endif
 
+int rt_print_whole(State *s, const unsigned char *header) {
+    start_output(s);
+    return print_result(s, write_whole_text(header));
+}
+
 int rt_print_text(State *s, Value *dst, Value *v) {
     (void)dst;
     start_output(s);
     return print_result(s, write_all(1, *v));
 }
 
-int rt_print_flag(State *s, Value *dst, Value *v) {
-    (void)dst;
+int rt_print_flag(State *s, uint64_t bits) {
     start_output(s);
-    return print_result(s, rt_print_bool(v->bits) > 0);
+    return print_result(s, rt_print_bool(bits) > 0);
 }
 
-int rt_print_word(State *s, Value *dst, Value *v, Value *unused, Type type) {
-    (void)dst;
-    (void)unused;
+int rt_print_word(State *s, uint64_t bits, unsigned is_signed) {
     start_output(s);
-    return print_result(s, rt_print_integer(v->bits, !unsigned_type(type)) > 0);
+    return print_result(s, rt_print_integer(bits, is_signed) > 0);
 }
 
-int rt_print_float(State *s, Value *dst, Value *v, Value *unused, Type type) {
-    (void)dst;
-    (void)unused;
+int rt_print_float(State *s, uint64_t bits, unsigned single) {
     start_output(s);
-    return print_result(s, rt_print_real(v->bits, unqualified(type) == F32) > 0);
+    return print_result(s, rt_print_real(bits, single) > 0);
 }
 
 static int print_list(State *s, Value v, Type type, RealText real) {
@@ -242,6 +254,70 @@ int rt_print_reals(State *s, Value *dst, Value *v, Value *unused, Type type) {
     (void)unused;
     return print_list(s, *v, type, format_real);
 }
+
+static bool add_print_bytes(Writer *w, const char *p, size_t length) {
+    if (!span_fits(w->capacity, w->length, length) && !flush(w)) return false;
+    if (length > w->capacity) return rt_output_zf(1, (const unsigned char *)p, length) > 0;
+    move_bytes(w->out + w->length, p, length);
+    w->length += length;
+    return true;
+}
+
+static inline __attribute__((always_inline)) int print_packed(State *s, const unsigned char *cursor, size_t count, int32_t stride, Type item, RealText real) {
+    unsigned char buffer[PRINT_BYTES];
+    Writer output = {.out = buffer, .capacity = sizeof(buffer), .print = true};
+    start_output(s);
+    bool ok = add_print_bytes(&output, "[", 1);
+    for (size_t i = 0; ok && i < count; ++i) {
+        uint64_t bits = scalar_cell_bits(cursor + (int64_t)i * stride, item);
+        if (i && !add_print_bytes(&output, ", ", 2)) { ok = false; break; }
+        if (item == BOOL) ok = add_print_bytes(&output, bits ? "true" : "false", bits ? 4 : 5);
+        else {
+            char text[48];
+            size_t length;
+            if (real) length = real(text, real_bits(bits), item == F32);
+            else {
+                bool sign = negative(item, bits);
+                length = decimal(text, sign ? -bits : bits, sign);
+            }
+            ok = add_print_bytes(&output, text, length);
+        }
+    }
+    return print_result(s, ok && add_print_bytes(&output, "]", 1) && flush(&output));
+}
+
+#define PACKED_PRINTER(name, type, real) \
+    int rt_print_packed_##name(State *s, const unsigned char *cursor, size_t count) { \
+        return print_packed(s, cursor, count, (int32_t)element_bytes(type), type, real); \
+    }
+PACKED_PRINTER(bool, BOOL, NULL)
+PACKED_PRINTER(i8, I8, NULL)
+PACKED_PRINTER(u8, U8, NULL)
+PACKED_PRINTER(i16, I16, NULL)
+PACKED_PRINTER(u16, U16, NULL)
+PACKED_PRINTER(i32, I32, NULL)
+PACKED_PRINTER(u32, U32, NULL)
+PACKED_PRINTER(i64, I64, NULL)
+PACKED_PRINTER(u64, U64, NULL)
+PACKED_PRINTER(f32, F32, format_real)
+PACKED_PRINTER(f64, F64, format_real)
+#undef PACKED_PRINTER
+#define STRIDED_PRINTER(name, type, real) \
+    int rt_print_strided_##name(State *s, const unsigned char *cursor, size_t count, int32_t stride) { \
+        return print_packed(s, cursor, count, stride, type, real); \
+    }
+STRIDED_PRINTER(bool, BOOL, NULL)
+STRIDED_PRINTER(i8, I8, NULL)
+STRIDED_PRINTER(u8, U8, NULL)
+STRIDED_PRINTER(i16, I16, NULL)
+STRIDED_PRINTER(u16, U16, NULL)
+STRIDED_PRINTER(i32, I32, NULL)
+STRIDED_PRINTER(u32, U32, NULL)
+STRIDED_PRINTER(i64, I64, NULL)
+STRIDED_PRINTER(u64, U64, NULL)
+STRIDED_PRINTER(f32, F32, format_real)
+STRIDED_PRINTER(f64, F64, format_real)
+#undef STRIDED_PRINTER
 
 static bool render_cell(Writer *w, Value cell, Type type) {
     if (!wide_string(list_leaf(type))) return render(w, cell, type);

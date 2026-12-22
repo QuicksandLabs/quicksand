@@ -206,7 +206,7 @@ hot int panic(RecursionLimitExceeded | IntegerOverflow) down(int n) recursion(3)
     return down(n - 1)
 }
 ordinary() {return 2}
-other() stack(432) {return ordinary()}
+other() stack(LIMIT) {return ordinary()}
 empty() {return [1, 2]}
 bounded() heap(0) {return empty()}
 print(down(2))
@@ -216,7 +216,12 @@ match other() { panic(e) => print(e) }
 match bounded() { err(e) => print(e) }
 print(ordinary(), empty())
 """
-        self.output(source, "0\nRecursionLimitExceeded\nStackOverflow\nStackOverflow\nOutOfMemory\n2 [1, 2]\n")
+        self.source(source.replace("LIMIT", "4096"))
+        report = self.command("stack").stdout.decode()
+        sizes = {name: int(n) for name, n in re.findall(r"(?m)^(\w+): frame (\d+) bytes", report)}
+        limit = sizes["other"] + sizes["ordinary"] - 1
+        self.output(source.replace("LIMIT", str(limit)),
+                    "0\nRecursionLimitExceeded\nStackOverflow\nStackOverflow\nOutOfMemory\n2 [1, 2]\n")
         listing = self.command("build", "--asm").stdout
         labels = addresses(listing)
         self.assertIn("rt_reserve_default", labels)

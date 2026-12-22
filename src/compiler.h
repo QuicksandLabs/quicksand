@@ -449,6 +449,38 @@ static inline bool valid_list_path(const Instruction *op, int slots) {
     return (op->op != POP && op->op != REMOVE) || op->a;
 }
 
+static inline int packed_mutation_list(Instruction *op) {
+    Type type = instruction_type(op->imm);
+    if (!(type & LIST) || element_bytes(element(type)) == SLOT_SIZE || op->c || op->contract) return 0;
+    if (op->op == POP || op->op == REMOVE) return op->a;
+    if (op->op == INSERT || op->op == REVERSE || op->op == SORT) return op->dst;
+    return 0;
+}
+
+static inline bool packed_extension(Instruction *op) {
+    Type type = instruction_type(op->imm);
+    return op->op == EXTEND && (type & LIST) && element_bytes(element(type)) < SLOT_SIZE &&
+           op->a && op->dst && !op->b && !op->c && !op->contract;
+}
+
+static inline bool packed_comparison(Instruction *op) {
+    Type type = instruction_type(op->imm);
+    return op->op == COMPARE && ((op->imm >> 8) & 255) != CONTAINS && (type & LIST) &&
+           element_bytes(element(type)) < SLOT_SIZE && op->a && op->b && !op->c;
+}
+
+static inline int packed_search_list(Instruction *op) {
+    Type type = instruction_type(op->imm);
+    if (!(type & LIST) || element_bytes(element(type)) == SLOT_SIZE || !op->a || !op->b || op->c) return 0;
+    if (op->op == FIND || op->op == COUNT) return op->a;
+    if (op->op == COMPARE && ((op->imm >> 8) & 255) == CONTAINS) return op->b;
+    return 0;
+}
+
+static inline int packed_search_needle(Instruction *op) {
+    return op->op == COMPARE ? op->a : op->b;
+}
+
 typedef enum {
     NO_TEXT_KERNEL, TEXT_FIND, TEXT_COUNT, TEXT_CONTAINS, TEXT_COMPARE, TEXT_AFFIX,
     TEXT_SPLIT, TEXT_REPLACE, TEXT_VALIDATE
@@ -477,12 +509,38 @@ static inline TextKernel text_kernel(Instruction *op) {
     return NO_TEXT_KERNEL;
 }
 
+/* The byte-kernel classification also drives byte-specific range and SIMD
+   optimizations. Keep wide fixed-width native kernels distinct. */
+static inline TextKernel wide_text_kernel(Instruction *op) {
+    Type low = op->imm & 255;
+    switch (op->op) {
+    case FIND: return wide_string(low) ? TEXT_FIND : NO_TEXT_KERNEL;
+    case COUNT: return wide_string(low) ? TEXT_COUNT : NO_TEXT_KERNEL;
+    case SUBSTRING: return op->imm & WIDE_TEXT ? TEXT_CONTAINS : NO_TEXT_KERNEL;
+    case COMPARE:
+        if (wide_string(low) && ((op->imm >> 8) & 255) != CONTAINS) return TEXT_COMPARE;
+        break;
+    case STRING_OP:
+        if (wide_string(op->imm >> 8) && (low == STARTS || low == ENDS)) return TEXT_AFFIX;
+        break;
+    default: break;
+    }
+    return NO_TEXT_KERNEL;
+}
+
+enum { TEXT_HOME_VALUE, TEXT_HOME_LITERAL, TEXT_HOME_OWNED, TEXT_HOME_STATIC, TEXT_HOME_SPAN, TEXT_HOME_SLICE };
+enum { DYNAMIC_BYTE_STRIDE = INT32_MIN };
+
 typedef struct {
     unsigned offset;
-    uint8_t reg, length_reg, vector_reg;
-    bool narrow : 1, packed : 1, vector : 1, inherited_layout : 1, memory_operand : 1;
+    uint8_t reg;
+    uint8_t length_reg : 5, list_home : 1, slice_home : 1, dynamic_slice : 1;
+    uint8_t vector_reg : 4, borrowed_list : 1, text_home : 3;
+    bool narrow : 1, packed : 1, vector : 1, inherited_layout : 1, memory_operand : 1, zero_offset : 1, text_wide : 1;
     union {
         uint64_t immediate;
+        int32_t slice_stride;
+        Instruction *literal;
         struct {
             int base;
             unsigned displacement;
@@ -567,14 +625,16 @@ struct Instance {
     int slots, arguments, results;
     bool active, recursive, reachable, retained, used, exported, external_variant;
     bool needs_cleanup, preserve_ymm, has_cold, has_handlers, has_precheck, packed_result;
-    bool directives, thread_entry, tail_loop;
+    bool directives, thread_entry, tail_loop, compact_call, typed_arguments, typed_text_borrowed, typed_list_result, compact_raw_known, compact_raw_safe;
     uint16_t tail_slots;
-    uint8_t reads_cpu, profile, suspension;
+    uint8_t reads_cpu, profile, suspension, compact_visit, typed_text_result;
+    uint64_t typed_text_arguments, typed_list_arguments, typed_text_spans;
+    int32_t *typed_list_strides;
     Dispatch *entry_dispatch;
     Resource *resources;
     Storage *storage;
     uint16_t *pin_slots;
-    unsigned full_slots, frame_bytes, saved;
+    unsigned full_slots, whole_slots, static_text_slots, borrowed_span_slots, packed_slots, dynamic_slice_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
     Graph *graph;
     ResultUse *result_uses;
     struct StackUse *stack_args;
@@ -587,6 +647,26 @@ struct Instance {
     Instance *next;
     struct Lowering *lowered;
 };
+
+static inline bool typed_text_argument(Instance *i, int index) {
+    return i->typed_arguments && (unsigned)index < 64 && (i->typed_text_arguments & (UINT64_C(1) << index));
+}
+
+static inline bool typed_text_span_argument(Instance *i, int index) {
+    return typed_text_argument(i, index) && (i->typed_text_spans & (UINT64_C(1) << index));
+}
+
+static inline uint64_t typed_pair_arguments(Instance *i) {
+    return i->typed_list_arguments | i->typed_text_spans;
+}
+
+static inline bool typed_list_argument(Instance *i, int index) {
+    return i->typed_arguments && (unsigned)index < 64 &&
+           (i->typed_list_arguments & (UINT64_C(1) << index));
+}
+
+unsigned typed_list_width(Instance *i, int index);
+unsigned text_span_parts(Instance *i, Instruction *op);
 
 static inline Type transfer_type(Instance *i) {
     return i->receiver_result ? i->receiver_result : i->result;
@@ -612,7 +692,9 @@ static inline bool inline_call(Instruction *op) {
 }
 
 static inline unsigned frame_size(Instance *i) {
-    return native_body(i)->frame_bytes + FRAME_HEADER + FRAME_RESERVE + (i->tail_slots ? 16 : 0);
+    Instance *body = native_body(i);
+    if (body->compact_frame) return body->compact_frame;
+    return body->frame_bytes + body->call_stack_bytes + FRAME_HEADER + FRAME_RESERVE + (i->tail_slots ? 16 : 0);
 }
 
 typedef struct {
@@ -836,6 +918,12 @@ bool has_pending_tasks(Instance *i);
 void index_callers(Program *program);
 void solve_graph(Program *program);
 void assign_storage(Instance *instance, Program *program);
+bool compact_calls_allowed(Program *program);
+void select_compact_calls(Program *program);
+void select_typed_arguments(Program *program);
+void verify_compact_call(Instance *instance);
+void prepare_compact_body(Instance *instance);
+void bound_compact_calls(Program *program);
 void argument_storage(Instance *instance);
 void resolve_stack_arguments(Program *program);
 void refresh_cpu_reads(Instance *instance);

@@ -1,9 +1,15 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import inspect
 from pathlib import Path
 import re
 import subprocess
 import sys
+
+try:
+    from .proof_cache import ProofCache
+except ImportError:
+    from proof_cache import ProofCache
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOLS = ("lean", "esbmc", "eva", "wp")
@@ -12,16 +18,28 @@ RELOCATION = "tests/verification/relocation.c"
 
 INVENTORY = (
     ("Lexing and parsing", "C/Python and fuzz regression tests", "Formal syntax model and parser refinement"),
-    ("Type, effect and ownership checking", "Conformance and negative tests", "Soundness of checked programs and lowering assumptions"),
+    ("Type, effect and ownership checking", "Conformance and negative tests; Lean soundness model for variable-edge propagation, exact dimension equality and idempotent admission; bounded C production relation-row mark/read and nonaliasing, positional spread arity bounds", "Refine the complete C solver, shape decomposition, defaulting, effects, ownership and source soundness against the model"),
     ("Numeric semantics and range analysis", "Lean arithmetic models, replay, bounded C division harness",
      "Relate all IR transfers and emitted arithmetic to the source model"),
     ("Native instruction selection and code layout", "Bounded C encoding and relocation harnesses; EVA and WP relocation checks",
      "Prove register assignment, complete lowering, ELF assembly and cross-target execution"),
+    ("Independent final x86-64 image", "Optional pinned Rattle ELF parser and decoder; kernel-checked exact canonical literal and closed checked arithmetic main source/image certificates and conditional total model execution theorem; portable decoding, movable loaded mapping, one mapped stack slot, actual Linux exit syscall; malformed and wrong-result rejection",
+     "Discharge initial stack growth and environmental assumptions, extend beyond closed arithmetic exits, and prove compiler correctness; C16 remains open"),
+    ("Typed native frame storage", "Lean slot-boundary, packed-list and dynamic-slice slot disjointness, scalar call register and stack bounds, zero-fill, descriptor-free frame and copy/move reference-count, static-pointer region, text-growth and affix arithmetic, discarded-outcome models; bounded C frame, packed-list and dynamic-slice slots, scalar call placement/stack, text-length and affix arithmetic, direct C and emitted ABI tests",
+     "Prove slot classification, pointer lifetime and cleanup against actual emitted code"),
+    ("Whole-text join layout", "Lean cumulative length and copy bounds; bounded C checked accumulation and span alias rebasing; native tests of growth, aliases and failure",
+     "Prove pointer ownership and actual byte copies end to end"),
+    ("Typed variable-width argument packets", "Bounded C packet-offset, alignment, stride join and packed stride-word checks; native mixed list, text and scalar calls; Lean and bounded C contiguous borrowed-span byte access and borrowed subview projection; owned result transfer and absence tests",
+     "Prove caller/callee native packet ownership and byte correspondence"),
+    ("Whole-text result layout", "Lean disjoint ABI and local layout graph indices; bounded origin/result dependency closure and static/owned/owned-slice classification; native ownership-transfer, caller slice ABI and absence tests",
+     "Prove selected result source lifetime and caller storage transfer end to end"),
+    ("Whole-text argument provenance", "Bounded C checks of production origin, layout-group and call-dependency closure against independent graph reachability; native tests of whole and view callers",
+     "Prove IR producer classification, call-edge completeness and borrowed lifetime end to end"),
     ("Cache and incremental builds", "Cold/warm equivalence tests and artifact validation",
      "Sound invalidation and validated reuse relative to clean compilation"),
     ("Allocator and row representation", "Lean layout models, bounded ESBMC C layout harnesses and direct C tests",
      "Relate full allocator, ownership, lifetimes and row operations to the models"),
-    ("Runtime text, collections and I/O", "C and executable conformance tests",
+    ("Runtime text, collections and I/O", "C and executable conformance tests; Lean output-buffer arithmetic and bounded C width-aware text allocation/terminator size and native transcode parity, bounded Unicode scalar encode/decode, arbitrary UTF-8 prefix canonical validation, bounded two-scalar Unicode trim semantics and windows and case expansion arithmetic, span-fit, scalar cell decoding and contiguous and fixed-stride slice-layout checks, owned byte-text nested window and reference transfer arithmetic, UTF-16 contiguous window and surrogate boundary model, native format packet and capacity checks, bounded backward-control-flow closure for local text loans, dynamic stride composition with representative source strides, bounded byte/UTF-16 short-pattern search and nonoverlapping counts, wide affix byte bounds, scalar-cell index, count and extrema with signed stride and mutation index/span bounds, extension span model, bounded lexicographic scalar comparison with signed strides",
      "Specify and verify runtime state, bounds, failure paths and host contracts"),
     ("Concurrency and task runtime", "Deterministic, sanitizer and race regression tests",
      "Memory model, scheduler assumptions and concurrent ownership"),
@@ -43,6 +61,7 @@ def print_inventory():
 def commands(tool, large):
     if tool == "lean":
         yield ["lean", "-DwarningAsError=true", "tests/verification/Arithmetic.lean"]
+        yield ["lean", "-DwarningAsError=true", "tests/verification/PrincipalConstraints.lean"]
         yield [sys.executable, "-B", "tests/verification/replay.py"]
     elif tool == "esbmc":
         size = 32 if large else 8
@@ -52,7 +71,52 @@ def commands(tool, large):
         yield [*checked, "tests/verification/risc.c"]
         yield [*checked, "tests/verification/heap.c"]
         yield [*checked, "tests/verification/rows.c"]
+        yield [*checked, "tests/verification/frames.c"]
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind",
+               str(6 if large else 5), "--quiet", "-D", f"ORIGIN_SLOTS={4 if large else 3}", "tests/verification/text_origins.c"]
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind",
+               str(7 if large else 6), "--quiet", "-D", f"ARGUMENT_NODES={4 if large else 3}", "tests/verification/argument_layout.c"]
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind", "6",
+               "--quiet", "--multi-property", "-D", f"JOIN_PARTS={4 if large else 3}", "tests/verification/text_join.c"]
+        yield [*checked, "tests/verification/text_result.c"]
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind",
+               str(18 if large else 10), "--quiet", "--multi-property", "-D",
+               f"PACKET_SLOTS={16 if large else 8}", "tests/verification/argument_packets.c"]
+        yield [*checked, "tests/verification/scalar_cells.c"]
+        yield [*checked, "--multi-property", "-D", f"WINDOW_LIMIT={16 if large else 8}", "tests/verification/borrowed_windows.c"]
+        yield [*checked, "--multi-property", "-D", f"TEXT_WINDOW_LIMIT={16 if large else 8}", "tests/verification/borrowed_text_windows.c"]
+        yield [*checked, "--multi-property", "-D", f"LOAN_OPS={7 if large else 5}", "tests/verification/text_loans.c"]
+        yield [*checked, "--multi-property", "-D", f"FORMAT_PART_LIMIT={16 if large else 8}", "tests/verification/formats.c"]
+        for width in (0, 1, 2, 4, 8):
+            yield [*checked, "--multi-property", "-D", f"SLICE_WIDTH={width}", "tests/verification/slices.c"]
+        for step in (-8, -3, -2, -1, 1, 2, 3, 8):
+            yield [*checked, "--multi-property", "-D", f"SLICE_STEP={step}", "tests/verification/strided_slices.c"]
+        for stride in (-16, -8, -3, -1, 1, 3, 8, 16):
+            yield [*checked, "--multi-property", "-D", f"SLICE_STRIDE={stride}", "tests/verification/strided_offsets.c"]
+        for stride in (-16, -8, -3, -1, 0, 1, 3, 8, 16):
+            yield [*checked, "--multi-property", "-D", f"SLICE_STRIDE={stride}", "tests/verification/dynamic_stride.c"]
+        search_bytes = 8 if large else 4
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
+               "--unwind", str(search_bytes + 2), "--quiet", "-D", f"SEARCH_BYTES={search_bytes}",
+               "tests/verification/search.c"]
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
+               "--unwind", str(search_bytes + 2), "--quiet", "-D", f"SEARCH_BYTES={search_bytes}",
+               "-D", "SEARCH_WIDTH=2", "tests/verification/search.c"]
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
+               "--unwind", str(search_bytes + 2), "--quiet", "-D", f"SEARCH_CELLS={search_bytes}",
+               "tests/verification/scalar_search.c"]
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
+               "--unwind", str(search_bytes + 2), "--quiet", "-D", f"COMPARE_CELLS={search_bytes}",
+               "tests/verification/scalar_compare.c"]
+        yield [*checked, "tests/verification/scalar_mutation.c"]
         yield [*common, "tests/verification/floordiv.c"]
+        yield [*checked, "tests/verification/type_relation.c"]
+        yield [*checked, "--multi-property", "tests/verification/unicode_encoding.c"]
+        yield [*checked, "tests/verification/principal_spread.c"]
+        yield [*checked, "--multi-property", "tests/verification/utf8_validation.c"]
+        for encoding in (8, 16):
+            yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
+                   "--unwind", "10", "--quiet", "-D", f"TRIM_ENCODING={encoding}", "tests/verification/native_trim.c"]
     elif tool == "eva":
         yield [*FRAMAC, "-eva", "-eva-precision", "4", "-eva-slevel", "65536", RELOCATION]
     elif tool == "wp":
@@ -81,22 +145,29 @@ def verified(tool, output):
     return False
 
 
-def run_tool(tool, large):
-    log = []
-    for command in commands(tool, large):
-        log.append(" ".join(command))
-        try:
-            result = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    timeout=1800 if large else 600, text=True)
-        except (OSError, subprocess.TimeoutExpired) as error:
-            log.append(str(error))
-            return False, log
-        if result.returncode or not verified(tool, result.stdout):
-            log.extend([result.stdout, f"Verification incomplete for {tool}"])
-            return False, log
-        for line in result.stdout.splitlines():
-            if "properties failed" in line or "Proved goals:" in line or "alarms generated" in line:
-                log.append(line.strip())
+def run_command(work, cache=None):
+    tool, command, large = work
+    log = [" ".join(command)]
+    key = cache.key(command) if cache is not None and tool == "esbmc" else None
+    old = cache.read(key) if key is not None else None
+    if old is not None and verified(tool, old):
+        log.append("Reused verified ESBMC result")
+        log.extend(line.strip() for line in old.splitlines() if "properties failed" in line)
+        return True, log
+    try:
+        result = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                timeout=1800 if large else 600, text=True)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        log.append(str(error))
+        return False, log
+    if result.returncode or not verified(tool, result.stdout):
+        log.extend([result.stdout, f"Verification incomplete for {tool}"])
+        return False, log
+    if key is not None and cache.key(command) == key:
+        cache.write(key, result.stdout)
+    for line in result.stdout.splitlines():
+        if "properties failed" in line or "Proved goals:" in line or "alarms generated" in line:
+            log.append(line.strip())
     return True, log
 
 
@@ -106,17 +177,20 @@ def main():
     parser.add_argument("--large", action="store_true")
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--inventory", action="store_true", help="list verification coverage and open obligations")
+    parser.add_argument("--cache-dir", type=Path, help="reuse completed ESBMC checks by tool, source and GOTO-model fingerprint")
     args = parser.parse_args()
     if args.inventory:
-        if args.tool or args.large:
+        if args.tool or args.large or args.cache_dir:
             parser.error("--inventory cannot be combined with proof execution options")
         print_inventory()
         return 0
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     selected = tuple(dict.fromkeys(args.tool or TOOLS))
-    with ThreadPoolExecutor(max_workers=min(args.jobs, len(selected))) as pool:
-        results = list(pool.map(lambda tool: run_tool(tool, args.large), selected))
+    work = [(tool, command, args.large) for tool in selected for command in commands(tool, args.large)]
+    cache = ProofCache(ROOT, args.cache_dir, inspect.getsource(run_command)) if args.cache_dir and "esbmc" in selected else None
+    with ThreadPoolExecutor(max_workers=min(args.jobs, len(work))) as pool:
+        results = list(pool.map(lambda item: run_command(item, cache), work))
     for ok, log in results:
         print("\n".join(log), file=sys.stdout if ok else sys.stderr, flush=True)
     return int(not all(ok for ok, _ in results))

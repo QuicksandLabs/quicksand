@@ -61,7 +61,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->restored = false;
     instance->reuse = NULL;
     instance->storage = NULL;
-    instance->full_slots = instance->frame_bytes = instance->saved = 0;
+    instance->full_slots = instance->whole_slots = instance->static_text_slots = instance->borrowed_span_slots = instance->packed_slots = instance->dynamic_slice_slots = instance->frame_bytes = instance->saved = instance->compact_frame = instance->call_stack_bytes = 0;
     instance->no_calls = false;
     instance->query_facts = NULL;
     instance->projections = NULL;
@@ -70,7 +70,10 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->stack_args = NULL;
     instance->arrays = instance->repeated_arrays = instance->format_bounds = false;
     instance->tail_slots = 0;
-    instance->tail_loop = false;
+    instance->tail_loop = instance->compact_call = instance->typed_arguments = instance->typed_text_borrowed = instance->typed_list_result = instance->compact_raw_known = instance->compact_raw_safe = false;
+    instance->typed_text_arguments = instance->typed_list_arguments = instance->typed_text_spans = 0;
+    instance->typed_list_strides = NULL;
+    instance->typed_text_result = TEXT_HOME_VALUE;
     instance->escapes = NULL;
     instance->uses = NULL;
     instance->tasks = NULL;
@@ -301,6 +304,7 @@ Instance *specialize_layout(Program *program, Function *f, Type *args, int depth
                 bool recursive = false;
                 Type seed = principal_result_seed(program, f, function_body(program, f), i->args, &recursive);
                 if (recursive) i->result = i->seed_result = seed;
+                if (!i->result) i->result = i->seed_result = principal_recursive_seed(program, f, i->args);
             }
             if (!i->result) error(f->name, "recursive result is unresolved, annotate '%s'", f->name->text);
         }
@@ -401,18 +405,23 @@ static void check_outcomes(Program *program) {
 
 static void check_instance(Program *program, Instance *i) {
     uint64_t started = program->timings ? nanos() : 0;
-    if (!i->restored) check_flow(i);
+    if (!i->restored) {
+        if (program->incremental && !i->compact_raw_known) prepare_compact_body(i);
+        check_flow(i);
+    }
     if (i->arrays) prepare_first_touch(i);
+    if (i->compact_call && !i->restored) verify_compact_call(i);
     if (!i->storage) assign_storage(i, program);
 #ifdef QS_AUDIT_NATIVE
     else {
         Instance expected = *i;
         expected.storage = NULL;
-        expected.saved = expected.frame_bytes = expected.full_slots = 0;
+        expected.saved = expected.frame_bytes = expected.full_slots = expected.whole_slots = expected.static_text_slots = expected.borrowed_span_slots = expected.packed_slots = expected.dynamic_slice_slots = expected.call_stack_bytes = 0;
         expected.reads_cpu = 0;
         assign_storage(&expected, program);
         if (expected.saved != i->saved || expected.frame_bytes != i->frame_bytes ||
-            expected.full_slots != i->full_slots || expected.reads_cpu != i->reads_cpu ||
+            expected.full_slots != i->full_slots || expected.whole_slots != i->whole_slots ||
+            expected.static_text_slots != i->static_text_slots || expected.borrowed_span_slots != i->borrowed_span_slots || expected.packed_slots != i->packed_slots || expected.dynamic_slice_slots != i->dynamic_slice_slots || expected.call_stack_bytes != i->call_stack_bytes || expected.reads_cpu != i->reads_cpu ||
             memcmp(expected.storage, i->storage, (size_t)i->slots * sizeof(Storage)))
             fatal("restored register layout differs from fresh allocation");
     }
@@ -566,6 +575,8 @@ void analyze(Program *program) {
     link_cleanup(program);
     if (program->has_tasks) resolve_tasks(program);
     resolve_stack_arguments(program);
+    if (compact_calls_allowed(program)) select_compact_calls(program);
+    select_typed_arguments(program);
     parallel(program, check_instance);
     if (program->has_tasks) connect_tasks(program);
     index_callers(program);
@@ -575,6 +586,7 @@ void analyze(Program *program) {
     check_obligations(program);
     if (program->testing) cover_inventory(program);
     expand_directives(program);
+    bound_compact_calls(program);
     stack_analysis(program);
     solve_graph(program);
     layout_atomics(program);

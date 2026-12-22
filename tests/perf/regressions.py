@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -47,6 +48,330 @@ n = int.parse(read_line(stdin))
 values = list((wrap int)i * 1664525 + 1013904223 for i in 1..n if (i & 7) < 3)
 print(values.sum() & 2147483647)
 """, f"{checksum}\n".encode(), f"{size}\n".encode()),
+        "typed-read-materialize": Case("""
+n = read_int(stdin)
+values = list((wrap int)i * 1664525 + 1013904223 for i in 1..n if (i & 7) < 3)
+print(values.sum() & 2147483647)
+""", f"{checksum}\n".encode(), f"{size}\n".encode()),
+        "whole-line-parse": Case(f"""
+consume() {{
+    int64 total = 0
+    for i in 1..{loops} {{ total += int.parse(read_line(stdin)) }}
+    print(total)
+}}
+consume()
+""", f"{12345 * loops}\n".encode(), b"12345\n" * loops),
+        "whole-copy-parse": Case(f"""
+consume() {{
+    int64 total = 0
+    for i in 1..{loops} {{
+        first = read_line(stdin)
+        saved = first
+        total += int.parse(first)
+        first = read_line(stdin)
+        total += int.parse(saved) + int.parse(first)
+    }}
+    print(total)
+}}
+consume()
+""", f"{24683 * loops}\n".encode(), b"12345\n-7\n" * loops),
+        "static-text-select": Case(f"""
+scan() heap(0) {{
+    int64 total = 0
+    for i in 1..{loops} {{
+        text = "41"
+        if (i & 1) == 0 {{ text = "7" }}
+        saved = text
+        text = "9"
+        total += int.parse(saved) + text.len()
+    }}
+    print(total)
+}}
+scan()
+""", f"{42 * (loops - loops // 2) + 8 * (loops // 2)}\n".encode()),
+        "whole-text-compare": Case(f"""
+consume() {{
+    int64 total = 0
+    for i in 1..{loops} {{
+        a = read_line(stdin)
+        b = read_line(stdin)
+        if a < b {{ total += 1 }}
+        if a != b {{ total += 2 }}
+        if a <= b {{ total += 4 }}
+        if a.startswith("a") {{ total += 8 }}
+        if b.endswith("a") {{ total += 16 }}
+    }}
+    print(total)
+}}
+consume()
+""", f"{31 * loops}\n".encode(), b"alpha\nbeta\n" * loops),
+        "whole-byte-count": Case(f"""
+scan(int n) {{
+    text = read_line(stdin)
+    tainted int64 total = 0
+    for i in 1..n {{ total += text.count("a") }}
+    print(total)
+}}
+scan({loops})
+""", f"{64 * loops}\n".encode(), b"abc" * 64 + b"\n"),
+        "whole-text-search": Case(f"""
+scan(int n) {{
+    text = read_line(stdin)
+    first = read_line(stdin)
+    second = read_line(stdin)
+    tainted int64 total = 0
+    for i in 1..n {{
+        needle = first
+        if i % 2 == 0 {{ needle = second }}
+        total += text.count(needle) + (text.index(needle) ?? -1)
+        if needle in text {{ total += 1 }}
+    }}
+    print(total)
+}}
+scan({loops})
+""", f"{((loops + 1) // 2) * (('ababa' * 64).count('aba') + 1) - loops // 2}\n".encode(),
+            b"ababa" * 64 + b"\naba\nababaabababaabababaabababaabababaX\n"),
+        "whole-text-growth": Case(f"""
+consume() {{
+    tainted int64 total = 0
+    for i in 1..{loops} {{
+        a = read_line(stdin)
+        b = read_line(stdin)
+        combined = a + b
+        saved = combined
+        combined += "!"
+        combined += combined
+        total += combined.len() + saved.len()
+    }}
+    print(total)
+}}
+consume()
+""", f"{35 * loops}\n".encode(), b"sample\nvalue\n" * loops),
+        "handled-integer": Case(f"""
+consume() {{
+    int64 total = 0
+    for i in 1..{loops * 2} {{
+        match read_int(stdin) {{
+            ok(n) => total += n
+            err(InvalidInteger _) => total += 1
+        }}
+    }}
+    print(total)
+}}
+consume()
+""", f"{43 * loops}\n".encode(), b"42\ninvalid\n" * loops),
+        "owned-scalar-list": Case(f"""
+scan(int n) {{
+    xs = [i for i in 1..n]
+    int64 total = 0
+    for x in xs {{ total += x }}
+    print(total, xs.len())
+}}
+scan({loops})
+""", f"{loops * (loops + 1) // 2} {loops}\n".encode()),
+        "slice-loop": Case(f"""
+scan(list(int) values) {{
+    int64 total = 0
+    for i in 1..{loops} {{
+        lo = i % 3
+        part = values[lo:lo+4:2]
+        total += part.len() + values[::2].len()
+    }}
+    print(total)
+}}
+scan([1,2,3,4,5,6,7,8])
+""", f"{6 * loops}\n".encode()),
+        "contiguous-slices": Case(f"""
+scan(int n) {{
+    values = [i for i in 1..64]
+    int64 total = 0
+    for i in 1..n {{
+        start = i % 8
+        part = values[start:start+16]
+        total += part.sum() + part.len()
+    }}
+    print(total)
+}}
+scan({loops})
+""", f"{sum(152 + 16 * (i % 8) for i in range(1, loops + 1))}\n".encode()),
+        "slice-output": Case(f"""
+show(int n) {{
+    values = [i % 1234 - 617 for i in 1..n]
+    part = values[1:n-1]
+    print(part)
+}}
+show({loops})
+""", ("[" + ", ".join(str(i % 1234 - 617) for i in range(2, loops)) + "]\n").encode()),
+        "contiguous-slice-mutation": Case(f"""
+scan(int n) {{
+    values = [i for i in 1..64]
+    int64 total = 0
+    for i in 1..n {{
+        start = i % 8
+        part = values[start:start+16]
+        snapshot = copy(part)
+        part[0] = 0
+        part.append(5)
+        total += part.sum() + snapshot.sum() + values[start]
+    }}
+    print(total)
+}}
+scan({loops})
+""", f"{sum(2 * (136 + 16 * (i % 8)) + 5 for i in range(1, loops + 1))}\n".encode()),
+        "strided-slices": Case(f"""
+scan(int n) {{
+    values = [i for i in 1..64]
+    int64 total = 0
+    for i in 1..n {{
+        start = i % 8
+        part = values[start:start+16:2]
+        backward = part[::-1]
+        total += backward.sum() + backward.len()
+    }}
+    print(total)
+}}
+scan({loops})
+""", f"{sum(72 + 8 * (i % 8) for i in range(1, loops + 1))}\n".encode()),
+        "strided-output": Case(f"""
+show(int n) {{
+    values = [i % 1234 - 617 for i in 1..n]
+    part = values[::2]
+    print(part)
+}}
+show({loops})
+""", ("[" + ", ".join(str(i % 1234 - 617) for i in range(1, loops + 1, 2)) + "]\n").encode()),
+        "dynamic-slices": Case(f"""
+scan(int n) {{
+    values = [i for i in 1..64]
+    int64 total = 0
+    for i in 1..n {{
+        start = i % 8
+        step = 2 + i % 2
+        part = values[start:start+16:step]
+        backward = part[::-1]
+        total += backward.sum() + backward.len()
+    }}
+    print(total)
+}}
+scan({loops})
+""", f"{sum(sum(range(i % 8 + 1, i % 8 + 17, 2 + i % 2)) + len(range(0, 16, 2 + i % 2)) for i in range(1, loops + 1))}\n".encode()),
+        "dynamic-slice-mutation": Case(f"""
+scan(int n) {{
+    values = [i for i in 1..64]
+    int64 total = 0
+    for i in 1..n {{
+        start = i % 8
+        step = 2 + i % 2
+        part = values[start:start+16:step]
+        snapshot = copy(part)
+        part[0] = 0
+        part.append(5)
+        total += part.sum() + snapshot.sum() + values[start]
+    }}
+    print(total)
+}}
+scan({loops})
+""", f"{sum(2 * sum(range(i % 8 + 1, i % 8 + 17, 2 + i % 2)) + 5 for i in range(1, loops + 1))}\n".encode()),
+        "scalar-list-compare": Case(f"""
+scan(int n) {{
+    values = [i % 7 for i in 1..64]
+    other = [i % 7 for i in 1..64]
+    int64 total = 0
+    for i in 1..n {{
+        start = i % 8
+        step = 2 + i % 2
+        a = values[start:start+16:step]
+        b = other[start:start+16:step]
+        c = other[start+1:start+17:step]
+        if a == b {{ total += a.len() }}
+        if a != c {{ total += 1 }}
+    }}
+    print(total)
+}}
+scan({loops})
+""", f"{sum(len(a) + (a != c) for i in range(1, loops+1) for a,c in [([j%7 for j in range(i%8+1,i%8+17,2+i%2)], [j%7 for j in range(i%8+2,i%8+18,2+i%2)])])}\n".encode()),
+        "scalar-list-extend-sort": Case(f"""
+scan(int n) {{
+    values = [64-i for i in 1..64]
+    int64 total = 0
+    for i in 1..n {{
+        start = i % 8
+        step = 2 + i % 2
+        part = values[start:start+16:step]
+        part.extend(part)
+        part.sort()
+        total += part[0] + part[-1] + part.len()
+    }}
+    print(total)
+}}
+scan({loops})
+""", f"{sum(min(seq) + max(seq) + 2 * len(seq) for i in range(1, loops+1) for seq in [[64-j for j in range(i % 8 + 1, i % 8 + 17, 2+i%2)]])}\n".encode()),
+        "scalar-list-mutations": Case(f"""
+scan(int n) {{
+    values = [i for i in 1..64]
+    int64 total = 0
+    for i in 1..n {{
+        start = i % 8
+        step = 2 + i % 2
+        part = values[start:start+16:step]
+        part.insert(1, 99)
+        removed = part.remove(-2)
+        popped = part.pop()
+        part.reverse()
+        total += removed + popped + part.sum() + part[0] + values[start]
+    }}
+    print(total)
+}}
+scan({loops})
+""", f"{sum(sum(seq) + 99 + seq[-3] + i % 8 + 1 for i in range(1, loops + 1) for seq in [[j for j in range(i % 8 + 1, i % 8 + 17, 2 + i % 2)]])}\n".encode()),
+        "scalar-list-extrema": Case(f"""
+scan(int n) {{
+    values = [i % 7 - 3 for i in 1..64]
+    int64 total = 0
+    for i in 1..n {{
+        start = i % 8
+        step = 2 + i % 2
+        part = values[start:start+16:step]
+        total += (part.min() ?? 0) + (part.max() ?? 0)
+    }}
+    print(total)
+}}
+scan({loops})
+""", f"{sum(min(seq) + max(seq) for i in range(1, loops + 1) for seq in [[j % 7 - 3 for j in range(i % 8 + 1, i % 8 + 17, 2 + i % 2)]])}\n".encode()),
+        "scalar-list-search": Case(f"""
+scan(int n) {{
+    values = [i % 7 for i in 1..64]
+    int64 total = 0
+    for i in 1..n {{
+        start = i % 8
+        step = 2 + i % 2
+        part = values[start:start+16:step]
+        needle = i % 7
+        total += part.count(needle) + (part.index(needle) ?? -1)
+        if needle in part {{ total += 1 }}
+    }}
+    print(total)
+}}
+scan({loops})
+""", f"{sum((seq.count(i % 7) + seq.index(i % 7) + 1 if i % 7 in seq else -1) for i in range(1, loops + 1) for seq in [[j % 7 for j in range(i % 8 + 1, i % 8 + 17, 2 + i % 2)]])}\n".encode()),
+        "typed-frame-input": Case(f"""
+collect() stack(4096) {{
+    int64 total = 0
+    for i in 1..{loops} {{
+        a = read_int(stdin)
+        b = read_int(stdin)
+        c = read_int(stdin)
+        d = read_int(stdin)
+        e = read_int(stdin)
+        f = read_int(stdin)
+        g = read_int(stdin)
+        h = read_int(stdin)
+        total += a+b+c+d+e+f+g+h
+    }}
+    print(total)
+}}
+collect()
+""", f"{36 * loops}\n".encode(), b"1\n2\n3\n4\n5\n6\n7\n8\n" * loops),
         "filtered-sum": Case(f"""
 scan() heap(0, static) {{
     wrap int total = sum((wrap int)n * 3 for n in 1..{size} if n % 2 == 0)
@@ -90,6 +415,521 @@ scan() heap(0, static) {{
 }}
 scan()
 """, f"{collection} -1\n".encode()),
+        "owned-text-slice-result-frames": Case(f"""
+noinline cut(str a, str b, int hi) {{
+    text = a+b
+    return text[1:hi]
+}}
+noinline relay(str a, str b, int hi) {{ return cut(a,b,hi) }}
+noinline measure(str text) {{ return text.len() }}
+run(int n) {{
+    wrap int total = 0
+    for i in 1..{loops} {{ total += (wrap int)measure(relay("abc","def",n)) }}
+    print(total & 2147483647)
+}}
+run(5)
+""", f"{(4 * loops) & 0x7fffffff}\n".encode()),
+        "owned-text-slice-frames": Case(f"""
+consume() {{
+    text = read_line(stdin)
+    tainted wrap int total = 0
+    for i in 1..{size} {{
+        first = text[1:4]
+        second = first[1:3]
+        total += (tainted wrap int)(second.count("c") + second.len())
+    }}
+    print(total & 2147483647, text)
+}}
+consume()
+""", f"{(3 * size) & 0x7fffffff} abcabc\n".encode(), b"abcabc\n"),
+        "native-wide-transcode-frames": Case(f"""
+consume() {{
+    text = read_line(stdin)
+    tainted wrap int total = 0
+    for i in 1..{loops} {{
+        wide = utf16(text)
+        copy = wide
+        narrow = str(copy)
+        total += (tainted wrap int)(wide.len() + narrow.len())
+    }}
+    print(total & 2147483647, text)
+}}
+consume()
+""", f"{(11 * loops) & 0x7fffffff} hé𐐨\n".encode(), "hé𐐨\n".encode()),
+        "native-trim-frames": Case(f"""
+noinline clean(tainted str line) {{ return utf16(line).strip() }}
+noinline measure(tainted utf16 text) {{ return text.strip(utf16("xy")).len() }}
+consume() {{
+    line = read_line(stdin)
+    wide = utf16(line)
+    tainted wrap int total = 0
+    for i in 1..{loops} {{
+        saved = clean(line)
+        total += (tainted wrap int)(saved.len() + measure(wide.strip()))
+    }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(8 * loops) & 0x7fffffff}\n".encode(), " xé𐐨y　\n".encode()),
+        "native-validation-frames": Case(f"""
+noinline measure(tainted str text) {{
+    valid = utf8(text)
+    return valid.len() + valid.count(utf8("é"))
+}}
+consume() {{
+    line = read_line(stdin)
+    tainted wrap int total = 0
+    for i in 1..{loops} {{ total += (tainted wrap int)measure(line) }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(11 * loops) & 0x7fffffff}\n".encode(), "hé𐐨é\n".encode()),
+        "native-case-frames": Case(f"""
+noinline title(tainted utf16 text) {{ return text.upper() }}
+noinline fold(tainted utf8 text) {{ return text.lower() }}
+consume() {{
+    line = read_line(stdin)
+    wide = utf16(line)
+    narrow = utf8(wide)
+    tainted wrap int total = 0
+    for i in 1..{loops} {{
+        total += (tainted wrap int)(title(wide).len() + fold(narrow).len())
+    }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(16 * loops) & 0x7fffffff}\n".encode(), "ΟΣß𐐨\n".encode()),
+        "native-wide-predicate-frames": Case(f"""
+noinline measure(tainted utf16 text, utf16 needle) {{
+    tainted wrap int result = (tainted wrap int)text.count(needle)
+    result += (tainted wrap int)(text.index(needle) ?? -1)
+    if text.startswith(needle) {{ result += 1 }}
+    if needle in text {{ result += 1 }}
+    if text != needle {{ result += 1 }}
+    return result
+}}
+consume() {{
+    text = utf16(read_line(stdin))
+    tainted wrap int total = 0
+    for i in 1..{loops} {{ total += measure(text,utf16("é𐐨")) }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(5 * loops) & 0x7fffffff}\n".encode(), "é𐐨é𐐨é\n".encode()),
+        "native-wide-slice-frames": Case(f"""
+noinline cut(tainted str line) {{
+    return utf16(line)[1:4]
+}}
+noinline measure(tainted utf16 text) {{
+    return text.len() + text.count(utf16("𐐨"))
+}}
+consume() {{
+    line = read_line(stdin)
+    source = utf16(line)
+    tainted wrap int total = 0
+    for i in 1..{loops} {{
+        saved = cut(line)
+        total += (tainted wrap int)(measure(saved) + measure(source[1:4]))
+    }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(8 * loops) & 0x7fffffff}\n".encode(), "aé𐐨b\n".encode()),
+        "native-wide-call-frames": Case(f"""
+noinline widen(tainted str text) {{ return utf16(text) }}
+noinline narrow(tainted utf16 text) {{ return str(text) }}
+noinline length(tainted utf16 text) {{ return text.len() }}
+consume() {{
+    text = read_line(stdin)
+    tainted wrap int total = 0
+    for i in 1..{loops} {{
+        wide = widen(text)
+        total += (tainted wrap int)(length(wide) + narrow(wide).len())
+    }}
+    print(total & 2147483647, text)
+}}
+consume()
+""", f"{(11 * loops) & 0x7fffffff} hé𐐨\n".encode(), "hé𐐨\n".encode()),
+        "native-wide-join-frames": Case(f"""
+consume() {{
+    text = read_line(stdin)
+    wide = utf16(text)
+    tainted wrap int total = 0
+    for i in 1..{loops} {{
+        joined = wide + utf16("x") + wide
+        total += (tainted wrap int)joined.len()
+    }}
+    print(total & 2147483647, text)
+}}
+consume()
+""", f"{(9 * loops) & 0x7fffffff} hé𐐨\n".encode(), "hé𐐨\n".encode()),
+        "native-fixed-interpolation-frames": Case(f"""
+run(int n) heap(0) {{
+    wrap int total = 0
+    for i in 1..{size} {{
+        label = f"#{{n}}"
+        total += (wrap int)label.len()
+    }}
+    print(total & 2147483647)
+}}
+run(42)
+""", f"{(3 * size) & 0x7fffffff}\n".encode()),
+        "native-interpolation-frames": Case(f"""
+noinline render(int n, str prefix) {{ return f"{{prefix}}={{n}}!" }}
+run(int n) {{
+    wrap int total = 0
+    for i in 1..{loops} {{ total += (wrap int)render(n,"id").len() }}
+    print(total & 2147483647)
+}}
+run(42)
+""", f"{(6 * loops) & 0x7fffffff}\n".encode()),
+        "scalar-format-header-frames": Case(f"""
+noinline render(int n) {{ return str(n) }}
+consume() {{
+    wrap int total = 0
+    for i in 1..{loops} {{ total += (wrap int)render(42).len() }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(2 * loops) & 0x7fffffff}\n".encode()),
+        "borrowed-text-subview-frames": Case(f"""
+noinline parse_number(tainted str text) {{ return int.parse(text) }}
+noinline relay(tainted str text) {{ return parse_number(text[1:3]) }}
+consume() {{
+    text = read_line(stdin)
+    wrap int total = 0
+    for i in 1..{size} {{ total += (wrap int)relay(text) }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(42 * size) & 0x7fffffff}\n".encode(), b"x42y\n"),
+        "borrowed-text-parse-frames": Case(f"""
+noinline parse_number(tainted str text) {{ return int.parse(text) }}
+consume() {{
+    text = read_line(stdin)
+    window = text[1:3]
+    wrap int total = 0
+    for i in 1..{size} {{ total += (wrap int)parse_number(window) }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(42 * size) & 0x7fffffff}\n".encode(), b"x42y\n"),
+        "borrowed-text-predicate-frames": Case(f"""
+noinline measure(str text, str query) {{ return text.count(query) + text.len() }}
+noinline relay(str text, str query) {{ return measure(text,query) }}
+consume() {{
+    n = read_int(stdin)
+    text = "z" + str(n) + "abababz"
+    window = text[3:9]
+    wrap int total = 0
+    for i in 1..{size} {{ total += (wrap int)relay(window,"ab") }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(9 * size) & 0x7fffffff}\n".encode(), b"12\n"),
+        "borrowed-text-join-frames": Case(f"""
+noinline decorate(str text) {{ return "[" + text + "]" }}
+consume() {{
+    n = read_int(stdin)
+    text = "x" + str(n) + "y"
+    window = text[1:3]
+    wrap int total = 0
+    for i in 1..{loops} {{ total += (wrap int)decorate(window).len() }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(4 * loops) & 0x7fffffff}\n".encode(), b"42\n"),
+        "whole-text-argument-frames": Case(f"""
+noinline length(tainted str text) {{ return text.len() }}
+noinline parse_number(tainted str text) {{ return int.parse(text) }}
+consume() {{
+    text = read_line(stdin)
+    wrap int total = 0
+    for i in 1..{size} {{ total += (wrap int)parse_number(text) }}
+    print(total & 2147483647, length(text))
+}}
+consume()
+""", f"{(size * 42) & 0x7fffffff} 2\n".encode(), b"42\n"),
+        "borrowed-static-subview-frames": Case(f"""
+noinline measure(list(int) values, int k) {{ return values[k] + values.len() }}
+noinline relay(list(int) values, int k) {{
+    window = values[::-2]
+    return measure(window,k)
+}}
+consume() {{
+    n = read_int(stdin)
+    xs = [n,n+1,n+2,n+3,n+4,n+5,n+6,n+7]
+    wrap int total = 0
+    for i in 1..{size} {{ total += (wrap int)relay(xs, i & 3) }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(72 * (size // 4) + sum((19, 17, 15, 21)[:size % 4])) & 0x7fffffff}\n".encode(), b"10\n"),
+        "borrowed-dynamic-subview-frames": Case(f"""
+noinline measure(list(int) values, int k) {{ return values[k] + values.len() }}
+noinline relay(list(int) values, int step, int k) {{
+    window = values[::step]
+    return measure(window,k)
+}}
+consume() {{
+    n = read_int(stdin)
+    step = read_int(stdin)
+    xs = [n,n+1,n+2,n+3,n+4,n+5,n+6,n+7]
+    wrap int total = 0
+    for i in 1..{size} {{ total += (wrap int)relay(xs,step,i & 3) }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(68 * (size // 4) + sum((16, 18, 20, 14)[:size % 4])) & 0x7fffffff}\n".encode(), b"10\n2\n"),
+        "borrowed-static-stride-frames": Case(f"""
+noinline measure(list(int) values, int k) {{ return values[k] + values.len() }}
+noinline relay(list(int) values, int k) {{ return measure(values,k) }}
+consume() {{
+    n = read_int(stdin)
+    xs = [n,n+1,n+2,n+3,n+4,n+5,n+6,n+7]
+    window = xs[::-2]
+    wrap int total = 0
+    for i in 1..{size} {{ total += (wrap int)relay(window, i & 3) }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(72 * (size // 4) + sum((19, 17, 15, 21)[:size % 4])) & 0x7fffffff}\n".encode(), b"10\n"),
+        "borrowed-dynamic-stride-frames": Case(f"""
+noinline measure(list(int) values, int k) {{ return values[k] + values.len() }}
+noinline relay(list(int) values, int k) {{ return measure(values,k) }}
+consume() {{
+    n = read_int(stdin)
+    step = read_int(stdin)
+    xs = [n,n+1,n+2,n+3,n+4,n+5,n+6,n+7]
+    window = xs[::step]
+    wrap int total = 0
+    for i in 1..{size} {{ total += (wrap int)relay(window, i & 3) }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(68 * (size // 4) + sum((16, 18, 20, 14)[:size % 4])) & 0x7fffffff}\n".encode(), b"10\n2\n"),
+        "borrowed-contiguous-span-frames": Case(f"""
+noinline measure(list(int) values, int k) {{ return values[k] + values.len() }}
+noinline relay(list(int) values, int k) {{ return measure(values,k) }}
+consume() {{
+    n = read_int(stdin)
+    xs = [n,n+1,n+2,n+3,n+4,n+5]
+    window = xs[1:5]
+    wrap int total = 0
+    for i in 1..{size} {{ total += (wrap int)relay(window, i & 3) }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(66 * (size // 4) + sum((16, 17, 18, 15)[:size % 4])) & 0x7fffffff}\n".encode(), b"10\n"),
+        "packed-list-result-frames": Case(f"""
+noinline make(int n) {{ return [n,n+1,n+2] }}
+noinline relay(int n) {{ return make(n) }}
+noinline measure(list(int) values) {{ return values.sum() }}
+consume() {{
+    n = read_int(stdin)
+    wrap int total = 0
+    for i in 1..{loops} {{ total += (wrap int)measure(relay(n)) }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{9 * loops & 0x7fffffff}\n".encode(), b"2\n"),
+        "packed-list-forwarding-frames": Case(f"""
+noinline measure(list(int) xs, int k) {{ return xs[k] + xs.len() }}
+noinline relay(list(int) xs, int k) {{ return measure(xs,k) }}
+noinline outer(list(int) xs, int k) {{ return relay(xs,k) + 1 }}
+consume() {{
+    n = read_int(stdin)
+    xs = [n,n+1,n+2,n+3]
+    wrap int total = 0
+    for i in 1..{size} {{ total += (wrap int)outer(xs, i & 3) }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(66 * (size // 4) + sum((16, 17, 18, 15)[:size % 4])) & 0x7fffffff}\n".encode(), b"10\n"),
+        "packed-list-argument-frames": Case(f"""
+noinline measure(list(int) xs, int k) {{ return xs[k] + xs.len() }}
+consume() {{
+    n = read_int(stdin)
+    xs = [n,n+1,n+2,n+3]
+    wrap int total = 0
+    for i in 1..{size} {{ total += (wrap int)measure(xs, i & 3) }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(62 * (size // 4) + sum((15, 16, 17, 14)[:size % 4])) & 0x7fffffff}\n".encode(), b"10\n"),
+        "packed-list-argument-reduction": Case(f"""
+noinline measure(list(int) xs, int needle) {{ return xs.sum() + xs.count(needle) }}
+consume() {{
+    n = read_int(stdin)
+    xs = [n-1,n,n+1,n,n+2]
+    wrap int total = 0
+    for i in 1..{loops} {{ total += (wrap int)measure(xs, n) }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{14 * loops & 0x7fffffff}\n".encode(), b"2\n"),
+        "whole-text-leaf-frames": Case(f"""
+noinline measure(tainted str text, int expected) {{ return text.len() == expected }}
+consume() {{
+    text = read_line(stdin)
+    wrap int total = 0
+    for i in 1..{size} {{ if measure(text, 2) {{ total += 1 }} }}
+    print(total)
+}}
+consume()
+""", f"{size}\n".encode(), b"42\n"),
+        "whole-text-static-result-frames": Case(f"""
+noinline choose(bool first) {{ if first {{ return "alpha" }} return "beta" }}
+noinline relay(bool first) {{ return choose(first) }}
+consume() {{
+    wrap int total = 0
+    for i in 1..{size} {{ total += (wrap int)relay(i % 2 == 0).len() }}
+    print(total)
+}}
+consume()
+""", f"{(5 * (size // 2) + 4 * (size - size // 2)) & 0x7fffffff}\n".encode()),
+        "whole-text-result-frames": Case(f"""
+noinline line() {{ return read_line(stdin) }}
+noinline relay() {{ return line() }}
+consume() {{
+    int64 total = 0
+    for i in 1..{loops} {{ total += int.parse(relay()) }}
+    print(total)
+}}
+consume()
+""", f"{42 * loops}\n".encode(), b"42\n" * loops),
+        "whole-text-join-frames": Case(f"""
+noinline measure(tainted str first, str middle, str last) {{
+    text = first + middle + last
+    saved = text
+    text += ":" + first
+    if text.startswith(saved) && text.endswith(first) {{ return 1 }}
+    return 0
+}}
+consume() {{
+    text = read_line(stdin)
+    wrap int total = 0
+    for i in 1..{loops} {{ total += (wrap int)measure(text, "-", "suffix") }}
+    print(total)
+}}
+consume()
+""", f"{loops}\n".encode(), b"prefix\n"),
+        "whole-text-forwarding-frames": Case(f"""
+noinline parse_number(tainted str text) {{ return int.parse(text) }}
+noinline relay(tainted str text) {{ return parse_number(text) }}
+noinline measure(tainted str text) {{ return relay(text) + 1 }}
+consume() {{
+    text = read_line(stdin)
+    wrap int total = 0
+    for i in 1..{size} {{ total += (wrap int)measure(text) }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(size * 43) & 0x7fffffff}\n".encode(), b"42\n"),
+        "whole-text-predicate-frames": Case(f"""
+noinline classify(tainted str text, str query) {{
+    if text.startswith(query) && query in text && text.count(query) == 2 {{ return 1 }}
+    return 0
+}}
+consume() {{
+    text = read_line(stdin)
+    wrap int total = 0
+    for i in 1..{size} {{ total += (wrap int)classify(text, "ab") }}
+    print(total)
+}}
+consume()
+""", f"{size}\n".encode(), b"ababa\n"),
+        "typed-argument-frames": Case(f"""
+noinline measure(wrap int n) {{
+    values = [n,n+1]
+    return values.sum()
+}}
+consume() {{
+    marker = read_line(stdin)
+    wrap int total = 0
+    for i in 1..{loops} {{ total += measure((wrap int)i) }}
+    print(total & 2147483647, marker)
+}}
+consume()
+""", f"{(loops * (loops + 2)) & 0x7fffffff} ok\n".encode(), b"ok\n"),
+        "aggregate-memory-forward": Case(f"""
+struct Triple {{ wrap int64 a; wrap int64 b; wrap int64 c }}
+noinline combine(wrap int64 n) {{ return Triple(n*31, n, n*2) }}
+noinline relay(wrap int64 n) {{ return combine(n) }}
+consume() {{
+    marker = read_line(stdin)
+    wrap int64 total = 0
+    for i in 1..{size} {{
+        item = relay((wrap int64)i)
+        total += item.a+item.b+item.c
+    }}
+    print(total & 2147483647, marker)
+}}
+consume()
+""", f"{(17 * size * (size + 1)) & 0x7fffffff} ok\n".encode(), b"ok\n"),
+        "aggregate-memory-results": Case(f"""
+struct Triple {{ wrap int64 a; wrap int64 b; wrap int64 c }}
+noinline combine(wrap int64 n) {{ return Triple(n*31, n, n*2) }}
+consume() {{
+    marker = read_line(stdin)
+    wrap int64 total = 0
+    for i in 1..{size} {{
+        item = combine((wrap int64)i)
+        total += item.a+item.b+item.c
+    }}
+    print(total & 2147483647, marker)
+}}
+consume()
+""", f"{(17 * size * (size + 1)) & 0x7fffffff} ok\n".encode(), b"ok\n"),
+        "aggregate-mixed-results": Case(f"""
+struct Mixed {{ float a; wrap int b; double c }}
+noinline combine(wrap int n) {{ return Mixed((float)n, n, (double)n * 0.5) }}
+consume() {{
+    marker = read_line(stdin)
+    wrap int total = 0
+    for i in 1..{size} {{
+        item = combine((wrap int)i)
+        total += (wrap int)item.a + item.b + (wrap int)(item.c * 2.0)
+    }}
+    print(total & 2147483647, marker)
+}}
+consume()
+""", f"{(3 * size * (size + 1) // 2) & 0x7fffffff} ok\n".encode(), b"ok\n"),
+        "aggregate-register-results": Case(f"""
+struct Pair {{ wrap int a; wrap int b }}
+noinline combine(wrap int n) {{ return Pair(n*31, n) }}
+consume() {{
+    marker = read_line(stdin)
+    wrap int total = 0
+    for i in 1..{size} {{
+        item = combine((wrap int)i)
+        total += item.a+item.b
+    }}
+    print(total & 2147483647, marker)
+}}
+consume()
+""", f"{(16 * size * (size + 1)) & 0x7fffffff} ok\n".encode(), b"ok\n"),
+        "aggregate-register-calls": Case(f"""
+struct Pair {{ wrap int a; wrap int b }}
+noinline combine(Pair item) {{ return item.a * 31 + item.b }}
+consume() {{
+    marker = read_line(stdin)
+    wrap int total = 0
+    for i in 1..{size} {{ total += combine(Pair((wrap int)i, (wrap int)i)) }}
+    print(total & 2147483647, marker)
+}}
+consume()
+""", f"{(16 * size * (size + 1)) & 0x7fffffff} ok\n".encode(), b"ok\n"),
+        "mixed-scalar-calls": Case(f"""
+noinline combine(wrap int a, wrap int b) {{ return a * 31 + b }}
+consume() {{
+    marker = read_line(stdin)
+    wrap int total = 0
+    for i in 1..{size} {{ total += combine((wrap int)i, (wrap int)i) }}
+    print(total & 2147483647, marker)
+}}
+consume()
+""", f"{(16 * size * (size + 1)) & 0x7fffffff} ok\n".encode(), b"ok\n"),
         "callback-defaults": Case(f"""
 run(int offset) {{
     call = (int v, fn(int) -> int panic f = (x) {{ return x + offset }}) {{ return f(v) }}
@@ -99,6 +939,42 @@ run(int offset) {{
 }}
 print(run(7))
 """, f"{size * (size + 1) // 2 + 7 * size}\n".encode()),
+        "scalar-output": Case(f"""
+show(list(int) values) {{
+    for i in 1..{loops} {{
+        value = values[i % 3]
+        print(value + i, value < 0, value / 2.0)
+    }}
+}}
+show([3,-7,11])
+""", "".join(
+            f"{(3, -7, 11)[i % 3] + i} {'true' if i % 3 == 1 else 'false'} {(3, -7, 11)[i % 3] / 2.0}\n"
+            for i in range(1, loops + 1)).encode()),
+        "packed-list-output": Case(f"""
+show(int n) {{
+    values = [i % 1234 - 617 for i in 1..n]
+    print(values)
+}}
+show({loops})
+""", ("[" + ", ".join(str(i % 1234 - 617) for i in range(1, loops + 1)) + "]\n").encode()),
+        "mixed-list-output": Case(f"""
+show(int n) {{
+    list(int8) low = []
+    list(uint16) high = []
+    list(bool) flags = []
+    for i in 1..n {{
+        low.append((int8)(i % 101 - 50))
+        high.append((uint16)(i % 1009))
+        flags.append(i % 2 == 0)
+    }}
+    list(float) readings = [1.25, -0.5, 2.75]
+    print(low, high, flags, readings, sep="|")
+}}
+show({loops})
+""", ("[" + ", ".join(str(i % 101 - 50) for i in range(1, loops + 1)) + "]|["
+      + ", ".join(str(i % 1009) for i in range(1, loops + 1)) + "]|["
+      + ", ".join("true" if i % 2 == 0 else "false" for i in range(1, loops + 1))
+      + "]|[1.25, -0.5, 2.75]\n").encode()),
         "unicode-methods": Case(f"""
 int count = 0
 for i in 1..{loops} {{
@@ -137,6 +1013,12 @@ def summarize(samples):
     return {"median": statistics.median(ordered), "iqr": quartiles[2] - quartiles[0]}
 
 
+def paired_ratios(reference, candidate):
+    if len(reference) != len(candidate) or not reference or any(value <= 0 for value in reference):
+        raise ValueError("paired trials require equal nonempty positive reference samples")
+    return summarize([actual / baseline for baseline, actual in zip(reference, candidate)])
+
+
 def round_robin(compilers, repeat, trial):
     for i in range(repeat):
         order = compilers if i % 2 == 0 else list(reversed(compilers))
@@ -165,6 +1047,7 @@ def measure_case(compilers, case, root, repeat, timer, target):
             raise AssertionError(f"{label}: unchanged warm and cold binary bytes differ")
         checked(runtime[label], work, case.expected, case.stdin)
         metrics[label]["binary_bytes"] = len(expected_image)
+        metrics[label]["binary_sha256"] = hashlib.sha256(expected_image).hexdigest()
     phases = [
         ("cold_compile_ms", cold, None), ("warm_compile_ms", warm, None),
         ("runtime_ms", runtime, case.expected)
@@ -175,7 +1058,9 @@ def measure_case(compilers, case, root, repeat, timer, target):
                 compilers, repeat, lambda key: checked(commands[key], directories[key], expected, case.stdin if expected is not None else None)):
             samples[label].append(value)
         for label, values in samples.items():
-            metrics[label][name] = summarize(values)
+            metrics[label][name] = {**summarize(values), "samples": values}
+        if "reference" in samples and "candidate" in samples:
+            metrics["candidate"][name]["paired_ratio"] = paired_ratios(samples["reference"], samples["candidate"])
     for label, _ in compilers:
         work = directories[label]
         metrics[label]["compile_peak_rss_kib"] = peak_rss(timer, "compile", cold[label], work)

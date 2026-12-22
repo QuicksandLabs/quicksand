@@ -714,6 +714,7 @@ static bool decode_ir(Incremental *inc, Instance *i, Reuse *saved, unsigned cpu)
     int arguments = (int)read_number(&r, MAX_SLOTS);
     int results = (int)read_number(&r, MAX_SLOTS);
     unsigned reasons = (unsigned)read_number(&r, UINT_MAX);
+    bool compact_raw_safe = read_number(&r, 1) != 0;
     uint8_t *access = read_access(&r, i, NULL);
     size_t count = read_number(&r, MAX_TOKENS);
     int expected = 0;
@@ -924,6 +925,8 @@ static bool decode_ir(Incremental *inc, Instance *i, Reuse *saved, unsigned cpu)
     }
     saved->restored_layout = registers.size != 0;
     saved->stable_dependencies = stable;
+    i->compact_raw_known = true;
+    i->compact_raw_safe = compact_raw_safe;
     i->restored = true;
     if (single_path) restore_paths(i);
     return true;
@@ -976,6 +979,7 @@ void save_checks(Program *p, Instance *i) {
     put_number(&b, i->arguments);
     put_number(&b, i->results);
     put_number(&b, i->reason_mask);
+    put_number(&b, i->compact_raw_safe);
     write_access(&b, i, i->text_access);
     put_number(&b, count);
     for (Instruction *op = i->first; op; op = op->next) {
@@ -1060,6 +1064,17 @@ static void instance_shape(Program *p, Instance *i) {
     hash_bytes(&h, &i->profile, sizeof(i->profile));
     hash_bytes(&h, &i->reason_mask, sizeof(i->reason_mask));
     hash_bytes(&h, &i->packed_result, sizeof(i->packed_result));
+    hash_bytes(&h, &i->compact_call, sizeof(i->compact_call));
+    hash_bytes(&h, &i->typed_arguments, sizeof(i->typed_arguments));
+    hash_bytes(&h, &i->typed_text_borrowed, sizeof(i->typed_text_borrowed));
+    hash_bytes(&h, &i->typed_text_result, sizeof(i->typed_text_result));
+    hash_bytes(&h, &i->typed_text_arguments, sizeof(i->typed_text_arguments));
+    hash_bytes(&h, &i->typed_text_spans, sizeof(i->typed_text_spans));
+    hash_bytes(&h, &i->typed_list_arguments, sizeof(i->typed_list_arguments));
+    if (i->typed_list_strides) hash_bytes(&h, i->typed_list_strides, (size_t)i->arguments * sizeof(*i->typed_list_strides));
+    hash_bytes(&h, &i->typed_list_result, sizeof(i->typed_list_result));
+    hash_bytes(&h, &i->compact_frame, sizeof(i->compact_frame));
+    hash_bytes(&h, &i->call_stack_bytes, sizeof(i->call_stack_bytes));
     bool writes_receiver = i->receiver_result != UNKNOWN;
     hash_bytes(&h, &writes_receiver, sizeof(writes_receiver));
     hash_bytes(&h, &i->tail_slots, sizeof(i->tail_slots));

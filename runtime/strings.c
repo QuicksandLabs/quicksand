@@ -7,15 +7,15 @@ static void transfer(unsigned char *out, Value text) {
     copy_elements(out, text, 1);
 }
 
-bool reserve_units(State *s, Value *text, size_t needed, size_t max, size_t width) {
-    if (needed > max || needed > MAX_LENGTH || needed < (size_t)text->length) return false;
-    Allocation *old = text->owner;
-    bool exclusive = old && exclusive_owner(old) && text->stride == (int64_t)width &&
-                     data(*text) == old->data + TEXT_PREFIX &&
-                     ((old->extent & STACK_ALLOCATION) || allocation_region(old) == s->region);
+static Allocation *reserve_text_storage(State *s, Allocation *old, size_t length, size_t needed,
+                                        size_t max, size_t width, bool exclusive, bool *reused) {
+    if (needed > max || needed > MAX_LENGTH || needed < length) return NULL;
     size_t required = TEXT_PREFIX + (needed + 1) * width;
-    if (exclusive && required <= payload_bytes(old)) return true;
-    size_t units = 2 * (size_t)text->length;
+    if (exclusive && required <= payload_bytes(old)) {
+        *reused = true;
+        return old;
+    }
+    size_t units = 2 * length;
     size_t capacity = TEXT_PREFIX + ((units > max ? max : units) + 1) * width;
     bool remap = exclusive && direct_block(old);
     size_t available = available_heap(s) + (remap ? allocated_bytes(old) : 0);
@@ -23,14 +23,61 @@ bool reserve_units(State *s, Value *text, size_t needed, size_t max, size_t widt
     Allocation *fresh = remap ? grow_direct(s, old, capacity) : acquire(s, capacity);
     if (!fresh && capacity > required)
         fresh = remap ? grow_direct(s, old, required) : acquire(s, required);
+    *reused = remap;
+    return fresh;
+}
+
+bool reserve_units(State *s, Value *text, size_t needed, size_t max, size_t width) {
+    Allocation *old = text->owner;
+    bool exclusive = old && exclusive_owner(old) && text->stride == (int64_t)width &&
+                     data(*text) == old->data + TEXT_PREFIX &&
+                     ((old->extent & STACK_ALLOCATION) || allocation_region(old) == s->region);
+    bool reused;
+    Allocation *fresh = reserve_text_storage(s, old, (size_t)text->length, needed, max, width, exclusive, &reused);
     if (!fresh) return false;
-    if (!remap) {
+    if (!reused) {
         copy_elements(fresh->data + TEXT_PREFIX, *text, width);
         release(*text);
     }
     text->owner = fresh;
     text->bits = (uintptr_t)(fresh->data + TEXT_PREFIX);
     text->stride = (int64_t)width;
+    return true;
+}
+
+bool reserve_whole_text(State *s, unsigned char **header, size_t needed, size_t max) {
+    Allocation *old = whole_text_owner(*header);
+    size_t length = whole_text_length(*header);
+    bool exclusive = old && exclusive_owner(old) &&
+                     ((old->extent & STACK_ALLOCATION) || allocation_region(old) == s->region);
+    bool reused;
+    Allocation *fresh = reserve_text_storage(s, old, length, needed, max, 1, exclusive, &reused);
+    if (!fresh) return false;
+    if (!reused) {
+        move_bytes(fresh->data + TEXT_PREFIX, whole_text_chars(*header), length);
+        release_whole_text(*header);
+    }
+    __builtin_memcpy(fresh->data, &length, TEXT_PREFIX);
+    fresh->data[TEXT_PREFIX + length] = 0;
+    *header = fresh->data;
+    return true;
+}
+
+bool reserve_whole_text16(State *s, unsigned char **header, size_t needed, size_t max) {
+    Allocation *old = whole_text_owner(*header);
+    size_t length = whole_text_length(*header);
+    bool exclusive = old && exclusive_owner(old) &&
+                     ((old->extent & STACK_ALLOCATION) || allocation_region(old) == s->region);
+    bool reused;
+    Allocation *fresh = reserve_text_storage(s, old, length, needed, max, 2, exclusive, &reused);
+    if (!fresh) return false;
+    if (!reused) {
+        move_bytes(fresh->data + TEXT_PREFIX, whole_text_chars(*header), length * 2);
+        release_whole_text(*header);
+    }
+    __builtin_memcpy(fresh->data, &length, TEXT_PREFIX);
+    store_unit16(fresh->data + TEXT_PREFIX + length * 2, 0);
+    *header = fresh->data;
     return true;
 }
 
@@ -165,13 +212,7 @@ int64_t find_pattern(const Pattern *pattern, Value text, int64_t start) {
 }
 
 static int64_t occurrences(Value text, const Pattern *pattern) {
-    if (!pattern->needle.length) return text.length + 1;
-    int64_t count = 0, start = 0;
-    while ((start = find_pattern(pattern, text, start)) >= 0) {
-        ++count;
-        start += pattern->needle.length;
-    }
-    return count;
+    return span_occurrences(span_of(text), pattern);
 }
 
 int rt_find_number(State *s, Value *dst, Value *v, Value *pattern, Type type) {
@@ -479,6 +520,47 @@ TEXT_HELPERS(, find_byte_baseline, compare_bytes, ascii_span, count_byte_baselin
 TEXT_HELPERS(_target, find_byte_target, compare_bytes_target, ascii_span_target, count_byte_target)
 TEXT_HELPERS(_auto, select_find(s), select_compare(s), select_ascii(s), select_count(s))
 
+static inline TextSpan whole_span(unsigned char *header) {
+    return (TextSpan){whole_text_chars(header), (int64_t)whole_text_length(header), 1};
+}
+
+static ScalarNumber find_whole(State *s, unsigned char *text, unsigned char *needle, FindByte find) {
+    Pattern pattern = prepare_pattern(whole_span(needle), find, false);
+    int64_t found = find_span(&pattern, whole_span(text), 0, false);
+    if (found < 0) {
+        failure(s, R_ABSENT);
+        return (ScalarNumber){.reason = R_ABSENT};
+    }
+    return (ScalarNumber){.bits = (uint64_t)found};
+}
+
+static uint64_t contains_whole(unsigned char *needle, unsigned char *text, unsigned invert, FindByte find) {
+    Pattern pattern = prepare_pattern(whole_span(needle), find, false);
+    return (find_span(&pattern, whole_span(text), 0, false) >= 0) != ((invert & 1) != 0);
+}
+
+#define WHOLE_SEARCH(suffix, find, count) \
+ScalarNumber rt_find_whole##suffix(State *s, unsigned char *text, unsigned char *needle) { \
+    return find_whole(s, text, needle, find); \
+} \
+uint64_t rt_count_whole##suffix(State *s, unsigned char *text, unsigned char *needle) { \
+    (void)s; \
+    TextSpan haystack = whole_span(text), query = whole_span(needle); \
+    if (query.length == 1) return haystack.length ? \
+        (count)(haystack.base, (size_t)haystack.length, *query.base) : 0; \
+    Pattern pattern = prepare_pattern(query, find, false); \
+    return (uint64_t)span_occurrences(haystack, &pattern); \
+} \
+uint64_t rt_contains_whole##suffix(State *s, unsigned char *needle, unsigned char *text, unsigned invert) { \
+    (void)s; \
+    return contains_whole(needle, text, invert, find); \
+}
+
+WHOLE_SEARCH(, find_byte_baseline, count_byte_baseline)
+WHOLE_SEARCH(_target, find_byte_target, count_byte_target)
+WHOLE_SEARCH(_auto, select_find(s), select_count(s))
+
+
 static bool in_ranges(const uint32_t *ranges, size_t count, uint32_t scalar) {
     size_t lo = 0, hi = count;
     while (lo < hi) {
@@ -526,58 +608,39 @@ static size_t case_decode(Value source, int64_t at, bool wide, uint32_t *scalar)
     return decode_utf8(bytes, count, scalar);
 }
 
-static bool sigma_final(Value source, int64_t at, size_t width, bool wide) {
-    for (int64_t next = at + (int64_t)width; next < source.length;) {
-        uint32_t scalar;
-        size_t step = case_decode(source, next, wide, &scalar);
-        if (!step) return true;
-        if (!ignorable_scalar(scalar)) return !cased_scalar(scalar);
-        next += (int64_t)step;
+
+#define CASE_SOURCE Value
+#define CASE_SIGMA sigma_final
+#define CASE_CONVERT case_convert
+#define CASE_DECODE case_decode
+#define CASE_UNIT(v, at) unit(v, at)
+#define CASE_WIDE_UNIT(v, at) read_unit16(data(v) + (at) * (v).stride)
+#include "case_convert.h"
+
+static size_t case_span_decode(TextSpan source, int64_t at, bool wide, uint32_t *scalar) {
+    size_t left = (size_t)(source.length - at);
+    unsigned char bytes[4];
+    if (wide) {
+        const unsigned char *start = source.base + at * source.stride;
+        if (source.stride == 2) return decode_utf16(start, left, scalar);
+        store_unit16(bytes, read_unit16(start));
+        if (left > 1) store_unit16(bytes + 2, read_unit16(start + source.stride));
+        return decode_utf16(bytes, left, scalar);
     }
-    return true;
+    if (source.stride == 1) return decode_utf8(source.base + at, left, scalar);
+    size_t count = left > 4 ? 4 : left;
+    for (size_t i = 0; i < count; ++i) bytes[i] = source.base[(at + (int64_t)i) * source.stride];
+    return decode_utf8(bytes, count, scalar);
 }
 
-static size_t case_convert(Value source, bool upper, bool wide, unsigned char *out) {
-    size_t produced = 0;
-    bool prev_cased = false;
-    for (int64_t at = 0; at < source.length;) {
-        uint32_t scalar;
-        size_t width = case_decode(source, at, wide, &scalar);
-        if (!width) {
-            if (out) {
-                if (wide) store_unit16(out + produced * 2, read_unit16(data(source) + at * source.stride));
-                else out[produced] = unit(source, at);
-            }
-            ++produced;
-            ++at;
-            prev_cased = false;
-            continue;
-        }
-        uint32_t mapped[3] = {scalar, 0, 0};
-        unsigned count = 1;
-        if (scalar < 128) {
-            if (upper && scalar >= 'a' && scalar <= 'z') mapped[0] = scalar - 32;
-            else if (!upper && scalar >= 'A' && scalar <= 'Z') mapped[0] = scalar + 32;
-        } else if (!upper && scalar == 0x03A3 && prev_cased && sigma_final(source, at, width, wide)) {
-            mapped[0] = 0x03C2;
-        } else {
-            const CaseMapping *mapping = case_mapping(upper, scalar);
-            if (mapping) {
-                mapped[0] = mapping->to[0];
-                mapped[1] = mapping->to[1];
-                mapped[2] = mapping->to[2];
-                count = mapping->to[2] ? 3 : mapping->to[1] ? 2 : 1;
-            }
-        }
-        if (!ignorable_scalar(scalar)) prev_cased = cased_scalar(scalar);
-        for (unsigned i = 0; i < count; ++i) {
-            if (wide) produced += encode_utf16(out ? out + produced * 2 : NULL, mapped[i]);
-            else produced += encode_utf8(out ? out + produced : NULL, mapped[i]);
-        }
-        at += (int64_t)width;
-    }
-    return produced;
-}
+
+#define CASE_SOURCE TextSpan
+#define CASE_SIGMA sigma_final_span
+#define CASE_CONVERT case_convert_span
+#define CASE_DECODE case_span_decode
+#define CASE_UNIT(v, at) ((v).base[(at) * (v).stride])
+#define CASE_WIDE_UNIT(v, at) read_unit16((v).base + (at) * (v).stride)
+#include "case_convert.h"
 
 int rt_case(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
     (void)arg;
@@ -602,6 +665,45 @@ int rt_case(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
         if ((unsigned)(out[i] - first) < 26) out[i] ^= 32;
     }
     return OK;
+}
+
+/* Native case results carry only the ordinary length header, never Value.
+   Source encoding is selected by the compiler, and the source is a span. */
+static inline __attribute__((always_inline)) int native_case(State *s, unsigned char **dst, const unsigned char *data,
+                                                              size_t length, bool upper, unsigned encoding) {
+    if (length > MAX_LENGTH) return failure(s, E_MEMORY);
+    unsigned width = encoding == UTF16 ? 2 : 1;
+    TextSpan input = {data, (int64_t)length, width};
+    size_t count = encoding == STR ? length : case_convert_span(input, upper, width == 2, NULL);
+    if (count > MAX_LENGTH) return failure(s, E_MEMORY);
+    Allocation *fresh = acquire(s, TEXT_PREFIX + (count + 1) * width);
+    if (!fresh) return failure(s, E_MEMORY);
+    unsigned char *out = fresh->data + TEXT_PREFIX;
+    if (encoding == STR) {
+        unsigned char first = upper ? 'a' : 'A';
+        for (size_t i = 0; i < length; ++i) {
+            unsigned char c = data[i];
+            out[i] = (unsigned)(c - first) < 26 ? c ^ 32 : c;
+        }
+    } else case_convert_span(input, upper, width == 2, out);
+    __builtin_memcpy(fresh->data, &count, TEXT_PREFIX);
+    if (width == 2) store_unit16(out + count * 2, 0);
+    else out[count] = 0;
+    release_whole_text(*dst);
+    *dst = fresh->data;
+    return OK;
+}
+
+int rt_case_native_byte(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper) {
+    return native_case(s, dst, data, length, upper, STR);
+}
+
+int rt_case_native8(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper) {
+    return native_case(s, dst, data, length, upper, UTF8);
+}
+
+int rt_case_native16(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper) {
+    return native_case(s, dst, data, length, upper, UTF16);
 }
 
 int rt_strip(State *s, Value *dst, Value *v, Value *arg, unsigned info) {

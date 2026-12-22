@@ -1,4 +1,5 @@
 import os
+import re
 import subprocess
 
 from support import CompilerCase
@@ -7,7 +8,7 @@ from support import CompilerCase
 class Output(CompilerCase):
     def test_basic_print_does_not_link_unused_handlers(self):
         for source, expected, output in [
-            ('n = [1, 2]\nprint(n)', b"[1, 2]\n", b"rt_print_list"),
+            ('n = [1, 2]\nprint(n)', b"[1, 2]\n", b"rt_print_packed_i32"),
             ('n = [1, 2]\nprint(n.sum())', b"3\n", b"rt_print_word"),
             ('x = [true, false]\nprint(x[1])', b"false\n", b"rt_print_flag"),
             ('x = ["alpha", "beta"]\nprint(x[1])', b"beta\n", b"rt_print_text"),
@@ -20,6 +21,172 @@ class Output(CompilerCase):
                 self.assertIn(b"\n" + output + b":", assembly)
                 for helper in (b"real_text", b"format_real", b"print_wide", b"cleanup_entry", b"rt_leave"):
                     self.assertNotIn(b"\n" + helper + b":", assembly)
+
+    def test_scalar_lists_print_without_value_descriptors(self):
+        self.source("""
+show(int n) {
+    list(int8) a = [-128, 127]
+    list(uint8) b = [0, 255]
+    list(int16) c = [-32768, 32767]
+    list(uint16) d = [65535]
+    list(int32) e = [-2147483648, 2147483647]
+    list(uint32) f = [4294967295]
+    list(int64) g = [-9223372036854775808, 9223372036854775807]
+    list(uint64) h = [18446744073709551615]
+    list(float) i = [-3.5, 1.25]
+    list(double) j = [2.5]
+    list(bool) k = [x % 2 == 0 for x in 1..n]
+    list(int) empty = []
+    print(a,b,c,d,e,f,g,h,i,j,empty,sep="|")
+    print(k,sep="|")
+}
+show(300)
+""")
+        expected = (
+            b"[-128, 127]|[0, 255]|[-32768, 32767]|[65535]|"
+            b"[-2147483648, 2147483647]|[4294967295]|"
+            b"[-9223372036854775808, 9223372036854775807]|[18446744073709551615]|"
+            b"[-3.5, 1.25]|[2.5]|[]\n["
+            + b", ".join([b"false", b"true"] * 150) + b"]\n"
+        )
+        for level in (1, 2, 3, 4):
+            target = f"--target=v{level}"
+            asm = self.command("build", "--asm", "--no-cache", target).stdout
+            for kind in (b"bool", b"i8", b"u8", b"i16", b"u16", b"i32", b"u32", b"i64", b"u64", b"f32", b"f64"):
+                self.assertIn(b"<rt_print_packed_" + kind + b">", asm)
+            self.assertNotIn(b"<rt_print_list>", asm)
+            self.assertNotIn(b"<rt_print_reals>", asm)
+            if level <= 3:
+                self.assertEqual(self.command("run", target).stdout, expected)
+            image = (self.work / "main").read_bytes()
+            self.command("build", target, "-j4")
+            self.assertEqual((self.work / "main").read_bytes(), image)
+
+    def test_print_packed_failure_preserves_line_and_write_reason(self):
+        self.source("""
+show(int n) {
+    xs = [x for x in 1..n]
+    print(xs)
+}
+show(300)
+""")
+        listing = self.command("build", "--asm").stdout
+        self.assertIn(b"<rt_print_packed_i32>", listing)
+        with open("/dev/full", "wb") as sink:
+            result = subprocess.run([self.work / "main"], stdout=sink, stderr=subprocess.PIPE, timeout=10)
+        self.assertEqual((result.returncode, result.stderr), (1, b"err at line 4: WriteFailed\n"))
+        reader, writer = os.pipe()
+        try:
+            os.close(reader)
+            result = subprocess.run([self.work / "main"], stdout=writer, stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual((result.returncode, result.stderr), (1, b"err at line 4: WriteFailed\n"))
+        finally:
+            os.close(writer)
+
+    def test_contiguous_slice_output_failure_keeps_reason(self):
+        self.source("""
+show(int n) {
+    xs = [i for i in 1..n]
+    selected = xs[1:]
+    print(selected)
+}
+show(300)
+""")
+        listing = self.command("build", "--asm").stdout
+        self.assertRegex(listing, rb"<rt_(?:move_)?view_packed>")
+        self.assertIn(b"<rt_print_packed_i32>", listing)
+        reader, writer = os.pipe()
+        try:
+            os.close(reader)
+            result = subprocess.run([self.work / "main"], stdout=writer, stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual((result.returncode, result.stderr), (1, b"err at line 5: WriteFailed\n"))
+        finally:
+            os.close(writer)
+
+    def test_scalar_print_arguments_do_not_require_full_value_slots(self):
+        self.source("""
+show(list(int) values, int n) {
+    x = values[n]
+    print(x, x < 0, x / 2.0, (uint64)42)
+}
+show([3,-7,11],1)
+""")
+        for level in (1, 2, 3, 4):
+            with self.subTest(level=level):
+                target = f"--target=v{level}"
+                report = self.command("stack", target).stdout
+                frame = re.search(rb"show: frame (\d+) bytes", report)
+                self.assertIsNotNone(frame)
+                self.assertLessEqual(int(frame[1]), 304)
+                asm = self.command("build", "--asm", "--no-cache", target).stdout
+                for helper in (b"rt_print_word", b"rt_print_flag", b"rt_print_float"):
+                    self.assertIn(b"<" + helper + b">", asm)
+                self.assertNotIn(b"allocate_value:\n", asm)
+                for helper in (b"release", b"rt_new_packed"):
+                    entry = re.search(rb"(?m)^" + helper + rb":\n([0-9a-f]+)", asm)
+                    self.assertIsNotNone(entry)
+                    self.assertEqual(int(entry[1], 16) % 8, 0)
+                if level <= 3:
+                    self.assertEqual(self.command("run", target).stdout, b"-7 true -3.5 42\n")
+                first = (self.work / "main").read_bytes()
+                self.command("build", "--no-cache", "-j4", target)
+                self.assertEqual((self.work / "main").read_bytes(), first)
+
+    def test_whole_literal_print_uses_only_the_existing_length_header(self):
+        self.source(r"""
+show(list(int) xs, int i) {
+    print("pre\x00fix", xs[i], "", sep="|", end="")
+}
+show([7],0)
+""")
+        for level in (1, 2, 3, 4):
+            with self.subTest(level=level):
+                target = f"--target=v{level}"
+                asm = self.command("build", "--asm", "--no-cache", target).stdout
+                self.assertIn(b"<rt_print_whole>", asm)
+                self.assertNotIn(b"\nrt_text:", asm)
+                self.assertNotIn(b"\nrt_print_text:", asm)
+                if level <= 3:
+                    self.assertEqual(self.command("run", target).stdout, b"pre\x00fix|7|")
+                first = (self.work / "main").read_bytes()
+                self.command("build", "--no-cache", "-j4", target)
+                self.assertEqual((self.work / "main").read_bytes(), first)
+
+    def test_literal_used_by_other_operations_keeps_its_view(self):
+        self.source("""
+show(list(int) xs, bool reverse) {
+    mut label = "ab"
+    if reverse { label = "xyz" }
+    print(xs[0], label, label[::-1], label[1:], sep="/", end="!")
+}
+show([7],false)
+show([8],true)
+""")
+        self.assertEqual(self.command("run").stdout, b"7/ab/ba/b!8/xyz/zyx/yz!")
+        asm = self.command("build", "--asm").stdout
+        self.assertIn(b"\nrt_print_text:", asm)
+        self.assertIn(b"\nrt_print_whole:", asm)
+
+    def test_scalar_output_failure_retains_source_location(self):
+        self.source("""
+show(list(int) values) {
+    print(values[0])
+}
+show([42])
+""")
+        self.command("build")
+        binary = self.work / "main"
+        expected = b"err at line 3: WriteFailed\n"
+        with open("/dev/full", "wb") as sink:
+            result = subprocess.run([binary], stdout=sink, stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual((result.returncode, result.stderr), (1, expected))
+        reader, writer = os.pipe()
+        try:
+            os.close(reader)
+            result = subprocess.run([binary], stdout=writer, stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual((result.returncode, result.stderr), (1, expected))
+        finally:
+            os.close(writer)
 
     def test_formatters_follow_value_types(self):
         for source, expected, real, wide in [

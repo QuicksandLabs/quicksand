@@ -6,6 +6,8 @@
 #include "row_layout.h"
 #include "search.h"
 #include "number_text.h"
+#include "scalar_input.h"
+#include "scalar_cell.h"
 
 typedef struct Allocation Allocation;
 typedef struct Segment Segment;
@@ -40,6 +42,43 @@ typedef struct {
     int64_t length;
     int64_t stride;
 } Value;
+
+typedef struct {
+    Allocation *allocation;
+    size_t length;
+} PackedList;
+
+typedef struct {
+    const unsigned char *data;
+    uint64_t length_stride;
+} BorrowedSpan;
+
+typedef struct {
+    uintptr_t address;
+    size_t length;
+} TextBytes;
+
+_Static_assert(sizeof(TextBytes) == 16 && offsetof(TextBytes, length) == 8, "borrowed byte text span layout");
+
+_Static_assert(sizeof(BorrowedSpan) == 16 && offsetof(BorrowedSpan, length_stride) == 8,
+               "borrowed scalar span packet layout");
+
+typedef struct {
+    Allocation *allocation;
+    uint32_t length, offset;
+} PackedSlice;
+
+typedef struct {
+    Allocation *allocation;
+    uint32_t length, offset;
+    int32_t stride;
+} DynamicSlice;
+
+_Static_assert(sizeof(PackedList) == 2 * sizeof(uintptr_t), "packed scalar list layout");
+_Static_assert(sizeof(PackedSlice) == sizeof(PackedList) && offsetof(PackedSlice, length) == 8 &&
+               offsetof(PackedSlice, offset) == 12, "compact contiguous scalar slice layout");
+_Static_assert(sizeof(DynamicSlice) == 3 * sizeof(uintptr_t) && offsetof(DynamicSlice, length) == 8 &&
+               offsetof(DynamicSlice, offset) == 12 && offsetof(DynamicSlice, stride) == 16, "dynamic scalar slice layout");
 
 static inline bool borrowed_rows(Value v) {
     return !v.owner && v.stride > UINT32_MAX;
@@ -140,6 +179,9 @@ static inline size_t *heap_limit(State *s) {
     return s->region ? &s->region->limit : &s->limit;
 }
 
+#ifdef QS_INLINE_HEAP_QUERY
+__attribute__((always_inline))
+#endif
 static inline size_t available_heap(State *s) {
     size_t used = s->region ? s->region->used : s->heap;
     size_t limit = *heap_limit(s);
@@ -218,9 +260,28 @@ static inline void set_managed_layout(Allocation *p, const RowLayout *layout) {
     __builtin_memcpy(p->data + sizeof(size_t), &layout, sizeof(layout));
 }
 
+static inline unsigned char *packed_data(const PackedList *list) {
+    return list->allocation ? list->allocation->data : NULL;
+}
+
 static inline unsigned char *data(Value v) {
     return (unsigned char *)(uintptr_t)v.bits;
 }
+
+static inline Allocation *whole_text_owner(const unsigned char *header) {
+    return header ? (Allocation *)(uintptr_t)((uintptr_t)header - offsetof(Allocation, data)) : NULL;
+}
+
+static inline size_t whole_text_length(const unsigned char *header) {
+    size_t length = 0;
+    if (header) __builtin_memcpy(&length, header, TEXT_PREFIX);
+    return length;
+}
+
+static inline unsigned char *whole_text_chars(unsigned char *header) {
+    return header ? header + TEXT_PREFIX : NULL;
+}
+
 
 static inline void terminate_units(Value v, size_t width) {
     __builtin_memcpy(data(v) - TEXT_PREFIX, &v.length, TEXT_PREFIX);
@@ -265,17 +326,20 @@ static inline bool exclusive_owner(const Allocation *p) {
     return reference_count(p) == 1;
 }
 
-static inline Value retain(Value v) {
-    Allocation *p = v.owner;
-    if (!p) return v;
+static inline __attribute__((always_inline)) void retain_reference(Allocation *p) {
+    if (!p) return;
     uint32_t count = reference_count(p);
 #ifdef QS_THREADS
     if (count & SHARED_REFERENCES) {
         __atomic_fetch_add(&p->references, 1, __ATOMIC_RELAXED);
-        return v;
+        return;
     }
 #endif
     p->references = count + 1;
+}
+
+static inline Value retain(Value v) {
+    retain_reference(v.owner);
     return v;
 }
 
@@ -289,7 +353,7 @@ static inline bool drop_reference(Allocation *p) {
     return count == 1;
 }
 
-static inline void move_bytes(void *dest, const void *src, size_t n) {
+static inline __attribute__((always_inline)) void move_bytes(void *dest, const void *src, size_t n) {
     if (!n) return;
 #if __STDC_HOSTED__
     __builtin_memmove(dest, src, n);
@@ -300,41 +364,10 @@ static inline void move_bytes(void *dest, const void *src, size_t n) {
 }
 
 static inline Value load_cell(const unsigned char *p, Type type) {
-    switch (unqualified(type) & ~WRAP) {
-    case BOOL: case U8: return number(*p);
-    case I8: return number((uint64_t)(int8_t)*p);
-    case I16: {
-        int16_t n;
-        __builtin_memcpy(&n, p, sizeof(n));
-        return number((uint64_t)n);
-    }
-    case U16: {
-        uint16_t n;
-        __builtin_memcpy(&n, p, sizeof(n));
-        return number(n);
-    }
-    case I32: {
-        int32_t n;
-        __builtin_memcpy(&n, p, sizeof(n));
-        return number((uint64_t)n);
-    }
-    case U32: {
-        uint32_t n;
-        __builtin_memcpy(&n, p, sizeof(n));
-        return number(n);
-    }
-    case I64: case U64: case F64: {
-        uint64_t n;
-        __builtin_memcpy(&n, p, sizeof(n));
-        return number(n);
-    }
-    case F32: {
-        float n;
-        __builtin_memcpy(&n, p, sizeof(n));
-        return number(bits_real(n));
-    }
-    default: return *(const Value *)(const void *)p;
-    }
+    Type scalar_type = unqualified(type) & ~WRAP;
+    if (scalar_type >= BOOL && scalar_type <= F64)
+        return number(scalar_cell_bits(p, scalar_type));
+    return *(const Value *)(const void *)p;
 }
 
 static inline Value list_value(Value v, int64_t i, Type type) {
@@ -382,7 +415,15 @@ Allocation *grow_direct(State *s, Allocation *p, size_t size);
 size_t block_bytes(size_t size);
 void reclaim(Allocation *p);
 void shutdown_heap(State *s);
+typedef struct {
+    uint64_t bits;
+    unsigned status;
+} ScalarCallResult;
+
+_Static_assert(sizeof(ScalarCallResult) == 16 && offsetof(ScalarCallResult, status) == 8, "scalar call status registers");
+
 int rt_stack_probe(State *s, size_t size);
+ScalarCallResult rt_stack_probe_scalar(State *s, size_t size);
 int rt_scheduler_open(State *s, Value *handle, Value *count, Value *node, unsigned stack);
 int rt_scheduler_close(State *s, Value *handle, Value *node);
 int rt_task_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned layout);
@@ -407,12 +448,28 @@ static inline State *heap_root(State *s) {
 void release(Value v);
 void release_rows(Allocation *p, const RowLayout *layout);
 void replace(Value *slot, Value v);
-int failure(State *s, Reason problem);
+int rt_fail_code(State *s, Reason problem);
+ScalarCallResult rt_fail_code_scalar(State *s, Reason problem);
+void rt_catch_discard(State *s);
+
+static inline __attribute__((always_inline)) int failure(State *s, Reason problem) {
+    return rt_fail_code(s, problem);
+}
 void rt_enter(Value *frame, Value *args, size_t count, size_t slots);
 void rt_take_arguments(Value *frame, Value *args, size_t count, size_t slots);
 void rt_tail_enter(Value *frame, Value *args, size_t count, size_t slots, Value *exchange);
 int rt_tail_depth(State *s);
 int rt_leave_plain(State *s, Value *frame, size_t slots);
+int rt_leave_empty(State *s);
+int rt_leave_owned(State *s, unsigned char **owned, size_t whole);
+int rt_leave_whole_plain(State *s, Value *frame, size_t slots, size_t whole);
+int rt_leave_whole(State *s, Value *frame, size_t slots, size_t whole);
+int rt_leave_dynamic_plain(State *s, Value *frame, size_t slots, size_t whole, size_t packed, size_t dynamic);
+int rt_leave_dynamic(State *s, Value *frame, size_t slots, size_t whole, size_t packed, size_t dynamic);
+int rt_leave_dynamic_only(State *s, unsigned char **frame, size_t whole, size_t packed, size_t dynamic);
+int rt_leave_packed_plain(State *s, Value *frame, size_t slots, size_t whole, size_t packed);
+int rt_leave_packed(State *s, Value *frame, size_t slots, size_t whole, size_t packed);
+int rt_leave_packed_only(State *s, unsigned char **frame, size_t whole, size_t packed);
 int rt_tail_begin(State *s, Value *dst, Value *args, TailEntry fn, unsigned slots);
 int rt_tail_leave(State *s, Value *frame, size_t slots, Value *exchange, Value *args, unsigned count);
 void cleanup_entry(State *s, Entry run, Value *value);
@@ -435,8 +492,193 @@ int rt_db_open(State *s, Value *dst, Value *handle, Value *unused, unsigned coun
 int rt_db_read(State *s, Value *dst, Value *receiver, Value *key, unsigned count);
 int rt_db_write(State *s, Value *key, Value *receiver, Value *values, unsigned count);
 int allocate_value(State *s, Value *dst, size_t length, Type type);
+void release_packed(PackedList list);
+void release_dynamic_frame(const void *slots, size_t count);
+void rt_drop_dynamic_slice(DynamicSlice *slice);
+void rt_copy_dynamic_slice(DynamicSlice *dst, const DynamicSlice *src);
+void rt_move_dynamic_slice(DynamicSlice *dst, DynamicSlice *src);
+int rt_new_slice(State *s, PackedSlice *dst, unsigned info);
+#define DECLARE_PACKED_SEARCH(name) \
+int64_t rt_index_packed_##name(State *, const unsigned char *, size_t, uint64_t); \
+int64_t rt_index_strided_##name(State *, const unsigned char *, size_t, uint64_t, int32_t); \
+uint64_t rt_count_packed_##name(State *, const unsigned char *, size_t, uint64_t); \
+uint64_t rt_count_strided_##name(State *, const unsigned char *, size_t, uint64_t, int32_t);
+DECLARE_PACKED_SEARCH(bool)
+DECLARE_PACKED_SEARCH(i8)
+DECLARE_PACKED_SEARCH(u8)
+DECLARE_PACKED_SEARCH(i16)
+DECLARE_PACKED_SEARCH(u16)
+DECLARE_PACKED_SEARCH(i32)
+DECLARE_PACKED_SEARCH(u32)
+DECLARE_PACKED_SEARCH(i64)
+DECLARE_PACKED_SEARCH(u64)
+DECLARE_PACKED_SEARCH(f32)
+DECLARE_PACKED_SEARCH(f64)
+#undef DECLARE_PACKED_SEARCH
+
+#define DECLARE_PACKED_EXTREME(name) \
+ScalarNumber rt_extreme_packed_##name(State *, const unsigned char *, size_t, bool); \
+ScalarNumber rt_extreme_strided_##name(State *, const unsigned char *, size_t, bool, int32_t);
+DECLARE_PACKED_EXTREME(i8)
+DECLARE_PACKED_EXTREME(u8)
+DECLARE_PACKED_EXTREME(i16)
+DECLARE_PACKED_EXTREME(u16)
+DECLARE_PACKED_EXTREME(i32)
+DECLARE_PACKED_EXTREME(u32)
+DECLARE_PACKED_EXTREME(i64)
+DECLARE_PACKED_EXTREME(u64)
+DECLARE_PACKED_EXTREME(f32)
+DECLARE_PACKED_EXTREME(f64)
+#undef DECLARE_PACKED_EXTREME
+#define DECLARE_PACKED_MUTATIONS(name, Home) \
+int rt_insert_##name(State *, Home *, uint64_t, uint64_t, unsigned); \
+ScalarNumber rt_remove_##name(State *, Home *, uint64_t, unsigned); \
+ScalarNumber rt_pop_##name(State *, Home *, Type); \
+int rt_reverse_##name(State *, Home *, Type);
+DECLARE_PACKED_MUTATIONS(packed, PackedList)
+DECLARE_PACKED_MUTATIONS(slice, PackedSlice)
+DECLARE_PACKED_MUTATIONS(dynamic_slice, DynamicSlice)
+#undef DECLARE_PACKED_MUTATIONS
+#define DECLARE_PACKED_EXTRA(name, Home) \
+int rt_extend_##name##_list(State *, Home *, const PackedList *, Type); \
+int rt_extend_##name##_view(State *, Home *, const void *, Type, int32_t);
+DECLARE_PACKED_EXTRA(packed, PackedList)
+DECLARE_PACKED_EXTRA(slice, PackedSlice)
+DECLARE_PACKED_EXTRA(dynamic_slice, DynamicSlice)
+#undef DECLARE_PACKED_EXTRA
+void sort_cells8(State *, unsigned char *, size_t, Type);
+int rt_sort_packed8(State *, PackedList *, Type);
+int rt_sort_slice8(State *, PackedSlice *, Type);
+int rt_sort_dynamic_slice8(State *, DynamicSlice *, Type);
+void sort_cells16(State *, unsigned char *, size_t, Type);
+int rt_sort_packed16(State *, PackedList *, Type);
+int rt_sort_slice16(State *, PackedSlice *, Type);
+int rt_sort_dynamic_slice16(State *, DynamicSlice *, Type);
+void sort_cells32(State *, unsigned char *, size_t, Type);
+int rt_sort_packed32(State *, PackedList *, Type);
+int rt_sort_slice32(State *, PackedSlice *, Type);
+int rt_sort_dynamic_slice32(State *, DynamicSlice *, Type);
+void sort_cells64(State *, unsigned char *, size_t, Type);
+int rt_sort_packed64(State *, PackedList *, Type);
+int rt_sort_slice64(State *, PackedSlice *, Type);
+int rt_sort_dynamic_slice64(State *, DynamicSlice *, Type);
+
+
+#define DECLARE_PACKED_COMPARE(name) \
+uint64_t rt_compare_pp_##name(State *, const PackedList *, const PackedList *, unsigned); \
+uint64_t rt_compare_pv_##name(State *, const PackedList *, const void *, int32_t, unsigned); \
+uint64_t rt_compare_vp_##name(State *, const void *, const PackedList *, int32_t, unsigned); \
+uint64_t rt_compare_vv_##name(State *, const void *, const void *, int32_t, int32_t, unsigned);
+DECLARE_PACKED_COMPARE(bool)
+DECLARE_PACKED_COMPARE(i8)
+DECLARE_PACKED_COMPARE(u8)
+DECLARE_PACKED_COMPARE(i16)
+DECLARE_PACKED_COMPARE(u16)
+DECLARE_PACKED_COMPARE(i32)
+DECLARE_PACKED_COMPARE(u32)
+DECLARE_PACKED_COMPARE(i64)
+DECLARE_PACKED_COMPARE(u64)
+DECLARE_PACKED_COMPARE(f32)
+DECLARE_PACKED_COMPARE(f64)
+#undef DECLARE_PACKED_COMPARE
+int rt_new_dynamic_slice(State *s, DynamicSlice *dst, unsigned info);
+int rt_clone_dynamic_slice(State *s, DynamicSlice *dst, const DynamicSlice *src, Type type);
+int rt_push_dynamic_slice(State *s, DynamicSlice *slice, uint64_t bits, Type type);
+int rt_set_dynamic_slice(State *s, DynamicSlice *slice, uint64_t bits, uint64_t index, unsigned flags);
+int rt_view_borrowed_unit_step(State *s, BorrowedSpan *dst, const BorrowedSpan *src, const int64_t *bounds, unsigned flags, int32_t stride);
+int rt_view_borrowed(State *s, BorrowedSpan *dst, const BorrowedSpan *src, const int64_t *bounds, unsigned flags, int32_t stride);
+int rt_view_borrowed_dynamic(State *s, BorrowedSpan *dst, const BorrowedSpan *src, const int64_t *bounds, unsigned flags, int32_t stride);
+int rt_view_dynamic_packed(State *s, DynamicSlice *dst, const PackedList *src, const int64_t *bounds, unsigned flags);
+int rt_move_view_dynamic_packed(State *s, DynamicSlice *dst, PackedList *src, const int64_t *bounds, unsigned flags);
+int rt_view_dynamic_static(State *s, DynamicSlice *dst, const PackedSlice *src, const int64_t *bounds, unsigned flags, int32_t stride);
+int rt_move_view_dynamic_static(State *s, DynamicSlice *dst, PackedSlice *src, const int64_t *bounds, unsigned flags, int32_t stride);
+int rt_view_dynamic_slice(State *s, DynamicSlice *dst, const DynamicSlice *src, const int64_t *bounds, unsigned flags);
+int rt_move_view_dynamic_slice(State *s, DynamicSlice *dst, DynamicSlice *src, const int64_t *bounds, unsigned flags);
+void release_packed_frame(const void *slots, size_t count);
+void rt_drop_slice(PackedSlice *slice);
+void rt_copy_slice(PackedSlice *dst, const PackedSlice *src);
+void rt_move_slice(PackedSlice *dst, PackedSlice *src);
+int rt_clone_slice(State *s, PackedSlice *dst, const PackedSlice *src, Type type);
+int rt_push_slice(State *s, PackedSlice *slice, uint64_t bits, Type type);
+int rt_set_slice(State *s, PackedSlice *slice, uint64_t bits, uint64_t index, unsigned flags);
+int rt_view_packed(State *s, PackedSlice *dst, const PackedList *src, const int64_t *bounds, unsigned flags);
+int rt_view_slice(State *s, PackedSlice *dst, const PackedSlice *src, const int64_t *bounds, unsigned flags);
+int rt_move_view_packed(State *s, PackedSlice *dst, PackedList *src, const int64_t *bounds, unsigned flags);
+int rt_move_view_slice(State *s, PackedSlice *dst, PackedSlice *src, const int64_t *bounds, unsigned flags);
+int rt_view_strided_packed(State *s, PackedSlice *dst, const PackedList *src, const int64_t *bounds, unsigned flags);
+int rt_move_view_strided_packed(State *s, PackedSlice *dst, PackedList *src, const int64_t *bounds, unsigned flags);
+int rt_view_strided_slice(State *s, PackedSlice *dst, const PackedSlice *src, const int64_t *bounds, unsigned flags, int32_t stride);
+int rt_move_view_strided_slice(State *s, PackedSlice *dst, PackedSlice *src, const int64_t *bounds, unsigned flags, int32_t stride);
+void rt_drop_packed(PackedList *list);
+void rt_copy_packed(PackedList *dst, const PackedList *src);
+void rt_move_packed(PackedList *dst, PackedList *src);
+int rt_new_packed(State *s, PackedList *dst, unsigned info);
+int rt_clone_packed(State *s, PackedList *dst, const PackedList *src, Type type);
+int rt_push_packed(State *s, PackedList *list, uint64_t bits, Type type);
+int rt_set_packed(State *s, PackedList *list, uint64_t bits, uint64_t index, unsigned flags);
 bool reserve_units(State *s, Value *text, size_t needed, size_t max, size_t width);
 bool reserve_text(State *s, Value *text, size_t needed, size_t max);
+bool reserve_whole_text(State *s, unsigned char **header, size_t needed, size_t max);
+bool reserve_whole_text16(State *s, unsigned char **header, size_t needed, size_t max);
+void release_whole_text(unsigned char *header);
+void rt_drop_whole_text(unsigned char **header);
+void rt_copy_whole_text(unsigned char **dst, unsigned char **src);
+void rt_move_whole_text(unsigned char **dst, unsigned char **src);
+int rt_format_native_fixed_plain(State *s, unsigned char **dst, const uint64_t *parts, unsigned char *scratch,
+                                 unsigned info, const unsigned char *types);
+int rt_format_native_fixed(State *s, unsigned char **dst, const uint64_t *parts, unsigned char *scratch,
+                           unsigned info, const unsigned char *types);
+int rt_format_native_parts_plain(State *s, unsigned char **dst, const uint64_t *parts,
+                                 unsigned count, const unsigned char *types);
+int rt_format_native_parts(State *s, unsigned char **dst, const uint64_t *parts,
+                           unsigned count, const unsigned char *types);
+int rt_format_whole_integer(State *s, unsigned char **dst, uint64_t bits, unsigned is_signed);
+int rt_format_whole_flag(State *s, unsigned char **dst, uint64_t bits);
+int rt_format_whole_float(State *s, unsigned char **dst, uint64_t bits, unsigned single);
+int rt_input_whole(State *s, unsigned char **dst, unsigned max);
+ScalarNumber rt_parse_whole_int(State *s, unsigned char *header, Type type);
+#define DECLARE_TEXT_SPAN_KERNELS(suffix) \
+uint64_t rt_compare_text_span##suffix(State *, const unsigned char *, size_t, const unsigned char *, size_t, unsigned); \
+uint64_t rt_affix_text_span##suffix(State *, const unsigned char *, size_t, const unsigned char *, size_t, unsigned); \
+ScalarNumber rt_find_text_span##suffix(State *, const unsigned char *, size_t, const unsigned char *, size_t); \
+uint64_t rt_count_text_span##suffix(State *, const unsigned char *, size_t, const unsigned char *, size_t); \
+uint64_t rt_contains_text_span##suffix(State *, const unsigned char *, size_t, const unsigned char *, size_t, unsigned);
+DECLARE_TEXT_SPAN_KERNELS()
+DECLARE_TEXT_SPAN_KERNELS(_target)
+DECLARE_TEXT_SPAN_KERNELS(_auto)
+#undef DECLARE_TEXT_SPAN_KERNELS
+uint64_t rt_compare_whole(State *s, unsigned char *a, unsigned char *b, unsigned info);
+uint64_t rt_compare_whole_target(State *s, unsigned char *a, unsigned char *b, unsigned info);
+uint64_t rt_compare_whole_auto(State *s, unsigned char *a, unsigned char *b, unsigned info);
+uint64_t rt_affix_whole(State *s, unsigned char *text, unsigned char *pattern, unsigned info);
+uint64_t rt_affix_whole_target(State *s, unsigned char *text, unsigned char *pattern, unsigned info);
+uint64_t rt_affix_whole_auto(State *s, unsigned char *text, unsigned char *pattern, unsigned info);
+ScalarNumber rt_find_whole(State *s, unsigned char *text, unsigned char *needle);
+uint64_t rt_count_whole(State *s, unsigned char *text, unsigned char *needle);
+uint64_t rt_contains_whole(State *s, unsigned char *needle, unsigned char *text, unsigned invert);
+ScalarNumber rt_find_whole_target(State *s, unsigned char *text, unsigned char *needle);
+uint64_t rt_count_whole_target(State *s, unsigned char *text, unsigned char *needle);
+uint64_t rt_contains_whole_target(State *s, unsigned char *needle, unsigned char *text, unsigned invert);
+ScalarNumber rt_find_whole_auto(State *s, unsigned char *text, unsigned char *needle);
+uint64_t rt_count_whole_auto(State *s, unsigned char *text, unsigned char *needle);
+uint64_t rt_contains_whole_auto(State *s, unsigned char *needle, unsigned char *text, unsigned invert);
+int rt_join_whole(State *s, unsigned char **dst, unsigned char *const *parts, unsigned info);
+int rt_concat_text_spans(State *s, unsigned char **dst, const TextBytes *parts, unsigned count);
+int rt_concat_wide_spans(State *s, unsigned char **dst, const TextBytes *parts, unsigned count);
+int rt_extend_wide_spans(State *s, unsigned char **dst, const TextBytes *parts, unsigned count);
+int rt_extend_text_spans(State *s, unsigned char **dst, const TextBytes *parts, unsigned count);
+int rt_view_text_span(State *s, TextBytes *dst, const unsigned char *data, size_t length, const int64_t *bounds, unsigned flags);
+int rt_view_text_span16(State *s, TextBytes *dst, const unsigned char *data, size_t length, const int64_t *bounds, unsigned flags);
+int rt_view_text_owned_whole(State *s, PackedSlice *dst, unsigned char *header, const int64_t *bounds, unsigned flags);
+int rt_view_text_owned_whole16(State *s, PackedSlice *dst, unsigned char *header, const int64_t *bounds, unsigned flags);
+int rt_move_view_text_owned_whole(State *s, PackedSlice *dst, unsigned char **src, const int64_t *bounds, unsigned flags);
+int rt_move_view_text_owned_whole16(State *s, PackedSlice *dst, unsigned char **src, const int64_t *bounds, unsigned flags);
+int rt_view_text_owned_slice(State *s, PackedSlice *dst, const PackedSlice *src, const int64_t *bounds, unsigned flags);
+int rt_view_text_owned_slice16(State *s, PackedSlice *dst, const PackedSlice *src, const int64_t *bounds, unsigned flags);
+int rt_move_view_text_owned_slice(State *s, PackedSlice *dst, PackedSlice *src, const int64_t *bounds, unsigned flags);
+int rt_move_view_text_owned_slice16(State *s, PackedSlice *dst, PackedSlice *src, const int64_t *bounds, unsigned flags);
+int rt_concat_whole(State *s, unsigned char **dst, unsigned char *a, unsigned char *b);
+int rt_extend_whole(State *s, unsigned char **dst, unsigned char *suffix);
 int rt_text_extend(State *s, Value *dst, Value *source, Value *suffix);
 int rt_text_set(State *s, Value *base, Value *value, Value *index, unsigned flags);
 int rt_text_repeat(State *s, Value *dst, Value *text, Value *count, unsigned type);
@@ -467,6 +709,58 @@ bool print_wide(Value v, Type type);
 Reason format_wide(unsigned char *out, size_t *pos, Value v, Type type);
 bool write_all(int fd, Value text);
 int rt_output_zf(int fd, const unsigned char *data, size_t length);
+int rt_print_whole(State *s, const unsigned char *header);
+int rt_print_native16(State *s, const unsigned char *text, size_t length);
+#define NATIVE_TRIM_PROTO(suffix) \
+TextBytes rt_trim_native##suffix(const unsigned char *data, size_t length, unsigned op); \
+TextBytes rt_trim_set_native##suffix(const unsigned char *data, size_t length, \
+                                    const unsigned char *set, size_t set_length, unsigned op);
+NATIVE_TRIM_PROTO(_byte)
+NATIVE_TRIM_PROTO(8)
+NATIVE_TRIM_PROTO(16)
+#undef NATIVE_TRIM_PROTO
+void rt_keep_trimmed_whole(PackedSlice *dst, unsigned char *header, uintptr_t address, size_t length);
+void rt_keep_trimmed_slice(PackedSlice *dst, const PackedSlice *source, uintptr_t address, size_t length);
+int rt_validate_span(State *s, const unsigned char *data, size_t length, Type type);
+int rt_validate_span_target(State *s, const unsigned char *data, size_t length, Type type);
+int rt_validate_span_auto(State *s, const unsigned char *data, size_t length, Type type);
+int rt_case_native_byte(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper);
+int rt_case_native8(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper);
+int rt_case_native16(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper);
+int rt_transcode_native(State *s, unsigned char **dst, const unsigned char *src, size_t n, Type type);
+uint64_t rt_compare_whole16(State *s, unsigned char *a, unsigned char *b, unsigned info);
+uint64_t rt_compare_wide_span(State *, const unsigned char *, size_t, const unsigned char *, size_t, unsigned);
+uint64_t rt_affix_wide_span(State *, const unsigned char *, size_t, const unsigned char *, size_t, unsigned);
+ScalarNumber rt_find_wide_span(State *, const unsigned char *, size_t, const unsigned char *, size_t);
+uint64_t rt_count_wide_span(State *, const unsigned char *, size_t, const unsigned char *, size_t);
+uint64_t rt_contains_wide_span(State *, const unsigned char *, size_t, const unsigned char *, size_t, unsigned);
+
+uint64_t rt_affix_whole16(State *s, unsigned char *text, unsigned char *pattern, unsigned info);
+ScalarNumber rt_find_whole16(State *s, unsigned char *text, unsigned char *needle);
+uint64_t rt_count_whole16(State *s, unsigned char *text, unsigned char *needle);
+uint64_t rt_contains_whole16(State *s, unsigned char *needle, unsigned char *text, unsigned invert);
+int rt_extend_whole16(State *s, unsigned char **dst, unsigned char *suffix);
+int rt_concat_whole16(State *s, unsigned char **dst, unsigned char *a, unsigned char *b);
+int rt_join_whole16(State *s, unsigned char **dst, unsigned char *const *parts, unsigned info);
+int rt_print_text_span(State *s, const unsigned char *text, size_t length);
+#ifdef QS_THREADS
+int rt_thread_print_whole_end(State *s, const unsigned char *header);
+int rt_thread_print_span_end(State *s, const unsigned char *text, size_t length);
+#endif
+ScalarNumber rt_input_int(State *s, unsigned info);
+ScalarNumber rt_parse_int(State *s, const unsigned char *text, int64_t length, int64_t stride, Type type);
+ScalarNumber rt_unit_parse(State *s, const Value *source, const Value *suffix, Type scalar);
+int rt_print_flag(State *s, uint64_t bits);
+int rt_print_word(State *s, uint64_t bits, unsigned is_signed);
+int rt_print_float(State *s, uint64_t bits, unsigned single);
+typedef int PackedPrint(State *, const unsigned char *, size_t);
+PackedPrint rt_print_packed_bool, rt_print_packed_i8, rt_print_packed_u8, rt_print_packed_i16,
+            rt_print_packed_u16, rt_print_packed_i32, rt_print_packed_u32, rt_print_packed_i64,
+            rt_print_packed_u64, rt_print_packed_f32, rt_print_packed_f64;
+typedef int StridedPrint(State *, const unsigned char *, size_t, int32_t);
+StridedPrint rt_print_strided_bool, rt_print_strided_i8, rt_print_strided_u8, rt_print_strided_i16,
+             rt_print_strided_u16, rt_print_strided_i32, rt_print_strided_u32, rt_print_strided_i64,
+             rt_print_strided_u64, rt_print_strided_f32, rt_print_strided_f64;
 int rt_append(State *s, Value *dst, Value *v, Value *unused, unsigned type);
 int rt_extend(State *s, Value *dst, Value *src, Value *unused, unsigned type);
 int rt_stack_args(State *s, Value *dst, Value *inputs, unsigned char *data, uint64_t info, uint64_t spreads);
@@ -502,5 +796,6 @@ int rt_rows_reverse(State *s, Value *base);
 int rt_rows_order(State *s, Value *dst, Value *base, Value *unused, unsigned initialize);
 int rt_rows_sort(State *s, Value *base, Value *order);
 int rt_view(State *s, Value *dst, Value *base, Value *bounds, unsigned flags);
+int rt_view_words(State *s, Value *dst, Value *base, const int64_t *bounds, unsigned flags);
 
 #endif

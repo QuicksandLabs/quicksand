@@ -75,7 +75,7 @@ build/numa_team.o: $(NUMA_TEAM)
 build/numa_team_avx2.o: $(patsubst build/mt-vector.o,build/mtv3-vector.o,$(NUMA_TEAM))
 
 $(IMAGES):
-	$(LD) -r -o $@ $^
+	$(LD) -r --unique='.text.*' --unique='.rodata.*' -o $@ $^
 
 build/pack: src/tools/pack.c Makefile | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(HARDEN) $< $(LINK) -o $@

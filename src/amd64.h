@@ -28,7 +28,7 @@ typedef struct JumpTable {
     Label *targets[];
 } JumpTable;
 
-typedef enum { FULL_FRAME, LEAF_SPILLS, BORROWED_ARGUMENTS, BORROWED_SPILLS } FrameMode;
+typedef enum { FULL_FRAME, LEAF_SPILLS, BORROWED_ARGUMENTS, BORROWED_SPILLS, TYPED_BORROWED_SPILLS } FrameMode;
 
 enum {
     ISA_POPCNT = 1, ISA_LZCNT = 2, ISA_TZCNT = 4, ISA_FMA = 8, ISA_AVX2 = 16, ISA_AVX = 32,
@@ -47,14 +47,15 @@ struct Encoder {
     struct RowLiteral *rows;
     Dispatch *dispatches;
     unsigned cpu, features, alignment, scalar_input_offset;
-    bool scalar, upper_dirty, auto_text, reporting, threaded, numa, cleanup, tagged;
+    bool scalar, upper_dirty, auto_text, reporting, threaded, numa, cleanup, tagged, compact_call;
     uint8_t reads_cpu, profile, frame_base, encoding, vl;
     FrameMode frame_mode;
     Label *resolve_cpu;
     Label *leave, *leaf_failure;
     Instance *function;
     struct ScalarSlot *scalar_slots;
-    unsigned outgoing;
+    size_t *literal_offsets;
+    unsigned outgoing, temporary_stack;
     Cold *cold;
     struct CoverPlan *coverage;
 };
@@ -64,6 +65,16 @@ enum { AX, CX, DX, BX, SP, BP, SI, DI };
 bool scalar_program(Program *p);
 FrameMode native_frame(Instance *i);
 void scalar_function(Encoder *e, Instance *i);
+void scalar_direct_invoke(Encoder *e, Instruction *op);
+unsigned scalar_call_stack(Instance *i);
+bool whole_join_direct(Instance *i, Instruction *op);
+bool typed_argument_direct(Instance *i, Instruction *op);
+bool scalar_aggregate_result(Instance *i);
+unsigned scalar_memory_result(Instance *i);
+void compact_scalar_guard(Encoder *e, unsigned budget);
+void compact_scalar_failure(Encoder *e, Token *site, Reason reason);
+void compact_scalar_failure_args(Encoder *e, Token *site, Reason reason);
+void compact_scalar_tail_failure(Encoder *e);
 unsigned scalar_offset(Encoder *e, int slot);
 unsigned scalar_real(Encoder *e, int slot, bool single);
 void call_instance(Encoder *e, Instance *i);
@@ -101,10 +112,11 @@ static inline void address_bytes(Encoder *e, unsigned base, unsigned reg, unsign
 }
 
 static inline void frame_bytes(Encoder *e, unsigned reg, unsigned offset) {
-    if (e->frame_mode >= BORROWED_ARGUMENTS && offset < (unsigned)(e->function->arguments + 1) * SLOT_SIZE) {
+    if ((e->frame_mode == BORROWED_ARGUMENTS || e->frame_mode == BORROWED_SPILLS) &&
+        offset < (unsigned)(e->function->arguments + 1) * SLOT_SIZE) {
         if (offset < SLOT_SIZE) fatal("invalid borrowed argument");
         address_bytes(e, BX, reg, offset - SLOT_SIZE);
-    } else address_bytes(e, e->frame_base, reg, offset);
+    } else address_bytes(e, e->frame_base, reg, offset + (e->frame_base == SP ? e->temporary_stack : 0));
 }
 
 static inline void frame_access(Encoder *e, unsigned op, unsigned reg, unsigned offset) {

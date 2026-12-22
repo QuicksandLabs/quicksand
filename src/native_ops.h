@@ -2,6 +2,7 @@
 #define QS_NATIVE_OPS_H
 
 #include "compiler.h"
+#include "format_layout.h"
 
 typedef enum {
     BIT_COUNT, LEADING_ZEROS, TRAILING_ZEROS, MULTIPLY_HIGH, SELECT_VALUE,
@@ -20,6 +21,37 @@ enum { VECTOR_SUM, VECTOR_ANY, VECTOR_ALL };
 
 enum { TAG_ARM = 1 << 18, TAG_FIRST = 1 << 19, INDEX_ARM = 1 << 20 };
 enum { GOTO_DIRECT = 2, GOTO_INDEXED = 3 };
+
+static inline bool typed_integer_input(const Instruction *op) {
+    return op->op == INPUT_INT || op->op == PARSE_INT;
+}
+
+static inline bool typed_scalar_print(const Instruction *op) {
+    Type type = (Type)op->imm;
+    return op->op == PRINT && !(op->imm & END_PRINT) &&
+           (integer(type) || floating(type) || unqualified(type) == BOOL);
+}
+
+static inline bool typed_scalar_format(const Instruction *op) {
+    Type type = (Type)op->imm;
+    return op->op == FORMAT && op->a && !op->b && !op->c &&
+           (integer(type) || floating(type) || unqualified(type) == BOOL);
+}
+
+static inline unsigned native_format_shape_words(const Instruction *op) {
+    if (op->op != TEXT_FORMAT || !op->text) return 0;
+    unsigned parts = (unsigned)(op->imm & TEXT_PARTS), words = 0;
+    for (unsigned j = 0; j < parts; ++j) {
+        unsigned width = format_part_words((unsigned char)op->text[j]);
+        if (!width) return 0;
+        words += width;
+    }
+    return words <= MAX_STACK / sizeof(uint64_t) ? words : 0;
+}
+
+static inline unsigned native_format_words(const Instruction *op) {
+    return (op->imm >> 16 || !op->scratch) ? native_format_shape_words(op) : 0;
+}
 
 static inline bool tag_arm(const Instruction *op) {
     return op->op == IF_COMPARE && (op->imm & TAG_ARM);

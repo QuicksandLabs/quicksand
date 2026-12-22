@@ -1,11 +1,78 @@
+from pathlib import Path
+import struct
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from verification.run import commands, main, verified
+from verification.run import commands, main, run_command, verified
+from verification.proof_cache import ProofCache, local_sources
+from verification.final_bytes import source_literal, source_arithmetic, fixture, changed, model_environment, MODEL, LEAN_COMMIT
 
 
 class Verification(unittest.TestCase):
+    def test_final_check_only_canonical_literal_main(self):
+        for n in (-2147483648, -1, 0, 127, 128, 255, 2147483647):
+            source = f"main() {{ return {n} }}\n".encode()
+            self.assertEqual(source_literal(source), n)
+        for source in (b"main() {return 42}", b"main() { return 42 }\nprint(1)",
+                       b"main() { return 2147483648 }", b"main() { return -2147483649 }",
+                       b"main() { return 01 }", b"main() { return 4+2 }"):
+            with self.assertRaises(ValueError):
+                source_literal(source)
+
+    def test_closed_arithmetic_source_and_witness(self):
+        source = b"main() { return (2 + (3 * 4)) }\n"
+        expr, value = source_arithmetic(source)
+        self.assertEqual((expr, value), (("add", 2, ("mul", 3, 4)), 14))
+        term = fixture(bytes((0, 255, 42)), value, True, "arithmetic", source, expr)
+        self.assertIn("checkArithmetic [109#8", term)
+        self.assertIn("ClosedIntExpr.mul (ClosedIntExpr.literal (3)) (ClosedIntExpr.literal (4))", term)
+        self.assertIn("checkedArithmeticProgram arithmetic_checked", term)
+        for invalid in (b"main() { return (2147483647 + 1) }",
+                        b"main() { return ((2147483647 + 1) - 1) }",
+                        b"main() { return (4 / 2) }", b"main() { return (4+2) }",
+                        b"main() { return (1 + -0) }", source + b"print(1)"):
+            with self.assertRaises(ValueError):
+                source_arithmetic(invalid)
+
+    def test_final_check_requires_pinned_fresh_model(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            model = root / "x86-model"
+            for package in ("x86/lean", "x86-user/lean", "x86-demo"):
+                (model / package / ".lake/build/lib/lean").mkdir(parents=True)
+            lean = root / "tools/lean"
+            version = f"Lean (version 4.33.1, commit {LEAN_COMMIT}, Release)"
+            with patch("verification.final_bytes.run", side_effect=[MODEL, "", version, "", ""]) as runner:
+                env = model_environment(model, lean, root)
+                self.assertIn(str(model / "x86/lean/.lake/build/lib/lean"), env["LEAN_PATH"])
+                for call in runner.call_args_list[-2:]:
+                    self.assertIn("--no-build", call.args[0])
+                    self.assertIn("--no-cache", call.args[0])
+                self.assertEqual(runner.call_count, 5)
+            with patch("verification.final_bytes.run", side_effect=[MODEL, "", version,
+                       RuntimeError("stale build")]):
+                with self.assertRaisesRegex(RuntimeError, "stale build"):
+                    model_environment(model, lean, root)
+            with patch("verification.final_bytes.run", side_effect=[MODEL, "", "Lean (version 4.33.1,)"]):
+                with self.assertRaisesRegex(ValueError, "pinned Lean"):
+                    model_environment(model, lean, root)
+
+    def test_final_check_embeds_exact_bytes_and_source(self):
+        data = bytes((0, 255, 42))
+        source = b"main() { return 42 }\n"
+        term = fixture(data, 42, True, "image", source)
+        self.assertIn("[0#8, 255#8, 42#8]", term)
+        self.assertIn("checkSource [109#8, 97#8", term)
+        self.assertIn("checkedLiteralProgram image_checked", term)
+        self.assertIn("image (42) = true := by decide +kernel", term)
+        self.assertIn("check image 43#8 = false", fixture(data, 43, False, "image"))
+        self.assertEqual(changed(data, 1, 9), bytes((0, 9, 42)))
+        self.assertEqual(data, bytes((0, 255, 42)))
+        with self.assertRaises(ValueError):
+            fixture(bytes(4097), 0, False, "image")
+
     def test_wp_requires_all_functions_and_all_goals(self):
         functions = ("write_encoded32", "put_displacement32", "put_relative32")
         annotations = "".join(f"[rte:annot] annotating function {f}\n" for f in functions)
@@ -32,17 +99,139 @@ class Verification(unittest.TestCase):
 
     def test_esbmc_covers_the_whole_window(self):
         for large in (False, True):
-            relocation, risc, heap, rows, divide = commands("esbmc", large)
+            relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, formats, *views, search, wide_search, scalar_search, comparison, mutation, divide, relation, encoding, spread, validation, trim8, trim16 = commands("esbmc", large)
             size = int(relocation[relocation.index("-D") + 1].split("=")[1])
             self.assertEqual(size, 32 if large else 8)
             self.assertGreater(int(relocation[relocation.index("--unwind") + 1]), size)
             self.assertEqual(risc[-1], "tests/verification/risc.c")
             self.assertEqual(rows[-1], "tests/verification/rows.c")
-            for cmd in (relocation, risc, heap, rows):
+            self.assertEqual(frames[-1], "tests/verification/frames.c")
+            self.assertEqual(origins[-1], "tests/verification/text_origins.c")
+            self.assertIn(f"ORIGIN_SLOTS={4 if large else 3}", origins)
+            self.assertEqual(dependencies[-1], "tests/verification/argument_layout.c")
+            self.assertIn(f"ARGUMENT_NODES={4 if large else 3}", dependencies)
+            self.assertEqual(join[-1], "tests/verification/text_join.c")
+            self.assertIn(f"JOIN_PARTS={4 if large else 3}", join)
+            self.assertEqual(result[-1], "tests/verification/text_result.c")
+            self.assertEqual(packets[-1], "tests/verification/argument_packets.c")
+            self.assertIn(f"PACKET_SLOTS={16 if large else 8}", packets)
+            self.assertEqual(cells[-1], "tests/verification/scalar_cells.c")
+            self.assertEqual(borrowed_windows[-1], "tests/verification/borrowed_windows.c")
+            self.assertIn(f"WINDOW_LIMIT={16 if large else 8}", borrowed_windows)
+            self.assertEqual(borrowed_text_windows[-1], "tests/verification/borrowed_text_windows.c")
+            self.assertIn(f"TEXT_WINDOW_LIMIT={16 if large else 8}", borrowed_text_windows)
+            slices, strided, offsets, dynamic = views[:5], views[5:13], views[13:21], views[21:]
+            self.assertEqual(len(slices), 5)
+            self.assertEqual(len(strided), 8)
+            self.assertEqual(len(offsets), 8)
+            self.assertEqual(formats[-1], "tests/verification/formats.c")
+            self.assertIn(f"FORMAT_PART_LIMIT={16 if large else 8}", formats)
+            self.assertEqual(text_loans[-1], "tests/verification/text_loans.c")
+            self.assertIn(f"LOAN_OPS={7 if large else 5}", text_loans)
+            self.assertEqual(len(dynamic), 9)
+            self.assertEqual(search[-1], "tests/verification/search.c")
+            self.assertIn(f"SEARCH_BYTES={8 if large else 4}", search)
+            self.assertEqual(int(search[search.index("--unwind") + 1]), 10 if large else 6)
+            self.assertEqual(wide_search[-1], "tests/verification/search.c")
+            self.assertIn("SEARCH_WIDTH=2", wide_search)
+            self.assertEqual(scalar_search[-1], "tests/verification/scalar_search.c")
+            self.assertIn(f"SEARCH_CELLS={8 if large else 4}", scalar_search)
+            self.assertEqual(comparison[-1], "tests/verification/scalar_compare.c")
+            self.assertIn(f"COMPARE_CELLS={8 if large else 4}", comparison)
+            self.assertEqual(mutation[-1], "tests/verification/scalar_mutation.c")
+            self.assertEqual(relation[-1], "tests/verification/type_relation.c")
+            self.assertEqual(encoding[-1], "tests/verification/unicode_encoding.c")
+            self.assertIn("--unsigned-overflow-check", encoding)
+            self.assertEqual(spread[-1], "tests/verification/principal_spread.c")
+            self.assertIn("--unsigned-overflow-check", spread)
+            self.assertEqual(validation[-1], "tests/verification/utf8_validation.c")
+            self.assertIn("--unsigned-overflow-check", validation)
+            for bits, trim in ((8, trim8), (16, trim16)):
+                self.assertEqual(trim[-1], "tests/verification/native_trim.c")
+                self.assertIn(f"TRIM_ENCODING={bits}", trim)
+                self.assertIn("--unsigned-overflow-check", trim)
+            for stride, cmd in zip((-16, -8, -3, -1, 0, 1, 3, 8, 16), dynamic):
+                self.assertEqual(cmd[-1], "tests/verification/dynamic_stride.c")
+                self.assertIn(f"SLICE_STRIDE={stride}", cmd)
+            for stride, cmd in zip((-16, -8, -3, -1, 1, 3, 8, 16), offsets):
+                self.assertEqual(cmd[-1], "tests/verification/strided_offsets.c")
+                self.assertIn(f"SLICE_STRIDE={stride}", cmd)
+            for step, cmd in zip((-8, -3, -2, -1, 1, 2, 3, 8), strided):
+                self.assertEqual(cmd[-1], "tests/verification/strided_slices.c")
+                self.assertIn(f"SLICE_STEP={step}", cmd)
+            for width, cmd in zip((0, 1, 2, 4, 8), slices):
+                self.assertEqual(cmd[-1], "tests/verification/slices.c")
+                self.assertIn(f"SLICE_WIDTH={width}", cmd)
+            for cmd in (relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, formats, *views, search, scalar_search, comparison, mutation):
                 self.assertIn("--unsigned-overflow-check", cmd)
-            for cmd in (relocation, risc, heap, rows, divide):
+            for cmd in (relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, formats, *views, search, scalar_search, comparison, mutation, divide):
                 self.assertIn("--overflow-check", cmd)
                 self.assertNotIn("--no-unwinding-assertions", cmd)
+
+    def test_proof_cache_tracks_transitive_headers_and_rejects_dynamic_includes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src/a.h").write_text('#include "b.h"\n')
+            (root / "src/b.h").write_text('enum { X=1 };\n')
+            (root / "src/unrelated.h").write_text('enum { U=1 };\n')
+            (root / "check.c").write_text('#include "a.h"\n#include <assert.h>\n')
+            command = ["esbmc", "-Isrc", "--64", "check.c"]
+            initial = local_sources(root, command)
+            self.assertEqual(set(initial), {"check.c", "src/a.h", "src/b.h"})
+            (root / "src/unrelated.h").write_text('enum { U=2 };\n')
+            self.assertEqual(initial, local_sources(root, command))
+            (root / "src/b.h").write_text('enum { X=2 };\n')
+            self.assertNotEqual(initial, local_sources(root, command))
+            (root / "src/a.h").write_text('#define HEADER "b.h"\n#include HEADER\n')
+            self.assertIsNone(local_sources(root, command))
+            (root / "src/a.h").write_text('#include <external.h>\n')
+            self.assertIsNone(local_sources(root, command))
+
+    def test_proof_cache_requires_exact_model_tool_and_valid_report(self):
+        ok = "** 0 of 1 properties failed, 1 passed\nVERIFICATION SUCCESSFUL\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests/verification").mkdir(parents=True)
+            (root / "tests/verification/run.py").write_text("runner-v1")
+            (root / "check.c").write_text("int main(void) { return 0; }")
+            tool = root / "esbmc"
+            elf = bytearray(120)
+            elf[:6] = b"\x7fELF\x02\x01"
+            struct.pack_into("<Q", elf, 32, 64)
+            struct.pack_into("<HH", elf, 54, 56, 1)
+            struct.pack_into("<I", elf, 64, 1)
+            tool.write_bytes(elf)
+            with patch("verification.proof_cache.shutil.which", return_value=str(tool)):
+                cache = ProofCache(root, root / "cache", "invoke-v1")
+            command = ["esbmc", "--64", "check.c"]
+            def model(timing, statement="RETURN: 0"):
+                return SimpleNamespace(returncode=0, stdout=f"Target with esbmclibc\nGOTO program creation time: {timing}s\n{statement}\nEND_FUNCTION\n")
+            with patch("verification.proof_cache.subprocess.run", side_effect=[model(1), model(2), model(3, "RETURN: 1")]):
+                key = cache.key(command)
+                self.assertIsNotNone(key)
+                self.assertEqual(key, cache.key(command))
+                self.assertNotEqual(key, cache.key(command))
+            (root / "tests/verification/run.py").write_text("new-unrelated-inventory")
+            with patch("verification.proof_cache.shutil.which", return_value=str(tool)):
+                same = ProofCache(root, root / "cache", "invoke-v1")
+                changed = ProofCache(root, root / "cache", "invoke-v2")
+            with patch("verification.proof_cache.subprocess.run", return_value=model(5)):
+                self.assertEqual(same.key(command), key)
+                self.assertNotEqual(changed.key(command), key)
+            cache.write(key, ok)
+            self.assertEqual(cache.read(key), ok)
+            with patch.object(cache, "key", return_value=key), patch("verification.run.subprocess.run") as runner:
+                self.assertTrue(run_command(("esbmc", command, False), cache)[0])
+                runner.assert_not_called()
+            cache.write(key, "VERIFICATION FAILED")
+            with patch.object(cache, "key", return_value=key), patch("verification.run.subprocess.run",
+                        return_value=SimpleNamespace(returncode=1, stdout="VERIFICATION FAILED")) as runner:
+                self.assertFalse(run_command(("esbmc", command, False), cache)[0])
+                runner.assert_called_once()
+            self.assertEqual(cache.read(key), "VERIFICATION FAILED")
+            tool.write_bytes(bytes(elf) + b"modified")
+            self.assertIsNone(cache.key(command))
 
     def test_runner_checks_status_and_report(self):
         for tool, status, text in [("lean", 1, ""), ("lean", 0, "warning: sorry"),
@@ -51,3 +240,18 @@ class Verification(unittest.TestCase):
                  patch("subprocess.run", return_value=SimpleNamespace(returncode=status, stdout=text)), \
                  patch("builtins.print"):
                 self.assertEqual(main(), 1)
+
+    def test_parallel_runner_checks_each_independent_harness(self):
+        expected = [tuple(cmd) for cmd in commands("esbmc", False)]
+        calls = []
+
+        def run(cmd, **kwargs):
+            calls.append(tuple(cmd))
+            if cmd[-1].endswith("heap.c"):
+                return SimpleNamespace(returncode=1, stdout="VERIFICATION FAILED")
+            return SimpleNamespace(returncode=0, stdout="** 0 of 1 properties failed, 1 passed\nVERIFICATION SUCCESSFUL\n")
+
+        with patch("sys.argv", ["run", "--tool", "esbmc", "--jobs", "4"]), \
+             patch("subprocess.run", side_effect=run), patch("builtins.print"):
+            self.assertEqual(main(), 1)
+        self.assertCountEqual(calls, expected)

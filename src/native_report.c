@@ -200,6 +200,32 @@ static const char *instruction(Program *p, Instruction *op) {
         if (op->tail == TAIL_CALL) return format("tail jump %s", op->callee->function->name->text);
         if (op->callee->function->parallel) return "parallel counted loop, single chunk on caller";
         if (inline_call(op)) return format("inline %s", op->callee->function->name->text);
+        if (op->callee->compact_call) {
+            bool aggregate = record(op->callee->result) != NULL;
+            for (int j = 0; j < op->callee->function->count; ++j)
+                aggregate |= record(op->callee->args[j]) != NULL;
+            return format("%s%s, %s register ABI", op->callee->function->inlining == NOINLINE_CALL ? "noinline " : "call ",
+                          op->callee->function->name->text, aggregate ? "aggregate" : "scalar");
+        }
+        if (op->callee->typed_arguments) {
+            bool dynamic = false, strided = false;
+            for (int j = 0; j < op->callee->arguments; ++j) {
+                if (!typed_list_argument(op->callee, j)) continue;
+                int32_t stride = op->callee->typed_list_strides[j];
+                dynamic |= stride == DYNAMIC_BYTE_STRIDE;
+                strided |= stride != DYNAMIC_BYTE_STRIDE && stride != (int32_t)typed_list_width(op->callee, j);
+            }
+            return format("%s%s, typed argument frame ABI%s%s%s%s%s%s%s", op->callee->function->inlining == NOINLINE_CALL ? "noinline " : "call ",
+                          op->callee->function->name->text, op->callee->typed_text_borrowed ? ", borrowed text leaf" : "",
+                          op->callee->typed_list_arguments ? ", packed list arguments" : "",
+                          op->callee->typed_text_result == TEXT_HOME_STATIC ? ", whole-text result (static)" :
+                          op->callee->typed_text_result == TEXT_HOME_OWNED ? ", whole-text result" :
+                          op->callee->typed_text_result == TEXT_HOME_SLICE ? ", 16-byte owned-text slice result" : "",
+                          op->callee->typed_list_result ? ", packed list result" : "",
+                          strided ? ", static borrowed byte stride" : "",
+                          dynamic ? ", 16-byte borrowed span, packed dynamic length/stride" : "",
+                          op->callee->typed_text_spans ? ", 16-byte borrowed text span" : "");
+        }
         if (op->callee->function->inlining == NOINLINE_CALL)
             return format("noinline %s", op->callee->function->name->text);
         return NULL;
@@ -403,6 +429,63 @@ void native_report(Program *p, Instance *i) {
     if (i->lowered) printf("  expanded to %u operations\n", i->lowered->count);
     for (Instruction *op = i->first; op; op = op->next) {
         const char *name = native_decision(p, op);
+        if (native_format_words(op) && i->storage && i->storage[op->dst].text_home ==
+            (op->imm >> 16 ? TEXT_HOME_STATIC : TEXT_HOME_OWNED))
+            name = op->imm >> 16 ? "interpolate using native packet and fixed stack buffer" :
+                                    "interpolate using native scalar and byte-span packet";
+        else if (op->op == TRANSCODE && i->storage && i->storage[op->dst].text_home == TEXT_HOME_OWNED)
+            name = "transcode into native whole-text header";
+        else if (op->op == STRING_OP && (op->imm & 255) >= STRIP && (op->imm & 255) <= RSTRIP &&
+                 i->storage && (i->storage[op->dst].text_home == TEXT_HOME_SPAN ||
+                                i->storage[op->dst].text_home == TEXT_HOME_SLICE))
+            name = i->storage[op->dst].text_home == TEXT_HOME_SPAN ?
+                "trim into 16-byte borrowed text span" : "trim into 16-byte retained text slice";
+        else if (text_kernel(op) == TEXT_VALIDATE && i->storage && i->storage[op->dst].text_home)
+            name = "validate native text span without allocation";
+        else if (op->op == STRING_OP && (op->imm & 255) <= LOWER && i->storage &&
+                 i->storage[op->dst].text_home == TEXT_HOME_OWNED)
+            name = "case conversion into native whole-text header";
+        else if (typed_scalar_format(op) && i->storage && i->storage[op->dst].text_home == TEXT_HOME_OWNED)
+            name = "scalar formatting into native whole-text header";
+        else if (wide_text_kernel(op) && i->storage && op->a && op->b &&
+                 i->storage[op->a].text_home && i->storage[op->b].text_home)
+            name = i->storage[op->a].text_home == TEXT_HOME_SPAN || i->storage[op->a].text_home == TEXT_HOME_SLICE ||
+                   i->storage[op->b].text_home == TEXT_HOME_SPAN || i->storage[op->b].text_home == TEXT_HOME_SLICE ?
+                "UTF-16 predicate using native spans" : "UTF-16 predicate using native whole-text headers";
+        else if (op->op == VIEW && i->storage && i->storage[op->dst].text_home == TEXT_HOME_SPAN)
+            name = i->storage[op->dst].text_wide ? "16-byte borrowed UTF-16 subview" : "16-byte borrowed text subview";
+        else if (op->op == VIEW && i->storage && i->storage[op->dst].text_home == TEXT_HOME_SLICE)
+            name = i->storage[op->dst].text_wide ? "16-byte owned UTF-16 slice, static two-byte stride" :
+                   "16-byte owned text slice, static byte stride";
+        else if (op->op == VIEW && i->storage && i->storage[op->dst].borrowed_list)
+            name = i->storage[op->dst].dynamic_slice ? "16-byte borrowed subview, packed dynamic length/stride" :
+                   format("16-byte borrowed subview, static byte stride %d", i->storage[op->dst].slice_stride);
+        else if (op->op == VIEW && i->storage && i->storage[op->dst].slice_home)
+            name = i->storage[op->dst].dynamic_slice ? "24-byte scalar slice, dynamic byte stride" :
+                   i->storage[op->dst].packed ? "16-byte contiguous scalar slice, static stride" :
+                   format("16-byte scalar slice, static byte stride %d", i->storage[op->dst].slice_stride);
+        if (p->arch == ARCH_AMD64 && i->storage) {
+            int searched = packed_search_list(op);
+            if (searched && (i->storage[searched].list_home || i->storage[searched].slice_home))
+                name = format("typed %s scalar list %s", i->storage[searched].packed || (i->storage[searched].list_home && !i->storage[searched].borrowed_list) ?
+                              "contiguous" : "strided", op->op == COUNT ? "count" : op->op == FIND ? "index" : "membership");
+            if (packed_comparison(op) && (i->storage[op->a].list_home || i->storage[op->a].slice_home) &&
+                (i->storage[op->b].list_home || i->storage[op->b].slice_home))
+                name = "typed scalar list comparison";
+            if (packed_extension(op) && (i->storage[op->a].list_home || i->storage[op->a].slice_home) &&
+                (i->storage[op->dst].list_home || i->storage[op->dst].slice_home))
+                name = "typed scalar list extension, copy on write";
+            int mutated = packed_mutation_list(op);
+            if (mutated && (i->storage[mutated].list_home || i->storage[mutated].slice_home) && name)
+                name = format("%s, typed scalar list", name);
+            TextKernel kernel = text_kernel(op);
+            if (name && (kernel == TEXT_FIND || kernel == TEXT_COUNT || kernel == TEXT_CONTAINS) &&
+                i->storage[op->a].text_home && (!op->b || i->storage[op->b].text_home))
+                name = format("%s, %s", name, i->storage[op->a].text_home == TEXT_HOME_SLICE ||
+                    (op->b && i->storage[op->b].text_home == TEXT_HOME_SLICE) ? "owned text slice" :
+                    i->storage[op->a].text_home == TEXT_HOME_SPAN ||
+                    (op->b && i->storage[op->b].text_home == TEXT_HOME_SPAN) ? "borrowed text span" : "whole-text header");
+        }
         if (!name) continue;
         printf("  line %u  %s", op->token->line, name);
         if (inline_call(op)) {

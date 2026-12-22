@@ -1,6 +1,7 @@
 #ifndef QS_HEAP_LAYOUT_H
 #define QS_HEAP_LAYOUT_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -19,6 +20,74 @@ enum {
 #endif
     POOL_MIN_ORDER = 5, POOL_MAX_ORDER = 28, REGION_HEADER = 88, RADIX_LIMIT = 1024
 };
+
+/*@ requires \valid(length);
+    assigns *length;
+    behavior fits:
+      assumes first <= MAX_LENGTH && second <= MAX_LENGTH - first;
+      ensures \result;
+      ensures *length == first + second && *length <= MAX_LENGTH;
+    behavior exceeds:
+      assumes first > MAX_LENGTH || second > MAX_LENGTH - first;
+      ensures !\result && *length == \old(*length);
+    complete behaviors;
+    disjoint behaviors;
+*/
+static inline bool checked_text_length(size_t first, size_t second, size_t *length) {
+    if (first > MAX_LENGTH || second > MAX_LENGTH - first) return false;
+    *length = first + second;
+    return true;
+}
+
+/* One length header, the statically known unit width, and a terminator.
+   Check locally when the caller has not already established these bounds. */
+static inline bool checked_text_storage(size_t length, size_t width, size_t *bytes) {
+    if ((width != 1 && width != 2) || length > MAX_LENGTH) return false;
+    size_t units = length + 1;
+    if (units > (width == 2 ? (SIZE_MAX - TEXT_PREFIX) / 2 : SIZE_MAX - TEXT_PREFIX)) return false;
+    *bytes = TEXT_PREFIX + units * width;
+    return true;
+}
+
+/*@ requires \valid(at);
+    assigns *at;
+    ensures \result ==> base != 0 && address >= base && *at == address - base &&
+                         *at <= length && count <= length - *at;
+    ensures !\result ==> *at == \old(*at);
+*/
+static inline bool checked_text_alias_offset(uintptr_t base, size_t length, uintptr_t address, size_t count, size_t *at) {
+    if (!base || address < base) return false;
+    uintptr_t offset = address - base;
+    if (offset > length || count > length - offset) return false;
+    *at = (size_t)offset;
+    return true;
+}
+
+/*@ requires \valid(at);
+    assigns *at;
+    behavior fits:
+      assumes count <= length;
+      ensures \result && *at + count <= length;
+      ensures starts ==> *at == 0;
+      ensures !starts ==> *at + count == length;
+    behavior exceeds:
+      assumes count > length;
+      ensures !\result && *at == \old(*at);
+    complete behaviors;
+    disjoint behaviors;
+*/
+static inline bool checked_affix_offset(size_t length, size_t count, bool starts, size_t *at) {
+    if (count > length) return false;
+    *at = starts ? 0 : length - count;
+    return true;
+}
+
+/*@ assigns \nothing;
+    ensures \result <==> used <= capacity && used + incoming <= capacity;
+*/
+static inline bool span_fits(size_t capacity, size_t used, size_t incoming) {
+    return used <= capacity && incoming <= capacity - used;
+}
 
 static inline unsigned class_index(size_t bytes) {
     if (bytes <= 64) return (unsigned)((bytes - 1) >> 4);

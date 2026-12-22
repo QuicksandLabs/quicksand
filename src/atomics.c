@@ -122,7 +122,7 @@ Ref atomic_argument(Check *s, Node *arg, Type type) {
     return (Ref){.slot = slot, .type = ATOMIC_REF, .stack_atomic = v != NULL};
 }
 
-static AtomicAction action(Token *t) {
+static AtomicAction named_action(Token *t) {
     if (is(t, "load")) return ATOM_LOAD;
     if (is(t, "store")) return ATOM_STORE;
     if (is(t, "add")) return ATOM_ADD;
@@ -134,7 +134,29 @@ static AtomicAction action(Token *t) {
     error(t, "unknown atomic operation '%s'", t->text);
 }
 
-static AtomicOrder memory_order(Node *arg, AtomicAction op) {
+static bool atomic_arithmetic(AtomicAction action) {
+    return action >= ATOM_ADD && action <= ATOM_FETCH_SUB;
+}
+
+AtomicAction atomic_action(Token *name, Type type) {
+    AtomicAction action = named_action(name);
+    if (atomic_arithmetic(action) && type == BOOL) error(name, "atomic arithmetic needs an integer");
+    return action;
+}
+
+unsigned atomic_arity(AtomicAction action) {
+    return action == ATOM_LOAD ? 0 : action == ATOM_CAS ? 2 : 1;
+}
+
+Type atomic_result(AtomicAction action, Type type) {
+    return action == ATOM_STORE ? VOID : action == ATOM_CAS ? BOOL : type;
+}
+
+bool atomic_can_overflow(AtomicAction action, Type type) {
+    return atomic_arithmetic(action) && !(type & WRAP);
+}
+
+AtomicOrder atomic_order(Node *arg, AtomicAction op) {
     if (!arg) return SEQUENTIAL;
     Token *site = arg->token;
     if (arg->next || (arg->name && !is(arg->name, "order")) || arg->a->kind != IDENT)
@@ -156,29 +178,27 @@ Ref atomic_method(Check *s, Node *n, Variable *v, AtomicCell *cell) {
     if (indirect != is(n->token, "->"))
         error(site, indirect ? "use '->' on an atomic pointer" : "use '.' on an atomic cell");
     Type type = v ? v->atomic : cell->type;
-    AtomicAction op = action(site);
-    bool arithmetic = op >= ATOM_ADD && op <= ATOM_FETCH_SUB;
-    if (arithmetic && type == BOOL) error(site, "atomic arithmetic needs an integer");
+    AtomicAction op = atomic_action(site, type);
     if (v) read_atomic(s, n->a->token, v);
     else query_reference(s->program, s->instance, n->a->token, cell->name, cell->type);
-    int arity = op == ATOM_LOAD ? 0 : op == ATOM_CAS ? 2 : 1;
+    unsigned arity = atomic_arity(op);
     Node *arg = n->b;
     Ref args[2] = {0};
-    for (int j = 0; j < arity; ++j) {
-        if (!arg || arg->name) error(site, "'%s' expects %d positional values", site->text, arity);
+    for (unsigned j = 0; j < arity; ++j) {
+        if (!arg || arg->name) error(site, "'%s' expects %u positional values", site->text, arity);
         Ref item = value(s, arg->a, type);
         args[j] = j + 1 == arity ? item : snapshot(s, arg->token, item, false);
         arg = arg->next;
     }
-    AtomicOrder order = memory_order(arg, op);
-    Type result = op == ATOM_STORE ? VOID : op == ATOM_CAS ? BOOL : type;
+    AtomicOrder order = atomic_order(arg, op);
+    Type result = atomic_result(op, type);
     int dst = result == VOID ? 0 : slots(s, site, 1);
     simulation_atomic(s, n);
     Instruction *ins = emit(s, site, ATOMIC_OP, dst, args[0].slot, args[1].slot, type | (op << 8) | (order << 16));
     ins->c = v ? v->ref.slot : 0;
     ins->cell = cell;
     if (indirect) ins->imm |= ATOMIC_INDIRECT;
-    if (arithmetic && !(type & WRAP)) {
+    if (atomic_can_overflow(op, type)) {
         ins->reasons = 1u << P_OVERFLOW;
         fallible(s, ins, PANIC);
     }

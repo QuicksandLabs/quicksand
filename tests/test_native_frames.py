@@ -13,7 +13,7 @@ class LeafFrames(CompilerCase):
 
     def leaf(self, name):
         text = self.code(name)
-        self.assertIn("<rt_stack_probe>", text)
+        self.assertRegex(text, r"<rt_stack_probe(?:_scalar)?>")
         self.assertNotRegex(text, r"\bcall\b")
         self.assertNotRegex(text, r"<rt_(?:enter|leave|reserve|drop|copy)")
         return text
@@ -46,6 +46,11 @@ for i in -1..2 {
                 report = self.command("stack").stdout.decode()
                 sizes = dict(re.findall(r"(?m)^(\w+): frame (\d+) bytes", report))
                 budgets = ", ".join(sizes[name] for name in names)
+                lowering = self.command("lower").stdout
+                packed = [int(f"call {name}, typed argument frame ABI, packed list arguments".encode() in lowering)
+                          for name in names]
+                self.assertEqual(packed, [0, 0, 0] if threaded else [1, 1, 1])
+                layouts = ", ".join(map(str, packed))
                 self.native_entries({name: int(self.leaf(name).split()[0], 16) for name in names})
                 (self.work / "guards.c").write_text("""
 #include "runtime.h"
@@ -57,6 +62,7 @@ int main(void) {
     Entry entries[] = {kernel, pinned, staged};
     size_t sizes[] = {""" + budgets + """};
     unsigned lines[] = {1, 5, 9};
+    bool packed[] = {""" + layouts + """};
     int32_t data[] = {37};
     for (unsigned j = 0; j < 3; ++j) {
         size_t size = sizes[j];
@@ -75,7 +81,8 @@ int main(void) {
                 };
                 size_t total;
                 bool exhausted = __builtin_add_overflow(used[n], size, &total) || total > ceiling;
-                int status = entries[j](&s, &out, args);
+                uint64_t packet[] = {(uintptr_t)data, 1, index};
+                int status = entries[j](&s, &out, packed[j] ? (Value *)(void *)packet : args);
                 if (exhausted) assert(status == PANIC && s.problem == P_STACK && !out.bits);
                 else if (index) assert(status == PANIC && s.problem == P_INDEX && s.line == lines[j] && !out.bits);
                 else assert(status == OK && !s.problem && out.bits == 37);
@@ -92,6 +99,125 @@ int main(void) {
                                 "-I", ROOT / "src", "-I", ROOT / "runtime", "code.S", "guards.c", "-o", "guards"],
                                cwd=self.work, check=True, timeout=15)
                 subprocess.run([self.work / "guards"], check=True, timeout=5)
+
+    def test_native_owned_text_slice_result_entry(self):
+        if not shutil.which("cc"):
+            self.skipTest("a C compiler is unavailable")
+        self.source("""
+noinline cut(str a, str b, int end) {
+    text = a+b
+    return text[1:end]
+}
+print(cut("abc","def",5))
+""")
+        self.assertIn(b"noinline cut, typed argument frame ABI, 16-byte owned-text slice result",
+                      self.command("lower").stdout)
+        listing = self.command("build", "--asm", "--no-cache").stdout.decode()
+        entry = int(self.code("cut").split()[0], 16)
+        drop = int(re.search(r"call 0x([0-9a-f]+) <rt_drop_slice>", listing)[1], 16)
+        self.native_entries({"cut": entry, "drop_slice": drop})
+        (self.work / "slice.c").write_text("""
+#include "runtime.h"
+#include <assert.h>
+#include <string.h>
+extern int cut(State *, PackedSlice *, const uint64_t *);
+extern void drop_slice(PackedSlice *);
+int main(void) {
+    struct { size_t length; unsigned char text[4]; } a = {3, "abc"}, b = {3, "def"};
+    uint64_t args[] = {(uintptr_t)&a,(uintptr_t)&b,5};
+    State state = {.limit = MAX_HEAP, .stack_limit = MAX_STACK};
+    PackedSlice out = {0};
+    assert(cut(&state, &out, args) == OK);
+    assert(out.allocation && out.length == 4 && out.offset == TEXT_PREFIX + 1);
+    assert(!memcmp(out.allocation->data + out.offset, "bcde", 4));
+    Allocation *held = out.allocation;
+    size_t used = state.heap;
+    args[2] = (uint64_t)-1;
+    assert(cut(&state, &out, args) == PANIC && state.problem == P_INDEX);
+    assert(out.allocation == held && out.length == 4 && state.heap == used);
+    assert(!state.stack && !state.frame);
+    drop_slice(&out);
+    assert(!out.allocation && !state.heap);
+    return 0;
+}
+""")
+        subprocess.run(["cc", "-std=c17", "-O2", "-Wall", "-Wextra", "-Werror",
+                        "-I", ROOT / "src", "-I", ROOT / "runtime", "code.S", "slice.c", "-o", "slice"],
+                       cwd=self.work, check=True, timeout=15)
+        subprocess.run([self.work / "slice"], check=True, timeout=5)
+
+    def test_native_borrowed_text_span_entry(self):
+        if not shutil.which("cc"):
+            self.skipTest("a C compiler is unavailable")
+        self.source("""
+noinline count_text(str text) { return text.len() }
+run(int n) {
+    text = "abcde"
+    print(count_text(text),count_text(text[1:n]))
+}
+run(4)
+""")
+        self.assertIn(b"noinline count_text, typed argument frame ABI, 16-byte borrowed text span",
+                      self.command("lower").stdout)
+        self.native_entries({"count_text": int(self.leaf("count_text").split()[0], 16)})
+        (self.work / "span.c").write_text("""
+#include "runtime.h"
+#include <assert.h>
+extern int count_text(State *, Value *, Value *);
+int main(void) {
+    unsigned char data[] = {'a','b',0,'c','d'};
+    for (unsigned j = 0; j <= sizeof(data); ++j) {
+        State state = {.stack_limit = MAX_STACK};
+        Value out = {0};
+        uint64_t words[] = {(uintptr_t)(j ? data : 0), j};
+        assert(count_text(&state,&out,(Value *)(void *)words) == OK);
+        assert(out.bits == j && !state.problem && !state.heap && !state.stack);
+    }
+    return 0;
+}
+""")
+        subprocess.run(["cc", "-std=c17", "-O2", "-Wall", "-Wextra", "-Werror",
+                        "-I", ROOT / "src", "-I", ROOT / "runtime", "code.S", "span.c", "-o", "span"],
+                       cwd=self.work, check=True, timeout=15)
+        subprocess.run([self.work / "span"], check=True, timeout=5)
+
+    def test_native_borrowed_span_static_and_dynamic_stride_words(self):
+        if not shutil.which("cc"):
+            self.skipTest("a C compiler is unavailable")
+        for dynamic in (False, True):
+            with self.subTest(dynamic=dynamic):
+                self.source("""noinline access_at(list(int) values, int index) { return values[index] }
+values = [3,10,19]
+print(access_at(values[::-1],0))
+""" + ("print(access_at(values,0))\n" if dynamic else ""))
+                report = self.command("lower").stdout
+                self.assertIn(b"packed dynamic length/stride" if dynamic else b"static borrowed byte stride", report)
+                self.native_entries({"access_at": int(self.leaf("access_at").split()[0], 16)})
+                (self.work / "span.c").write_text("""
+#include "runtime.h"
+#include "argument_layout.h"
+#include <assert.h>
+extern int access_at(State *, Value *, Value *);
+int main(void) {
+    int32_t values[] = {3,10,19};
+    for (unsigned j = 0; j <= 3; ++j) {
+        State state = {.stack_limit = MAX_STACK};
+        Value out = {0};
+        uint64_t words[] = {(uintptr_t)&values[2], """ +
+                    ("packet_span_word(3,-4)" if dynamic else "3") +
+                    """, j};
+        int status = access_at(&state,&out,(Value *)(void *)words);
+        if (j == 3) assert(status == PANIC && state.problem == P_INDEX && !out.bits);
+        else assert(status == OK && !state.problem && out.bits == (uint64_t)values[2-j]);
+        assert(!state.stack && !state.heap && values[0] == 3 && values[1] == 10 && values[2] == 19);
+    }
+    return 0;
+}
+""")
+                subprocess.run(["cc", "-std=c17", "-O2", "-Wall", "-Wextra", "-Werror",
+                                "-I", ROOT / "src", "-I", ROOT / "runtime", "code.S", "span.c", "-o", "span"],
+                               cwd=self.work, check=True, timeout=15)
+                subprocess.run([self.work / "span"], check=True, timeout=5)
 
     def test_borrowed_storage_and_view_strides(self):
         self.output("""first(list(int) xs, int k) { return xs[k] }
@@ -133,7 +259,8 @@ for k in -1..3 {
 print(xs)
 """, "4\nOutOfBounds\n12\n15\n22\n23\nOutOfBounds\n33\nOutOfBounds\nOutOfBounds\n[3, 10, 19]\n")
         self.assertNotIn("rep movs", self.leaf("offset"))
-        self.assertIn("rep movsq", self.leaf("local"))
+        self.assertNotIn("rep movsq", self.leaf("local"))
+        self.assertIn(b"call local, typed argument frame ABI, packed list arguments", self.command("lower").stdout)
 
     def test_stack_budget_just_below_and_at_each_call(self):
         source = """sum2(int a, int b) { return a+b }
@@ -185,9 +312,9 @@ for k in 0..2 {
         self.output(source, "2 2 0 0\n7\n7\nAssertionFailed\n-1\nOutOfBounds\n-1\n")
         code = self.leaf("lines")
         self.assertNotRegex(code, r"push (?:rbp|r14|r15)\b")
-        self.assertIn("<rt_fail>", self.leaf("guarded"))
+        self.assertIn("<rt_fail_code>", self.leaf("guarded"))
         self.assertIn("<rt_reserve>", self.code("limited"))
-        self.assertIn("<rt_catch>", self.code("protected"))
+        self.assertIn("<rt_catch_discard>", self.code("protected"))
         self.command("test")
         self.command("cover", "--format=json")
         self.assertEqual(code, self.leaf("lines"))
@@ -205,7 +332,8 @@ x = [1]
 print(work({args}), work({args}), x)
 """
         self.output(source, "240 240 [1]\n")
-        self.assertIn("rep movsq", self.leaf("work"))
+        self.assertNotIn("rep movsq", self.leaf("work"))
+        self.assertIn(b"call work, scalar register ABI", self.command("lower").stdout)
 
     def test_custom_limits_allocating_and_modifying_bodies_keep_frames(self):
         self.output("""bounded(list(int) xs) heap(0) { return xs[0] }
@@ -215,7 +343,12 @@ box(list(int) xs) { return xs }
 xs = [5]
 print(bounded(xs), edit(xs), grow(xs), box(xs), xs)
 """, "5 7 2 [5] [5]\n")
-        for name in ("bounded", "edit", "grow", "box"):
+        bounded = self.code("bounded")
+        self.assertIn("<rt_reserve>", bounded)
+        self.assertIn("<rt_leave_empty>", bounded)
+        self.assertNotIn("<rt_enter>", bounded)
+        self.assertNotIn("<rt_stack_probe>", bounded)
+        for name in ("edit", "grow", "box"):
             text = self.code(name)
             self.assertIn("<rt_leave_plain>", text)
             self.assertNotIn("<rt_leave>", text)

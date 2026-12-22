@@ -196,6 +196,28 @@ Function *typed_operator_candidate(Module *module, Token *site, Operator op, Typ
     return f;
 }
 
+Function *typed_index_candidate(Module *module, Token *site, Type receiver, const Type *indices,
+                                Node *const *literals, unsigned count, bool write, Type *arguments) {
+    if (count <= (unsigned)write || count >= MAX_ARGS || !operand_record(receiver)) return NULL;
+    Ref args[MAX_ARGS] = {reference(0, receiver)};
+    Check lookup = {.module = module};
+    for (unsigned j = 0; j < count; ++j) {
+        Type actual = indices[j];
+        if (literals[j]) {
+            if ((!write || j + 1 < count) && literals[j]->kind == UNARY)
+                error(literals[j]->token, "negative literal in an operator index");
+            Type hint = argument_hint(&lookup, write ? ITEM_SET : ITEM_GET, args, (int)count + 1, (int)j + 1);
+            actual = parse_literal(literals[j], hint, UNKNOWN).type;
+        }
+        if (!actual) return NULL;
+        if ((!write || j + 1 < count) && linear(actual)) error(site, "a linear value cannot be an index");
+        args[j + 1] = reference(0, actual);
+    }
+    Function *f = select_operation(module, site, write ? ITEM_SET : ITEM_GET, args, (int)count + 1);
+    for (unsigned j = 0; j <= count; ++j) arguments[j] = args[j].type;
+    return f;
+}
+
 Type declared_operator_result(Module *module, Token *site, Operator op, Type left, Type right) {
     Type arguments[2];
     Function *f = typed_operator_candidate(module, site, op, left, right, arguments);
