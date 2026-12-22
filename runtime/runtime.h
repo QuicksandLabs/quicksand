@@ -426,7 +426,12 @@ static inline State *heap_root(State *s) {
 void release(Value v);
 void release_rows(Allocation *p, const RowLayout *layout);
 void replace(Value *slot, Value v);
-int failure(State *s, Reason problem);
+int rt_fail_code(State *s, Reason problem);
+void rt_catch_discard(State *s);
+
+static inline __attribute__((always_inline)) int failure(State *s, Reason problem) {
+    return rt_fail_code(s, problem);
+}
 void rt_enter(Value *frame, Value *args, size_t count, size_t slots);
 void rt_take_arguments(Value *frame, Value *args, size_t count, size_t slots);
 void rt_tail_enter(Value *frame, Value *args, size_t count, size_t slots, Value *exchange);

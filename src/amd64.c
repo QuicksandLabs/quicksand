@@ -596,13 +596,13 @@ static void signal_failure(Encoder *e, Instruction *op, Reason reason) {
     if (e->frame_mode != FULL_FRAME) {
         if (op->target) fatal("invalid local failure in leaf frame");
         if (!e->leaf_failure) e->leaf_failure = allocate(sizeof(Label));
-        load_constant(e, 8, reason);
+        load_constant(e, SI, reason);
         branch(e, 0, e->leaf_failure);
         return;
     }
     runtime_context(e, op);
-    load_constant(e, 8, reason);
-    invoke_helper(e, op, rt_fail);
+    load_constant(e, SI, reason);
+    invoke_helper(e, op, rt_fail_code);
     branch(e, 0, op->target);
 }
 
@@ -855,6 +855,14 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (op->a || op->imm == P_CUSTOM || op->imm == E_CUSTOM) break;
         signal_failure(e, op, (Reason)op->imm);
         return;
+    case CATCH:
+        if (!op->dst) {
+            runtime_context(e, op);
+            invoke_helper(e, op, rt_catch_discard);
+            return;
+        }
+        status = false;
+        break;
     case IF_CPU:
         state_operand(e, op->imm < 256 ? 0xf6 : 0xf7, 0, FACILITIES_OFFSET);
         if (op->imm < 256) byte(e, (unsigned char)op->imm);
@@ -1036,7 +1044,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (op->pins) preserve_pins(e, op->pins, true);
         check(e, op->target);
         return;
-    case DB_CAP: case DB_ONLY: case EXIT_SCOPE: case OPEN_VIEW: case LENGTH: case CATCH:
+    case DB_CAP: case DB_ONLY: case EXIT_SCOPE: case OPEN_VIEW: case LENGTH:
     case TABLE_STEP: case TABLE_CLEAR: case TABLE_EQUAL:
     case TEXT: case TEXT16: case COMPARE: case SUBSTRING: case POINTER_EQUAL:
     case OPEN_NODES: case CLOSE_NODES: case NODE_FREE: case ARENA_RESET:
@@ -1074,7 +1082,6 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     runtime_context(e, op);
     if (depth && !output) encode(e, 0x48, 0x89, 0xc6);
-    else if (op->op == CATCH && !op->dst) encode(e, 0x31, 0xf6);
     else address(e, 6, op->dst);
     if (op->op == TEXT || op->op == TEXT16)
         literal_units(e, 2, op->text, op->imm, op->op == TEXT16 ? 2 : 1);
@@ -1367,7 +1374,7 @@ static void function(Encoder *e, Instance *i) {
         adjust_frame(e, frame + header, false);
         restore_registers(e, i);
         byte(e, 0xe9);
-        runtime_reference(e, rt_fail);
+        runtime_reference(e, rt_fail_code);
     }
     if (e->coverage) cover_exits(e);
 }

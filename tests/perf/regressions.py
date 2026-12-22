@@ -104,6 +104,19 @@ consume() {{
 }}
 consume()
 """, f"{35 * loops}\n".encode(), b"sample\nvalue\n" * loops),
+        "handled-integer": Case(f"""
+consume() {{
+    int64 total = 0
+    for i in 1..{loops * 2} {{
+        match read_int(stdin) {{
+            ok(n) => total += n
+            err(InvalidInteger _) => total += 1
+        }}
+    }}
+    print(total)
+}}
+consume()
+""", f"{43 * loops}\n".encode(), b"42\ninvalid\n" * loops),
         "typed-frame-input": Case(f"""
 collect() stack(4096) {{
     int64 total = 0

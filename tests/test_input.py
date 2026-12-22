@@ -341,6 +341,45 @@ outer()
         self.assertEqual(self.command("run", stdin=b"retained\n42\n").stdout,
                          b"StackOverflow\nretained\n")
 
+    def test_code_only_failures_and_discarded_payloads(self):
+        self.source("""
+show() stack(1024) {
+    match read_int(stdin) {
+        ok(n) => print(n + 1)
+        err(InvalidInteger _) => print("invalid")
+        none => print("empty")
+    }
+}
+show()
+""")
+        for level in (1, 2, 3, 4):
+            with self.subTest(level=level):
+                target = f"--target=v{level}"
+                report = self.command("stack", target).stdout
+                frame = re.search(rb"show: frame (\d+) bytes", report)
+                self.assertIsNotNone(frame)
+                self.assertLessEqual(int(frame[1]), 192)
+                listing = self.command("build", "--asm", "--no-cache", target).stdout
+                self.assertIn(b"<rt_fail_code>", listing)
+                self.assertIn(b"<rt_catch_discard>", listing)
+                self.assertIn(b"<rt_leave_empty>", listing)
+                self.assertNotRegex(listing, rb"<rt_(?:fail|catch)>")
+                if level < 4:
+                    self.assertEqual(self.command("run", target, stdin=b"42\n").stdout, b"43\n")
+                    self.assertEqual(self.command("run", target, stdin=b"bad\n").stdout, b"invalid\n")
+                    self.assertEqual(self.command("run", target, stdin=b"").stdout, b"empty\n")
+                    failure = self.command("run", target, stdin=b"2147483647\n", status=1)
+                    self.assertEqual(failure.stderr, b"panic at line 4: IntegerOverflow\n")
+        self.source("""
+fail() { panic("custom") }
+match fail() { panic(_) => print("handled") }
+match fail() { panic(e) => print(e) }
+""")
+        self.assertEqual(self.command("run").stdout, b"handled\ncustom\n")
+        listing = self.command("build", "--asm").stdout
+        for helper in (b"rt_catch_discard", b"rt_catch", b"rt_fail"):
+            self.assertIn(b"<" + helper + b">", listing)
+
     def test_descriptor_free_scalar_limit_and_failure(self):
         self.source("""
 show() stack(1024) { int64 x = read_int(stdin); print(x + 1) }

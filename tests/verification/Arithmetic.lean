@@ -154,4 +154,25 @@ theorem wholeSelfAppendDisjoint (length source destination : Nat) (sourceBound :
     source < length + destination := by
   omega
 
+structure CaughtOutcome where
+  tag : Nat
+  reason : Nat
+  primaryOwner : Bool
+  secondaryOwner : Bool
+
+def discardCaught (outcome : CaughtOutcome) : CaughtOutcome × Nat :=
+  (⟨0, 0, false, false⟩,
+    (if outcome.primaryOwner then 1 else 0) + (if outcome.secondaryOwner then 1 else 0))
+
+theorem discardCaughtResets (outcome : CaughtOutcome) :
+    (discardCaught outcome).1.tag = 0 ∧ (discardCaught outcome).1.reason = 0 ∧
+    (discardCaught outcome).1.primaryOwner = false ∧ (discardCaught outcome).1.secondaryOwner = false := by
+  simp [discardCaught]
+
+theorem discardCaughtOwnerBound (outcome : CaughtOutcome) :
+    (discardCaught outcome).2 ≤ 2 := by
+  cases outcome with
+  | mk tag reason primary secondary =>
+    cases primary <;> cases secondary <;> simp [discardCaught]
+
 end Quicksand

@@ -81,7 +81,7 @@ Value reason_view(unsigned problem, const Value *payload) {
     return bytes(text.bytes, (int64_t)text.length);
 }
 
-int failure(State *s, Reason problem) {
+int rt_fail_code(State *s, Reason problem) {
     if (custom_reason(s->problem)) replace(&s->reason, (Value){0});
     s->problem = problem;
     s->tag = families(1u << problem);
@@ -341,14 +341,26 @@ int rt_fail(State *s, Value *unused, Value *reason, Value *other, unsigned probl
     return (int)s->tag;
 }
 
-void rt_catch(State *s, Value *dst) {
-    if (dst) replace(dst, reason_view(s->problem, &s->reason));
-    else if (custom_reason(s->problem)) release(s->reason);
+static inline __attribute__((always_inline)) void clear_caught(State *s) {
     s->reason = (Value){0};
     release(s->secondary.reason);
     s->secondary = (Diagnostic){0};
     s->tag = OK;
     s->problem = R_OK;
+}
+
+void rt_catch_discard(State *s) {
+    if (custom_reason(s->problem)) release(s->reason);
+    clear_caught(s);
+}
+
+void rt_catch(State *s, Value *dst) {
+    if (!dst) {
+        rt_catch_discard(s);
+        return;
+    }
+    replace(dst, reason_view(s->problem, &s->reason));
+    clear_caught(s);
 }
 
 void rt_copy(State *s, Value *dst, Value *src) {

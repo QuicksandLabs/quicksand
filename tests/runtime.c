@@ -541,12 +541,24 @@ static void diagnostic_payload(State *s) {
     assert(rt_fail(s, NULL, &text, NULL, E_CUSTOM) == ERROR);
     release(text);
     assert(s->reason.owner);
-    assert(failure(s, E_READ) == ERROR);
+    assert(rt_fail_code(s, E_READ) == ERROR);
     assert(s->problem == E_READ && !s->reason.bits && !s->reason.owner && !s->heap);
     text = (Value){0};
     rt_catch(s, &text);
     assert(text.length == 10 && !memcmp(data(text), "ReadFailed", 10));
     release(text);
+    text = (Value){0};
+    assert(allocate_value(s, &text, 4, STR) == OK);
+    memcpy(data(text), "oops", 4);
+    text.length = 4;
+    assert(rt_fail(s, NULL, &text, NULL, P_CUSTOM) == PANIC);
+    release(text);
+    assert(s->reason.owner && s->heap);
+    rt_catch_discard(s);
+    assert(!s->tag && s->problem == R_OK && !s->reason.owner && !s->heap);
+    assert(rt_fail_code(s, E_INTEGER) == ERROR);
+    rt_catch_discard(s);
+    assert(!s->tag && s->problem == R_OK && !s->reason.owner && !s->heap);
 }
 
 static void restricted_input(State *s) {

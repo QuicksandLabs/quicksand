@@ -964,6 +964,9 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
         case FAIL:
             if (op->a || !op->imm || op->imm >= R_COUNT || op->imm == P_CUSTOM || op->imm == E_CUSTOM) return false;
             break;
+        case CATCH:
+            if (op->dst) return false;
+            break;
         case TEXT: case DROP:
             if (!whole_storage(fn, op->dst)) return false;
             break;

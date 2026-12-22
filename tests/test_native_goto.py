@@ -211,7 +211,7 @@ print(step(Add(), 5), step(Sub(), 7), step(End(), 99))
         code = self.listing("step")
         self.assertIn("jmp rcx", code)
         self.assertIn("cmovae", code)
-        self.assertIn("<rt_fail>", code)
+        self.assertIn("<rt_fail_code>", code)
 
     def test_nullary_union_shape_rejections(self):
         self.reject("union Mode { A(); B() }\ngoto [x][A()]\nx: print(1)", "one label per variant")
