@@ -515,9 +515,9 @@ typedef struct {
     unsigned offset;
     uint8_t reg;
     uint8_t length_reg : 5, list_home : 1, slice_home : 1, dynamic_slice : 1;
-    uint8_t vector_reg;
+    uint8_t vector_reg : 5, borrowed_list : 1;
     bool narrow : 1, packed : 1, vector : 1, inherited_layout : 1, memory_operand : 1, zero_offset : 1;
-    uint8_t text_home : 2, borrowed_list : 1;
+    uint8_t text_home : 2;
     union {
         uint64_t immediate;
         int32_t slice_stride;
