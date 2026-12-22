@@ -437,6 +437,9 @@ void native_report(Program *p, Instance *i) {
             name = "transcode into native whole-text header";
         else if (typed_scalar_format(op) && i->storage && i->storage[op->dst].text_home == TEXT_HOME_OWNED)
             name = "scalar formatting into native whole-text header";
+        else if (wide_text_kernel(op) && i->storage && op->a && op->b &&
+                 i->storage[op->a].text_home && i->storage[op->b].text_home)
+            name = "UTF-16 predicate using native whole-text headers";
         else if (op->op == VIEW && i->storage && i->storage[op->dst].text_home == TEXT_HOME_SPAN)
             name = "16-byte borrowed text subview";
         else if (op->op == VIEW && i->storage && i->storage[op->dst].text_home == TEXT_HOME_SLICE)

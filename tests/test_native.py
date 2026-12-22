@@ -918,6 +918,29 @@ consume()
         self.assertIn(b"<rt_extend_text_spans>", listing)
         self.assertEqual(self.command("run", stdin=b"abcabc\n").stdout, b"[bca]bca [abcabc]abcabc\n")
 
+    def test_native_wide_predicates_preserve_code_unit_semantics(self):
+        self.source("""
+noinline inspect(tainted utf16 text, utf16 query) {
+    print(text == query, text.startswith(query), text.endswith(query),
+          text.count(query), query in text, text.index(query) ?? -1)
+}
+noinline order(utf16 a, utf16 b) { print(a > b, a == b, b < a) }
+consume() {
+    text = utf16(read_line(stdin))
+    inspect(text, utf16("é"))
+    inspect(text, utf16("z"))
+    order(utf16("Ā"), utf16("ÿ"))
+}
+consume()
+""")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        for helper in (b"rt_compare_whole16", b"rt_affix_whole16", b"rt_find_whole16",
+                       b"rt_count_whole16", b"rt_contains_whole16"):
+            self.assertIn(b"<" + helper + b">", listing)
+        self.assertNotIn(b"<rt_find_text16>", listing)
+        self.assertEqual(self.command("run", stdin="é𐐨é\n".encode()).stdout,
+                         b"false true true 2 true 0\nfalse false false 0 false -1\ntrue false true\n")
+
     def test_native_wide_text_call_headers_and_results(self):
         self.source("""
 noinline widen(tainted str text) { return utf16(text) }

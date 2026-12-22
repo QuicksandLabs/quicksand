@@ -1103,6 +1103,30 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         check(e, op->target);
         return;
     }
+    TextKernel wide_kernel = wide_text_kernel(op);
+    if (wide_kernel && e->function->storage[op->a].text_home &&
+        e->function->storage[op->b].text_home) {
+        static const size_t wide_routines[] = {
+            [TEXT_COMPARE] = rt_compare_whole16,
+            [TEXT_AFFIX] = rt_affix_whole16,
+            [TEXT_FIND] = rt_find_whole16,
+            [TEXT_COUNT] = rt_count_whole16,
+            [TEXT_CONTAINS] = rt_contains_whole16
+        };
+        if (wide_kernel == TEXT_FIND) location(e, op->token);
+        runtime_context(e, op);
+        whole_text_pointer(e, SI, op->a);
+        whole_text_pointer(e, DX, op->b);
+        if (wide_kernel != TEXT_FIND && wide_kernel != TEXT_COUNT)
+            load_constant(e, CX, (unsigned)op->imm);
+        invoke_helper(e, op, wide_routines[wide_kernel]);
+        if (wide_kernel == TEXT_FIND) {
+            encode(e, 0x85, 0xd2);
+            branch(e, 0x85, op->target);
+        }
+        store_scalar(e, op->dst, AX);
+        return;
+    }
     TextKernel kernel = text_kernel(op);
     if ((kernel == TEXT_COMPARE || kernel == TEXT_AFFIX || kernel == TEXT_FIND ||
          kernel == TEXT_COUNT || kernel == TEXT_CONTAINS) &&

@@ -497,4 +497,7 @@ theorem nativeTextTerminator (length width byte : Nat)
     8 + length * width + byte < 8 + (length + 1) * width := by
   rcases unitWidth with rfl | rfl <;> omega
 
+theorem wideAffixByteBounds (length count offset : Nat)
+    (inside : offset + count ≤ length) : 2 * offset + 2 * count ≤ 2 * length := by omega
+
 end Quicksand

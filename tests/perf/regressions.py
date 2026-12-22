@@ -456,6 +456,23 @@ consume() {{
 }}
 consume()
 """, f"{(11 * loops) & 0x7fffffff} hé𐐨\n".encode(), "hé𐐨\n".encode()),
+        "native-wide-predicate-frames": Case(f"""
+noinline measure(tainted utf16 text, utf16 needle) {{
+    tainted wrap int result = (tainted wrap int)text.count(needle)
+    result += (tainted wrap int)(text.index(needle) ?? -1)
+    if text.startswith(needle) {{ result += 1 }}
+    if needle in text {{ result += 1 }}
+    if text != needle {{ result += 1 }}
+    return result
+}}
+consume() {{
+    text = utf16(read_line(stdin))
+    tainted wrap int total = 0
+    for i in 1..{loops} {{ total += measure(text,utf16("é𐐨")) }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(5 * loops) & 0x7fffffff}\n".encode(), "é𐐨é𐐨é\n".encode()),
         "native-wide-call-frames": Case(f"""
 noinline widen(tainted str text) {{ return utf16(text) }}
 noinline narrow(tainted utf16 text) {{ return str(text) }}

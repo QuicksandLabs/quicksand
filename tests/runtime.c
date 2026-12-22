@@ -944,6 +944,65 @@ static void native_transcoding(State *s) {
     assert(!s->heap);
 }
 
+static void native_wide_predicates(State *s) {
+    struct { size_t length; uint16_t units[7]; } text = {7, {233, 0xd801, 0xdc28, 233, 0xd801, 0xdc28, 233}};
+    struct { size_t length; uint16_t units[3]; } pat = {3, {233, 0xd801, 0xdc28}};
+    struct { size_t length; uint16_t units[1]; } a = {1, {256}}, b = {1, {255}}, end = {1, {233}};
+    unsigned char *hay = (unsigned char *)&text, *needle = (unsigned char *)&pat;
+    unsigned char *left = (unsigned char *)&a, *right = (unsigned char *)&b;
+    assert(rt_compare_whole16(s, left, right, GT << 8));
+    assert(rt_compare_whole16(s, right, left, LT << 8));
+    assert(rt_compare_whole16(s, left, left, EQ << 8));
+    assert(rt_compare_whole16(s, NULL, NULL, EQ << 8));
+    assert(rt_affix_whole16(s, hay, needle, STARTS));
+    assert(!rt_affix_whole16(s, hay, needle, ENDS));
+    assert(rt_affix_whole16(s, hay, (unsigned char *)&end, ENDS));
+    assert(rt_find_whole16(s, hay, needle).bits == 0);
+    assert(rt_count_whole16(s, hay, needle) == 2);
+    assert(rt_count_whole16(s, hay, NULL) == 8);
+    assert(rt_contains_whole16(s, needle, hay, 0));
+    assert(!rt_contains_whole16(s, needle, hay, 1));
+    assert(rt_find_whole16(s, hay, left).reason == R_ABSENT);
+    rt_catch(s, NULL);
+    assert(!s->heap);
+    /* Exercise the shared two-way pattern path above the short cutoff. */
+    struct { size_t length; uint16_t units[80]; } long_text = {.length = 80}, long_pattern = {.length = 18};
+    for (size_t j = 0; j < 80; ++j) long_text.units[j] = (uint16_t)(j % 2 ? 233 : 256);
+    for (size_t j = 0; j < 18; ++j) long_pattern.units[j] = (uint16_t)(j % 2 ? 233 : 256);
+    assert(rt_count_whole16(s, (unsigned char *)&long_text, (unsigned char *)&long_pattern) == 4);
+    assert(rt_find_whole16(s, (unsigned char *)&long_text, (unsigned char *)&long_pattern).bits == 0);
+    for (unsigned trial = 0; trial < 128; ++trial) {
+        long_text.length = random_bits() % 80;
+        long_pattern.length = random_bits() % 24;
+        for (size_t j = 0; j < long_text.length; ++j)
+            long_text.units[j] = (uint16_t)(255 + random_bits() % 4);
+        for (size_t j = 0; j < long_pattern.length; ++j)
+            long_pattern.units[j] = (uint16_t)(255 + random_bits() % 4);
+        int64_t first = -1;
+        size_t count = 0;
+        if (!long_pattern.length) {
+            first = 0;
+            count = long_text.length + 1;
+        } else {
+            for (size_t at = 0; at + long_pattern.length <= long_text.length;) {
+                if (!memcmp(long_text.units + at, long_pattern.units, 2 * long_pattern.length)) {
+                    if (first < 0) first = (int64_t)at;
+                    ++count;
+                    at += long_pattern.length;
+                } else ++at;
+            }
+        }
+        unsigned char *h = (unsigned char *)&long_text, *p = (unsigned char *)&long_pattern;
+        ScalarNumber found = rt_find_whole16(s, h, p);
+        if (first < 0) {
+            assert(found.reason == R_ABSENT);
+            rt_catch(s, NULL);
+        } else assert(!found.reason && found.bits == (uint64_t)first);
+        assert(rt_count_whole16(s, h, p) == count);
+        assert(rt_contains_whole16(s, p, h, 0) == (first >= 0));
+    }
+}
+
 static void native_wide_joins(State *s) {
     unsigned char *a = NULL, *b = NULL, *out = NULL, *alias = NULL;
     static const unsigned char first[] = {0xc3, 0xa9, 0};
@@ -3245,6 +3304,7 @@ int main(void) {
     native_interpolation_parts(&s);
     native_transcoding(&s);
     native_wide_joins(&s);
+    native_wide_predicates(&s);
     whole_text_comparisons(&s);
     borrowed_text_spans(&s);
     owned_text_slices(&s);

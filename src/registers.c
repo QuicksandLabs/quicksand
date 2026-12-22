@@ -410,7 +410,8 @@ static unsigned text_result_kind(Instance *i, unsigned depth) {
 }
 
 static bool text_predicate_shape(Instance *i, Instruction *op) {
-    TextKernel kernel = text_kernel(op);
+    TextKernel kernel = wide_text_kernel(op);
+    if (!kernel) kernel = text_kernel(op);
     return ((kernel == TEXT_FIND && op->target) ||
             ((kernel == TEXT_COMPARE || kernel == TEXT_AFFIX || kernel == TEXT_COUNT || kernel == TEXT_CONTAINS) &&
              !op->reasons && !op->target)) && !op->c && op->dst > i->arguments && op->dst < i->slots &&
@@ -2426,6 +2427,9 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 text_slot_width(fn, ranges, op->dst, width);
                 text_slot_width(fn, ranges, op->a, width);
                 text_slot_width(fn, ranges, op->b, width);
+            } else if (text_predicate_shape(fn, op) && wide_text_kernel(op)) {
+                text_slot_width(fn, ranges, op->a, 2);
+                text_slot_width(fn, ranges, op->b, 2);
             } else if (op->op == PRINT && string((Type)op->imm))
                 text_slot_width(fn, ranges, op->a, (unsigned)text_width((Type)op->imm));
         }

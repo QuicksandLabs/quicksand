@@ -84,7 +84,7 @@ class Verification(unittest.TestCase):
 
     def test_esbmc_covers_the_whole_window(self):
         for large in (False, True):
-            relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, formats, *views, search, scalar_search, comparison, mutation, divide = commands("esbmc", large)
+            relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, formats, *views, search, wide_search, scalar_search, comparison, mutation, divide = commands("esbmc", large)
             size = int(relocation[relocation.index("-D") + 1].split("=")[1])
             self.assertEqual(size, 32 if large else 8)
             self.assertGreater(int(relocation[relocation.index("--unwind") + 1]), size)
@@ -117,6 +117,8 @@ class Verification(unittest.TestCase):
             self.assertEqual(search[-1], "tests/verification/search.c")
             self.assertIn(f"SEARCH_BYTES={8 if large else 4}", search)
             self.assertEqual(int(search[search.index("--unwind") + 1]), 10 if large else 6)
+            self.assertEqual(wide_search[-1], "tests/verification/search.c")
+            self.assertIn("SEARCH_WIDTH=2", wide_search)
             self.assertEqual(scalar_search[-1], "tests/verification/scalar_search.c")
             self.assertIn(f"SEARCH_CELLS={8 if large else 4}", scalar_search)
             self.assertEqual(comparison[-1], "tests/verification/scalar_compare.c")

@@ -509,6 +509,25 @@ static inline TextKernel text_kernel(Instruction *op) {
     return NO_TEXT_KERNEL;
 }
 
+/* The byte-kernel classification also drives byte-specific range and SIMD
+   optimizations. Keep wide fixed-width native kernels distinct. */
+static inline TextKernel wide_text_kernel(Instruction *op) {
+    Type low = op->imm & 255;
+    switch (op->op) {
+    case FIND: return wide_string(low) ? TEXT_FIND : NO_TEXT_KERNEL;
+    case COUNT: return wide_string(low) ? TEXT_COUNT : NO_TEXT_KERNEL;
+    case SUBSTRING: return op->imm & WIDE_TEXT ? TEXT_CONTAINS : NO_TEXT_KERNEL;
+    case COMPARE:
+        if (wide_string(low) && ((op->imm >> 8) & 255) != CONTAINS) return TEXT_COMPARE;
+        break;
+    case STRING_OP:
+        if (wide_string(op->imm >> 8) && (low == STARTS || low == ENDS)) return TEXT_AFFIX;
+        break;
+    default: break;
+    }
+    return NO_TEXT_KERNEL;
+}
+
 enum { TEXT_HOME_VALUE, TEXT_HOME_LITERAL, TEXT_HOME_OWNED, TEXT_HOME_STATIC, TEXT_HOME_SPAN, TEXT_HOME_SLICE };
 enum { DYNAMIC_BYTE_STRIDE = INT32_MIN };
 
