@@ -5,6 +5,7 @@
 #include "context.h"
 #include "pipeline.h"
 #include "effects.h"
+#include "members.h"
 #include <string.h>
 
 #include "type_solver.h"
@@ -16,7 +17,7 @@ typedef struct FlowBinding {
     Token *name;
     unsigned type;
     const struct FlowBinding *previous;
-    bool writable, table_value;
+    bool writable, table_value, fixed;
     Type atomic;
 } FlowBinding;
 
@@ -1515,6 +1516,7 @@ typedef struct {
     unsigned (*tail_result)(void *, const FlowBinding *, Node *, unsigned);
     ResultFlow (*precheck)(void *, const FlowBinding *, Node *, unsigned, unsigned);
     ResultFlow (*loop_body)(void *, const FlowBinding *, Node *, unsigned, unsigned);
+    unsigned (*fixed_binding)(void *, const FlowBinding *, Node *, unsigned, const FlowBinding *);
 } FlowDriver;
 
 static void merge_result(const FlowDriver *driver, void *driver_state, ResultFlow *flow,
@@ -1578,6 +1580,20 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
                 *entry = (FlowBinding){.name = name, .type = item, .previous = bindings, .writable = n->mode == 2};
                 bindings = entry;
             }
+        } else if (n->kind == ASSIGN && n->bound && n->type && !n->name && !n->row_layout &&
+                   n->a->kind == IDENT && n->mode != 3 && driver->fixed_binding) {
+            Token *name = n->a->token;
+            if (scope_parameter(function, name) >= 0 || local_binding(bindings, name) ||
+                (!n->mode && function->explicit_locals)) {
+                driver->reject(name, "this fixed local binding in principal inference");
+                return (ResultFlow){0};
+            }
+            unsigned type = driver->fixed_binding(driver_state, bindings, n, depth, NULL);
+            if (type == flow_unknown) return (ResultFlow){0};
+            FlowBinding *entry = count < INLINE_LOCALS ? &locals[count++] : allocate(sizeof(*entry));
+            *entry = (FlowBinding){.name = name, .type = type, .previous = bindings,
+                                   .writable = n->mode != 1, .fixed = true};
+            bindings = entry;
         } else if (plain_binding(n)) {
             Token *name = n->a->token;
             const FlowBinding *prior = local_binding(bindings, name);
@@ -1585,6 +1601,11 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
                 if (!prior || !prior->writable) {
                     driver->reject(name, "assignment to this binding in principal inference");
                     return (ResultFlow){0};
+                }
+                if (prior->fixed && driver->fixed_binding) {
+                    if (driver->fixed_binding(driver_state, bindings, n, depth, prior) == flow_unknown)
+                        return (ResultFlow){0};
+                    continue;
                 }
                 unsigned type = driver->expression(driver_state, bindings, n->b, depth, true);
                 if (type == flow_unknown || !driver->store(driver_state, type, prior, name))
@@ -1785,10 +1806,127 @@ static bool symbolic_loop_bound(void *state, const FlowBinding *bindings, Node *
     return true;
 }
 
+static const DimensionExpression *dimension_expression(const PrincipalScope *scope, Node *n, unsigned depth) {
+    if (depth >= PRINCIPAL_DEPTH) error(n->token, "principal size nesting limit reached");
+    DimensionExpression *value = allocate(sizeof(*value));
+    value->site = n->token;
+    if (n->kind == IDENT && scope->formals) {
+        uint64_t mask = scope->dimensions;
+        while (mask) {
+            unsigned index = (unsigned)__builtin_ctzll(mask);
+            mask &= mask - 1;
+            if (!is(n->token, scope->function->scheme->formals[index].name->text)) continue;
+            value->kind = DIMENSION_FORMAL;
+            value->formal = scope->formals[index];
+            return value;
+        }
+    }
+    if (n->kind == LITERAL && n->token->kind == NUMBER && !n->name) {
+        Literal number = parse_literal(n, UNKNOWN, UNKNOWN);
+        if (number.type != I32) unsupported(n->token, "this integer width in principal fixed size inference");
+        value->kind = DIMENSION_LITERAL;
+        value->bits = number.bits;
+        return value;
+    }
+    if (builtin_named(scope->function, scope->locals, n, "floordiv")) {
+        Node *a = n->b, *b = a ? a->next : NULL;
+        if (!b || b->next || a->name || b->name || a->mode || b->mode)
+            unsupported(n->token, "these compile-time floor division arguments");
+        value->kind = DIMENSION_BINARY;
+        value->op = FLOOR_DIV;
+        value->left = dimension_expression(scope, a->a, depth + 1);
+        value->right = dimension_expression(scope, b->a, depth + 1);
+        return value;
+    }
+    if ((n->kind == UNARY && (n->mode == POS || n->mode == NEG)) ||
+        (n->kind == BINARY && (n->mode == ADD || n->mode == SUB || n->mode == MUL ||
+                              n->mode == FLOOR_DIV || n->mode == MOD))) {
+        value->kind = n->kind == BINARY ? DIMENSION_BINARY : DIMENSION_UNARY;
+        value->op = n->mode;
+        value->left = dimension_expression(scope, n->a, depth + 1);
+        if (n->kind == BINARY) value->right = dimension_expression(scope, n->b, depth + 1);
+        return value;
+    }
+    unsupported(n->token, "this compile-time expression in principal fixed size inference");
+}
+
+static TypeTermId fixed_dimension(TypeSolver *solver, const PrincipalScope *scope, Node *bound) {
+    const DimensionExpression *expr = dimension_expression(scope, bound, 0);
+    if (expr->kind == DIMENSION_FORMAL) return expr->formal;
+    if (expr->kind == DIMENSION_LITERAL)
+        return type_size(solver, (uint32_t)expr->bits, bound->token);
+    return type_computed_size(solver, expr, bound->token);
+}
+
+static unsigned symbolic_fixed_binding(void *state, const FlowBinding *locals, Node *n, unsigned depth,
+                                       const FlowBinding *prior) {
+    SymbolicDriver *driver = state;
+    Inference *s = driver->inference;
+    TypeSolver *solver = s->solver;
+    PrincipalScope scope = driver->scope;
+    scope.locals = locals;
+    Token *site = n->a->token;
+    Node *initial = n->b;
+    TypeTermId storage, dimension;
+    bool empty = initial->kind == ARRAY && initial->mode == ARRAY_ZERO;
+    bool zero = empty || (initial->kind == LITERAL && initial->token->kind == NUMBER &&
+                          !strcmp(initial->token->text, "0"));
+    if (prior) {
+        storage = prior->type;
+        dimension = type_arguments_of(type_term(solver, storage))[0];
+    } else {
+        dimension = fixed_dimension(solver, &scope, n->bound);
+        if (string(n->type)) {
+            if (n->text_access == TEXT_GROW) error(site, "a fixed string cannot grow");
+            storage = type_fixed_text(solver, n->type, dimension, site);
+        } else {
+            TypeTermId layout;
+            if (scope.formals && generic_variable(n->type, scope.function->scheme->count))
+                layout = generic_layout(solver, n->type, scope.formals, site);
+            else if (type_plain_list(n->type))
+                layout = concrete_shape(s, n->type, scope.function->module, site, depth + 1);
+            else unsupported(site, "this fixed local layout in principal inference");
+            storage = zero ? type_fixed_record_list(solver, layout, dimension, site) :
+                             type_fixed_list(solver, layout, dimension, site);
+        }
+    }
+    const TypeTerm *target = type_term(solver, storage);
+    if (target->kind == TEXT_CAPACITY_SHAPE) {
+        if (empty) return storage;
+    } else if (target->kind == LIST_SHAPE && target->count) {
+        TypeTermId item = target->result;
+        if (zero) {
+            if (prior) (void)type_fixed_record_list(solver, storage, dimension, site);
+            return storage;
+        }
+        if (initial->kind == ARRAY) {
+            uint32_t count = 0;
+            for (Node *value = initial->a; value; value = value->next) {
+                TypeTermId actual = expression_type(s, &scope, value, depth + 1);
+                type_require_subtype(solver, actual, item, value->token);
+                ++count;
+            }
+            TypeTermId actual = type_size(solver, count, initial->token);
+            type_require_subtype(solver, actual, dimension, initial->token);
+            type_require_subtype(solver, dimension, actual, initial->token);
+            return storage;
+        }
+    } else fatal("invalid fixed binding storage");
+    TypeTermId source = expression_type(s, &scope, initial, depth + 1);
+    TypeTermId guard = type_fixed_initializer(solver, storage, scope.effects, site);
+    type_require_subtype(solver, source, guard, initial->token);
+    return storage;
+}
+
 static bool symbolic_store(void *state, unsigned src, const FlowBinding *storage, Token *site) {
     SymbolicDriver *s = state;
     if (storage->table_value) type_effect_add(s->inference->solver, s->scope.effects, 0, true);
-    type_require_store(s->inference->solver, src, storage->type, site);
+    TypeSolver *solver = s->inference->solver;
+    const TypeTerm *type = type_term(solver, storage->type);
+    if (type->kind == TEXT_CAPACITY_SHAPE || (type->kind == LIST_SHAPE && type->count)) {
+        TypeTermId guard = type_fixed_initializer(solver, storage->type, s->scope.effects, site);
+        type_require_subtype(solver, src, guard, site);
+    } else type_require_store(solver, src, storage->type, site);
     return true;
 }
 
@@ -1796,6 +1934,9 @@ static bool symbolic_update(void *state, const FlowBinding *locals, Node *n, uns
     SymbolicDriver *s = state;
     PrincipalScope scope = s->scope;
     scope.locals = locals;
+    const TypeTerm *target = type_term(s->inference->solver, storage);
+    if (target->kind == TEXT_CAPACITY_SHAPE || (target->kind == LIST_SHAPE && target->count))
+        error(n->token, "a fixed collection cannot change size");
     unsigned right = n->b ? expression_type(s->inference, &scope, n->b, depth + 1) : storage;
     unsigned result = symbolic_operation(s->inference, &scope, n->mode, storage, right, true, n->token);
     type_require_store(s->inference->solver, result, storage, n->a->token);
@@ -1976,7 +2117,7 @@ static ResultFlow symbolic_loop_body(void *, const FlowBinding *, Node *, unsign
 static const FlowDriver symbolic_driver = {
     symbolic_expression, symbolic_evaluate, symbolic_tuple_item, symbolic_iterate, symbolic_loop_bound, symbolic_test, symbolic_store, symbolic_update, symbolic_write_place, symbolic_annotation, symbolic_freeze,
     symbolic_join, symbolic_step, symbolic_reject, symbolic_match_statement, symbolic_predicate_clause, symbolic_bare_result, symbolic_bind_iteration, symbolic_atomic_declaration,
-    symbolic_tail_result, symbolic_precheck, symbolic_loop_body
+    symbolic_tail_result, symbolic_precheck, symbolic_loop_body, symbolic_fixed_binding
 };
 
 static ResultFlow symbolic_loop_body(void *state, const FlowBinding *bindings, Node *body,
@@ -2763,7 +2904,7 @@ static void concrete_reject(Token *site, const char *what) {
 
 static const FlowDriver concrete_driver = {
     concrete_expression, concrete_evaluate, NULL, NULL, NULL, concrete_test, concrete_store, concrete_update, NULL, concrete_annotation, concrete_freeze,
-    concrete_join, concrete_step, concrete_reject, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+    concrete_join, concrete_step, concrete_reject, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
 };
 
 static TypeAtomSet exact_statements(Program *p, ExactScope frame, Node *body, ExactBudget *budget) {
@@ -2860,6 +3001,25 @@ Type principal_result_seed(Program *p, Function *f, Node *body, const Type *args
     return inferred;
 }
 
+static void print_dimension(const Inference *s, const DimensionExpression *expr) {
+    switch (expr->kind) {
+    case DIMENSION_LITERAL: printf("%d", (int32_t)expr->bits); break;
+    case DIMENSION_FORMAL: print_shape(s, expr->formal); break;
+    case DIMENSION_UNARY:
+        printf("%s(", operator_name(expr->op));
+        print_dimension(s, expr->left);
+        printf(")");
+        break;
+    case DIMENSION_BINARY:
+        printf("(");
+        print_dimension(s, expr->left);
+        printf(" %s ", operator_name(expr->op));
+        print_dimension(s, expr->right);
+        printf(")");
+        break;
+    }
+}
+
 void principal_type(Program *p, const char *name) {
     prepare_atomics(p);
     Function *f = principal_select(p, name);
@@ -2890,6 +3050,13 @@ void principal_type(Program *p, const char *name) {
         printf(" <: ");
         print_shape(s, edge.upper);
         printf("\n");
+    }
+    for (const ComputedSize *size = type_computed_sizes(s->solver); size; size = size->next) {
+        printf("  size ");
+        print_shape(s, size->output);
+        printf(" = ");
+        print_dimension(s, size->expression);
+        printf(" (checked positive integer)\n");
     }
     bool open;
     unsigned effects = type_effects(s->solver, type->effects, &open);

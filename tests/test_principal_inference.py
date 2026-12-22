@@ -1511,6 +1511,53 @@ match big("long") { panic(e) => print(e) ok(v) => print(v) }
         self.assertIn(b"OutOfBounds", self.report(source, "big").stdout)
         self.assertNotIn(b"OutOfBounds", self.report(source, "small_input").stdout)
 
+    def test_principal_fixed_local_storage_and_reassignment(self):
+        source = """
+local(int x) {
+    int values[3] = [x,2,3]
+    values = [4,x,6]
+    int zeros[3]
+    zeros[1] = x
+    str[8] label = "hi"
+    label = "hello"
+    return sizeof values, values[1],zeros[1],label.len()
+}
+print(local(9))
+"""
+        self.source(source)
+        expected = b"(12, 9, 9, 5)\n"
+        self.assertEqual(self.command("run").stdout, expected)
+        self.assertEqual(self.command("run", "--check-principal", "local").stdout, expected)
+        bad = "bad() { int values[2] = [1,2,3]; return values }"
+        self.assertIn(b"incompatible generic sizes", self.report(bad,"bad",1).stderr)
+
+    def test_principal_dependent_fixed_local_storage(self):
+        source = """
+generic N
+pad(str[N] text) {
+    char bytes[N + 1] = text
+    return bytes,N,sizeof bytes
+}
+generic N
+scratch(int xs[N]) {
+    int values[floordiv(N * 2, 2)] = xs
+    return values[0],sizeof values
+}
+print(pad("xyz"),scratch([9,8,7]))
+"""
+        self.source(source)
+        expected = b"([120, 121, 122, 0], 3, 4) (9, 12)\n"
+        self.assertEqual(self.command("run").stdout, expected)
+        for name in ("pad", "scratch"):
+            self.assertEqual(self.command("run", "--check-principal", name).stdout, expected)
+        self.assertIn(b"(checked positive integer)", self.report(source, "scratch").stdout)
+
+    def test_principal_computed_fixed_size_errors(self):
+        for expression in ("2 - 2", "floordiv(1, 0)", "2147483647 + 1"):
+            source = f"bad() {{ int values[{expression}] = 0; return values }}"
+            with self.subTest(expression=expression):
+                self.assertIn(b"fixed size", self.report(source,"bad",1).stderr)
+
     def test_nominal_generic_values_keep_the_same_layout(self):
         self.source("""
 class Item { int id }

@@ -152,4 +152,19 @@ theorem textCapacityGuardNecessary (source target : Nat) :
   · intro h length bound
     exact Nat.le_trans bound h
 
+/-- A positive known source capacity is sufficient for a zero-padded
+byte array with one extra unit. The checked dimension computation must
+first establish that addition fits the source integer representation. -/
+theorem paddedTextFits (length capacity : Nat) (valid : length ≤ capacity)
+    (fits : capacity + 1 ≤ 2147483647) :
+    length ≤ capacity + 1 ∧ 0 < capacity + 1 ∧ capacity + 1 ≤ 2147483647 := by
+  omega
+
+/-- Exact fixed lengths computed from a dimension agree with a
+separately established literal cardinality only when both equalities
+are satisfied. -/
+theorem computedDimensionAgreement (n computed actual : Nat)
+    (evaluation : computed = n * 2) (witness : actual = computed) :
+    actual = n * 2 := by omega
+
 end Quicksand.PrincipalConstraints

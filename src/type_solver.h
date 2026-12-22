@@ -63,6 +63,24 @@ typedef struct TypeOperation {
     struct TypeOperation *next;
 } TypeOperation;
 
+typedef enum { DIMENSION_LITERAL, DIMENSION_FORMAL, DIMENSION_UNARY, DIMENSION_BINARY } DimensionKind;
+typedef struct DimensionExpression {
+    DimensionKind kind;
+    Token *site;
+    Operator op;
+    TypeTermId formal;
+    uint64_t bits;
+    const struct DimensionExpression *left, *right;
+} DimensionExpression;
+
+typedef struct ComputedSize {
+    const DimensionExpression *expression;
+    TypeTermId output;
+    Token *site;
+    bool solved;
+    struct ComputedSize *next;
+} ComputedSize;
+
 typedef struct TypeSolver TypeSolver;
 typedef TypeTermId (*TypeOverloadInference)(void *context, Function *function,
                                             const Type *arguments, unsigned count, Token *site);
@@ -102,9 +120,12 @@ void type_require_layout(TypeSolver *s, TypeTermId operand, Token *site);
 bool type_plain_list(Type type);
 TypeTermId type_list_shape(TypeSolver *s, TypeTermId element, Token *site);
 TypeTermId type_size(TypeSolver *s, uint32_t length, Token *site);
+TypeTermId type_computed_size(TypeSolver *s, const DimensionExpression *expression, Token *site);
+const ComputedSize *type_computed_sizes(const TypeSolver *s);
 TypeTermId type_fixed_list(TypeSolver *s, TypeTermId list, TypeTermId dimension, Token *site);
 TypeTermId type_fixed_record_list(TypeSolver *s, TypeTermId list, TypeTermId dimension, Token *site);
 TypeTermId type_fixed_guard(TypeSolver *s, TypeTermId formal, EffectRowId effects, Token *site);
+TypeTermId type_fixed_initializer(TypeSolver *s, TypeTermId formal, EffectRowId effects, Token *site);
 TypeTermId type_fixed_text(TypeSolver *s, Type type, TypeTermId capacity, Token *site);
 TypeTermId type_iterable_shape(TypeSolver *s, TypeTermId element, EffectRowId effects, bool generator, Token *site);
 TypeTermId type_predicate_join(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site);

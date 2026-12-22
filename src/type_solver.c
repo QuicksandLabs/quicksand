@@ -3,6 +3,7 @@
 #include "check.h"
 #include "effects.h"
 #include "links.h"
+#include "numeric.h"
 #include <string.h>
 #include <stdlib.h>
 
@@ -44,6 +45,7 @@ typedef struct TextCapacityGuard {
     TypeTermId actual, expected;
     EffectRowId effects;
     Token *site;
+    bool literal;
     struct TextCapacityGuard *next;
 } TextCapacityGuard;
 
@@ -56,6 +58,7 @@ struct TypeSolver {
     TypeEquality *same;
     TypeDefault *defaults;
     TextCapacityGuard *text_guards;
+    ComputedSize *dimensions;
     unsigned store_count, operation_count, same_count;
     TypeOperation *operations, *last_operation;
     TypeOverloadInference overload_inference;
@@ -1147,19 +1150,38 @@ static uint32_t literal_text_units(const TypeTerm *term, Type target, Token *sit
 }
 
 static void defer_text_capacity_guard(TypeSolver *s, TypeTermId actual, TypeTermId expected,
-                                      EffectRowId effects, Token *site) {
+                                      EffectRowId effects, Token *site, bool literal) {
     TextCapacityGuard *guard = allocate(sizeof(*guard));
-    *guard = (TextCapacityGuard){actual, expected, effects, site, s->text_guards};
+    *guard = (TextCapacityGuard){actual, expected, effects, site, literal, s->text_guards};
     s->text_guards = guard;
 }
 
 static void solve_text_capacity_guards(TypeSolver *s) {
     for (const TextCapacityGuard *guard = s->text_guards; guard; guard = guard->next) {
         Type a = type_single_atom(s, guard->actual), b = type_single_atom(s, guard->expected);
-        if (!(a & SIZE_ARGUMENT) || !(b & SIZE_ARGUMENT) ||
-            (a & ~SIZE_ARGUMENT) > (b & ~SIZE_ARGUMENT))
-            type_reason_add(s, guard->effects, 1u << P_INDEX);
+        bool known = (a & SIZE_ARGUMENT) && (b & SIZE_ARGUMENT);
+        bool too_large = known && (a & ~SIZE_ARGUMENT) > (b & ~SIZE_ARGUMENT);
+        if (guard->literal) {
+            if (too_large) error(guard->site, "string literal exceeds fixed capacity in principal inference");
+        } else if (!known || too_large) type_reason_add(s, guard->effects, 1u << P_INDEX);
     }
+}
+
+static void guard_text_length(TypeSolver *s, TypeTermId source, Type type, TypeTermId expected,
+                              EffectRowId effects, Token *site) {
+    const TypeTerm *from = type_term(s, source);
+    if (from->kind == TEXT_CAPACITY_SHAPE) {
+        TypeTermId actual = type_arguments_of(from)[0];
+        defer_text_capacity_guard(s, actual, expected, effects, site, false);
+    } else if (from->kind == LITERAL_SHAPE && string(from->atom)) {
+        uint32_t units = literal_text_units(from, type, site);
+        if (units) {
+            TypeTermId actual = type_size(s, units, site);
+            defer_text_capacity_guard(s, actual, expected, effects, site, true);
+        }
+    } else if (from->kind == ATOM_SHAPE && string(from->atom))
+        type_reason_add(s, effects, 1u << P_INDEX);
+    else error(site, "a fixed string parameter requires a string in principal inference");
 }
 
 static void solve_fixed_guard(TypeSolver *s, TypeTermId source, const TypeTerm *guard, Token *site) {
@@ -1170,22 +1192,20 @@ static void solve_fixed_guard(TypeSolver *s, TypeTermId source, const TypeTerm *
         Type type = formal->atom;
         TypeTermId expected = type_arguments_of(formal)[0];
         TypeTermId base = type_atom(s, type, site);
-        if (from->kind == TEXT_CAPACITY_SHAPE) {
-            TypeTermId actual = type_arguments_of(from)[0];
-            defer_text_capacity_guard(s, actual, expected, effects, site);
-        } else if (from->kind == LITERAL_SHAPE && string(from->atom)) {
-            uint32_t units = literal_text_units(from, type, site);
-            Type limit = type_single_atom(s, expected);
-            if (!(limit & SIZE_ARGUMENT)) fatal("fixed string guard requires a known capacity");
-            if (units > (limit & ~SIZE_ARGUMENT))
-                error(site, "string literal exceeds fixed capacity in principal inference");
-        } else if (from->kind == ATOM_SHAPE && string(from->atom))
-            type_reason_add(s, effects, 1u << P_INDEX);
-        else error(site, "a fixed string parameter requires a string in principal inference");
+        guard_text_length(s, source, type, expected, effects, site);
         type_require_subtype(s, source, base, site);
         return;
     }
     if (formal->kind != LIST_SHAPE || !formal->count) fatal("invalid fixed parameter guard");
+    if (guard->fresh && (from->kind == TEXT_CAPACITY_SHAPE || from->kind == LITERAL_SHAPE ||
+                         from->kind == ATOM_SHAPE) && byte_string(from->atom)) {
+        Type item = type_single_atom(s, formal->result);
+        if (unqualified(item) != U8 || ((from->atom & TAINT) && !(item & TAINT)))
+            error(site, "a byte string initializes only a compatible fixed byte array");
+        guard_text_length(s, source, STR, type_arguments_of(formal)[0], effects, site);
+        return;
+    }
+
     if (from->kind == LIST_SHAPE && from->count) {
         type_require_subtype(s, source, target, site);
         return;
@@ -1366,13 +1386,48 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
     return i;
 }
 
+static bool dimension_value(TypeSolver *s, const DimensionExpression *expression, uint64_t *value) {
+    if (expression->kind == DIMENSION_LITERAL) {
+        *value = expression->bits;
+        return true;
+    }
+    if (expression->kind == DIMENSION_FORMAL) {
+        Type size = type_single_atom(s, expression->formal);
+        if (!size) return false;
+        if (!(size & SIZE_ARGUMENT)) error(expression->site, "expected a generic size");
+        *value = size & ~SIZE_ARGUMENT;
+        return true;
+    }
+    uint64_t left, right = 0;
+    if (!dimension_value(s, expression->left, &left)) return false;
+    if (expression->kind == DIMENSION_BINARY && !dimension_value(s, expression->right, &right)) return false;
+    if (calculate(I32, expression->op, left, right, value) != VALID)
+        error(expression->site, "invalid checked integer arithmetic in fixed size");
+    return true;
+}
+
+static bool solve_dimensions(TypeSolver *s) {
+    bool changed = false;
+    for (ComputedSize *entry = s->dimensions; entry; entry = entry->next) {
+        if (entry->solved) continue;
+        uint64_t value;
+        if (!dimension_value(s, entry->expression, &value)) continue;
+        if (!value || value > MAX_LENGTH) error(entry->site, "a fixed size requires a positive constant integer");
+        TypeTermId term = type_size(s, (uint32_t)value, entry->site);
+        type_require_subtype(s, term, entry->output, entry->site);
+        type_require_subtype(s, entry->output, term, entry->site);
+        entry->solved = changed = true;
+    }
+    return changed;
+}
+
 void type_solve(TypeSolver *s) {
     unsigned next = 1;
     bool defaulted;
     do {
         do {
             next = solve_type_edges(s, next);
-        } while (solve_operations(s, false) || solve_operations(s, true));
+        } while (solve_dimensions(s) || solve_operations(s, false) || solve_operations(s, true));
         defaulted = false;
         for (TypeDefault *entry = s->defaults; entry; entry = entry->next) {
             TypeSlot *slot = &s->nodes[entry->term];
@@ -1559,6 +1614,18 @@ TypeTermId type_size(TypeSolver *s, uint32_t length, Token *site) {
     return id;
 }
 
+TypeTermId type_computed_size(TypeSolver *s, const DimensionExpression *expression, Token *site) {
+    TypeTermId output = type_variable(s, site);
+    ComputedSize *entry = allocate(sizeof(*entry));
+    *entry = (ComputedSize){expression, output, site, false, s->dimensions};
+    s->dimensions = entry;
+    return output;
+}
+
+const ComputedSize *type_computed_sizes(const TypeSolver *s) {
+    return s->dimensions;
+}
+
 TypeTermId type_fixed_list(TypeSolver *s, TypeTermId list, TypeTermId dimension, Token *site) {
     const TypeTerm *term = type_term(s, list);
     TypeTermId item;
@@ -1601,6 +1668,12 @@ TypeTermId type_fixed_guard(TypeSolver *s, TypeTermId formal, EffectRowId effect
     s->nodes[id].term.result = formal;
     s->nodes[id].term.effects = effects;
     return id;
+}
+
+TypeTermId type_fixed_initializer(TypeSolver *s, TypeTermId formal, EffectRowId effects, Token *site) {
+    TypeTermId guard = type_fixed_guard(s, formal, effects, site);
+    s->nodes[guard].term.fresh = true;
+    return guard;
 }
 
 static void freeze_children(TypeSolver *s, TypeTermId field, Token *site) {
@@ -1735,6 +1808,10 @@ void type_require_layout(TypeSolver *s, TypeTermId operand, Token *site) {
 }
 
 void type_check_indexes(TypeSolver *s, bool concrete) {
+    if (concrete)
+        for (const ComputedSize *entry = s->dimensions; entry; entry = entry->next)
+            if (!entry->solved) unsupported(entry->site, "an unresolved fixed size expression in principal inference");
+
     for (TypeTermId id = 0; id < s->node_count; ++id) {
         const TypeTerm *access = &s->nodes[id].term;
         if (access->kind == LAYOUT_SHAPE) {
@@ -1753,7 +1830,7 @@ void type_check_indexes(TypeSolver *s, bool concrete) {
             Type item = fixed_item_representation(s, access->result);
             if (dimension && !(dimension & SIZE_ARGUMENT)) error(access->field, "expected a generic size");
             if (access->fixed_scalar && item && !integer(item) && !floating(item) && unqualified(item) != BOOL)
-                error(access->field, "fixed record array requires a scalar element");
+                error(access->field, "fixed array requires a scalar element");
             if (concrete && (!dimension || !item))
                 unsupported(access->field, "an unresolved fixed array layout in principal inference");
             continue;
