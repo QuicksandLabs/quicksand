@@ -190,6 +190,33 @@ f(wrap int seed, int count) {
 print(f(12345, 60000))
 """, self.lcg(12345, 60000))
 
+    def test_scalar_slice_bounds_and_pin_preservation(self):
+        self.source("""
+window(list(int) values, int lo, int hi, int stride) {
+    ebx int keep = lo + hi
+    print(values[lo:hi:stride], values[::-1], keep)
+}
+window([2,3,4,5,6], 1, 5, 2)
+""")
+        for level in (1, 2, 3, 4):
+            with self.subTest(level=level):
+                target = f"--target=v{level}"
+                listing = self.command("build", "--asm", "--no-cache", target).stdout
+                self.assertIn(b"<rt_view_words>", listing)
+                self.assertNotIn(b"<rt_view>", listing)
+                if level < 4:
+                    self.assertEqual(self.command("run", target).stdout, b"[3, 5] [6, 5, 4, 3, 2] 6\n")
+        self.source("""
+window(str text, int lo, int hi, int step) { print(text[lo:hi:step]) }
+window("abcdefgh", 1, 7, 3)
+""")
+        self.assertEqual(self.command("run").stdout, b"be\n")
+        self.source("""
+window(str text, int lo, int hi, int step) { print(text[lo:hi:step]) }
+window("abcdefgh", 1, 7, 0)
+""")
+        self.assertIn(b"InvalidStride", self.command("run", status=1).stderr)
+
     def test_mutable_views(self):
         self.output("""
 items = [0, 1, 2, 3, 4, 5, 6, 7, 8]

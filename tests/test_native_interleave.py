@@ -73,6 +73,27 @@ for n in 0..72 {{ check(n) }}
             with self.subTest(factor=factor):
                 self.output(source, "\n".join(expected) + "\n")
 
+    def test_inline_slice_bounds_remain_packed_after_expansion(self):
+        self.source("""
+inline total(list(int) xs) {
+    answer = 0
+    for x in xs[::-2] { answer += x }
+    return answer
+}
+outer(list(int) xs) {
+    result = 0
+    peel(2) interleave(3) for x in xs {
+        result += x + total(xs)
+    }
+    print(result)
+}
+outer([1,2,3,4,5,6])
+""")
+        self.assertEqual(self.command("run").stdout, b"93\n")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertGreater(listing.count(b"<rt_view_words>"), 1)
+        self.assertNotIn(b"<rt_view>", listing)
+
     def test_source_order_bounds_budget_and_inline_failures(self):
         source = """
 inline observe(int x) {

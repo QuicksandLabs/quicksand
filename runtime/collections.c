@@ -411,11 +411,9 @@ static bool boundary16(Value text, int64_t pos) {
     return pos == 0 || pos == text.length || unit_kind(read_unit16(data(text) + pos * 2)) != LOW_SURROGATE;
 }
 
-int rt_view(State *s, Value *dst, Value *base, Value *bounds, unsigned flags) {
+int rt_view_words(State *s, Value *dst, Value *base, const int64_t *bounds, unsigned flags) {
     int64_t len = base->length;
-    int64_t lo = signed_bits(bounds[0].bits);
-    int64_t hi = signed_bits(bounds[1].bits);
-    int64_t step = signed_bits(bounds[2].bits);
+    int64_t lo = bounds[0], hi = bounds[1], step = bounds[2];
     if (step == 0 || (step < 0 && !(flags & REL_STEP))) return failure(s, P_STRIDE);
     if ((lo < 0 && !(flags & RELATIVE)) || (hi < 0 && !(flags & REL_END)))
         return failure(s, P_INDEX);
@@ -446,6 +444,11 @@ int rt_view(State *s, Value *dst, Value *base, Value *bounds, unsigned flags) {
     v.length = size;
     replace(dst, v);
     return OK;
+}
+
+int rt_view(State *s, Value *dst, Value *base, Value *bounds, unsigned flags) {
+    const int64_t words[] = {signed_bits(bounds[0].bits), signed_bits(bounds[1].bits), signed_bits(bounds[2].bits)};
+    return rt_view_words(s, dst, base, words, flags);
 }
 
 int rt_reverse(State *s, Value *v, Value *a, Value *b, unsigned type) {

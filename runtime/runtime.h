@@ -555,5 +555,6 @@ int rt_rows_reverse(State *s, Value *base);
 int rt_rows_order(State *s, Value *dst, Value *base, Value *unused, unsigned initialize);
 int rt_rows_sort(State *s, Value *base, Value *order);
 int rt_view(State *s, Value *dst, Value *base, Value *bounds, unsigned flags);
+int rt_view_words(State *s, Value *dst, Value *base, const int64_t *bounds, unsigned flags);
 
 #endif

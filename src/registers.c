@@ -15,7 +15,7 @@ typedef struct {
     union { int available, text_group; };
     int group;
     uint8_t second, third, vector;
-    bool pinned : 1, constant : 1, narrow : 1, scalar : 1, loaded : 1, shared : 1, text_use : 1, text_owned : 1, text_literal : 1;
+    bool pinned : 1, constant : 1, narrow : 1, scalar : 1, loaded : 1, shared : 1, text_use : 1, text_owned : 1, text_literal : 1, compact_word : 1;
 } Range;
 
 typedef struct {
@@ -393,7 +393,15 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         if (!op->native) {
             if (op->op == LABEL && !branch_label(op->target)) continue;
             if (typed_scalar_print(op)) touch(&ranges[op->a], pc, block, weight, false);
-            else if (typed_integer_input(op)) {
+            else if (whole_text && op->op == VIEW) {
+                ranges[op->dst].pinned = true;
+                ranges[op->a].pinned = true;
+                for (int j = 0; j < 3; ++j) {
+                    Range *bound = &ranges[op->b + j];
+                    touch(bound, pc, block, weight, false);
+                    if (op->b + j > fn->arguments) bound->compact_word = true;
+                }
+            } else if (typed_integer_input(op)) {
                 if (op->a) {
                     if (whole_text && !op->b) ranges[op->a].text_use = true;
                     else ranges[op->a].pinned = true;
@@ -539,9 +547,33 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 ranges[op->dst].pinned = true;
         }
     }
+    if (whole_text) {
+        for (Instruction *op = fn->first; op; op = op->next) {
+            if (op->op != VIEW) continue;
+            bool compact = op->b > fn->arguments;
+            for (int j = 0; j < 3; ++j) {
+                Range *r = &ranges[op->b + j];
+                compact &= r->compact_word && !r->pinned && !r->group && r->scalar;
+            }
+            if (!compact)
+                for (int j = 0; j < 3; ++j) ranges[op->b + j].compact_word = false;
+        }
+        for (Instruction *op = fn->first; op; op = op->next) {
+            if (op->op != VIEW) continue;
+            bool compact = true;
+            for (int j = 0; j < 3; ++j) compact &= ranges[op->b + j].compact_word;
+            for (int j = 0; j < 3; ++j) {
+                Range *r = &ranges[op->b + j];
+                r->compact_word = compact;
+                r->pinned = true;
+            }
+            op->scratch = compact;
+        }
+    }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
-        ranges[j].available = 0;
-        int origin = ranges[j].origin;
+        Range *r = &ranges[j];
+        r->available = 0;
+        int origin = r->origin;
         bool local = origin > fn->arguments && origin < j;
         fn->storage[j].packed = origin == CREATED_LIST || (local && fn->storage[origin].packed);
         fn->storage[j].inherited_layout = origin == RETURNED_LIST ||
@@ -1053,7 +1085,7 @@ void assign_storage(Instance *fn, Program *program) {
     bool compact = !leaf && program->arch == ARCH_AMD64 && !program->coverage && !program->testing &&
                    descriptor_free_frame(fn, ranges);
     for (int j = compact ? 1 : 0; j < fn->slots; ++j) {
-        if (j <= fn->arguments || ranges[j].pinned)
+        if (j <= fn->arguments || (ranges[j].pinned && !ranges[j].compact_word))
             fn->storage[j].offset = fn->full_slots++ * SLOT_SIZE;
         if (fn->storage[j].reg && fn->storage[j].reg != IMMEDIATE)
             fn->storage[j].narrow = ranges[j].narrow;
@@ -1071,7 +1103,12 @@ void assign_storage(Instance *fn, Program *program) {
     unsigned size_bytes = (unsigned)whole_slot_offset(fn->full_slots, fn->whole_slots + fn->static_text_slots);
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
         if (fn->storage[j].text_home) continue;
-        if (fn->storage[j].vector && !fn->storage[j].vector_reg) {
+        if (ranges[j].compact_word) {
+            if (fn->storage[j].reg) fatal("register allocated for packed slice bounds");
+            fn->storage[j].offset = size_bytes;
+            fn->storage[j].zero_offset = !size_bytes;
+            size_bytes += sizeof(uint64_t);
+        } else if (fn->storage[j].vector && !fn->storage[j].vector_reg) {
             fn->storage[j].offset = size_bytes;
             fn->storage[j].zero_offset = !size_bytes;
             size_bytes += vector_bytes(ranges[j].vector);

@@ -737,6 +737,22 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         store_scalar(e, op->dst, AX);
         return;
     }
+    if (op->op == VIEW && !e->coverage && op->scratch) {
+        unsigned first = displacement(e, op->b);
+        if (displacement(e, op->b + 1) != first + 8 || displacement(e, op->b + 2) != first + 16)
+            fatal("noncontiguous packed slice bounds");
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        address(e, DX, op->a);
+        address(e, CX, op->b);
+        load_constant(e, 8, (unsigned)op->imm);
+        invoke_helper(e, op, rt_view_words);
+        check(e, op->target);
+        unsigned length = e->function->storage[op->dst].length_reg;
+        if (length) frame_access(e, 0x8b, length, displacement(e, op->dst) + 16);
+        return;
+    }
     if (typed_integer_input(op)) {
         location(e, op->token);
         runtime_context(e, op);

@@ -1492,6 +1492,14 @@ static void ownership(State *s) {
     unsigned flags = LIST | STR | OMIT_START | OMIT_END | REL_STEP;
     assert(!rt_view(s, &slice, &list, bounds, flags));
     assert(slice.length == 1024 && slice.stride == -2 * (int64_t)sizeof(Value));
+    Value typed = {0};
+    assert(!rt_view_words(s, &typed, &list, (const int64_t[]){0, 0, -2}, flags));
+    assert(typed.bits == slice.bits && typed.owner == slice.owner && typed.length == slice.length &&
+           typed.stride == slice.stride);
+    assert(rt_view_words(s, &typed, &list, (const int64_t[]){0, 0, 0}, flags) == PANIC && s->problem == P_STRIDE);
+    assert(typed.bits == slice.bits && typed.owner == slice.owner && typed.length == slice.length);
+    rt_catch(s, NULL);
+    release(typed);
     assert(!rt_get(s, &found, &slice, &(Value){0}, LIST | STR));
     assert(!compare_value(STR, found, string_value));
     Value replacement = literal("new");

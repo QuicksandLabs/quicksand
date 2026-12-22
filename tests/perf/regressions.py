@@ -133,6 +133,18 @@ consume() {{
 }}
 consume()
 """, f"{43 * loops}\n".encode(), b"42\ninvalid\n" * loops),
+        "slice-loop": Case(f"""
+scan(list(int) values) {{
+    int64 total = 0
+    for i in 1..{loops} {{
+        lo = i % 3
+        part = values[lo:lo+4:2]
+        total += part.len() + values[::2].len()
+    }}
+    print(total)
+}}
+scan([1,2,3,4,5,6,7,8])
+""", f"{6 * loops}\n".encode()),
         "typed-frame-input": Case(f"""
 collect() stack(4096) {{
     int64 total = 0
