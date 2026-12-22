@@ -19,3 +19,12 @@ match parse_port(0) {
     ok(p) => print("port", p)
     panic(InvariantFailed _) => print("0 is not a port")
 }
+
+distinct type UserId = long long where self > 0
+distinct type OrderId = long long where self > 0
+
+refund(OrderId order, UserId user) {
+    print("refund order", order, "for user", user)
+}
+
+refund((OrderId) 1042, (UserId) 7)

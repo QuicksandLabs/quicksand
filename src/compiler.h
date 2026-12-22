@@ -171,7 +171,7 @@ struct Record {
     Node *invariants, *refinement;
     Token *self;
     unsigned method_count;
-    bool transferable, view_capture;
+    bool transferable, view_capture, distinct;
     Instance *worker;
     struct TaskHandle *task;
     bool scoped_worker;

@@ -24,6 +24,9 @@ static const char *violation(Ref value, Record *r) {
 Ref refine_value(Check *s, Token *site, Ref v, Type target, bool cast) {
     Record *r = record(target);
     Type base = r->fields[0].type | (target & TAINT);
+    if (r->distinct && !cast)
+        error(site, "%s becomes %s only by a cast, such as (%s) value", type_string(v.type), r->name->text,
+              r->name->text);
     Ref value = refined_value(v);
     uint64_t bits;
     if (value.known && !cast && integer(value.type) && integer(base) &&
@@ -43,7 +46,8 @@ Ref refine_value(Check *s, Token *site, Ref v, Type target, bool cast) {
     Variable self = {.name = r->self, .ref = value, .immutable = true, .parameter = true};
     self.ref.type = target;
     scope.vars = scope.parameters = &self;
-    check_refinement(&scope, r->refinement, site, value.known, value.known ? violation(value, r) : NULL);
+    if (r->refinement->a)
+        check_refinement(&scope, r->refinement, site, value.known, value.known ? violation(value, r) : NULL);
     value.type = target;
     return value;
 }
