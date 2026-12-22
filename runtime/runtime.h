@@ -623,6 +623,9 @@ void release_whole_text(unsigned char *header);
 void rt_drop_whole_text(unsigned char **header);
 void rt_copy_whole_text(unsigned char **dst, unsigned char **src);
 void rt_move_whole_text(unsigned char **dst, unsigned char **src);
+int rt_format_whole_integer(State *s, unsigned char **dst, uint64_t bits, unsigned is_signed);
+int rt_format_whole_flag(State *s, unsigned char **dst, uint64_t bits);
+int rt_format_whole_float(State *s, unsigned char **dst, uint64_t bits, unsigned single);
 int rt_input_whole(State *s, unsigned char **dst, unsigned max);
 ScalarNumber rt_parse_whole_int(State *s, unsigned char *header, Type type);
 #define DECLARE_TEXT_SPAN_KERNELS(suffix) \

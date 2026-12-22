@@ -31,6 +31,12 @@ static inline bool typed_scalar_print(const Instruction *op) {
            (integer(type) || floating(type) || unqualified(type) == BOOL);
 }
 
+static inline bool typed_scalar_format(const Instruction *op) {
+    Type type = (Type)op->imm;
+    return op->op == FORMAT && op->a && !op->b && !op->c &&
+           (integer(type) || floating(type) || unqualified(type) == BOOL);
+}
+
 static inline bool tag_arm(const Instruction *op) {
     return op->op == IF_COMPARE && (op->imm & TAG_ARM);
 }

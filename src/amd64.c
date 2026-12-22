@@ -937,6 +937,22 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (length && op->op == COPY) frame_access(e, 0x8b, length, displacement(e, op->dst) + 16);
         return;
     }
+    if (typed_scalar_format(op) && e->function->storage[op->dst].text_home == TEXT_HOME_OWNED) {
+        if (op->pins) preserve_pins(e, op->pins, false);
+        load_scalar(e, DX, op->a);
+        location(e, op->token);
+        context(e);
+        address(e, SI, op->dst);
+        Type type = unqualified((Type)op->imm);
+        size_t routine = rt_format_whole_flag;
+        if (integer(type) || floating(type)) {
+            routine = floating(type) ? rt_format_whole_float : rt_format_whole_integer;
+            load_constant(e, CX, floating(type) ? type == F32 : !unsigned_type(type));
+        }
+        invoke_helper(e, op, routine);
+        check(e, op->target);
+        return;
+    }
     if (op->op == INPUT && text_home == TEXT_HOME_OWNED) {
         location(e, op->token);
         runtime_context(e, op);

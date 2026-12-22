@@ -368,7 +368,7 @@ static unsigned text_result_kind(Instance *i, unsigned depth) {
         }
         unsigned kind = 0;
         if (op->op == TEXT) kind = RESULT_STATIC;
-        else if ((op->op == INPUT && !op->a && !op->b && !op->c) ||
+        else if ((op->op == INPUT && !op->a && !op->b && !op->c) || typed_scalar_format(op) ||
                  (op->op == CONCAT && !op->imm && !op->c) ||
                  (op->op == TEXT_JOIN && !(op->imm & (WIDE_TEXT | GROW_TEXT)))) kind = RESULT_OWNED;
         else if ((op->op == TEXT_EXTEND && op->a == op->dst && !op->imm && !op->c) ||
@@ -533,7 +533,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
                 unsigned char kind = op->op == TEXT && !op->target && !op->reasons ? 1 :
                                      whole_owner && text_result_call(op) ?
                                          (op->callee->typed_text_result == TEXT_HOME_STATIC ? 1 : 2) :
-                                     whole_owner && ((op->op == INPUT && !op->a && !op->b && !op->c) ||
+                                     whole_owner && ((op->op == INPUT && !op->a && !op->b && !op->c) || typed_scalar_format(op) ||
                                                      parts || (binary && op->op == CONCAT)) ? 2 : 0;
                 if (!kind || (kinds[root] && kinds[root] != kind)) return false;
                 kinds[root] = kind;
@@ -1031,7 +1031,7 @@ static TextOrigin *text_origins(Instance *i, bool text_views) {
             text_origin_link(origins, op->a, op->dst);
         } else if (text_result_call(op)) {
             dst->defined = dst->whole = dst->result = true;
-        } else if (op->op == TEXT || (op->op == INPUT && !op->a && !op->b && !op->c) ||
+        } else if (op->op == TEXT || (op->op == INPUT && !op->a && !op->b && !op->c) || typed_scalar_format(op) ||
                    (op->op == CONCAT && !op->imm && !op->c) ||
                    whole_binary_text(i, op) || whole_join_parts(i, op)) {
             dst->defined = dst->whole = true;
@@ -2492,6 +2492,12 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 else if (slot->text_home != TEXT_HOME_OWNED) slot->text_home = TEXT_HOME_STATIC;
                 link_layout(ranges, op->dst, op->a);
                 copied_text = true;
+            } else if (whole_owner && op->dst > fn->arguments && typed_scalar_format(op)) {
+                Range *r = &ranges[op->dst];
+                r->text_use = r->text_owned = true;
+                if (r->text_literal || r->scalar || r->pinned) r->pinned = true;
+                else fn->storage[op->dst].text_home = TEXT_HOME_OWNED;
+                touch(&ranges[op->a], pc, block, weight, false);
             } else if (whole_text && op->dst > fn->arguments &&
                        ((op->op == TEXT && !op->target && !op->reasons) ||
                         (whole_owner && op->op == INPUT && !op->a && !op->b && !op->c))) {
@@ -2617,6 +2623,10 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 ranges[op->dst].pinned = true;
         }
     }
+    if (whole_owner)
+        for (Instruction *op = fn->first; op; op = op->next)
+            if (typed_scalar_format(op) && fn->storage[op->dst].text_home != TEXT_HOME_OWNED)
+                ranges[op->a].pinned = true;
     if (whole_text && (fn->typed_text_spans || text_views)) {
         borrowed_text_homes(fn, ranges);
         if (whole_owner && text_views) borrow_local_text_views(fn, n);
@@ -3152,6 +3162,9 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             break;
         case GET: case CHECK_INDEX: case PREFETCH: case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT:
             if (!compact_list_storage(&fn->storage[op->a]) || !op->native) return false;
+            break;
+        case FORMAT:
+            if (!typed_scalar_format(op) || fn->storage[op->dst].text_home != TEXT_HOME_OWNED) return false;
             break;
         case INPUT:
             if (!op->dst || fn->storage[op->dst].text_home != TEXT_HOME_OWNED) return false;

@@ -428,6 +428,15 @@ consume() {{
 }}
 consume()
 """, f"{(3 * size) & 0x7fffffff} abcabc\n".encode(), b"abcabc\n"),
+        "scalar-format-header-frames": Case(f"""
+noinline render(int n) {{ return str(n) }}
+consume() {{
+    wrap int total = 0
+    for i in 1..{loops} {{ total += (wrap int)render(42).len() }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(2 * loops) & 0x7fffffff}\n".encode()),
         "borrowed-text-subview-frames": Case(f"""
 noinline parse_number(tainted str text) {{ return int.parse(text) }}
 noinline relay(tainted str text) {{ return parse_number(text[1:3]) }}

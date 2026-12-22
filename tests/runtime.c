@@ -890,6 +890,45 @@ static void owned_text_slices(State *s) {
     rt_drop_slice(&first);
 }
 
+static void scalar_whole_formats(State *s) {
+    const Type types[] = {I64, U64, F64, F32, BOOL};
+    for (unsigned t = 0; t < sizeof(types) / sizeof(*types); ++t) {
+        Type type = types[t];
+        for (unsigned j = 0; j < 256; ++j) {
+            uint64_t bits = j == 0 ? 0 : j == 1 ? UINT64_MAX : j == 2 ? UINT64_C(1) << 63 : random_bits();
+            if (type == BOOL) bits &= 1;
+            if (type == F32) bits = bits_real((double)(float)real_bits(bits));
+            Value input = number(bits), generic = {0};
+            assert(rt_format(s, &generic, &input, NULL, type) == OK);
+            size_t length = (size_t)generic.length, bytes_used = s->heap;
+            unsigned char text[48] = {0}, *whole = NULL;
+            assert(length < sizeof(text));
+            memcpy(text, data(generic), length);
+            release(generic);
+            assert(!s->heap);
+            int status = type == BOOL ? rt_format_whole_flag(s, &whole, bits) :
+                         floating(type) ? rt_format_whole_float(s, &whole, bits, type == F32) :
+                         rt_format_whole_integer(s, &whole, bits, !unsigned_type(type));
+            assert(status == OK && s->heap == bytes_used);
+            assert(whole_text_length(whole) == length && !memcmp(whole_text_chars(whole), text, length + 1));
+            rt_drop_whole_text(&whole);
+            assert(!s->heap);
+        }
+    }
+    unsigned char *whole = NULL;
+    assert(rt_format_whole_integer(s, &whole, 42, true) == OK);
+    unsigned char *saved = whole;
+    size_t used = s->heap, limit = *heap_limit(s);
+    *heap_limit(s) = used;
+    assert(rt_format_whole_integer(s, &whole, UINT64_MAX, false) == ERROR && s->problem == E_MEMORY);
+    assert(whole == saved && whole_text_length(whole) == 2 && !memcmp(whole_text_chars(whole), "42", 3));
+    assert(s->heap == used);
+    rt_catch(s, NULL);
+    *heap_limit(s) = limit;
+    rt_drop_whole_text(&whole);
+    assert(!s->heap);
+}
+
 static void whole_text_operations(State *s) {
     struct { size_t length; unsigned char bytes[3]; } one = {3, {'a', 0, 'b'}};
     struct { size_t length; unsigned char bytes[2]; } two = {2, {'c', 'd'}};
@@ -3059,6 +3098,7 @@ int main(void) {
     integer_input(&s);
     whole_input(&s);
     whole_text_operations(&s);
+    scalar_whole_formats(&s);
     whole_text_comparisons(&s);
     borrowed_text_spans(&s);
     owned_text_slices(&s);

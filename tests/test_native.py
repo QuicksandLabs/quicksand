@@ -917,6 +917,34 @@ consume()
         self.assertIn(b"<rt_extend_text_spans>", listing)
         self.assertEqual(self.command("run", stdin=b"abcabc\n").stdout, b"[bca]bca [abcabc]abcabc\n")
 
+    def test_scalar_formatting_uses_native_text_header_and_result(self):
+        self.source("""
+noinline render(int64 x) { return str(x) }
+noinline format_all(int64 n, uint64 u, double f, bool b) {
+    print(str(n),str(u),str(f),str(b))
+    print("[" + str(n) + "]")
+    print(render(n))
+}
+format_all(-9223372036854775808,18446744073709551615,1.25,true)
+""")
+        report = self.command("lower").stdout
+        self.assertIn(b"noinline render, typed argument frame ABI, whole-text result", report)
+        self.assertEqual(report.count(b"scalar formatting into native whole-text header"), 6)
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        for name in (b"integer", b"float", b"flag"):
+            self.assertIn(b"<rt_format_whole_" + name + b">", listing)
+        self.assertNotIn(b"<rt_format_plain>", listing)
+        self.assertEqual(self.command("run").stdout,
+            b"-9223372036854775808 18446744073709551615 1.25 true\n[-9223372036854775808]\n-9223372036854775808\n")
+
+    def test_scalar_formatting_generic_consumer_keeps_scalar_and_result(self):
+        self.source("""
+run(int n) { print(str(n)[::2],n) }
+run(12345)
+""")
+        self.assertIn(b"<rt_format_plain>", self.command("build", "--asm", "--no-cache").stdout)
+        self.assertEqual(self.command("run").stdout, b"135 12345\n")
+
     def test_whole_text_leaf_borrows_native_argument_packet(self):
         self.source("""
 noinline measure(str text, int n) { return text.len() + n }
@@ -1255,7 +1283,7 @@ run()
         self.assertEqual(self.command("run", stdin=b"abc\ndef\n").stdout, b"def\n")
         self.assertEqual(self.command("run", stdin=b"abc\n\n").stdout, b"\n")
 
-    def test_whole_text_result_fallback_keeps_existing_argument_abi(self):
+    def test_whole_text_scalar_format_result_keeps_existing_argument_abi(self):
         self.source("""
 noinline message(str text, int n) {
     print(text.len())
@@ -1265,7 +1293,7 @@ print(message("abc", 7))
 """)
         report = self.command("lower").stdout
         self.assertIn(b"noinline message, typed argument frame ABI", report)
-        self.assertNotIn(b"noinline message, typed argument frame ABI, whole-text result", report)
+        self.assertIn(b"noinline message, typed argument frame ABI, whole-text result", report)
         self.assertEqual(self.command("run").stdout, b"3\nx7\n")
 
     def test_whole_text_result_fallback_propagates_to_all_callers(self):
