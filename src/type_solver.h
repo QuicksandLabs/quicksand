@@ -59,7 +59,7 @@ typedef struct TypeOperation {
     const Function *requirement;
     const TypeTermId *arguments;
     unsigned count;
-    bool binary, formatting, range, address, read_only, predicate_join, generator_sum, solved;
+    bool binary, formatting, range, address, read_only, predicate_join, generator_sum, index_read, solved;
     struct TypeOperation *next;
 } TypeOperation;
 
@@ -86,6 +86,9 @@ TypeTermId type_literal(TypeSolver *s, Node *literal);
 TypeTermId type_function(TypeSolver *s, const TypeTermId *args, unsigned count, TypeTermId result, EffectRowId effects, Token *site);
 TypeTermId type_field(TypeSolver *s, Token *name, Module *scope, TypeTermId result, bool write);
 TypeTermId type_deref_shape(TypeSolver *s, TypeTermId result, bool write, Token *site);
+TypeTermId type_index_shape_many(TypeSolver *s, const TypeTermId *indices, unsigned count,
+                                 TypeTermId result, bool write, bool membership, EffectRowId effects,
+                                 Module *module, Token *site);
 TypeTermId type_index_shape(TypeSolver *s, TypeTermId index, TypeTermId result, bool write, bool membership,
                             EffectRowId effects, Token *site);
 TypeTermId type_table_items(TypeSolver *s, TypeTermId result, Token *site);

@@ -707,6 +707,17 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                 error(n->token, "use an atomic operation to access this binding");
             return scope->parameters[at];
         }
+        Record *receiver = scope->function->receiver;
+        if (receiver && !is_constructor(scope->function) && scope->function->count) {
+            for (int j = 0; j < receiver->count; ++j) {
+                Field *field = &receiver->fields[j];
+                if (!is(n->token, field->name->text)) continue;
+                unsigned result = type_variable(s->solver, n->token);
+                unsigned access = type_field(s->solver, field->name, scope->function->module, result, false);
+                type_require_subtype(s->solver, scope->parameters[0], access, n->token);
+                return result;
+            }
+        }
         if (global_atomic(scope->function->module, n->token))
             error(n->token, "use an atomic operation to access this binding");
         Function *f = resolve(scope->function->module, n->token);
@@ -838,11 +849,16 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         return result;
     }
     case INDEX: {
-        if (n->b->next) unsupported(n->token, "this multi-index access in principal inference");
         unsigned receiver = expression_type(s, scope, n->a, depth + 1);
-        unsigned index = expression_type(s, scope, n->b, depth + 1);
+        TypeTermId indices[MAX_ARGS];
+        unsigned count = 0;
+        for (Node *index = n->b; index; index = index->next) {
+            if (count == MAX_ARGS - 1) error(index->token, "too many indices");
+            indices[count++] = expression_type(s, scope, index, depth + 1);
+        }
         unsigned result = type_variable(s->solver, n->token);
-        unsigned access = type_index_shape(s->solver, index, result, false, false, scope->effects, n->token);
+        unsigned access = type_index_shape_many(s->solver, indices, count, result, false, false,
+                                                scope->effects, scope->function->module, n->token);
         type_require_subtype(s->solver, receiver, access, n->token);
         type_effect_add(s->solver, scope->effects, 0, true);
         return result;
@@ -1131,7 +1147,10 @@ static void print_shape(const Inference *s, unsigned id) {
     }
     case INDEX_SHAPE:
         printf("%s[", t->member ? "member" : t->writable ? "writable" : "readable");
-        print_shape(s, type_arguments_of(t)[0]);
+        for (unsigned j = 0; j < t->count; ++j) {
+            if (j) printf(", ");
+            print_shape(s, type_arguments_of(t)[j]);
+        }
         printf("] -> ");
         print_shape(s, t->result);
         break;
@@ -1478,6 +1497,7 @@ static TypeTermId symbolic_place(Inference *inference, const PrincipalScope *sco
                                           expression_type(inference, scope, n->a, depth + 1);
         access = type_field(s, n->name, scope->function->module, storage, true);
     } else {
+        if (n->b->next) unsupported(n->token, "this multi-index assignment in principal inference");
         unsigned index = expression_type(inference, scope, n->b, depth + 1);
         receiver = expression_type(inference, scope, n->a, depth + 1);
         access = type_index_shape(s, index, storage, true, false, scope->effects, n->token);

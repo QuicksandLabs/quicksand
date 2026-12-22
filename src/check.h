@@ -285,6 +285,8 @@ Ref refine_value(Check *s, Token *site, Ref v, Type target, bool cast);
 Ref invoke_values(Check *s, Node *n, Function *f, Ref receiver, const Ref *values);
 Function *typed_operator_candidate(Module *module, Token *site, Operator op, Type left, Type right,
                                    Type *arguments);
+Function *typed_index_candidate(Module *module, Token *site, Type receiver, const Type *indices,
+                                Node *const *literals, unsigned count, Type *arguments);
 Type declared_operator_result(Module *module, Token *site, Operator op, Type left, Type right);
 Ref user_operation(Check *s, Token *t, unsigned code, Ref a, Ref b);
 Type operation_hint(Check *s, unsigned code, Type peer, bool left);

@@ -2444,7 +2444,40 @@ print(count(table, ["east", "west"]) ?? -1, count(table, ["east", "north"]) ?? -
         bad = self.report("bad(list(bool) xs) { return sum(x for x in xs) }", "bad", 1)
         self.assertIn(b"sum over a generator requires numeric values", bad.stderr)
 
-    def test_reports_outside_subset_are_not_silently_inferred(self):
-        failure = self.report("parts(xs) { return xs[1, 2] }", "parts", 1)
-        self.assertIn(b"multi-index access", failure.stderr)
+    def test_principal_multi_index_operator_and_contextual_literals(self):
+        report = self.report("parts(xs) { return xs[1, 2] }", "parts")
+        self.assertIn(b"readable[int, int]", report.stdout)
+        self.source("""
+struct Grid {
+    list(int) cells
+    int width
+    get operator [](uint8 row, uint8 col) { return cells[(int)row * width + (int)col] }
+}
+parts(xs) { return xs[1,1] }
+print(parts(Grid([0,1,2,3],2)))
+""")
+        self.assertEqual(self.command("run", "--check-principal", "parts").stdout, b"3\n")
+        self.source("""
+struct Grid {
+    int value
+    int get operator [](uint8 row, uint8 col) { return value }
+}
+parts(xs) { return xs[1,2] }
+print(parts(Grid(7)))
+""")
+        self.assertEqual(self.command("run", "--check-principal", "parts").stdout, b"7\n")
+
+    def test_principal_single_index_operator_and_wrong_builtin_arity(self):
+        self.source("""
+struct Box {
+    int value
+    get operator [](uint8 n) { print("read"); return value + (int)n }
+}
+get(x) { return x[2] }
+print(get(Box(8)))
+""")
+        self.assertEqual(self.command("run", "--check-principal", "get").stdout, b"read\n10\n")
+        self.source("parts(xs) { return xs[1, 2] }\nprint(parts([1,2,3]))")
+        self.assertIn(b"built-in indexing requires exactly one index",
+                      self.command("check", "--check-principal", "parts", status=1).stderr)
         self.output("increment(x) { return x + 1 }\nprint(increment(4))", "5\n")
