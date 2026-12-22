@@ -4,6 +4,20 @@
 
 extern size_t nondet_size_t(void);
 
+static void affix_bound(void) {
+    size_t length = nondet_size_t(), count = nondet_size_t(), initial = nondet_size_t(), at = initial;
+    bool starts = nondet_size_t() != 0;
+    bool accepted = checked_affix_offset(length, count, starts, &at);
+    assert(accepted == (count <= length));
+    if (accepted) {
+        assert(at + count <= length);
+        if (starts) assert(at == 0);
+        else assert(at + count == length);
+        size_t i = nondet_size_t();
+        if (i < count) assert(at + i < length);
+    } else assert(at == initial);
+}
+
 static void text_bound(void) {
     size_t first = nondet_size_t(), second = nondet_size_t();
     size_t initial = nondet_size_t(), length = initial;
@@ -44,5 +58,6 @@ int main(void) {
         if (!generic) assert(first_owner == 0);
     }
     text_bound();
+    affix_bound();
     return 0;
 }

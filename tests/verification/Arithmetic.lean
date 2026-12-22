@@ -175,4 +175,13 @@ theorem discardCaughtOwnerBound (outcome : CaughtOutcome) :
   | mk tag reason primary secondary =>
     cases primary <;> cases secondary <;> simp [discardCaught]
 
+theorem wholeSuffixRange (length count : Nat) (bound : count ≤ length) :
+    length - count + count = length := by
+  omega
+
+theorem wholeSuffixByte (length count index : Nat)
+    (bound : count ≤ length) (byteBound : index < count) :
+    length - count + index < length := by
+  omega
+
 end Quicksand

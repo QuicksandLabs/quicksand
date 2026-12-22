@@ -443,9 +443,17 @@ static void tail_call(Encoder *e, Instruction *op) {
     jump_instance(e, op->callee);
 }
 
+static bool narrow_helper(Encoder *e, Instruction *op) {
+    return op->inactive || op->narrow || e->cpu < 3 ||
+           (e->profile && !(profile_features(e->profile) & CPU_HAS_AVX2));
+}
+
+static unsigned text_variant(Encoder *e, bool narrow) {
+    return narrow ? 0 : e->auto_text && !e->profile ? 2 : 1;
+}
+
 static size_t select_helper(Encoder *e, Instruction *op, size_t fallback) {
-    bool narrow = op->inactive || op->narrow || e->cpu < 3 ||
-                  (e->profile && !(profile_features(e->profile) & CPU_HAS_AVX2));
+    bool narrow = narrow_helper(e, op);
     TextKernel kernel = text_kernel(op);
     if (kernel) {
 #define SEARCH_ENTRY(name) {name, name##_target, name##_auto}
@@ -460,7 +468,7 @@ static size_t select_helper(Encoder *e, Instruction *op, size_t fallback) {
             [TEXT_VALIDATE] = SEARCH_ENTRY(rt_validate)
         };
 #undef SEARCH_ENTRY
-        unsigned variant = narrow ? 0 : e->auto_text && !e->profile ? 2 : 1;
+        unsigned variant = text_variant(e, narrow);
         return routines[kernel][variant];
     }
     Type type = instruction_type(op->imm);
@@ -713,6 +721,20 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             invoke_helper(e, op, rt_extend_whole);
         }
         check(e, op->target);
+        return;
+    }
+    TextKernel kernel = text_kernel(op);
+    if ((kernel == TEXT_COMPARE || kernel == TEXT_AFFIX) && e->function->storage[op->a].text_home &&
+        e->function->storage[op->b].text_home) {
+        static const size_t compare[] = {rt_compare_whole, rt_compare_whole_target, rt_compare_whole_auto};
+        static const size_t affix[] = {rt_affix_whole, rt_affix_whole_target, rt_affix_whole_auto};
+        const size_t *routines = kernel == TEXT_COMPARE ? compare : affix;
+        runtime_context(e, op);
+        whole_text_pointer(e, SI, op->a);
+        whole_text_pointer(e, DX, op->b);
+        load_constant(e, CX, (unsigned)op->imm);
+        invoke_helper(e, op, routines[text_variant(e, narrow_helper(e, op))]);
+        store_scalar(e, op->dst, AX);
         return;
     }
     if (typed_integer_input(op)) {

@@ -30,3 +30,47 @@ int rt_extend_whole(State *s, unsigned char **dst, unsigned char *suffix) {
     header[TEXT_PREFIX + length] = 0;
     return OK;
 }
+
+static uint64_t compare_whole(unsigned char *a, unsigned char *b, unsigned info, CompareBytes compare) {
+    size_t first = whole_text_length(a), second = whole_text_length(b);
+    size_t common = first < second ? first : second;
+    int order = common ? compare(whole_text_chars(a), whole_text_chars(b), common) : 0;
+    if (!order) order = (first > second) - (first < second);
+    return relation((info >> 8) & 255, order);
+}
+
+uint64_t rt_compare_whole(State *s, unsigned char *a, unsigned char *b, unsigned info) {
+    (void)s;
+    return compare_whole(a, b, info, compare_bytes);
+}
+
+uint64_t rt_compare_whole_target(State *s, unsigned char *a, unsigned char *b, unsigned info) {
+    (void)s;
+    return compare_whole(a, b, info, compare_bytes_target);
+}
+
+uint64_t rt_compare_whole_auto(State *s, unsigned char *a, unsigned char *b, unsigned info) {
+    return compare_whole(a, b, info, select_compare(s));
+}
+
+static uint64_t affix_whole(unsigned char *text, unsigned char *pattern, unsigned info, CompareBytes compare) {
+    size_t length = whole_text_length(text), count = whole_text_length(pattern);
+    size_t at;
+    if (!checked_affix_offset(length, count, (info & 255) == STARTS, &at)) return false;
+    if (!count) return true;
+    return compare(whole_text_chars(text) + at, whole_text_chars(pattern), count) == 0;
+}
+
+uint64_t rt_affix_whole(State *s, unsigned char *text, unsigned char *pattern, unsigned info) {
+    (void)s;
+    return affix_whole(text, pattern, info, compare_bytes);
+}
+
+uint64_t rt_affix_whole_target(State *s, unsigned char *text, unsigned char *pattern, unsigned info) {
+    (void)s;
+    return affix_whole(text, pattern, info, compare_bytes_target);
+}
+
+uint64_t rt_affix_whole_auto(State *s, unsigned char *text, unsigned char *pattern, unsigned info) {
+    return affix_whole(text, pattern, info, select_compare(s));
+}

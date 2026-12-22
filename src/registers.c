@@ -297,6 +297,12 @@ static bool whole_text_operation(Instance *fn, Instruction *op) {
            !op->imm && !op->c && op->dst > fn->arguments && op->a > fn->arguments && op->b > fn->arguments;
 }
 
+static bool whole_text_predicate(Instance *fn, Instruction *op) {
+    TextKernel kernel = text_kernel(op);
+    return (kernel == TEXT_COMPARE || kernel == TEXT_AFFIX) && !op->reasons && !op->target && !op->c &&
+           op->dst > fn->arguments && op->a > fn->arguments && op->b > fn->arguments;
+}
+
 static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf, bool *drops, bool whole_text) {
     bool vectors = false;
     int n = 0;
@@ -394,6 +400,10 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 }
                 if (op->b) ranges[op->b].pinned = true;
                 touch(&ranges[op->dst], pc, block + 1, weight, true);
+            } else if (whole_owner && whole_text_predicate(fn, op)) {
+                ranges[op->a].text_use = ranges[op->b].text_use = true;
+                touch(&ranges[op->dst], pc, block + 1, weight, true);
+                combined_text = true;
             } else if (whole_owner && whole_text_operation(fn, op)) {
                 Range *r = &ranges[op->dst];
                 Storage *slot = &fn->storage[op->dst];
@@ -502,6 +512,10 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
     }
     if (combined_text) {
         for (Instruction *op = fn->first; op; op = op->next) {
+            if (whole_text_predicate(fn, op)) {
+                link_text(ranges, op->a, op->b);
+                continue;
+            }
             if (!whole_text_operation(fn, op)) continue;
             link_text(ranges, op->dst, op->a);
             link_text(ranges, op->dst, op->b);
@@ -518,6 +532,11 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 r->pinned = true;
                 fn->storage[j].text_home = TEXT_HOME_VALUE;
             }
+        }
+        for (Instruction *op = fn->first; op; op = op->next) {
+            if (whole_text_predicate(fn, op) &&
+                (!fn->storage[op->a].text_home || !fn->storage[op->b].text_home))
+                ranges[op->dst].pinned = true;
         }
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
@@ -992,7 +1011,11 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (whole_storage(fn, op->a) && whole_storage(fn, op->dst)) break;
             if (!op->native || vector_op(op)) return false;
             break;
-        case CONSTANT: case MATH: case CONVERT: case COMPARE: case IF_TRUE: case IF_FALSE:
+        case COMPARE: case STRING_OP:
+            if (whole_text_predicate(fn, op) && whole_storage(fn, op->a) && whole_storage(fn, op->b)) break;
+            if (!op->native || vector_op(op)) return false;
+            break;
+        case CONSTANT: case MATH: case CONVERT: case IF_TRUE: case IF_FALSE:
             if (!op->native || vector_op(op)) return false;
             break;
         case IF_COMPARE:

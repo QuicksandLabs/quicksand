@@ -88,6 +88,22 @@ scan() heap(0) {{
 }}
 scan()
 """, f"{42 * (loops - loops // 2) + 8 * (loops // 2)}\n".encode()),
+        "whole-text-compare": Case(f"""
+consume() {{
+    int64 total = 0
+    for i in 1..{loops} {{
+        a = read_line(stdin)
+        b = read_line(stdin)
+        if a < b {{ total += 1 }}
+        if a != b {{ total += 2 }}
+        if a <= b {{ total += 4 }}
+        if a.startswith("a") {{ total += 8 }}
+        if b.endswith("a") {{ total += 16 }}
+    }}
+    print(total)
+}}
+consume()
+""", f"{31 * loops}\n".encode(), b"alpha\nbeta\n" * loops),
         "whole-text-growth": Case(f"""
 consume() {{
     tainted int64 total = 0

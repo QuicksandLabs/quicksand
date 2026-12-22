@@ -740,6 +740,28 @@ static void whole_input(State *s) {
     assert(mixed.static_text[0] == mixed.static_text[1] && whole_text_length(mixed.static_text[0]) == 1);
 }
 
+static void whole_text_comparisons(State *s) {
+    struct { size_t length; unsigned char bytes[3]; } a = {3, {'a', 0, 'b'}}, b = {3, {'a', 0, 'c'}};
+    struct { size_t length; unsigned char bytes[4]; } c = {4, {'a', 0, 'b', 0}};
+    unsigned char *first = (unsigned char *)&a, *second = (unsigned char *)&b, *longer = (unsigned char *)&c;
+    assert(rt_compare_whole(s, NULL, NULL, EQ << 8));
+    assert(rt_compare_whole(s, NULL, first, LT << 8));
+    assert(rt_compare_whole(s, first, NULL, GT << 8));
+    assert(rt_compare_whole(s, first, first, EQ << 8));
+    assert(rt_compare_whole(s, first, second, LT << 8));
+    assert(rt_compare_whole(s, second, first, GT << 8));
+    assert(rt_compare_whole(s, first, longer, LE << 8));
+    assert(!rt_compare_whole(s, first, longer, EQ << 8));
+    assert(rt_compare_whole_auto(s, first, second, NE << 8));
+    assert(rt_affix_whole(s, first, NULL, STARTS));
+    assert(rt_affix_whole(s, NULL, NULL, ENDS));
+    assert(!rt_affix_whole(s, NULL, first, ENDS));
+    assert(rt_affix_whole(s, longer, first, STARTS));
+    assert(!rt_affix_whole(s, longer, first, ENDS));
+    assert(rt_affix_whole_auto(s, first, first, ENDS));
+    assert(!s->heap && !s->tag);
+}
+
 static void whole_text_operations(State *s) {
     struct { size_t length; unsigned char bytes[3]; } one = {3, {'a', 0, 'b'}};
     struct { size_t length; unsigned char bytes[2]; } two = {2, {'c', 'd'}};
@@ -1992,6 +2014,7 @@ int main(void) {
     integer_input(&s);
     whole_input(&s);
     whole_text_operations(&s);
+    whole_text_comparisons(&s);
     diagnostic_payload(&s);
     page_churn(&s);
     direct_growth(&s);

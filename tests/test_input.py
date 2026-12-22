@@ -54,6 +54,55 @@ show()
                 self.command("build", "--no-cache", "-j4", target)
                 self.assertEqual((self.work / "main").read_bytes(), first)
 
+    def test_whole_text_comparisons_and_view_fallback(self):
+        self.source("""
+show() {
+    a = read_line(stdin, max=4096)
+    b = read_line(stdin, max=4096)
+    print(a == b, a != b, a < b, a <= b, a > b, a >= b, a.startswith(b), a.endswith(b))
+}
+show()
+""")
+        pairs = [(b"", b""), (b"a", b"b"), (b"b", b"a"), (b"abc", b"abcd"),
+                 (b"abcd", b"abc"), (b"a\x00b", b"a\x00c"), (b"\xff", b"\x80"),
+                 (b"x" * 512 + b"a", b"x" * 512 + b"b")]
+        for level in (1, 2, 3, 4):
+            with self.subTest(level=level):
+                target = f"--target=v{level}"
+                listing = self.command("build", "--asm", "--no-cache", target).stdout
+                self.assertRegex(listing, rb"<rt_compare_whole(?:_target|_auto)?>")
+                self.assertRegex(listing, rb"<rt_affix_whole(?:_target|_auto)?>")
+                self.assertNotRegex(listing, rb"<rt_(?:compare_text|affix)(?:_target|_auto)?>")
+                self.assertIn(b"<rt_input_whole>", listing)
+                self.assertRegex(listing, rb"<rt_leave_(?:owned|whole_plain)>")
+                if level < 4:
+                    for a, b in pairs:
+                        expected = " ".join(str(x).lower() for x in (a == b, a != b, a < b, a <= b, a > b, a >= b, a.startswith(b), a.endswith(b)))
+                        self.assertEqual(self.command("run", target, stdin=a + b"\n" + b + b"\n").stdout,
+                                         expected.encode() + b"\n")
+        self.source("""
+show() {
+    a = read_line(stdin)
+    b = read_line(stdin)
+    result = a[::-1] == b
+    print(result, a.len())
+}
+show()
+""")
+        self.assertEqual(self.command("run", stdin=b"abc\ncba\n").stdout, b"true 3\n")
+        self.assertRegex(self.command("build", "--asm").stdout, rb"<rt_compare_text(?:_target|_auto)?>")
+        self.source("""
+report(tainted bool result) { print(result) }
+show() {
+    a = read_line(stdin)
+    b = read_line(stdin)
+    report(a < b)
+}
+show()
+""")
+        self.assertEqual(self.command("run", stdin=b"a\nb\n").stdout, b"true\n")
+        self.assertRegex(self.command("build", "--asm").stdout, rb"<rt_compare_whole(?:_target|_auto)?>")
+
     def test_whole_text_concatenation_and_growth(self):
         self.source("""
 show() {

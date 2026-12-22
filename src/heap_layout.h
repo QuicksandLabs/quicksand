@@ -39,6 +39,25 @@ static inline bool checked_text_length(size_t first, size_t second, size_t *leng
     return true;
 }
 
+/*@ requires \valid(at);
+    assigns *at;
+    behavior fits:
+      assumes count <= length;
+      ensures \result && *at + count <= length;
+      ensures starts ==> *at == 0;
+      ensures !starts ==> *at + count == length;
+    behavior exceeds:
+      assumes count > length;
+      ensures !\result && *at == \old(*at);
+    complete behaviors;
+    disjoint behaviors;
+*/
+static inline bool checked_affix_offset(size_t length, size_t count, bool starts, size_t *at) {
+    if (count > length) return false;
+    *at = starts ? 0 : length - count;
+    return true;
+}
+
 static inline unsigned class_index(size_t bytes) {
     if (bytes <= 64) return (unsigned)((bytes - 1) >> 4);
     unsigned exponent = 63u - (unsigned)__builtin_clzll(bytes - 1);
