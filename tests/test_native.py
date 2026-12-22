@@ -918,6 +918,69 @@ consume()
         self.assertIn(b"<rt_extend_text_spans>", listing)
         self.assertEqual(self.command("run", stdin=b"abcabc\n").stdout, b"[bca]bca [abcabc]abcabc\n")
 
+    def test_native_wide_text_call_headers_and_results(self):
+        self.source("""
+noinline widen(tainted str text) { return utf16(text) }
+noinline narrow(tainted utf16 text) { return str(text) }
+noinline inspect(tainted utf16 text) { print(text, text.len(), sep="|") }
+consume() {
+    line = read_line(stdin)
+    wide = widen(line)
+    inspect(wide)
+    print(narrow(wide))
+}
+consume()
+""")
+        report = self.command("lower").stdout
+        self.assertIn(b"noinline widen, typed argument frame ABI, whole-text result", report)
+        self.assertIn(b"noinline narrow, typed argument frame ABI, whole-text result", report)
+        self.assertIn(b"noinline inspect, typed argument frame ABI", report)
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_transcode_native>", listing)
+        self.assertIn(b"<rt_move_whole_text>", listing)
+        self.assertNotIn(b"<rt_transcode>", listing)
+        self.assertNotIn(b"<rt_copy>", listing)
+        self.assertEqual(self.command("run", stdin="hé𐐨\n".encode()).stdout,
+                         "hé𐐨|4\nhé𐐨\n".encode())
+
+    def test_native_wide_static_results_and_failure(self):
+        self.source("""
+noinline choose(bool flag) {
+    if flag { return utf16("東京") }
+    return utf16("𐐨")
+}
+noinline length(utf16 text) { return text.len() }
+print(choose(false), length(choose(true)), sep="|")
+""")
+        report = self.command("lower").stdout
+        self.assertIn(b"noinline choose, typed argument frame ABI, whole-text result (static)", report)
+        self.assertIn(b"noinline length, typed argument frame ABI, borrowed text leaf", report)
+        self.assertEqual(self.command("run").stdout, "𐐨|2\n".encode())
+        self.source("""
+noinline widen(tainted str text) heap(0) { return utf16(text) }
+consume() {
+    text = read_line(stdin)
+    match widen(text) { err(e) => print(e) ok(x) => print(x) }
+}
+consume()
+""")
+        self.assertIn(b"noinline widen, typed argument frame ABI, whole-text result", self.command("lower").stdout)
+        self.assertEqual(self.command("run", stdin=b"abc\n").stdout, b"OutOfMemory\n")
+
+    def test_native_wide_unsupported_argument_use_falls_back(self):
+        self.source("""
+noinline upper(tainted utf16 text) { return text.upper() }
+consume() {
+    line = read_line(stdin)
+    wide = utf16(line)
+    print(upper(wide))
+}
+consume()
+""")
+        report = self.command("lower").stdout
+        self.assertNotIn(b"noinline upper, typed argument frame ABI", report)
+        self.assertEqual(self.command("run", stdin="hé𐐨\n".encode()).stdout, "HÉ𐐀\n".encode())
+
     def test_native_wide_join_and_growth(self):
         self.source("""
 consume() {
