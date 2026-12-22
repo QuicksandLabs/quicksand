@@ -1480,22 +1480,40 @@ void initialize_atomics(Encoder *e, Program *p) {
 }
 
 static void count_bytes(Encoder *e, Instruction *op) {
-    unsigned base = displacement(e, op->a);
     unsigned needle = (op->imm >> 8) & 255;
+    Storage source = e->function->storage[op->a];
+    if (source.text_home == TEXT_HOME_LITERAL) {
+        uint64_t count = 0;
+        for (size_t j = 0; j < source.literal->imm; ++j) count += (unsigned char)source.literal->text[j] == needle;
+        load_constant(e, AX, count);
+        return;
+    }
+    bool whole = source.text_home != TEXT_HOME_VALUE;
+    unsigned base = displacement(e, op->a);
     unsigned features = profile_features(e->profile ? e->profile : e->cpu);
     Label *scalar = allocate(sizeof(Label)), *done = allocate(sizeof(Label));
-    memory(e, 0x8b, SI, base);
-    memory(e, 0x8b, CX, base + 16);
-    encode(e, 0x31, 0xc0, 0x85, 0xc9);
+    if (whole) {
+        load_scalar(e, SI, op->a);
+        encode(e, 0x31, 0xc0, 0x48, 0x85, 0xf6);
+        branch(e, 0x84, done);
+        encode(e, 0x8b, 0x0e, 0x48, 0x83, 0xc6, TEXT_PREFIX);
+    } else {
+        memory(e, 0x8b, SI, base);
+        memory(e, 0x8b, CX, base + 16);
+        encode(e, 0x31, 0xc0);
+    }
+    encode(e, 0x85, 0xc9);
     branch(e, 0x84, done);
     if (!op->narrow && (features & CPU_HAS_AVX2)) {
         bool dispatch = e->auto_text && !e->profile;
         bool dirty = e->upper_dirty;
         encode(e, 0x83, 0xf9, WIDE_FIND_BYTES);
         branch(e, 0x82, scalar);
-        memory(e, 0x83, 7, base + 24);
-        byte(e, 1);
-        branch(e, 0x85, scalar);
+        if (!whole) {
+            memory(e, 0x83, 7, base + 24);
+            byte(e, 1);
+            branch(e, 0x85, scalar);
+        }
         if (dispatch) {
             if (uses_pin(e->function, PIN_STATE)) {
                 memory(e, 0x8b, DX, e->function->frame_bytes - 16);
@@ -1532,7 +1550,8 @@ static void count_bytes(Encoder *e, Instruction *op) {
     }
     mark(e, scalar);
     encode(e, 0x31, 0xd2, 0x80, 0x3e, needle, 0x0f, 0x94, 0xc2, 0x01, 0xd0);
-    memory(e, 0x03, SI, base + 24);
+    if (whole) encode(e, 0x48, 0xff, 0xc6);
+    else memory(e, 0x03, SI, base + 24);
     encode(e, 0xff, 0xc9);
     branch(e, 0x85, scalar);
     mark(e, done);

@@ -530,6 +530,15 @@ uint64_t rt_compare_whole_auto(State *s, unsigned char *a, unsigned char *b, uns
 uint64_t rt_affix_whole(State *s, unsigned char *text, unsigned char *pattern, unsigned info);
 uint64_t rt_affix_whole_target(State *s, unsigned char *text, unsigned char *pattern, unsigned info);
 uint64_t rt_affix_whole_auto(State *s, unsigned char *text, unsigned char *pattern, unsigned info);
+ScalarNumber rt_find_whole(State *s, unsigned char *text, unsigned char *needle);
+uint64_t rt_count_whole(State *s, unsigned char *text, unsigned char *needle);
+uint64_t rt_contains_whole(State *s, unsigned char *needle, unsigned char *text, unsigned invert);
+ScalarNumber rt_find_whole_target(State *s, unsigned char *text, unsigned char *needle);
+uint64_t rt_count_whole_target(State *s, unsigned char *text, unsigned char *needle);
+uint64_t rt_contains_whole_target(State *s, unsigned char *needle, unsigned char *text, unsigned invert);
+ScalarNumber rt_find_whole_auto(State *s, unsigned char *text, unsigned char *needle);
+uint64_t rt_count_whole_auto(State *s, unsigned char *text, unsigned char *needle);
+uint64_t rt_contains_whole_auto(State *s, unsigned char *needle, unsigned char *text, unsigned invert);
 int rt_concat_whole(State *s, unsigned char **dst, unsigned char *a, unsigned char *b);
 int rt_extend_whole(State *s, unsigned char **dst, unsigned char *suffix);
 int rt_text_extend(State *s, Value *dst, Value *source, Value *suffix);

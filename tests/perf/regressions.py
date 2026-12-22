@@ -104,6 +104,32 @@ consume() {{
 }}
 consume()
 """, f"{31 * loops}\n".encode(), b"alpha\nbeta\n" * loops),
+        "whole-byte-count": Case(f"""
+scan(int n) {{
+    text = read_line(stdin)
+    tainted int64 total = 0
+    for i in 1..n {{ total += text.count("a") }}
+    print(total)
+}}
+scan({loops})
+""", f"{64 * loops}\n".encode(), b"abc" * 64 + b"\n"),
+        "whole-text-search": Case(f"""
+scan(int n) {{
+    text = read_line(stdin)
+    first = read_line(stdin)
+    second = read_line(stdin)
+    tainted int64 total = 0
+    for i in 1..n {{
+        needle = first
+        if i % 2 == 0 {{ needle = second }}
+        total += text.count(needle) + (text.index(needle) ?? -1)
+        if needle in text {{ total += 1 }}
+    }}
+    print(total)
+}}
+scan({loops})
+""", f"{((loops + 1) // 2) * (('ababa' * 64).count('aba') + 1) - loops // 2}\n".encode(),
+            b"ababa" * 64 + b"\naba\nababaabababaabababaabababaabababaX\n"),
         "whole-text-growth": Case(f"""
 consume() {{
     tainted int64 total = 0

@@ -304,4 +304,18 @@ theorem dynamicSliceSlotWithinFrame (generic whole packed count index : Nat) (bo
   unfold dynamicSliceSlotOffset
   omega
 
+theorem searchMatchByteWithinText (length count start index : Nat)
+    (fits : start + count ≤ length) (inside : index < count) :
+    start + index < length := by
+  omega
+
+theorem searchNonoverlappingAdvance (length count start : Nat)
+    (nonempty : 0 < count) (fits : start + count ≤ length) :
+    start < start + count ∧ start + count ≤ length := by
+  omega
+
+theorem searchEmptyPatternCount (length maximum : Nat) (bounded : length ≤ maximum) :
+    length + 1 ≤ maximum + 1 := by
+  omega
+
 end Quicksand

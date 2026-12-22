@@ -194,13 +194,7 @@ int64_t find_pattern(const Pattern *pattern, Value text, int64_t start) {
 }
 
 static int64_t occurrences(Value text, const Pattern *pattern) {
-    if (!pattern->needle.length) return text.length + 1;
-    int64_t count = 0, start = 0;
-    while ((start = find_pattern(pattern, text, start)) >= 0) {
-        ++count;
-        start += pattern->needle.length;
-    }
-    return count;
+    return span_occurrences(span_of(text), pattern);
 }
 
 int rt_find_number(State *s, Value *dst, Value *v, Value *pattern, Type type) {
@@ -507,6 +501,47 @@ SEARCH_HELPERS(16, NULL, true, NULL)
 TEXT_HELPERS(, find_byte_baseline, compare_bytes, ascii_span, count_byte_baseline)
 TEXT_HELPERS(_target, find_byte_target, compare_bytes_target, ascii_span_target, count_byte_target)
 TEXT_HELPERS(_auto, select_find(s), select_compare(s), select_ascii(s), select_count(s))
+
+static inline TextSpan whole_span(unsigned char *header) {
+    return (TextSpan){whole_text_chars(header), (int64_t)whole_text_length(header), 1};
+}
+
+static ScalarNumber find_whole(State *s, unsigned char *text, unsigned char *needle, FindByte find) {
+    Pattern pattern = prepare_pattern(whole_span(needle), find, false);
+    int64_t found = find_span(&pattern, whole_span(text), 0, false);
+    if (found < 0) {
+        failure(s, R_ABSENT);
+        return (ScalarNumber){.reason = R_ABSENT};
+    }
+    return (ScalarNumber){.bits = (uint64_t)found};
+}
+
+static uint64_t contains_whole(unsigned char *needle, unsigned char *text, unsigned invert, FindByte find) {
+    Pattern pattern = prepare_pattern(whole_span(needle), find, false);
+    return (find_span(&pattern, whole_span(text), 0, false) >= 0) != ((invert & 1) != 0);
+}
+
+#define WHOLE_SEARCH(suffix, find, count) \
+ScalarNumber rt_find_whole##suffix(State *s, unsigned char *text, unsigned char *needle) { \
+    return find_whole(s, text, needle, find); \
+} \
+uint64_t rt_count_whole##suffix(State *s, unsigned char *text, unsigned char *needle) { \
+    (void)s; \
+    TextSpan haystack = whole_span(text), query = whole_span(needle); \
+    if (query.length == 1) return haystack.length ? \
+        (count)(haystack.base, (size_t)haystack.length, *query.base) : 0; \
+    Pattern pattern = prepare_pattern(query, find, false); \
+    return (uint64_t)span_occurrences(haystack, &pattern); \
+} \
+uint64_t rt_contains_whole##suffix(State *s, unsigned char *needle, unsigned char *text, unsigned invert) { \
+    (void)s; \
+    return contains_whole(needle, text, invert, find); \
+}
+
+WHOLE_SEARCH(, find_byte_baseline, count_byte_baseline)
+WHOLE_SEARCH(_target, find_byte_target, count_byte_target)
+WHOLE_SEARCH(_auto, select_find(s), select_count(s))
+
 
 static bool in_ranges(const uint32_t *ranges, size_t count, uint32_t scalar) {
     size_t lo = 0, hi = count;

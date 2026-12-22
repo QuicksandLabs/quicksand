@@ -91,4 +91,14 @@ static inline int64_t find_span(const Pattern *pattern, TextSpan text, int64_t s
     return -1;
 }
 
+static inline int64_t span_occurrences(TextSpan text, const Pattern *pattern) {
+    if (!pattern->needle.length) return text.length + 1;
+    int64_t count = 0, start = 0;
+    while ((start = find_span(pattern, text, start, pattern->wide)) >= 0) {
+        ++count;
+        start += pattern->needle.length;
+    }
+    return count;
+}
+
 #endif

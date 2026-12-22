@@ -1630,6 +1630,52 @@ static Value test_string(unsigned char *base, int64_t length, int64_t stride) {
     return (Value){.bits = (uintptr_t)base, .length = length, .stride = stride};
 }
 
+static void whole_search(State *s) {
+    struct { size_t length; unsigned char data[512]; } text = {0}, needle = {0};
+    unsigned char *a = (unsigned char *)&text, *b = (unsigned char *)&needle;
+    s->facilities = cpu_facilities();
+    unsigned limit = cpu_level() >= 3 ? 3 : 2;
+    ScalarNumber (*const find[])(State *, unsigned char *, unsigned char *) = {
+        rt_find_whole, rt_find_whole_auto, rt_find_whole_target
+    };
+    uint64_t (*const count[])(State *, unsigned char *, unsigned char *) = {
+        rt_count_whole, rt_count_whole_auto, rt_count_whole_target
+    };
+    uint64_t (*const contains[])(State *, unsigned char *, unsigned char *, unsigned) = {
+        rt_contains_whole, rt_contains_whole_auto, rt_contains_whole_target
+    };
+    for (unsigned trial = 0; trial < 4096; ++trial) {
+        text.length = random_bits() % 512;
+        needle.length = random_bits() % 128;
+        unsigned alphabet = 1u << (random_bits() % 9);
+        for (size_t i = 0; i < text.length; ++i) text.data[i] = random_bits() % alphabet;
+        for (size_t i = 0; i < needle.length; ++i) needle.data[i] = random_bits() % alphabet;
+        if (needle.length && text.length >= needle.length && (trial & 1))
+            memcpy(needle.data, text.data + random_bits() % (text.length - needle.length + 1), needle.length);
+        Value haystack = test_string(text.data, (int64_t)text.length, 1);
+        Value query = test_string(needle.data, (int64_t)needle.length, 1);
+        int64_t expected = simple_find(haystack, query, 0);
+        uint64_t hits = 0;
+        if (!needle.length) hits = text.length + 1;
+        else for (int64_t at = expected; at >= 0; at = simple_find(haystack, query, at + query.length)) ++hits;
+        for (unsigned variant = 0; variant < limit; ++variant) {
+            ScalarNumber result = find[variant](s, a, b);
+            if (expected < 0) {
+                assert(result.reason == R_ABSENT && s->problem == R_ABSENT);
+                rt_catch(s, NULL);
+            } else assert(result.reason == R_OK && result.bits == (uint64_t)expected);
+            assert(count[variant](s, a, b) == hits);
+            assert(contains[variant](s, b, a, 0) == (expected >= 0));
+            assert(contains[variant](s, b, a, 1) == (expected < 0));
+        }
+    }
+    assert(rt_find_whole(s, NULL, NULL).bits == 0);
+    assert(rt_count_whole(s, NULL, NULL) == 1);
+    assert(rt_contains_whole(s, NULL, NULL, 0));
+    assert(!s->heap);
+    s->facilities = 0;
+}
+
 static void search_views(State *s) {
     unsigned facilities = cpu_facilities();
     unsigned char data_bytes[1024], pattern_bytes[256];
@@ -2575,6 +2621,7 @@ int main(void) {
     linked_contents();
     split_sums();
     search_views(&s);
+    whole_search(&s);
     sorting(&s);
     stress(&s);
     refusal(&s);

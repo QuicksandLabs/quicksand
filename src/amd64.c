@@ -854,16 +854,28 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         return;
     }
     TextKernel kernel = text_kernel(op);
-    if ((kernel == TEXT_COMPARE || kernel == TEXT_AFFIX) && e->function->storage[op->a].text_home &&
-        e->function->storage[op->b].text_home) {
-        static const size_t compare[] = {rt_compare_whole, rt_compare_whole_target, rt_compare_whole_auto};
-        static const size_t affix[] = {rt_affix_whole, rt_affix_whole_target, rt_affix_whole_auto};
-        const size_t *routines = kernel == TEXT_COMPARE ? compare : affix;
+    if ((kernel == TEXT_COMPARE || kernel == TEXT_AFFIX || kernel == TEXT_FIND ||
+         kernel == TEXT_COUNT || kernel == TEXT_CONTAINS) &&
+        e->function->storage[op->a].text_home && e->function->storage[op->b].text_home) {
+#define WHOLE_ROUTINES(name) {name, name##_target, name##_auto}
+        static const size_t routines[][3] = {
+            [TEXT_COMPARE] = WHOLE_ROUTINES(rt_compare_whole),
+            [TEXT_AFFIX] = WHOLE_ROUTINES(rt_affix_whole),
+            [TEXT_FIND] = WHOLE_ROUTINES(rt_find_whole),
+            [TEXT_COUNT] = WHOLE_ROUTINES(rt_count_whole),
+            [TEXT_CONTAINS] = WHOLE_ROUTINES(rt_contains_whole)
+        };
+#undef WHOLE_ROUTINES
+        if (kernel == TEXT_FIND) location(e, op->token);
         runtime_context(e, op);
         whole_text_pointer(e, SI, op->a);
         whole_text_pointer(e, DX, op->b);
-        load_constant(e, CX, (unsigned)op->imm);
-        invoke_helper(e, op, routines[text_variant(e, narrow_helper(e, op))]);
+        if (kernel != TEXT_FIND && kernel != TEXT_COUNT) load_constant(e, CX, (unsigned)op->imm);
+        invoke_helper(e, op, routines[kernel][text_variant(e, narrow_helper(e, op))]);
+        if (kernel == TEXT_FIND) {
+            encode(e, 0x85, 0xd2);
+            branch(e, 0x85, op->target);
+        }
         store_scalar(e, op->dst, AX);
         return;
     }

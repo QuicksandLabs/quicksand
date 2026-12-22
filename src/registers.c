@@ -432,7 +432,9 @@ static bool whole_text_operation(Instance *fn, Instruction *op) {
 
 static bool whole_text_predicate(Instance *fn, Instruction *op) {
     TextKernel kernel = text_kernel(op);
-    return (kernel == TEXT_COMPARE || kernel == TEXT_AFFIX) && !op->reasons && !op->target && !op->c &&
+    return ((kernel == TEXT_FIND && op->target) ||
+            ((kernel == TEXT_COMPARE || kernel == TEXT_AFFIX || kernel == TEXT_COUNT || kernel == TEXT_CONTAINS) &&
+             !op->reasons && !op->target)) && !op->c &&
            op->dst > fn->arguments && op->a > fn->arguments && op->b > fn->arguments;
 }
 
@@ -872,7 +874,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             continue;
         }
         if (op->op == POINTER_ADDRESS) pin(ranges, op->a, value_slots(op->imm));
-        else if (op->op == LENGTH && whole_text) ranges[op->a].text_use = true;
+        else if (whole_text && (op->op == LENGTH || (op->op == COUNT && !op->b && byte_string(instruction_type(op->imm)))))
+            ranges[op->a].text_use = true;
         else if (op->op == LENGTH || op->op == COUNT || op->op == GET || op->op == ROW_GET || op->op == CHECK_INDEX || op->op == PREFETCH ||
             op->op == ITER_BEGIN || op->op == ITER_END || op->op == ITER_LOAD || op->op == ITER_NEXT)
             ranges[op->a].pinned = true;
@@ -1478,7 +1481,7 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (compact_list_storage(&fn->storage[op->a]) && compact_list_storage(&fn->storage[op->dst])) break;
             if (!op->native || vector_op(op)) return false;
             break;
-        case COMPARE: case STRING_OP:
+        case COMPARE: case STRING_OP: case FIND: case COUNT: case SUBSTRING:
             if (whole_text_predicate(fn, op) && whole_storage(fn, op->a) && whole_storage(fn, op->b)) break;
             if (!op->native || vector_op(op)) return false;
             break;
