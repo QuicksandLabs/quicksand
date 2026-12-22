@@ -426,6 +426,19 @@ consume() {{
 }}
 consume()
 """, f"{(size * 42) & 0x7fffffff} 2\n".encode(), b"42\n"),
+        "whole-text-predicate-frames": Case(f"""
+noinline classify(tainted str text, str query) {{
+    if text.startswith(query) && query in text && text.count(query) == 2 {{ return 1 }}
+    return 0
+}}
+consume() {{
+    text = read_line(stdin)
+    wrap int total = 0
+    for i in 1..{size} {{ total += (wrap int)classify(text, "ab") }}
+    print(total)
+}}
+consume()
+""", f"{size}\n".encode(), b"ababa\n"),
         "typed-argument-frames": Case(f"""
 noinline measure(wrap int n) {{
     values = [n,n+1]

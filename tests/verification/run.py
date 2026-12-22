@@ -19,7 +19,7 @@ INVENTORY = (
      "Prove register assignment, complete lowering, ELF assembly and cross-target execution"),
     ("Typed native frame storage", "Lean slot-boundary, packed-list and dynamic-slice slot disjointness, scalar call register and stack bounds, zero-fill, descriptor-free frame and copy/move reference-count, static-pointer region, text-growth and affix arithmetic, discarded-outcome models; bounded C frame, packed-list and dynamic-slice slots, scalar call placement/stack, text-length and affix arithmetic, direct C and emitted ABI tests",
      "Prove slot classification, pointer lifetime and cleanup against actual emitted code"),
-    ("Whole-text argument provenance", "Bounded C checks of production origin-group classification against independent graph reachability; native tests of known whole and unknown view callers",
+    ("Whole-text argument provenance", "Bounded C checks of production origin and layout-group classification against independent graph reachability; native tests of whole and view callers",
      "Prove IR producer classification, call-edge completeness and borrowed lifetime end to end"),
     ("Cache and incremental builds", "Cold/warm equivalence tests and artifact validation",
      "Sound invalidation and validated reuse relative to clean compilation"),

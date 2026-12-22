@@ -676,6 +676,56 @@ run()
         self.assertEqual(self.command("run", stdin=b"abc\n").stdout, b"6\n")
         self.assertEqual(self.command("run", stdin=b"abcdef\n").stdout, b"3\n")
 
+    def test_whole_text_predicate_arguments(self):
+        source = """
+noinline inspect(tainted str text, str query) {
+    print(text == query, text.startswith(query), text.endswith("a"), text.count(query))
+    print(query in text, text.index(query) ?? -1, text.len())
+}
+run() { inspect(read_line(stdin), "ab") }
+run()
+"""
+        self.source(source)
+        self.assertIn(b"noinline inspect, typed argument frame ABI", self.command("lower").stdout)
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        for helper in (b"compare", b"affix", b"count", b"contains", b"find"):
+            self.assertIn(b"<rt_" + helper + b"_whole", listing)
+        for text, expected in (
+            (b"ababa\n", b"false true true 2\ntrue 0 5\n"),
+            (b"ab\n", b"true true false 1\ntrue 0 2\n"),
+            (b"\n", b"false false false 0\nfalse -1 0\n"),
+        ):
+            self.assertEqual(self.command("run", stdin=text).stdout, expected)
+        self.source(source.replace('inspect(read_line(stdin), "ab")',
+                                   'text = read_line(stdin)\n    inspect(text[::2], "ab")'))
+        self.assertNotIn(b"noinline inspect, typed argument frame ABI", self.command("lower").stdout)
+        self.assertEqual(self.command("run", stdin=b"aabb\n").stdout, b"true true false 1\ntrue 0 2\n")
+
+    def test_whole_text_argument_predicate_with_local_input(self):
+        self.source("""
+noinline inspect(str query) {
+    text = read_line(stdin)
+    print(text.startswith(query), query in text, text.count(query), text.len())
+}
+inspect("ab")
+""")
+        self.assertIn(b"noinline inspect, typed argument frame ABI", self.command("lower").stdout)
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_input_whole", listing)
+        self.assertEqual(self.command("run", stdin=b"abcab\n").stdout, b"true true 2 5\n")
+        self.assertEqual(self.command("run", stdin=b"\n").stdout, b"false false 0 0\n")
+
+    def test_whole_text_predicates_mixed_descriptor_fallback(self):
+        self.source("""
+noinline inspect(tainted str text) {
+    view = text[::2]
+    print(text.startswith(view), text.count("a"), view.len())
+}
+inspect(read_line(stdin))
+""")
+        self.assertNotIn(b"noinline inspect, typed argument frame ABI", self.command("lower").stdout)
+        self.assertEqual(self.command("run", stdin=b"aaaa\n").stdout, b"true 4 2\n")
+
     def test_owned_scalar_list_layout_and_copy_on_write(self):
         self.source("""
 scan(int n) {

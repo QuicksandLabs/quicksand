@@ -41,5 +41,14 @@ int main(void) {
         }
         assert(text_origin_whole(origins, i) == (known && !rejected));
     }
+    for (int i = 1; i < SLOTS; ++i) origins[i].whole = false;
+    for (int i = 1; i < SLOTS; ++i)
+        if (whole[i]) text_origin_mark(origins, i);
+    for (int i = 1; i < SLOTS; ++i) {
+        bool marked = false;
+        for (int j = 1; j < SLOTS; ++j)
+            marked |= reach[i][j] && whole[j];
+        assert(text_origin_marked(origins, i) == marked);
+    }
     return 0;
 }

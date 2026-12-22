@@ -221,24 +221,82 @@ static int argument_inputs(Instruction *op) {
     return 1;
 }
 
-static bool in_arguments(int slot, int first, int count) {
-    return first && slot >= first && slot - first < count;
+static bool text_predicate_shape(Instance *i, Instruction *op) {
+    TextKernel kernel = text_kernel(op);
+    return ((kernel == TEXT_FIND && op->target) ||
+            ((kernel == TEXT_COMPARE || kernel == TEXT_AFFIX || kernel == TEXT_COUNT || kernel == TEXT_CONTAINS) &&
+             !op->reasons && !op->target)) && !op->c && op->dst > i->arguments && op->dst < i->slots &&
+           op->a > 0 && op->a < i->slots && op->b > 0 && op->b < i->slots;
 }
 
-static bool read_whole_argument(Instance *i, int slot) {
+static bool local_whole_copy(Instance *i, Instruction *op) {
+    return op->op == COPY && byte_string((Type)op->imm) && op->a > i->arguments &&
+           op->dst > i->arguments && !op->b && !op->c && !op->target && !op->reasons;
+}
+
+static bool text_argument_member(TextOrigin *groups, int slot) {
+    return slot && text_origin_marked(groups, slot);
+}
+
+static bool text_argument_range(TextOrigin *groups, int slots, int first, int count) {
+    if (!first || !count) return false;
+    if (first < 0 || first >= slots || count < 0 || count > slots - first) return true;
+    for (int j = 0; j < count; ++j)
+        if (text_argument_member(groups, first + j)) return true;
+    return false;
+}
+
+static bool read_whole_arguments(Instance *i, uint64_t mask) {
+    if (!mask) return true;
+    TextOrigin *groups = allocate((size_t)i->slots * sizeof(*groups));
+    TextOrigin *aliases = allocate((size_t)i->slots * sizeof(*aliases));
+    unsigned char *kinds = allocate((size_t)i->slots);
+    for (int j = 0; j < i->slots; ++j) groups[j].parent = aliases[j].parent = j;
+    bool whole_owner = !i->tail_slots && !i->tail_loop && !i->resources;
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (op->resource || op->tail || op->op == ENTER_SCOPE || op->op == EXIT_SCOPE ||
+            op->op == ACQUIRE || op->op == GROUP_ENTER || op->op == SCHED_OPEN || op->op == UNWIND_DUTIES)
+            whole_owner = false;
+        if (text_predicate_shape(i, op)) text_origin_link(groups, op->a, op->b);
+        if (local_whole_copy(i, op)) {
+            text_origin_link(groups, op->a, op->dst);
+            text_origin_link(aliases, op->a, op->dst);
+        }
+    }
+    for (int j = 1; j <= i->arguments; ++j)
+        if (mask & (UINT64_C(1) << (j - 1))) text_origin_mark(groups, j);
+    for (int j = 1; j <= i->arguments; ++j)
+        if (text_argument_member(groups, j) && !(mask & (UINT64_C(1) << (j - 1)))) return false;
     for (Instruction *op = i->first; op; op = op->next) {
         if (op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE || op->op == DROP) continue;
-        if (in_arguments(slot, op->dst, argument_outputs(op))) return false;
+        if (text_argument_range(groups, i->slots, op->dst, argument_outputs(op))) {
+            if (op->dst <= i->arguments || argument_outputs(op) != 1) return false;
+            int root = text_origin_root(aliases, op->dst);
+            if (!whole_owner || !local_whole_copy(i, op)) {
+                unsigned char kind = op->op == TEXT && !op->target && !op->reasons ? 1 :
+                                     whole_owner && op->op == INPUT && !op->a && !op->b && !op->c ? 2 : 0;
+                if (!kind || (kinds[root] && kinds[root] != kind)) return false;
+                kinds[root] = kind;
+            }
+            aliases[op->dst].defined = true;
+        }
         int other = op->op == DB_WRITE ? (int)op->imm :
                     op->op == VIEW || op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
         int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
-        if (in_arguments(slot, op->b, other) || in_arguments(slot, op->c, third)) return false;
-        if (!in_arguments(slot, op->a, argument_inputs(op))) continue;
-        if (slot != op->a || argument_inputs(op) != 1) return false;
+        bool a = text_argument_range(groups, i->slots, op->a, argument_inputs(op));
+        bool b = text_argument_range(groups, i->slots, op->b, other);
+        if (text_argument_range(groups, i->slots, op->c, third)) return false;
+        if (!a && !b) continue;
+        if (whole_owner && text_predicate_shape(i, op) && argument_inputs(op) == 1 && other == 1 && a && b) continue;
+        if (whole_owner && local_whole_copy(i, op) && a && !b) continue;
+        if (b || argument_inputs(op) != 1) return false;
         if (op->op == LENGTH || (op->op == COUNT && !op->b && byte_string(instruction_type(op->imm))) ||
             (op->op == PRINT && byte_string((Type)op->imm)) || (op->op == PARSE_INT && !op->b)) continue;
         return false;
     }
+    for (int j = i->arguments + 1; j < i->slots; ++j)
+        if (text_argument_member(groups, j) &&
+            (!aliases[j].defined || !kinds[text_origin_root(aliases, j)])) return false;
     return true;
 }
 
@@ -253,8 +311,7 @@ static bool frame_argument_types(Instance *i) {
             ++slots;
             continue;
         }
-        if (byte_string(type) && slots < 64 && !i->resources && !i->needs_cleanup &&
-            read_whole_argument(i, slots + 1)) {
+        if (byte_string(type) && slots < 64 && !i->resources && !i->needs_cleanup) {
             whole |= UINT64_C(1) << slots++;
             continue;
         }
@@ -262,7 +319,7 @@ static bool frame_argument_types(Instance *i) {
         if (!r || !plain_result(type) || r->has_subclass || r->bytes > 16) return false;
         slots += r->slots;
     }
-    if (slots != i->arguments) return false;
+    if (slots != i->arguments || !read_whole_arguments(i, whole)) return false;
     i->typed_text_arguments = whole;
     return true;
 }
@@ -629,8 +686,7 @@ static void link_layout(Range *ranges, int dst, int src) {
 }
 
 static bool whole_copy(Instance *fn, Instruction *op) {
-    return op->op == COPY && byte_string((Type)op->imm) && op->a > fn->arguments &&
-           op->dst > fn->arguments && !op->b && !op->c && !op->target && !op->reasons;
+    return local_whole_copy(fn, op);
 }
 
 static bool whole_text_operation(Instance *fn, Instruction *op) {
@@ -639,11 +695,9 @@ static bool whole_text_operation(Instance *fn, Instruction *op) {
 }
 
 static bool whole_text_predicate(Instance *fn, Instruction *op) {
-    TextKernel kernel = text_kernel(op);
-    return ((kernel == TEXT_FIND && op->target) ||
-            ((kernel == TEXT_COMPARE || kernel == TEXT_AFFIX || kernel == TEXT_COUNT || kernel == TEXT_CONTAINS) &&
-             !op->reasons && !op->target)) && !op->c &&
-           op->dst > fn->arguments && op->a > fn->arguments && op->b > fn->arguments;
+    return text_predicate_shape(fn, op) &&
+           (op->a > fn->arguments || typed_text_argument(fn, op->a - 1)) &&
+           (op->b > fn->arguments || typed_text_argument(fn, op->b - 1));
 }
 
 static bool scalar_list(Type type) {
@@ -1217,12 +1271,12 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             link_layout(ranges, op->dst, op->b);
             if (fn->storage[op->dst].text_home != TEXT_HOME_OWNED) ranges[op->dst].pinned = true;
         }
-        for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+        for (int j = fn->typed_text_arguments ? 1 : fn->arguments + 1; j < fn->slots; ++j) {
             Range *r = &ranges[j];
             if (r->text_group && (r->pinned || !fn->storage[j].text_home))
                 ranges[layout_root(ranges, j)].pinned = true;
         }
-        for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+        for (int j = fn->typed_text_arguments ? 1 : fn->arguments + 1; j < fn->slots; ++j) {
             Range *r = &ranges[j];
             if (r->text_group && ranges[layout_root(ranges, j)].pinned) {
                 r->pinned = true;

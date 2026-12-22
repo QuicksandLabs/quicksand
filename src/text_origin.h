@@ -23,6 +23,14 @@ static inline void text_origin_link(TextOrigin *origins, int left, int right) {
     else origins[a].parent = b;
 }
 
+static inline void text_origin_mark(TextOrigin *origins, int slot) {
+    origins[text_origin_root(origins, slot)].whole = true;
+}
+
+static inline bool text_origin_marked(TextOrigin *origins, int slot) {
+    return origins[text_origin_root(origins, slot)].whole;
+}
+
 static inline void text_origin_finish(TextOrigin *origins, int slots) {
     for (int j = 1; j < slots; ++j) {
         TextOrigin *root = origins + text_origin_root(origins, j);
