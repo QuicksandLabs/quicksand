@@ -9,6 +9,26 @@ from pathlib import Path
 from support import CompilerCase, QS
 
 
+def child_processes(parent):
+    try:
+        return Path(f"/proc/{parent}/task/{parent}/children").read_text().split()
+    except FileNotFoundError:
+        children = []
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdecimal():
+                continue
+            try:
+                status = (entry / "status").read_text()
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue
+            for line in status.splitlines():
+                if line.startswith("PPid:"):
+                    if line.split()[1] == str(parent):
+                        children.append(entry.name)
+                    break
+        return children
+
+
 class OutputTests(CompilerCase):
     def test_run_uses_sealed_image(self):
         self.source('print("ready")\nprint(read_line(stdin, max=32))')
@@ -17,7 +37,7 @@ class OutputTests(CompilerCase):
             try:
                 self.assertTrue(select.select([process.stdout], [], [], 5)[0])
                 self.assertEqual(process.stdout.readline(), b"ready\n")
-                children = Path(f"/proc/{process.pid}/task/{process.pid}/children").read_text().split()
+                children = child_processes(process.pid)
                 self.assertEqual(len(children), 1)
                 with open(f"/proc/{children[0]}/exe", "rb") as image:
                     seals = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL
