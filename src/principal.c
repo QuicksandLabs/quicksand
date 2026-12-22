@@ -429,7 +429,8 @@ static unsigned principal_aggregate(Inference *s, const PrincipalScope *scope, N
         result->base || result->invariants || result->destroyers || (result->tag_type && variant < 0) ||
         shape->count > MAX_ARGS)
         unsupported(call->token, "this aggregate constructor in principal inference");
-    TypeTermId formals[MAX_ARGS] = {0};
+    TypeTermId formals[MAX_ARGS];
+    for (unsigned j = 0; j < MAX_ARGS; ++j) formals[j] = UINT32_MAX;
     Type pattern = UNKNOWN;
     unsigned formal_count = 0;
     if (generic) {
@@ -442,14 +443,12 @@ static unsigned principal_aggregate(Inference *s, const PrincipalScope *scope, N
         unsigned budget = PRINCIPAL_DEPTH * 2;
         if (!principal_application(pattern, formal_count, typed, &budget))
             unsupported(call->token, "this generic aggregate constructor in principal inference");
-        bool seen[MAX_ARGS] = {0};
         for (int j = 0; j < shape->count; ++j) {
             Type type = shape->fields[j].type;
             if (!open_type(type)) continue;
             if (!(type & TYPE_VARIABLE) || list_depth(type) || pointer_type(type) ||
-                variable_index(type) >= formal_count || seen[variable_index(type)])
-                unsupported(call->token, "this shared or compound generic constructor field in principal inference");
-            seen[variable_index(type)] = true;
+                variable_index(type) >= formal_count)
+                unsupported(call->token, "this compound generic constructor field in principal inference");
         }
     }
     bool provided[MAX_ARGS] = {0};
@@ -470,7 +469,10 @@ static unsigned principal_aggregate(Inference *s, const PrincipalScope *scope, N
         if (generic && open_type(field->type)) {
             if (type_term(s->solver, actual)->kind == LITERAL_SHAPE)
                 unsupported(arg->token, "this contextual generic constructor literal in principal inference");
-            formals[variable_index(field->type)] = actual;
+            unsigned index = variable_index(field->type);
+            if (formals[index] != UINT32_MAX)
+                type_require_same(s->solver, actual, formals[index], arg->token);
+            else formals[index] = actual;
         } else {
             unsigned expected = concrete_shape(s, field->type, scope->function->module, arg->token, depth + 1);
             type_require_subtype(s->solver, actual, expected, arg->token);
@@ -479,7 +481,7 @@ static unsigned principal_aggregate(Inference *s, const PrincipalScope *scope, N
     if (count != (unsigned)shape->count) error(call->token, "missing field in constructor");
     if (generic) {
         for (unsigned j = 0; j < formal_count; ++j)
-            if (!formals[j]) unsupported(call->token, "this unbound generic constructor argument in principal inference");
+            if (formals[j] == UINT32_MAX) unsupported(call->token, "this unbound generic constructor argument in principal inference");
         return generic_application(s, pattern, formals, scope->function->module, call->token, depth + 1);
     }
     return concrete_shape(s, result->type, scope->function->module, call->token, depth + 1);
@@ -2073,6 +2075,7 @@ static Type call_shape(Program *p, Function *f, const Type *args, TypeSolver *so
     type_check_operators(s.solver);
     type_check_indexes(s.solver, true);
     type_check_stores(s.solver, true);
+    type_check_same(s.solver, true);
     return type_single_atom(s.solver, scheme.result);
 }
 
@@ -2373,6 +2376,7 @@ void principal_type(Program *p, const char *name) {
     type_check_lists(s->solver, false);
     type_check_indexes(s->solver, false);
     type_check_stores(s->solver, false);
+    type_check_same(s->solver, false);
     printf("%s(", f->name->text);
     for (int j = 0; j < f->count; ++j) {
         printf("%s%s: ", j ? ", " : "", f->params[j].name->text);
@@ -2436,6 +2440,13 @@ void principal_type(Program *p, const char *name) {
         for (Reason code = P_OVERFLOW; code < R_ABSENT; ++code)
             if (reasons & (1u << code))
                 printf(" %s(%s)", code < P_COUNT ? "panic" : "err", reason_name(code));
+        printf("\n");
+    }
+    for (const TypeEquality *same = type_equalities(s->solver); same; same = same->next) {
+        printf("  same ");
+        print_shape(s, same->edge.lower);
+        printf(" = ");
+        print_shape(s, same->edge.upper);
         printf("\n");
     }
     for (const TypeStore *store = type_stores(s->solver); store; store = store->next) {

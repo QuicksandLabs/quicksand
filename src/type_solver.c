@@ -38,7 +38,8 @@ struct TypeSolver {
     EffectRow *rows;
     unsigned row_count, row_capacity;
     TypeStore *stores, *last_store;
-    unsigned store_count, operation_count;
+    TypeEquality *same;
+    unsigned store_count, operation_count, same_count;
     TypeOperation *operations, *last_operation;
     TypeOverloadInference overload_inference;
     void *overload_context;
@@ -139,6 +140,18 @@ void type_require_subtype(TypeSolver *s, TypeTermId lower, TypeTermId upper, Tok
     unsigned edge = s->edge_count++;
     s->edges[edge] = (Bound){lower, upper, b->incoming, a->outgoing, site};
     a->outgoing = b->incoming = edge;
+}
+
+void type_require_same(TypeSolver *s, TypeTermId left, TypeTermId right, Token *site) {
+    if (left == right) return;
+    if (++s->work > SOLVER_WORK || s->same_count == SOLVER_EDGES)
+        error(site, "type solver equality limit reached");
+    ++s->same_count;
+    TypeEquality *bound = allocate(sizeof(*bound));
+    *bound = (TypeEquality){.edge = {left, right}, .site = site, .next = s->same};
+    s->same = bound;
+    type_require_subtype(s, left, right, site);
+    type_require_subtype(s, right, left, site);
 }
 
 void type_require_type_list(TypeSolver *s, TypeTermId value, const TypeRule *rule, Token *site) {
@@ -1417,6 +1430,40 @@ static Type concrete_lower_bound(const TypeSolver *s, TypeTermId id, unsigned de
 
 Type type_single_atom(const TypeSolver *s, TypeTermId id) {
     return concrete_lower_bound(s, id, 0);
+}
+
+static Type same_witness(TypeSolver *s, TypeTermId id, Token *site) {
+    const TypeSlot *slot = &s->nodes[id];
+    if (slot->term.kind != VARIABLE_SHAPE) return type_single_atom(s, id);
+    Type witness = UNKNOWN;
+    bool unresolved = false;
+    for (unsigned edge = slot->incoming; edge; edge = s->edges[edge].next_in) {
+        if (++s->work > SOLVER_WORK) error(site, "type solver work limit reached");
+        TypeTermId lower = s->edges[edge].lower;
+        if (s->nodes[lower].term.kind == VARIABLE_SHAPE) continue;
+        Type actual = type_single_atom(s, lower);
+        if (actual == NEVER) continue;
+        if (!actual) unresolved = true;
+        else if (witness && witness != actual)
+            error(site, "incompatible types in exact generic inference");
+        else witness = actual;
+    }
+    return unresolved ? UNKNOWN : witness;
+}
+
+const TypeEquality *type_equalities(const TypeSolver *s) {
+    return s->same;
+}
+
+void type_check_same(TypeSolver *s, bool concrete) {
+    for (const TypeEquality *bound = s->same; bound; bound = bound->next) {
+        Type left = same_witness(s, bound->edge.lower, bound->site);
+        Type right = same_witness(s, bound->edge.upper, bound->site);
+        if (left && right && left != right)
+            error(bound->site, "incompatible types in exact generic inference");
+        if (concrete && (!left || !right))
+            unsupported(bound->site, "an unresolved exact generic argument in principal inference");
+    }
 }
 
 bool type_result_seeded(const TypeSolver *s, TypeTermId result, const TypeTermId *inputs, unsigned count) {

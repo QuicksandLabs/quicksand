@@ -1092,11 +1092,59 @@ T other(Other(T) box) { return box.item }
             with self.subTest(body=body):
                 self.assertIn(diagnostic, self.report(source + body, "bad", 1).stderr)
 
-    def test_generic_aggregate_construction_leaves_contextual_literals_and_shared_fields_unresolved(self):
-        for source in (
-            "generic T\nstruct Box { T item }\nmake() { return Box(4) }\nprint(make().item)",
-            "generic T\nstruct Pair { T first; T second }\nmake(x) { return Pair(x, x) }\nprint(make(4).first)",
+    def test_generic_aggregate_construction_shares_formals_and_freshens_calls(self):
+        source = """
+generic T
+struct Pair { T first; T second }
+make(a, b) { return Pair(a, b) }
+backwards(a, b) { return Pair(second=b, first=a) }
+same(x) { return Pair(x, x) }
+show(int a, int b, bool p, bool q) {
+    print(make(a,b).first, make(a,b).second, backwards(p,q).first, backwards(p,q).second, same(a).second)
+}
+show(12,34,true,false)
+"""
+        report = self.report(source, "make").stdout
+        self.assertIn(b"make(a: t0, b: t1) -> Pair(t0)", report)
+        self.assertIn(b"same t1 = t0", report)
+        self.assertIn(b"t1 <: t0", report)
+        self.assertIn(b"t0 <: t1", report)
+        self.assertEqual(self.command("lower", "--principal", "make", "--no-cache", "-j4").stdout, report)
+        self.assertIn(b"backwards(a: t0, b: t1) -> Pair(t1)", self.report(source, "backwards").stdout)
+        self.assertIn(b"same(x: t0) -> Pair(t0)", self.report(source, "same").stdout)
+        self.assertEqual(self.command("run").stdout, b"12 34 true false 12\n")
+        self.assertEqual(self.command("run", "--check-principal", "show").stdout, b"12 34 true false 12\n")
+
+    def test_generic_aggregate_construction_rejects_unequal_shared_formals(self):
+        source = """
+generic T
+struct Pair { T first; T second }
+make(a, b) { return Pair(a, b) }
+"""
+        for body in (
+            "bad(int a, bool b) { return Pair(a,b) }",
+            "bad(int a, bool b) { return Pair(second=b, first=a) }",
+            "bad(int a, bool b) { return make(a,b) }",
+            "bad(int a, uint8 b) { return make(a,b) }",
         ):
+            self.assertIn(b"incompatible types", self.report(source + body, "bad", 1).stderr)
+            self.source(source + body + ("\nprint(bad(12,3).first)" if "uint8" in body else "\nprint(bad(12,true).first)"))
+            self.assertIn(b"requires the same type", self.command("run", status=1).stderr)
+
+    def test_generic_aggregate_construction_accepts_a_boolean_type_term(self):
+        source = """
+generic T
+struct Pair { T first; T second }
+make() { return Pair(true, false) }
+print(make().first, make().second)
+"""
+        self.assertIn(b"make() -> Pair(bool)", self.report(source, "make").stdout)
+        self.assertEqual(self.command("run").stdout, b"true false\n")
+        self.assertEqual(self.command("run", "--check-principal", "make").stdout, b"true false\n")
+
+    def test_generic_aggregate_construction_leaves_contextual_literals_unresolved(self):
+        for declaration in ("make() { return Box(4) }", "Box(uint8) make() { return Box(4) }"):
+            source = "generic T\nstruct Box { T item }\n" + declaration + "\nprint(make().item)"
             self.source(source)
             self.assertEqual(self.command("run").stdout, b"4\n")
             self.assertIn(b"unsupported feature", self.report(source, "make", 1).stderr)

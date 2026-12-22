@@ -38,6 +38,12 @@ typedef struct TypeStore {
     struct TypeStore *next;
 } TypeStore;
 
+typedef struct TypeEquality {
+    TypeEdge edge;
+    Token *site;
+    struct TypeEquality *next;
+} TypeEquality;
+
 typedef struct TypeOperation {
     TypeTermId left, right, result;
     Operator op;
@@ -100,6 +106,9 @@ TypeTermId type_application(TypeSolver *s, Type model, const TypeTermId *args, u
                             TypeTermId fields, Token *site);
 TypeTermId type_record(TypeSolver *s, const TypeTermId *fields, unsigned count, Type nominal, Token *site);
 void type_require_subtype(TypeSolver *s, TypeTermId lower, TypeTermId upper, Token *site);
+void type_require_same(TypeSolver *s, TypeTermId left, TypeTermId right, Token *site);
+void type_check_same(TypeSolver *s, bool concrete);
+const TypeEquality *type_equalities(const TypeSolver *s);
 EffectRowId type_effect_row(TypeSolver *s, Token *site);
 void type_effect_add(TypeSolver *s, EffectRowId row, unsigned mask, bool open);
 void type_effect_include(TypeSolver *s, EffectRowId from, EffectRowId into, Token *site);
