@@ -855,6 +855,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (op->op == REDUCE && (e->function->storage[op->a].list_home || e->function->storage[op->a].slice_home)) {
         if ((op->imm >> 8) != SUM || op->b || op->c) fatal("invalid packed list reduction");
         Type item = element(instruction_type(op->imm));
+        Storage source = e->function->storage[op->a];
+        bool strided = source.slice_home && !source.packed;
         runtime_context(e, op);
         packed_span(e, op->a);
         if (item & WRAP) {
@@ -863,7 +865,11 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             unsigned lane = ((unqualified(item) & ~WRAP) - I8) / 2;
             if (lane >= 4) fatal("invalid packed wrapping reduction");
             load_constant(e, CX, (unsigned)op->imm);
-            invoke_helper(e, op, narrow_helper(e, op) ? small[lane] : wide[lane]);
+            if (strided) {
+                static const size_t routines[] = {rt_wrap_strided8, rt_wrap_strided16, rt_wrap_strided32, rt_wrap_strided64};
+                load_constant(e, 8, (uint32_t)source.slice_stride);
+                invoke_helper(e, op, routines[lane]);
+            } else invoke_helper(e, op, narrow_helper(e, op) ? small[lane] : wide[lane]);
         } else {
             static const size_t sums[] = {
                 rt_sum_packed_i8, rt_sum_packed_u8, rt_sum_packed_i16, rt_sum_packed_u16,
@@ -872,7 +878,15 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             };
             if (!integer(item) && !floating(item)) fatal("invalid packed sum");
             if (op->reasons) location(e, op->token);
-            invoke_helper(e, op, sums[unqualified(item) - I8]);
+            if (strided) {
+                static const size_t routines[] = {
+                    rt_sum_strided_i8, rt_sum_strided_u8, rt_sum_strided_i16, rt_sum_strided_u16,
+                    rt_sum_strided_i32, rt_sum_strided_u32, rt_sum_strided_i64, rt_sum_strided_u64,
+                    rt_sum_strided_f32, rt_sum_strided_f64
+                };
+                load_constant(e, CX, (uint32_t)source.slice_stride);
+                invoke_helper(e, op, routines[unqualified(item) - I8]);
+            } else invoke_helper(e, op, sums[unqualified(item) - I8]);
             if (op->reasons) {
                 encode(e, 0x85, 0xd2);
                 branch(e, 0x85, op->target);
@@ -895,8 +909,14 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (e->function->storage[op->dst].slice_home) {
             Storage source = e->function->storage[op->a];
             if (!source.list_home && !source.slice_home) fatal("invalid compact slice source");
-            routine = source.slice_home ? (transfer ? rt_move_view_slice : rt_view_slice) :
-                                          (transfer ? rt_move_view_packed : rt_view_packed);
+            Storage destination = e->function->storage[op->dst];
+            if (source.packed && destination.packed)
+                routine = source.slice_home ? (transfer ? rt_move_view_slice : rt_view_slice) :
+                                              (transfer ? rt_move_view_packed : rt_view_packed);
+            else if (source.slice_home) {
+                load_constant(e, 9, (uint32_t)source.slice_stride);
+                routine = transfer ? rt_move_view_strided_slice : rt_view_strided_slice;
+            } else routine = transfer ? rt_move_view_strided_packed : rt_view_strided_packed;
         }
         invoke_helper(e, op, routine);
         check(e, op->target);
@@ -952,7 +972,16 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         };
         Type item = unqualified(element(instruction_type(op->imm))) & ~WRAP;
         if (item < BOOL || item > F64) fatal("invalid packed print type");
-        invoke_helper(e, op, printers[item - BOOL]);
+        Storage source = e->function->storage[op->a];
+        if (source.slice_home && !source.packed) {
+            static const size_t routines[] = {
+                rt_print_strided_bool, rt_print_strided_i8, rt_print_strided_u8, rt_print_strided_i16,
+                rt_print_strided_u16, rt_print_strided_i32, rt_print_strided_u32, rt_print_strided_i64,
+                rt_print_strided_u64, rt_print_strided_f32, rt_print_strided_f64
+            };
+            load_constant(e, CX, (uint32_t)source.slice_stride);
+            invoke_helper(e, op, routines[item - BOOL]);
+        } else invoke_helper(e, op, printers[item - BOOL]);
         check(e, op->target);
         return;
     }
@@ -1579,7 +1608,7 @@ static void function(Encoder *e, Instance *i) {
                 load_constant(e, DX, i->full_slots);
                 load_constant(e, CX, i->whole_slots);
                 load_constant(e, 8, i->packed_slots);
-                helper(e, rt_leave_packed);
+                helper(e, e->cleanup ? rt_leave_packed : rt_leave_packed_plain);
             }
         } else if (!i->full_slots) {
             if (e->cleanup || i->arguments) fatal("invalid descriptor-free frame");

@@ -488,6 +488,7 @@ typedef struct {
     uint8_t text_home : 2;
     union {
         uint64_t immediate;
+        int32_t slice_stride;
         Instruction *literal;
         struct {
             int base;

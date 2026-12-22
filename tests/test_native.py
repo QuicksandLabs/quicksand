@@ -376,7 +376,7 @@ scan(5)
             with self.subTest(level=level):
                 target = f"--target=v{level}"
                 listing = self.command("build", "--asm", "--no-cache", target).stdout
-                for helper in (b"rt_new_packed", b"rt_push_packed", b"rt_clone_packed", b"rt_set_packed", b"rt_leave_packed"):
+                for helper in (b"rt_new_packed", b"rt_push_packed", b"rt_clone_packed", b"rt_set_packed", b"rt_leave_packed_plain"):
                     self.assertIn(b"<" + helper + b">", listing)
                 self.assertNotRegex(listing, rb"<rt_(?:list|push_bits|set_bits)>")
                 if level < 4:
@@ -395,9 +395,9 @@ scan(5)
 """)
         self.assertEqual(self.command("run").stdout, b"99 1\n")
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_list>", listing)
-        self.assertIn(b"<rt_view_words>", listing)
-        self.assertNotIn(b"<rt_new_packed>", listing)
+        self.assertIn(b"<rt_new_packed>", listing)
+        self.assertIn(b"<rt_view_strided_packed>", listing)
+        self.assertNotIn(b"<rt_view_words>", listing)
 
     def test_compact_contiguous_slice_layout_nested_copy_and_cow(self):
         self.source("""
@@ -478,6 +478,142 @@ scan(1000)
         self.assertRegex(listing, rb"<rt_(?:wrap|narrow)_packed8>")
         self.assertIn(b"<rt_sum_packed_i8>", listing)
         self.assertIn(b"<rt_sum_packed_f32>", listing)
+
+    def test_static_strided_slices_keep_typed_layout(self):
+        self.source("""
+scan(int n) {
+    xs = [i for i in 1..n]
+    every = xs[1:11:2]
+    reversed = every[::-1]
+    nested = reversed[1:4:2]
+    xs[3] = 99
+    prefetch(reversed)
+    prefetch(nested[0])
+    total = 0
+    for v in nested { total += v }
+    print(xs[3], every, reversed, nested, nested[0], nested[-1], total, nested.sum())
+}
+scan(12)
+""")
+        for level in (1, 2, 3, 4):
+            target = f"--target=v{level}"
+            asm = self.command("build", "--asm", "--no-cache", target).stdout
+            for name in (b"rt_view_strided_packed", b"rt_view_strided_slice", b"rt_print_strided_i32", b"rt_sum_strided_i32"):
+                self.assertIn(b"<" + name + b">", asm)
+            self.assertNotIn(b"<rt_view_words>", asm)
+            self.assertIn(b"static byte stride -16", self.command("lower", target).stdout)
+            if level <= 3:
+                self.assertEqual(self.command("run", target).stdout, b"99 [2, 4, 6, 8, 10] [10, 8, 6, 4, 2] [8, 4] 8 4 12 12\n")
+            image = (self.work / "main").read_bytes()
+            self.command("build", target, "-j4")
+            self.assertEqual((self.work / "main").read_bytes(), image)
+
+    def test_static_strided_reductions_and_empty_views(self):
+        self.source("""
+scan(int n) {
+    list(wrap int8) xs = [(wrap int8)x for x in 1..n]
+    print(xs[1::2].sum(), xs[20:20:-1], xs[::-1].len())
+    list(int8) checked = [100, 1, 100, 1]
+    match checked[::2].sum() { ok(v) => print(v) panic(p) => print(p) }
+    list(float) reals = [1.25, 2.5, -0.5, 4.0]
+    print(reals[::-2], reals[::-2].sum())
+}
+scan(1000)
+""")
+        modular = (sum(range(2, 1001, 2)) + 128) % 256 - 128
+        self.assertEqual(self.command("run").stdout, f"{modular} [] 1000\nIntegerOverflow\n[4.0, 2.5] 6.5\n".encode())
+        asm = self.command("build", "--asm", "--no-cache").stdout
+        for name in (b"rt_wrap_strided8", b"rt_sum_strided_i8", b"rt_sum_strided_f32"):
+            self.assertIn(b"<" + name + b">", asm)
+
+    def test_packed_frame_without_duties_omits_cleanup_runtime(self):
+        self.output("""
+scan(int n) {
+    xs = [i for i in 1..n]
+    values = xs[1::2]
+    print(values.sum())
+}
+scan(8)
+""", "20\n")
+        asm = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_leave_packed_plain>", asm)
+        self.assertNotIn(b"\ncleanup_entry:", asm)
+
+    def test_static_stride_conflict_and_noncontiguous_mutation_fallback(self):
+        self.output("""
+scan(int n, bool use_two) {
+    xs = [i for i in 1..n]
+    v = xs[::2]
+    if !use_two { v = xs[::3] }
+    print(v)
+}
+scan(7, true)
+scan(7, false)
+""", "[1, 3, 5, 7]\n[1, 4, 7]\n")
+        asm = self.command("build", "--asm").stdout
+        self.assertIn(b"<rt_view_words>", asm)
+        self.assertNotIn(b"<rt_view_strided_packed>", asm)
+        self.output("""
+scan(int n) {
+    xs = [i for i in 1..n]
+    part = xs[::2]
+    part[0] = 99
+    print(xs, part)
+}
+scan(5)
+""", "[1, 2, 3, 4, 5] [99, 3, 5]\n")
+        asm = self.command("build", "--asm").stdout
+        self.assertIn(b"<rt_view_words>", asm)
+        self.assertNotIn(b"<rt_view_strided_packed>", asm)
+
+    def test_static_stride_selection_matches_clean_after_edit(self):
+        source = """
+scan(int n) {
+    xs = [i for i in 1..n]
+    part = xs[1:9:STEP]
+    print(part, part.sum())
+}
+scan(10)
+"""
+        for step, expected, helper in (
+            ("1", b"[2, 3, 4, 5, 6, 7, 8, 9] 44\n", b"rt_move_view_packed"),
+            ("2", b"[2, 4, 6, 8] 20\n", b"rt_move_view_strided_packed"),
+            ("3", b"[2, 5, 8] 15\n", b"rt_move_view_strided_packed"),
+        ):
+            self.source(source.replace("STEP", step))
+            listing = self.command("build", "--asm", "-j4").stdout
+            self.assertIn(b"<" + helper + b">", listing)
+            self.assertEqual(self.command("run").stdout, expected)
+            warm = (self.work / "main").read_bytes()
+            self.command("build", "--no-cache", "-j1")
+            self.assertEqual((self.work / "main").read_bytes(), warm)
+
+    def test_negative_static_stride_and_nested_reverse(self):
+        self.output("""
+scan(int n) {
+    xs = [i for i in 1..n]
+    backwards = xs[10:0:-3]
+    reverse = backwards[::-1]
+    print(backwards, reverse, reverse[0], reverse[-1], reverse.sum())
+}
+scan(12)
+""", "[11, 8, 5, 2] [2, 5, 8, 11] 2 11 26\n")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertRegex(listing, rb"<rt_(?:move_)?view_strided_packed>")
+        self.assertRegex(listing, rb"<rt_(?:move_)?view_strided_slice>")
+        self.output("""
+scan(int n) {
+    xs = [i for i in 1..n]
+    reversed = xs[::-1]
+    forward = reversed[::-1]
+    forward[0] = 99
+    print(xs, forward)
+}
+scan(3)
+""", "[1, 2, 3] [99, 2, 3]\n")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_view_words>", listing)
+        self.assertNotRegex(listing, rb"<rt_(?:move_)?view_strided_packed>")
 
     def test_slice_layout_falls_back_for_dynamic_step(self):
         self.source("""

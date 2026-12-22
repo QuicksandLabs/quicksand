@@ -87,6 +87,41 @@ int rt_move_view_slice(State *s, PackedSlice *dst, PackedSlice *src, const int64
     return status;
 }
 
+static int make_strided_slice(State *s, PackedSlice *dst, Allocation *allocation, uint32_t offset,
+                              uint32_t length, const int64_t *bounds, unsigned flags, int32_t stride, bool move) {
+    SliceWindow window;
+    Reason reason = strided_window(length, bounds[0], bounds[1], bounds[2], flags, &window);
+    if (reason != R_OK) return failure(s, reason);
+    if (window.length) offset = slice_strided_offset(offset, window.first, stride);
+    if (!move) retain_reference(allocation);
+    release_packed_owner(dst->allocation);
+    *dst = (PackedSlice){allocation, window.length, offset};
+    return OK;
+}
+
+int rt_view_strided_packed(State *s, PackedSlice *dst, const PackedList *src, const int64_t *bounds, unsigned flags) {
+    int32_t stride = (int32_t)element_bytes(element(instruction_type(flags)));
+    return make_strided_slice(s, dst, src->allocation, 0, (uint32_t)src->length, bounds, flags, stride, false);
+}
+
+int rt_move_view_strided_packed(State *s, PackedSlice *dst, PackedList *src, const int64_t *bounds, unsigned flags) {
+    int32_t stride = (int32_t)element_bytes(element(instruction_type(flags)));
+    int status = make_strided_slice(s, dst, src->allocation, 0, (uint32_t)src->length, bounds, flags, stride, true);
+    if (!status) *src = (PackedList){0};
+    return status;
+}
+
+int rt_view_strided_slice(State *s, PackedSlice *dst, const PackedSlice *src, const int64_t *bounds, unsigned flags, int32_t stride) {
+    return make_strided_slice(s, dst, src->allocation, src->offset, src->length, bounds, flags, stride, false);
+}
+
+int rt_move_view_strided_slice(State *s, PackedSlice *dst, PackedSlice *src, const int64_t *bounds, unsigned flags, int32_t stride) {
+    if (dst == src) return rt_view_strided_slice(s, dst, src, bounds, flags, stride);
+    int status = make_strided_slice(s, dst, src->allocation, src->offset, src->length, bounds, flags, stride, true);
+    if (!status) *src = (PackedSlice){0};
+    return status;
+}
+
 void rt_drop_packed(PackedList *list) {
     release_packed(*list);
     *list = (PackedList){0};

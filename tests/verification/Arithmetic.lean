@@ -26,6 +26,42 @@ theorem typedSliceByteBounds (length first count offset width : Nat)
   rw [Nat.add_assoc, ← Nat.add_mul]
   exact Nat.add_le_add_left (Nat.mul_le_mul_right width inside) offset
 
+theorem stridedCountBound (span step : Nat) :
+    ((span - 1) / step) * step ≤ span - 1 := Nat.div_mul_le_self _ _
+
+theorem forwardStridedLast (first stop length step : Nat)
+    (ordered : first < stop) (bound : stop ≤ length) :
+    first + ((stop - first - 1) / step) * step < length := by
+  have fit := stridedCountBound (stop - first) step
+  omega
+
+theorem reverseStridedLast (first span step : Nat)
+    (bound : span ≤ first + 1) :
+    ((span - 1) / step) * step ≤ first := by
+  have fit := stridedCountBound span step
+  omega
+
+theorem forwardAffineAddress (offset stride : Int) (index last : Nat)
+    (ordered : index ≤ last) (positive : 0 ≤ stride) :
+    offset ≤ offset + (index : Int) * stride ∧
+      offset + (index : Int) * stride ≤ offset + (last : Int) * stride := by
+  have lower : 0 ≤ (index : Int) * stride := Int.mul_nonneg (by omega) positive
+  have upper := Int.mul_le_mul_of_nonneg_right (show (index : Int) ≤ (last : Int) by omega) positive
+  omega
+
+theorem reverseAffineAddress (offset stride : Int) (index last : Nat)
+    (ordered : index ≤ last) (negative : stride ≤ 0) :
+    offset + (last : Int) * stride ≤ offset + (index : Int) * stride ∧
+      offset + (index : Int) * stride ≤ offset := by
+  have upper : (index : Int) * stride ≤ 0 := Int.mul_nonpos_of_nonneg_of_nonpos (by omega) negative
+  have lower := Int.mul_le_mul_of_nonpos_right (show (index : Int) ≤ (last : Int) by omega) negative
+  omega
+
+theorem composedAffineAddress (offset first index step stride : Int) :
+    offset + (first + index * step) * stride =
+      offset + first * stride + index * (step * stride) := by
+  simp [Int.add_mul, Int.mul_assoc, Int.add_assoc]
+
 theorem displacementRange (origin target : Nat) :
     (if target ≥ origin then target - origin ≤ 2147483647 else origin - target ≤ 2147483648) ↔
       -2147483648 ≤ (target : Int) - origin ∧ (target : Int) - origin ≤ 2147483647 := by

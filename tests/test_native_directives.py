@@ -178,7 +178,11 @@ print(xs, ys, items[0])
         self.command("build", "--target=v1")
         image = (self.work / "main").read_bytes()
         for hint in [0, 1, 2, 3]:
-            self.assertIn(bytes([0x0f, 0x18, 0x04 | (hint << 3), 0x8a]), image)
+            self.assertIn(bytes([0x0f, 0x18, 0x44 | (hint << 3), 0x8a, 8]), image)
+        self.assertIn(bytes([0x0f, 0x18, 0x4a, 8]), image)
+        self.assertIn(bytes([0x48, 0x6b, 0xc9, 0xfc]), image)
+        self.assertIn(bytes([0x0f, 0x18, 0x4c, 0x0a, 8]), image)
+        self.assertIn(bytes([0x0f, 0x18, 0x0c, 0x0a]), image)
         self.fails("list(int) xs = []\nprefetch(xs[0])", "OutOfBounds")
 
     def test_comparison_refinement_on_both_edges(self):

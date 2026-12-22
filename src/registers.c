@@ -4,6 +4,8 @@
 #include "native_ops.h"
 #include "native_pins.h"
 #include "native_target.h"
+#include "numeric.h"
+#include "heap_layout.h"
 #include "rows.h"
 #include <stdlib.h>
 #include <string.h>
@@ -14,8 +16,8 @@ typedef struct {
     int affinity, origin;
     union { int available, text_group; };
     int group;
-    uint8_t second, third, vector;
-    bool pinned : 1, constant : 1, narrow : 1, scalar : 1, loaded : 1, shared : 1, text_use : 1, text_owned : 1, text_literal : 1, compact_word : 1, list_create : 1, list_blocked : 1, slice_create : 1;
+    uint8_t second, third, vector, list_width;
+    bool pinned : 1, constant : 1, narrow : 1, scalar : 1, loaded : 1, shared : 1, text_use : 1, text_owned : 1, text_literal : 1, compact_word : 1, list_create : 1, list_blocked : 1, slice_create : 1, contiguous_only : 1;
 } Range;
 
 typedef struct {
@@ -444,17 +446,26 @@ static bool packed_sum(Instruction *op) {
     return (type & LIST) && (integer(element(type)) || floating(element(type)));
 }
 
-static bool unit_slice(Instance *fn, Range *ranges, Instruction *op) {
+static int32_t static_slice_step(Instance *fn, Range *ranges, Instruction *op) {
     if (op->op != VIEW || !op->scratch || op->a <= fn->arguments || op->dst <= fn->arguments ||
-        !scalar_list(instruction_type(op->imm))) return false;
+        !scalar_list(instruction_type(op->imm))) return 0;
     int slot = op->b + 2;
     for (unsigned depth = 0; depth < 8 && slot > fn->arguments; ++depth) {
         Range *r = &ranges[slot];
-        if (r->writes != 1) return false;
-        if (r->constant) return fn->storage[slot].immediate == 1;
+        if (r->writes != 1) return 0;
+        if (r->constant) {
+            int64_t step = signed_bits(fn->storage[slot].immediate);
+            if (step < -(int64_t)MAX_HEAP || step > MAX_HEAP || (step < 0 && !(op->imm & REL_STEP))) return 0;
+            return (int32_t)step;
+        }
         slot = r->affinity;
     }
-    return false;
+    return 0;
+}
+
+static void mark_list_width(Range *r, unsigned width) {
+    if (r->list_width && r->list_width != width) r->list_blocked = true;
+    else r->list_width = (uint8_t)width;
 }
 
 static int dependency_root(int *parents, int slot) {
@@ -479,35 +490,55 @@ static bool compact_list_storage(const Storage *slot) {
     return slot->list_home || slot->slice_home;
 }
 
+typedef struct {
+    int destination, next;
+    int32_t step;
+} SliceEdge;
+
 static void packed_list_homes(Instance *fn, Range *ranges) {
-    bool have_slices = false;
+    unsigned view_count = 0;
     for (int j = 1; j < fn->slots; ++j) ranges[j].available = 0;
     for (Instruction *op = fn->first; op; op = op->next) {
-        bool numeric_list = scalar_list(instruction_type(op->imm));
+        Type type = instruction_type(op->imm);
+        bool numeric_list = scalar_list(type);
+        unsigned width = numeric_list ? element_bytes(element(type)) : 0;
         if (op->op == NEW_LIST && numeric_list && op->dst > fn->arguments) {
             ranges[op->dst].list_create = true;
+            mark_list_width(&ranges[op->dst], width);
             layout_root(ranges, op->dst);
             continue;
         }
-        if (unit_slice(fn, ranges, op)) {
+        if (static_slice_step(fn, ranges, op)) {
             ranges[op->dst].slice_create = true;
+            mark_list_width(&ranges[op->dst], width);
+            mark_list_width(&ranges[op->a], width);
             layout_root(ranges, op->dst);
             layout_root(ranges, op->a);
-            have_slices = true;
+            ++view_count;
             continue;
         }
         if (((op->op == COPY && !op->target && !op->reasons) || op->op == CLONE) && numeric_list &&
             op->a > fn->arguments && op->dst > fn->arguments && !op->b && !op->c) {
             link_layout(ranges, op->a, op->dst);
+            mark_list_width(&ranges[op->a], width);
+            mark_list_width(&ranges[op->dst], width);
+            if (op->op == CLONE) ranges[op->dst].contiguous_only = true;
             continue;
         }
-        if (op->op == DROP || (op->op == PRINT && numeric_list && !(op->imm & END_PRINT))) continue;
+        if (op->op == DROP) continue;
+        if (op->op == PRINT && numeric_list && !(op->imm & END_PRINT)) {
+            mark_list_width(&ranges[op->a], width);
+            continue;
+        }
         if (packed_sum(op)) {
+            mark_list_width(&ranges[op->a], width);
             pin_layout(ranges, op->dst, 1, true);
             continue;
         }
         if (op->native && !path_indices(op)) {
             if ((op->op == APPEND || (op->op == SET && !(op->imm & STREAM_STORE))) && numeric_list && !op->contract) {
+                ranges[op->dst].contiguous_only = true;
+                mark_list_width(&ranges[op->dst], width);
                 pin_layout(ranges, op->a, 1, true);
                 pin_layout(ranges, op->b, 1, true);
                 pin_layout(ranges, op->c, 1, true);
@@ -516,6 +547,7 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
             if (op->op == LENGTH || op->op == CHECK_INDEX || op->op == PREFETCH || op->op == ITER_BEGIN ||
                 ((op->op == GET || op->op == ITER_END ||
                   op->op == ITER_LOAD || op->op == ITER_NEXT) && numeric_list)) {
+                if (numeric_list) mark_list_width(&ranges[op->a], width);
                 pin_layout(ranges, op->dst, 1, true);
                 pin_layout(ranges, op->b, 1, true);
                 pin_layout(ranges, op->c, 1, true);
@@ -530,21 +562,82 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
         Range *root = &ranges[layout_root(ranges, j)];
         root->list_create |= r->list_create;
         root->slice_create |= r->slice_create;
+        root->contiguous_only |= r->contiguous_only;
+        if (r->list_width) mark_list_width(root, r->list_width);
         root->list_blocked |= r->list_blocked || r->group || r->scalar || r->compact_word || fn->storage[j].text_home;
     }
     int *parents = NULL;
     bool *blocked = NULL;
-    if (have_slices) {
-        parents = allocate((size_t)fn->slots * sizeof(*parents));
-        blocked = allocate((size_t)fn->slots * sizeof(*blocked));
-        for (Instruction *op = fn->first; op; op = op->next)
-            if (unit_slice(fn, ranges, op))
-                link_dependency(parents, layout_root(ranges, op->a), layout_root(ranges, op->dst));
+    int32_t *strides = NULL;
+    if (view_count) {
+        size_t slots = (size_t)fn->slots;
+        parents = allocate(slots * sizeof(*parents));
+        blocked = allocate(slots * sizeof(*blocked));
+        strides = allocate(slots * sizeof(*strides));
+        int *heads = allocate(slots * sizeof(*heads));
+        int *queue = allocate(slots * sizeof(*queue));
+        bool *strided_history = allocate(slots * sizeof(*strided_history));
+        SliceEdge *edges = allocate(((size_t)view_count + 1) * sizeof(*edges));
+        unsigned edge_count = 0, begin = 0, end = 0;
+        for (Instruction *op = fn->first; op; op = op->next) {
+            int32_t step = static_slice_step(fn, ranges, op);
+            if (!step) continue;
+            int source = layout_root(ranges, op->a), destination = layout_root(ranges, op->dst);
+            link_dependency(parents, source, destination);
+            edges[++edge_count] = (SliceEdge){destination, heads[source], step};
+            heads[source] = (int)edge_count;
+        }
         for (int j = fn->arguments + 1; j < fn->slots; ++j) {
             Range *r = &ranges[j];
             if (!r->text_group || layout_root(ranges, j) != j) continue;
             int component = dependency_root(parents, j);
-            blocked[component] |= r->list_blocked || r->list_create == r->slice_create;
+            blocked[component] |= r->list_blocked || r->list_create == r->slice_create || !r->list_width;
+            if (r->list_create && !r->slice_create && r->list_width) {
+                strides[j] = r->list_width;
+                queue[end++] = j;
+            }
+        }
+        while (begin < end) {
+            int source = queue[begin++];
+            int component = dependency_root(parents, source);
+            if (blocked[component]) continue;
+            for (int edge = heads[source]; edge; edge = edges[edge].next) {
+                SliceEdge e = edges[edge];
+                int64_t stride = (int64_t)strides[source] * e.step;
+                if (stride < -(int64_t)MAX_HEAP || stride > MAX_HEAP ||
+                    (strides[e.destination] && strides[e.destination] != stride)) {
+                    blocked[component] = true;
+                    break;
+                }
+                if (!strides[e.destination]) {
+                    strides[e.destination] = (int32_t)stride;
+                    queue[end++] = e.destination;
+                }
+            }
+        }
+        begin = end = 0;
+        for (unsigned edge = 1; edge <= edge_count; ++edge) {
+            SliceEdge e = edges[edge];
+            if (e.step != 1 && !strided_history[e.destination]) {
+                strided_history[e.destination] = true;
+                queue[end++] = e.destination;
+            }
+        }
+        while (begin < end) {
+            int source = queue[begin++];
+            for (int edge = heads[source]; edge; edge = edges[edge].next) {
+                int destination = edges[edge].destination;
+                if (!strided_history[destination]) {
+                    strided_history[destination] = true;
+                    queue[end++] = destination;
+                }
+            }
+        }
+        for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+            Range *r = &ranges[j];
+            if (!r->text_group || layout_root(ranges, j) != j || !r->slice_create) continue;
+            if (!strides[j] || (r->contiguous_only && (strided_history[j] || strides[j] != r->list_width)))
+                blocked[dependency_root(parents, j)] = true;
         }
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
@@ -558,6 +651,8 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
             r->pinned = true;
         } else if (root->slice_create) {
             fn->storage[j].slice_home = true;
+            fn->storage[j].slice_stride = strides[home];
+            fn->storage[j].packed = strides[home] == root->list_width;
             r->pinned = true;
         }
     }
@@ -850,7 +945,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         r->available = 0;
         int origin = r->origin;
         bool local = origin > fn->arguments && origin < j;
-        fn->storage[j].packed = compact_list_storage(&fn->storage[j]) || origin == CREATED_LIST || (local && fn->storage[origin].packed);
+        if (!fn->storage[j].slice_home)
+            fn->storage[j].packed = fn->storage[j].list_home || origin == CREATED_LIST || (local && fn->storage[origin].packed);
         fn->storage[j].inherited_layout = origin == RETURNED_LIST ||
                                          (local && fn->storage[origin].inherited_layout);
     }

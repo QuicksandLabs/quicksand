@@ -438,6 +438,7 @@ int rt_leave_empty(State *s);
 int rt_leave_owned(State *s, unsigned char **owned, size_t whole);
 int rt_leave_whole_plain(State *s, Value *frame, size_t slots, size_t whole);
 int rt_leave_whole(State *s, Value *frame, size_t slots, size_t whole);
+int rt_leave_packed_plain(State *s, Value *frame, size_t slots, size_t whole, size_t packed);
 int rt_leave_packed(State *s, Value *frame, size_t slots, size_t whole, size_t packed);
 int rt_leave_packed_only(State *s, unsigned char **frame, size_t whole, size_t packed);
 int rt_tail_begin(State *s, Value *dst, Value *args, TailEntry fn, unsigned slots);
@@ -474,6 +475,10 @@ int rt_view_packed(State *s, PackedSlice *dst, const PackedList *src, const int6
 int rt_view_slice(State *s, PackedSlice *dst, const PackedSlice *src, const int64_t *bounds, unsigned flags);
 int rt_move_view_packed(State *s, PackedSlice *dst, PackedList *src, const int64_t *bounds, unsigned flags);
 int rt_move_view_slice(State *s, PackedSlice *dst, PackedSlice *src, const int64_t *bounds, unsigned flags);
+int rt_view_strided_packed(State *s, PackedSlice *dst, const PackedList *src, const int64_t *bounds, unsigned flags);
+int rt_move_view_strided_packed(State *s, PackedSlice *dst, PackedList *src, const int64_t *bounds, unsigned flags);
+int rt_view_strided_slice(State *s, PackedSlice *dst, const PackedSlice *src, const int64_t *bounds, unsigned flags, int32_t stride);
+int rt_move_view_strided_slice(State *s, PackedSlice *dst, PackedSlice *src, const int64_t *bounds, unsigned flags, int32_t stride);
 void rt_drop_packed(PackedList *list);
 void rt_copy_packed(PackedList *dst, const PackedList *src);
 void rt_move_packed(PackedList *dst, PackedList *src);
@@ -542,6 +547,10 @@ typedef int PackedPrint(State *, const unsigned char *, size_t);
 PackedPrint rt_print_packed_bool, rt_print_packed_i8, rt_print_packed_u8, rt_print_packed_i16,
             rt_print_packed_u16, rt_print_packed_i32, rt_print_packed_u32, rt_print_packed_i64,
             rt_print_packed_u64, rt_print_packed_f32, rt_print_packed_f64;
+typedef int StridedPrint(State *, const unsigned char *, size_t, int32_t);
+StridedPrint rt_print_strided_bool, rt_print_strided_i8, rt_print_strided_u8, rt_print_strided_i16,
+             rt_print_strided_u16, rt_print_strided_i32, rt_print_strided_u32, rt_print_strided_i64,
+             rt_print_strided_u64, rt_print_strided_f32, rt_print_strided_f64;
 int rt_append(State *s, Value *dst, Value *v, Value *unused, unsigned type);
 int rt_extend(State *s, Value *dst, Value *src, Value *unused, unsigned type);
 int rt_stack_args(State *s, Value *dst, Value *inputs, unsigned char *data, uint64_t info, uint64_t spreads);

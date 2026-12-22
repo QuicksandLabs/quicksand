@@ -191,6 +191,28 @@ scan(int n) {{
 }}
 scan({loops})
 """, f"{sum(2 * (136 + 16 * (i % 8)) + 5 for i in range(1, loops + 1))}\n".encode()),
+        "strided-slices": Case(f"""
+scan(int n) {{
+    values = [i for i in 1..64]
+    int64 total = 0
+    for i in 1..n {{
+        start = i % 8
+        part = values[start:start+16:2]
+        backward = part[::-1]
+        total += backward.sum() + backward.len()
+    }}
+    print(total)
+}}
+scan({loops})
+""", f"{sum(72 + 8 * (i % 8) for i in range(1, loops + 1))}\n".encode()),
+        "strided-output": Case(f"""
+show(int n) {{
+    values = [i % 1234 - 617 for i in 1..n]
+    part = values[::2]
+    print(part)
+}}
+show({loops})
+""", ("[" + ", ".join(str(i % 1234 - 617) for i in range(1, loops + 1, 2)) + "]\n").encode()),
         "typed-frame-input": Case(f"""
 collect() stack(4096) {{
     int64 total = 0

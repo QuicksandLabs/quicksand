@@ -32,7 +32,7 @@ class Verification(unittest.TestCase):
 
     def test_esbmc_covers_the_whole_window(self):
         for large in (False, True):
-            relocation, risc, heap, rows, frames, cells, *slices, divide = commands("esbmc", large)
+            relocation, risc, heap, rows, frames, cells, *views, divide = commands("esbmc", large)
             size = int(relocation[relocation.index("-D") + 1].split("=")[1])
             self.assertEqual(size, 32 if large else 8)
             self.assertGreater(int(relocation[relocation.index("--unwind") + 1]), size)
@@ -40,13 +40,22 @@ class Verification(unittest.TestCase):
             self.assertEqual(rows[-1], "tests/verification/rows.c")
             self.assertEqual(frames[-1], "tests/verification/frames.c")
             self.assertEqual(cells[-1], "tests/verification/scalar_cells.c")
+            slices, strided, offsets = views[:5], views[5:13], views[13:]
             self.assertEqual(len(slices), 5)
+            self.assertEqual(len(strided), 8)
+            self.assertEqual(len(offsets), 8)
+            for stride, cmd in zip((-16, -8, -3, -1, 1, 3, 8, 16), offsets):
+                self.assertEqual(cmd[-1], "tests/verification/strided_offsets.c")
+                self.assertIn(f"SLICE_STRIDE={stride}", cmd)
+            for step, cmd in zip((-8, -3, -2, -1, 1, 2, 3, 8), strided):
+                self.assertEqual(cmd[-1], "tests/verification/strided_slices.c")
+                self.assertIn(f"SLICE_STEP={step}", cmd)
             for width, cmd in zip((0, 1, 2, 4, 8), slices):
                 self.assertEqual(cmd[-1], "tests/verification/slices.c")
                 self.assertIn(f"SLICE_WIDTH={width}", cmd)
-            for cmd in (relocation, risc, heap, rows, frames, cells, *slices):
+            for cmd in (relocation, risc, heap, rows, frames, cells, *views):
                 self.assertIn("--unsigned-overflow-check", cmd)
-            for cmd in (relocation, risc, heap, rows, frames, cells, *slices, divide):
+            for cmd in (relocation, risc, heap, rows, frames, cells, *views, divide):
                 self.assertIn("--overflow-check", cmd)
                 self.assertNotIn("--no-unwinding-assertions", cmd)
 

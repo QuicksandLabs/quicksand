@@ -1166,6 +1166,75 @@ static void compact_slices(void) {
     shutdown_heap(&ref);
 }
 
+static void compact_strided_slices(void) {
+    State s = {.limit = MAX_HEAP}, ref = {.limit = MAX_HEAP};
+    for (Type item = BOOL; item <= F64; ++item) {
+        Type type = LIST | item;
+        int32_t width = (int32_t)element_bytes(item);
+        PackedList root = {0};
+        Value generic = {0};
+        assert(!allocate_value(&ref, &generic, 0, type));
+        for (unsigned i = 0; i < 11; ++i) {
+            uint64_t bits = item == BOOL ? i & 1u : floating(item) ? bits_real((double)i + .25) : i;
+            assert(!rt_push_packed(&s, &root, bits, type));
+            assert(!rt_append(&ref, &generic, &(Value){.bits = bits}, NULL, type));
+        }
+        static const int64_t steps[] = {-4, -2, -1, 0, 1, 2, 3, INT64_MIN, INT64_MAX};
+        static const struct { int64_t lo, hi; unsigned flags; } windows[] = {
+            {0, 0, OMIT_START | OMIT_END}, {1, 9, 0}, {10, 0, 0},
+            {-20, -1, RELATIVE | REL_END}, {-3, 20, RELATIVE}, {3, -3, REL_END},
+            {-3, 2, 0}, {2, -3, 0}, {20, 20, 0}
+        };
+        for (size_t k = 0; k < sizeof(steps) / sizeof(*steps); ++k)
+            for (size_t j = 0; j < sizeof(windows) / sizeof(*windows); ++j) {
+                int64_t step = steps[k];
+                unsigned flags = type | windows[j].flags | (step < 0 ? REL_STEP : 0);
+                const int64_t bounds[] = {windows[j].lo, windows[j].hi, step};
+                PackedSlice typed = {0};
+                Value old = {0};
+                int expected = rt_view_words(&ref, &old, &generic, bounds, flags);
+                assert(rt_view_strided_packed(&s, &typed, &root, bounds, flags) == expected);
+                if (expected) {
+                    assert(s.problem == ref.problem && !typed.allocation);
+                    rt_catch(&ref, NULL);
+                    rt_catch(&s, NULL);
+                    continue;
+                }
+                assert(typed.allocation == root.allocation && typed.length == (uint32_t)old.length);
+                assert(typed.offset == (uint32_t)(data(old) - data(generic)));
+                int64_t stride = typed.length > 1 ? step * width : width;
+                for (uint32_t n = 0; n < typed.length; ++n)
+                    assert(scalar_cell_bits(typed.allocation->data + typed.offset + (int64_t)n * stride, item) ==
+                           list_value(old, n, item).bits);
+                rt_drop_slice(&typed);
+                release(old);
+            }
+        const int64_t every[] = {1, 10, 2}, reverse[] = {0, 0, -1};
+        PackedSlice first = {0}, second = {0};
+        Value old_first = {0}, old_second = {0};
+        unsigned rev_flags = type | OMIT_START | OMIT_END | REL_STEP;
+        assert(!rt_move_view_strided_packed(&s, &first, &root, every, type));
+        assert(!root.allocation && reference_count(first.allocation) == 1);
+        assert(!rt_view_words(&ref, &old_first, &generic, every, type));
+        release(generic);
+        generic = (Value){0};
+        assert(!rt_move_view_strided_slice(&s, &second, &first, reverse, rev_flags, 2 * width));
+        assert(!rt_view_words(&ref, &old_second, &old_first, reverse, rev_flags));
+        assert(!first.allocation && second.length == (uint32_t)old_second.length);
+        for (uint32_t n = 0; n < second.length; ++n)
+            assert(scalar_cell_bits(second.allocation->data + second.offset - (int64_t)n * 2 * width, item) ==
+                   list_value(old_second, n, item).bits);
+        rt_drop_slice(&second);
+        rt_drop_packed(&root);
+        release(old_second);
+        release(old_first);
+        release(generic);
+        assert(!s.heap && !ref.heap);
+    }
+    shutdown_heap(&s);
+    shutdown_heap(&ref);
+}
+
 static void compact_slice_last_use(void) {
     State s = {.limit = MAX_HEAP};
     PackedList source = {0};
@@ -1360,6 +1429,19 @@ static void packed_list_layout(State *s) {
     assert(reserve_whole_text(s, &mixed.text[0], 17, 17));
     assert(!rt_new_packed(s, &mixed.list[0], LIST | F64 | (8 << 8)));
     assert(rt_leave_packed(s, mixed.generic, 1, 1, 1) == OK && !s->heap && !s->stack);
+    struct { Value generic[1]; unsigned char *text[1]; PackedSlice slice[1]; } borrowed = {0};
+    PackedList root = {0};
+    assert((size_t)((unsigned char *)&borrowed.slice[0] - (unsigned char *)&borrowed) == packed_slot_offset(1, 1, 0));
+    assert(rt_reserve_default(s, sizeof(borrowed) + sizeof(frame), &frame) == OK);
+    assert(!allocate_value(s, &borrowed.generic[0], 8, STR));
+    assert(reserve_whole_text(s, &borrowed.text[0], 17, 17));
+    assert(!rt_push_packed(s, &root, 42, LIST | I32));
+    const int64_t bounds[] = {0, 1, 1};
+    assert(!rt_move_view_packed(s, &borrowed.slice[0], &root, bounds, LIST | I32));
+    assert(!root.allocation);
+    assert(failure(s, E_BAD_VALUE) == ERROR);
+    assert(rt_leave_packed_plain(s, borrowed.generic, 1, 1, 1) == ERROR && !s->heap && !s->stack);
+    rt_catch(s, NULL);
 }
 
 static void nested_lists(State *s) {
@@ -2367,6 +2449,7 @@ int main(void) {
     compact_slices();
     compact_slice_mutations();
     compact_slice_last_use();
+    compact_strided_slices();
     nested_lists(&s);
     table_tests(&s);
     sample_tests();

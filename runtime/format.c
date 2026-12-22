@@ -263,14 +263,13 @@ static bool add_print_bytes(Writer *w, const char *p, size_t length) {
     return true;
 }
 
-static inline __attribute__((always_inline)) int print_packed(State *s, const unsigned char *cursor, size_t count, Type item, RealText real) {
+static inline __attribute__((always_inline)) int print_packed(State *s, const unsigned char *cursor, size_t count, int32_t stride, Type item, RealText real) {
     unsigned char buffer[PRINT_BYTES];
     Writer output = {.out = buffer, .capacity = sizeof(buffer), .print = true};
-    size_t stride = element_bytes(item);
     start_output(s);
     bool ok = add_print_bytes(&output, "[", 1);
-    for (size_t i = 0; ok && i < count; ++i, cursor += stride) {
-        uint64_t bits = scalar_cell_bits(cursor, item);
+    for (size_t i = 0; ok && i < count; ++i) {
+        uint64_t bits = scalar_cell_bits(cursor + (int64_t)i * stride, item);
         if (i && !add_print_bytes(&output, ", ", 2)) { ok = false; break; }
         if (item == BOOL) ok = add_print_bytes(&output, bits ? "true" : "false", bits ? 4 : 5);
         else {
@@ -289,7 +288,7 @@ static inline __attribute__((always_inline)) int print_packed(State *s, const un
 
 #define PACKED_PRINTER(name, type, real) \
     int rt_print_packed_##name(State *s, const unsigned char *cursor, size_t count) { \
-        return print_packed(s, cursor, count, type, real); \
+        return print_packed(s, cursor, count, (int32_t)element_bytes(type), type, real); \
     }
 PACKED_PRINTER(bool, BOOL, NULL)
 PACKED_PRINTER(i8, I8, NULL)
@@ -303,6 +302,22 @@ PACKED_PRINTER(u64, U64, NULL)
 PACKED_PRINTER(f32, F32, format_real)
 PACKED_PRINTER(f64, F64, format_real)
 #undef PACKED_PRINTER
+#define STRIDED_PRINTER(name, type, real) \
+    int rt_print_strided_##name(State *s, const unsigned char *cursor, size_t count, int32_t stride) { \
+        return print_packed(s, cursor, count, stride, type, real); \
+    }
+STRIDED_PRINTER(bool, BOOL, NULL)
+STRIDED_PRINTER(i8, I8, NULL)
+STRIDED_PRINTER(u8, U8, NULL)
+STRIDED_PRINTER(i16, I16, NULL)
+STRIDED_PRINTER(u16, U16, NULL)
+STRIDED_PRINTER(i32, I32, NULL)
+STRIDED_PRINTER(u32, U32, NULL)
+STRIDED_PRINTER(i64, I64, NULL)
+STRIDED_PRINTER(u64, U64, NULL)
+STRIDED_PRINTER(f32, F32, format_real)
+STRIDED_PRINTER(f64, F64, format_real)
+#undef STRIDED_PRINTER
 
 static bool render_cell(Writer *w, Value cell, Type type) {
     if (!wide_string(list_leaf(type))) return render(w, cell, type);

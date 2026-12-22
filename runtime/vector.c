@@ -93,6 +93,23 @@ uint64_t rt_narrow_packed##bits(State *s, const unsigned char *p, size_t count, 
     return normalize(element(info), sum##bits(p, count)); \
 }
 
+#define STRIDED_WRAPPING_SUM(bits, lane) \
+uint64_t rt_wrap_strided##bits(State *s, const unsigned char *p, size_t count, unsigned info, int32_t stride) { \
+    (void)s; \
+    uint64_t sum = 0; \
+    for (size_t i = 0; i < count; ++i) { \
+        lane x; \
+        __builtin_memcpy(&x, p + (int64_t)i * stride, sizeof(x)); \
+        sum += x; \
+    } \
+    return normalize(element(info), sum); \
+}
+
+STRIDED_WRAPPING_SUM(8, uint8_t)
+STRIDED_WRAPPING_SUM(16, uint16_t)
+STRIDED_WRAPPING_SUM(32, uint32_t)
+STRIDED_WRAPPING_SUM(64, uint64_t)
+
 PACKED_WRAPPING_SUM(8, uint8_t)
 PACKED_WRAPPING_SUM(16, uint16_t)
 PACKED_WRAPPING_SUM(32, uint32_t)
@@ -129,6 +146,29 @@ ScalarNumber rt_sum_packed_##name(State *s, const unsigned char *p, size_t count
     } \
     return (ScalarNumber){.bits = (uint64_t)sum}; \
 }
+
+#define STRIDED_CHECKED_SUM(name, lane) \
+ScalarNumber rt_sum_strided_##name(State *s, const unsigned char *p, size_t count, int32_t stride) { \
+    lane sum = 0; \
+    for (size_t i = 0; i < count; ++i) { \
+        lane x; \
+        __builtin_memcpy(&x, p + (int64_t)i * stride, sizeof(x)); \
+        if (__builtin_add_overflow(sum, x, &sum)) { \
+            failure(s, P_OVERFLOW); \
+            return (ScalarNumber){.reason = P_OVERFLOW}; \
+        } \
+    } \
+    return (ScalarNumber){.bits = (uint64_t)sum}; \
+}
+
+STRIDED_CHECKED_SUM(i8, int8_t)
+STRIDED_CHECKED_SUM(u8, uint8_t)
+STRIDED_CHECKED_SUM(i16, int16_t)
+STRIDED_CHECKED_SUM(u16, uint16_t)
+STRIDED_CHECKED_SUM(i32, int32_t)
+STRIDED_CHECKED_SUM(u32, uint32_t)
+STRIDED_CHECKED_SUM(i64, int64_t)
+STRIDED_CHECKED_SUM(u64, uint64_t)
 
 PACKED_CHECKED_SUM(i8, int8_t)
 PACKED_CHECKED_SUM(u8, uint8_t)
@@ -173,6 +213,21 @@ ScalarNumber rt_sum_packed_##name(State *s, const unsigned char *p, size_t count
     } \
     return (ScalarNumber){.bits = bits_real(sum)}; \
 }
+
+#define STRIDED_FLOAT_SUM(name, lane) \
+ScalarNumber rt_sum_strided_##name(State *s, const unsigned char *p, size_t count, int32_t stride) { \
+    (void)s; \
+    lane sum = 0; \
+    for (size_t i = 0; i < count; ++i) { \
+        lane x; \
+        __builtin_memcpy(&x, p + (int64_t)i * stride, sizeof(x)); \
+        sum += x; \
+    } \
+    return (ScalarNumber){.bits = bits_real(sum)}; \
+}
+
+STRIDED_FLOAT_SUM(f32, float)
+STRIDED_FLOAT_SUM(f64, double)
 
 PACKED_FLOAT_SUM(f32, float)
 PACKED_FLOAT_SUM(f64, double)
