@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <string.h>
 
+_Static_assert(sizeof(Storage) <= 16, "typed storage planning remains compact");
+
 static unsigned char *fresh(size_t size, unsigned char value) {
     unsigned char *data = allocate(size);
     assert((uintptr_t)data % _Alignof(max_align_t) == 0);

@@ -74,6 +74,20 @@ consume() {{
 }}
 consume()
 """, f"{24683 * loops}\n".encode(), b"12345\n-7\n" * loops),
+        "static-text-select": Case(f"""
+scan() heap(0) {{
+    int64 total = 0
+    for i in 1..{loops} {{
+        text = "41"
+        if (i & 1) == 0 {{ text = "7" }}
+        saved = text
+        text = "9"
+        total += int.parse(saved) + text.len()
+    }}
+    print(total)
+}}
+scan()
+""", f"{42 * (loops - loops // 2) + 8 * (loops // 2)}\n".encode()),
         "typed-frame-input": Case(f"""
 collect() stack(4096) {{
     int64 total = 0

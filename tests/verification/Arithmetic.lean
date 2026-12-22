@@ -131,4 +131,14 @@ theorem wholeMoveReferences (owner : Nat) (source destination : Option Nat) :
     wholeOwnerContribution owner none + wholeOwnerContribution owner source := by
   simp [wholeOwnerContribution]
 
+theorem staticTextAfterOwners (generic owned index : Nat) :
+    wholeSlotOffset generic owned ≤ wholeSlotOffset generic (owned + index) := by
+  unfold wholeSlotOffset
+  omega
+
+theorem staticTextWithinFrame (generic owned staticCount index : Nat) (bound : index < staticCount) :
+    wholeSlotOffset generic (owned + index) + 8 ≤ wholeSlotOffset generic (owned + staticCount) := by
+  unfold wholeSlotOffset
+  omega
+
 end Quicksand

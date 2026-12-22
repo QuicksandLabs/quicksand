@@ -15,7 +15,7 @@ typedef struct {
     union { int available, text_group; };
     int group;
     uint8_t second, third, vector;
-    bool pinned : 1, constant : 1, narrow : 1, scalar : 1, loaded : 1, shared : 1, text_use : 1, text_input : 1;
+    bool pinned : 1, constant : 1, narrow : 1, scalar : 1, loaded : 1, shared : 1, text_use : 1, text_input : 1, text_literal : 1;
 } Range;
 
 typedef struct {
@@ -393,8 +393,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 Range *r = &ranges[op->dst];
                 Storage *slot = &fn->storage[op->dst];
                 r->text_use = ranges[op->a].text_use = true;
-                if (slot->literal_text || r->scalar || r->pinned) r->pinned = true;
-                else slot->owned_text = true;
+                if (r->scalar || r->pinned) r->pinned = true;
+                else if (slot->text_home != TEXT_HOME_OWNED) slot->text_home = TEXT_HOME_STATIC;
                 link_text(ranges, op->dst, op->a);
                 copied_text = true;
             } else if (whole_text && op->dst > fn->arguments &&
@@ -403,12 +403,17 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 Range *r = &ranges[op->dst];
                 Storage *slot = &fn->storage[op->dst];
                 r->text_use = true;
-                if (slot->literal_text || r->scalar || r->pinned || (op->op == TEXT && slot->owned_text)) r->pinned = true;
+                if (r->scalar || r->pinned) r->pinned = true;
                 else if (op->op == TEXT) {
-                    slot->literal_text = true;
-                    slot->literal = op;
+                    r->text_literal = true;
+                    if (r->text_input) r->pinned = true;
+                    else if (slot->text_home == TEXT_HOME_VALUE) {
+                        slot->text_home = TEXT_HOME_LITERAL;
+                        slot->literal = op;
+                    } else slot->text_home = TEXT_HOME_STATIC;
                 } else {
-                    slot->owned_text = true;
+                    if (r->text_literal) r->pinned = true;
+                    slot->text_home = TEXT_HOME_OWNED;
                     r->text_input = true;
                 }
             } else if (whole_text && op->op == PRINT && byte_string((Type)op->imm))
@@ -458,9 +463,9 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         Range *r = &ranges[j];
         Storage *slot = &fn->storage[j];
         if (!r->text_use) continue;
-        if ((!slot->literal_text && !slot->owned_text) || r->pinned || r->scalar || r->group || j <= fn->arguments) {
+        if (!slot->text_home || r->pinned || r->scalar || r->group || j <= fn->arguments) {
             r->pinned = true;
-            slot->literal_text = slot->owned_text = false;
+            slot->text_home = TEXT_HOME_VALUE;
         }
     }
     for (int j = fn->arguments + 1; copied_text && j < fn->slots; ++j) {
@@ -468,16 +473,17 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         if (!r->text_group) continue;
         Range *root = &ranges[text_root(ranges, j)];
         if (r->text_input) root->text_input = true;
-        if (r->pinned || !fn->storage[j].owned_text) root->pinned = true;
+        if (r->text_literal) root->text_literal = true;
+        if (r->pinned || !fn->storage[j].text_home) root->pinned = true;
     }
     for (int j = fn->arguments + 1; copied_text && j < fn->slots; ++j) {
         Range *r = &ranges[j];
         if (!r->text_group) continue;
         Range *root = &ranges[text_root(ranges, j)];
-        if (root->pinned || !root->text_input) {
+        if (root->pinned || root->text_input == root->text_literal) {
             r->pinned = true;
-            fn->storage[j].literal_text = fn->storage[j].owned_text = false;
-        }
+            fn->storage[j].text_home = TEXT_HOME_VALUE;
+        } else if (root->text_input) fn->storage[j].text_home = TEXT_HOME_OWNED;
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
         ranges[j].available = 0;
@@ -907,7 +913,7 @@ void argument_storage(Instance *fn) {
 }
 
 static bool whole_storage(Instance *fn, int slot) {
-    return slot > 0 && (fn->storage[slot].literal_text || fn->storage[slot].owned_text);
+    return slot > 0 && fn->storage[slot].text_home;
 }
 
 static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
@@ -927,7 +933,7 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (!whole_storage(fn, op->dst)) return false;
             break;
         case INPUT:
-            if (!op->dst || !fn->storage[op->dst].owned_text) return false;
+            if (!op->dst || fn->storage[op->dst].text_home != TEXT_HOME_OWNED) return false;
             break;
         case INPUT_INT:
             break;
@@ -941,7 +947,7 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (!whole_storage(fn, op->a)) return false;
             break;
         case COPY:
-            if (fn->storage[op->a].owned_text && fn->storage[op->dst].owned_text) break;
+            if (whole_storage(fn, op->a) && whole_storage(fn, op->dst)) break;
             if (!op->native || vector_op(op)) return false;
             break;
         case CONSTANT: case MATH: case CONVERT: case COMPARE: case IF_TRUE: case IF_FALSE:
@@ -988,13 +994,18 @@ void assign_storage(Instance *fn, Program *program) {
             fn->storage[j].narrow = ranges[j].narrow;
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
-        if (!fn->storage[j].owned_text) continue;
+        if (fn->storage[j].text_home != TEXT_HOME_OWNED) continue;
         fn->storage[j].offset = (unsigned)whole_slot_offset(fn->full_slots, fn->whole_slots++);
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
-    unsigned size_bytes = (unsigned)whole_slot_offset(fn->full_slots, fn->whole_slots);
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
-        if (fn->storage[j].owned_text) continue;
+        if (fn->storage[j].text_home != TEXT_HOME_STATIC) continue;
+        fn->storage[j].offset = (unsigned)whole_slot_offset(fn->full_slots, fn->whole_slots + fn->static_text_slots++);
+        fn->storage[j].zero_offset = !fn->storage[j].offset;
+    }
+    unsigned size_bytes = (unsigned)whole_slot_offset(fn->full_slots, fn->whole_slots + fn->static_text_slots);
+    for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+        if (fn->storage[j].text_home) continue;
         if (fn->storage[j].vector && !fn->storage[j].vector_reg) {
             fn->storage[j].offset = size_bytes;
             fn->storage[j].zero_offset = !size_bytes;

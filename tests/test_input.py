@@ -54,6 +54,90 @@ show()
                 self.command("build", "--no-cache", "-j4", target)
                 self.assertEqual((self.work / "main").read_bytes(), first)
 
+    def test_static_whole_text_choices_and_copy(self):
+        self.source("""
+choose() heap(0) {
+    code = read_int(stdin)
+    text = "41"
+    if code < 0 { text = "7" } else if code > 0 { text = "123" }
+    saved = text
+    text = "9"
+    print(saved, text, saved.len(), int.parse(saved))
+}
+choose()
+""")
+        for level in (1, 2, 3, 4):
+            with self.subTest(level=level):
+                target = f"--target=v{level}"
+                stack = self.command("stack", target).stdout
+                frame = re.search(rb"choose: frame (\d+) bytes", stack)
+                self.assertIsNotNone(frame)
+                self.assertLessEqual(int(frame[1]), 208)
+                listing = self.command("build", "--asm", "--no-cache", target).stdout
+                self.assertIn(b"<rt_parse_whole_int>", listing)
+                self.assertIn(b"<rt_leave_empty>", listing)
+                self.assertNotRegex(listing, rb"<rt_(?:text|copy|move|drop|leave_owned)>")
+                if level <= 3:
+                    for data, expected in ((b"-1\n", b"7 9 1 7\n"), (b"0\n", b"41 9 2 41\n"),
+                                           (b"1\n", b"123 9 3 123\n")):
+                        self.assertEqual(self.command("run", target, stdin=data).stdout, expected)
+        self.source("""
+choose(int flag) heap(0) {
+    text = "abc"
+    if flag == 0 { text = "" }
+    saved = text
+    text = "new"
+    print(saved, text, saved.len())
+}
+choose(0)
+choose(1)
+""")
+        self.assertEqual(self.command("run").stdout, b" new 0\nabc new 3\n")
+        self.source("""
+choose() {
+    text = "abc"
+    saved = text
+    print(saved[::-1], text)
+}
+choose()
+""")
+        self.assertEqual(self.command("run").stdout, b"cba abc\n")
+        self.assertIn(b"<rt_text>", self.command("build", "--asm").stdout)
+
+    def test_static_text_with_owned_header_and_live_registers(self):
+        self.source("""
+show() {
+    name = read_line(stdin)
+    label = "present"
+    if name.len() == 0 { label = "empty" }
+    saved = label
+    label = "ok"
+    print(saved, label, name, name.len())
+}
+show()
+""")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_input_whole>", listing)
+        self.assertIn(b"<rt_leave_owned>", listing)
+        self.assertNotRegex(listing, rb"<rt_(?:text|copy|move)>")
+        self.assertEqual(self.command("run", stdin=b"sample\n").stdout, b"present ok sample 6\n")
+        self.assertEqual(self.command("run", stdin=b"\n").stdout, b"empty ok  0\n")
+        self.source("""
+show(int code) {
+    edi int stable = code + 17
+    r8d int second = code + 31
+    text = "first"
+    if code < 0 { text = "second" }
+    saved = text
+    text = "changed"
+    print(stable, second, saved, text)
+}
+show(-1)
+show(2)
+""")
+        self.assertEqual(self.command("run").stdout, b"16 30 second changed\n19 33 first changed\n")
+        self.assertNotRegex(self.command("build", "--asm").stdout, rb"<rt_(?:text|copy|move)>")
+
     def test_owned_text_copy_move_and_fallback(self):
         self.source("""
 show() {

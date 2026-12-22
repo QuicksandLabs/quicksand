@@ -716,6 +716,16 @@ static void whole_input(State *s) {
     assert(!alias && !s->heap);
     rt_copy_whole_text(&alias, &original);
     assert(!alias && !s->heap);
+    struct { unsigned char *owned[1]; const unsigned char *static_text[2]; } mixed = {0};
+    const struct { size_t length; unsigned char bytes[1]; } literal = {1, {'x'}};
+    mixed.static_text[0] = mixed.static_text[1] = (const unsigned char *)&literal;
+    assert((size_t)((unsigned char *)&mixed.static_text[0] - (unsigned char *)&mixed) == whole_slot_offset(0, 1));
+    assert(sizeof(mixed) == whole_slot_offset(0, 3));
+    assert(frame_zero_words(0, 3) == 3);
+    assert(rt_reserve_default(s, sizeof(mixed) + sizeof(child), &child) == OK);
+    assert(reserve_whole_text(s, &mixed.owned[0], 17, 17));
+    assert(rt_leave_owned(s, mixed.owned, 1) == OK && !s->heap && !s->stack);
+    assert(mixed.static_text[0] == mixed.static_text[1] && whole_text_length(mixed.static_text[0]) == 1);
 }
 
 static void size_classes(State *s) {

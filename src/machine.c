@@ -1527,9 +1527,9 @@ static void emit_machine_op(Encoder *e, Instruction *op) {
         break;
     }
     case LENGTH:
-        if (e->function->storage[op->a].literal_text)
+        if (e->function->storage[op->a].text_home == TEXT_HOME_LITERAL)
             load_constant(e, AX, e->function->storage[op->a].literal->imm);
-        else if (e->function->storage[op->a].owned_text) {
+        else if (e->function->storage[op->a].text_home) {
             Label *empty = allocate(sizeof(Label));
             load_scalar(e, AX, op->a);
             encode(e, 0x48, 0x85, 0xc0);

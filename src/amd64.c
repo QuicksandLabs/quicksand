@@ -620,7 +620,10 @@ static bool tight_native_loop(const Instruction *head) {
 static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (omitted_check(op)) return;
     if (op->op == DROP && e->frame_mode != FULL_FRAME) return;
-    if ((op->op == TEXT || op->op == DROP) && e->function->storage[op->dst].literal_text) return;
+    unsigned text_home = (op->op == TEXT || op->op == DROP || op->op == COPY || op->op == INPUT) ?
+                         e->function->storage[op->dst].text_home : TEXT_HOME_VALUE;
+    if ((op->op == TEXT && text_home == TEXT_HOME_LITERAL) ||
+        (op->op == DROP && (text_home == TEXT_HOME_LITERAL || text_home == TEXT_HOME_STATIC))) return;
     e->encoding = op->encoding;
     bool boundary = (!op->native && (op->op != LABEL || branch_label(op->target))) ||
                     op->op == APPEND || op->op == SET || op->op == ROW_SET || op->op == IF_TRUE ||
@@ -645,14 +648,26 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         store_view(e, op->dst);
         return;
     }
-    if (op->op == DROP && e->function->storage[op->dst].owned_text) {
+    if (op->op == DROP && text_home == TEXT_HOME_OWNED) {
         if (op->pins) preserve_pins(e, op->pins, false);
         address(e, DI, op->dst);
         invoke_helper(e, op, rt_drop_whole_text);
         return;
     }
-    if (op->op == COPY && (e->function->storage[op->dst].owned_text || e->function->storage[op->a].owned_text)) {
-        if (!e->function->storage[op->dst].owned_text || !e->function->storage[op->a].owned_text)
+    if (op->op == TEXT && text_home == TEXT_HOME_STATIC) {
+        text_reference(e, AX, text_data(e, op->text, op->imm, 1) - sizeof(uint64_t));
+        store_scalar(e, op->dst, AX);
+        return;
+    }
+    if (op->op == COPY && (text_home || e->function->storage[op->a].text_home)) {
+        unsigned source_home = e->function->storage[op->a].text_home;
+        if (text_home == TEXT_HOME_STATIC && (source_home == TEXT_HOME_STATIC || source_home == TEXT_HOME_LITERAL)) {
+            if (source_home == TEXT_HOME_LITERAL) whole_text_address(e, AX, op->a);
+            else load_scalar(e, AX, op->a);
+            store_scalar(e, op->dst, AX);
+            return;
+        }
+        if (text_home != TEXT_HOME_OWNED || source_home != TEXT_HOME_OWNED)
             fatal("invalid whole text copy");
         if (op->pins) preserve_pins(e, op->pins, false);
         address(e, DI, op->dst);
@@ -669,7 +684,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (length && op->op == COPY) frame_access(e, 0x8b, length, displacement(e, op->dst) + 16);
         return;
     }
-    if (op->op == INPUT && e->function->storage[op->dst].owned_text) {
+    if (op->op == INPUT && text_home == TEXT_HOME_OWNED) {
         location(e, op->token);
         runtime_context(e, op);
         address(e, SI, op->dst);
@@ -688,9 +703,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             address(e, SI, op->a);
             address(e, DX, op->b);
             load_constant(e, CX, (unsigned)op->imm);
-        } else if (e->function->storage[op->a].literal_text || e->function->storage[op->a].owned_text) {
+        } else if (e->function->storage[op->a].text_home) {
             routine = rt_parse_whole_int;
-            if (e->function->storage[op->a].literal_text) whole_text_address(e, SI, op->a);
+            if (e->function->storage[op->a].text_home == TEXT_HOME_LITERAL) whole_text_address(e, SI, op->a);
             else load_scalar(e, SI, op->a);
             load_constant(e, DX, (unsigned)op->imm);
         } else {
@@ -707,10 +722,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         store_scalar(e, op->dst, AX);
         return;
     }
-    if (op->op == PRINT && (e->function->storage[op->a].literal_text || e->function->storage[op->a].owned_text)) {
+    if (op->op == PRINT && (e->function->storage[op->a].text_home)) {
         location(e, op->token);
         runtime_context(e, op);
-        if (e->function->storage[op->a].literal_text) whole_text_address(e, SI, op->a);
+        if (e->function->storage[op->a].text_home == TEXT_HOME_LITERAL) whole_text_address(e, SI, op->a);
         else load_scalar(e, SI, op->a);
         invoke_helper(e, op, e->threaded && (op->imm & END_PRINT) ? rt_thread_print_whole_end : rt_print_whole);
         check(e, op->target);
@@ -1248,18 +1263,19 @@ static void function(Encoder *e, Instance *i) {
     if (!borrow && i->arguments) encode(e, 0x48, 0x89, 0xde);
     if (frame && e->frame_base == BX) encode(e, 0x48, 0x89, 0xe3);
     _Static_assert(SLOT_SIZE == 32, "two 16-byte stores per frame slot");
+    unsigned text_slots = i->whole_slots + i->static_text_slots;
     if (leaf) {
         if (!borrow && i->arguments) {
             frame_access(e, 0x8d, DI, SLOT_SIZE);
             load_constant(e, CX, i->arguments * (SLOT_SIZE / 8));
             encode(e, 0xf3, 0x48, 0xa5);
         }
-    } else if (!i->arguments && i->full_slots == 1 && !i->whole_slots && !f->optimize_size) {
+    } else if (!i->arguments && i->full_slots == 1 && !text_slots && !f->optimize_size) {
         encode(e, 0x0f, 0x57, 0xc0, 0x0f, 0x11);
         frame_bytes(e, 0, 0);
         encode(e, 0x0f, 0x11);
         frame_bytes(e, 0, 16);
-    } else if (i->full_slots || i->whole_slots) {
+    } else if (i->full_slots || text_slots) {
         encode(e, 0x48, 0x89, 0xe7);
         if (i->arguments) {
             load_constant(e, DX, i->arguments);
@@ -1268,15 +1284,15 @@ static void function(Encoder *e, Instance *i) {
                 frame_access(e, 0x8b, 8, i->frame_bytes + FRAME_HEADER);
                 helper(e, rt_tail_enter);
             } else helper(e, i->receiver_result ? rt_take_arguments : rt_enter);
-            if (i->whole_slots) {
+            if (text_slots) {
                 frame_access(e, 0x8d, DI, (unsigned)whole_slot_offset(i->full_slots, 0));
                 load_constant(e, AX, 0);
-                load_constant(e, CX, i->whole_slots);
+                load_constant(e, CX, text_slots);
                 encode(e, 0xf3, 0x48, 0xab);
             }
         } else {
             load_constant(e, AX, 0);
-            load_constant(e, CX, frame_zero_words(i->full_slots, i->whole_slots));
+            load_constant(e, CX, frame_zero_words(i->full_slots, text_slots));
             encode(e, 0xf3, 0x48, 0xab);
         }
     }
