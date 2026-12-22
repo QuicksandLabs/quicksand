@@ -716,6 +716,17 @@ print([w for w in (s + "!" for s in words)], sum(w.len() for w in (s for s in wo
             with self.subTest(source=source):
                 self.reject(source, message)
 
+    def test_dictionary_items_as_a_list_of_pairs(self):
+        self.output("""
+ages = {"ana": 30, "ben": 25}
+print(ages.items(), ages.keys(), ages.values())
+pairs = ages.items()
+for name, age in pairs { print(name, age) }
+ages["cy"] = 41
+print(pairs.len(), ages.items().len(), ages.items().sorted(reverse = true))
+""", "[(ana, 30), (ben, 25)] [ana, ben] [30, 25]\nana 30\nben 25\n2 3 [(cy, 41), (ben, 25), (ana, 30)]\n")
+        self.reject("s = {1, 2}\nprint(s.items())", "unknown method 'items' on set(int)")
+
     def test_for_generator_bounds_count_yields_not_source_items(self):
         source = """
 cap(int n) { print("cap", n); return n }

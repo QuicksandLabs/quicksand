@@ -473,6 +473,32 @@ Ref invoke_values(Check *s, Node *n, Function *f, Ref receiver, const Ref *value
     return invoke_bound(s, &call_node, f, receiver, values, NULL);
 }
 
+static Token *hidden_token(Token *site, const char *text) {
+    Token *name = allocate(sizeof(Token));
+    *name = *site;
+    name->kind = NAME;
+    name->text = (char *)text;
+    name->length = (uint32_t)strlen(text);
+    return name;
+}
+
+static Ref table_items(Check *s, Node *n) {
+    Token *site = n->name;
+    Token *key = hidden_token(site, "item key"), *item = hidden_token(site, "item value");
+    Node *nodes = allocate(6 * sizeof(Node));
+    Node *read_key = nodes, *read_item = nodes + 1, *first = nodes + 2, *second = nodes + 3;
+    Node *pair = nodes + 4, *list = nodes + 5;
+    *read_key = (Node){.kind = IDENT, .token = key};
+    *read_item = (Node){.kind = IDENT, .token = item};
+    *second = (Node){.kind = ARGUMENT, .token = site, .a = read_item};
+    *first = (Node){.kind = ARGUMENT, .token = site, .a = read_key, .next = second};
+    *pair = (Node){.kind = TUPLE, .token = site, .a = first};
+    Node *names = allocate(sizeof(Node));
+    *names = (Node){.kind = IDENT, .token = item};
+    *list = (Node){.kind = COMPREHENSION, .token = site, .mode = BUILD_LIST, .a = pair, .b = n, .name = key, .d = names};
+    return value(s, list, UNKNOWN);
+}
+
 static void print_value(Check *s, Token *t, int display, Ref v) {
     if (record(list_leaf(v.type)) && record(list_leaf(v.type))->callable) error(t, "cannot print a function value");
     if (pointer_type(v.type)) error(t, "cannot print a safe pointer, dereference it first");
@@ -1402,6 +1428,8 @@ Ref method(Check *s, Node *n, Type expected) {
             return invoke(s, n, f, (Ref){0});
         }
     }
+    if (is(t, "items") && !n->b && table_type(stored_type(s, n->a)) && table_item(stored_type(s, n->a)))
+        return table_items(s, n);
     if (list_mutator(t)) {
         Node *base = n->a;
         while (base->kind == INDEX) base = base->a;
