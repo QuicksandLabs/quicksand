@@ -1232,6 +1232,16 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
         }
         if (a->term.kind == VARIABLE_SHAPE || b->term.kind == VARIABLE_SHAPE ||
             b->term.kind == TYPE_LIST_SHAPE || (a->term.kind == ATOM_SHAPE && a->term.atom == NEVER)) continue;
+        if (b->term.kind == CAPTURE_WRITE_SHAPE) {
+            const TypeTerm *term = &a->term;
+            Type type = term->atom;
+            bool scalar = integer(type) || floating(type) || unqualified(type) == BOOL;
+            bool plain = !scalar && record(type) && !pointer_type(type) && plain_target(type);
+            if (!scalar && !plain)
+                error(bound.site, "changing a captured value requires a scalar or plain record in principal inference");
+            b->term.indexed = true;
+            continue;
+        }
         if (b->term.kind == LAYOUT_SHAPE) {
             const TypeTerm *term = &a->term;
             Record *r = (term->kind == ATOM_SHAPE || term->kind == RECORD_SHAPE ||
@@ -1807,6 +1817,12 @@ void type_require_layout(TypeSolver *s, TypeTermId operand, Token *site) {
     type_require_subtype(s, operand, id, site);
 }
 
+void type_require_capture_write(TypeSolver *s, TypeTermId operand, Token *site) {
+    TypeTermId id = shape(s, CAPTURE_WRITE_SHAPE, site);
+    s->nodes[id].term.field = site;
+    type_require_subtype(s, operand, id, site);
+}
+
 void type_check_indexes(TypeSolver *s, bool concrete) {
     if (concrete)
         for (const ComputedSize *entry = s->dimensions; entry; entry = entry->next)
@@ -1814,6 +1830,11 @@ void type_check_indexes(TypeSolver *s, bool concrete) {
 
     for (TypeTermId id = 0; id < s->node_count; ++id) {
         const TypeTerm *access = &s->nodes[id].term;
+        if (access->kind == CAPTURE_WRITE_SHAPE) {
+            if (concrete && !access->indexed)
+                unsupported(access->field, "an unresolved mutable capture in principal inference");
+            continue;
+        }
         if (access->kind == LAYOUT_SHAPE) {
             if (concrete && !access->indexed)
                 unsupported(access->field, "an unresolved measured layout in principal inference");

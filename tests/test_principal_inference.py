@@ -1579,6 +1579,52 @@ print(scratch([9,8,7]),local())
             with self.subTest(expression=expression):
                 self.assertIn(b"fixed size", self.report(source,"bad",1).stderr)
 
+    def test_principal_lambda_values_and_nested_captures(self):
+        source = """
+invoke_once(f, x) { return f(x) }
+make(int offset) {
+    let first = (v) { return v + offset }
+    let second = (int v) { return first(v) * 2 }
+    return invoke_once(second,3),(() { return offset })()
+}
+print(make(4))
+"""
+        self.source(source)
+        expected = b"(14, 4)\n"
+        self.assertEqual(self.command("run").stdout, expected)
+        self.assertEqual(self.command("run","--check-principal","make").stdout,expected)
+        self.assertIn(b"make(",self.report(source,"make").stdout)
+        bad = "bad() { let f=(int n) { return n+1 }; return f(true) }"
+        self.assertIn(b"incompatible types",self.report(bad,"bad",1).stderr)
+
+    def test_principal_returned_and_immediately_applied_lambda(self):
+        source = """
+adder(int offset) { return (int x) { return offset+x } }
+call(int x) { return adder(3)(x),((v) { return v*2 })(x) }
+print(call(6))
+"""
+        self.source(source)
+        expected = b"(9, 12)\n"
+        self.assertEqual(self.command("run").stdout,expected)
+        self.assertEqual(self.command("run","--check-principal","call").stdout,expected)
+        self.assertIn(b"->",self.report(source,"adder").stdout)
+
+    def test_principal_scalar_capture_update_and_managed_rejection(self):
+        source = """
+counter(int start) {
+    mut value = start
+    let next = () { value += 1; return value }
+    return next(),next()
+}
+print(counter(5))
+"""
+        self.source(source)
+        expected = b"(6, 7)\n"
+        self.assertEqual(self.command("run").stdout,expected)
+        self.assertEqual(self.command("run","--check-principal","counter").stdout,expected)
+        bad = 'bad() { mut text = "a"; let next=() { text += "b"; return text }; return next() }'
+        self.assertIn(b"captured value",self.report(bad,"bad",1).stderr)
+
     def test_nominal_generic_values_keep_the_same_layout(self):
         self.source("""
 class Item { int id }

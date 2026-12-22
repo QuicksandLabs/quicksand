@@ -866,10 +866,10 @@ static Token *capture_write(Function *f, Token *name, bool fields) {
     return NULL;
 }
 
-static bool written_capture(Check *s, Function *f, Token *name, bool fields) {
+bool lambda_capture_written(Function *f, Token *name, bool fields) {
     if (capture_write(f, name, fields)) return true;
     Function *owner = f->owner;
-    Token *end = owner && owner->end ? owner->end : s->module->tokens.data + s->module->tokens.count;
+    Token *end = owner && owner->end ? owner->end : f->module->tokens.data + f->module->tokens.count;
     for (Token *t = f->end; t < end; ++t)
         if (is(t, name->text) && (assigned_name(t) || (fields && field_assigned_name(t)))) return true;
     return false;
@@ -894,20 +894,29 @@ static void dereference_captures(Node *n, const Param *captures, int count) {
     }
 }
 
-static void resolve_captures(Check *s, Function *f) {
-    f->captures_resolved = true;
-    Token *names[MAX_ARGS];
+int lambda_capture_names(Function *f, LambdaCaptureVisible visible, void *context, Token **names) {
     int count = 0;
     for (Token *t = f->start; t < f->end; ++t) {
         if (t->kind != NAME || (t > f->start && is(t - 1, "."))) continue;
         if (is(t + 1, "=") && (is(t - 1, "(") || is(t - 1, ","))) continue;
-        if (lambda_parameter(f, t) || !lookup(s, t, false)) continue;
+        if (lambda_parameter(f, t) || !visible(context, t)) continue;
         bool seen = false;
         for (int j = 0; j < count && !seen; ++j) seen = is(t, names[j]->text);
         if (seen) continue;
         if (count + f->count >= MAX_ARGS) error(t, "too many captured variables");
         names[count++] = t;
     }
+    return count;
+}
+
+static bool checked_capture_visible(void *context, Token *name) {
+    return lookup(context, name, false) != NULL;
+}
+
+static void resolve_captures(Check *s, Function *f) {
+    f->captures_resolved = true;
+    Token *names[MAX_ARGS];
+    int count = lambda_capture_names(f, checked_capture_visible, s, names);
     if (!count) return;
     Param *params = allocate((size_t)(f->count + count) * sizeof(Param));
     if (f->count) memcpy(params, f->params, (size_t)f->count * sizeof(Param));
@@ -917,7 +926,7 @@ static void resolve_captures(Check *s, Function *f) {
         Type type = outer->ref.type;
         bool scalar = integer(type) || floating(type) || unqualified(type) == BOOL;
         bool plain = !scalar && record(type) && !pointer_type(type) && plain_target(type);
-        bool reference = outer->reference || ((scalar || plain) && written_capture(s, f, names[j], plain));
+        bool reference = outer->reference || ((scalar || plain) && lambda_capture_written(f, names[j], plain));
         params[f->count + j] = (Param){.name = names[j], .captured = true, .reference = reference};
         rewrite |= reference;
     }

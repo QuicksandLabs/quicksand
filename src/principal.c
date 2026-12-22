@@ -151,7 +151,7 @@ static Function *plain_call(Function *caller, const FlowBinding *locals, Node *c
 static TypeTermId concrete_shape(Inference *s, Type type, Module *scope, Token *site, unsigned depth);
 static TypeTermId callable_shape(Inference *s, const TypeRule *view, Module *scope, Token *site, unsigned depth);
 static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *parent,
-                               unsigned depth, const TypeTermId *captures);
+                               unsigned depth, const TypeTermId *captures, const bool *capture_writable);
 
 static TypeTermId named_type(Inference *s, const PrincipalScope *scope, Function *f, Token *site,
                              unsigned depth) {
@@ -166,7 +166,7 @@ static TypeTermId named_type(Inference *s, const PrincipalScope *scope, Function
         }
         return *current->cycle;
     }
-    return infer_function(s, f, scope, depth + 1, NULL);
+    return infer_function(s, f, scope, depth + 1, NULL, NULL);
 }
 
 static TypeTermId symbolic_operation(Inference *s, const PrincipalScope *scope, Operator op,
@@ -936,6 +936,70 @@ static TypeTermId principal_atomic_method(Inference *s, const PrincipalScope *sc
     return type_atom(s->solver, atomic_result(action, type), n->name);
 }
 
+static bool principal_capture_visible(void *context, Token *name) {
+    const PrincipalScope *scope = context;
+    if (local_binding(scope->locals, name) || scope_parameter(scope->function, name) >= 0) return true;
+    uint64_t dimensions = scope->dimensions;
+    while (dimensions) {
+        unsigned j = (unsigned)__builtin_ctzll(dimensions);
+        dimensions &= dimensions - 1;
+        if (is(name, scope->function->scheme->formals[j].name->text)) return true;
+    }
+    return false;
+}
+
+static unsigned principal_lambda(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
+    if (scope->contract) error(n->token, "contract requires a pure expression");
+    Function *original = lambda_function(scope->function->module, n->token);
+    TypeTermId captures[MAX_ARGS];
+    if (original->captures_resolved) {
+        for (int j = 0; j < original->captures; ++j) {
+            Param *parameter = &original->params[original->count - original->captures + j];
+            Node read = {.kind = IDENT, .token = parameter->name};
+            TypeTermId value = expression_type(s, scope, &read, depth + 1);
+            if (parameter->reference) {
+                int at = scope_parameter(scope->function, parameter->name);
+                if (at >= 0 && scope->function->params[at].reference)
+                    value = scope->parameters[at];
+                else value = type_address_operation(s->solver, value, false, scope->function->module, parameter->name);
+            }
+            captures[j] = value;
+        }
+        return infer_function(s, original, scope, depth + 1, captures, NULL);
+    }
+    Token *names[MAX_ARGS];
+    int count = lambda_capture_names(original, principal_capture_visible, (void *)scope, names);
+    if (!count) return infer_function(s, original, scope, depth + 1, NULL, NULL);
+    Function *f = allocate(sizeof(*f));
+    *f = *original;
+    int visible = f->count;
+    f->params = allocate((size_t)(visible + count) * sizeof(*f->params));
+    if (visible) memcpy(f->params, original->params, (size_t)visible * sizeof(*f->params));
+    bool writable[MAX_ARGS];
+    for (int j = 0; j < count; ++j) {
+        Token *name = names[j];
+        Node read = {.kind = IDENT, .token = name};
+        captures[j] = expression_type(s, scope, &read, depth + 1);
+        if (lambda_capture_written(original, name, true))
+            type_require_capture_write(s->solver, captures[j], name);
+        const FlowBinding *local = local_binding(scope->locals, name);
+        int at = scope_parameter(scope->function, name);
+        writable[j] = local ? local->writable : at >= 0 && !constant_name(name);
+        f->params[visible + j] = (Param){.name = name, .captured = true};
+    }
+    if (f->scheme) {
+        Scheme *scheme = allocate(sizeof(*scheme));
+        *scheme = *f->scheme;
+        scheme->parameters = allocate((size_t)(visible + count) * sizeof(*scheme->parameters));
+        if (visible) memcpy(scheme->parameters, f->scheme->parameters, (size_t)visible * sizeof(*scheme->parameters));
+        f->scheme = scheme;
+    }
+    f->count += count;
+    f->captures = count;
+    f->captures_resolved = true;
+    return infer_function(s, f, scope, depth + 1, captures, writable);
+}
+
 static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
     if (depth >= PRINCIPAL_DEPTH) error(n->token, "principal inference nesting limit reached");
     switch (n->kind) {
@@ -993,6 +1057,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             ((n->token->kind == NUMBER || n->token->kind == REAL) && !n->name))
             return type_literal(s->solver, n);
         unsupported(n->token, "this literal in principal inference");
+    case LAMBDA: return principal_lambda(s, scope, n, depth);
     case INTERPOLATE: {
         unsigned result = type_variable(s->solver, n->token);
         bool empty = true;
@@ -1272,7 +1337,8 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             return result;
         }
         EffectRowId effects = type_effect_row(s->solver, n->token);
-        if (!named) type_effect_add(s->solver, effects, 0, true);
+        if (!named && type_term(s->solver, callee)->kind != FUNCTION_SHAPE)
+            type_effect_add(s->solver, effects, 0, true);
         TypeTermId callable = type_function(s->solver, args, count, result, effects, n->token);
         type_require_subtype(s->solver, callee, callable, n->token);
         type_effect_include(s->solver, effects, scope->effects, n->token);
@@ -1354,6 +1420,7 @@ static void print_shape(const Inference *s, unsigned id) {
         print_shape(s, t->result);
         break;
     case LAYOUT_SHAPE: printf("value layout"); break;
+    case CAPTURE_WRITE_SHAPE: printf("mutable scalar or plain record capture"); break;
     case TEXT_CAPACITY_SHAPE:
         printf("%s[", type_string(t->atom));
         print_shape(s, type_arguments_of(t)[0]);
@@ -2438,7 +2505,7 @@ static unsigned declared_reasons(const Function *f) {
 }
 
 static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *parent,
-                               unsigned depth, const TypeTermId *captures) {
+                               unsigned depth, const TypeTermId *captures, const bool *capture_writable) {
     if (depth >= PRINCIPAL_DEPTH) error(f->name, "principal inference nesting limit reached");
     Node *body = function_body(s->program, f)->a;
     uint64_t dimensions;
@@ -2469,7 +2536,8 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
     for (int j = 0; j < f->count; ++j) {
         Param *a = &f->params[j];
         if ((a->type && !a->atomic && !principal_atom(a->type) && !callable_view_rule(a->type)) ||
-            a->copy || a->reference || (a->rest && a->rest != TYPED_REST))
+            a->copy || (a->reference && !(a->captured && captures && !capture_writable)) ||
+            (a->rest && a->rest != TYPED_REST))
             unsupported(a->name, "this parameter in principal inference");
         const TypePattern pattern = f->scheme ? f->scheme->parameters[j] : (TypePattern){0};
         if (j >= visible) scope.parameters[j] = captures[j - visible];
@@ -2493,6 +2561,14 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
         }
     }
     const FlowBinding *receiver_fields = NULL;
+    if (capture_writable) {
+        for (int j = 0; j < f->captures; ++j) {
+            FlowBinding *capture = allocate(sizeof(*capture));
+            *capture = (FlowBinding){.name = f->params[visible + j].name, .type = captures[j],
+                                    .previous = receiver_fields, .writable = capture_writable[j]};
+            receiver_fields = capture;
+        }
+    }
     if (instance_method(f) && updates_receiver(f) && f->count) {
         for (int j = 0; j < f->receiver->count; ++j) {
             Field *field = &f->receiver->fields[j];
@@ -2593,7 +2669,7 @@ static TypeTermId concrete_shape(Inference *s, Type type, Module *scope, Token *
         TypeTermId captures[MAX_ARGS];
         for (int j = 0; j < r->count; ++j)
             captures[j] = concrete_shape(s, r->fields[j].type, scope, site, depth + 1);
-        return infer_function(s, r->callable, NULL, depth + 1, captures);
+        return infer_function(s, r->callable, NULL, depth + 1, captures, NULL);
     }
     if (!r || r->type != type || !r->module || r->count > MAX_ARGS || r->tuple ||
         r->properties || r->inherited || r->base || r->dynamic ||
@@ -2647,7 +2723,7 @@ static TypeTermId infer_operator_specialization(void *context, Function *f, cons
     Type *copy = allocate(count * sizeof(*copy));
     memcpy(copy, args, count * sizeof(*copy));
     slot->arguments = copy;
-    slot->signature = infer_function(s, f, NULL, 0, NULL);
+    slot->signature = infer_function(s, f, NULL, 0, NULL, NULL);
     s->operators = slot;
     TypeTerm signature = *type_term(s->solver, slot->signature);
     for (unsigned j = 0; j < count; ++j) {
@@ -2667,7 +2743,7 @@ static void solve_inference(Inference *s, const TypeTerm *type, Token *site) {
 static Type call_shape(Program *p, Function *f, const Type *args, const Type *size_inputs,
                        TypeSolver *solver, bool *recursive) {
     Inference s = {.solver = solver, .program = p};
-    TypeTerm scheme = *type_term(s.solver, infer_function(&s, f, NULL, 0, NULL));
+    TypeTerm scheme = *type_term(s.solver, infer_function(&s, f, NULL, 0, NULL, NULL));
     Type bindings[MAX_ARGS] = {0};
     for (unsigned j = 0; j < scheme.count; ++j) {
         Token *site = f->params[j].name;
@@ -3035,7 +3111,7 @@ void principal_type(Program *p, const char *name) {
     Function *f = principal_select(p, name);
     Inference inference = {.solver = type_solver(), .program = p};
     Inference *s = &inference;
-    const TypeTerm *type = type_term(s->solver, infer_function(s, f, NULL, 0, NULL));
+    const TypeTerm *type = type_term(s->solver, infer_function(s, f, NULL, 0, NULL, NULL));
     solve_inference(s, type, f->name);
     type_check_lists(s->solver, false);
     type_check_indexes(s->solver, false);
