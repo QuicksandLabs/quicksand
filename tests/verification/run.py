@@ -23,6 +23,8 @@ INVENTORY = (
      "Relate all IR transfers and emitted arithmetic to the source model"),
     ("Native instruction selection and code layout", "Bounded C encoding and relocation harnesses; EVA and WP relocation checks",
      "Prove register assignment, complete lowering, ELF assembly and cross-target execution"),
+    ("Independent final x86-64 image", "Optional pinned Rattle ELF parser and decoder; kernel-checked canonical literal-main source/image facts; portable decoding on every extending x86-64 dialect; malformed and wrong-result rejection; loaded mapping and instruction-fetch lemmas; model PUSH immediate, XOR32 clearing, POP (upstream) and isolated Linux exit syscall rules",
+     "Compose the loaded-state and instruction rules into a theorem for all admissible executions, extend beyond literal exits, and prove compiler correctness; C16 remains open"),
     ("Typed native frame storage", "Lean slot-boundary, packed-list and dynamic-slice slot disjointness, scalar call register and stack bounds, zero-fill, descriptor-free frame and copy/move reference-count, static-pointer region, text-growth and affix arithmetic, discarded-outcome models; bounded C frame, packed-list and dynamic-slice slots, scalar call placement/stack, text-length and affix arithmetic, direct C and emitted ABI tests",
      "Prove slot classification, pointer lifetime and cleanup against actual emitted code"),
     ("Whole-text join layout", "Lean cumulative length and copy bounds; bounded C checked accumulation and span alias rebasing; native tests of growth, aliases and failure",

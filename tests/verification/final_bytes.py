@@ -1,0 +1,169 @@
+"""Kernel-check concrete final ELF bytes against a narrow Rattle model predicate.
+
+This is not the C16 program theorem. It checks the loaded image shape and
+decoding, not every execution, stack validity, syscall or host refinement.
+"""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+MODEL = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+VERSION = "4.33.1"
+TARGETS = ("x86-64-v1", "x86-64-v2", "x86-64-v3", "x86-64-v4")
+SOURCE = re.compile(rb"main\(\) \{ return (-?(?:0|[1-9][0-9]*)) \}\n?")
+
+
+def source_literal(source):
+    match = SOURCE.fullmatch(source)
+    if match is None:
+        raise ValueError("unsupported source: requires a single literal main return")
+    # Bound conversion and match the current default int literal range.
+    if len(match[1]) > 11:
+        raise ValueError("unsupported integer")
+    value = int(match[1])
+    if not -(1 << 31) <= value < (1 << 31):
+        raise ValueError("unsupported integer")
+    return value
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def run(args, **kwargs):
+    result = subprocess.run(list(map(str, args)), capture_output=True, text=True,
+                            timeout=180, **kwargs)
+    if result.returncode:
+        raise RuntimeError(f"{args[0]} exited {result.returncode}\n"
+                           f"{result.stdout[-6000:]}\n{result.stderr[-6000:]}")
+    return result.stdout.strip()
+
+
+def model_environment(model, lean, work):
+    if run(["git", "-C", model, "rev-parse", "HEAD"]) != MODEL:
+        raise ValueError("Rattle checkout does not match pinned model")
+    if run(["git", "-C", model, "status", "--porcelain", "--untracked-files=no", "--", "."]):
+        raise ValueError("Rattle model checkout has tracked modifications")
+    if f"version {VERSION}," not in run([lean, "--version"]):
+        raise ValueError(f"expected Lean {VERSION} for Rattle, not the normal QS proof toolchain")
+    paths = [model / p / ".lake/build/lib/lean" for p in ("x86/lean", "x86-user/lean", "x86-demo")]
+    if any(not p.is_dir() for p in paths):
+        raise ValueError("build the pinned x86-model Lean libraries with lake first")
+    # Do not inherit arbitrary other model search paths.
+    return dict(os.environ, LEAN_PATH=os.pathsep.join(map(str, [work, *paths])))
+
+
+def fixture(bytes_, literal, accepted, name, source=None):
+    # Embed the entire file in the term, not compiler-produced assembly or IR.
+    if len(bytes_) > 4096:
+        raise ValueError("image outside this small validator's scope")
+    values = ", ".join(f"{b}#8" for b in bytes_)
+    term = f"def {name} : List X86.Byte := [{values}]\n"
+    if source is not None:
+        source_values = ", ".join(f"{b}#8" for b in source)
+        term += f"example : checkSource [{source_values}] {name} ({literal}) = "
+    else:
+        term += f"example : check {name} {literal % 256}#8 = "
+    return term + f"{str(accepted).lower()} := by decide +kernel\n"
+
+
+def changed(data, offset, value):
+    result = bytearray(data)
+    result[offset] = value
+    return bytes(result)
+
+
+def cases(compiler, work):
+    env = dict(os.environ, XDG_CACHE_HOME=str(work / "cache"),
+               XDG_STATE_HOME=str(work / "state"))
+    result = []
+    # Exhaust the different target tags; exercise the sign-extension boundary.
+    for target in TARGETS:
+        for n in (0, 1, 42, 127, 128, 255, -1, 256):
+            source = f"main() {{ return {n} }}\n".encode()
+            name = f"exit_{target[-2:]}_{str(n).replace('-', 'neg')}"
+            q = work / f"{name}.q"
+            q.write_bytes(source)
+            image = work / name
+            run([compiler, "build", q, "-o", image, f"--target={target}"], env=env, cwd=work)
+            data = image.read_bytes()
+            result.append((data, source_literal(source), True, name, source))
+            if target == "x86-64-v3" and n == 42:
+                # Corrupt checked structure or an executed instruction. No
+                # mutated image is ever executed, even by the model runner.
+                for label, offset, byte in (
+                    ("magic", 0, 0), ("machine", 18, 0), ("entry", 24, 177),
+                    ("phoff", 32, 65), ("phnum", 56, 1), ("ph_type", 64, 2),
+                    ("permissions", 68, 7), ("filesize", 96, 0),
+                    ("stack_exec", 124, 7), ("opcode", 176, 0x90),
+                    ("immediate", 177, 43), ("pop", 178, 0x58),
+                    ("syscall_number", 180, 61), ("syscall", 182, 0x90),
+                ):
+                    result.append((changed(data, offset, byte), 42, False, "reject_" + label, None))
+                result.append((data, 43, False, "reject_wrong_expected", None))
+                result.append((data[:182], 42, False, "reject_truncated", None))
+                result.append((data, 42, False, "reject_source_changed", b"main() { return 43 }\n"))
+                result.append((data, 42, False, "reject_source_extra", source + b"print(42)\n"))
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", type=Path, required=True, help="pinned Rattle x86-model directory")
+    parser.add_argument("--lean", type=Path, required=True, help="Lean 4.33.1 executable")
+    parser.add_argument("--compiler", type=Path, default=ROOT / "qs")
+    parser.add_argument("--jobs", type=int, default=2, help="parallel independent proof files")
+    parser.add_argument("--source", type=Path)
+    parser.add_argument("--binary", type=Path)
+    parser.add_argument("--certificate", type=Path, help="save the checked Lean source for a supplied pair")
+    args = parser.parse_args()
+    if args.jobs < 1 or args.jobs > 16:
+        parser.error("--jobs must be between 1 and 16")
+    if bool(args.source) != bool(args.binary):
+        parser.error("--source and --binary must be supplied together")
+    if args.certificate and not args.source:
+        parser.error("--certificate requires --source and --binary")
+    model, lean = args.model.resolve(), args.lean.resolve()
+    with tempfile.TemporaryDirectory(prefix="qs-rattle-final-") as directory:
+        work = Path(directory)
+        env = model_environment(model, lean, work)
+        for name in ("RattleFinal", "RattleExecution"):
+            module = work / f"{name}.lean"
+            module.write_bytes((ROOT / "tests/verification" / module.name).read_bytes())
+            run([lean, "-DwarningAsError=true", "-o", work / f"{name}.olean",
+                 module], cwd=work, env=env)
+        if args.source:
+            source = args.source.read_bytes()
+            image = args.binary.read_bytes()
+            trials = [(image, source_literal(source), True, "supplied_image", source)]
+            print(f"source SHA256 {digest(source)}; image SHA256 {digest(image)}", flush=True)
+        else:
+            trials = cases(args.compiler.resolve(), work)
+        # Compile small proof files independently to avoid retaining all
+        # reduction terms at once. Every concrete theorem is kernel-checked.
+        def prove(trial):
+            data, literal, accepted, name, source = trial
+            path = work / f"{name}.lean"
+            path.write_text("import RattleFinal\nopen Quicksand.FinalImage\n"
+                            "set_option maxRecDepth 4096\nset_option maxHeartbeats 4000000\n"
+                            + fixture(data, literal, accepted, name, source))
+            run([lean, "-DwarningAsError=true", path], cwd=work, env=env)
+            if args.certificate:
+                with args.certificate.open("xb") as output:
+                    output.write(path.read_bytes())
+            return f"PASS {name}: {'valid' if accepted else 'rejected'} sha256={digest(data)}"
+
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            for report in pool.map(prove, trials):
+                print(report, flush=True)
+        print(f"{len(trials)} exact-byte model checks; no C16 execution theorem claimed")
+
+
+if __name__ == "__main__":
+    main()

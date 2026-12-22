@@ -7,9 +7,33 @@ from unittest.mock import patch
 
 from verification.run import commands, main, run_command, verified
 from verification.proof_cache import ProofCache, local_sources
+from verification.final_bytes import source_literal, fixture, changed
 
 
 class Verification(unittest.TestCase):
+    def test_final_check_only_canonical_literal_main(self):
+        for n in (-2147483648, -1, 0, 127, 128, 255, 2147483647):
+            source = f"main() {{ return {n} }}\n".encode()
+            self.assertEqual(source_literal(source), n)
+        for source in (b"main() {return 42}", b"main() { return 42 }\nprint(1)",
+                       b"main() { return 2147483648 }", b"main() { return -2147483649 }",
+                       b"main() { return 01 }", b"main() { return 4+2 }"):
+            with self.assertRaises(ValueError):
+                source_literal(source)
+
+    def test_final_check_embeds_exact_bytes_and_source(self):
+        data = bytes((0, 255, 42))
+        source = b"main() { return 42 }\n"
+        term = fixture(data, 42, True, "image", source)
+        self.assertIn("[0#8, 255#8, 42#8]", term)
+        self.assertIn("checkSource [109#8, 97#8", term)
+        self.assertIn("image (42) = true := by decide +kernel", term)
+        self.assertIn("check image 43#8 = false", fixture(data, 43, False, "image"))
+        self.assertEqual(changed(data, 1, 9), bytes((0, 9, 42)))
+        self.assertEqual(data, bytes((0, 255, 42)))
+        with self.assertRaises(ValueError):
+            fixture(bytes(4097), 0, False, "image")
+
     def test_wp_requires_all_functions_and_all_goals(self):
         functions = ("write_encoded32", "put_displacement32", "put_relative32")
         annotations = "".join(f"[rte:annot] annotating function {f}\n" for f in functions)
