@@ -121,7 +121,7 @@ print({fn}([1,2,3],3))
     return result
 
 
-def compare(qs, reference, work, repeats, scale, composite=False):
+def compare(qs, reference, work, repeats, scale, composite=False, allow_code_change=False):
     rng = random.Random(781991)
     source = work / "main.q"
     (work / "helper.q").write_text("select(flag, a, b) { return a if flag else b }\n")
@@ -152,11 +152,23 @@ def compare(qs, reference, work, repeats, scale, composite=False):
                 if trial >= 3:
                     times[mode].append(elapsed)
         if images[0] != images[1]:
-            raise SystemExit(f"{name}: executable bytes differ between inference modes")
+            if not allow_code_change:
+                raise SystemExit(f"{name}: executable bytes differ between inference modes")
+            # Cross-version optimization may legitimately change code. Preserve
+            # strict byte identity for same-compiler inference comparisons,
+            # and verify both observed branch inputs before reporting changes.
+            for data in (b"0\n", b"1\n"):
+                outputs = [subprocess.run([work / f"image-{mode}"], input=data, cwd=work,
+                                          capture_output=True, timeout=10) for mode in (0, 1)]
+                if any(out.returncode for out in outputs) or outputs[0].stdout != outputs[1].stdout or outputs[0].stderr != outputs[1].stderr:
+                    raise SystemExit(f"{name}: changed executable behavior for input {data!r}")
+            binary = f"{len(images[0])} → {len(images[1])} bytes, output parity"
+        else:
+            binary = f"{len(images[0])} identical bytes"
         before, after = (statistics.median(t) for t in times)
         ranges = " / ".join(f"{min(t):.2f}–{max(t):.2f}" for t in times)
         print(f"{name}: {before:.2f} → {after:.2f} ms ({(after / before - 1) * 100:+.1f}%), "
-              f"range {ranges} ms, {len(images[0])} identical bytes")
+              f"range {ranges} ms, {binary}")
 
 
 def compare_examples(qs, reference, work):
@@ -197,6 +209,7 @@ def main():
     cli = argparse.ArgumentParser(description="Compare two compiler binaries on the same host")
     cli.add_argument("--qs", type=Path, default=Path(__file__).resolve().parents[2] / "qs")
     cli.add_argument("--reference-qs", type=Path, help="Baseline compiler; without this, compare with recursion seeding disabled")
+    cli.add_argument("--allow-code-change", action="store_true", help="Cross-version comparisons only: permit code changes with matching execution")
     modes = cli.add_mutually_exclusive_group()
     modes.add_argument("--examples", action="store_true", help="Compare actual examples instead of timing workloads")
     modes.add_argument("--composite-recursion", action="store_true",
@@ -204,6 +217,8 @@ def main():
     cli.add_argument("--repeats", type=int, default=11)
     cli.add_argument("--scale", type=int, choices=(1, 2, 4), default=1)
     args = cli.parse_args()
+    if args.allow_code_change and (not args.reference_qs or args.examples):
+        cli.error("--allow-code-change requires --reference-qs and executable host workloads")
     if not 3 <= args.repeats <= 100:
         cli.error("--repeats must be 3 through 100")
     with tempfile.TemporaryDirectory(prefix="qs-inference-", dir="/tmp") as name:
@@ -211,7 +226,7 @@ def main():
         if args.examples:
             compare_examples(args.qs.resolve(), reference, Path(name))
         else:
-            compare(args.qs.resolve(), reference, Path(name), args.repeats, args.scale, args.composite_recursion)
+            compare(args.qs.resolve(), reference, Path(name), args.repeats, args.scale, args.composite_recursion, args.allow_code_change)
 
 
 if __name__ == "__main__":
