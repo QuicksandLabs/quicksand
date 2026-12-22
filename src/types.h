@@ -77,6 +77,19 @@ static inline size_t typed_argument_bytes(size_t slots) {
     return scalar_outgoing_size(typed_argument_offset(slots));
 }
 
+static inline size_t typed_argument_packet_word(uint64_t pairs, size_t slot) {
+    uint64_t prefix = slot >= 64 ? pairs : pairs & ((UINT64_C(1) << slot) - 1);
+    return slot + (size_t)__builtin_popcountll(prefix);
+}
+
+static inline size_t typed_argument_packet_offset(uint64_t pairs, size_t slot) {
+    return typed_argument_offset(typed_argument_packet_word(pairs, slot));
+}
+
+static inline size_t typed_argument_packet_bytes(uint64_t pairs, size_t slots) {
+    return typed_argument_bytes(typed_argument_packet_word(pairs, slots));
+}
+
 /*@ requires used <= MAX_STACK;
     requires odd <= 1;
     assigns \nothing;

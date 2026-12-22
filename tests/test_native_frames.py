@@ -46,6 +46,11 @@ for i in -1..2 {
                 report = self.command("stack").stdout.decode()
                 sizes = dict(re.findall(r"(?m)^(\w+): frame (\d+) bytes", report))
                 budgets = ", ".join(sizes[name] for name in names)
+                lowering = self.command("lower").stdout
+                packed = [int(f"call {name}, typed argument frame ABI, packed list arguments".encode() in lowering)
+                          for name in names]
+                self.assertEqual(packed, [0, 0, 0] if threaded else [1, 1, 1])
+                layouts = ", ".join(map(str, packed))
                 self.native_entries({name: int(self.leaf(name).split()[0], 16) for name in names})
                 (self.work / "guards.c").write_text("""
 #include "runtime.h"
@@ -57,7 +62,11 @@ int main(void) {
     Entry entries[] = {kernel, pinned, staged};
     size_t sizes[] = {""" + budgets + """};
     unsigned lines[] = {1, 5, 9};
+    bool packed[] = {""" + layouts + """};
     int32_t data[] = {37};
+    _Alignas(Allocation) unsigned char raw[sizeof(Allocation) + sizeof(data)] = {0};
+    Allocation *owner = (Allocation *)(void *)raw;
+    __builtin_memcpy(owner->data, data, sizeof(data));
     for (unsigned j = 0; j < 3; ++j) {
         size_t size = sizes[j];
         size_t bounds[] = {0, 1, size-1, size, size+1, MAX_STACK, UINT64_MAX};
@@ -75,7 +84,8 @@ int main(void) {
                 };
                 size_t total;
                 bool exhausted = __builtin_add_overflow(used[n], size, &total) || total > ceiling;
-                int status = entries[j](&s, &out, args);
+                uint64_t packet[] = {(uintptr_t)owner, 1, index};
+                int status = entries[j](&s, &out, packed[j] ? (Value *)(void *)packet : args);
                 if (exhausted) assert(status == PANIC && s.problem == P_STACK && !out.bits);
                 else if (index) assert(status == PANIC && s.problem == P_INDEX && s.line == lines[j] && !out.bits);
                 else assert(status == OK && !s.problem && out.bits == 37);
@@ -133,7 +143,8 @@ for k in -1..3 {
 print(xs)
 """, "4\nOutOfBounds\n12\n15\n22\n23\nOutOfBounds\n33\nOutOfBounds\nOutOfBounds\n[3, 10, 19]\n")
         self.assertNotIn("rep movs", self.leaf("offset"))
-        self.assertIn("rep movsq", self.leaf("local"))
+        self.assertNotIn("rep movsq", self.leaf("local"))
+        self.assertIn(b"call local, typed argument frame ABI, packed list arguments", self.command("lower").stdout)
 
     def test_stack_budget_just_below_and_at_each_call(self):
         source = """sum2(int a, int b) { return a+b }
@@ -216,7 +227,12 @@ box(list(int) xs) { return xs }
 xs = [5]
 print(bounded(xs), edit(xs), grow(xs), box(xs), xs)
 """, "5 7 2 [5] [5]\n")
-        for name in ("bounded", "edit", "grow", "box"):
+        bounded = self.code("bounded")
+        self.assertIn("<rt_reserve>", bounded)
+        self.assertIn("<rt_leave_empty>", bounded)
+        self.assertNotIn("<rt_enter>", bounded)
+        self.assertNotIn("<rt_stack_probe>", bounded)
+        for name in ("edit", "grow", "box"):
             text = self.code(name)
             self.assertIn("<rt_leave_plain>", text)
             self.assertNotIn("<rt_leave>", text)

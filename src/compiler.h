@@ -609,12 +609,12 @@ struct Instance {
     bool directives, thread_entry, tail_loop, compact_call, typed_arguments, typed_text_borrowed, compact_raw_known, compact_raw_safe;
     uint16_t tail_slots;
     uint8_t reads_cpu, profile, suspension, compact_visit, typed_text_result;
-    uint64_t typed_text_arguments;
+    uint64_t typed_text_arguments, typed_list_arguments;
     Dispatch *entry_dispatch;
     Resource *resources;
     Storage *storage;
     uint16_t *pin_slots;
-    unsigned full_slots, whole_slots, static_text_slots, packed_slots, dynamic_slice_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
+    unsigned full_slots, whole_slots, static_text_slots, borrowed_list_slots, packed_slots, dynamic_slice_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
     Graph *graph;
     ResultUse *result_uses;
     struct StackUse *stack_args;
@@ -630,6 +630,11 @@ struct Instance {
 
 static inline bool typed_text_argument(Instance *i, int index) {
     return i->typed_arguments && (unsigned)index < 64 && (i->typed_text_arguments & (UINT64_C(1) << index));
+}
+
+static inline bool typed_list_argument(Instance *i, int index) {
+    return i->typed_arguments && (unsigned)index < 64 &&
+           (i->typed_list_arguments & (UINT64_C(1) << index));
 }
 
 static inline Type transfer_type(Instance *i) {

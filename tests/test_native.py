@@ -1047,6 +1047,76 @@ print(choose(true, "abc"), choose(false, "abc"))
         self.assertNotIn(b", whole-text result", self.command("lower").stdout)
         self.assertEqual(self.command("run").stdout, b"literal abc!\n")
 
+    def test_borrowed_packed_list_arguments_mixed_packet(self):
+        self.source("""
+noinline measure(list(int) xs, str tag, int n) {
+    print(xs.len(), xs.sum(), xs[n], tag, xs.count(2), 2 in xs)
+}
+run(int n) {
+    xs = [n,n+1,n+2]
+    measure(xs, "ok", 1)
+    print(xs)
+}
+run(1)
+""")
+        report = self.command("lower").stdout
+        self.assertIn(b"noinline measure, typed argument frame ABI, packed list arguments", report)
+        self.assertIn(b"typed contiguous scalar list count", report)
+        self.assertEqual(self.command("run").stdout, b"3 6 2 ok 1 true\n[1, 2, 3]\n")
+
+    def test_borrowed_packed_list_arguments_empty_and_multiple(self):
+        self.source("""
+noinline inspect(list(int) xs, list(bool) flags, str tag) {
+    print(xs.len(), xs.sum(), xs.count(2), flags.count(true), tag)
+}
+run(int n) {
+    list(int) xs = []
+    flags = [true,false,true]
+    inspect(xs, flags, "empty")
+    xs.append(n)
+    inspect(xs, flags, "one")
+}
+run(2)
+""")
+        self.assertIn(b"noinline inspect, typed argument frame ABI, packed list arguments", self.command("lower").stdout)
+        self.assertEqual(self.command("run").stdout, b"0 0 0 2 empty\n1 2 1 2 one\n")
+
+    def test_borrowed_packed_list_argument_iteration_and_view_fallback(self):
+        source = """
+noinline scan(list(int) values) {
+    int64 total = 0
+    for value in values { total += (int64)value }
+    return total
+}
+run(int n) {
+    values = [i for i in 1..n]
+    print(scan(values), values.len())
+}
+run(5)
+"""
+        self.source(source)
+        self.assertIn(b"noinline scan, typed argument frame ABI, packed list arguments", self.command("lower").stdout)
+        self.assertEqual(self.command("run").stdout, b"15 5\n")
+        self.source(source.replace("scan(values)", "scan(values[::2])"))
+        self.assertNotIn(b"noinline scan, typed argument frame ABI", self.command("lower").stdout)
+        self.assertEqual(self.command("run").stdout, b"9 5\n")
+
+    def test_packed_list_argument_mutation_retains_generic_fallback(self):
+        self.source("""
+noinline change(list(int) values) {
+    values.append(7)
+    print(values)
+}
+run(int n) {
+    values = [n,n+1]
+    change(values)
+    print(values)
+}
+run(3)
+""")
+        self.assertNotIn(b"noinline change, typed argument frame ABI", self.command("lower").stdout)
+        self.assertEqual(self.command("run").stdout, b"[3, 4, 7]\n[3, 4]\n")
+
     def test_owned_scalar_list_layout_and_copy_on_write(self):
         self.source("""
 scan(int n) {
@@ -1592,8 +1662,12 @@ scan(2)
 scan(list(int) xs, int needle) {
     print(xs.index(needle) ?? -1, xs.count(needle), needle in xs, needle not in xs)
 }
-scan([1, 2, 2, 3], 2)
-scan([1, 2, 2, 3], 4)
+run(int n) {
+    values = [1, 99, 2, 99, 2, 99, 3]
+    scan(values[::n], 2)
+    scan(values[::n], 4)
+}
+run(2)
 """, "1 2 true false\n-1 0 false true\n")
         asm = self.command("build", "--asm", "--no-cache").stdout
         self.assertIn(b"<rt_find_number>", asm)

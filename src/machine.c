@@ -104,7 +104,7 @@ static void load(Encoder *e, unsigned reg, int slot, bool wide) {
     if (e->frame_mode == TYPED_BORROWED_SPILLS && typed_text_argument(e->function, slot - 1)) {
         if (!wide) fatal("narrow load of borrowed whole text");
         encode(e, reg >= 8 ? 0x4c : 0x48, 0x8b);
-        address_bytes(e, BX, reg, (unsigned)typed_argument_offset((size_t)slot - 1));
+        address_bytes(e, BX, reg, (unsigned)typed_argument_packet_offset(e->function->typed_list_arguments, (size_t)slot - 1));
         return;
     }
     Storage v = e->function->storage[slot];

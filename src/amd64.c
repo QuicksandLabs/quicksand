@@ -698,7 +698,7 @@ static unsigned native_loop_alignment(const Instruction *head) {
 
 static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (omitted_check(op)) return;
-    if (op->op == DROP && e->frame_mode != FULL_FRAME) return;
+    if (op->op == DROP && (e->frame_mode != FULL_FRAME || typed_list_argument(e->function, op->dst - 1))) return;
     unsigned text_home = (op->op == TEXT || op->op == DROP || op->op == COPY || op->op == INPUT ||
                           op->op == CONCAT || op->op == TEXT_EXTEND || op->op == TEXT_JOIN) ?
                          e->function->storage[op->dst].text_home : TEXT_HOME_VALUE;
@@ -1503,7 +1503,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         }
         if (op->callee->typed_arguments) {
             bool direct = typed_argument_direct(e->function, op);
-            unsigned reserve = direct ? 0 : (unsigned)typed_argument_bytes((size_t)op->callee->arguments);
+            unsigned reserve = direct ? 0 : (unsigned)typed_argument_packet_bytes(op->callee->typed_list_arguments,
+                                                                                  (size_t)op->callee->arguments);
             if (reserve > e->function->call_stack_bytes || e->temporary_stack || op->dispatch)
                 fatal("invalid typed argument frame");
             adjust_frame(e, reserve, true);
@@ -1511,6 +1512,21 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             if (!direct) {
                 for (int j = 0; j < op->callee->arguments; ++j) {
                     int slot = op->a + j;
+                    unsigned offset = (unsigned)typed_argument_packet_offset(op->callee->typed_list_arguments, (size_t)j);
+                    if (typed_list_argument(op->callee, j)) {
+                        Storage source = e->function->storage[slot];
+                        unsigned base = displacement(e, slot);
+                        frame_access(e, 0x8b, AX, base + (source.list_home || source.slice_home ? 0 : 8));
+                        encode(e, 0x48, 0x89);
+                        address_bytes(e, SP, AX, offset);
+                        if (source.slice_home) {
+                            byte(e, 0x8b);
+                            frame_bytes(e, AX, base + 8);
+                        } else frame_access(e, 0x8b, AX, base + (source.list_home ? 8 : 16));
+                        encode(e, 0x48, 0x89);
+                        address_bytes(e, SP, AX, offset + sizeof(uint64_t));
+                        continue;
+                    }
                     if (typed_text_argument(op->callee, j)) {
                         if (e->function->storage[slot].text_home) whole_text_pointer(e, AX, slot);
                         else {
@@ -1524,7 +1540,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                         }
                     } else load_scalar(e, AX, slot);
                     encode(e, 0x48, 0x89);
-                    address_bytes(e, SP, AX, (unsigned)typed_argument_offset((size_t)j));
+                    address_bytes(e, SP, AX, offset);
                 }
             }
             runtime_context(e, op);
@@ -1813,7 +1829,8 @@ static void function(Encoder *e, Instance *i) {
     if (!borrow && i->arguments) encode(e, 0x48, 0x89, 0xde);
     if (frame && e->frame_base == BX) encode(e, 0x48, 0x89, 0xe3);
     _Static_assert(SLOT_SIZE == 32, "two 16-byte stores per frame slot");
-    unsigned text_slots = i->whole_slots + i->static_text_slots + 2 * i->packed_slots + 3 * i->dynamic_slice_slots;
+    unsigned text_slots = i->whole_slots + i->static_text_slots + 2 * (i->packed_slots + i->borrowed_list_slots) +
+                          3 * i->dynamic_slice_slots;
     if (leaf) {
         if (!borrow && i->arguments && !i->typed_arguments) {
             frame_access(e, 0x8d, DI, SLOT_SIZE);
@@ -1860,13 +1877,24 @@ static void function(Encoder *e, Instance *i) {
         unsigned reg = slot.reg;
         if (i->typed_arguments) {
             if (e->frame_mode == TYPED_BORROWED_SPILLS && typed_text_argument(i, j - 1)) continue;
+            unsigned base = e->frame_mode == TYPED_BORROWED_SPILLS ? BX : SI;
+            unsigned offset = (unsigned)typed_argument_packet_offset(i->typed_list_arguments, (size_t)j - 1);
+            if (typed_list_argument(i, j - 1)) {
+                encode(e, 0x48, 0x8b);
+                address_bytes(e, base, AX, offset);
+                frame_access(e, 0x89, AX, displacement(e, j));
+                encode(e, 0x48, 0x8b);
+                address_bytes(e, base, AX, offset + sizeof(uint64_t));
+                frame_access(e, 0x89, AX, displacement(e, j) + sizeof(uint64_t));
+                if (slot.length_reg) move_scalar(e, slot.length_reg, AX, false);
+                continue;
+            }
             bool memory = slot.offset || slot.zero_offset;
             if (!reg && !memory) continue;
             if (reg == IMMEDIATE) fatal("invalid typed argument register");
             unsigned target = memory ? AX : reg;
             encode(e, target >= 8 ? 0x4c : 0x48, 0x8b);
-            address_bytes(e, e->frame_mode == TYPED_BORROWED_SPILLS ? BX : SI, target,
-                          (unsigned)typed_argument_offset((size_t)j - 1));
+            address_bytes(e, base, target, offset);
             if (memory) frame_access(e, 0x89, AX, displacement(e, j));
             if (reg && memory) move_scalar(e, reg, AX, false);
         } else {

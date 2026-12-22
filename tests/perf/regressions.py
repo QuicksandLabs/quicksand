@@ -426,6 +426,28 @@ consume() {{
 }}
 consume()
 """, f"{(size * 42) & 0x7fffffff} 2\n".encode(), b"42\n"),
+        "packed-list-argument-frames": Case(f"""
+noinline measure(list(int) xs, int k) {{ return xs[k] + xs.len() }}
+consume() {{
+    n = read_int(stdin)
+    xs = [n,n+1,n+2,n+3]
+    wrap int total = 0
+    for i in 1..{size} {{ total += (wrap int)measure(xs, i & 3) }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(62 * (size // 4) + sum((15, 16, 17, 14)[:size % 4])) & 0x7fffffff}\n".encode(), b"10\n"),
+        "packed-list-argument-reduction": Case(f"""
+noinline measure(list(int) xs, int needle) {{ return xs.sum() + xs.count(needle) }}
+consume() {{
+    n = read_int(stdin)
+    xs = [n-1,n,n+1,n,n+2]
+    wrap int total = 0
+    for i in 1..{loops} {{ total += (wrap int)measure(xs, n) }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{14 * loops & 0x7fffffff}\n".encode(), b"2\n"),
         "whole-text-leaf-frames": Case(f"""
 noinline measure(tainted str text, int expected) {{ return text.len() == expected }}
 consume() {{

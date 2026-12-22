@@ -422,4 +422,9 @@ theorem argumentLayoutNodesWithin (index count : Nat) (inside : index < count) :
 theorem argumentLayoutNodesDisjoint (left right : Nat) (distinct : left ≠ right) :
     2 * left ≠ 2 * right ∧ 2 * left + 1 ≠ 2 * right + 1 ∧ 2 * left ≠ 2 * right + 1 := by omega
 
+theorem variableArgumentPacketAdjacent (index pairs : Nat) (pair : Bool) :
+    (index + pairs) * 8 + (if pair then 16 else 8) =
+    (index + 1 + pairs + (if pair then 1 else 0)) * 8 := by
+  cases pair <;> simp <;> omega
+
 end Quicksand
