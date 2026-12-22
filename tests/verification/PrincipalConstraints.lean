@@ -271,4 +271,24 @@ theorem positionalTupleCannotInventLabel (name : Nat) (source target : List (Opt
     tupleLabelsAdmit (none :: source) (some name :: target) = false := by
   simp [tupleLabelsAdmit]
 
+def assignedOutputJoin (yes no : Nat → Prop) (yesComplete noComplete : Bool) (output : Nat) : Prop :=
+  if yesComplete then no output else if noComplete then yes output else yes output ∧ no output
+
+theorem assignedOutputEveryContinuingBranch (yes no : Nat → Prop)
+    (yesComplete noComplete : Bool) (output : Nat)
+    (joined : assignedOutputJoin yes no yesComplete noComplete output) :
+    (yesComplete = false → yes output) ∧ (noComplete = false → no output) := by
+  cases yesComplete <;> cases noComplete <;> simp_all [assignedOutputJoin]
+
+def assignedOutputsAfter (before : Nat → Prop) : List Nat → Nat → Prop
+  | [], output => before output
+  | destination :: rest, output => destination = output ∨ assignedOutputsAfter before rest output
+
+theorem assignedOutputParallelStore (before : Nat → Prop) (destinations : List Nat) (output : Nat) :
+    assignedOutputsAfter before destinations output ↔ before output ∨ output ∈ destinations := by
+  induction destinations with
+  | nil => simp [assignedOutputsAfter]
+  | cons destination rest ih =>
+      simp [assignedOutputsAfter, ih, or_assoc, or_left_comm, or_comm, eq_comm]
+
 end Quicksand.PrincipalConstraints

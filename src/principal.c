@@ -10,6 +10,7 @@
 
 #include "type_solver.h"
 #include "principal_spread.h"
+#include "principal_outputs.h"
 
 enum { PRINCIPAL_DEPTH = 64, INLINE_LOCALS = 8 };
 
@@ -19,6 +20,7 @@ typedef struct FlowBinding {
     const struct FlowBinding *previous;
     Node *constant;
     bool writable, table_value, fixed;
+    uint8_t output;
     Type atomic;
 } FlowBinding;
 
@@ -101,8 +103,8 @@ typedef struct PrincipalScope {
     const TypeTermId *formals;
     PrincipalExit *early_return;
     EffectRowId effects;
-    TypeTermId post_result;
-    uint64_t dimensions;
+    TypeTermId post_result, output_result;
+    uint64_t dimensions, all_outputs, assigned_outputs;
     Reason contract;
     int default_before;
     bool in_default, in_loop;
@@ -1151,6 +1153,8 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         }
         const FlowBinding *local = local_binding(scope->locals, n->token);
         if (local) {
+            if (local->output && !(scope->assigned_outputs & (named_output_bit(local->output - 1))))
+                error(n->token, "named result '%s' may be uninitialized", n->token->text);
             if (local->atomic) error(n->token, "use an atomic operation to access this binding");
             return local->type;
         }
@@ -1356,6 +1360,8 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         const FlowBinding *local = local_binding(scope->locals, n->a->token);
         if (!local) unsupported(n->token, "this nonlocal borrow in principal inference");
         if (local->atomic) unsupported(n->token, "this atomic borrow in principal inference");
+        if (local->output && !(scope->assigned_outputs & named_output_bit(local->output - 1)))
+            error(n->a->token, "named result '%s' may be uninitialized", n->a->token->text);
         return type_address_operation(s->solver, local->type, !local->writable || constant_name(local->name),
                                       scope->function->module, n->token);
     }
@@ -1726,12 +1732,13 @@ static const unsigned flow_unknown = UINT32_MAX;
 typedef struct {
     unsigned result;
     bool valid, returned, complete;
+    uint64_t assigned;
 } ResultFlow;
 
 typedef struct {
     unsigned (*expression)(void *, const FlowBinding *, Node *, unsigned, bool);
     bool (*evaluate)(void *, const FlowBinding *, Node *, unsigned);
-    unsigned (*tuple_item)(void *, unsigned, unsigned, Token *);
+    bool (*tuple_binding)(void *, unsigned, Node *, TypeTermId *);
     unsigned (*iterate)(void *, const FlowBinding *, Node *, Node *, unsigned);
     bool (*loop_bound)(void *, const FlowBinding *, Node *, unsigned);
     bool (*test)(void *, unsigned, Token *);
@@ -1752,7 +1759,19 @@ typedef struct {
     ResultFlow (*precheck)(void *, const FlowBinding *, Node *, unsigned, unsigned);
     ResultFlow (*loop_body)(void *, const FlowBinding *, Node *, unsigned, unsigned);
     unsigned (*fixed_binding)(void *, const FlowBinding *, Node *, unsigned, const FlowBinding *);
+    uint64_t (*assigned_outputs)(void *);
+    void (*set_outputs)(void *, uint64_t);
+    unsigned (*return_result)(void *, const FlowBinding *, Node *, unsigned);
 } FlowDriver;
+
+static void flow_set_outputs(const FlowDriver *driver, void *state, uint64_t assigned) {
+    if (driver->set_outputs) driver->set_outputs(state, assigned);
+}
+
+static uint64_t output_bit(const FlowBinding *binding) {
+    return binding->output ? named_output_bit(binding->output - 1) : 0;
+}
+
 
 static void merge_result(const FlowDriver *driver, void *driver_state, ResultFlow *flow,
                          unsigned type, Token *site) {
@@ -1782,8 +1801,9 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
                                const FlowBinding *bindings, Node *body, unsigned depth, unsigned loops) {
     FlowBinding locals[INLINE_LOCALS];
     unsigned count = 0;
-    ResultFlow flow = {.valid = true};
+    ResultFlow flow = {.valid = true, .assigned = driver->assigned_outputs ? driver->assigned_outputs(driver_state) : 0};
     for (Node *n = body; n; n = n->next) {
+        flow_set_outputs(driver, driver_state, flow.assigned);
         if (!driver->step(driver_state, n->token, depth)) return (ResultFlow){0};
         if (flow.complete) {
             driver->reject(n->token, "statements after a return in principal inference");
@@ -1798,9 +1818,11 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             *entry = (FlowBinding){.name = n->name, .type = type, .previous = bindings, .atomic = n->type};
             bindings = entry;
         } else if (n->kind == ASSIGN && (n->mode == 1 || n->mode == 2) && n->a->kind == TUPLE &&
-            !n->type && !n->name && !n->bound && driver->tuple_item) {
+            !n->type && !n->name && !n->bound && driver->tuple_binding) {
             unsigned tuple = driver->expression(driver_state, bindings, n->b, depth, false);
             if (tuple == flow_unknown) return (ResultFlow){0};
+            TypeTermId fields[MAX_ARGS];
+            if (!driver->tuple_binding(driver_state, tuple, n->a, fields)) return (ResultFlow){0};
             unsigned i = 0;
             for (Node *p = n->a->a; p; p = p->next, ++i) {
                 Node *place = p->a;
@@ -1810,11 +1832,33 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
                     return (ResultFlow){0};
                 }
                 if (is(name, "_")) continue;
-                unsigned item = driver->tuple_item(driver_state, tuple, i, name);
+                unsigned item = fields[i];
                 FlowBinding *entry = count < INLINE_LOCALS ? &locals[count++] : allocate(sizeof(*entry));
                 *entry = (FlowBinding){.name = name, .type = item, .previous = bindings, .writable = n->mode == 2};
                 bindings = entry;
             }
+        } else if (n->kind == ASSIGN && !n->mode && n->a->kind == TUPLE &&
+                   !n->type && !n->name && !n->bound && driver->tuple_binding) {
+            unsigned tuple = driver->expression(driver_state, bindings, n->b, depth, false);
+            if (tuple == flow_unknown) return (ResultFlow){0};
+            TypeTermId fields[MAX_ARGS];
+            if (!driver->tuple_binding(driver_state, tuple, n->a, fields)) return (ResultFlow){0};
+            unsigned position = 0;
+            uint64_t assigned = flow.assigned;
+            for (Node *p = n->a->a; p; p = p->next, ++position) {
+                Node *place = p->a;
+                Token *name = place->token;
+                if (place->kind == IDENT && is(name, "_")) continue;
+                const FlowBinding *prior = place->kind == IDENT ? local_binding(bindings, name) : NULL;
+                if (!prior || !prior->writable) {
+                    driver->reject(name, "this tuple assignment target in principal inference");
+                    return (ResultFlow){0};
+                }
+                unsigned item = fields[position];
+                if (item == flow_unknown || !driver->store(driver_state, item, prior, name)) return (ResultFlow){0};
+                assigned |= output_bit(prior);
+            }
+            flow.assigned = assigned;
         } else if (n->kind == ASSIGN && n->bound && n->type && !n->name && !n->row_layout &&
                    n->a->kind == IDENT && n->mode != 3 && driver->fixed_binding) {
             Token *name = n->a->token;
@@ -1845,6 +1889,7 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
                 unsigned type = driver->expression(driver_state, bindings, n->b, depth, true);
                 if (type == flow_unknown || !driver->store(driver_state, type, prior, name))
                     return (ResultFlow){0};
+                flow.assigned |= output_bit(prior);
                 continue;
             }
             if (scope_parameter(function, name) >= 0 || prior) {
@@ -1873,12 +1918,15 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
                 driver->reject(n->a->token, "compound assignment to this binding in principal inference");
                 return (ResultFlow){0};
             }
+            if (prior->output && !(flow.assigned & output_bit(prior)))
+                error(n->a->token, "named result '%s' may be uninitialized", n->a->token->text);
             if (!driver->update(driver_state, bindings, n, depth, prior->type)) return (ResultFlow){0};
         } else if (n->kind == MATCH && n->mode && driver->match_statement) {
             ResultFlow matched = driver->match_statement(driver_state, bindings, n, depth, loops);
             if (!matched.valid) return (ResultFlow){0};
             if (matched.returned) merge_result(driver, driver_state, &flow, matched.result, n->token);
             flow.complete = matched.complete;
+            flow.assigned = matched.assigned;
         } else if (n->kind == EVAL && driver->evaluate) {
             if (!driver->evaluate(driver_state, bindings, n->a, depth)) return (ResultFlow){0};
         } else if (n->kind == ASSERT && driver->predicate_clause) {
@@ -1888,12 +1936,14 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             if (!checked.valid) return (ResultFlow){0};
             if (checked.returned) merge_result(driver, driver_state, &flow, checked.result, n->token);
             flow.complete = checked.complete;
+            flow.assigned = checked.assigned;
         } else if (n->kind == BECOME && driver->tail_result) {
             unsigned type = driver->tail_result(driver_state, bindings, n, depth);
             merge_result(driver, driver_state, &flow, type, n->token);
             flow.complete = true;
         } else if (n->kind == RETURN && (n->a || driver->bare_result)) {
-            unsigned type = n->a ? driver->expression(driver_state, bindings, n->a, depth, false) :
+            unsigned type = n->a ? (driver->return_result ? driver->return_result(driver_state, bindings, n, depth) :
+                                                           driver->expression(driver_state, bindings, n->a, depth, false)) :
                                   driver->bare_result(driver_state, n->token);
             if (type == flow_unknown) return (ResultFlow){0};
             merge_result(driver, driver_state, &flow, type, n->token);
@@ -1903,6 +1953,7 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             if (!block.valid) return (ResultFlow){0};
             if (block.returned) merge_result(driver, driver_state, &flow, block.result, n->token);
             flow.complete = block.complete;
+            flow.assigned = block.assigned;
         } else if (n->kind == EACH && (!n->a || driver->bind_iteration) &&
                    n->d && n->d->kind == BLOCK && !n->d->mode && driver->iterate) {
             Token *name = n->name;
@@ -1949,6 +2000,7 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             if (!loop.valid) return (ResultFlow){0};
             if (loop.returned) merge_result(driver, driver_state, &flow, loop.result, n->token);
             if (n->c) {
+                flow_set_outputs(driver, driver_state, flow.assigned);
                 if (n->c->kind != ASSIGN && n->c->kind != UPDATE && n->c->kind != EVAL) return (ResultFlow){0};
                 ResultFlow step = collect_flow(driver, driver_state, function, loop_scope, n->c, depth + 1, 0);
                 if (!step.valid) return (ResultFlow){0};
@@ -1963,17 +2015,20 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
                 return (ResultFlow){0};
             ResultFlow yes = collect_flow(driver, driver_state, function, bindings, n->b->a, depth + 1, loops);
             if (!yes.valid) return (ResultFlow){0};
+            flow_set_outputs(driver, driver_state, flow.assigned);
             ResultFlow no = n->c ? collect_flow(driver, driver_state, function, bindings, n->c->a, depth + 1, loops) :
-                                   (ResultFlow){.valid = true};
+                                   (ResultFlow){.valid = true, .assigned = flow.assigned};
             if (!no.valid) return (ResultFlow){0};
             if (yes.returned) merge_result(driver, driver_state, &flow, yes.result, n->b->token);
             if (no.returned) merge_result(driver, driver_state, &flow, no.result, n->c->token);
             flow.complete = yes.complete && no.complete;
+            flow.assigned = named_output_join(yes.assigned, no.assigned, yes.complete, no.complete);
         } else {
             driver->reject(n->token, "this body in principal inference");
             return (ResultFlow){0};
         }
     }
+    flow_set_outputs(driver, driver_state, flow.assigned);
     return flow;
 }
 
@@ -2007,9 +2062,17 @@ static bool symbolic_evaluate(void *state, const FlowBinding *locals, Node *n, u
     return true;
 }
 
-static unsigned symbolic_tuple_item(void *state, unsigned tuple, unsigned position, Token *site) {
+static bool symbolic_tuple_binding(void *state, unsigned tuple, Node *target, TypeTermId *fields) {
     SymbolicDriver *s = state;
-    return tuple_item(s->inference, s->scope.function->module, tuple, position, site);
+    TypeSolver *solver = s->inference->solver;
+    unsigned count = 0;
+    for (Node *part = target->a; part; part = part->next) {
+        if (count == MAX_ARGS) error(part->token, "too many tuple bindings");
+        fields[count++] = type_variable(solver, part->token);
+    }
+    TypeTermId shape = type_tuple_shape(solver, fields, count, target->token);
+    type_require_subtype(solver, tuple, shape, target->token);
+    return true;
 }
 
 static unsigned symbolic_iterate(void *state, const FlowBinding *bindings, Node *source, Node *extra, unsigned depth) {
@@ -2332,9 +2395,42 @@ static void symbolic_predicate_clause(void *state, const FlowBinding *locals, No
     }
 }
 
+static uint64_t symbolic_assigned_outputs(void *state) {
+    return ((SymbolicDriver *)state)->scope.assigned_outputs;
+}
+
+static void symbolic_set_outputs(void *state, uint64_t mask) {
+    ((SymbolicDriver *)state)->scope.assigned_outputs = mask;
+}
+
 static unsigned symbolic_bare_result(void *state, Token *site) {
     const SymbolicDriver *s = state;
-    return type_atom(s->inference->solver, VOID, site);
+    uint64_t missing = named_output_missing(s->scope.assigned_outputs, s->scope.all_outputs);
+    if (missing) {
+        unsigned j = (unsigned)__builtin_ctzll(missing);
+        Function *f = s->scope.function;
+        Record *tuple = record(f->result);
+        Token *name = f->result_names ? f->result_names[j] : tuple->fields[j].name;
+        error(site, "named result '%s' may be uninitialized", name->text);
+    }
+    return s->scope.all_outputs ? s->scope.output_result : type_atom(s->inference->solver, VOID, site);
+}
+
+static unsigned symbolic_return_result(void *state, const FlowBinding *locals, Node *n, unsigned depth) {
+    SymbolicDriver *driver = state;
+    Inference *s = driver->inference;
+    TypeTermId actual = symbolic_expression(state, locals, n->a, depth, false);
+    if (!driver->scope.all_outputs || type_single_atom(s->solver, actual) == NEVER) return actual;
+    Record *tuple = record(driver->scope.function->result);
+    TypeTermId fields[MAX_ARGS];
+    Token *names[MAX_ARGS];
+    for (int j = 0; j < tuple->count; ++j) {
+        fields[j] = concrete_shape(s, tuple->fields[j].type, driver->scope.function->module, n->token, depth + 1);
+        names[j] = tuple->fields[j].name;
+    }
+    TypeTermId target = type_output_tuple_shape(s->solver, fields, names, (unsigned)tuple->count, n->token);
+    type_require_subtype(s->solver, actual, target, n->token);
+    return driver->scope.output_result;
 }
 
 static ResultFlow symbolic_match_statement(void *, const FlowBinding *, Node *, unsigned, unsigned);
@@ -2359,9 +2455,10 @@ static unsigned symbolic_tail_result(void *state, const FlowBinding *locals, Nod
 static ResultFlow symbolic_loop_body(void *, const FlowBinding *, Node *, unsigned, unsigned);
 
 static const FlowDriver symbolic_driver = {
-    symbolic_expression, symbolic_evaluate, symbolic_tuple_item, symbolic_iterate, symbolic_loop_bound, symbolic_test, symbolic_store, symbolic_update, symbolic_write_place, symbolic_annotation, symbolic_freeze,
+    symbolic_expression, symbolic_evaluate, symbolic_tuple_binding, symbolic_iterate, symbolic_loop_bound, symbolic_test, symbolic_store, symbolic_update, symbolic_write_place, symbolic_annotation, symbolic_freeze,
     symbolic_join, symbolic_step, symbolic_reject, symbolic_match_statement, symbolic_predicate_clause, symbolic_bare_result, symbolic_bind_iteration, symbolic_atomic_declaration,
-    symbolic_tail_result, symbolic_precheck, symbolic_loop_body, symbolic_fixed_binding
+    symbolic_tail_result, symbolic_precheck, symbolic_loop_body, symbolic_fixed_binding,
+    symbolic_assigned_outputs, symbolic_set_outputs, symbolic_return_result
 };
 
 static ResultFlow symbolic_loop_body(void *state, const FlowBinding *bindings, Node *body,
@@ -2413,15 +2510,18 @@ static ResultFlow symbolic_match_statement(void *state, const FlowBinding *bindi
                                        outcome_subject(s, &scope, n, depth);
     if (n->name) {
         const FlowBinding *target = local_binding(bindings, n->name);
-        if (!target || !target->writable)
+        if (!target || !target->writable || target->output)
             unsupported(n->name, "this outcome assignment target in principal inference");
         type_require_store(s->solver, success, target->type, n->name);
     }
     bool has_success = false, arms_exit = true;
     const TypeTerm *shape = type_term(s->solver, success);
     bool never_returns = shape->kind == ATOM_SHAPE && shape->atom == NEVER;
-    ResultFlow result = {.valid = true};
+    uint64_t incoming = scope.assigned_outputs;
+    ResultFlow result = {.valid = true, .assigned = incoming};
+    bool continuing = false;
     for (Node *arm = n->b; arm; arm = arm->next) {
+        driver->scope.assigned_outputs = incoming;
         PatternScope pattern = {0};
         const FlowBinding *locals;
         if (pattern_match) {
@@ -2434,10 +2534,16 @@ static ResultFlow symbolic_match_statement(void *state, const FlowBinding *bindi
         ResultFlow arm_flow = collect_flow(&symbolic_driver, driver, scope.function, locals, arm->a, depth + 1, loops);
         if (!arm_flow.valid) return (ResultFlow){0};
         arms_exit &= arm_flow.complete;
+        if (!arm_flow.complete) {
+            result.assigned = continuing ? result.assigned & arm_flow.assigned : arm_flow.assigned;
+            continuing = true;
+        }
         if (arm_flow.returned)
             merge_result(&symbolic_driver, driver, &result, arm_flow.result, arm->token);
     }
+    if (!pattern_match && !has_success && !never_returns) result.assigned &= incoming;
     result.complete = (pattern_match || has_success || never_returns) && arms_exit;
+    driver->scope.assigned_outputs = result.assigned;
     return result;
 }
 
@@ -2675,10 +2781,12 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
                                unsigned depth, const TypeTermId *captures, const bool *capture_writable) {
     if (depth >= PRINCIPAL_DEPTH) error(f->name, "principal inference nesting limit reached");
     Node *body = function_body(s->program, f)->a;
+    Record *outputs = record(f->result);
+    if (!outputs || !outputs->tuple || !outputs->count || !outputs->fields[0].name) outputs = NULL;
     uint64_t dimensions;
     if (!supported_principal_scheme(f, &dimensions) ||
         (f->result && f->result != VOID && !principal_atom(f->result) && !callable_view_rule(f->result)) ||
-        (!captures && f->captures) || f->result_names || f->targets ||
+        (!captures && f->captures) || (f->result_names && !outputs) || f->targets ||
         (f->constraint && (f->constraint->settings || f->constraint->mocks)) ||
         f->heap || f->stack || f->recursion || f->count > MAX_ARGS)
         unsupported(f->name, "this declaration in principal inference");
@@ -2751,6 +2859,20 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
             receiver_fields = binding;
         }
     }
+    if (outputs) {
+        if (outputs->count > MAX_ARGS) error(f->name, "too many named result fields");
+        scope.all_outputs = named_output_mask((unsigned)outputs->count);
+        scope.output_result = concrete_shape(s, f->result, f->module, f->name, depth + 1);
+        for (int j = 0; j < outputs->count; ++j) {
+            Token *name = f->result_names ? f->result_names[j] : outputs->fields[j].name;
+            if (is(name, "result") || scope_parameter(f, name) >= 0)
+                error(name, "named result conflicts with a binding");
+            FlowBinding *binding = allocate(sizeof(*binding));
+            *binding = (FlowBinding){.name = name, .type = concrete_shape(s, outputs->fields[j].type, f->module, name, depth + 1),
+                                     .previous = receiver_fields, .writable = true, .output = (uint8_t)(j + 1)};
+            receiver_fields = binding;
+        }
+    }
     scope.locals = receiver_fields;
     PrincipalExit early_return = {.effects = scope.effects};
     scope.early_return = &early_return;
@@ -2759,6 +2881,10 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
         if (is(clause->token, "requires")) symbolic_predicate_clause(&driver, receiver_fields, clause, P_PRE, depth);
     ResultFlow flow = collect_flow(&symbolic_driver, &driver, f, receiver_fields, body, depth, 0);
     if (!flow.valid) unsupported(f->name, "this return flow in principal inference");
+    if (!flow.complete && outputs) {
+        merge_result(&symbolic_driver, &driver, &flow, symbolic_bare_result(&driver, f->name), f->name);
+        flow.complete = true;
+    }
     if (!flow.complete) {
         if (flow.returned || (f->result && f->result != VOID) || (f->scheme && f->scheme->result))
             unsupported(f->name, "a missing return path in principal inference");
@@ -2783,8 +2909,9 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
     }
     if (returns_success) {
         driver.scope.post_result = flow.result;
+        if (outputs) driver.scope.assigned_outputs = driver.scope.all_outputs;
         for (Node *clause = f->contracts; clause; clause = clause->next)
-            if (is(clause->token, "ensures")) symbolic_predicate_clause(&driver, NULL, clause, P_POST, depth);
+            if (is(clause->token, "ensures")) symbolic_predicate_clause(&driver, outputs ? receiver_fields : NULL, clause, P_POST, depth);
     }
     if (cycle) {
         type_require_subtype(s->solver, flow.result, type_term(s->solver, cycle)->result, f->name);
@@ -3211,7 +3338,8 @@ static void concrete_reject(Token *site, const char *what) {
 
 static const FlowDriver concrete_driver = {
     concrete_expression, concrete_evaluate, NULL, NULL, NULL, concrete_test, concrete_store, concrete_update, NULL, concrete_annotation, concrete_freeze,
-    concrete_join, concrete_step, concrete_reject, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+    concrete_join, concrete_step, concrete_reject, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+    NULL, NULL, NULL
 };
 
 static TypeAtomSet exact_statements(Program *p, ExactScope frame, Node *body, ExactBudget *budget) {

@@ -941,7 +941,8 @@ static void solve_tuple(TypeSolver *s, const TypeTerm *lower, const TypeTerm *up
     const TypeTermId *left = type_arguments_of(lower), *right = type_arguments_of(upper);
     for (unsigned j = 0; j < left_count; ++j) {
         Token *source_name = tuple_label(lower, a, j), *target_name = tuple_label(upper, b, j);
-        if (target_name && (!source_name || !is(source_name, target_name->text)))
+        if (target_name && ((!source_name && (b || !upper->member)) ||
+                            (source_name && !is(source_name, target_name->text))))
             error(site, "tuple field names differ in principal inference");
         if (!b && upper->call_application && source_name)
             unsupported(site, "a named tuple spread whose labels are not yet resolved in principal inference");
@@ -1747,6 +1748,12 @@ TypeTermId type_named_tuple_shape(TypeSolver *s, const TypeTermId *fields, Token
 
 TypeTermId type_tuple_shape(TypeSolver *s, const TypeTermId *fields, unsigned count, Token *site) {
     return type_named_tuple_shape(s, fields, NULL, count, site);
+}
+
+TypeTermId type_output_tuple_shape(TypeSolver *s, const TypeTermId *fields, Token *const *names, unsigned count, Token *site) {
+    TypeTermId id = type_named_tuple_shape(s, fields, names, count, site);
+    s->nodes[id].term.member = true;
+    return id;
 }
 
 TypeTermId type_positional_spread_shape(TypeSolver *s, const TypeTermId *fields, unsigned count, Token *site) {

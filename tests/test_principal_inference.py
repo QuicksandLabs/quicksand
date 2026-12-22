@@ -2061,6 +2061,103 @@ print(unpack(17,true),unpack(5,false),typed((value=8,chosen=true)),
         for name in ("unpack","typed","plain","spread","invoke_named","computed","forward_opts","relay"):
             self.assertEqual(self.command("run", "--check-principal", name).stdout, expected)
 
+    def test_named_result_bindings_definite_assignment_and_positional_return(self):
+        self.source("""
+(int lo, int hi) bounds(int n) {
+    lo = 0
+    if n > 0 { hi = n; return }
+    hi = lo
+}
+(int x, int y) origin(int n) {
+    if n < 0 { return 0, 0 }
+    if n == 0 { x = 1 } else { x = n }
+    y = x
+}
+(str left, str right) labels(bool flip) {
+    left,right="a","b"
+    if flip { left,right=right,left }
+}
+((int x, int y) point, int n) nested() {
+    point=(x=1,y=2)
+    point.x=4
+    n=point.y
+}
+type Range = (int lo, int hi)
+Range reverse(int n) { lo=n; hi=0 }
+print(bounds(5),bounds(-1),origin(-1),origin(0),origin(5),labels(false),labels(true),nested(),reverse(7))
+""")
+        expected=b"(lo=0, hi=5) (lo=0, hi=0) (x=0, y=0) (x=1, y=1) (x=5, y=5) (left=a, right=b) (left=b, right=a) (point=(x=4, y=2), n=2) (lo=7, hi=0)\n"
+        self.assertEqual(self.command("run").stdout,expected)
+        for name in ("bounds","origin","labels","nested","reverse"):
+            self.assertEqual(self.command("run","--check-principal",name).stdout,expected)
+            self.assertIn(b"->",self.command("lower","--principal",name).stdout)
+
+    def test_named_results_outcome_branches_and_missing_branches(self):
+        self.source("""
+int? maybe(bool flag) { return 4 if flag else none }
+(int lo, int hi) panic select(bool flag) {
+    match maybe(flag) {
+        ok(v) => { lo=v; hi=v+1 }
+        none => { lo=0; hi=0 }
+    }
+}
+(int lo, int hi) err fail_or_value(bool flag) {
+    if flag { return err("failed") }
+    lo=2
+    hi=3
+}
+print(select(true),select(false))
+match fail_or_value(true) { err(message) => print(message) }
+print(fail_or_value(false))
+""")
+        expected=b"(lo=4, hi=5) (lo=0, hi=0)\nfailed\n(lo=2, hi=3)\n"
+        for name in ("select","fail_or_value"):
+            self.assertEqual(self.command("run","--check-principal",name).stdout,expected)
+        bad="""
+int? maybe(bool flag) { return 4 if flag else none }
+(int lo, int hi) select(bool flag) {
+    match maybe(flag) { ok(v) => { lo=v; hi=v } none => { hi=0 } }
+}
+"""
+        self.assertIn(b"named result 'lo' may be uninitialized",self.report(bad,"select",1).stderr)
+        bad="(int lo, int hi) wrong() { return (hi=1,lo=2) }"
+        self.assertIn(b"tuple field names differ",self.report(bad,"wrong",1).stderr)
+
+    def test_tuple_binding_requires_exact_arity(self):
+        for body in ("let x,y=(1,2,3); return x", "let x,y,z=(1,2); return x"):
+            self.assertIn(b"tuple shapes have different arities",
+                          self.report(f"wrong() {{ {body} }}", "wrong", 1).stderr)
+        for body in ("lo,hi=(1,2,3)", "lo,hi=(1,)"):
+            self.assertIn(b"tuple shapes have different arities",
+                          self.report(f"(int lo,int hi) wrong() {{ {body} }}", "wrong", 1).stderr)
+        self.source("unpack(value) { let x,_=value; return x }\nprint(unpack((7,true)))")
+        self.assertEqual(self.command("run","--check-principal","unpack").stdout,b"7\n")
+        self.assertIn(b"tuple shapes have different arities",self.report(
+            "unpack(value) { let x,_=value; return x }\nwrong() { return unpack((1,2,3)) }", "wrong", 1).stderr)
+
+    def test_named_result_output_mask_capacity(self):
+        fields = ", ".join(f"int x{i}" for i in range(64))
+        assignments = "; ".join(f"x{i}={i}" for i in range(64))
+        self.assertIn(b"int x63", self.report(f"({fields}) many() {{ {assignments} }}", "many").stdout)
+        missing = self.report(f"({fields}) many() {{ {assignments.rsplit(';', 1)[0]} }}", "many", 1)
+        self.assertIn(b"named result 'x63' may be uninitialized", missing.stderr)
+
+    def test_named_result_symbolic_rejects_missing_or_early_read(self):
+        for body in (
+            "hi=n",
+            "if n > 0 { lo=1 }; hi=n",
+            "while n > 0 { lo=n; break }; hi=n",
+            "for x in 1..n { lo=x }; hi=n",
+            "if n < 0 { return }; lo=0; hi=n",
+            "hi=lo; lo=n",
+            "lo += 1; hi=n",
+            "lo,hi=n,lo",
+            "let addr = &lo; lo=n; hi=n",
+        ):
+            with self.subTest(body=body):
+                result=self.report(f"(int lo, int hi) bounds(int n) {{ {body} }}","bounds",1)
+                self.assertIn(b"named result 'lo' may be uninitialized",result.stderr)
+
     def test_named_tuple_symbolic_labels_reject_mismatch(self):
         for code, diagnostic in (
             ("bad(x) { return (value=x, chosen=true).missing }", b"tuple requires field 'missing'"),

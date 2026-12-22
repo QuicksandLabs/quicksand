@@ -18,7 +18,7 @@ RELOCATION = "tests/verification/relocation.c"
 
 INVENTORY = (
     ("Lexing and parsing", "C/Python and fuzz regression tests", "Formal syntax model and parser refinement"),
-    ("Type, effect and ownership checking", "Conformance and negative tests; Lean soundness model for variable-edge propagation, exact dimension equality, fixed-input guard contract and idempotent admission; bounded C production relation-row mark/read and nonaliasing, positional spread arity bounds and Lean ordered tuple-label compatibility", "Refine the complete C solver, shape decomposition, defaulting, effects, ownership and source soundness against the model"),
+    ("Type, effect and ownership checking", "Conformance and negative tests; Lean soundness model for variable-edge propagation, exact dimension equality, fixed-input guard contract and idempotent admission; bounded C production relation-row mark/read and nonaliasing, positional spread arity bounds, named output assignment masks, Lean ordered tuple-label compatibility and continuing-branch definite assignment", "Refine the complete C solver, shape decomposition, defaulting, effects, ownership and source soundness against the model"),
     ("Numeric semantics and range analysis", "Lean arithmetic models, replay, bounded C division harness",
      "Relate all IR transfers and emitted arithmetic to the source model"),
     ("Native instruction selection and code layout", "Bounded C encoding and relocation harnesses; EVA and WP relocation checks",
@@ -115,6 +115,7 @@ def commands(tool, large):
         yield [*checked, "tests/verification/type_relation.c"]
         yield [*checked, "--multi-property", "tests/verification/unicode_encoding.c"]
         yield [*checked, "tests/verification/principal_spread.c"]
+        yield [*checked, "tests/verification/principal_outputs.c"]
         yield [*checked, "--multi-property", "tests/verification/utf8_validation.c"]
         for encoding in (8, 16):
             yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
