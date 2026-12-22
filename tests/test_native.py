@@ -797,6 +797,98 @@ print(outer("abc"))
         self.assertNotIn(b"noinline outer, typed argument frame ABI", report)
         self.assertEqual(self.command("run").stdout, b"3\n")
 
+    def test_whole_text_argument_join_and_growing_aliases(self):
+        self.source("""
+noinline render(str prefix, str suffix, str middle) {
+    text = prefix + middle + suffix
+    saved = text
+    text += text + ":" + suffix
+    print(text, saved, text.startswith(prefix), sep="|")
+}
+render("ab", "cd", "-")
+render("", "", "")
+""")
+        report = self.command("lower").stdout
+        self.assertIn(b"noinline render, typed argument frame ABI", report)
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_join_whole", listing)
+        self.assertEqual(self.command("run").stdout, b"ab-cdab-cd:cd|ab-cd|true\n:||true\n")
+
+    def test_whole_text_growing_join_self_alias_and_budget(self):
+        source = """
+noinline grow(str a, str b) {
+    text = a + b
+    saved = text
+    text = text + text + ":" + b
+    print(text, saved, sep="|")
+}
+match grow("ab","cd") { err(e) => print(e) }
+"""
+        self.source(source)
+        self.assertIn(b"noinline grow, typed argument frame ABI", self.command("lower").stdout)
+        self.assertEqual(self.command("run").stdout, b"abcdabcd:cd|abcd\n")
+        self.source(source.replace("grow(str a, str b) {", "grow(str a, str b) heap(32) {"))
+        self.assertIn(b"noinline grow, typed argument frame ABI", self.command("lower").stdout)
+        self.assertEqual(self.command("run").stdout, b"OutOfMemory\n")
+
+    def test_whole_text_argument_join_limits(self):
+        self.source("""
+noinline render(str a, str b, str c) heap(0) {
+    text = a + b + c
+    print(text)
+}
+match render("a","b","c") { err(e) => print(e) }
+""")
+        self.assertIn(b"noinline render, typed argument frame ABI", self.command("lower").stdout)
+        self.assertEqual(self.command("run").stdout, b"OutOfMemory\n")
+
+    def test_whole_text_join_result_provenance(self):
+        self.source("""
+noinline size(tainted str text) { return text.len() }
+run() {
+    text = read_line(stdin)
+    joined = text + "!" + text
+    print(size(joined), joined)
+}
+run()
+""")
+        self.assertIn(b"noinline size, typed argument frame ABI", self.command("lower").stdout)
+        self.assertEqual(self.command("run", stdin=b"ab\n").stdout, b"5 ab!ab\n")
+        self.assertEqual(self.command("run", stdin=b"\n").stdout, b"1 !\n")
+
+    def test_whole_text_join_many_parts(self):
+        parts = ' + ":" + '.join(["text"] * 60)
+        self.source(f"""
+noinline join(str text) {{
+    result = {parts}
+    print(result.len(), result.startswith(text), result.endswith(text))
+}}
+join("ab")
+join("")
+""")
+        for level in (1, 2, 3, 4):
+            with self.subTest(level=level):
+                target = f"--target=v{level}"
+                self.assertIn(b"noinline join, typed argument frame ABI", self.command("lower", target).stdout)
+                listing = self.command("build", "--asm", "--no-cache", target).stdout
+                self.assertIn(b"<rt_join_whole", listing)
+        self.assertEqual(self.command("run").stdout, b"179 true true\n59 true true\n")
+
+    def test_whole_text_join_from_noncontiguous_views(self):
+        self.source("""
+noinline size(tainted str text) { return text.len() }
+run() {
+    text = read_line(stdin)
+    view = text[::2]
+    joined = view + "!" + view
+    print(joined, size(joined))
+}
+run()
+""")
+        self.assertIn(b"noinline size, typed argument frame ABI", self.command("lower").stdout)
+        self.assertEqual(self.command("run", stdin=b"abcdef\n").stdout, b"ace!ace 7\n")
+        self.assertEqual(self.command("run", stdin=b"\n").stdout, b"! 1\n")
+
     def test_owned_scalar_list_layout_and_copy_on_write(self):
         self.source("""
 scan(int n) {

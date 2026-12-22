@@ -700,7 +700,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (omitted_check(op)) return;
     if (op->op == DROP && e->frame_mode != FULL_FRAME) return;
     unsigned text_home = (op->op == TEXT || op->op == DROP || op->op == COPY || op->op == INPUT ||
-                          op->op == CONCAT || op->op == TEXT_EXTEND) ?
+                          op->op == CONCAT || op->op == TEXT_EXTEND || op->op == TEXT_JOIN) ?
                          e->function->storage[op->dst].text_home : TEXT_HOME_VALUE;
     if ((op->op == TEXT && text_home == TEXT_HOME_LITERAL) ||
         (op->op == DROP && (text_home == TEXT_HOME_LITERAL || text_home == TEXT_HOME_STATIC))) return;
@@ -833,6 +833,44 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         address(e, SI, op->dst);
         load_constant(e, DX, (unsigned)op->imm);
         invoke_helper(e, op, rt_input_whole);
+        check(e, op->target);
+        return;
+    }
+    if (op->op == TEXT_JOIN && text_home == TEXT_HOME_OWNED) {
+        unsigned count = (unsigned)(op->imm & TEXT_PARTS);
+        bool grow = op->imm & GROW_TEXT;
+        if (!count || (op->imm & WIDE_TEXT)) fatal("invalid whole text join");
+        for (unsigned j = 0; j < count; ++j)
+            if (!e->function->storage[op->a + (int)j].text_home) fatal("invalid whole text join source");
+        location(e, op->token);
+        if ((!grow && count == 2) || (grow && count == 1)) {
+            runtime_context(e, op);
+            address(e, SI, op->dst);
+            whole_text_pointer(e, DX, op->a);
+            if (!grow) whole_text_pointer(e, CX, op->a + 1);
+            invoke_helper(e, op, grow ? rt_extend_whole : rt_concat_whole);
+        } else {
+            bool direct = whole_join_direct(e->function, op);
+            unsigned reserve = direct ? 0 : (unsigned)typed_argument_bytes(count);
+            if (reserve > e->function->call_stack_bytes || e->temporary_stack) fatal("invalid whole text join packet");
+            adjust_frame(e, reserve, true);
+            e->temporary_stack = reserve;
+            if (!direct) {
+                for (unsigned j = 0; j < count; ++j) {
+                    whole_text_pointer(e, AX, op->a + (int)j);
+                    encode(e, 0x48, 0x89);
+                    address_bytes(e, SP, AX, (unsigned)typed_argument_offset(j));
+                }
+            }
+            runtime_context(e, op);
+            address(e, SI, op->dst);
+            if (direct) address(e, DX, op->a);
+            else encode(e, 0x48, 0x89, 0xe2);
+            load_constant(e, CX, (unsigned)op->imm);
+            invoke_helper(e, op, rt_join_whole);
+            adjust_frame(e, reserve, false);
+            e->temporary_stack = 0;
+        }
         check(e, op->target);
         return;
     }

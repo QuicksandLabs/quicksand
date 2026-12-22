@@ -1,5 +1,36 @@
 #include "runtime.h"
 
+int rt_join_whole(State *s, unsigned char **dst, unsigned char *const *parts, unsigned info) {
+    bool grow = info & GROW_TEXT;
+    unsigned count = info & TEXT_PARTS;
+    size_t start = grow ? whole_text_length(*dst) : 0, length = start;
+    for (unsigned j = 0; j < count; ++j)
+        if (!checked_text_length(length, whole_text_length(parts[j]), &length)) return failure(s, E_MEMORY);
+    unsigned char *header;
+    if (grow) {
+        if (length == start) return OK;
+        if (!reserve_whole_text(s, dst, length, MAX_LENGTH)) return failure(s, E_MEMORY);
+        header = *dst;
+    } else {
+        Allocation *fresh = acquire(s, TEXT_PREFIX + length + 1);
+        if (!fresh) return failure(s, E_MEMORY);
+        header = fresh->data;
+    }
+    unsigned char *out = header + TEXT_PREFIX + start;
+    for (unsigned j = 0; j < count; ++j) {
+        size_t n = whole_text_length(parts[j]);
+        move_bytes(out, whole_text_chars(parts[j]), n);
+        out += n;
+    }
+    __builtin_memcpy(header, &length, TEXT_PREFIX);
+    header[TEXT_PREFIX + length] = 0;
+    if (!grow) {
+        release_whole_text(*dst);
+        *dst = header;
+    }
+    return OK;
+}
+
 int rt_concat_whole(State *s, unsigned char **dst, unsigned char *a, unsigned char *b) {
     size_t first = whole_text_length(a), second = whole_text_length(b);
     size_t length;

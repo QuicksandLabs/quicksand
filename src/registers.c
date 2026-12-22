@@ -251,6 +251,29 @@ static bool text_predicate_shape(Instance *i, Instruction *op) {
            op->a > 0 && op->a < i->slots && op->b > 0 && op->b < i->slots;
 }
 
+static bool whole_binary_text(Instance *i, Instruction *op) {
+    return (op->op == CONCAT || (op->op == TEXT_EXTEND && op->dst == op->a)) &&
+           !op->imm && !op->c && op->dst > i->arguments && op->dst < i->slots &&
+           (op->a > i->arguments || candidate_text_slot(i, op->a)) && op->a < i->slots &&
+           (op->b > i->arguments || candidate_text_slot(i, op->b)) && op->b < i->slots;
+}
+
+static unsigned whole_join_parts(Instance *i, Instruction *op) {
+    if (op->op != TEXT_JOIN || (op->imm & ~(uint64_t)(TEXT_PARTS | GROW_TEXT)) || op->c ||
+        op->dst <= i->arguments || op->dst >= i->slots || op->a <= i->arguments || op->a >= i->slots ||
+        ((op->imm & GROW_TEXT) ? op->b != op->dst : op->b != 0)) return 0;
+    unsigned count = (unsigned)(op->imm & TEXT_PARTS);
+    if (!count || count > (unsigned)(i->slots - op->a) ||
+        (op->dst >= op->a && (unsigned)(op->dst - op->a) < count)) return 0;
+    return count;
+}
+
+static unsigned whole_join_stack(Instance *i, Instruction *op) {
+    unsigned count = whole_join_parts(i, op);
+    if (!count || (op->imm & GROW_TEXT ? count == 1 : count == 2)) return 0;
+    return (unsigned)typed_argument_bytes(count);
+}
+
 static bool candidate_whole_copy(Instance *i, Instruction *op) {
     return op->op == COPY && byte_string((Type)op->imm) &&
            (op->a > i->arguments || candidate_text_slot(i, op->a)) && op->a < i->slots &&
@@ -282,6 +305,12 @@ static bool read_whole_arguments(Instance *i, ArgumentGraph *graph) {
             op->op == ACQUIRE || op->op == GROUP_ENTER || op->op == SCHED_OPEN || op->op == UNWIND_DUTIES)
             whole_owner = false;
         if (text_predicate_shape(i, op)) text_origin_link(groups, op->a, op->b);
+        if (whole_binary_text(i, op)) {
+            text_origin_link(groups, op->dst, op->a);
+            text_origin_link(groups, op->dst, op->b);
+        }
+        unsigned parts = whole_join_parts(i, op);
+        for (unsigned j = 0; j < parts; ++j) text_origin_link(groups, op->dst, op->a + (int)j);
         if (candidate_whole_copy(i, op)) {
             text_origin_link(groups, op->a, op->dst);
             text_origin_link(aliases, op->a, op->dst);
@@ -300,9 +329,14 @@ static bool read_whole_arguments(Instance *i, ArgumentGraph *graph) {
         if (text_argument_range(groups, i->slots, op->dst, argument_outputs(op))) {
             if (op->dst <= i->arguments || argument_outputs(op) != 1) return false;
             int root = text_origin_root(aliases, op->dst);
-            if (!whole_owner || !candidate_whole_copy(i, op)) {
+            unsigned parts = whole_join_parts(i, op);
+            bool binary = whole_binary_text(i, op);
+            if (whole_owner && ((parts && (op->imm & GROW_TEXT)) || (binary && op->op == TEXT_EXTEND))) {
+                if (kinds[root] != 2) return false;
+            } else if (!whole_owner || !candidate_whole_copy(i, op)) {
                 unsigned char kind = op->op == TEXT && !op->target && !op->reasons ? 1 :
-                                     whole_owner && op->op == INPUT && !op->a && !op->b && !op->c ? 2 : 0;
+                                     whole_owner && ((op->op == INPUT && !op->a && !op->b && !op->c) ||
+                                                     parts || (binary && op->op == CONCAT)) ? 2 : 0;
                 if (!kind || (kinds[root] && kinds[root] != kind)) return false;
                 kinds[root] = kind;
             }
@@ -316,6 +350,8 @@ static bool read_whole_arguments(Instance *i, ArgumentGraph *graph) {
         if (text_argument_range(groups, i->slots, op->c, third)) return false;
         if (!a && !b) continue;
         if (whole_owner && text_predicate_shape(i, op) && argument_inputs(op) == 1 && other == 1 && a && b) continue;
+        if (whole_owner && whole_join_parts(i, op) && a) continue;
+        if (whole_owner && whole_binary_text(i, op) && a && b) continue;
         if (whole_owner && candidate_whole_copy(i, op) && a && !b) continue;
         if (whole_owner && direct_argument_edge(op) && a && !b && op->callee->typed_text_arguments) {
             int count = argument_inputs(op);
@@ -376,7 +412,8 @@ static TextOrigin *text_origins(Instance *i) {
             dst->defined = true;
             text_origin_link(origins, op->a, op->dst);
         } else if (op->op == TEXT || (op->op == INPUT && !op->a && !op->b && !op->c) ||
-                   (op->op == CONCAT && !op->imm && !op->c)) {
+                   (op->op == CONCAT && !op->imm && !op->c) ||
+                   (whole_join_parts(i, op) && !(op->imm & GROW_TEXT))) {
             dst->defined = dst->whole = true;
         } else {
             int count = argument_outputs(op);
@@ -764,8 +801,7 @@ static bool whole_copy(Instance *fn, Instruction *op) {
 }
 
 static bool whole_text_operation(Instance *fn, Instruction *op) {
-    return (op->op == CONCAT || (op->op == TEXT_EXTEND && op->dst == op->a)) &&
-           !op->imm && !op->c && op->dst > fn->arguments && op->a > fn->arguments && op->b > fn->arguments;
+    return whole_binary_text(fn, op);
 }
 
 static bool whole_text_predicate(Instance *fn, Instruction *op) {
@@ -1228,6 +1264,19 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 ranges[op->a].text_use = ranges[op->b].text_use = true;
                 touch(&ranges[op->dst], pc, block + 1, weight, true);
                 combined_text = true;
+            } else if (whole_owner && whole_join_parts(fn, op)) {
+                Range *r = &ranges[op->dst];
+                Storage *slot = &fn->storage[op->dst];
+                r->text_use = true;
+                for (unsigned j = 0; j < whole_join_parts(fn, op); ++j) ranges[op->a + (int)j].text_use = true;
+                if (!(op->imm & GROW_TEXT)) {
+                    r->text_owned = true;
+                    if (r->text_literal || r->scalar || r->pinned) r->pinned = true;
+                    else slot->text_home = TEXT_HOME_OWNED;
+                }
+                unsigned outgoing = whole_join_stack(fn, op);
+                if (fn->call_stack_bytes < outgoing) fn->call_stack_bytes = outgoing;
+                combined_text = true;
             } else if (whole_owner && whole_text_operation(fn, op)) {
                 Range *r = &ranges[op->dst];
                 Storage *slot = &fn->storage[op->dst];
@@ -1340,6 +1389,12 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         for (Instruction *op = fn->first; op; op = op->next) {
             if (whole_text_predicate(fn, op)) {
                 link_layout(ranges, op->a, op->b);
+                continue;
+            }
+            unsigned parts = whole_join_parts(fn, op);
+            if (parts) {
+                for (unsigned j = 0; j < parts; ++j) link_layout(ranges, op->dst, op->a + (int)j);
+                if (fn->storage[op->dst].text_home != TEXT_HOME_OWNED) ranges[op->dst].pinned = true;
                 continue;
             }
             if (!whole_text_operation(fn, op)) continue;
@@ -1897,6 +1952,13 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
         case PARSE_INT:
             if (op->b || !whole_storage(fn, op->a)) return false;
             break;
+        case TEXT_JOIN: {
+            unsigned parts = whole_join_parts(fn, op);
+            if (!parts || fn->storage[op->dst].text_home != TEXT_HOME_OWNED) return false;
+            for (unsigned j = 0; j < parts; ++j)
+                if (!whole_storage(fn, op->a + (int)j)) return false;
+            break;
+        }
         case CONCAT: case TEXT_EXTEND:
             if (fn->storage[op->dst].text_home != TEXT_HOME_OWNED ||
                 !whole_storage(fn, op->a) || !whole_storage(fn, op->b)) return false;
@@ -1935,14 +1997,29 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
     return true;
 }
 
+static bool word_packet_slot(Storage slot, size_t offset) {
+    return !slot.reg && !slot.memory_operand && (slot.offset || slot.zero_offset) && slot.offset == offset;
+}
+
+bool whole_join_direct(Instance *i, Instruction *op) {
+    unsigned count = whole_join_parts(i, op);
+    if (!count) return false;
+    Storage *first = i->storage + op->a;
+    for (unsigned j = 0; j < count; ++j) {
+        Storage slot = first[j];
+        if (!slot.text_home || slot.text_home == TEXT_HOME_LITERAL ||
+            !word_packet_slot(slot, first->offset + typed_argument_offset(j))) return false;
+    }
+    return true;
+}
+
 bool typed_argument_direct(Instance *i, Instruction *op) {
     if (!op->callee->typed_arguments || !op->a) return false;
     Storage *first = i->storage + op->a;
     for (int j = 0; j < op->callee->arguments; ++j) {
         Storage slot = first[j];
-        if (slot.reg || slot.memory_operand || (!slot.offset && !slot.zero_offset) ||
-            (typed_text_argument(op->callee, j) && !slot.text_home) ||
-            slot.offset != first->offset + typed_argument_offset((size_t)j)) return false;
+        if (!word_packet_slot(slot, first->offset + typed_argument_offset((size_t)j)) ||
+            (typed_text_argument(op->callee, j) && !slot.text_home)) return false;
     }
     return true;
 }
@@ -1951,10 +2028,11 @@ static void outgoing_frames(Instance *fn) {
     if (!fn->call_stack_bytes) return;
     unsigned maximum = 0;
     for (Instruction *op = fn->first; op; op = op->next) {
-        if (op->op != INVOKE) continue;
         unsigned bytes = 0;
-        if (op->callee->compact_call) bytes = scalar_call_stack(op->callee);
-        else if (op->callee->typed_arguments && !typed_argument_direct(fn, op))
+        if (op->op == TEXT_JOIN && fn->storage[op->dst].text_home == TEXT_HOME_OWNED && !whole_join_direct(fn, op))
+            bytes = whole_join_stack(fn, op);
+        else if (op->op == INVOKE && op->callee->compact_call) bytes = scalar_call_stack(op->callee);
+        else if (op->op == INVOKE && op->callee->typed_arguments && !typed_argument_direct(fn, op))
             bytes = (unsigned)typed_argument_bytes((size_t)op->callee->arguments);
         if (maximum < bytes) maximum = bytes;
     }

@@ -388,4 +388,29 @@ theorem wholeTextArgumentHeader (header headerBytes : Nat) :
   omega
 
 
+def checkedJoinLength (limit : Nat) : Nat → List Nat → Option Nat
+  | length, [] => some length
+  | length, part :: rest =>
+    if length ≤ limit ∧ part ≤ limit - length then checkedJoinLength limit (length + part) rest
+    else none
+
+theorem checkedJoinLength_correct (limit length : Nat) (parts : List Nat)
+    (startBound : length ≤ limit) :
+    checkedJoinLength limit length parts =
+      if length + parts.sum ≤ limit then some (length + parts.sum) else none := by
+  induction parts generalizing length with
+  | nil => simp [checkedJoinLength, startBound]
+  | cons part rest ih =>
+    by_cases step : length ≤ limit ∧ part ≤ limit - length
+    · have nextBound : length + part ≤ limit := by omega
+      simp only [checkedJoinLength, if_pos step, List.sum_cons]
+      rw [ih (length + part) nextBound]
+      rw [Nat.add_assoc]
+    · have exceeds : ¬ length + (part + rest.sum) ≤ limit := by omega
+      simp [checkedJoinLength, step, exceeds]
+
+theorem wholeTextJoinCopyWithin (start part rest total index : Nat)
+    (length : start + part + rest = total) (inside : index < part) :
+    start + index < total := by omega
+
 end Quicksand

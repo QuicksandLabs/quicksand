@@ -426,6 +426,22 @@ consume() {{
 }}
 consume()
 """, f"{(size * 42) & 0x7fffffff} 2\n".encode(), b"42\n"),
+        "whole-text-join-frames": Case(f"""
+noinline measure(tainted str first, str middle, str last) {{
+    text = first + middle + last
+    saved = text
+    text += ":" + first
+    if text.startswith(saved) && text.endswith(first) {{ return 1 }}
+    return 0
+}}
+consume() {{
+    text = read_line(stdin)
+    wrap int total = 0
+    for i in 1..{loops} {{ total += (wrap int)measure(text, "-", "suffix") }}
+    print(total)
+}}
+consume()
+""", f"{loops}\n".encode(), b"prefix\n"),
         "whole-text-forwarding-frames": Case(f"""
 noinline parse_number(tainted str text) {{ return int.parse(text) }}
 noinline relay(tainted str text) {{ return parse_number(text) }}

@@ -622,6 +622,7 @@ uint64_t rt_contains_whole_target(State *s, unsigned char *needle, unsigned char
 ScalarNumber rt_find_whole_auto(State *s, unsigned char *text, unsigned char *needle);
 uint64_t rt_count_whole_auto(State *s, unsigned char *text, unsigned char *needle);
 uint64_t rt_contains_whole_auto(State *s, unsigned char *needle, unsigned char *text, unsigned invert);
+int rt_join_whole(State *s, unsigned char **dst, unsigned char *const *parts, unsigned info);
 int rt_concat_whole(State *s, unsigned char **dst, unsigned char *a, unsigned char *b);
 int rt_extend_whole(State *s, unsigned char **dst, unsigned char *suffix);
 int rt_text_extend(State *s, Value *dst, Value *source, Value *suffix);
