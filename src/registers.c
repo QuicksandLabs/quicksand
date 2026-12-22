@@ -1669,7 +1669,7 @@ FrameMode native_frame(Instance *i) {
         if (!typed_text_leaf(i)) fatal("invalid borrowed whole text leaf");
         return TYPED_BORROWED_SPILLS;
     }
-    if (!borrow || i->typed_arguments) return LEAF_SPILLS;
+    if (!borrow || i->typed_arguments || i->arrays) return LEAF_SPILLS;
     if (i->pin_slots) return BORROWED_SPILLS;
     for (int j = i->arguments + 1; j < i->slots; ++j)
         if ((i->storage[j].offset || i->storage[j].zero_offset) && !i->storage[j].reg) return BORROWED_SPILLS;

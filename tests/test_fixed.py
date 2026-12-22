@@ -370,6 +370,18 @@ print(sample(4))
         self.assertNotIn(b"statically bounded stack guard",self.command("stack").stdout)
         self.assertIn(b"<rt_stack_probe>",self.command("build","--asm","--no-cache").stdout)
 
+    def test_direct_fixed_leaf_with_no_arguments_still_reserves_its_payload(self):
+        self.source("""
+local() {
+    int values[258] = 0
+    return sizeof values,values[257]
+}
+print(local())
+""")
+        self.assertEqual(self.command("run").stdout,b"(1032, 0)\n")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"(1032, 0)\n")
+        self.assertIn(b"descriptor-free frame",self.command("lower").stdout)
+
     def test_native_initialization_of_scalars_and_zeroes(self):
         cases = [
             ("bool", "true, false, true"),
