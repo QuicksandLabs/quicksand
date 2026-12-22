@@ -505,6 +505,17 @@ static Type method_representation(TypeSolver *s, const TypeOperation *op, bool c
         Type item = element(receiver);
         if (integer(item) || floating(item) || (!is(op->method, "sum") && string(item))) return item;
     }
+    if (!op->requirement && type_plain_list(receiver) && list_depth(receiver) == 1 &&
+        !op->count && is(op->method, "sorted")) {
+        Type item = element(receiver);
+        if (integer(item) || floating(item) || string(item)) {
+            if (constrain && op->has_evaluation) {
+                type_reason_add(s, op->evaluation, 1u << E_MEMORY);
+                type_effect_add(s, op->evaluation, 1u << EFFECT_ALLOC, false);
+            }
+            return receiver;
+        }
+    }
     unsigned offset;
     Function *f = method_signature(op, receiver, &offset);
     if (!f) return UNKNOWN;

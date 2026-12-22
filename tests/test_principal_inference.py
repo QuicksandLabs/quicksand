@@ -1946,6 +1946,47 @@ print(lookup(Fixed(4)), count_input("xx"))
         bad = self.report('int bad(tainted str text) { return text.count("x") }', "bad", 1)
         self.assertIn(b"incompatible types", bad.stderr)
 
+    def test_sorted_preserves_narrow_layout_and_leaves_source_unchanged(self):
+        source = """
+copy_sorted(list(int8) values) { return values.sorted() }
+int8 panic smallest(list(int8) values) { return values[0] }
+deny(list(int8) values) heap(0) { return copy_sorted(values) }
+let list(int8) original = [4, -1, 4, 2]
+let result = copy_sorted(original)
+print(smallest(result), result, original)
+match deny(original) {
+    ok(unexpected) => print(unexpected)
+    err(OutOfMemory _) => print("no memory", original)
+}
+"""
+        report = self.report(source, "copy_sorted").stdout
+        self.assertIn(b"list(int8) <: ", report)
+        self.assertIn(b"effects alloc", report)
+        self.assertIn(b"reasons err(OutOfMemory)", report)
+        self.assertEqual(self.command("run", "--check-principal", "copy_sorted").stdout,
+                         b"-1 [-1, 2, 4, 4] [4, -1, 4, 2]\nno memory [4, -1, 4, 2]\n")
+
+    def test_sorted_does_not_drop_allocation_or_claim_options(self):
+        bad = self.report("list(int) bad(list(int) values) { return values.sorted() }", "bad", 1)
+        self.assertIn(b"an outcome exceeds the principal outcome bound", bad.stderr)
+        source = "bad(list(int) values) { return values.sorted(reverse = true) }"
+        self.assertIn(b"unsupported feature", self.report(source, "bad", 1).stderr)
+        source = "bad(list(list(int)) rows) { return rows.sorted() }\nprint(bad([[2], [1]]))"
+        self.source(source)
+        rejected = self.command("check", "--check-principal", "bad", status=1)
+        self.assertIn(b"this unresolved method in principal inference", rejected.stderr)
+
+    def test_user_sorted_method_does_not_acquire_builtin_effects(self):
+        source = """
+class Order { int value; int sorted() { return this.value } }
+read_order(Order item) { return item.sorted() }
+print(read_order(Order(7)))
+"""
+        report = self.report(source, "read_order").stdout
+        self.assertNotIn(b"alloc", report)
+        self.assertNotIn(b"outcomes err", report)
+        self.assertEqual(self.command("run", "--check-principal", "read_order").stdout, b"7\n")
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("parts(xs) { return xs[1, 2] }", "parts", 1)
         self.assertIn(b"multi-index access", failure.stderr)
