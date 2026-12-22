@@ -118,7 +118,7 @@ def collect_shards(logs, lane, plan):
             name = f"{lane}-python-{n}"
             aggregate.write((logs / (name + ".log")).read_text(encoding="utf-8"))
             actual, attempts, skips = json.loads((logs / (name + ".json")).read_text(encoding="utf-8"))
-            if actual != shard["ids"] or not 0 <= attempts <= len(actual) or skips < 0:
+            if actual != shard["ids"] or attempts != len(actual) or skips < 0:
                 raise ValueError(f"{name} did not report its exact test manifest")
             ran += attempts
             skipped += skips
@@ -301,16 +301,19 @@ def main():
             ("gcc-test", gcc, [*make, "-j1", gcc_cc, "test", f"TEST_JOBS={split['gcc-test']}"]),
         ]
         if args.verify or args.verify_large:
-            options = "--progress --jobs " + str(1 if args.balanced else split["proof"])
+            options = ""
             if args.verify_cache:
                 options += " --cache-dir " + shlex.quote(str(work / "verification-cache"))
             if args.verify_claims:
                 options += " --claim-cache-dir " + shlex.quote(str(work / "verification-claims"))
             if args.audit_verify_claims:
                 options += " --audit-claim-cache"
-            checks.append(("proof", gcc, [*make, "-j1", gcc_cc, "verify", "VERIFY_ARGS=" + options]))
+            proof_jobs = 1 if args.balanced else split["proof"]
+            checks.append(("proof", gcc, [*make, "-j1", gcc_cc, "verify",
+                                         f"VERIFY_ARGS=--progress --jobs {proof_jobs}" + options]))
             if args.verify_large:
-                checks.append(("proof-large", gcc, [*make, "-j1", gcc_cc, "verify", "VERIFY_ARGS=" + options + " --large"]))
+                checks.append(("proof-large", gcc, [*make, "-j1", gcc_cc, "verify",
+                                                    f"VERIFY_ARGS=--progress --jobs {args.jobs}" + options + " --large"]))
         large = checks.pop() if args.verify_large else None
         if args.balanced:
             proof = next((stage for stage in checks if stage[0] == "proof"), None)

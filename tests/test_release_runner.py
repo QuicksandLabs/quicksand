@@ -59,6 +59,9 @@ class ReleaseRunnerTests(unittest.TestCase):
                 (logs/f"gcc-test-python-{i}.log").write_text("Python tests pass\n")
                 (logs/f"gcc-test-python-{i}.json").write_text(json.dumps([shard["ids"],len(shard["ids"]),i]))
             self.assertEqual(collect_shards(logs,"gcc-test",plan),(3,1))
+            (logs/"gcc-test-python-1.json").write_text(json.dumps([plan[1]["ids"],0,0]))
+            with self.assertRaisesRegex(ValueError,"did not report"):
+                collect_shards(logs,"gcc-test",plan)
             (logs/"gcc-test-python-1.json").write_text(json.dumps([["wrong"],1,0]))
             with self.assertRaisesRegex(ValueError,"did not report"):
                 collect_shards(logs,"gcc-test",plan)

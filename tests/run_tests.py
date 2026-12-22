@@ -68,8 +68,8 @@ def parallel(suite, jobs):
                 continue
             ids, attempted, skips = json.loads(reports[i].read_text(encoding="utf-8"))
             expected = [test for j in bins[i] for test in manifest(modules[j])]
-            if ids != expected:
-                print(f"Worker {i + 1} did not discover its assigned tests", file=sys.stderr)
+            if ids != expected or attempted != len(expected) or skips < 0:
+                print(f"Worker {i + 1} did not attempt its exact assigned tests", file=sys.stderr)
                 failed = True
             ran += attempted
             skipped += skips
