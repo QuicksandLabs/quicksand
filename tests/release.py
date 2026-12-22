@@ -14,7 +14,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 MARKER = ".quicksand-release-snapshot"
 CLANG_TESTS = ("test_compiler", "test_lambdas", "test_native_integer",
-               "test_stored_generators", "test_static_text", "test_verification", "test_release_runner")
+               "test_stored_generators", "test_static_text", "test_verification", "test_release_runner", "test_runtime_sections")
 
 
 def worker_counts(lanes, capacity):
