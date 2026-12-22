@@ -415,6 +415,20 @@ scan() heap(0, static) {{
 }}
 scan()
 """, f"{collection} -1\n".encode()),
+        "owned-text-slice-result-frames": Case(f"""
+noinline cut(str a, str b, int hi) {{
+    text = a+b
+    return text[1:hi]
+}}
+noinline relay(str a, str b, int hi) {{ return cut(a,b,hi) }}
+noinline measure(str text) {{ return text.len() }}
+run(int n) {{
+    wrap int total = 0
+    for i in 1..{loops} {{ total += (wrap int)measure(relay("abc","def",n)) }}
+    print(total & 2147483647)
+}}
+run(5)
+""", f"{(4 * loops) & 0x7fffffff}\n".encode()),
         "owned-text-slice-frames": Case(f"""
 consume() {{
     text = read_line(stdin)

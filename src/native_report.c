@@ -219,7 +219,8 @@ static const char *instruction(Program *p, Instruction *op) {
                           op->callee->function->name->text, op->callee->typed_text_borrowed ? ", borrowed text leaf" : "",
                           op->callee->typed_list_arguments ? ", packed list arguments" : "",
                           op->callee->typed_text_result == TEXT_HOME_STATIC ? ", whole-text result (static)" :
-                          op->callee->typed_text_result == TEXT_HOME_OWNED ? ", whole-text result" : "",
+                          op->callee->typed_text_result == TEXT_HOME_OWNED ? ", whole-text result" :
+                          op->callee->typed_text_result == TEXT_HOME_SLICE ? ", 16-byte owned-text slice result" : "",
                           op->callee->typed_list_result ? ", packed list result" : "",
                           strided ? ", static borrowed byte stride" : "",
                           dynamic ? ", 16-byte borrowed span, packed dynamic length/stride" : "",

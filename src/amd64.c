@@ -1658,10 +1658,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             encode(e, 0x48, 0x85, 0xf6);
             Label *discard = allocate(sizeof(Label));
             branch(e, 0x84, discard);
-            if (kind == TEXT_HOME_OWNED) {
+            if (kind == TEXT_HOME_OWNED || kind == TEXT_HOME_SLICE) {
                 encode(e, 0x48, 0x89, 0xf7);
                 address(e, SI, op->a);
-                helper(e, rt_move_whole_text);
+                helper(e, kind == TEXT_HOME_SLICE ? rt_move_slice : rt_move_whole_text);
             } else {
                 whole_text_pointer(e, AX, op->a);
                 encode(e, 0x48, 0x89, 0x06);

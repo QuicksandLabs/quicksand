@@ -23,7 +23,7 @@ INVENTORY = (
      "Prove pointer ownership and actual byte copies end to end"),
     ("Typed variable-width argument packets", "Bounded C packet-offset, alignment, stride join and packed stride-word checks; native mixed list, text and scalar calls; Lean and bounded C contiguous borrowed-span byte access and borrowed subview projection; owned result transfer and absence tests",
      "Prove caller/callee native packet ownership and byte correspondence"),
-    ("Whole-text result layout", "Lean disjoint ABI and local layout graph indices; bounded origin/result dependency closure and static/owned classification; native ownership-transfer and absence tests",
+    ("Whole-text result layout", "Lean disjoint ABI and local layout graph indices; bounded origin/result dependency closure and static/owned/owned-slice classification; native ownership-transfer, caller slice ABI and absence tests",
      "Prove selected result source lifetime and caller storage transfer end to end"),
     ("Whole-text argument provenance", "Bounded C checks of production origin, layout-group and call-dependency closure against independent graph reachability; native tests of whole and view callers",
      "Prove IR producer classification, call-edge completeness and borrowed lifetime end to end"),

@@ -1270,6 +1270,58 @@ run()
         self.assertEqual((self.work / "main").read_bytes(), fresh)
         self.assertEqual(self.command("run").stdout, b"ab:cd!|ab:cd|6|23\n")
 
+    def test_owned_text_slice_result_forwarding_and_borrow(self):
+        self.source("""
+noinline cut(str a, str b, int hi) {
+    text = a+b
+    return text[1:hi]
+}
+noinline relay(str a, str b, int hi) { return cut(a,b,hi) }
+noinline inspect(str value) { print(value,value.len(),value.count("b")) }
+run(int n) {
+    saved = relay("abc","def",n)
+    inspect(saved)
+    print(saved)
+    inspect(cut("bbb","abc",4))
+}
+run(5)
+""")
+        report = self.command("lower").stdout
+        self.assertIn(b"noinline relay, typed argument frame ABI, 16-byte owned-text slice result", report)
+        self.assertIn(b"noinline cut, typed argument frame ABI, 16-byte owned-text slice result", report)
+        self.assertIn(b"noinline inspect, typed argument frame ABI, 16-byte borrowed text span", report)
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_move_slice>", listing)
+        self.assertNotIn(b"<rt_view_words>", listing)
+        self.assertEqual(self.command("run").stdout, b"bcde 4 1\nbcde\nbba 3 2\n")
+
+    def test_owned_text_slice_result_absence_and_unsupported_consumer(self):
+        self.source("""
+noinline line() {
+    text = read_line(stdin)
+    return text[1:4]
+}
+run() {
+    text = line()
+    match text = line() { ok(_) => print(text) none => print(text) }
+}
+run()
+""")
+        self.assertIn(b"noinline line, typed argument frame ABI, 16-byte owned-text slice result", self.command("lower").stdout)
+        self.assertEqual(self.command("run", stdin=b"abcde\n").stdout, b"bcd\n")
+        self.assertEqual(self.command("run", stdin=b"abcde\nfghij\n").stdout, b"ghi\n")
+        self.assertEqual(self.command("run", stdin=b"abcde\n\n").stdout, b"\n")
+        self.source("""
+noinline cut(str a,str b) {
+    text = a+b
+    return text[1:4]
+}
+print(cut("abc","def").upper())
+print(cut("xyz","abc"))
+""")
+        self.assertNotIn(b"owned-text slice result", self.command("lower").stdout)
+        self.assertEqual(self.command("run").stdout, b"BCD\nyza\n")
+
     def test_whole_text_owned_result_absence_keeps_previous_owner(self):
         self.source("""
 noinline line() { return read_line(stdin) }
