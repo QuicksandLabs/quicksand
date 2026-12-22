@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from release import MARKER, compiler_command, make_command, run_stage, snapshot, worker_counts
+from release import MARKER, collect_fuzz_windows, collect_shards, compiler_command, make_command, mutation_windows, run_stage, snapshot, worker_counts
 
 
 class ReleaseRunnerTests(unittest.TestCase):
@@ -23,6 +23,45 @@ class ReleaseRunnerTests(unittest.TestCase):
         with_proof = [*stages, "proof"]
         self.assertEqual(sum(worker_counts(with_proof, 12).values()), 12)
         self.assertGreaterEqual(worker_counts(with_proof, 12)["proof"], 2)
+
+    def test_mutation_windows_cover_each_index_once(self):
+        for jobs in (1, 3, 9):
+            for count in (0, 256, 5017, 50000):
+                with self.subTest(jobs=jobs, count=count):
+                    windows=mutation_windows(count,jobs)
+                    self.assertEqual([i for start,length in windows for i in range(start,start+length)],
+                                     list(range(count)))
+
+    def test_fuzz_windows_require_ordered_complete_vector(self):
+        with tempfile.TemporaryDirectory() as path:
+            logs=Path(path)
+            windows=[(0,3),(3,2)]
+            for name, payload in (("fuzz-0",b"\0\1\0"),("fuzz-3",b"\1\1"),("fuzz-depth",b"\0")):
+                (logs/(name+"-status.bin")).write_bytes(payload)
+                (logs/(name+".log")).write_text("checked\n")
+            self.assertEqual(collect_fuzz_windows(logs,windows,1),6)
+            self.assertEqual((logs/"fuzz-status.bin").read_bytes(),b"\0\1\0\1\1\0")
+            (logs/"fuzz-3-status.bin").write_bytes(b"\1")
+            with self.assertRaisesRegex(ValueError,"invalid fuzz window"):
+                collect_fuzz_windows(logs,windows,1)
+            (logs/"fuzz-3-status.bin").write_bytes(b"\1\xff")
+            with self.assertRaisesRegex(ValueError,"invalid fuzz window"):
+                collect_fuzz_windows(logs,windows,1)
+
+    def test_python_shards_verify_assigned_manifest_and_counts(self):
+        import json
+        with tempfile.TemporaryDirectory() as path:
+            logs=Path(path)
+            plan=[{"selection":"0","ids":["m.C.test_a","m.C.test_b"]},
+                  {"selection":"1","ids":["n.C.test_c"]}]
+            (logs/"gcc-test-c.log").write_text("C tests pass\n")
+            for i, shard in enumerate(plan):
+                (logs/f"gcc-test-python-{i}.log").write_text("Python tests pass\n")
+                (logs/f"gcc-test-python-{i}.json").write_text(json.dumps([shard["ids"],len(shard["ids"]),i]))
+            self.assertEqual(collect_shards(logs,"gcc-test",plan),(3,1))
+            (logs/"gcc-test-python-1.json").write_text(json.dumps([["wrong"],1,0]))
+            with self.assertRaisesRegex(ValueError,"did not report"):
+                collect_shards(logs,"gcc-test",plan)
 
     def test_make_jobserver_is_portable(self):
         from unittest.mock import patch

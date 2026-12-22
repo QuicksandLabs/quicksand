@@ -12,6 +12,8 @@ class FuzzWindows(unittest.TestCase):
         resumed = list(cases(13, 7))
         self.assertEqual(first[:7] + resumed[:13], whole[:20])
         self.assertEqual(resumed[:13], [(i, mutate(i)) for i in range(7, 20)])
+        self.assertEqual(list(cases(7, include_depth=False)) + list(cases(13,7,False)), whole[:20])
+        self.assertEqual(list(cases(0, include_depth=False)), [])
 
     def test_windows_keep_the_same_depth_fixtures(self):
         baseline = list(cases(0))

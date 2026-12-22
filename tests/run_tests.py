@@ -82,15 +82,25 @@ def parallel(suite, jobs):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--jobs", type=int, default=1)
+    parser.add_argument("--plan", type=int, help="print an exact module shard manifest without running tests")
     parser.add_argument("--worker", help=argparse.SUPPRESS)
     parser.add_argument("--report", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.jobs < 1 or (args.worker is not None and args.report is None):
+    if args.jobs < 1 or (args.plan is not None and args.plan < 1) or (args.worker is not None and args.report is None):
+        parser.error("positive job count and worker report path required")
+    if args.plan is not None and args.worker is not None:
         parser.error("positive job count and worker report path required")
     suite = unittest.TestLoader().discover(str(TESTS))
     if not suite.countTestCases():
         print("No tests discovered", file=sys.stderr)
         return 1
+    if args.plan is not None:
+        modules=list(suite)
+        plan=[{"selection": ",".join(str(j) for j in indices),
+               "ids": [test for j in indices for test in manifest(modules[j])]}
+              for indices in assign(modules, args.plan)]
+        print(json.dumps({"modules": len(modules), "ids": manifest(suite), "shards": plan}))
+        return 0
     if args.worker is not None:
         return worker(suite, args.worker, args.report)
     if args.jobs == 1:

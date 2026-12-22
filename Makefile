@@ -35,7 +35,7 @@ IMAGES = build/base.o build/avx2.o build/team.o build/team_avx2.o \
          build/numa.o build/numa_avx2.o build/numa_team.o build/numa_team_avx2.o
 
 .DELETE_ON_ERROR:
-.PHONY: all clean install test sanitize race fuzz examples verify bench bench-compile bench-regressions quick quick-unit quick-fuzz quick-proof release-build release-check
+.PHONY: test-c sanitize-c all clean install test sanitize race fuzz examples verify bench bench-compile bench-regressions quick quick-unit quick-fuzz quick-proof release-build release-check
 all: qs
 
 build:
@@ -181,7 +181,10 @@ quick-proof:
 
 TEST_ARTIFACTS = qs build/heap-layout-test build/sample-layout-test build/numeric build/runtime-test build/team-test build/placement-test build/placement-team-test build/ranges build/branches build/compiler-memory build/artifacts build/x86-test build/risc-test build/digest-test build/quartz-test
 
-test: $(TEST_ARTIFACTS)
+test: test-c
+	QS_IMAGE_TEST=build/artifacts python3 -B tests/run_tests.py --jobs $(TEST_JOBS)
+
+test-c: $(TEST_ARTIFACTS)
 	./build/quartz-test
 	./build/heap-layout-test
 	./build/sample-layout-test
@@ -195,7 +198,6 @@ test: $(TEST_ARTIFACTS)
 	./build/compiler-memory
 	./build/x86-test
 	./build/risc-test
-	QS_IMAGE_TEST=build/artifacts python3 -B tests/run_tests.py --jobs $(TEST_JOBS)
 
 SAN = -DQS_AUDIT_NATIVE -O1 -g -fno-omit-frame-pointer -fno-sanitize-recover=all -fsanitize=address,undefined,float-cast-overflow
 FUZZ_CASES ?= 10000
@@ -245,7 +247,10 @@ build/digest-sanitize: tests/digest.c build/san-digest.o build/san-core.o
 
 SANITIZE_ARTIFACTS = build/heap-layout-sanitize build/sample-layout-sanitize build/qs-sanitize build/numeric-sanitize build/runtime-sanitize build/team-sanitize build/placement-sanitize build/ranges-sanitize build/branches-sanitize build/compiler-memory-sanitize build/artifacts-sanitize build/x86-sanitize build/risc-sanitize build/digest-test build/digest-sanitize build/quartz-sanitize
 
-sanitize: $(SANITIZE_ARTIFACTS)
+sanitize: sanitize-c
+	QS=build/qs-sanitize QS_IMAGE_TEST=build/artifacts-sanitize QS_DIGEST_TEST=build/digest-sanitize python3 -B tests/run_tests.py --jobs $(TEST_JOBS)
+
+sanitize-c: $(SANITIZE_ARTIFACTS)
 	./build/quartz-sanitize
 	./build/heap-layout-sanitize
 	./build/sample-layout-sanitize
@@ -258,7 +263,6 @@ sanitize: $(SANITIZE_ARTIFACTS)
 	./build/compiler-memory-sanitize
 	./build/x86-sanitize
 	./build/risc-sanitize
-	QS=build/qs-sanitize QS_IMAGE_TEST=build/artifacts-sanitize QS_DIGEST_TEST=build/digest-sanitize python3 -B tests/run_tests.py --jobs $(TEST_JOBS)
 
 release-build: $(TEST_ARTIFACTS) $(SANITIZE_ARTIFACTS) $(FUZZ_DRIVER)
 

@@ -1,6 +1,7 @@
 import argparse
 import concurrent.futures
 import itertools
+import json
 import os
 import random
 import select
@@ -194,9 +195,11 @@ def check(case, compiler=exec_compiler):
         return status
 
 
-def cases(count, start=0):
+def cases(count, start=0, include_depth=True):
     for i in range(start, start + count):
         yield i, mutate(i)
+    if not include_depth:
+        return
     for prefix, suffix in [
         (b"(", b")"), (b"!", b""), (b'print(f"{', b'}")'),
         (b"if true {", b"}"), (b"[", b"]"), (b"1 + ", b""),
@@ -235,16 +238,22 @@ if __name__ == "__main__":
     parser.add_argument("--cases", type=int, default=2000)
     parser.add_argument("--start", type=int, default=0, help="first deterministic mutation index")
     parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--mutations-only", action="store_true", help="run a deterministic mutation window without repeating depth fixtures")
+    parser.add_argument("--plan", action="store_true", help="report exact mutation and depth fixture counts without compiling")
     parser.add_argument("--fork-driver", type=Path, help="sanitizer test driver; each case still forks a clean compiler")
     parser.add_argument("--results", type=Path, help="write per-case exit statuses in deterministic order")
     args = parser.parse_args()
     if args.start < 0 or args.cases < 0 or args.jobs < 1:
         parser.error("start and case count must be nonnegative; jobs must be positive")
+    if args.plan:
+        print(json.dumps({"mutations": args.cases, "depth": 0 if args.mutations_only else sum(1 for _ in cases(0))}))
+        raise SystemExit(0)
+    inputs = cases(args.cases, args.start, not args.mutations_only)
     if args.fork_driver:
         with ForkCompiler(args.fork_driver) as compiler:
-            results = run_cases(cases(args.cases, args.start), args.jobs, compiler)
+            results = run_cases(inputs, args.jobs, compiler)
     else:
-        results = run_cases(cases(args.cases, args.start), args.jobs)
+        results = run_cases(inputs, args.jobs)
     if args.results:
         args.results.write_bytes(bytes(results))
     print(f"{len(results)} mutation and depth cases, {sum(results)} safely rejected")

@@ -1,6 +1,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import fcntl
+import json
 import os
 from pathlib import Path
 import shlex
@@ -60,11 +61,13 @@ def snapshot(archive, target):
 
 
 def run_stage(stage, logs, base_env):
-    name, cwd, command = stage
+    name, cwd, command, *overrides = stage
     log_path = logs / (name + ".log")
     state = logs / (name + "-state")
     state.mkdir()
     env = dict(base_env, XDG_CACHE_HOME=str(state / "cache"), XDG_STATE_HOME=str(state / "state"))
+    if overrides:
+        env.update(overrides[0])
     if name == "clang-test":
         env["PYTHONPATH"] = str(cwd / "tests")
     start = time.monotonic()
@@ -86,6 +89,111 @@ def run_phases(stages, jobs, logs, env):
             print(f"{name:14} {elapsed:7.2f} s {'PASS' if status == 0 else 'FAIL'}  {log}", flush=True)
             ok &= status == 0
     return ok
+
+
+def mutation_windows(count, jobs):
+    width = max(256, (count + jobs * 4 - 1) // (jobs * 4))
+    return [(start, min(width, count - start)) for start in range(0, count, width)]
+
+
+def discover_shards(cwd, jobs, env):
+    inventory = json.loads(subprocess.check_output(
+        [sys.executable, "-B", "tests/run_tests.py", "--plan", str(jobs * 3)],
+        cwd=cwd, env=env, text=True))
+    plan = inventory["shards"]
+    modules, ids = [], []
+    for shard in plan:
+        modules.extend(map(int, shard["selection"].split(",")))
+        ids.extend(shard["ids"])
+    if not ids or sorted(modules) != list(range(inventory["modules"])) or sorted(ids) != sorted(inventory["ids"]):
+        raise ValueError("invalid test shard manifest")
+    return plan
+
+
+def collect_shards(logs, lane, plan):
+    ran = skipped = 0
+    with (logs / (lane + ".log")).open("w", encoding="utf-8") as aggregate:
+        aggregate.write((logs / (lane + "-c.log")).read_text(encoding="utf-8"))
+        for n, shard in enumerate(plan):
+            name = f"{lane}-python-{n}"
+            aggregate.write((logs / (name + ".log")).read_text(encoding="utf-8"))
+            actual, attempts, skips = json.loads((logs / (name + ".json")).read_text(encoding="utf-8"))
+            if actual != shard["ids"] or not 0 <= attempts <= len(actual) or skips < 0:
+                raise ValueError(f"{name} did not report its exact test manifest")
+            ran += attempts
+            skipped += skips
+        aggregate.write(f"Ran {ran} tests\nOK (skipped={skipped})\n")
+    return ran, skipped
+
+
+def collect_fuzz_windows(logs, windows, depth):
+    combined = bytearray()
+    for start, count in windows:
+        path = logs / f"fuzz-{start}-status.bin"
+        outcomes = path.read_bytes()
+        if len(outcomes) != count or any(status not in (0, 1) for status in outcomes):
+            raise ValueError(f"invalid fuzz window {start}")
+        combined.extend(outcomes)
+    tail = (logs / "fuzz-depth-status.bin").read_bytes()
+    if len(tail) != depth or any(status not in (0, 1) for status in tail):
+        raise ValueError("invalid depth fixture report")
+    combined.extend(tail)
+    (logs / "fuzz-status.bin").write_bytes(combined)
+    with (logs / "fuzz.log").open("w", encoding="utf-8") as aggregate:
+        for start, _ in windows:
+            aggregate.write((logs / f"fuzz-{start}.log").read_text(encoding="utf-8"))
+        aggregate.write((logs / "fuzz-depth.log").read_text(encoding="utf-8"))
+        aggregate.write(f"{len(combined)} mutation and depth cases, {sum(combined)} safely rejected\n")
+    return len(combined)
+
+
+def balanced_checks(args, gcc, gcc_cc, make, logs, env, proof=None):
+    count = 256 if args.smoke else 50000
+    windows = mutation_windows(count, args.jobs)
+    plan = json.loads(subprocess.check_output(
+        [sys.executable, "-B", "tests/fuzz.py", "--plan", "--cases", str(count)],
+        cwd=gcc, env=env, text=True))
+    if plan["mutations"] != count or plan["depth"] <= 0:
+        raise ValueError("invalid fuzz corpus plan")
+    weighted = []
+    manifests = {}
+    for lane, target, overrides, weight in (
+        ("sanitize", "sanitize-c", {"QS": "build/qs-sanitize", "QS_IMAGE_TEST": "build/artifacts-sanitize",
+                                     "QS_DIGEST_TEST": "build/digest-sanitize"}, 5),
+        ("gcc-test", "test-c", {"QS_IMAGE_TEST": "build/artifacts"}, 2),
+    ):
+        manifest = discover_shards(gcc, args.jobs, dict(env, **overrides))
+        manifests[lane] = manifest
+        weighted.append((weight * 100, (lane + "-c", gcc, [*make, "-j1", gcc_cc, target])))
+        for n, shard in enumerate(manifest):
+            name = f"{lane}-python-{n}"
+            command = [sys.executable, "-B", "tests/run_tests.py", "--worker", shard["selection"],
+                       "--report", str(logs / (name + ".json"))]
+            weighted.append((weight * len(shard["ids"]), (name, gcc, command, overrides)))
+    fuzz = [sys.executable, "-B", "tests/fuzz.py", "--jobs", "1"]
+    if args.fuzz_mode == "fork":
+        fuzz.extend(["--fork-driver", "build/qs-fuzz-fork"])
+    fuzz_env = {"QS": "build/qs-sanitize"}
+    for start, length in windows:
+        name = f"fuzz-{start}"
+        command = [*fuzz, "--cases", str(length), "--start", str(start), "--mutations-only",
+                   "--results", str(logs / (name + "-status.bin"))]
+        weighted.append((length / 4, (name, gcc, command, fuzz_env)))
+    weighted.append((1000, ("fuzz-depth", gcc, [*fuzz, "--cases", "0",
+                     "--results", str(logs / "fuzz-depth-status.bin")], fuzz_env)))
+    if proof:
+        weighted.append((1000, proof))
+    stages = [stage for _, stage in sorted(weighted, key=lambda item: -item[0])]
+    start = time.monotonic()
+    if not run_phases(stages, args.jobs, logs, env):
+        return False
+    for lane, manifest in manifests.items():
+        ran, skipped = collect_shards(logs, lane, manifest)
+        print(f"{lane}: {ran} tests, {skipped} skipped, exact assigned manifest", flush=True)
+    fuzzed = collect_fuzz_windows(logs, windows, plan["depth"])
+    print(f"fuzz: {fuzzed} cases, exact ordered status vector", flush=True)
+    print(f"balanced validation: {time.monotonic() - start:.2f} s", flush=True)
+    return True
 
 
 def make_command():
@@ -119,6 +227,7 @@ def main():
     parser.add_argument("--verify-cache", action="store_true", help="reuse checked ESBMC results in the release output cache")
     parser.add_argument("--verify-claims", action="store_true", help="reuse native ESBMC claims in the release output cache")
     parser.add_argument("--audit-verify-claims", action="store_true", help="re-solve native ESBMC cached claims")
+    parser.add_argument("--balanced", action="store_true", help="share workers across exact module shards and mutation windows")
     parser.add_argument("--build-only", action="store_true", help="prepare cached objects; do not run tests")
     parser.add_argument("--smoke", action="store_true", help="only 256 mutations; not a release pass")
     parser.add_argument("--fuzz-mode", choices=("fork", "exec"), default="fork", help="fresh child per case; exec also repeats process startup")
@@ -192,7 +301,7 @@ def main():
             ("gcc-test", gcc, [*make, "-j1", gcc_cc, "test", f"TEST_JOBS={split['gcc-test']}"]),
         ]
         if args.verify or args.verify_large:
-            options = "--progress --jobs " + str(split["proof"])
+            options = "--progress --jobs " + str(1 if args.balanced else split["proof"])
             if args.verify_cache:
                 options += " --cache-dir " + shlex.quote(str(work / "verification-cache"))
             if args.verify_claims:
@@ -202,12 +311,14 @@ def main():
             checks.append(("proof", gcc, [*make, "-j1", gcc_cc, "verify", "VERIFY_ARGS=" + options]))
             if args.verify_large:
                 checks.append(("proof-large", gcc, [*make, "-j1", gcc_cc, "verify", "VERIFY_ARGS=" + options + " --large"]))
-        if args.verify_large:
-            large = checks.pop()
-            ok = run_phases(checks, args.jobs, logs, env)
-            ok = ok and run_phases([large], args.jobs, logs, env)
+        large = checks.pop() if args.verify_large else None
+        if args.balanced:
+            proof = next((stage for stage in checks if stage[0] == "proof"), None)
+            ok = balanced_checks(args, gcc, gcc_cc, make, logs, env, proof)
         else:
             ok = run_phases(checks, args.jobs, logs, env)
+        if large:
+            ok = ok and run_phases([large], args.jobs, logs, env)
         if not ok:
             return 1
         print("SMOKE PASSED (not a release gate)" if args.smoke else f"RELEASE CHECKS PASSED: {ref}", flush=True)
