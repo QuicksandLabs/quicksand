@@ -1,3 +1,4 @@
+#define QS_INLINE_HEAP_QUERY
 #include "runtime.h"
 #include "slice_layout.h"
 
@@ -30,6 +31,83 @@ void release_packed_frame(const void *slots, size_t count) {
         __builtin_memcpy(&owner, p, sizeof(owner));
         release_packed_owner(owner);
     }
+}
+
+void release_dynamic_frame(const void *slots, size_t count) {
+    const unsigned char *p = slots;
+    for (size_t i = 0; i < count; ++i, p += sizeof(DynamicSlice)) {
+        Allocation *owner;
+        __builtin_memcpy(&owner, p, sizeof(owner));
+        release_packed_owner(owner);
+    }
+}
+
+void rt_drop_dynamic_slice(DynamicSlice *slice) {
+    release_packed_owner(slice->allocation);
+    *slice = (DynamicSlice){0};
+}
+
+void rt_copy_dynamic_slice(DynamicSlice *dst, const DynamicSlice *src) {
+    if (dst == src) return;
+    DynamicSlice slice = *src;
+    retain_reference(slice.allocation);
+    release_packed_owner(dst->allocation);
+    *dst = slice;
+}
+
+void rt_move_dynamic_slice(DynamicSlice *dst, DynamicSlice *src) {
+    if (dst == src) return;
+    DynamicSlice slice = *src;
+    *src = (DynamicSlice){0};
+    release_packed_owner(dst->allocation);
+    *dst = slice;
+}
+
+static int make_dynamic_slice(State *s, DynamicSlice *dst, Allocation *allocation, uint32_t offset,
+                              uint32_t length, const int64_t *bounds, unsigned flags, int32_t stride, bool move) {
+    SliceWindow window;
+    Reason reason = strided_window(length, bounds[0], bounds[1], bounds[2], flags, &window);
+    if (reason != R_OK) return failure(s, reason);
+    int32_t next;
+    if (!checked_dynamic_stride(stride, bounds[2], window.length, &next)) return failure(s, P_STRIDE);
+    if (window.length) offset = slice_strided_offset(offset, window.first, stride);
+    if (!move) retain_reference(allocation);
+    release_packed_owner(dst->allocation);
+    *dst = (DynamicSlice){allocation, window.length, offset, next};
+    return OK;
+}
+
+int rt_view_dynamic_packed(State *s, DynamicSlice *dst, const PackedList *src, const int64_t *bounds, unsigned flags) {
+    int32_t stride = (int32_t)element_bytes(element(instruction_type(flags)));
+    return make_dynamic_slice(s, dst, src->allocation, 0, (uint32_t)src->length, bounds, flags, stride, false);
+}
+
+int rt_move_view_dynamic_packed(State *s, DynamicSlice *dst, PackedList *src, const int64_t *bounds, unsigned flags) {
+    int32_t stride = (int32_t)element_bytes(element(instruction_type(flags)));
+    int status = make_dynamic_slice(s, dst, src->allocation, 0, (uint32_t)src->length, bounds, flags, stride, true);
+    if (!status) *src = (PackedList){0};
+    return status;
+}
+
+int rt_view_dynamic_static(State *s, DynamicSlice *dst, const PackedSlice *src, const int64_t *bounds, unsigned flags, int32_t stride) {
+    return make_dynamic_slice(s, dst, src->allocation, src->offset, src->length, bounds, flags, stride, false);
+}
+
+int rt_move_view_dynamic_static(State *s, DynamicSlice *dst, PackedSlice *src, const int64_t *bounds, unsigned flags, int32_t stride) {
+    int status = make_dynamic_slice(s, dst, src->allocation, src->offset, src->length, bounds, flags, stride, true);
+    if (!status) *src = (PackedSlice){0};
+    return status;
+}
+
+int rt_view_dynamic_slice(State *s, DynamicSlice *dst, const DynamicSlice *src, const int64_t *bounds, unsigned flags) {
+    return make_dynamic_slice(s, dst, src->allocation, src->offset, src->length, bounds, flags, src->stride, false);
+}
+
+int rt_move_view_dynamic_slice(State *s, DynamicSlice *dst, DynamicSlice *src, const int64_t *bounds, unsigned flags) {
+    if (dst == src) return rt_view_dynamic_slice(s, dst, src, bounds, flags);
+    int status = make_dynamic_slice(s, dst, src->allocation, src->offset, src->length, bounds, flags, src->stride, true);
+    if (!status) *src = (DynamicSlice){0};
+    return status;
 }
 
 void rt_drop_slice(PackedSlice *slice) {
@@ -153,6 +231,26 @@ int rt_new_packed(State *s, PackedList *dst, unsigned info) {
     return OK;
 }
 
+int rt_new_slice(State *s, PackedSlice *dst, unsigned info) {
+    size_t capacity = list_reserve(info), width = element_bytes(element(instruction_type(info)));
+    if (capacity > MAX_LENGTH) return failure(s, E_MEMORY);
+    Allocation *owner = capacity ? acquire(s, capacity * width) : NULL;
+    if (capacity && !owner) return failure(s, E_MEMORY);
+    release_packed_owner(dst->allocation);
+    *dst = (PackedSlice){.allocation = owner};
+    return OK;
+}
+
+int rt_new_dynamic_slice(State *s, DynamicSlice *dst, unsigned info) {
+    size_t capacity = list_reserve(info), width = element_bytes(element(instruction_type(info)));
+    if (capacity > MAX_LENGTH) return failure(s, E_MEMORY);
+    Allocation *owner = capacity ? acquire(s, capacity * width) : NULL;
+    if (capacity && !owner) return failure(s, E_MEMORY);
+    release_packed_owner(dst->allocation);
+    *dst = (DynamicSlice){.allocation = owner, .stride = (int32_t)width};
+    return OK;
+}
+
 int rt_clone_packed(State *s, PackedList *dst, const PackedList *src, Type type) {
     size_t length = src->length, width = element_bytes(element(type));
     Allocation *owner = length ? acquire(s, length * width) : NULL;
@@ -163,6 +261,13 @@ int rt_clone_packed(State *s, PackedList *dst, const PackedList *src, Type type)
     return OK;
 }
 
+static size_t packed_capacity(size_t length, size_t extra, size_t width, size_t available) {
+    size_t needed = length + extra;
+    size_t capacity = extra && needed < 2 * length ? 2 * length : needed;
+    if (capacity > MAX_LENGTH || block_bytes(capacity * width) > available) capacity = needed;
+    return capacity;
+}
+
 static int packed_room(State *s, Allocation **home, size_t length, size_t offset,
                        size_t extra, size_t width) {
     size_t needed = length + extra;
@@ -171,11 +276,10 @@ static int packed_room(State *s, Allocation **home, size_t length, size_t offset
     bool exclusive = owner && !offset && exclusive_owner(owner);
     if (exclusive && needed * width <= payload_bytes(owner)) return OK;
     if (!needed) return OK;
-    size_t capacity = extra && needed < 2 * length ? 2 * length : needed;
     size_t available = available_heap(s);
     bool remap = !s->region && exclusive && direct_block(owner);
     if (remap) available += allocated_bytes(owner);
-    if (capacity > MAX_LENGTH || block_bytes(capacity * width) > available) capacity = needed;
+    size_t capacity = packed_capacity(length, extra, width, available);
     if (remap) {
         Allocation *grown = grow_direct(s, owner, capacity * width);
         if (!grown) return failure(s, E_MEMORY);
@@ -217,6 +321,63 @@ int rt_set_slice(State *s, PackedSlice *slice, uint64_t bits, uint64_t index, un
     size_t width = element_bytes(item);
     if (packed_room(s, &slice->allocation, slice->length, slice->offset, 0, width)) return ERROR;
     slice->offset = 0;
+    store_scalar_cell(slice->allocation->data + (size_t)pos * width, bits, item);
+    return OK;
+}
+
+static void copy_dynamic_elements(unsigned char *out, const DynamicSlice *src, size_t width) {
+    if (!src->length) return;
+    const unsigned char *p = src->allocation->data + src->offset;
+    if (src->stride == (int32_t)width) move_bytes(out, p, (size_t)src->length * width);
+    else for (uint32_t j = 0; j < src->length; ++j)
+        move_bytes(out + (size_t)j * width, p + (int64_t)j * src->stride, width);
+}
+
+int rt_clone_dynamic_slice(State *s, DynamicSlice *dst, const DynamicSlice *src, Type type) {
+    size_t length = src->length, width = element_bytes(element(type));
+    Allocation *owner = length ? acquire(s, length * width) : NULL;
+    if (length && !owner) return failure(s, E_MEMORY);
+    if (length) copy_dynamic_elements(owner->data, src, width);
+    release_packed_owner(dst->allocation);
+    *dst = (DynamicSlice){.allocation = owner, .length = (uint32_t)length, .stride = (int32_t)width};
+    return OK;
+}
+
+static int dynamic_room(State *s, DynamicSlice *slice, size_t extra, size_t width) {
+    if (slice->stride == (int32_t)width) {
+        if (packed_room(s, &slice->allocation, slice->length, slice->offset, extra, width)) return ERROR;
+        slice->offset = 0;
+        return OK;
+    }
+    size_t needed = (size_t)slice->length + extra;
+    if (needed > MAX_LENGTH) return failure(s, E_MEMORY);
+    if (!needed) return OK;
+    size_t capacity = packed_capacity(slice->length, extra, width, available_heap(s));
+    Allocation *fresh = acquire(s, capacity * width);
+    if (!fresh) return failure(s, E_MEMORY);
+    copy_dynamic_elements(fresh->data, slice, width);
+    release_packed_owner(slice->allocation);
+    slice->allocation = fresh;
+    slice->offset = 0;
+    slice->stride = (int32_t)width;
+    return OK;
+}
+
+int rt_push_dynamic_slice(State *s, DynamicSlice *slice, uint64_t bits, Type type) {
+    Type item = element(type);
+    size_t width = element_bytes(item);
+    if (dynamic_room(s, slice, 1, width)) return ERROR;
+    store_scalar_cell(slice->allocation->data + (size_t)slice->length * width, bits, item);
+    ++slice->length;
+    return OK;
+}
+
+int rt_set_dynamic_slice(State *s, DynamicSlice *slice, uint64_t bits, uint64_t index, unsigned flags) {
+    int64_t pos = signed_bits(index + (flags & RELATIVE ? slice->length : 0));
+    if (pos < 0 || (size_t)pos >= slice->length) return failure(s, P_INDEX);
+    Type item = element(instruction_type(flags));
+    size_t width = element_bytes(item);
+    if (dynamic_room(s, slice, 0, width)) return ERROR;
     store_scalar_cell(slice->allocation->data + (size_t)pos * width, bits, item);
     return OK;
 }

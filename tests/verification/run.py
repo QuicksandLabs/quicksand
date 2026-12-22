@@ -17,13 +17,13 @@ INVENTORY = (
      "Relate all IR transfers and emitted arithmetic to the source model"),
     ("Native instruction selection and code layout", "Bounded C encoding and relocation harnesses; EVA and WP relocation checks",
      "Prove register assignment, complete lowering, ELF assembly and cross-target execution"),
-    ("Typed native frame storage", "Lean slot-boundary, packed-list slot disjointness, scalar call register and stack bounds, zero-fill, descriptor-free frame and copy/move reference-count, static-pointer region, text-growth and affix arithmetic, discarded-outcome models; bounded C frame, packed-list slot, scalar call placement/stack, text-length and affix arithmetic, direct C and emitted ABI tests",
+    ("Typed native frame storage", "Lean slot-boundary, packed-list and dynamic-slice slot disjointness, scalar call register and stack bounds, zero-fill, descriptor-free frame and copy/move reference-count, static-pointer region, text-growth and affix arithmetic, discarded-outcome models; bounded C frame, packed-list and dynamic-slice slots, scalar call placement/stack, text-length and affix arithmetic, direct C and emitted ABI tests",
      "Prove slot classification, pointer lifetime and cleanup against actual emitted code"),
     ("Cache and incremental builds", "Cold/warm equivalence tests and artifact validation",
      "Sound invalidation and validated reuse relative to clean compilation"),
     ("Allocator and row representation", "Lean layout models, bounded ESBMC C layout harnesses and direct C tests",
      "Relate full allocator, ownership, lifetimes and row operations to the models"),
-    ("Runtime text, collections and I/O", "C and executable conformance tests; Lean output-buffer arithmetic and bounded C span-fit, scalar cell decoding and contiguous and fixed-stride slice-layout checks",
+    ("Runtime text, collections and I/O", "C and executable conformance tests; Lean output-buffer arithmetic and bounded C span-fit, scalar cell decoding and contiguous and fixed-stride slice-layout checks, dynamic stride composition with representative source strides",
      "Specify and verify runtime state, bounds, failure paths and host contracts"),
     ("Concurrency and task runtime", "Deterministic, sanitizer and race regression tests",
      "Memory model, scheduler assumptions and concurrent ownership"),
@@ -62,6 +62,8 @@ def commands(tool, large):
             yield [*checked, "--multi-property", "-D", f"SLICE_STEP={step}", "tests/verification/strided_slices.c"]
         for stride in (-16, -8, -3, -1, 1, 3, 8, 16):
             yield [*checked, "--multi-property", "-D", f"SLICE_STRIDE={stride}", "tests/verification/strided_offsets.c"]
+        for stride in (-16, -8, -3, -1, 0, 1, 3, 8, 16):
+            yield [*checked, "--multi-property", "-D", f"SLICE_STRIDE={stride}", "tests/verification/dynamic_stride.c"]
         yield [*common, "tests/verification/floordiv.c"]
     elif tool == "eva":
         yield [*FRAMAC, "-eva", "-eva-precision", "4", "-eva-slevel", "65536", RELOCATION]

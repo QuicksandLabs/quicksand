@@ -539,7 +539,7 @@ scan(8)
         self.assertIn(b"<rt_leave_packed_plain>", asm)
         self.assertNotIn(b"\ncleanup_entry:", asm)
 
-    def test_static_stride_conflict_and_noncontiguous_mutation_fallback(self):
+    def test_stride_conflict_and_mutation_use_dynamic_layout(self):
         self.output("""
 scan(int n, bool use_two) {
     xs = [i for i in 1..n]
@@ -551,8 +551,8 @@ scan(7, true)
 scan(7, false)
 """, "[1, 3, 5, 7]\n[1, 4, 7]\n")
         asm = self.command("build", "--asm").stdout
-        self.assertIn(b"<rt_view_words>", asm)
-        self.assertNotIn(b"<rt_view_strided_packed>", asm)
+        self.assertRegex(asm, rb"<rt_(?:move_)?view_dynamic_packed>")
+        self.assertNotIn(b"<rt_view_words>", asm)
         self.output("""
 scan(int n) {
     xs = [i for i in 1..n]
@@ -563,8 +563,8 @@ scan(int n) {
 scan(5)
 """, "[1, 2, 3, 4, 5] [99, 3, 5]\n")
         asm = self.command("build", "--asm").stdout
-        self.assertIn(b"<rt_view_words>", asm)
-        self.assertNotIn(b"<rt_view_strided_packed>", asm)
+        self.assertNotIn(b"<rt_view_words>", asm)
+        self.assertIn(b"<rt_set_dynamic_slice>", asm)
 
     def test_static_stride_selection_matches_clean_after_edit(self):
         source = """
@@ -612,22 +612,112 @@ scan(int n) {
 scan(3)
 """, "[1, 2, 3] [99, 2, 3]\n")
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_view_words>", listing)
-        self.assertNotRegex(listing, rb"<rt_(?:move_)?view_strided_packed>")
+        self.assertNotIn(b"<rt_view_words>", listing)
+        self.assertIn(b"<rt_set_dynamic_slice>", listing)
 
-    def test_slice_layout_falls_back_for_dynamic_step(self):
+    def test_dynamic_slice_layout_nested_reads_and_reductions(self):
         self.source("""
 scan(int n, int step) {
     xs = [i for i in 1..n]
     saved = xs[::step]
-    print(saved)
+    reversed = saved[::-1]
+    nested = reversed[::2]
+    xs[0] = 99
+    prefetch(nested)
+    prefetch(nested[0])
+    total = 0
+    for item in nested { total += item }
+    print(xs[0], saved, reversed, nested, nested[-1], nested.len(), total, nested.sum())
+}
+scan(12, 3)
+""")
+        for level in (1, 2, 3, 4):
+            target = f"--target=v{level}"
+            listing = self.command("build", "--asm", "--no-cache", target).stdout
+            self.assertIn(b"<rt_view_dynamic_packed>", listing)
+            self.assertRegex(listing, rb"<rt_(?:move_)?view_dynamic_slice>")
+            self.assertIn(b"<rt_print_strided_i32>", listing)
+            self.assertIn(b"<rt_sum_strided_i32>", listing)
+            self.assertIn(b"24-byte scalar slice, dynamic byte stride", self.command("lower", target).stdout)
+            self.assertNotIn(b"<rt_view_words>", listing)
+            if level <= 3:
+                self.assertEqual(self.command("run", target).stdout, b"99 [1, 4, 7, 10] [10, 7, 4, 1] [10, 4] 4 2 14 14\n")
+            image = (self.work / "main").read_bytes()
+            self.command("build", target, "-j4")
+            self.assertEqual((self.work / "main").read_bytes(), image)
+
+    def test_dynamic_slice_step_failures_and_single_element(self):
+        self.source("""
+scan(int n, int64 step) {
+    xs = [i for i in 1..n]
+    match xs[::step] { ok(v) => print(v, v.len(), v.sum()) panic(e) => print(e) }
 }
 scan(5, 2)
+scan(5, 0)
+scan(5, -2)
+scan(5, 9223372036854775807)
+scan(0, 3)
 """)
-        self.assertEqual(self.command("run").stdout, b"[1, 3, 5]\n")
+        self.assertEqual(self.command("run").stdout, b"[1, 3, 5] 3 9\nInvalidStride\nInvalidStride\n[1] 1 1\n[] 0 0\n")
         asm = self.command("build", "--asm", "--no-cache").stdout
-        self.assertNotRegex(asm, rb"<rt_(?:move_)?view_packed>")
-        self.assertIn(b"<rt_view_words>", asm)
+        self.assertRegex(asm, rb"<rt_(?:move_)?view_dynamic_packed>")
+
+    def test_dynamic_slice_mutation_preserves_snapshot(self):
+        self.output("""
+scan(int n, int step) {
+    xs = [i for i in 1..n]
+    saved = xs[::step]
+    saved[0] = 99
+    saved.append(7)
+    print(xs, saved)
+}
+scan(5, 2)
+""", "[1, 2, 3, 4, 5] [99, 3, 5, 7]\n")
+        asm = self.command("build", "--asm", "--no-cache").stdout
+        self.assertNotIn(b"<rt_view_words>", asm)
+        self.assertIn(b"<rt_set_dynamic_slice>", asm)
+        self.assertIn(b"<rt_push_dynamic_slice>", asm)
+
+    def test_dynamic_slice_rebinding_and_contiguous_writeback(self):
+        self.source("""
+scan(int n, int step) {
+    xs = [i for i in 1..n]
+    v = xs
+    v = v[::step]
+    v[0] = 99
+    v.append(7)
+    print(xs, v)
+    v = [i for i in 1..3]
+    v.append(8)
+    print(v)
+}
+scan(5, 1)
+scan(5, 2)
+""")
+        self.assertEqual(self.command("run").stdout, b"[1, 2, 3, 4, 5] [99, 2, 3, 4, 5, 7]\n[1, 2, 3, 8]\n[1, 2, 3, 4, 5] [99, 3, 5, 7]\n[1, 2, 3, 8]\n")
+        asm = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_new_dynamic_slice>", asm)
+        self.assertIn(b"<rt_set_dynamic_slice>", asm)
+        self.assertNotIn(b"<rt_view_words>", asm)
+
+    def test_dynamic_slice_from_static_and_last_use_transfer(self):
+        self.source("""
+scan(int n, int step) {
+    xs = [i for i in 1..n]
+    first = xs[::-1]
+    second = first[::step]
+    third = second[1:]
+    print(third, third.sum())
+}
+scan(9, 2)
+""")
+        self.assertEqual(self.command("run").stdout, b"[7, 5, 3, 1] 16\n")
+        asm = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_move_view_strided_packed>", asm)
+        self.assertIn(b"<rt_move_view_dynamic_static>", asm)
+        self.assertIn(b"<rt_move_view_dynamic_slice>", asm)
+        self.assertIn(b"<rt_leave_dynamic_plain>", asm)
+        self.assertNotIn(b"<rt_view_words>", asm)
 
     def test_contiguous_slice_transfers_last_use(self):
         self.source("""

@@ -39,7 +39,7 @@ static inline int64_t strided_bound(int64_t bound, uint32_t length, bool relativ
     return (uint64_t)bound >= length ? upper : bound;
 }
 
-static inline Reason strided_window(uint32_t length, int64_t lo, int64_t hi,
+static inline __attribute__((always_inline)) Reason strided_window(uint32_t length, int64_t lo, int64_t hi,
                                     int64_t step, unsigned flags, SliceWindow *out) {
     if (step == 1) return contiguous_window(length, lo, hi, step, flags, out);
     if (!step || (step < 0 && !(flags & REL_STEP))) return P_STRIDE;
@@ -73,6 +73,19 @@ static inline uint32_t slice_strided_offset(uint32_t offset, uint32_t first, int
 */
 static inline uint32_t slice_byte_offset(uint32_t offset, uint32_t first, unsigned width) {
     return offset + first * width;
+}
+
+static inline bool checked_dynamic_stride(int32_t source, int64_t step, uint32_t count, int32_t *out) {
+    if (!source || source < -(int32_t)MAX_HEAP || source > MAX_HEAP) return false;
+    if (count <= 1) {
+        *out = source;
+        return true;
+    }
+    if (!step || step < -(int64_t)MAX_LENGTH || step > MAX_LENGTH) return false;
+    int64_t product = (int64_t)source * step;
+    if (product < -(int64_t)MAX_HEAP || product > MAX_HEAP) return false;
+    *out = (int32_t)product;
+    return true;
 }
 
 #endif

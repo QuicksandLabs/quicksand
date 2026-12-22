@@ -286,4 +286,22 @@ theorem wholeSuffixByte (length count index : Nat)
     length - count + index < length := by
   omega
 
+def dynamicSliceSlotOffset (generic whole packed index : Nat) : Nat :=
+  packedSlotOffset generic whole packed + 24 * index
+
+theorem dynamicSlicesAfterPacked (generic whole packed index : Nat) :
+    packedSlotOffset generic whole packed ≤ dynamicSliceSlotOffset generic whole packed index := by
+  unfold dynamicSliceSlotOffset
+  omega
+
+theorem dynamicSliceSlotsDisjoint (generic whole packed i j : Nat) (ordered : i < j) :
+    dynamicSliceSlotOffset generic whole packed i + 24 ≤ dynamicSliceSlotOffset generic whole packed j := by
+  unfold dynamicSliceSlotOffset
+  omega
+
+theorem dynamicSliceSlotWithinFrame (generic whole packed count index : Nat) (bound : index < count) :
+    dynamicSliceSlotOffset generic whole packed index + 24 ≤ dynamicSliceSlotOffset generic whole packed count := by
+  unfold dynamicSliceSlotOffset
+  omega
+
 end Quicksand

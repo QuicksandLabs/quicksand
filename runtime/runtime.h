@@ -53,9 +53,17 @@ typedef struct {
     uint32_t length, offset;
 } PackedSlice;
 
+typedef struct {
+    Allocation *allocation;
+    uint32_t length, offset;
+    int32_t stride;
+} DynamicSlice;
+
 _Static_assert(sizeof(PackedList) == 2 * sizeof(uintptr_t), "packed scalar list layout");
 _Static_assert(sizeof(PackedSlice) == sizeof(PackedList) && offsetof(PackedSlice, length) == 8 &&
                offsetof(PackedSlice, offset) == 12, "compact contiguous scalar slice layout");
+_Static_assert(sizeof(DynamicSlice) == 3 * sizeof(uintptr_t) && offsetof(DynamicSlice, length) == 8 &&
+               offsetof(DynamicSlice, offset) == 12 && offsetof(DynamicSlice, stride) == 16, "dynamic scalar slice layout");
 
 static inline bool borrowed_rows(Value v) {
     return !v.owner && v.stride > UINT32_MAX;
@@ -156,6 +164,9 @@ static inline size_t *heap_limit(State *s) {
     return s->region ? &s->region->limit : &s->limit;
 }
 
+#ifdef QS_INLINE_HEAP_QUERY
+__attribute__((always_inline))
+#endif
 static inline size_t available_heap(State *s) {
     size_t used = s->region ? s->region->used : s->heap;
     size_t limit = *heap_limit(s);
@@ -438,6 +449,9 @@ int rt_leave_empty(State *s);
 int rt_leave_owned(State *s, unsigned char **owned, size_t whole);
 int rt_leave_whole_plain(State *s, Value *frame, size_t slots, size_t whole);
 int rt_leave_whole(State *s, Value *frame, size_t slots, size_t whole);
+int rt_leave_dynamic_plain(State *s, Value *frame, size_t slots, size_t whole, size_t packed, size_t dynamic);
+int rt_leave_dynamic(State *s, Value *frame, size_t slots, size_t whole, size_t packed, size_t dynamic);
+int rt_leave_dynamic_only(State *s, unsigned char **frame, size_t whole, size_t packed, size_t dynamic);
 int rt_leave_packed_plain(State *s, Value *frame, size_t slots, size_t whole, size_t packed);
 int rt_leave_packed(State *s, Value *frame, size_t slots, size_t whole, size_t packed);
 int rt_leave_packed_only(State *s, unsigned char **frame, size_t whole, size_t packed);
@@ -464,6 +478,21 @@ int rt_db_read(State *s, Value *dst, Value *receiver, Value *key, unsigned count
 int rt_db_write(State *s, Value *key, Value *receiver, Value *values, unsigned count);
 int allocate_value(State *s, Value *dst, size_t length, Type type);
 void release_packed(PackedList list);
+void release_dynamic_frame(const void *slots, size_t count);
+void rt_drop_dynamic_slice(DynamicSlice *slice);
+void rt_copy_dynamic_slice(DynamicSlice *dst, const DynamicSlice *src);
+void rt_move_dynamic_slice(DynamicSlice *dst, DynamicSlice *src);
+int rt_new_slice(State *s, PackedSlice *dst, unsigned info);
+int rt_new_dynamic_slice(State *s, DynamicSlice *dst, unsigned info);
+int rt_clone_dynamic_slice(State *s, DynamicSlice *dst, const DynamicSlice *src, Type type);
+int rt_push_dynamic_slice(State *s, DynamicSlice *slice, uint64_t bits, Type type);
+int rt_set_dynamic_slice(State *s, DynamicSlice *slice, uint64_t bits, uint64_t index, unsigned flags);
+int rt_view_dynamic_packed(State *s, DynamicSlice *dst, const PackedList *src, const int64_t *bounds, unsigned flags);
+int rt_move_view_dynamic_packed(State *s, DynamicSlice *dst, PackedList *src, const int64_t *bounds, unsigned flags);
+int rt_view_dynamic_static(State *s, DynamicSlice *dst, const PackedSlice *src, const int64_t *bounds, unsigned flags, int32_t stride);
+int rt_move_view_dynamic_static(State *s, DynamicSlice *dst, PackedSlice *src, const int64_t *bounds, unsigned flags, int32_t stride);
+int rt_view_dynamic_slice(State *s, DynamicSlice *dst, const DynamicSlice *src, const int64_t *bounds, unsigned flags);
+int rt_move_view_dynamic_slice(State *s, DynamicSlice *dst, DynamicSlice *src, const int64_t *bounds, unsigned flags);
 void release_packed_frame(const void *slots, size_t count);
 void rt_drop_slice(PackedSlice *slice);
 void rt_copy_slice(PackedSlice *dst, const PackedSlice *src);

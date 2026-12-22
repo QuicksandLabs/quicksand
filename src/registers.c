@@ -446,9 +446,13 @@ static bool packed_sum(Instruction *op) {
     return (type & LIST) && (integer(element(type)) || floating(element(type)));
 }
 
+static bool slice_candidate(Instance *fn, Instruction *op) {
+    return op->op == VIEW && op->scratch && op->a > fn->arguments && op->dst > fn->arguments &&
+           scalar_list(instruction_type(op->imm));
+}
+
 static int32_t static_slice_step(Instance *fn, Range *ranges, Instruction *op) {
-    if (op->op != VIEW || !op->scratch || op->a <= fn->arguments || op->dst <= fn->arguments ||
-        !scalar_list(instruction_type(op->imm))) return 0;
+    if (!slice_candidate(fn, op)) return 0;
     int slot = op->b + 2;
     for (unsigned depth = 0; depth < 8 && slot > fn->arguments; ++depth) {
         Range *r = &ranges[slot];
@@ -491,9 +495,11 @@ static bool compact_list_storage(const Storage *slot) {
 }
 
 typedef struct {
-    int destination, next;
+    int source, destination, next, previous;
     int32_t step;
 } SliceEdge;
+
+enum { DYNAMIC_BYTE_STRIDE = INT32_MIN };
 
 static void packed_list_homes(Instance *fn, Range *ranges) {
     unsigned view_count = 0;
@@ -508,7 +514,7 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
             layout_root(ranges, op->dst);
             continue;
         }
-        if (static_slice_step(fn, ranges, op)) {
+        if (slice_candidate(fn, op)) {
             ranges[op->dst].slice_create = true;
             mark_list_width(&ranges[op->dst], width);
             mark_list_width(&ranges[op->a], width);
@@ -575,24 +581,26 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
         blocked = allocate(slots * sizeof(*blocked));
         strides = allocate(slots * sizeof(*strides));
         int *heads = allocate(slots * sizeof(*heads));
-        int *queue = allocate(slots * sizeof(*queue));
+        int *incoming = allocate(slots * sizeof(*incoming));
+        int *queue = allocate(2 * slots * sizeof(*queue));
         bool *strided_history = allocate(slots * sizeof(*strided_history));
+        bool *force_dynamic = allocate(slots * sizeof(*force_dynamic));
         SliceEdge *edges = allocate(((size_t)view_count + 1) * sizeof(*edges));
         unsigned edge_count = 0, begin = 0, end = 0;
         for (Instruction *op = fn->first; op; op = op->next) {
+            if (!slice_candidate(fn, op)) continue;
             int32_t step = static_slice_step(fn, ranges, op);
-            if (!step) continue;
             int source = layout_root(ranges, op->a), destination = layout_root(ranges, op->dst);
             link_dependency(parents, source, destination);
-            edges[++edge_count] = (SliceEdge){destination, heads[source], step};
-            heads[source] = (int)edge_count;
+            edges[++edge_count] = (SliceEdge){source, destination, heads[source], incoming[destination], step};
+            heads[source] = incoming[destination] = (int)edge_count;
         }
         for (int j = fn->arguments + 1; j < fn->slots; ++j) {
             Range *r = &ranges[j];
             if (!r->text_group || layout_root(ranges, j) != j) continue;
             int component = dependency_root(parents, j);
-            blocked[component] |= r->list_blocked || r->list_create == r->slice_create || !r->list_width;
-            if (r->list_create && !r->slice_create && r->list_width) {
+            blocked[component] |= r->list_blocked || (!r->list_create && !r->slice_create) || !r->list_width;
+            if (r->list_create && r->list_width) {
                 strides[j] = r->list_width;
                 queue[end++] = j;
             }
@@ -603,13 +611,14 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
             if (blocked[component]) continue;
             for (int edge = heads[source]; edge; edge = edges[edge].next) {
                 SliceEdge e = edges[edge];
-                int64_t stride = (int64_t)strides[source] * e.step;
-                if (stride < -(int64_t)MAX_HEAP || stride > MAX_HEAP ||
-                    (strides[e.destination] && strides[e.destination] != stride)) {
-                    blocked[component] = true;
-                    break;
+                int64_t stride = DYNAMIC_BYTE_STRIDE;
+                if (strides[source] != DYNAMIC_BYTE_STRIDE && e.step) {
+                    int64_t product = (int64_t)strides[source] * e.step;
+                    if (product >= -(int64_t)MAX_HEAP && product <= MAX_HEAP) stride = product;
                 }
-                if (!strides[e.destination]) {
+                int32_t prior = strides[e.destination];
+                if (prior && prior != stride) stride = DYNAMIC_BYTE_STRIDE;
+                if (prior != stride && prior != DYNAMIC_BYTE_STRIDE) {
                     strides[e.destination] = (int32_t)stride;
                     queue[end++] = e.destination;
                 }
@@ -633,11 +642,43 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
                 }
             }
         }
+        begin = end = 0;
         for (int j = fn->arguments + 1; j < fn->slots; ++j) {
             Range *r = &ranges[j];
             if (!r->text_group || layout_root(ranges, j) != j || !r->slice_create) continue;
-            if (!strides[j] || (r->contiguous_only && (strided_history[j] || strides[j] != r->list_width)))
-                blocked[dependency_root(parents, j)] = true;
+            if (!strides[j]) blocked[dependency_root(parents, j)] = true;
+            if (r->contiguous_only && (strided_history[j] || strides[j] != r->list_width)) {
+                force_dynamic[j] = true;
+                queue[end++] = j;
+            }
+        }
+        while (begin < end) {
+            int destination = queue[begin++];
+            for (int edge = incoming[destination]; edge; edge = edges[edge].previous) {
+                int source = edges[edge].source;
+                if (ranges[source].slice_create && (strided_history[source] || strides[source] == DYNAMIC_BYTE_STRIDE) &&
+                    !force_dynamic[source]) {
+                    force_dynamic[source] = true;
+                    queue[end++] = source;
+                }
+            }
+        }
+        begin = end = 0;
+        for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+            if (force_dynamic[j]) {
+                strides[j] = DYNAMIC_BYTE_STRIDE;
+                queue[end++] = j;
+            }
+        }
+        while (begin < end) {
+            int source = queue[begin++];
+            for (int edge = heads[source]; edge; edge = edges[edge].next) {
+                int destination = edges[edge].destination;
+                if (strides[destination] != DYNAMIC_BYTE_STRIDE) {
+                    strides[destination] = DYNAMIC_BYTE_STRIDE;
+                    queue[end++] = destination;
+                }
+            }
         }
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
@@ -646,13 +687,14 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
         int home = layout_root(ranges, j);
         Range *root = &ranges[home];
         if (root->list_blocked || (parents && blocked[dependency_root(parents, home)])) continue;
-        if (root->list_create) {
-            fn->storage[j].list_home = true;
-            r->pinned = true;
-        } else if (root->slice_create) {
+        if (root->slice_create) {
             fn->storage[j].slice_home = true;
-            fn->storage[j].slice_stride = strides[home];
+            fn->storage[j].dynamic_slice = strides[home] == DYNAMIC_BYTE_STRIDE;
+            if (!fn->storage[j].dynamic_slice) fn->storage[j].slice_stride = strides[home];
             fn->storage[j].packed = strides[home] == root->list_width;
+            r->pinned = true;
+        } else if (root->list_create) {
+            fn->storage[j].list_home = true;
             r->pinned = true;
         }
     }
@@ -1396,7 +1438,7 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (!whole_storage(fn, op->dst) && !(op->op == DROP && compact_list_storage(&fn->storage[op->dst]))) return false;
             break;
         case NEW_LIST:
-            if (!fn->storage[op->dst].list_home) return false;
+            if (!compact_list_storage(&fn->storage[op->dst])) return false;
             break;
         case APPEND: case SET:
             if (!compact_list_storage(&fn->storage[op->dst])) return false;
@@ -1489,16 +1531,23 @@ void assign_storage(Instance *fn, Program *program) {
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
-        if (!compact_list_storage(&fn->storage[j])) continue;
+        if (!compact_list_storage(&fn->storage[j]) || fn->storage[j].dynamic_slice) continue;
         fn->storage[j].offset = (unsigned)packed_slot_offset(fn->full_slots, fn->whole_slots, fn->packed_slots++);
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
-        if (fn->storage[j].text_home != TEXT_HOME_STATIC) continue;
-        fn->storage[j].offset = (unsigned)whole_slot_offset(fn->full_slots, fn->whole_slots + 2 * fn->packed_slots + fn->static_text_slots++);
+        if (!fn->storage[j].dynamic_slice) continue;
+        fn->storage[j].offset = (unsigned)dynamic_slice_slot_offset(fn->full_slots, fn->whole_slots, fn->packed_slots,
+                                                                  fn->dynamic_slice_slots++);
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
-    unsigned size_bytes = (unsigned)whole_slot_offset(fn->full_slots, fn->whole_slots + 2 * fn->packed_slots + fn->static_text_slots);
+    unsigned typed_words = fn->whole_slots + 2 * fn->packed_slots + 3 * fn->dynamic_slice_slots;
+    for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+        if (fn->storage[j].text_home != TEXT_HOME_STATIC) continue;
+        fn->storage[j].offset = (unsigned)whole_slot_offset(fn->full_slots, typed_words + fn->static_text_slots++);
+        fn->storage[j].zero_offset = !fn->storage[j].offset;
+    }
+    unsigned size_bytes = (unsigned)whole_slot_offset(fn->full_slots, typed_words + fn->static_text_slots);
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
         if (fn->storage[j].text_home || compact_list_storage(&fn->storage[j])) continue;
         if (ranges[j].compact_word) {

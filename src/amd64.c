@@ -317,6 +317,15 @@ static void packed_span(Encoder *e, int slot) {
     } else frame_access(e, 0x8b, DX, base + 8);
 }
 
+static void load_slice_stride(Encoder *e, unsigned reg, int slot) {
+    Storage source = e->function->storage[slot];
+    if (source.dynamic_slice) {
+        if (reg >= 8) byte(e, 0x44);
+        byte(e, 0x8b);
+        frame_bytes(e, reg, displacement(e, slot) + 16);
+    } else load_constant(e, reg, (uint32_t)source.slice_stride);
+}
+
 static void literal_address(Encoder *e, unsigned reg, const char *text, size_t n) {
     literal_units(e, reg, text, n, 1);
 }
@@ -722,16 +731,18 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (op->op == DROP && e->function->storage[op->dst].slice_home) {
         if (op->pins) preserve_pins(e, op->pins, false);
         address(e, DI, op->dst);
-        invoke_helper(e, op, rt_drop_slice);
+        invoke_helper(e, op, e->function->storage[op->dst].dynamic_slice ? rt_drop_dynamic_slice : rt_drop_slice);
         return;
     }
     if (op->op == COPY && (e->function->storage[op->dst].slice_home || e->function->storage[op->a].slice_home)) {
-        if (!e->function->storage[op->dst].slice_home || !e->function->storage[op->a].slice_home)
+        Storage destination = e->function->storage[op->dst], source = e->function->storage[op->a];
+        if (!destination.slice_home || !source.slice_home || destination.dynamic_slice != source.dynamic_slice)
             fatal("invalid compact slice copy");
         if (op->pins) preserve_pins(e, op->pins, false);
         address(e, DI, op->dst);
         address(e, SI, op->a);
-        invoke_helper(e, op, transfer ? rt_move_slice : rt_copy_slice);
+        invoke_helper(e, op, destination.dynamic_slice ? (transfer ? rt_move_dynamic_slice : rt_copy_dynamic_slice) :
+                                  (transfer ? rt_move_slice : rt_copy_slice));
         return;
     }
     if (op->op == DROP && e->function->storage[op->dst].list_home) {
@@ -753,25 +764,29 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     if (op->op == CLONE && (e->function->storage[op->dst].list_home || e->function->storage[op->dst].slice_home)) {
         Storage destination = e->function->storage[op->dst], source = e->function->storage[op->a];
-        if (destination.list_home != source.list_home || destination.slice_home != source.slice_home)
+        if (destination.list_home != source.list_home || destination.slice_home != source.slice_home ||
+            destination.dynamic_slice != source.dynamic_slice)
             fatal("invalid compact collection clone");
         location(e, op->token);
         runtime_context(e, op);
         address(e, SI, op->dst);
         address(e, DX, op->a);
         load_constant(e, CX, (unsigned)op->imm);
-        invoke_helper(e, op, destination.slice_home ? rt_clone_slice : rt_clone_packed);
+        invoke_helper(e, op, destination.dynamic_slice ? rt_clone_dynamic_slice :
+                                  destination.slice_home ? rt_clone_slice : rt_clone_packed);
         check(e, op->target);
         unsigned length = e->function->storage[op->dst].length_reg;
         if (length) frame_access(e, 0x8b, length, displacement(e, op->dst) + 8);
         return;
     }
-    if (op->op == NEW_LIST && e->function->storage[op->dst].list_home) {
+    if (op->op == NEW_LIST && (e->function->storage[op->dst].list_home || e->function->storage[op->dst].slice_home)) {
+        Storage destination = e->function->storage[op->dst];
         location(e, op->token);
         runtime_context(e, op);
         address(e, SI, op->dst);
         load_constant(e, DX, (unsigned)op->imm);
-        invoke_helper(e, op, rt_new_packed);
+        invoke_helper(e, op, destination.dynamic_slice ? rt_new_dynamic_slice :
+                                  destination.slice_home ? rt_new_slice : rt_new_packed);
         check(e, op->target);
         unsigned length = e->function->storage[op->dst].length_reg;
         if (length) frame_access(e, 0x8b, length, displacement(e, op->dst) + 8);
@@ -867,7 +882,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             load_constant(e, CX, (unsigned)op->imm);
             if (strided) {
                 static const size_t routines[] = {rt_wrap_strided8, rt_wrap_strided16, rt_wrap_strided32, rt_wrap_strided64};
-                load_constant(e, 8, (uint32_t)source.slice_stride);
+                load_slice_stride(e, 8, op->a);
                 invoke_helper(e, op, routines[lane]);
             } else invoke_helper(e, op, narrow_helper(e, op) ? small[lane] : wide[lane]);
         } else {
@@ -884,7 +899,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                     rt_sum_strided_i32, rt_sum_strided_u32, rt_sum_strided_i64, rt_sum_strided_u64,
                     rt_sum_strided_f32, rt_sum_strided_f64
                 };
-                load_constant(e, CX, (uint32_t)source.slice_stride);
+                load_slice_stride(e, CX, op->a);
                 invoke_helper(e, op, routines[unqualified(item) - I8]);
             } else invoke_helper(e, op, sums[unqualified(item) - I8]);
             if (op->reasons) {
@@ -910,11 +925,18 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             Storage source = e->function->storage[op->a];
             if (!source.list_home && !source.slice_home) fatal("invalid compact slice source");
             Storage destination = e->function->storage[op->dst];
-            if (source.packed && destination.packed)
+            if (destination.dynamic_slice) {
+                if (source.dynamic_slice) routine = transfer ? rt_move_view_dynamic_slice : rt_view_dynamic_slice;
+                else if (source.slice_home) {
+                    load_slice_stride(e, 9, op->a);
+                    routine = transfer ? rt_move_view_dynamic_static : rt_view_dynamic_static;
+                } else routine = transfer ? rt_move_view_dynamic_packed : rt_view_dynamic_packed;
+            } else if (source.dynamic_slice) fatal("static slice from dynamic source");
+            else if (source.packed && destination.packed)
                 routine = source.slice_home ? (transfer ? rt_move_view_slice : rt_view_slice) :
                                               (transfer ? rt_move_view_packed : rt_view_packed);
             else if (source.slice_home) {
-                load_constant(e, 9, (uint32_t)source.slice_stride);
+                load_slice_stride(e, 9, op->a);
                 routine = transfer ? rt_move_view_strided_slice : rt_view_strided_slice;
             } else routine = transfer ? rt_move_view_strided_packed : rt_view_strided_packed;
         }
@@ -979,7 +1001,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 rt_print_strided_u16, rt_print_strided_i32, rt_print_strided_u32, rt_print_strided_i64,
                 rt_print_strided_u64, rt_print_strided_f32, rt_print_strided_f64
             };
-            load_constant(e, CX, (uint32_t)source.slice_stride);
+            load_slice_stride(e, CX, op->a);
             invoke_helper(e, op, routines[item - BOOL]);
         } else invoke_helper(e, op, printers[item - BOOL]);
         check(e, op->target);
@@ -1420,14 +1442,16 @@ static void cold_paths(Encoder *e) {
                 load_scalar(e, CX, op->b);
                 runtime_context(e, op);
                 load_constant(e, 8, (unsigned)op->imm);
-                invoke_helper(e, op, e->function->storage[op->dst].slice_home ? rt_set_slice :
+                invoke_helper(e, op, e->function->storage[op->dst].dynamic_slice ? rt_set_dynamic_slice :
+                                      e->function->storage[op->dst].slice_home ? rt_set_slice :
                                       e->function->storage[op->dst].list_home ? rt_set_packed :
                                      op->op == ROW_SET ? rt_rows_set_bits :
                                      op->imm & STREAM_STORE ? rt_stream_bits : rt_set_bits);
             } else {
                 runtime_context(e, op);
                 load_constant(e, CX, (unsigned)op->imm);
-                invoke_helper(e, op, e->function->storage[op->dst].slice_home ? rt_push_slice :
+                invoke_helper(e, op, e->function->storage[op->dst].dynamic_slice ? rt_push_dynamic_slice :
+                                      e->function->storage[op->dst].slice_home ? rt_push_slice :
                                       e->function->storage[op->dst].list_home ? rt_push_packed : rt_push_bits);
             }
             check(e, op->target);
@@ -1543,7 +1567,7 @@ static void function(Encoder *e, Instance *i) {
     if (!borrow && i->arguments) encode(e, 0x48, 0x89, 0xde);
     if (frame && e->frame_base == BX) encode(e, 0x48, 0x89, 0xe3);
     _Static_assert(SLOT_SIZE == 32, "two 16-byte stores per frame slot");
-    unsigned text_slots = i->whole_slots + i->static_text_slots + 2 * i->packed_slots;
+    unsigned text_slots = i->whole_slots + i->static_text_slots + 2 * i->packed_slots + 3 * i->dynamic_slice_slots;
     if (leaf) {
         if (!borrow && i->arguments) {
             frame_access(e, 0x8d, DI, SLOT_SIZE);
@@ -1597,7 +1621,22 @@ static void function(Encoder *e, Instance *i) {
     else {
         context(e);
         e->encoding = f->optimize_size ? ENCODE_SHORT : 0;
-        if (i->packed_slots) {
+        if (i->dynamic_slice_slots) {
+            encode(e, 0x48, 0x89, e->frame_base == SP ? 0xe6 : 0xde);
+            if (!i->full_slots) {
+                if (e->cleanup || i->arguments) fatal("invalid descriptor-free dynamic slice frame");
+                load_constant(e, DX, i->whole_slots);
+                load_constant(e, CX, i->packed_slots);
+                load_constant(e, 8, i->dynamic_slice_slots);
+                helper(e, rt_leave_dynamic_only);
+            } else {
+                load_constant(e, DX, i->full_slots);
+                load_constant(e, CX, i->whole_slots);
+                load_constant(e, 8, i->packed_slots);
+                load_constant(e, 9, i->dynamic_slice_slots);
+                helper(e, e->cleanup ? rt_leave_dynamic : rt_leave_dynamic_plain);
+            }
+        } else if (i->packed_slots) {
             encode(e, 0x48, 0x89, e->frame_base == SP ? 0xe6 : 0xde);
             if (!i->full_slots) {
                 if (e->cleanup || i->arguments) fatal("invalid descriptor-free list frame");

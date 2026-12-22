@@ -213,6 +213,38 @@ show(int n) {{
 }}
 show({loops})
 """, ("[" + ", ".join(str(i % 1234 - 617) for i in range(1, loops + 1, 2)) + "]\n").encode()),
+        "dynamic-slices": Case(f"""
+scan(int n) {{
+    values = [i for i in 1..64]
+    int64 total = 0
+    for i in 1..n {{
+        start = i % 8
+        step = 2 + i % 2
+        part = values[start:start+16:step]
+        backward = part[::-1]
+        total += backward.sum() + backward.len()
+    }}
+    print(total)
+}}
+scan({loops})
+""", f"{sum(sum(range(i % 8 + 1, i % 8 + 17, 2 + i % 2)) + len(range(0, 16, 2 + i % 2)) for i in range(1, loops + 1))}\n".encode()),
+        "dynamic-slice-mutation": Case(f"""
+scan(int n) {{
+    values = [i for i in 1..64]
+    int64 total = 0
+    for i in 1..n {{
+        start = i % 8
+        step = 2 + i % 2
+        part = values[start:start+16:step]
+        snapshot = copy(part)
+        part[0] = 0
+        part.append(5)
+        total += part.sum() + snapshot.sum() + values[start]
+    }}
+    print(total)
+}}
+scan({loops})
+""", f"{sum(2 * sum(range(i % 8 + 1, i % 8 + 17, 2 + i % 2)) + 5 for i in range(1, loops + 1))}\n".encode()),
         "typed-frame-input": Case(f"""
 collect() stack(4096) {{
     int64 total = 0

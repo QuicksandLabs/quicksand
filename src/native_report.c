@@ -407,7 +407,8 @@ void native_report(Program *p, Instance *i) {
     for (Instruction *op = i->first; op; op = op->next) {
         const char *name = native_decision(p, op);
         if (op->op == VIEW && i->storage && i->storage[op->dst].slice_home)
-            name = i->storage[op->dst].packed ? "16-byte contiguous scalar slice, static stride" :
+            name = i->storage[op->dst].dynamic_slice ? "24-byte scalar slice, dynamic byte stride" :
+                   i->storage[op->dst].packed ? "16-byte contiguous scalar slice, static stride" :
                    format("16-byte scalar slice, static byte stride %d", i->storage[op->dst].slice_stride);
         if (!name) continue;
         printf("  line %u  %s", op->token->line, name);
