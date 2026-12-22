@@ -1433,6 +1433,90 @@ static void compact_slice_mutations(void) {
     shutdown_heap(&ref);
 }
 
+static void scalar_list_extend_sort(void) {
+    State s = {.limit = MAX_HEAP}, ref = {.limit = MAX_HEAP};
+    Operation *sorts[] = {[1] = rt_sort8, [2] = rt_sort16, [4] = rt_sort32, [8] = rt_sort64};
+    int (*const packed_sorts[])(State *, PackedList *, Type) = {
+        [1] = rt_sort_packed8, [2] = rt_sort_packed16, [4] = rt_sort_packed32, [8] = rt_sort_packed64
+    };
+    int (*const slice_sorts[])(State *, PackedSlice *, Type) = {
+        [1] = rt_sort_slice8, [2] = rt_sort_slice16, [4] = rt_sort_slice32, [8] = rt_sort_slice64
+    };
+    int (*const dynamic_sorts[])(State *, DynamicSlice *, Type) = {
+        [1] = rt_sort_dynamic_slice8, [2] = rt_sort_dynamic_slice16, [4] = rt_sort_dynamic_slice32, [8] = rt_sort_dynamic_slice64
+    };
+    for (Type item = BOOL; item <= F64; ++item) {
+        Type type = LIST | item;
+        size_t width = element_bytes(item);
+        PackedList list = {0};
+        Value old = {0}, old_view = {0}, old_slice = {0};
+        assert(!allocate_value(&ref, &old, 0, type));
+        for (unsigned i = 0; i < 31; ++i) {
+            uint64_t bits = item == BOOL ? i & 1u : floating(item) ?
+                bits_real(i == 0 ? -0.0 : i == 1 ? 0.0 : i == 2 ? __builtin_nan("") : (double)(i % 7) - 3.0) :
+                normalize(item, (uint64_t)((int)(i % 7) - 3));
+            assert(!rt_push_packed(&s, &list, bits, type));
+            assert(!rt_append(&ref, &old, &(Value){.bits = bits}, NULL, type));
+        }
+        assert(!rt_extend_packed_list(&s, &list, &list, type));
+        assert(!rt_extend(&ref, &old, &old, NULL, type));
+        assert(list.length == (size_t)old.length && s.heap == ref.heap);
+        assert(!memcmp(packed_data(&list), data(old), list.length * width));
+        DynamicSlice view = {0};
+        PackedSlice slice = {0};
+        const int64_t reversed[] = {0, 0, -2}, contiguous[] = {1, 20, 1};
+        assert(!rt_view_dynamic_packed(&s, &view, &list, reversed, type | OMIT_START | OMIT_END | REL_STEP));
+        assert(!rt_view_words(&ref, &old_view, &old, reversed, type | OMIT_START | OMIT_END | REL_STEP));
+        assert(!rt_view_packed(&s, &slice, &list, contiguous, type));
+        assert(!rt_view_words(&ref, &old_slice, &old, contiguous, type));
+        Allocation *allocation = view.allocation;
+        uint32_t length = view.length, offset = view.offset;
+        int32_t stride = view.stride;
+        s.limit = s.heap;
+        ref.limit = ref.heap;
+        assert(rt_extend_dynamic_slice_view(&s, &view, &view, type, stride) == ERROR && s.problem == E_MEMORY);
+        assert(rt_extend(&ref, &old_view, &old_view, NULL, type) == ERROR && ref.problem == E_MEMORY);
+        rt_catch(&s, NULL);
+        rt_catch(&ref, NULL);
+        assert(dynamic_sorts[width](&s, &view, type) == ERROR && s.problem == E_MEMORY);
+        assert(sorts[width](&ref, &old_view, NULL, NULL, type) == ERROR && ref.problem == E_MEMORY);
+        rt_catch(&s, NULL);
+        rt_catch(&ref, NULL);
+        assert(view.allocation == allocation && view.length == length && view.offset == offset && view.stride == stride);
+        assert(s.heap == ref.heap);
+        s.limit = ref.limit = MAX_HEAP;
+        assert(!rt_extend_slice_view(&s, &slice, &view, type, stride));
+        assert(!rt_extend(&ref, &old_slice, &old_view, NULL, type));
+        assert(slice.length == (uint32_t)old_slice.length && slice.offset == 0);
+        assert(!memcmp(slice.allocation->data, data(old_slice), slice.length * width));
+        assert(!rt_extend_dynamic_slice_view(&s, &view, &view, type, stride));
+        assert(!rt_extend(&ref, &old_view, &old_view, NULL, type));
+        assert(view.stride == (int32_t)width && view.offset == 0 && view.length == (uint32_t)old_view.length);
+        assert(!memcmp(view.allocation->data, data(old_view), view.length * width));
+        assert(!rt_extend_dynamic_slice_list(&s, &view, &list, type));
+        assert(!rt_extend(&ref, &old_view, &old, NULL, type));
+        assert(!dynamic_sorts[width](&s, &view, type));
+        assert(!sorts[width](&ref, &old_view, NULL, NULL, type));
+        assert(!memcmp(view.allocation->data, data(old_view), view.length * width));
+        assert(!slice_sorts[width](&s, &slice, type));
+        assert(!sorts[width](&ref, &old_slice, NULL, NULL, type));
+        assert(!memcmp(slice.allocation->data, data(old_slice), slice.length * width));
+        assert(!packed_sorts[width](&s, &list, type));
+        assert(!sorts[width](&ref, &old, NULL, NULL, type));
+        assert(!memcmp(packed_data(&list), data(old), list.length * width));
+        assert(s.heap == ref.heap);
+        rt_drop_dynamic_slice(&view);
+        rt_drop_slice(&slice);
+        rt_drop_packed(&list);
+        release(old);
+        release(old_view);
+        release(old_slice);
+        assert(!s.heap && !ref.heap);
+    }
+    shutdown_heap(&s);
+    shutdown_heap(&ref);
+}
+
 static void scalar_list_mutations(void) {
     State s = {.limit = MAX_HEAP}, ref = {.limit = MAX_HEAP};
     for (Type item = BOOL; item <= F64; ++item) {
@@ -2783,6 +2867,7 @@ int main(void) {
     packed_list_layout(&s);
     scalar_list_search();
     scalar_list_mutations();
+    scalar_list_extend_sort();
     compact_slices();
     compact_slice_mutations();
     compact_slice_last_use();

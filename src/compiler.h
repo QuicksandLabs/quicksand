@@ -453,8 +453,14 @@ static inline int packed_mutation_list(Instruction *op) {
     Type type = instruction_type(op->imm);
     if (!(type & LIST) || element_bytes(element(type)) == SLOT_SIZE || op->c || op->contract) return 0;
     if (op->op == POP || op->op == REMOVE) return op->a;
-    if (op->op == INSERT || op->op == REVERSE) return op->dst;
+    if (op->op == INSERT || op->op == REVERSE || op->op == SORT) return op->dst;
     return 0;
+}
+
+static inline bool packed_extension(Instruction *op) {
+    Type type = instruction_type(op->imm);
+    return op->op == EXTEND && (type & LIST) && element_bytes(element(type)) < SLOT_SIZE &&
+           op->a && op->dst && !op->b && !op->c && !op->contract;
 }
 
 static inline int packed_search_list(Instruction *op) {

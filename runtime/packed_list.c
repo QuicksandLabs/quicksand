@@ -326,12 +326,14 @@ int rt_set_slice(State *s, PackedSlice *slice, uint64_t bits, uint64_t index, un
     return OK;
 }
 
+static void copy_scalar_span(unsigned char *out, const unsigned char *p, size_t length, size_t width, int32_t stride) {
+    if (stride == (int32_t)width) move_bytes(out, p, length * width);
+    else for (size_t j = 0; j < length; ++j)
+        move_bytes(out + j * width, p + (int64_t)j * stride, width);
+}
+
 static void copy_dynamic_elements(unsigned char *out, const DynamicSlice *src, size_t width) {
-    if (!src->length) return;
-    const unsigned char *p = src->allocation->data + src->offset;
-    if (src->stride == (int32_t)width) move_bytes(out, p, (size_t)src->length * width);
-    else for (uint32_t j = 0; j < src->length; ++j)
-        move_bytes(out + (size_t)j * width, p + (int64_t)j * src->stride, width);
+    if (src->length) copy_scalar_span(out, src->allocation->data + src->offset, src->length, width, src->stride);
 }
 
 int rt_clone_dynamic_slice(State *s, DynamicSlice *dst, const DynamicSlice *src, Type type) {
@@ -543,3 +545,52 @@ int rt_reverse_##name(State *s, Home *home, Type type) { \
 PACKED_MUTATIONS(packed, PackedList, packed_mutation_room)
 PACKED_MUTATIONS(slice, PackedSlice, slice_mutation_room)
 PACKED_MUTATIONS(dynamic_slice, DynamicSlice, dynamic_room)
+
+#define PACKED_EXTRA(name, Home, room) \
+int rt_extend_##name##_list(State *s, Home *home, const PackedList *source, Type type) { \
+    size_t count = source->length; \
+    if (!count) return OK; \
+    size_t width = element_bytes(element(type)); \
+    if (room(s, home, count, width)) return ERROR; \
+    move_bytes(home->allocation->data + (size_t)home->length * width, source->allocation->data, count * width); \
+    home->length += count; \
+    return OK; \
+} \
+int rt_extend_##name##_view(State *s, Home *home, const void *source, Type type, int32_t stride) { \
+    PackedSlice view; \
+    __builtin_memcpy(&view, source, sizeof(view)); \
+    size_t count = view.length; \
+    if (!count) return OK; \
+    size_t width = element_bytes(element(type)); \
+    if (room(s, home, count, width)) return ERROR; \
+    if (source == (const void *)home) { \
+        __builtin_memcpy(&view, source, sizeof(view)); \
+        stride = (int32_t)width; \
+    } \
+    copy_scalar_span(home->allocation->data + (size_t)home->length * width, \
+                     view.allocation->data + view.offset, count, width, stride); \
+    home->length += count; \
+    return OK; \
+}
+
+PACKED_EXTRA(packed, PackedList, packed_mutation_room)
+PACKED_EXTRA(slice, PackedSlice, slice_mutation_room)
+PACKED_EXTRA(dynamic_slice, DynamicSlice, dynamic_room)
+
+#define PACKED_SORT(name, Home, room, lane, width) \
+int rt_sort_##name##lane(State *s, Home *home, Type type) { \
+    if (home->length < 2) return OK; \
+    if (room(s, home, 0, width)) return ERROR; \
+    sort_cells##lane(s, home->allocation->data, home->length, element(type)); \
+    return OK; \
+}
+
+#define PACKED_SORT_WIDTHS(name, Home, room) \
+PACKED_SORT(name, Home, room, 8, 1) \
+PACKED_SORT(name, Home, room, 16, 2) \
+PACKED_SORT(name, Home, room, 32, 4) \
+PACKED_SORT(name, Home, room, 64, 8)
+
+PACKED_SORT_WIDTHS(packed, PackedList, packed_mutation_room)
+PACKED_SORT_WIDTHS(slice, PackedSlice, slice_mutation_room)
+PACKED_SORT_WIDTHS(dynamic_slice, DynamicSlice, dynamic_room)

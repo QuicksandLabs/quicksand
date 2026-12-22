@@ -524,6 +524,29 @@ DECLARE_PACKED_MUTATIONS(packed, PackedList)
 DECLARE_PACKED_MUTATIONS(slice, PackedSlice)
 DECLARE_PACKED_MUTATIONS(dynamic_slice, DynamicSlice)
 #undef DECLARE_PACKED_MUTATIONS
+#define DECLARE_PACKED_EXTRA(name, Home) \
+int rt_extend_##name##_list(State *, Home *, const PackedList *, Type); \
+int rt_extend_##name##_view(State *, Home *, const void *, Type, int32_t);
+DECLARE_PACKED_EXTRA(packed, PackedList)
+DECLARE_PACKED_EXTRA(slice, PackedSlice)
+DECLARE_PACKED_EXTRA(dynamic_slice, DynamicSlice)
+#undef DECLARE_PACKED_EXTRA
+void sort_cells8(State *, unsigned char *, size_t, Type);
+int rt_sort_packed8(State *, PackedList *, Type);
+int rt_sort_slice8(State *, PackedSlice *, Type);
+int rt_sort_dynamic_slice8(State *, DynamicSlice *, Type);
+void sort_cells16(State *, unsigned char *, size_t, Type);
+int rt_sort_packed16(State *, PackedList *, Type);
+int rt_sort_slice16(State *, PackedSlice *, Type);
+int rt_sort_dynamic_slice16(State *, DynamicSlice *, Type);
+void sort_cells32(State *, unsigned char *, size_t, Type);
+int rt_sort_packed32(State *, PackedList *, Type);
+int rt_sort_slice32(State *, PackedSlice *, Type);
+int rt_sort_dynamic_slice32(State *, DynamicSlice *, Type);
+void sort_cells64(State *, unsigned char *, size_t, Type);
+int rt_sort_packed64(State *, PackedList *, Type);
+int rt_sort_slice64(State *, PackedSlice *, Type);
+int rt_sort_dynamic_slice64(State *, DynamicSlice *, Type);
 int rt_new_dynamic_slice(State *s, DynamicSlice *dst, unsigned info);
 int rt_clone_dynamic_slice(State *s, DynamicSlice *dst, const DynamicSlice *src, Type type);
 int rt_push_dynamic_slice(State *s, DynamicSlice *slice, uint64_t bits, Type type);

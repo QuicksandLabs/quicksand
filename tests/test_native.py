@@ -820,6 +820,39 @@ scan(6, 3)
             if level < 4:
                 self.assertEqual(self.command("run", target).stdout, output)
 
+    def test_scalar_list_extend_and_sort_typed_homes(self):
+        self.source("""
+scan(int step) {
+    root = [7, 3, 2, 5, 4, 1, 6]
+    a = copy(root)
+    a.extend(root[1:4])
+    a.sort()
+    unit = root[1:5]
+    unit.extend(root)
+    unit.sort()
+    spaced = root[::step]
+    spaced.extend(spaced)
+    spaced.sort(reverse=true)
+    print(root, a, unit, spaced)
+}
+scan(2)
+scan(3)
+""")
+        root = [7, 3, 2, 5, 4, 1, 6]
+        expected = []
+        for step in (2, 3):
+            expected.append(f"{root} {sorted(root + root[1:4])} {sorted(root[1:5] + root)} "
+                            f"{sorted(root[::step] * 2, reverse=True)}")
+        output = ("\n".join(expected) + "\n").encode()
+        for level in (1, 2, 3, 4):
+            target = f"--target=v{level}"
+            asm = self.command("build", "--asm", "--no-cache", target).stdout
+            for helper in (b"rt_extend_packed_view", b"rt_extend_slice_list", b"rt_extend_dynamic_slice_view",
+                           b"rt_sort_packed32", b"rt_sort_slice32", b"rt_sort_dynamic_slice32"):
+                self.assertIn(b"<" + helper + b">", asm)
+            if level < 4:
+                self.assertEqual(self.command("run", target).stdout, output)
+
     def test_scalar_list_mutation_errors_preserve_source(self):
         self.output("""
 scan(int step) {

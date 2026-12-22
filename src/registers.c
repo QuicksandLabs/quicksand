@@ -333,7 +333,8 @@ static bool narrow_result(Instruction *i) {
 
 static void list_layout(Range *ranges, Instruction *op, uint64_t weight) {
     int mutated = packed_mutation_list(op);
-    if (mutated && op->op != REVERSE) ranges[mutated].length_mutated = true;
+    if (mutated && op->op != REVERSE && op->op != SORT) ranges[mutated].length_mutated = true;
+    if (packed_extension(op)) ranges[op->dst].length_mutated = true;
     if (op->op == POP || op->op == REMOVE || op->op == TABLE_REMOVE || op->op == ROW_REMOVE)
         ranges[op->a].origin = UNKNOWN_LAYOUT;
     if (path_indices(op)) {
@@ -507,7 +508,7 @@ typedef struct {
 enum { DYNAMIC_BYTE_STRIDE = INT32_MIN };
 
 static void packed_list_homes(Instance *fn, Range *ranges) {
-    unsigned view_count = 0;
+    unsigned view_count = 0, extensions = 0;
     for (int j = 1; j < fn->slots; ++j) ranges[j].available = 0;
     for (Instruction *op = fn->first; op; op = op->next) {
         Type type = instruction_type(op->imm);
@@ -539,6 +540,15 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
         if (op->op == DROP) continue;
         if (op->op == PRINT && numeric_list && !(op->imm & END_PRINT)) {
             mark_list_width(&ranges[op->a], width);
+            continue;
+        }
+        if (packed_extension(op) && op->a > fn->arguments && op->dst > fn->arguments) {
+            ranges[op->dst].contiguous_only = true;
+            mark_list_width(&ranges[op->dst], width);
+            mark_list_width(&ranges[op->a], width);
+            layout_root(ranges, op->dst);
+            layout_root(ranges, op->a);
+            ++extensions;
             continue;
         }
         int mutated = packed_mutation_list(op);
@@ -596,7 +606,7 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
     int *parents = NULL;
     bool *blocked = NULL;
     int32_t *strides = NULL;
-    if (view_count) {
+    if (view_count || extensions) {
         size_t slots = (size_t)fn->slots;
         parents = allocate(slots * sizeof(*parents));
         blocked = allocate(slots * sizeof(*blocked));
@@ -609,6 +619,10 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
         SliceEdge *edges = allocate(((size_t)view_count + 1) * sizeof(*edges));
         unsigned edge_count = 0, begin = 0, end = 0;
         for (Instruction *op = fn->first; op; op = op->next) {
+            if (packed_extension(op) && op->a > fn->arguments && op->dst > fn->arguments) {
+                link_dependency(parents, layout_root(ranges, op->a), layout_root(ranges, op->dst));
+                continue;
+            }
             if (!slice_candidate(fn, op)) continue;
             int32_t step = static_slice_step(fn, ranges, op);
             int source = layout_root(ranges, op->a), destination = layout_root(ranges, op->dst);
@@ -833,6 +847,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 }
                 if (op->b) ranges[op->b].pinned = true;
                 touch(&ranges[op->dst], pc, block + 1, weight, true);
+            } else if (whole_owner && packed_lists && packed_extension(op)) {
+                ranges[op->a].pinned = ranges[op->dst].pinned = true;
             } else if (whole_owner && packed_lists && packed_mutation_list(op)) {
                 ranges[packed_mutation_list(op)].pinned = true;
                 if (op->op == REMOVE || op->op == INSERT) touch(&ranges[op->b], pc, block, weight, false);
@@ -1487,7 +1503,7 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
         case APPEND: case SET:
             if (!compact_list_storage(&fn->storage[op->dst])) return false;
             break;
-        case POP: case REMOVE: case INSERT: case REVERSE:
+        case POP: case REMOVE: case INSERT: case REVERSE: case SORT:
             if (!packed_mutation_list(op) || !compact_list_storage(&fn->storage[packed_mutation_list(op)])) return false;
             break;
         case VIEW:
@@ -1495,6 +1511,10 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             break;
         case CLONE:
             if (!compact_list_storage(&fn->storage[op->dst]) || !compact_list_storage(&fn->storage[op->a])) return false;
+            break;
+        case EXTEND:
+            if (!packed_extension(op) || !compact_list_storage(&fn->storage[op->a]) ||
+                !compact_list_storage(&fn->storage[op->dst])) return false;
             break;
         case REDUCE:
             if (!packed_reduction(op) || !compact_list_storage(&fn->storage[op->a])) return false;

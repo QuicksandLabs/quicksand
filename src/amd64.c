@@ -888,6 +888,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         static const size_t removes[] = {rt_remove_packed, rt_remove_slice, rt_remove_dynamic_slice};
         static const size_t pops[] = {rt_pop_packed, rt_pop_slice, rt_pop_dynamic_slice};
         static const size_t reverses[] = {rt_reverse_packed, rt_reverse_slice, rt_reverse_dynamic_slice};
+        static const size_t sorts[][3] = {
+            {rt_sort_packed8, rt_sort_slice8, rt_sort_dynamic_slice8},
+            {rt_sort_packed16, rt_sort_slice16, rt_sort_dynamic_slice16},
+            {rt_sort_packed32, rt_sort_slice32, rt_sort_dynamic_slice32},
+            {rt_sort_packed64, rt_sort_slice64, rt_sort_dynamic_slice64}
+        };
         location(e, op->token);
         runtime_context(e, op);
         address(e, SI, mutated);
@@ -897,9 +903,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             load_constant(e, 8, (unsigned)op->imm);
             invoke_helper(e, op, inserts[layout]);
             check(e, op->target);
-        } else if (op->op == REVERSE) {
+        } else if (op->op == REVERSE || op->op == SORT) {
             load_constant(e, DX, (unsigned)op->imm);
-            invoke_helper(e, op, reverses[layout]);
+            unsigned lane = __builtin_ctz(element_bytes(element(instruction_type(op->imm))));
+            invoke_helper(e, op, op->op == REVERSE ? reverses[layout] : sorts[lane][layout]);
             check(e, op->target);
         } else {
             if (op->op == REMOVE) {
@@ -915,6 +922,25 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             store_scalar(e, op->dst, AX);
         }
         return;
+    }
+    if (packed_extension(op)) {
+        Storage destination = e->function->storage[op->dst], source = e->function->storage[op->a];
+        if ((destination.list_home || destination.slice_home) && (source.list_home || source.slice_home)) {
+            unsigned layout = destination.dynamic_slice ? 2 : destination.slice_home ? 1 : 0;
+            if (destination.slice_home && !destination.dynamic_slice && !destination.packed)
+                fatal("invalid static slice extension");
+            static const size_t lists[] = {rt_extend_packed_list, rt_extend_slice_list, rt_extend_dynamic_slice_list};
+            static const size_t views[] = {rt_extend_packed_view, rt_extend_slice_view, rt_extend_dynamic_slice_view};
+            location(e, op->token);
+            runtime_context(e, op);
+            address(e, SI, op->dst);
+            address(e, DX, op->a);
+            load_constant(e, CX, (unsigned)op->imm);
+            if (source.slice_home) load_slice_stride(e, 8, op->a);
+            invoke_helper(e, op, source.slice_home ? views[layout] : lists[layout]);
+            check(e, op->target);
+            return;
+        }
     }
     int searched = packed_search_list(op);
     if (searched && (e->function->storage[searched].list_home || e->function->storage[searched].slice_home)) {

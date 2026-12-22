@@ -161,7 +161,7 @@ RADIX(dword, Dword)
 RADIX(qword, Qword)
 
 #define SORT_NUMBERS(name, T) do { \
-    T *p = (T *)(void *)data(v); \
+    T *p = (T *)(void *)base; \
     T sign = (T)1 << (8 * sizeof(T) - 1); \
     if (floating(type)) { \
         for (size_t i = 0; i < n; ++i) p[i] ^= (p[i] & sign) ? (T)~(T)0 : sign; \
@@ -175,6 +175,23 @@ RADIX(qword, Qword)
         for (size_t i = 0; i < n; ++i) p[i] ^= sign; \
     } \
 } while (0)
+
+void sort_cells8(State *s, unsigned char *base, size_t n, Type type) {
+    (void)s;
+    sort_bytes(base, n, (unqualified(type) & ~WRAP) == I8 ? 128 : 0);
+}
+
+void sort_cells16(State *s, unsigned char *base, size_t n, Type type) {
+    SORT_NUMBERS(word, Word);
+}
+
+void sort_cells32(State *s, unsigned char *base, size_t n, Type type) {
+    SORT_NUMBERS(dword, Dword);
+}
+
+void sort_cells64(State *s, unsigned char *base, size_t n, Type type) {
+    SORT_NUMBERS(qword, Qword);
+}
 
 #define SORT(name, action) \
 int rt_sort##name(State *s, Value *target, Value *a, Value *b, Type list) { \
@@ -190,9 +207,9 @@ int rt_sort##name(State *s, Value *target, Value *a, Value *b, Type list) { \
     return OK; \
 }
 
-SORT(8, sort_bytes(data(v), n, (unqualified(type) & ~WRAP) == I8 ? 128 : 0))
-SORT(16, SORT_NUMBERS(word, Word))
-SORT(32, SORT_NUMBERS(dword, Dword))
-SORT(64, SORT_NUMBERS(qword, Qword))
+SORT(8, sort_cells8(s, data(v), n, type))
+SORT(16, sort_cells16(s, data(v), n, type))
+SORT(32, sort_cells32(s, data(v), n, type))
+SORT(64, sort_cells64(s, data(v), n, type))
 SORT(_text, text_sort(item(v, 0), n, depth_limit(n)))
 SORT(_wide, wide_sort(item(v, 0), n, depth_limit(n)))

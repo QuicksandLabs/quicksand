@@ -271,6 +271,22 @@ scan(int n) {{
 }}
 scan({loops})
 """, f"{sum(2 * sum(range(i % 8 + 1, i % 8 + 17, 2 + i % 2)) + 5 for i in range(1, loops + 1))}\n".encode()),
+        "scalar-list-extend-sort": Case(f"""
+scan(int n) {{
+    values = [64-i for i in 1..64]
+    int64 total = 0
+    for i in 1..n {{
+        start = i % 8
+        step = 2 + i % 2
+        part = values[start:start+16:step]
+        part.extend(part)
+        part.sort()
+        total += part[0] + part[-1] + part.len()
+    }}
+    print(total)
+}}
+scan({loops})
+""", f"{sum(min(seq) + max(seq) + 2 * len(seq) for i in range(1, loops+1) for seq in [[64-j for j in range(i % 8 + 1, i % 8 + 17, 2+i%2)]])}\n".encode()),
         "scalar-list-mutations": Case(f"""
 scan(int n) {{
     values = [i for i in 1..64]

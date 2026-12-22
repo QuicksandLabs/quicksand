@@ -332,4 +332,16 @@ theorem scalarRemovalTail (length index width : Nat) (bound : index < length) :
   have h : index + (length - index - 1) = length - 1 := by omega
   rw [← Nat.add_mul, h]
 
+theorem scalarSelfExtensionDisjoint (length width index : Nat) (source : index < length) :
+    index * width + width ≤ length * width := by
+  have h : index + 1 ≤ length := by omega
+  have product := Nat.mul_le_mul_right width h
+  simpa [Nat.add_mul] using product
+
+theorem scalarExtensionTailWithin (length added width index : Nat) (source : index < added) :
+    (length + index) * width + width ≤ (length + added) * width := by
+  have h : length + index + 1 ≤ length + added := by omega
+  have product := Nat.mul_le_mul_right width h
+  simpa [Nat.add_mul, Nat.add_assoc] using product
+
 end Quicksand

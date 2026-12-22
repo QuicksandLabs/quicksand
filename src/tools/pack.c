@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { MAX_OBJECT = 8 << 20, MAX_SECTIONS = 4096, MAX_HELPERS = 512 };
+enum { MAX_OBJECT = 8 << 20, MAX_SECTIONS = 4096, MAX_HELPERS = MAX_SECTIONS };
 
 typedef struct {
     uint32_t offset, length, first, count, alignment, id, label;
