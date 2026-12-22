@@ -1,8 +1,9 @@
 """Kernel-check concrete final ELF bytes against a narrow Rattle model predicate.
 
 This is not full C16 evidence. It kernel-checks a conditional model program
-theorem for literal and closed checked arithmetic main exits with a valid loaded state, one mapped private
-stack slot, passed syscalls and a passive world. Compiler correctness and
+theorem for literal and closed checked arithmetic exits and a canonical
+positive-int noinline identity call with a valid loaded state, one or three
+mapped private stack words, passed syscalls and a passive world. Compiler correctness and
 other executions/source constructs remain open.
 """
 import argparse
@@ -39,6 +40,21 @@ EXPR_PREFIX = b"main() { return "
 EXPR_SUFFIX = b" }"
 INT_TOKEN = re.compile(rb"-?(?:0|[1-9][0-9]*)")
 OPS = {b" + ": "add", b" - ": "sub", b" * ": "mul"}
+
+
+IDENTITY_SOURCE = re.compile(rb"noinline id\(int x\) \{ return x \}\nmain\(\) \{ return id\(([1-9][0-9]{0,9})\) \}\n?")
+
+
+def source_identity(source):
+    """Find a witness for the canonical positive-int noinline identity call.
+    The Lean predicate independently checks the exact source bytes and range."""
+    match = IDENTITY_SOURCE.fullmatch(source)
+    if not match:
+        raise ValueError("unsupported identity call source")
+    n = int(match[1])
+    if not 0 < n < (1 << 31):
+        raise ValueError("identity input outside positive int range")
+    return n
 
 
 def source_arithmetic(source):
@@ -134,6 +150,17 @@ def fixture(bytes_, literal, accepted, name, source=None, expression=None):
         raise ValueError("image outside this small validator's scope")
     values = ", ".join(f"{b}#8" for b in bytes_)
     term = f"def {name} : List X86.Byte := [{values}]\n"
+    if expression == ("identity",):
+        if source is None:
+            raise ValueError("identity witness requires source bytes")
+        source_values = ", ".join(f"{b}#8" for b in source)
+        predicate = f"checkIdentity [{source_values}] {name} ({literal})"
+        if accepted:
+            return term + (f"theorem {name}_checked : {predicate} = true := by decide +kernel\n"
+                           f"theorem {name}_execution : IdentityProgramTheorem [{source_values}] "
+                           f"{name} ({literal}) := checkedIdentityProgram {name}_checked\n"
+                           f"#print axioms {name}_execution\n")
+        return term + f"example : {predicate} = false := by decide +kernel\n"
     if expression is not None:
         if source is None:
             raise ValueError("arithmetic witness requires source bytes")
@@ -223,6 +250,34 @@ def cases(compiler, work):
                      b"main() { return ((2147483647 + 1) - 2147483634) }\n",
                      ("sub", ("add", 2147483647, 1), 2147483634)),
                 ])
+    for target in TARGETS:
+        for n in (1, 42, 128, 255, 256, 2147483647):
+            source = f"noinline id(int x) {{ return x }}\nmain() {{ return id({n}) }}\n".encode()
+            name = f"identity_{target[-2:]}_{n}"
+            q = work / f"{name}.q"
+            q.write_bytes(source)
+            image = work / name
+            run([compiler, "build", q, "-o", image, f"--target={target}"], env=env, cwd=work)
+            data = image.read_bytes()
+            result.append((data, source_identity(source), True, name, source, ("identity",)))
+            if target == "x86-64-v3" and n == 42:
+                # Exercise independently decoded control-transfer targets, saved
+                # stack data, register values, and the source/image binding.
+                for label, offset, value in (
+                    ("entry", 24, 176), ("call_main", 200, 0),
+                    ("call_identity", 183, 4), ("save", 176, 0x50),
+                    ("restore", 187, 0x58), ("return_main", 188, 0x90),
+                    ("return_identity", 198, 0x90), ("arg", 178, 43),
+                    ("result", 197, 0xc1), ("exit", 210, 0x90),
+                ):
+                    result.append((changed(data, offset, value), n, False,
+                                   "reject_identity_" + label, source, ("identity",)))
+                result.extend([
+                    (data, 43, False, "reject_identity_wrong_result", source, ("identity",)),
+                    (data, n, False, "reject_identity_extra", source + b"print(1)\n", ("identity",)),
+                    (data, n, False, "reject_identity_other_source", source.replace(b"return x", b"return 7"), ("identity",)),
+                    (data[:198], n, False, "reject_identity_truncated", source, ("identity",)),
+                ])
     return result
 
 
@@ -245,7 +300,7 @@ def prove_batch(trials, lean, work, env, certificate=None):
             expected.append(f"'{name}_execution' depends on axioms: [propext, Classical.choice, Quot.sound]")
         reports.append(f"PASS {name}: {'valid' if accepted else 'rejected'} sha256={digest(data)}")
     path = work / f"{trials[0][3]}.lean"
-    path.write_text("import RattleArithmetic\nopen Quicksand.FinalImage\n"
+    path.write_text("import RattleArithmetic\nimport RattleIdentity\nopen Quicksand.FinalImage\n"
                     "set_option maxRecDepth 4096\nset_option maxHeartbeats 4000000\n" + "".join(terms))
     report = run([lean, "-DwarningAsError=true", path], cwd=work, env=env)
     if report.splitlines() != expected:
@@ -279,7 +334,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="qs-rattle-final-") as directory:
         work = Path(directory)
         env = model_environment(model, lean, work)
-        for name in ("RattleFinal", "RattleExecution", "RattleExitPlan", "RattleArithmetic"):
+        for name in ("RattleFinal", "RattleExecution", "RattleExitPlan", "RattleArithmetic",
+                     "RattleCallRules", "RattleCallPlan", "RattleIdentity"):
             module = work / f"{name}.lean"
             module.write_bytes((ROOT / "tests/verification" / module.name).read_bytes())
             run([lean, "-DwarningAsError=true", "-o", work / f"{name}.olean",
@@ -290,8 +346,11 @@ def main():
             try:
                 trials = [(image, source_literal(source), True, "supplied_image", source)]
             except ValueError:
-                expr, result = source_arithmetic(source)
-                trials = [(image, result, True, "supplied_image", source, expr)]
+                try:
+                    trials = [(image, source_identity(source), True, "supplied_image", source, ("identity",))]
+                except ValueError:
+                    expr, result = source_arithmetic(source)
+                    trials = [(image, result, True, "supplied_image", source, expr)]
             print(f"source SHA256 {digest(source)}; image SHA256 {digest(image)}", flush=True)
         else:
             trials = cases(args.compiler.resolve(), work)
@@ -300,7 +359,7 @@ def main():
             for reports in pool.map(lambda batch: prove_batch(batch, lean, work, env, args.certificate), batches):
                 for report in reports:
                     print(report, flush=True)
-        print(f"{len(trials)} exact-byte model checks; literal and closed checked arithmetic exits have conditional model theorems; C16 remains open")
+        print(f"{len(trials)} exact-byte model checks; literal, closed checked arithmetic, and canonical noinline identity calls have conditional model theorems; C16 remains open")
 
 
 if __name__ == "__main__":

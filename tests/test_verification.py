@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from verification.run import claim_cache_command, native_claim_cache_available, commands, main, run_command, verified
 from verification.proof_cache import ProofCache, local_sources
-from verification.final_bytes import source_literal, source_arithmetic, fixture, changed, model_environment, proof_batches, prove_batch, MODEL, LEAN_COMMIT
+from verification.final_bytes import source_literal, source_arithmetic, source_identity, fixture, changed, model_environment, proof_batches, prove_batch, MODEL, LEAN_COMMIT
 
 
 class Verification(unittest.TestCase):
@@ -24,6 +24,21 @@ class Verification(unittest.TestCase):
         with patch("verification.run.subprocess.check_output",return_value="--proof-cache <dir>"):
             self.assertTrue(native_claim_cache_available())
             self.assertFalse(native_claim_cache_available(True))
+
+    def test_identity_source_witness_and_certificate(self):
+        source = b"noinline id(int x) { return x }\nmain() { return id(42) }\n"
+        self.assertEqual(source_identity(source), 42)
+        self.assertEqual(source_identity(source[:-1]), 42)
+        for invalid in (source.replace(b"42", b"0"), source.replace(b"42", b"-1"),
+                        source.replace(b"42", b"042"), source.replace(b"42", b"2147483648"),
+                        source.replace(b"return x", b"return 7"), source+b"print(42)\n"):
+            with self.assertRaises(ValueError):
+                source_identity(invalid)
+        term = fixture(bytes([0,255,42]),42,True,"identity",source,("identity",))
+        self.assertIn("checkIdentity",term)
+        self.assertIn("IdentityProgramTheorem",term)
+        self.assertIn("checkedIdentityProgram identity_checked",term)
+        self.assertIn("example : checkIdentity",fixture(bytes([0]),42,False,"rejected",source,("identity",)))
 
     def test_final_check_only_canonical_literal_main(self):
         for n in (-2147483648, -1, 0, 127, 128, 255, 2147483647):

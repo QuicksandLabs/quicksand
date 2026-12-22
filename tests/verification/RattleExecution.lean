@@ -160,14 +160,14 @@ theorem portableFetches {h : UserConfig} {f : Footprint} {v : View interface Sta
 /-- The Rattle loader's validity theorem supplies the exact executable bytes
 at a movable image's chosen address. No fixed virtual address or compiler
 listing is assumed. The loaded process and nonaliasing mapping are premises. -/
-theorem loadedFileCode {boot : Boot} {launch : Launch} {file : File}
+theorem loadedSegmentCode {boot : Boot} {launch : Launch} {file : File}
     {x : ProcessImage} {offset size : Nat} (loaded : x.Valid boot file launch)
-    (apart : x.pages.space.Apart) (checked : shape file x.program.elf)
+    (apart : x.pages.space.Apart)
+    (segments : x.program.elf.segments = [⟨0, file.size, 0, file.size, true, false, true⟩])
     (within : offset + size ≤ file.size) :
     PointsTo x.pages.space x.pages.space.footprint x.contents .execute
       (x.program.base + offset) (file.bytes offset size) := by
   let g : Elf.Segment := ⟨0, file.size, 0, file.size, true, false, true⟩
-  rcases checked with ⟨_, _, _, _, _, _, _, segments⟩
   have member : g ∈ x.program.elf.segments := by
     rw [segments]
     exact List.mem_singleton.mpr rfl
@@ -190,5 +190,13 @@ theorem loadedFileCode {boot : Boot} {launch : Launch} {file : File}
     have nonempty : file.size ≠ 0 := by omega
     simpa [g, Elf.Segment.byte, nonempty] using byte
   exact ⟨_, by simpa [Nat.add_assoc, UserPage.promised] using fetch, stored.trans storedByte, allowed⟩
+
+theorem loadedFileCode {boot : Boot} {launch : Launch} {file : File}
+    {x : ProcessImage} {offset size : Nat} (loaded : x.Valid boot file launch)
+    (apart : x.pages.space.Apart) (checked : shape file x.program.elf)
+    (within : offset + size ≤ file.size) :
+    PointsTo x.pages.space x.pages.space.footprint x.contents .execute
+      (x.program.base + offset) (file.bytes offset size) :=
+  loadedSegmentCode loaded apart checked.2.2.2.2.2.2.2 within
 
 end Quicksand.FinalImage
