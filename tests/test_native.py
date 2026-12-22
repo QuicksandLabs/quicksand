@@ -912,7 +912,9 @@ consume() {
 consume()
 """)
         self.assertIn(b"noinline decorate, typed argument frame ABI, whole-text result, 16-byte borrowed text span", self.command("lower").stdout)
-        self.assertIn(b"<rt_join_text_spans>", self.command("build", "--asm", "--no-cache").stdout)
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_concat_text_spans>", listing)
+        self.assertIn(b"<rt_extend_text_spans>", listing)
         self.assertEqual(self.command("run", stdin=b"abcabc\n").stdout, b"[bca]bca [abcabc]abcabc\n")
 
     def test_whole_text_leaf_borrows_native_argument_packet(self):

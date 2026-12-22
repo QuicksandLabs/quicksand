@@ -964,9 +964,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         runtime_context(e, op);
         address(e, SI, op->dst);
         encode(e, 0x48, 0x89, 0xe2);
-        load_constant(e, CX, op->op == TEXT_JOIN ? (unsigned)op->imm :
-                                      span_parts | (op->op == TEXT_EXTEND ? GROW_TEXT : 0));
-        invoke_helper(e, op, rt_join_text_spans);
+        bool grow = op->op == TEXT_EXTEND || (op->op == TEXT_JOIN && (op->imm & GROW_TEXT));
+        load_constant(e, CX, span_parts);
+        invoke_helper(e, op, grow ? rt_extend_text_spans : rt_concat_text_spans);
         adjust_frame(e, reserve, false);
         e->temporary_stack = 0;
         check(e, op->target);

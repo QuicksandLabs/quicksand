@@ -50,9 +50,8 @@ int rt_move_view_text_owned_slice(State *s, PackedSlice *dst, PackedSlice *src, 
     return status;
 }
 
-int rt_join_text_spans(State *s, unsigned char **dst, const TextBytes *parts, unsigned info) {
-    bool grow = info & GROW_TEXT;
-    unsigned count = info & TEXT_PARTS;
+static inline __attribute__((always_inline)) int join_text_spans(State *s, unsigned char **dst,
+                                                                const TextBytes *parts, unsigned count, bool grow) {
     size_t start = grow ? whole_text_length(*dst) : 0, length = start;
     for (unsigned j = 0; j < count; ++j)
         if (!checked_text_length(length, parts[j].length, &length)) return failure(s, E_MEMORY);
@@ -72,7 +71,7 @@ int rt_join_text_spans(State *s, unsigned char **dst, const TextBytes *parts, un
         uintptr_t address = parts[j].address;
         size_t n = parts[j].length;
         size_t offset;
-        if (checked_text_alias_offset(old, start, address, n, &offset))
+        if (grow && checked_text_alias_offset(old, start, address, n, &offset))
             address = (uintptr_t)(header + TEXT_PREFIX + offset);
         if (n) move_bytes(out, (const unsigned char *)address, n);
         out += n;
@@ -84,6 +83,14 @@ int rt_join_text_spans(State *s, unsigned char **dst, const TextBytes *parts, un
         *dst = header;
     }
     return OK;
+}
+
+int rt_concat_text_spans(State *s, unsigned char **dst, const TextBytes *parts, unsigned count) {
+    return join_text_spans(s, dst, parts, count, false);
+}
+
+int rt_extend_text_spans(State *s, unsigned char **dst, const TextBytes *parts, unsigned count) {
+    return join_text_spans(s, dst, parts, count, true);
 }
 
 static uint64_t compare_text_span(const unsigned char *a, size_t first, const unsigned char *b,

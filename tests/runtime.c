@@ -827,11 +827,11 @@ static void borrowed_text_spans(State *s) {
     rt_catch(s, NULL);
     unsigned char *out = NULL, *alias = NULL;
     TextBytes parts[] = {{(uintptr_t)first, 3}, {(uintptr_t)(first + 3), 3}};
-    assert(rt_join_text_spans(s, &out, parts, 2) == OK);
+    assert(rt_concat_text_spans(s, &out, parts, 2) == OK);
     assert(whole_text_length(out) == 6 && !memcmp(whole_text_chars(out), first, 6));
     rt_copy_whole_text(&alias, &out);
     TextBytes suffix[] = {{(uintptr_t)(whole_text_chars(out) + 1), 2}, {(uintptr_t)query, 3}};
-    assert(rt_join_text_spans(s, &out, suffix, GROW_TEXT | 2) == OK);
+    assert(rt_extend_text_spans(s, &out, suffix, 2) == OK);
     assert(whole_text_length(out) == 11 && !memcmp(whole_text_chars(out), "a\0ba\0b\0ba\0b", 11));
     assert(whole_text_length(alias) == 6 && !memcmp(whole_text_chars(alias), first, 6));
     size_t limit = *heap_limit(s), used = s->heap;
@@ -839,7 +839,7 @@ static void borrowed_text_spans(State *s) {
     static const unsigned char large[4096] = {0};
     TextBytes too_large = {(uintptr_t)large, sizeof(large)};
     *heap_limit(s) = used;
-    assert(rt_join_text_spans(s, &out, &too_large, GROW_TEXT | 1) == ERROR && s->problem == E_MEMORY);
+    assert(rt_extend_text_spans(s, &out, &too_large, 1) == ERROR && s->problem == E_MEMORY);
     assert(out == held && s->heap == used && whole_text_length(out) == 11);
     rt_catch(s, NULL);
     *heap_limit(s) = limit;
@@ -851,7 +851,7 @@ static void borrowed_text_spans(State *s) {
     memcpy(out, &length, TEXT_PREFIX);
     memset(whole_text_chars(out), 42, length);
     TextBytes same = {(uintptr_t)(whole_text_chars(out) + 1), length - 1};
-    assert(rt_join_text_spans(s, &out, &same, GROW_TEXT | 1) == OK);
+    assert(rt_extend_text_spans(s, &out, &same, 1) == OK);
     assert(whole_text_length(out) == 2 * length - 1);
     for (size_t j = 0; j < 2 * length - 1; ++j) assert(whole_text_chars(out)[j] == 42);
     rt_drop_whole_text(&out);
@@ -864,7 +864,7 @@ static void owned_text_slices(State *s) {
     unsigned char *whole = NULL;
     PackedSlice first = {0}, second = {0};
     const int64_t valid[] = {0, 3, 1}, nested[] = {1, 3, 1}, split[] = {2, 3, 1};
-    assert(rt_join_text_spans(s, &whole, &part, 1) == OK);
+    assert(rt_concat_text_spans(s, &whole, &part, 1) == OK);
     const size_t used = s->heap;
     Allocation *owner = whole_text_owner(whole);
     assert(rt_view_text_owned_whole(s, &first, whole, valid, UTF8) == OK);
