@@ -473,6 +473,19 @@ static Type method_representation(TypeSolver *s, const TypeOperation *op, bool c
         Record *r = record(receiver);
         if (r && r->tuple) return I32;
     }
+    bool index = is(op->method, "index");
+    if (!op->requirement && (index || is(op->method, "count")) &&
+        (string(receiver) || (type_plain_list(receiver) && list_depth(receiver) == 1))) {
+        if (op->count != 1) error(op->site, "expected one positional argument");
+        if (constrain) {
+            Type needle = byte_string(receiver) ? STR | (receiver & TAINT) :
+                          wide_string(receiver) ? receiver : element(receiver);
+            TypeTermId expected = type_atom(s, needle, op->site);
+            type_require_subtype(s, op->arguments[0], expected, op->site);
+            if (index && op->has_evaluation) type_reason_add(s, op->evaluation, ABSENT_MASK);
+        }
+        return I32 | (receiver & TAINT);
+    }
     if (!op->requirement && table_type(receiver) && table_item(receiver) &&
         is(op->method, "get") && op->count == 1) {
         if (constrain) {

@@ -1900,6 +1900,52 @@ accept(OrderId value) { return value }
                 bad = self.report(kinds + "bad(UserId value) { " + body + " }", "bad", 1)
                 self.assertIn(b"incompatible", bad.stderr)
 
+    def test_sequence_search_specializes_from_the_receiver(self):
+        source = """
+occurrences(values, needle) { return values.count(needle) }
+position(values, needle) { return values.index(needle) }
+work(list(int8) values, str text) {
+    let int8 target = 4
+    let first = position(values, target) ?? -1
+    let absent = position(text, "missing") ?? -1
+    return occurrences(values, target) + occurrences(text, "ab") + first + absent
+}
+print(work([2, 4, 4], "abab"))
+print(work([], ""))
+"""
+        report = self.report(source, "work").stdout
+        self.assertNotIn(b"outcomes none", report)
+        self.assertEqual(self.command("run", "--check-principal", "work").stdout, b"4\n-2\n")
+
+    def test_sequence_search_propagates_only_index_absence(self):
+        source = """
+find(list(int8) values, int8 item) { return values.index(item) }
+count_matches(list(int8) values, int8 item) { return values.count(item) }
+"""
+        self.assertIn(b"outcomes none", self.report(source, "find").stdout)
+        self.assertNotIn(b"outcomes none", self.report(source, "count_matches").stdout)
+        cases = [("values.index()", b"expected one positional argument"),
+                 ("values.count(2, 3)", b"expected one positional argument"),
+                 ("values.count(128)", b"literal does not fit int8"),
+                 ('values.index("2")', b"incompatible types")]
+        for expression, diagnostic in cases:
+            with self.subTest(expression=expression):
+                bad = self.report("bad(list(int8) values) { return " + expression + " }", "bad", 1)
+                self.assertIn(diagnostic, bad.stderr)
+
+    def test_sequence_search_preserves_text_taint_and_ordinary_method_dispatch(self):
+        source = """
+tainted int count_input(tainted str text) { return text.count("x") }
+class Fixed { int value; int index(int bias) { return this.value } }
+lookup(Fixed value) { return value.index(3) }
+print(lookup(Fixed(4)), count_input("xx"))
+"""
+        self.assertIn(b"-> tainted int", self.report(source, "count_input").stdout)
+        self.assertNotIn(b"outcomes none", self.report(source, "lookup").stdout)
+        self.assertEqual(self.command("run", "--check-principal", "lookup").stdout, b"4 2\n")
+        bad = self.report('int bad(tainted str text) { return text.count("x") }', "bad", 1)
+        self.assertIn(b"incompatible types", bad.stderr)
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("parts(xs) { return xs[1, 2] }", "parts", 1)
         self.assertIn(b"multi-index access", failure.stderr)
