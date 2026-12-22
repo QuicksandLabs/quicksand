@@ -728,6 +728,48 @@ static void whole_input(State *s) {
     assert(mixed.static_text[0] == mixed.static_text[1] && whole_text_length(mixed.static_text[0]) == 1);
 }
 
+static void whole_text_operations(State *s) {
+    struct { size_t length; unsigned char bytes[3]; } one = {3, {'a', 0, 'b'}};
+    struct { size_t length; unsigned char bytes[2]; } two = {2, {'c', 'd'}};
+    unsigned char *out = NULL, *alias = NULL;
+    assert(rt_concat_whole(s, &out, NULL, NULL) == OK && out && !whole_text_length(out) && s->heap);
+    rt_drop_whole_text(&out);
+    assert(!out && !s->heap);
+    assert(rt_concat_whole(s, &out, (unsigned char *)&one, (unsigned char *)&two) == OK);
+    assert(whole_text_length(out) == 5 && !memcmp(whole_text_chars(out), "a\0bcd", 5));
+    rt_copy_whole_text(&alias, &out);
+    assert(rt_extend_whole(s, &out, out) == OK);
+    assert(whole_text_length(out) == 10 && !memcmp(whole_text_chars(out), "a\0bcda\0bcd", 10));
+    assert(whole_text_length(alias) == 5 && !memcmp(whole_text_chars(alias), "a\0bcd", 5));
+    assert(whole_text_chars(out)[10] == 0 && out != alias);
+    size_t prior = *heap_limit(s), used = s->heap;
+    unsigned char *held = out;
+    *heap_limit(s) = used;
+    assert(rt_concat_whole(s, &out, out, NULL) == ERROR && s->problem == E_MEMORY);
+    assert(out == held && s->heap == used && whole_text_length(out) == 10);
+    rt_catch(s, NULL);
+    struct { size_t length; unsigned char bytes[1024]; } large = {.length = 1024};
+    assert(rt_extend_whole(s, &out, (unsigned char *)&large) == ERROR && s->problem == E_MEMORY);
+    assert(out == held && s->heap == used && whole_text_length(out) == 10);
+    rt_catch(s, NULL);
+    *heap_limit(s) = prior;
+    assert(rt_concat_whole(s, &out, out, NULL) == OK && out != held);
+    assert(whole_text_length(out) == 10 && !memcmp(whole_text_chars(out), "a\0bcda\0bcd", 10));
+    rt_drop_whole_text(&alias);
+    rt_drop_whole_text(&out);
+    assert(!s->heap);
+    size_t length = DIRECT_THRESHOLD + 200;
+    assert(reserve_whole_text(s, &out, length, length));
+    memcpy(out, &length, TEXT_PREFIX);
+    memset(whole_text_chars(out), 42, length);
+    whole_text_chars(out)[length] = 0;
+    assert(rt_extend_whole(s, &out, out) == OK && whole_text_length(out) == length * 2);
+    for (size_t i = 0; i < length * 2; ++i) assert(whole_text_chars(out)[i] == 42);
+    assert(whole_text_chars(out)[length * 2] == 0);
+    rt_drop_whole_text(&out);
+    assert(!s->heap);
+}
+
 static void size_classes(State *s) {
     size_t last = 0;
     unsigned classes = 0;
@@ -1937,6 +1979,7 @@ int main(void) {
     restricted_input(&s);
     integer_input(&s);
     whole_input(&s);
+    whole_text_operations(&s);
     diagnostic_payload(&s);
     page_churn(&s);
     direct_growth(&s);

@@ -88,6 +88,22 @@ scan() heap(0) {{
 }}
 scan()
 """, f"{42 * (loops - loops // 2) + 8 * (loops // 2)}\n".encode()),
+        "whole-text-growth": Case(f"""
+consume() {{
+    tainted int64 total = 0
+    for i in 1..{loops} {{
+        a = read_line(stdin)
+        b = read_line(stdin)
+        combined = a + b
+        saved = combined
+        combined += "!"
+        combined += combined
+        total += combined.len() + saved.len()
+    }}
+    print(total)
+}}
+consume()
+""", f"{35 * loops}\n".encode(), b"sample\nvalue\n" * loops),
         "typed-frame-input": Case(f"""
 collect() stack(4096) {{
     int64 total = 0

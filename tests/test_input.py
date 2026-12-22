@@ -54,6 +54,79 @@ show()
                 self.command("build", "--no-cache", "-j4", target)
                 self.assertEqual((self.work / "main").read_bytes(), first)
 
+    def test_whole_text_concatenation_and_growth(self):
+        self.source("""
+show() {
+    a = read_line(stdin)
+    b = read_line(stdin)
+    combined = a + b
+    print(a, b, combined, combined.len())
+}
+show()
+""")
+        for level in (1, 2, 3, 4):
+            with self.subTest(level=level):
+                target = f"--target=v{level}"
+                listing = self.command("build", "--asm", "--no-cache", target).stdout
+                self.assertIn(b"<rt_concat_whole>", listing)
+                self.assertIn(b"<rt_leave_owned>", listing)
+                self.assertNotRegex(listing, rb"<rt_(?:concat|input|copy|move)>")
+                if level <= 3:
+                    self.assertEqual(self.command("run", target, stdin=b"alpha\nbeta\n").stdout,
+                                     b"alpha beta alphabeta 9\n")
+                    self.assertEqual(self.command("run", target, stdin=b"\n\n").stdout, b"   0\n")
+        self.source("""
+show() {
+    text = read_line(stdin)
+    saved = text
+    text += "!"
+    text += text
+    print(saved, text, text.len())
+}
+show()
+""")
+        listing = self.command("build", "--asm").stdout
+        self.assertIn(b"<rt_extend_whole>", listing)
+        self.assertNotIn(b"<rt_text_extend>", listing)
+        self.assertEqual(self.command("run", stdin=b"alpha\n").stdout, b"alpha alpha!alpha! 12\n")
+        self.assertEqual(self.command("run", stdin=b"\n").stdout, b" !! 2\n")
+        self.source("""
+show() heap(0) { a = read_line(stdin); b = read_line(stdin); print(a + b) }
+match show() { err(OutOfMemory _) => print("rejected") }
+""")
+        self.assertEqual(self.command("run", stdin=b"\n\n").stdout, b"rejected\n")
+        self.assertIn(b"<rt_concat_whole>", self.command("build", "--asm").stdout)
+        self.source("""
+show() heap(0) { a = read_line(stdin); a += ""; print(a.len()) }
+show()
+""")
+        self.assertEqual(self.command("run", stdin=b"\n").stdout, b"0\n")
+        self.source("""
+show() {
+    a = read_line(stdin)
+    b = read_line(stdin)
+    combined = a + b[::-1]
+    print(combined)
+}
+show()
+""")
+        self.assertEqual(self.command("run", stdin=b"abc\ndef\n").stdout, b"abcfed\n")
+        self.assertIn(b"<rt_concat>", self.command("build", "--asm").stdout)
+
+    def test_whole_text_large_self_append(self):
+        self.source("""
+show() {
+    text = read_line(stdin, max=200000)
+    text += text
+    print(text.len(), text)
+}
+show()
+""")
+        line = (b"abcXYZ" * 25000)
+        result = self.command("run", stdin=line + b"\n")
+        self.assertTrue(result.stdout == b"300000 " + line * 2 + b"\n")
+        self.assertIn(b"<rt_extend_whole>", self.command("build", "--asm").stdout)
+
     def test_static_whole_text_choices_and_copy(self):
         self.source("""
 choose() heap(0) {

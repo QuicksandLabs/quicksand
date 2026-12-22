@@ -141,4 +141,17 @@ theorem staticTextWithinFrame (generic owned staticCount index : Nat) (bound : i
   unfold wholeSlotOffset
   omega
 
+theorem wholeCombinedLengthBound (maximum first second : Nat)
+    (firstBound : first ≤ maximum) (secondBound : second ≤ maximum - first) :
+    first + second ≤ maximum := by
+  omega
+
+theorem wholeAppendWithinDestination (old added index : Nat) (bound : index < added) :
+    old + index < old + added := by
+  omega
+
+theorem wholeSelfAppendDisjoint (length source destination : Nat) (sourceBound : source < length) :
+    source < length + destination := by
+  omega
+
 end Quicksand

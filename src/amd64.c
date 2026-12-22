@@ -299,6 +299,11 @@ static void whole_text_address(Encoder *e, unsigned reg, int slot) {
     text_reference(e, reg, *offset - sizeof(uint64_t));
 }
 
+static void whole_text_pointer(Encoder *e, unsigned reg, int slot) {
+    if (e->function->storage[slot].text_home == TEXT_HOME_LITERAL) whole_text_address(e, reg, slot);
+    else load_scalar(e, reg, slot);
+}
+
 static void literal_address(Encoder *e, unsigned reg, const char *text, size_t n) {
     literal_units(e, reg, text, n, 1);
 }
@@ -620,7 +625,8 @@ static bool tight_native_loop(const Instruction *head) {
 static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (omitted_check(op)) return;
     if (op->op == DROP && e->frame_mode != FULL_FRAME) return;
-    unsigned text_home = (op->op == TEXT || op->op == DROP || op->op == COPY || op->op == INPUT) ?
+    unsigned text_home = (op->op == TEXT || op->op == DROP || op->op == COPY || op->op == INPUT ||
+                          op->op == CONCAT || op->op == TEXT_EXTEND) ?
                          e->function->storage[op->dst].text_home : TEXT_HOME_VALUE;
     if ((op->op == TEXT && text_home == TEXT_HOME_LITERAL) ||
         (op->op == DROP && (text_home == TEXT_HOME_LITERAL || text_home == TEXT_HOME_STATIC))) return;
@@ -662,8 +668,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (op->op == COPY && (text_home || e->function->storage[op->a].text_home)) {
         unsigned source_home = e->function->storage[op->a].text_home;
         if (text_home == TEXT_HOME_STATIC && (source_home == TEXT_HOME_STATIC || source_home == TEXT_HOME_LITERAL)) {
-            if (source_home == TEXT_HOME_LITERAL) whole_text_address(e, AX, op->a);
-            else load_scalar(e, AX, op->a);
+            whole_text_pointer(e, AX, op->a);
             store_scalar(e, op->dst, AX);
             return;
         }
@@ -693,6 +698,23 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         check(e, op->target);
         return;
     }
+    if ((op->op == CONCAT || op->op == TEXT_EXTEND) && text_home == TEXT_HOME_OWNED) {
+        if (!e->function->storage[op->a].text_home || !e->function->storage[op->b].text_home)
+            fatal("invalid whole text operation");
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        if (op->op == CONCAT) {
+            whole_text_pointer(e, DX, op->a);
+            whole_text_pointer(e, CX, op->b);
+            invoke_helper(e, op, rt_concat_whole);
+        } else {
+            whole_text_pointer(e, DX, op->b);
+            invoke_helper(e, op, rt_extend_whole);
+        }
+        check(e, op->target);
+        return;
+    }
     if (typed_integer_input(op)) {
         location(e, op->token);
         runtime_context(e, op);
@@ -705,8 +727,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             load_constant(e, CX, (unsigned)op->imm);
         } else if (e->function->storage[op->a].text_home) {
             routine = rt_parse_whole_int;
-            if (e->function->storage[op->a].text_home == TEXT_HOME_LITERAL) whole_text_address(e, SI, op->a);
-            else load_scalar(e, SI, op->a);
+            whole_text_pointer(e, SI, op->a);
             load_constant(e, DX, (unsigned)op->imm);
         } else {
             routine = rt_parse_int;
@@ -725,8 +746,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (op->op == PRINT && (e->function->storage[op->a].text_home)) {
         location(e, op->token);
         runtime_context(e, op);
-        if (e->function->storage[op->a].text_home == TEXT_HOME_LITERAL) whole_text_address(e, SI, op->a);
-        else load_scalar(e, SI, op->a);
+        whole_text_pointer(e, SI, op->a);
         invoke_helper(e, op, e->threaded && (op->imm & END_PRINT) ? rt_thread_print_whole_end : rt_print_whole);
         check(e, op->target);
         return;

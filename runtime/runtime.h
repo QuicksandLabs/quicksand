@@ -467,6 +467,8 @@ void rt_copy_whole_text(unsigned char **dst, unsigned char **src);
 void rt_move_whole_text(unsigned char **dst, unsigned char **src);
 int rt_input_whole(State *s, unsigned char **dst, unsigned max);
 ScalarNumber rt_parse_whole_int(State *s, unsigned char *header, Type type);
+int rt_concat_whole(State *s, unsigned char **dst, unsigned char *a, unsigned char *b);
+int rt_extend_whole(State *s, unsigned char **dst, unsigned char *suffix);
 int rt_text_extend(State *s, Value *dst, Value *source, Value *suffix);
 int rt_text_set(State *s, Value *base, Value *value, Value *index, unsigned flags);
 int rt_text_repeat(State *s, Value *dst, Value *text, Value *count, unsigned type);
