@@ -15,6 +15,11 @@ class ReleaseRunnerTests(unittest.TestCase):
         for jobs in range(len(stages), 13):
             self.assertEqual(sum(worker_counts(stages, jobs).values()), jobs)
         self.assertEqual(set(worker_counts(stages, 2).values()), {1})
+        self.assertEqual(worker_counts(stages, 10),
+                         {"fuzz": 4, "sanitize": 3, "gcc-test": 1, "examples": 1, "clang-test": 1})
+        with_proof = [*stages, "proof"]
+        self.assertEqual(sum(worker_counts(with_proof, 12).values()), 12)
+        self.assertGreaterEqual(worker_counts(with_proof, 12)["proof"], 2)
 
     def test_clean_snapshot_replaces_only_owned_lane(self):
         with tempfile.TemporaryDirectory() as path:

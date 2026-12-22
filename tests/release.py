@@ -19,10 +19,12 @@ CLANG_TESTS = ("test_compiler", "test_lambdas", "test_native_integer",
 
 def worker_counts(lanes, capacity):
     counts = {name: 1 for name in lanes}
-    heavy = [name for name in ("fuzz", "sanitize", "gcc-test", "proof") if name in counts]
+    weights = {"fuzz": 7, "sanitize": 4, "gcc-test": 2, "proof": 3}
+    heavy = [name for name in weights if name in counts]
     if heavy:
-        for i in range(max(0, capacity - len(lanes))):
-            counts[heavy[i % len(heavy)]] += 1
+        for _ in range(max(0, capacity - len(lanes))):
+            lane = max(heavy, key=lambda name: weights[name] / counts[name])
+            counts[lane] += 1
     return counts
 
 
