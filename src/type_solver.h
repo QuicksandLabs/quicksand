@@ -141,6 +141,7 @@ TypeTermId type_format_operation(TypeSolver *s, TypeTermId value, Module *module
 TypeTermId type_address_operation(TypeSolver *s, TypeTermId value, bool read_only, Module *module, Token *site);
 const TypeOperation *type_operations(const TypeSolver *s);
 void type_operator_effect_row(TypeSolver *s, EffectRowId row);
+void type_method_read_only(TypeSolver *s, bool read_only);
 void type_infer_overloads(TypeSolver *s, TypeOverloadInference inference, void *context);
 void type_check_operators(TypeSolver *s);
 const TypeStore *type_stores(const TypeSolver *s);

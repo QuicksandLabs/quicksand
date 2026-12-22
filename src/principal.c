@@ -3,6 +3,7 @@
 #include "arguments.h"
 #include "incremental.h"
 #include "context.h"
+#include "pipeline.h"
 #include "effects.h"
 #include <string.h>
 
@@ -980,6 +981,15 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             type_effect_add(s->solver, scope->effects, 0, true);
             result = type_method_operation(s->solver, callee, args, count, scope->function->module,
                                                     n->name, n->token);
+            Node *root = n->a;
+            while (root->kind == INDEX || root->kind == FIELD) root = root->a;
+            bool writable = root->kind == DEREFERENCE;
+            if (root->kind == IDENT) {
+                const FlowBinding *local = local_binding(scope->locals, root->token);
+                writable = local ? local->writable : scope_parameter(scope->function, root->token) >= 0 &&
+                                                     !constant_name(root->token);
+            }
+            type_method_read_only(s->solver, !writable);
             type_operator_effect_row(s->solver, scope->effects);
             return result;
         }
@@ -2115,7 +2125,7 @@ static void solve_inference(Inference *s, const TypeTerm *type, Token *site) {
         error(site, "recursive principal inference needs a result grounded in a parameter or concrete type");
 }
 
-static Type call_shape(Program *p, Function *f, const Type *args, TypeSolver *solver) {
+static Type call_shape(Program *p, Function *f, const Type *args, TypeSolver *solver, bool *recursive) {
     Inference s = {.solver = solver, .program = p};
     TypeTerm scheme = *type_term(s.solver, infer_function(&s, f, NULL, 0, NULL));
     Type bindings[MAX_ARGS] = {0};
@@ -2143,11 +2153,27 @@ static Type call_shape(Program *p, Function *f, const Type *args, TypeSolver *so
     type_check_indexes(s.solver, true);
     type_check_stores(s.solver, true);
     type_check_same(s.solver, true);
+    if (recursive) *recursive = s.cyclic;
     return type_single_atom(s.solver, scheme.result);
 }
 
 void principal_check_call(Program *p, Function *f, const Type *args) {
-    (void)call_shape(p, f, args, type_solver());
+    (void)call_shape(p, f, args, type_solver(), NULL);
+}
+
+Type principal_recursive_seed(Program *p, Function *f, const Type *args) {
+    if (p->skip_type_seed || p->contexts || p->library || p->cpu_regions) return UNKNOWN;
+    Failure *failure = allocate(sizeof(*failure));
+    Failure *previous = catch_errors(failure);
+    if (setjmp(failure->resume)) {
+        catch_errors(previous);
+        if (!failure->location.source) fatal("%s", failure->message);
+        return UNKNOWN;
+    }
+    bool recursive = false;
+    Type result = call_shape(p, f, args, type_solver(), &recursive);
+    catch_errors(previous);
+    return recursive ? result : UNKNOWN;
 }
 
 /*

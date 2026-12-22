@@ -413,6 +413,11 @@ void type_operator_effect_row(TypeSolver *s, EffectRowId row) {
     s->last_operation->has_evaluation = true;
 }
 
+void type_method_read_only(TypeSolver *s, bool read_only) {
+    if (!s->last_operation || !s->last_operation->method) fatal("invalid method constraint");
+    s->last_operation->read_only = read_only;
+}
+
 void type_infer_overloads(TypeSolver *s, TypeOverloadInference inference, void *context) {
     s->overload_inference = inference;
     s->overload_context = context;
@@ -506,6 +511,40 @@ static Type text_method_representation(TypeSolver *s, const TypeOperation *op, T
     return edge ? BOOL | (receiver & TAINT) : receiver;
 }
 
+static Type list_mutation_representation(TypeSolver *s, const TypeOperation *op, Type receiver, bool constrain) {
+    bool append = is(op->method, "append"), extend = is(op->method, "extend");
+    bool insert = is(op->method, "insert"), remove = is(op->method, "remove"), pop = is(op->method, "pop");
+    bool clear = is(op->method, "clear"), reverse = is(op->method, "reverse"), sort = is(op->method, "sort");
+    if (!append && !extend && !insert && !remove && !pop && !clear && !reverse && !sort) return UNKNOWN;
+    if (op->read_only) error(op->site, "cannot change immutable list storage in principal inference");
+    unsigned expected = insert ? 2 : append || extend || remove || (pop && op->count) ? 1 : 0;
+    if (op->count != expected) error(op->site, "%s expects %u arguments", op->method->text, expected);
+    Type item = element(receiver);
+    if (sort && (list_depth(receiver) != 1 || (!integer(item) && !floating(item) && !string(item))))
+        return UNKNOWN;
+    bool indexed = insert || remove || (pop && op->count);
+    if (indexed) {
+        Type index = type_single_atom(s, op->arguments[0]);
+        if (!index) return UNKNOWN;
+        if (!integer(index) || (index & WRAP))
+            error(op->site, "index must be an integer with checked arithmetic in principal inference");
+    }
+    if (constrain) {
+        if (append || insert) {
+            TypeTermId target = type_atom(s, item, op->site);
+            type_require_store(s, op->arguments[insert ? 1 : 0], target, op->site);
+        } else if (extend) {
+            TypeTermId target = type_atom(s, receiver, op->site);
+            type_require_store(s, op->arguments[0], target, op->site);
+        }
+        if (op->has_evaluation && !clear) {
+            type_reason_add(s, op->evaluation, (1u << E_MEMORY) | (indexed || pop ? 1u << P_INDEX : 0));
+            type_effect_add(s, op->evaluation, 1u << EFFECT_ALLOC, false);
+        }
+    }
+    return remove || pop ? item : VOID;
+}
+
 static Type method_representation(TypeSolver *s, const TypeOperation *op, bool constrain) {
     Type receiver = type_single_atom(s, op->left);
     if (receiver && is(op->method, "len") && !op->count) {
@@ -551,6 +590,10 @@ static Type method_representation(TypeSolver *s, const TypeOperation *op, bool c
             }
             return list_type(op->site, item) | table_taint(receiver);
         }
+    }
+    if (!op->requirement && type_plain_list(receiver)) {
+        Type changed = list_mutation_representation(s, op, receiver, constrain);
+        if (changed) return changed;
     }
     if (!op->requirement && type_plain_list(receiver) && !op->count &&
         (is(op->method, "sum") || is(op->method, "min") || is(op->method, "max"))) {

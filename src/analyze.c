@@ -304,6 +304,7 @@ Instance *specialize_layout(Program *program, Function *f, Type *args, int depth
                 bool recursive = false;
                 Type seed = principal_result_seed(program, f, function_body(program, f), i->args, &recursive);
                 if (recursive) i->result = i->seed_result = seed;
+                if (!i->result) i->result = i->seed_result = principal_recursive_seed(program, f, i->args);
             }
             if (!i->result) error(f->name, "recursive result is unresolved, annotate '%s'", f->name->text);
         }

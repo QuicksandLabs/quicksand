@@ -83,6 +83,65 @@ print(first(true, 7), second(true, false))
         old = self.command("check", "--no-type-seed", status=1)
         self.assertIn(b"recursive result is unresolved", old.stderr)
 
+    def test_default_recursive_solver_infers_lists_records_and_text_without_annotation(self):
+        source = """
+struct Box { int n }
+total(list(int) xs, int n) {
+    if n > 0 { return xs[n-1] + total(xs,n-1) }
+    return 0
+}
+record_total(Box box, int n) {
+    if n > 0 { return box.n + record_total(box,n-1) }
+    return 0
+}
+repeat(str text, int n) {
+    if n > 0 { return text + repeat(text,n-1) }
+    return ""
+}
+build(list(int) xs, int n) {
+    if n > 0 {
+        mut tail = build(xs,n-1)
+        tail.append(xs[n-1])
+        return tail
+    }
+    let list(int) empty = []
+    return empty
+}
+print(total([1,2,3],3),record_total(Box(4),3),repeat("ab",3),build([1,2,3],3))
+"""
+        self.source(source)
+        report = self.command("lower", "--inference").stdout
+        for name, type in ((b"total", b"int"), (b"record_total", b"int"),
+                           (b"repeat", b"str"), (b"build", b"list(int)")):
+            self.assertIn(name + b": recursive seed result " + type, report)
+        self.assertEqual(self.command("run", "--no-cache").stdout, b"6 12 ababab [1, 2, 3]\n")
+        self.assertIn(b"recursive result is unresolved", self.command("check", "--no-type-seed", status=1).stderr)
+
+    def test_default_recursive_solver_handles_mutual_collection_input_and_fails_closed(self):
+        self.source("""
+first(list(int) xs,int n) {
+    if n > 0 { return xs[n-1] + second(xs,n-1) }
+    return 0
+}
+second(list(int) xs,int n) {
+    if n > 0 { return xs[n-1] + first(xs,n-1) }
+    return 0
+}
+print(first([1,2,3,4],4))
+""")
+        self.assertEqual(self.command("run").stdout, b"10\n")
+        self.source("bad(list(int) xs) { return bad(xs)+1 }\nprint(bad([1]))")
+        self.assertIn(b"recursive result is unresolved", self.command("check", status=1).stderr)
+        self.source("""
+bad(list(int) xs,int n) {
+    if n > 0 { return xs[n-1]+bad(xs,n-1) }
+    if n == 0 { return 0 }
+    return true
+}
+print(bad([1],1))
+""")
+        self.assertIn(b"recursive result is unresolved", self.command("check", status=1).stderr)
+
     def test_recursive_results_after_the_base_case_match_existing_binaries(self):
         self.source("""
 first(flag, value) {
@@ -2213,6 +2272,32 @@ print(lookup(Fixed(4)), count_input("xx"))
         self.assertEqual(self.command("run", "--check-principal", "lookup").stdout, b"4 2\n")
         bad = self.report('int bad(tainted str text) { return text.count("x") }', "bad", 1)
         self.assertIn(b"incompatible types", bad.stderr)
+
+    def test_principal_list_mutators_preserve_storage_and_effects(self):
+        self.source("""
+change(int n) {
+    mut data = [1,2]
+    data.append(n)
+    data.extend([4,5])
+    data.insert(1,9)
+    let old = data.remove(1)
+    let last = data.pop()
+    data.reverse()
+    data.sort()
+    print(data,old,last)
+    data.clear()
+    return data.len()
+}
+print(change(3))
+""")
+        report = self.command("lower", "--principal", "change").stdout
+        self.assertIn(b"err(OutOfMemory)", report)
+        self.assertIn(b"panic(OutOfBounds)", report)
+        self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"[1, 2, 3, 4] 9 5\n0\n")
+        self.source("bad(list(int8) xs) { mut data = xs; data.append((int64)256); return data }\nprint(bad([(int8)1]))")
+        self.assertIn(b"incompatible store type", self.command("check", "--check-principal", "bad", status=1).stderr)
+        self.source("bad(list(int) xs) { let data = xs; data.append(1); return data }\nprint(bad([1]))")
+        self.assertIn(b"immutable list storage", self.command("check", "--check-principal", "bad", status=1).stderr)
 
     def test_sorted_preserves_narrow_layout_and_leaves_source_unchanged(self):
         source = """
