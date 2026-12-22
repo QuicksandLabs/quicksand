@@ -1677,6 +1677,11 @@ void select_typed_register_results(Program *p) {
             valid = op->native && op->a && !op->split_result && abi_scalar(instruction_type(op->imm));
         }
         i->typed_register_result = valid && returns;
+        // Small typed packets are two integer-class ABI words at most. The
+        // borrowed whole-text leaf instead directly addresses its packet.
+        size_t words = typed_argument_packet_word(typed_pair_arguments(i), (size_t)i->arguments);
+        if (i->typed_register_result && !i->typed_text_borrowed && words && words <= 2)
+            i->typed_register_arguments = (uint8_t)words;
     }
 }
 

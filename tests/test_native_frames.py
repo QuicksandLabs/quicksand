@@ -28,10 +28,15 @@ class LeafFrames(CompilerCase):
                         '_Static_assert(sizeof(RegisterResult) == 16 && offsetof(RegisterResult, bits) == 8, "register result ABI");']
         for name in names:
             pattern = rb"(?:call |noinline )" + name.encode() + rb", typed argument frame ABI[^\n]*, register scalar result"
-            if re.search(pattern, lowering):
-                declarations.append(f"""extern RegisterResult {name}(State *, Value *, Value *);
+            match = re.search(pattern + rb"(?:, ([12])-word register arguments)?", lowering)
+            if match:
+                words = int(match[1]) if match[1] else 0
+                signature = ", ".join(["uint64_t"] * words) if words else "Value *"
+                arguments = ", ".join(f"packet[{j}]" for j in range(words)) if words else "args"
+                unpack = "    const uint64_t *packet = (const uint64_t *)(const void *)args;\n" if words else ""
+                declarations.append(f"""extern RegisterResult {name}(State *, Value *, {signature});
 static int call_{name}(State *s, Value *out, Value *args) {{
-    RegisterResult r = {name}(s, 0, args);
+{unpack}    RegisterResult r = {name}(s, 0, {arguments});
     if (!r.status && out) out->bits = r.bits;
     return (int)r.status;
 }}""")

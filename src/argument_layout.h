@@ -43,6 +43,20 @@ static inline PacketScalarOrder packet_scalar_order(unsigned dx_source, unsigned
     return dx_source == cx ? SCALAR_SWAP : SCALAR_CX_FIRST;
 }
 
+// Incoming register words must survive simultaneous placement into their
+// allocated destinations. Zero means that no register home is required.
+static inline PacketScalarOrder packet_register_order(unsigned first_target, unsigned second_target,
+                                                      unsigned first_source, unsigned second_source) {
+    if (first_target != second_source || !second_target) return SCALAR_DX_FIRST;
+    return second_target == first_source ? SCALAR_SWAP : SCALAR_CX_FIRST;
+}
+
+// A register-result frame does not save the old result-pointer register.
+// Preserve the normal 16-byte call alignment after the shorter save set.
+static inline unsigned typed_frame_padding(unsigned saved, bool register_result) {
+    return ((saved + register_result) & 1) * 8;
+}
+
 typedef struct {
     size_t dependent, next;
 } ArgumentDependency;

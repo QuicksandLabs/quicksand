@@ -304,6 +304,34 @@ print(work(2))
         self.assertNotIn(b"<rt_stack_probe>",body)
         self.assertIn(b"statically bounded stack guard",self.command("stack").stdout)
 
+    def test_small_typed_register_packets_preserve_argument_order_and_span_words(self):
+        self.source("""
+noinline read_fixed(int xs[4]) { return xs[1]+xs[3] }
+noinline left(int n, int xs[4]) { return n+xs[0] }
+noinline right(int xs[4], int n) { return xs[3]-n }
+noinline both(int xs[4], int ys[4]) { return xs[0]+ys[3] }
+noinline scalar_pair(int a, int b) { int values[2]=[a,b]; return values.sum() }
+noinline span(list(int) xs) { return xs[0] }
+work(int n) {
+    int xs[4]=[n,2,3,4]
+    int ys[4]=[n,2,3,4]
+    return read_fixed(xs),left(n+1,xs),right(ys,n+2),both(xs,ys),scalar_pair(n,n+1)
+}
+print(work(7))
+xs = [2,3,4,5,6,7,8]
+print(span(xs[::-2]),span(xs[:3]))
+match span(xs[:0]) { panic(e) => print(e) ok(v) => print(v) }
+print(span(xs[::-1]))
+""")
+        expected=b'(6, 15, -5, 11, 15)\n8 2\nOutOfBounds\n8\n'
+        self.assertEqual(self.command("run").stdout,expected)
+        self.assertEqual(self.command("run","--no-cache").stdout,expected)
+        import re
+        report=self.command("lower").stdout
+        for name in (b"read_fixed",b"left",b"right",b"both",b"scalar_pair",b"span"):
+            words=b"1" if name==b"read_fixed" else b"2"
+            self.assertRegex(report,rb"noinline "+name+rb", typed argument frame ABI[^\n]*, "+words+rb"-word register arguments")
+
     def test_typed_call_register_results_preserve_scalar_bits_and_failure(self):
         self.source("""
 noinline read_long(int64 xs[2], int index) { return xs[index] }

@@ -77,5 +77,31 @@ int main(void) {
         cx = scalar_value(cx_source, dx, cx, cx_other);
     }
     assert(dx == expected_dx && cx == expected_cx);
+    unsigned first_target = (unsigned)(nondet_uint64_t() & 3);
+    unsigned second_target = (unsigned)(nondet_uint64_t() & 3);
+    uint64_t words_in[4] = {0, nondet_uint64_t(), nondet_uint64_t(), nondet_uint64_t()};
+    uint64_t first_value = words_in[1], second_value = words_in[2];
+    if (!first_target || !second_target || first_target != second_target) {
+        order = packet_register_order(first_target, second_target, 1, 2);
+        if (order == SCALAR_SWAP) {
+            uint64_t temp = words_in[1];
+            words_in[1] = words_in[2];
+            words_in[2] = temp;
+        } else if (order == SCALAR_CX_FIRST) {
+            words_in[second_target] = words_in[2];
+            words_in[first_target] = words_in[1];
+        } else {
+            if (first_target) words_in[first_target] = words_in[1];
+            if (second_target) words_in[second_target] = words_in[2];
+        }
+        if (first_target) assert(words_in[first_target] == first_value);
+        if (second_target) assert(words_in[second_target] == second_value);
+    }
+    unsigned saved = (unsigned)(nondet_uint64_t() & 3);
+    bool register_result = (nondet_uint64_t() & 1) != 0;
+    unsigned save_bytes = (3 + saved - register_result) * 8;
+    unsigned pad = typed_frame_padding(saved, register_result);
+    assert(pad == 0 || pad == 8);
+    assert((8 + save_bytes + pad) % 16 == 0);
     return 0;
 }

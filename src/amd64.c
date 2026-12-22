@@ -524,7 +524,7 @@ static void check(Encoder *e, Label *target) {
 }
 
 static unsigned frame_header(Instance *i, bool leaf) {
-    return (leaf ? 0 : FRAME_HEADER) + ((i->saved + i->typed_register_result) & 1) * 8 +
+    return (leaf ? 0 : FRAME_HEADER) + typed_frame_padding(i->saved, i->typed_register_result) +
            (i->tail_slots ? 16 : 0);
 }
 
@@ -801,6 +801,74 @@ static void runtime_scalar_context(Encoder *e, Instruction *op, int dx, int cx) 
         if (cx) load_scalar(e, CX, cx);
     }
     context(e);
+}
+
+// A one-word packet is a scalar, a whole-text header address, or a
+// fixed typed array pointer. Compute pointer words before assigning context.
+static void typed_single_word(Encoder *e, Instance *callee, int index, int slot) {
+    if (typed_list_argument(callee, index)) {
+        if (!typed_fixed_argument(callee, index)) fatal("multiword borrowed list argument");
+        borrowed_span_pointer(e, slot);
+    } else if (typed_text_argument(callee, index)) {
+        if (typed_text_span_argument(callee, index)) fatal("multiword borrowed text argument");
+        if (e->function->storage[slot].text_home) whole_text_pointer(e, AX, slot);
+        else {
+            frame_access(e, 0x8b, AX, displacement(e, slot) + 16);
+            Label *empty = allocate(sizeof(Label));
+            encode(e, 0x48, 0x85, 0xc0);
+            branch(e, 0x84, empty);
+            load_scalar(e, AX, slot);
+            encode(e, 0x48, 0x83, 0xe8, sizeof(uint64_t));
+            mark(e, empty);
+        }
+    } else load_scalar(e, AX, slot);
+}
+
+// Register packets use the same word order as the memory packet. No
+// temporary frame is necessary for the common small native argument shapes.
+static bool typed_register_packet(Encoder *e, Instruction *op) {
+    Instance *callee = op->callee;
+    unsigned words = callee->typed_register_arguments;
+    if (!words) return false;
+    if (op->pins || op->dispatch || op->tail) fatal("invalid typed register packet");
+    int slot = op->a;
+    if (callee->arguments == 1) {
+        if (words == 2) {
+            if (typed_list_argument(callee, 0))
+                borrowed_span_words(e, slot, callee->typed_list_strides[0], typed_list_width(callee, 0));
+            else if (typed_text_span_argument(callee, 0)) text_span_words(e, slot, AX, DX);
+            else fatal("invalid typed span packet");
+            move_scalar(e, CX, DX, false);
+            move_scalar(e, DX, AX, false);
+        } else {
+            typed_single_word(e, callee, 0, slot);
+            move_scalar(e, DX, AX, false);
+        }
+    } else {
+        if (words != 2 || callee->arguments != 2 || typed_pair_arguments(callee))
+            fatal("invalid typed register word count");
+        // Two scalar sources may live in each other's destination registers.
+        // Whole-text header sources retain the ordinary packet staging path.
+        if (callee->typed_text_arguments) return false;
+        bool first = typed_list_argument(callee, 0), second = typed_list_argument(callee, 1);
+        if (!first && !second) {
+            runtime_scalar_context(e, op, slot, slot + 1);
+            return true;
+        }
+        if (!first) {
+            load_scalar(e, CX, slot);
+            typed_single_word(e, callee, 1, slot + 1);
+            move_scalar(e, DX, CX, false);
+            move_scalar(e, CX, AX, false);
+        } else {
+            typed_single_word(e, callee, 1, slot + 1);
+            move_scalar(e, CX, AX, false);
+            typed_single_word(e, callee, 0, slot);
+            move_scalar(e, DX, AX, false);
+        }
+    }
+    context(e);
+    return true;
 }
 
 static void invoke_helper(Encoder *e, Instruction *op, size_t id) {
@@ -2238,6 +2306,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             return;
         }
         if (op->callee->typed_arguments) {
+            if (typed_register_packet(e, op)) {
+                call_instance(e, op->callee);
+                check(e, op->target);
+                if (op->dst) store_scalar(e, op->dst, DX);
+                return;
+            }
             bool direct = typed_argument_direct(e->function, op);
             unsigned reserve = direct ? 0 : (unsigned)typed_argument_packet_bytes(typed_pair_arguments(op->callee),
                                                                                   (size_t)op->callee->arguments);
@@ -2270,18 +2344,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                         address_bytes(e, SP, DX, offset + sizeof(uint64_t));
                         continue;
                     }
-                    if (typed_text_argument(op->callee, j)) {
-                        if (e->function->storage[slot].text_home) whole_text_pointer(e, AX, slot);
-                        else {
-                            frame_access(e, 0x8b, AX, displacement(e, slot) + 16);
-                            Label *empty = allocate(sizeof(Label));
-                            encode(e, 0x48, 0x85, 0xc0);
-                            branch(e, 0x84, empty);
-                            load_scalar(e, AX, slot);
-                            encode(e, 0x48, 0x83, 0xe8, sizeof(uint64_t));
-                            mark(e, empty);
-                        }
-                    } else load_scalar(e, AX, slot);
+                    typed_single_word(e, op->callee, j, slot);
                     encode(e, 0x48, 0x89);
                     address_bytes(e, SP, AX, offset);
                 }
@@ -2291,7 +2354,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 if ((op->callee->typed_text_result || op->callee->typed_list_result) && !op->dst) load_constant(e, SI, 0);
                 else address(e, SI, op->dst);
             }
-            if (direct) address(e, DX, op->a);
+            if (op->callee->typed_register_arguments) {
+                if (direct) address(e, AX, op->a);
+                else encode(e, 0x48, 0x89, 0xe0);
+                encode(e, 0x48, 0x8b, 0x10);
+                if (op->callee->typed_register_arguments == 2) encode(e, 0x48, 0x8b, 0x48, 8);
+            } else if (direct) address(e, DX, op->a);
             else encode(e, 0x48, 0x89, 0xe2);
             call_instance(e, op->callee);
             adjust_frame(e, reserve, false);
@@ -2538,6 +2606,43 @@ static void account_stack(Encoder *e, unsigned budget, bool enter) {
     word(e, budget);
 }
 
+static void typed_register_homes(Encoder *e, Instance *i) {
+    unsigned incoming[] = {DX, CX}, target[] = {0, 0};
+    uint64_t pairs = typed_pair_arguments(i);
+    for (int j = 1; j <= i->arguments; ++j) {
+        Storage slot = i->storage[j];
+        size_t word = typed_argument_packet_word(pairs, (size_t)j - 1);
+        if (word >= i->typed_register_arguments) fatal("invalid typed register home");
+        unsigned src = incoming[word];
+        if (typed_list_argument(i, j - 1) || typed_text_span_argument(i, j - 1)) {
+            frame_access(e, 0x89, src, displacement(e, j));
+            if (!typed_fixed_argument(i, j - 1)) {
+                if (word + 1 >= i->typed_register_arguments) fatal("invalid typed register span");
+                frame_access(e, 0x89, incoming[word + 1], displacement(e, j) + sizeof(uint64_t));
+                target[word + 1] = slot.length_reg;
+            }
+        } else {
+            if (slot.reg == IMMEDIATE) fatal("invalid typed argument register");
+            if (slot.offset || slot.zero_offset) frame_access(e, 0x89, src, displacement(e, j));
+            target[word] = slot.reg;
+        }
+    }
+    // Store all memory homes before overwriting either incoming register.
+    // Then perform a simultaneous register move, including a two-cycle.
+    PacketScalarOrder order = packet_register_order(target[0], target[1], DX, CX);
+    if (order == SCALAR_SWAP) {
+        move_scalar(e, AX, DX, false);
+        move_scalar(e, DX, CX, false);
+        move_scalar(e, CX, AX, false);
+    } else if (order == SCALAR_CX_FIRST) {
+        move_scalar(e, target[1], CX, false);
+        move_scalar(e, CX, DX, false);
+    } else {
+        if (target[0]) move_scalar(e, target[0], DX, false);
+        if (target[1]) move_scalar(e, target[1], CX, false);
+    }
+}
+
 static void function(Encoder *e, Instance *i) {
     e->function = i;
     e->encoding = i->function->optimize_size ? ENCODE_SHORT : 0;
@@ -2575,7 +2680,7 @@ static void function(Encoder *e, Instance *i) {
     unsigned header = e->frame_mode == BORROWED_ARGUMENTS ? 0 : frame_header(i, leaf);
     encode(e, 0x49, 0x89, 0xfc);
     if (!i->typed_register_result) encode(e, 0x49, 0x89, 0xf5);
-    if (i->arguments) encode(e, 0x48, 0x89, 0xd3);
+    if (i->arguments && !i->typed_register_arguments) encode(e, 0x48, 0x89, 0xd3);
     if (accounted) account_stack(e, budget, true);
     if (!leaf) {
         load_constant(e, SI, budget);
@@ -2591,7 +2696,7 @@ static void function(Encoder *e, Instance *i) {
         check(e, done);
     }
     adjust_frame(e, leaf ? frame + header : frame, true);
-    if (!borrow && i->arguments) encode(e, 0x48, 0x89, 0xde);
+    if (!borrow && i->arguments && !i->typed_register_arguments) encode(e, 0x48, 0x89, 0xde);
     if (frame && e->frame_base == BX) encode(e, 0x48, 0x89, 0xe3);
     _Static_assert(SLOT_SIZE == 32, "two 16-byte stores per frame slot");
     unsigned text_slots = i->whole_slots + i->static_text_slots + 2 * i->packed_slots + i->borrowed_span_words +
@@ -2637,7 +2742,8 @@ static void function(Encoder *e, Instance *i) {
     }
     if (uses_pin(i, PIN_STATE)) frame_access(e, 0x89, 12, frame - 16);
     if (uses_pin(i, PIN_RESULT)) frame_access(e, 0x89, 13, frame - 8);
-    for (int j = 1; j <= i->arguments; ++j) {
+    if (i->typed_register_arguments) typed_register_homes(e, i);
+    else for (int j = 1; j <= i->arguments; ++j) {
         Storage slot = i->storage[j];
         unsigned reg = slot.reg;
         if (i->typed_arguments) {
