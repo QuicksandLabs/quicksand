@@ -201,7 +201,7 @@ static const char *instruction(Program *p, Instruction *op) {
         if (op->callee->function->parallel) return "parallel counted loop, single chunk on caller";
         if (inline_call(op)) return format("inline %s", op->callee->function->name->text);
         if (op->callee->compact_call) {
-            bool aggregate = false;
+            bool aggregate = record(op->callee->result) != NULL;
             for (int j = 0; j < op->callee->function->count; ++j)
                 aggregate |= record(op->callee->args[j]) != NULL;
             return format("%s%s, %s register ABI", op->callee->function->inlining == NOINLINE_CALL ? "noinline " : "call ",

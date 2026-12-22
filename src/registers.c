@@ -89,15 +89,19 @@ static bool compact_arguments(Instance *i) {
     return slots == i->arguments;
 }
 
+static bool compact_result(Instance *i) {
+    return (i->results == 1 && (i->result == VOID || i->result == NEVER || abi_scalar(i->result))) ||
+           scalar_aggregate_result(i);
+}
+
 static bool compact_signature(Instance *i) {
     Function *f = i->function;
     if (i->exported || i->external_variant || i->entry_dispatch || i->thread_entry || i->profile ||
         i->resources || i->pointers || i->recursive || i->tail_loop || i->tail_slots ||
         i->needs_cleanup || i->arrays || i->receiver_result || f->receiver || f->stack || f->heap || f->recursion ||
-        f->inlining == INLINE_CALL || f->test || i->results != 1)
+        f->inlining == INLINE_CALL || f->test)
         return false;
-    if (i->result != VOID && i->result != NEVER && !abi_scalar(i->result)) return false;
-    return compact_arguments(i);
+    return compact_result(i) && compact_arguments(i);
 }
 
 static bool compact_body(Instance *i, bool before_flow) {
@@ -117,7 +121,7 @@ static bool compact_body(Instance *i, bool before_flow) {
                 return false;
             break;
         case FINISH:
-            if (op->a && (!direct(op) || !abi_scalar(op->imm))) return false;
+            if (op->a && (!direct(op) || (!abi_scalar(op->imm) && !scalar_aggregate_result(i)))) return false;
             break;
         case COPY:
             if (before_flow && op->a && plain_result(op->imm)) break;
@@ -135,8 +139,7 @@ static bool compact_body(Instance *i, bool before_flow) {
 void prepare_compact_body(Instance *i) {
     if (i->compact_raw_known) return;
     i->compact_raw_known = true;
-    if (i->results != 1 || !compact_arguments(i) ||
-        (i->result != VOID && i->result != NEVER && !abi_scalar(i->result))) return;
+    if (!compact_arguments(i) || !compact_result(i)) return;
     i->compact_raw_safe = compact_body(i, true);
 }
 
@@ -160,7 +163,7 @@ bool compact_calls_allowed(Program *p) {
     for (Instance *i = p->instances; i; i = i->next)
         for (Instruction *op = i->first; op; op = op->next)
             if (op->op == INVOKE && !op->dispatch && !op->tail && !op->receiver &&
-                (abi_scalar(op->callee->result) || op->callee->result == VOID || op->callee->result == NEVER))
+                compact_result(op->callee))
                 return true;
     return false;
 }
@@ -829,7 +832,9 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             *leaf = false;
         fn->reads_cpu |= operation_cpu(op);
         if (op->native && op->op == FINISH && !op->split_result && record(op->imm)) {
-            fixed(ranges, op, false);
+            if (fn->compact_call && scalar_aggregate_result(fn)) {
+                for (int j = 0; j < fn->results; ++j) touch(&ranges[op->a + j], pc, block, weight, false);
+            } else fixed(ranges, op, false);
             ++block;
             continue;
         }
@@ -861,7 +866,9 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 if (fn->call_stack_bytes < outgoing) fn->call_stack_bytes = outgoing;
                 for (int j = 0; j < op->callee->arguments; ++j)
                     touch(&ranges[op->a + j], pc, block, weight, false);
-                if (op->dst && abi_scalar(op->callee->result)) touch(&ranges[op->dst], pc, block + 1, weight, true);
+                if (op->dst && (abi_scalar(op->callee->result) || scalar_aggregate_result(op->callee)))
+                    for (int j = 0; j < op->callee->results; ++j)
+                        touch(&ranges[op->dst + j], pc, block + 1, weight, true);
             } else if (whole_text && op->op == VIEW) {
                 ranges[op->dst].pinned = true;
                 ranges[op->a].pinned = true;

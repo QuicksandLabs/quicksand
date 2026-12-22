@@ -25,6 +25,50 @@ static Type argument_type(Instance *i, int slot) {
     fatal("invalid compact argument");
 }
 
+typedef struct {
+    uint8_t classes[2], offsets[SCALAR_AGGREGATE_BYTES];
+    bool integral;
+} AggregateResult;
+
+static bool result_fields(Record *r, unsigned offset, unsigned first, AggregateResult *plan) {
+    if (!r->count || r->packed || r->has_subclass) return false;
+    for (int j = 0; j < r->count; ++j) {
+        Field f = r->fields[j];
+        unsigned at = offset + f.byte_offset, index = first + (unsigned)f.offset;
+        Record *child = record(f.type);
+        if (child) {
+            if (!result_fields(child, at, index, plan)) return false;
+            continue;
+        }
+        Type type = unit_storage(f.type);
+        if (!scalar_type(type)) return false;
+        unsigned bytes = (unsigned)layout_size(type, false);
+        if (!scalar_result_field(at, bytes, index)) return false;
+        uint8_t kind = floating(type) ? FOREIGN_REAL : FOREIGN_INTEGER;
+        if (kind == FOREIGN_REAL) plan->integral = false;
+        if (plan->classes[at / 8] < kind) plan->classes[at / 8] = kind;
+        plan->offsets[index] = (uint8_t)at;
+    }
+    return true;
+}
+
+static bool aggregate_result(Instance *i, AggregateResult *plan) {
+    Record *r = record(i->result);
+    if (!r || !plain_result(i->result) || r->bytes > SCALAR_AGGREGATE_BYTES ||
+        r->slots != i->results || r->slots > SCALAR_AGGREGATE_BYTES) return false;
+    *plan = (AggregateResult){.integral = true};
+    return result_fields(r, 0, 0, plan);
+}
+
+bool scalar_aggregate_result(Instance *i) {
+    AggregateResult plan;
+    return aggregate_result(i, &plan);
+}
+
+static bool result_uses_dx(const AggregateResult *plan) {
+    return plan->classes[0] == FOREIGN_INTEGER && plan->classes[1] == FOREIGN_INTEGER;
+}
+
 static unsigned convention(Instance *i, uint8_t *places);
 
 static bool compact_input(Instruction *op) {
@@ -150,6 +194,21 @@ static void precision(ScalarSlot *slot, Type type) {
 }
 
 static bool real_values(Instruction *op, ScalarSlot *slots) {
+    if (op->op == CONVERT && integer(op->imm & 255) && floating(op->imm >> 8)) {
+        precision(slots + op->dst, unqualified(op->imm >> 8));
+        precision(slots + op->a, UNKNOWN);
+        return true;
+    }
+    if (op->op == FINISH && op->a && plain_result(op->imm)) {
+        Record *r = record(op->imm);
+        bool real = false;
+        for (int j = 0; j < r->slots; ++j) {
+            Type type = unqualified(unit_storage(r->flat[j]));
+            precision(slots + op->a + j, floating(type) ? type : UNKNOWN);
+            real |= floating(type);
+        }
+        return real;
+    }
     Type type = unqualified(op->op == COPY || op->op == FINISH ? unit_storage(op->imm) : op->imm & 255);
     unsigned kind = op->imm >> 8;
     bool arithmetic = op->op == MATH && kind <= DIV;
@@ -276,9 +335,117 @@ static void transfer(Encoder *e, Transfer *pending, unsigned count) {
     }
 }
 
+static void unsigned_field(Encoder *e, unsigned reg, unsigned bytes) {
+    if (bytes <= 2) encode(e, 0x0f, bytes == 1 ? 0xb6 : 0xb7, 0xc0 | reg * 9);
+    else if (bytes == 4) encode(e, 0x89, 0xc0 | reg * 9);
+}
+
+static void pack_result(Encoder *e, Instance *i, int src) {
+    AggregateResult plan;
+    if (!aggregate_result(i, &plan)) fatal("invalid aggregate result");
+    Record *r = record(i->result);
+    unsigned words[2] = {plan.integral ? AX : CX, DX};
+    bool direct[2] = {false, false};
+    unsigned fp_word = 0;
+    for (unsigned word = 0; word < 2; ++word) {
+        if (plan.classes[word] != FOREIGN_REAL) continue;
+        int only = -1;
+        unsigned count = 0;
+        for (int j = 0; j < r->slots; ++j) {
+            if (plan.offsets[j] / 8 != word) continue;
+            only = j;
+            ++count;
+        }
+        if (count == 1 && plan.offsets[only] % 8 == 0) {
+            load_real(e, fp_word, src + only, unqualified(unit_storage(r->flat[only])) == F32);
+            direct[word] = true;
+        }
+        ++fp_word;
+    }
+    for (unsigned word = 0; word < 2; ++word) {
+        if (!plan.classes[word] || direct[word]) continue;
+        unsigned reg = words[word];
+        bool assigned = false;
+        for (int j = 0; j < r->slots; ++j) {
+            unsigned offset = plan.offsets[j];
+            if (offset / 8 != word) continue;
+            unsigned target = assigned ? (plan.integral ? CX : AX) : reg;
+            Type type = unit_storage(r->flat[j]);
+            if (floating(type)) {
+                bool single = unqualified(type) == F32;
+                load_real(e, 2, src + j, single);
+                xmm(e, !single, 1, 0x7e, 2, 0, target);
+            } else {
+                load_scalar(e, target, src + j);
+                unsigned_field(e, target, (unsigned)layout_size(type, false));
+            }
+            unsigned shift = scalar_field_shift(offset);
+            if (shift) encode(e, 0x48, 0xc1, 0xe0 | target, shift);
+            if (assigned) encode(e, 0x48, 0x09, 0xc0 | (target << 3) | reg);
+            assigned = true;
+        }
+    }
+    unsigned gp = 0, fp = 0;
+    for (unsigned word = 0; word < 2; ++word) {
+        if (plan.classes[word] == FOREIGN_INTEGER)
+            move_scalar(e, gp++ ? DX : AX, words[word], false);
+        else if (plan.classes[word] == FOREIGN_REAL) {
+            if (!direct[word]) xmm(e, true, 1, 0x6e, fp, 0, words[word]);
+            ++fp;
+        }
+    }
+}
+
+static void unpack_result(Encoder *e, Instance *callee, const AggregateResult *plan, int dst) {
+    if (!dst) return;
+    Record *r = record(callee->result);
+    unsigned regs[2] = {0}, gp = 0, fp = 0;
+    int last[2] = {-1, -1};
+    for (unsigned word = 0; word < 2; ++word) {
+        if (plan->classes[word] == FOREIGN_INTEGER) regs[word] = gp++ ? DX : AX;
+        else if (plan->classes[word] == FOREIGN_REAL) regs[word] = fp++;
+    }
+    for (int j = 0; j < r->slots; ++j) last[plan->offsets[j] / 8] = j;
+    for (int j = 0; j < r->slots; ++j) {
+        unsigned offset = plan->offsets[j], word = offset / 8, reg = regs[word];
+        Type type = unit_storage(r->flat[j]);
+        if (plan->classes[word] == FOREIGN_REAL && floating(type) && offset % 8 == 0) {
+            store_real(e, dst + j, reg, unqualified(type) == F32);
+            continue;
+        }
+        unsigned target = CX;
+        if (plan->classes[word] == FOREIGN_REAL)
+            xmm(e, true, 1, 0x7e, reg, 0, target);
+        else {
+            if (last[word] == j) target = reg;
+            if (target != reg) move_scalar(e, target, reg, false);
+        }
+        unsigned shift = scalar_field_shift(offset);
+        if (shift) encode(e, 0x48, 0xc1, 0xe8 | target, shift);
+        if (floating(type)) {
+            bool single = unqualified(type) == F32;
+            xmm(e, !single, 1, 0x6e, 2, 0, target);
+            store_real(e, dst + j, 2, single);
+        } else {
+            normalize(e, type, target, 0);
+            store_scalar(e, dst + j, target);
+        }
+    }
+}
+
+static void aggregate_status(Encoder *e, const AggregateResult *plan) {
+    if (!result_uses_dx(plan)) encode(e, 0x85, 0xd2);
+    else if (uses_pin(e->function, PIN_STATE)) {
+        frame_access(e, 0x8b, CX, e->function->frame_bytes - 16);
+        encode(e, 0x83, 0x39, 0);
+    } else encode(e, 0x41, 0x83, 0x3c, 0x24, 0);
+}
+
 void scalar_direct_invoke(Encoder *e, Instruction *op) {
     Instance *callee = op->callee;
     uint8_t places[MAX_ARGS];
+    AggregateResult result_plan;
+    bool aggregate = aggregate_result(callee, &result_plan);
     unsigned reserve = (unsigned)scalar_outgoing_size(convention(callee, places));
     if (reserve > e->function->call_stack_bytes || e->temporary_stack) fatal("invalid compact call stack");
     if (op->pins) preserve_pins(e, op->pins, false);
@@ -319,6 +486,12 @@ void scalar_direct_invoke(Encoder *e, Instruction *op) {
     adjust_frame(e, reserve, false);
     e->temporary_stack = 0;
     if (op->pins) preserve_pins(e, op->pins, true);
+    if (aggregate) {
+        aggregate_status(e, &result_plan);
+        branch(e, 0x85, op->target);
+        unpack_result(e, callee, &result_plan, op->dst);
+        return;
+    }
     encode(e, 0x85, 0xd2);
     branch(e, 0x85, op->target);
     if (op->dst && callee->result != VOID && callee->result != NEVER) {
@@ -387,7 +560,10 @@ static void invoke(Encoder *e, Instruction *op, ScalarSlot *slots, ScalarFrame l
     Instance *callee = op->callee;
     uint8_t places[MAX_ARGS];
     unsigned available = op->tail ? convention(e->function, NULL) : e->outgoing;
-    if (convention(callee, places) > available) fatal("invalid outgoing scalar frame");
+    AggregateResult result_plan;
+    bool aggregate = aggregate_result(callee, &result_plan);
+    unsigned incoming = convention(callee, places);
+    if (incoming > available) fatal("invalid outgoing scalar frame");
     Transfer pending[SYSV_GPRS];
     unsigned count = 0;
     for (int j = 0; j < callee->arguments; ++j) {
@@ -423,6 +599,13 @@ static void invoke(Encoder *e, Instruction *op, ScalarSlot *slots, ScalarFrame l
         encode(e, 0x4d, 0x89, 0xe2);
     }
     call_instance(e, callee);
+    if (aggregate) {
+        if (op->pins) preserve_pins(e, op->pins, true);
+        aggregate_status(e, &result_plan);
+        branch(e, 0x85, e->leave);
+        unpack_result(e, callee, &result_plan, op->dst);
+        return;
+    }
     if (op->pins) preserve_pins(e, op->pins, true);
     if (e->compact_call) {
         encode(e, 0x85, 0xd2);
@@ -450,8 +633,14 @@ static ScalarSlot *plan_calls(Encoder *e, Instance *i, Instruction *first) {
         if (op->op == TEXT) slots[op->dst].literal = op;
         if (op->op == INVOKE || op->op == PRINT || op->op == INPUT_INT) leaf = false;
         if (leaf) real |= real_values(op, slots);
+        if (op->op == FINISH && op->a && scalar_aggregate_result(i))
+            for (int j = 1; j < i->results; ++j) access_value(slots + op->a + j);
         if (op->op != INVOKE) continue;
         unsigned stack = convention(op->callee, NULL);
+        if (scalar_aggregate_result(op->callee)) {
+            if (op->dst)
+                for (int j = 1; j < op->callee->results; ++j) access_value(slots + op->dst + j);
+        }
         if (op->tail) slots[op->dst].forward = true;
         else if (e->outgoing < stack) e->outgoing = stack;
         for (int j = 1; j < op->callee->arguments; ++j) access_value(slots + op->a + j);
@@ -472,7 +661,8 @@ static ScalarSlot *plan_calls(Encoder *e, Instance *i, Instruction *first) {
                 if (slots[j].accesses != 2 || slots[j].source >= op->a) safe = false;
             if (safe) for (int j = op->a; j <= previous; ++j) slots[j].staged = true;
         }
-        if (op->op == INVOKE && op->dst && slots[op->dst].accesses == 2 && op->next &&
+        if (op->op == INVOKE && op->dst && !scalar_aggregate_result(op->callee) &&
+            slots[op->dst].accesses == 2 && op->next &&
             op->next->op == FINISH && op->next->a == op->dst && op->imm == op->next->imm)
             slots[op->dst].forward = true;
         copies = 0;
@@ -582,7 +772,9 @@ static void body(Encoder *e, Instruction *first, ScalarSlot *slots, ScalarFrame 
         }
         case INVOKE: invoke(e, op, slots, layout); break;
         case FINISH:
-            if (op->a && !slots[op->a].forward) {
+            if (op->a && scalar_aggregate_result(e->function)) {
+                pack_result(e, e->function, op->a);
+            } else if (op->a && !slots[op->a].forward) {
                 Type result = unit_storage(op->imm);
                 if (floating(result)) load_real(e, 0, op->a, unqualified(result) == F32);
                 else load_scalar(e, AX, op->a);
@@ -648,7 +840,9 @@ void scalar_function(Encoder *e, Instance *i) {
         encode(e, 0x49, 0x81, 0x6c, 0x24, STACK_OFFSET + (e->threaded ? THREAD_STATE_BYTES : 0));
         word(e, frame_size(i));
     }
-    if (e->compact_call) encode(e, 0x41, 0x8b, 0x14, 0x24);
+    AggregateResult result_plan;
+    if (e->compact_call && (!aggregate_result(i, &result_plan) || !result_uses_dx(&result_plan)))
+        encode(e, 0x41, 0x8b, 0x14, 0x24);
     restore(e, layout);
     byte(e, 0xc3);
     for (Cold *c = e->cold; c; c = c->next) {

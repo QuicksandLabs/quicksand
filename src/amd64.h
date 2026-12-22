@@ -67,6 +67,7 @@ FrameMode native_frame(Instance *i);
 void scalar_function(Encoder *e, Instance *i);
 void scalar_direct_invoke(Encoder *e, Instruction *op);
 unsigned scalar_call_stack(Instance *i);
+bool scalar_aggregate_result(Instance *i);
 void compact_scalar_guard(Encoder *e, unsigned budget);
 void compact_scalar_failure(Encoder *e, Token *site, Reason reason);
 void compact_scalar_failure_args(Encoder *e, Token *site, Reason reason);

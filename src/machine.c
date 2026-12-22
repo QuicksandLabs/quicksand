@@ -723,12 +723,12 @@ static void comparison(Encoder *e, Instruction *op) {
     else encode(e, 0x0f, code, 0xc0, 0x0f, 0xb6, 0xc0);
 }
 
-static void real_register(Encoder *e, Type source, Type target) {
+static void real_register_to(Encoder *e, Type source, Type target, unsigned dst, bool native) {
     bool single = unqualified(target) == F32;
     if (floating(source)) {
         if (!single) return;
-        xmm(e, true, 1, 0x6e, 0, 0, AX);
-        xmm(e, false, 3, 0x5a, 0, 0, 0);
+        xmm(e, true, 1, 0x6e, dst, 0, AX);
+        xmm(e, false, 3, 0x5a, dst, dst, dst);
     } else {
         unsigned prefix = single ? 2 : 3;
         Label *done = NULL;
@@ -738,15 +738,19 @@ static void real_register(Encoder *e, Type source, Type target) {
             encode(e, 0x48, 0x85, 0xc0);
             branch(e, 0x89, small);
             encode(e, 0x48, 0x89, 0xc1, 0x48, 0xd1, 0xe8, 0x83, 0xe1, 1, 0x48, 0x09, 0xc8);
-            xmm(e, true, prefix, 0x2a, 0, 0, AX);
-            xmm(e, false, prefix, 0x58, 0, 0, 0);
+            xmm(e, true, prefix, 0x2a, dst, dst, AX);
+            xmm(e, false, prefix, 0x58, dst, dst, dst);
             branch(e, 0, done);
             mark(e, small);
         }
-        xmm(e, true, prefix, 0x2a, 0, 0, AX);
+        xmm(e, true, prefix, 0x2a, dst, dst, AX);
         if (done) mark(e, done);
     }
-    if (single) xmm(e, false, 2, 0x5a, 0, 0, 0);
+    if (single && !native) xmm(e, false, 2, 0x5a, dst, dst, dst);
+}
+
+static void real_register(Encoder *e, Type source, Type target) {
+    real_register_to(e, source, target, 0, false);
 }
 
 static void to_real(Encoder *e, Type source, Type target) {
@@ -1636,6 +1640,14 @@ static void emit_machine_op(Encoder *e, Instruction *op) {
             (unqualified(source) & ~WRAP) == (unqualified(target) & ~WRAP)) {
             copy_scalar(e, op);
             return;
+        }
+        if (e->scalar && integer(source) && floating(target)) {
+            unsigned reg = scalar_real(e, op->dst, unqualified(target) == F32);
+            if (reg) {
+                load_scalar(e, AX, op->a);
+                real_register_to(e, source, target, reg, true);
+                return;
+            }
         }
         convert_scalar(e, op);
         break;

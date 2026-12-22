@@ -357,4 +357,17 @@ theorem argumentSpanSkip (prior fields remaining index : Nat)
       index - (prior + fields) < remaining := by
   omega
 
+
+theorem aggregateResultWord (offset width index : Nat)
+    (fits : offset + width ≤ 16) (inside : index < width)
+    (oneWord : offset / 8 = (offset + width - 1) / 8) :
+    offset + index < 16 ∧ (offset + index) / 8 = offset / 8 := by
+  omega
+
+theorem aggregateResultShift (offset width : Nat)
+    (oneWord : offset / 8 = (offset + width - 1) / 8) :
+    offset % 8 * 8 + width * 8 ≤ 64 := by
+  omega
+
+
 end Quicksand

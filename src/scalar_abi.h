@@ -16,6 +16,19 @@ static inline bool scalar_arg_span(unsigned fields, unsigned *index) {
     return false;
 }
 
+enum { SCALAR_AGGREGATE_BYTES = 16 };
+
+static inline bool scalar_result_field(unsigned offset, unsigned bytes, unsigned index) {
+    return (bytes == 1 || bytes == 2 || bytes == 4 || bytes == 8) &&
+           offset < SCALAR_AGGREGATE_BYTES && bytes <= SCALAR_AGGREGATE_BYTES - offset &&
+           offset % bytes == 0 && index < SCALAR_AGGREGATE_BYTES &&
+           offset / 8 == (offset + bytes - 1) / 8;
+}
+
+static inline unsigned scalar_field_shift(unsigned offset) {
+    return (offset % 8) * 8;
+}
+
 static inline unsigned scalar_arg_place(ScalarCallLayout *layout, bool real) {
     static const uint8_t gpr[] = {7, 6, 2, 1, 8, 9};
     if (real && layout->fp < SYSV_SSE) return ARG_SSE + layout->fp++;

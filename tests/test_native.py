@@ -413,6 +413,109 @@ noinline collect(""" + params + ") { return " + terms + " }\n" +
                 total = count * (count - 1) + count / 2
                 self.assertEqual(self.command("run").stdout, f"[1] {total}\n".encode())
 
+    def test_aggregate_register_results_native_layout_and_outcomes(self):
+        self.source("""
+struct Pair { int a; int b }
+struct Mixed { float x; int y; double z }
+struct Real { float a; float b; double c }
+struct Wide { int64 a; uint64 b }
+struct Tiny { int8 a; uint16 b; bool c; int16 d }
+struct Large { int64 a; int64 b; int64 c }
+noinline pair(int n) { return Pair(n, n+1) }
+noinline mixed(int n) { return Mixed(1.25, n, 2.5) }
+noinline real() { return Real(1.25, -2.5, 3.75) }
+noinline wide() { return Wide(-123456789012345, 9876543210987654321) }
+noinline tiny() { return Tiny(-13, 65530, true, -32000) }
+noinline large() { return Large(1, 2, 3) }
+noinline relay(int n) { return pair(n) }
+noinline accept(Pair p) { return p.a+p.b }
+show() {
+    n = read_int(stdin)
+    target = Pair(11, 23)
+    match relay(n) { ok(v) => print(v.a, v.b) panic(e) => print(e, target.a, target.b) }
+    m = mixed(n)
+    r = real()
+    w = wide()
+    t = tiny()
+    l = large()
+    print(m.x,m.y,m.z,r.a,r.b,r.c,w.a,w.b,t.a,t.b,t.c,t.d,l.a,l.b,l.c,accept(Pair(3,4)))
+}
+show()
+""")
+        for level in (1,2,3,4):
+            with self.subTest(level=level):
+                target = f"--target=v{level}"
+                lowering = self.command("lower", target).stdout
+                for name in (b"pair", b"mixed", b"real", b"wide", b"tiny", b"relay", b"accept"):
+                    self.assertIn(b"noinline " + name + b", aggregate register ABI", lowering)
+                self.assertNotIn(b"noinline large, aggregate register ABI", lowering)
+                self.command("build", "--no-cache", "-j1", target)
+                direct = (self.work / "main").read_bytes()
+                self.command("build", "-j4", target)
+                self.assertEqual((self.work / "main").read_bytes(), direct)
+                if level < 4:
+                    end = b" 2.5 1.25 -2.5 3.75 -123456789012345 9876543210987654321 -13 65530 true -32000 1 2 3 7\n"
+                    self.assertEqual(self.command("run", target, stdin=b"5\n").stdout,
+                                     b"5 6\n1.25 5" + end)
+                    self.assertEqual(self.command("run", target, stdin=b"2147483647\n").stdout,
+                                     b"IntegerOverflow 11 23\n1.25 2147483647" + end)
+
+    def test_aggregate_register_results_spilled_arguments_and_pinned_base(self):
+        self.source("""
+struct Wide { int64 a; int64 b }
+noinline mix(int a,int b,int c,int d,int e,int f,int g,int h,
+             float i,float j,float k,float l,float m,float n,float o,float p,float q,float r) {
+    return Wide((int64)(a+b+c+d+e+f+g+h), (int64)((i+j+k+l+m+n+o+p+q+r)/a))
+}
+show() {
+    x = read_int(stdin)
+    ebx int keep = 23
+    match mix(x,2,3,4,5,6,7,8,1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0,9.0,10.0) {
+        ok(v) => print(v.a,v.b,keep)
+        panic(e) => print(e,keep)
+    }
+}
+show()
+""")
+        self.assertIn(b"noinline mix, aggregate register ABI", self.command("lower").stdout)
+        self.assertEqual(self.command("run", stdin=b"1\n").stdout, b"36 55 23\n")
+        self.assertEqual(self.command("run", stdin=b"0\n").stdout, b"CastOutOfRange 23\n")
+
+    def test_aggregate_register_results_incremental_layout_change(self):
+        initial = """
+struct Pair { int a; int b }
+noinline make(int x) { return Pair(x,x+1) }
+p = make(read_int(stdin))
+print(p.a,p.b)
+"""
+        self.source(initial)
+        self.assertEqual(self.command("run", stdin=b"5\n").stdout, b"5 6\n")
+        self.command("build", "-j4")
+        self.source(initial.replace("int a; int b", "double a; double b").replace("Pair(x,x+1)", "Pair((double)x,(double)x+0.5)"))
+        self.command("build", "-j4")
+        warm = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache", "-j1")
+        self.assertEqual((self.work / "main").read_bytes(), warm)
+        self.assertEqual(self.command("run", stdin=b"5\n").stdout, b"5.0 5.5\n")
+
+    def test_aggregate_real_results_native_conversion_boundaries(self):
+        self.source("""
+struct Real { float a; double b }
+noinline cast(uint64 v) { return Real((float)v, (double)v) }
+run() {
+    list(uint64) values = [0,16777217,9007199254740993,18446744073709551615]
+    for n in values {
+        r = cast(n)
+        print(r.a, r.b)
+    }
+}
+run()
+""")
+        self.assertIn(b"noinline cast, aggregate register ABI", self.command("lower").stdout)
+        self.assertEqual(self.command("run").stdout,
+                         b"0.0 0.0\n16777216.0 16777217.0\n9007199000000000.0 9007199254740992.0\n"
+                         b"1.8446744e+19 1.8446744073709552e+19\n")
+
     def test_owned_scalar_list_layout_and_copy_on_write(self):
         self.source("""
 scan(int n) {

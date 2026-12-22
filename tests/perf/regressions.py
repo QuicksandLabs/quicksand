@@ -415,6 +415,34 @@ scan() heap(0, static) {{
 }}
 scan()
 """, f"{collection} -1\n".encode()),
+        "aggregate-mixed-results": Case(f"""
+struct Mixed {{ float a; wrap int b; double c }}
+noinline combine(wrap int n) {{ return Mixed((float)n, n, (double)n * 0.5) }}
+consume() {{
+    marker = read_line(stdin)
+    wrap int total = 0
+    for i in 1..{size} {{
+        item = combine((wrap int)i)
+        total += (wrap int)item.a + item.b + (wrap int)(item.c * 2.0)
+    }}
+    print(total & 2147483647, marker)
+}}
+consume()
+""", f"{(3 * size * (size + 1) // 2) & 0x7fffffff} ok\n".encode(), b"ok\n"),
+        "aggregate-register-results": Case(f"""
+struct Pair {{ wrap int a; wrap int b }}
+noinline combine(wrap int n) {{ return Pair(n*31, n) }}
+consume() {{
+    marker = read_line(stdin)
+    wrap int total = 0
+    for i in 1..{size} {{
+        item = combine((wrap int)i)
+        total += item.a+item.b
+    }}
+    print(total & 2147483647, marker)
+}}
+consume()
+""", f"{(16 * size * (size + 1)) & 0x7fffffff} ok\n".encode(), b"ok\n"),
         "aggregate-register-calls": Case(f"""
 struct Pair {{ wrap int a; wrap int b }}
 noinline combine(Pair item) {{ return item.a * 31 + item.b }}

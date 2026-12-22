@@ -4,6 +4,7 @@
 #include <assert.h>
 
 extern size_t nondet_size_t(void);
+extern uint64_t nondet_uint64_t(void);
 
 static void affix_bound(void) {
     size_t length = nondet_size_t(), count = nondet_size_t(), initial = nondet_size_t(), at = initial;
@@ -110,6 +111,28 @@ static void scalar_argument_spans(void) {
     }
 }
 
+static void aggregate_result_fields(void) {
+    size_t offset = nondet_size_t(), bytes = nondet_size_t(), index = nondet_size_t();
+    if (offset > UINT32_MAX || bytes > UINT32_MAX || index > UINT32_MAX) return;
+    if (!scalar_result_field((unsigned)offset, (unsigned)bytes, (unsigned)index)) return;
+    assert(offset < SCALAR_AGGREGATE_BYTES && offset + bytes <= SCALAR_AGGREGATE_BYTES);
+    assert(index < SCALAR_AGGREGATE_BYTES);
+    assert(offset / 8 < 2 && offset % bytes == 0);
+    unsigned shift = scalar_field_shift((unsigned)offset);
+    assert(shift < 64 && shift + bytes * 8 <= 64);
+    uint64_t value = nondet_uint64_t(), other = nondet_uint64_t();
+    uint64_t mask = bytes == 8 ? UINT64_MAX : (UINT64_C(1) << (bytes * 8)) - 1;
+    uint64_t positioned = mask << shift;
+    uint64_t packed = (other & ~positioned) | ((value & mask) << shift);
+    assert(((packed >> shift) & mask) == (value & mask));
+    assert((packed & ~positioned) == (other & ~positioned));
+    size_t byte = nondet_size_t();
+    if (byte < bytes) {
+        assert(offset + byte < SCALAR_AGGREGATE_BYTES);
+        assert((offset + byte) / 8 == offset / 8);
+    }
+}
+
 static void compact_call_bound(void) {
     size_t words = nondet_size_t(), index = nondet_size_t();
     if (words <= MAX_STACK / 8) {
@@ -171,6 +194,7 @@ int main(void) {
     }
     scalar_argument_layout();
     scalar_argument_spans();
+    aggregate_result_fields();
     compact_call_bound();
     packed_bound();
     dynamic_slice_bound();
