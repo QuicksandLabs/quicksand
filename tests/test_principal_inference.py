@@ -2109,6 +2109,33 @@ match denied(value, decoration) {
             with self.subTest(source=source):
                 self.assertIn(diagnostic, self.report(source, "bad", 1).stderr)
 
+    def test_list_reductions_report_native_absence_and_overflow(self):
+        source = """
+lowest(list(int8) samples) { return samples.min() }
+highest(list(int8) samples) { return samples.max() }
+total(list(int8) samples) { return samples.sum() }
+wrapping(list(wrap int8) samples) { return samples.sum() }
+render(list(int8) samples) {
+    print(lowest(samples) ?? -1, highest(samples) ?? -1)
+}
+render([2, -5, 4])
+render([])
+match total([100, 100]) {
+    ok(v) => print(v)
+    panic(IntegerOverflow _) => print("overflow")
+}
+print(wrapping([100, 100]), total([]))
+"""
+        for name in ("lowest", "highest"):
+            self.assertIn(b"outcomes none", self.report(source, name).stdout)
+        self.assertIn(b"reasons panic(IntegerOverflow)", self.report(source, "total").stdout)
+        self.assertNotIn(b"reasons panic", self.report(source, "wrapping").stdout)
+        self.assertNotIn(b"outcomes none", self.report(source, "render").stdout)
+        expected = b"-5 4\n-1 -1\noverflow\n-56 0\n"
+        self.assertEqual(self.command("run", "--check-principal", "render").stdout, expected)
+        invalid = self.report("int8 bad(list(int8) xs) { return xs.min() }", "bad", 1)
+        self.assertIn(b"principal outcome bound", invalid.stderr)
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("parts(xs) { return xs[1, 2] }", "parts", 1)
         self.assertIn(b"multi-index access", failure.stderr)

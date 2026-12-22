@@ -526,7 +526,14 @@ static Type method_representation(TypeSolver *s, const TypeOperation *op, bool c
     if (!op->requirement && type_plain_list(receiver) && !op->count &&
         (is(op->method, "sum") || is(op->method, "min") || is(op->method, "max"))) {
         Type item = element(receiver);
-        if (integer(item) || floating(item) || (!is(op->method, "sum") && string(item))) return item;
+        bool sum = is(op->method, "sum");
+        if (integer(item) || floating(item) || (!sum && string(item))) {
+            if (constrain && op->has_evaluation) {
+                unsigned reason = !sum ? ABSENT_MASK : integer(item) && !(item & WRAP) ? 1u << P_OVERFLOW : 0;
+                type_reason_add(s, op->evaluation, reason);
+            }
+            return item;
+        }
     }
     if (!op->requirement && type_plain_list(receiver) && list_depth(receiver) == 1 &&
         !op->count && is(op->method, "sorted")) {
