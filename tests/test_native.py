@@ -1164,6 +1164,66 @@ run(3)
         self.assertNotIn(b"noinline change, typed argument frame ABI", self.command("lower").stdout)
         self.assertEqual(self.command("run").stdout, b"[3, 4, 7]\n[3, 4]\n")
 
+    def test_owned_packed_list_results_and_caller_copy(self):
+        self.source("""
+noinline make(int n) { return [n,n+1,n+2] }
+noinline relay(int n) { return make(n) }
+noinline measure(list(int) values) { return values.sum() }
+run(int n) {
+    xs = relay(n)
+    saved = copy(xs)
+    xs.append(9)
+    print(xs, saved, measure(saved))
+}
+run(3)
+""")
+        report = self.command("lower").stdout
+        for name in (b"make", b"relay"):
+            self.assertIn(b"noinline " + name + b", typed argument frame ABI, packed list result", report)
+        self.assertIn(b"noinline measure, typed argument frame ABI, packed list arguments", report)
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_move_packed>", listing)
+        self.assertEqual(self.command("run").stdout, b"[3, 4, 5, 9] [3, 4, 5] 12\n")
+
+    def test_owned_packed_list_result_absence_and_heap_failure(self):
+        self.source("""
+noinline make(int n) {
+    if n == 0 { return none }
+    return [n,n+1]
+}
+run(int n) {
+    xs = [7,8]
+    match xs = make(n) { ok(_) => print(xs) none => print(xs) }
+}
+run(0)
+run(3)
+""")
+        self.assertIn(b"noinline make, typed argument frame ABI, packed list result", self.command("lower").stdout)
+        self.assertEqual(self.command("run").stdout, b"[7, 8]\n[3, 4]\n")
+        self.source("""
+noinline make(int n) heap(0) { return [n] }
+run(int n) {
+    xs = [7,8]
+    match xs = make(n) { ok(_) => print(xs) err(e) => print(e,xs) }
+}
+run(3)
+""")
+        self.assertIn(b"noinline make, typed argument frame ABI, packed list result", self.command("lower").stdout)
+        self.assertEqual(self.command("run").stdout, b"OutOfMemory [7, 8]\n")
+
+    def test_packed_list_result_view_uses_generic_fallback(self):
+        self.source("""
+noinline make(int n) { return [n,n+1,n+2] }
+noinline relay(int n) { return make(n) }
+run(int n) {
+    xs = relay(n)
+    print(xs[::2])
+}
+run(3)
+""")
+        self.assertNotIn(b", packed list result", self.command("lower").stdout)
+        self.assertEqual(self.command("run").stdout, b"[3, 5]\n")
+
     def test_owned_scalar_list_layout_and_copy_on_write(self):
         self.source("""
 scan(int n) {

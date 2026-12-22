@@ -426,6 +426,18 @@ consume() {{
 }}
 consume()
 """, f"{(size * 42) & 0x7fffffff} 2\n".encode(), b"42\n"),
+        "packed-list-result-frames": Case(f"""
+noinline make(int n) {{ return [n,n+1,n+2] }}
+noinline relay(int n) {{ return make(n) }}
+noinline measure(list(int) values) {{ return values.sum() }}
+consume() {{
+    n = read_int(stdin)
+    wrap int total = 0
+    for i in 1..{loops} {{ total += (wrap int)measure(relay(n)) }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{9 * loops & 0x7fffffff}\n".encode(), b"2\n"),
         "packed-list-forwarding-frames": Case(f"""
 noinline measure(list(int) xs, int k) {{ return xs[k] + xs.len() }}
 noinline relay(list(int) xs, int k) {{ return measure(xs,k) }}

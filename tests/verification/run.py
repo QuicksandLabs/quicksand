@@ -21,7 +21,7 @@ INVENTORY = (
      "Prove slot classification, pointer lifetime and cleanup against actual emitted code"),
     ("Whole-text join layout", "Lean cumulative length and copy bounds; bounded C arithmetic for checked accumulation; native tests of growth, aliases and failure",
      "Prove pointer ownership and actual byte copies end to end"),
-    ("Typed variable-width argument packets", "Bounded C packet-offset and alignment checks; native mixed list, text and scalar calls",
+    ("Typed variable-width argument packets", "Bounded C packet-offset and alignment checks; native mixed list, text and scalar calls; owned result transfer and absence tests",
      "Prove caller/callee native packet ownership and byte correspondence"),
     ("Whole-text result layout", "Lean disjoint ABI and local layout graph indices; bounded origin/result dependency closure and static/owned classification; native ownership-transfer and absence tests",
      "Prove selected result source lifetime and caller storage transfer end to end"),
