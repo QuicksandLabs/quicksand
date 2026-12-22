@@ -1380,6 +1380,16 @@ static void native_repetitions(State *s) {
     *heap_limit(s) = used;
     assert(rt_repeat_native(s, &out, whole_text_chars(out), 18, 1, I32 | GROW_TEXT) == OK);
     assert(out == held && s->heap == used);
+    unsigned char *unit = NULL;
+    assert(rt_repeat_native(s, &unit, whole_text_chars(out), 18, 1, I32 | REPEAT_OWNED_SOURCE) == OK);
+    assert(unit == out && s->heap == used && reference_count(whole_text_owner(out)) == 2);
+    assert(rt_repeat_native(s, &unit, whole_text_chars(out), 18, 1, I32 | REPEAT_OWNED_SOURCE) == OK);
+    assert(unit == out && s->heap == used && reference_count(whole_text_owner(out)) == 2);
+    assert(rt_repeat_native(s, &unit, whole_text_chars(out), 18, 2, I32 | REPEAT_OWNED_SOURCE) == ERROR);
+    assert(unit == out && s->heap == used && reference_count(whole_text_owner(out)) == 2);
+    rt_catch(s, NULL);
+    rt_drop_whole_text(&unit);
+    assert(reference_count(whole_text_owner(out)) == 1);
     assert(rt_repeat_native(s, &out, whole_text_chars(out), 18, MAX_LENGTH / 18, U64 | GROW_TEXT) == ERROR);
     assert(out == held && s->heap == used && whole_text_length(out) == 18 && s->problem == E_MEMORY);
     rt_catch(s, NULL);

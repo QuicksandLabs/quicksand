@@ -1310,7 +1310,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     if (op->op == TEXT_REPEAT && e->function->storage[op->dst].text_home == TEXT_HOME_OWNED) {
         bool grow = op->dst == op->a;
-        if (!e->function->storage[op->a].text_home || (!grow && !(op->imm & REPEAT_NONUNIT)))
+        if (!e->function->storage[op->a].text_home ||
+            (!grow && !(op->imm & (REPEAT_NONUNIT | REPEAT_OWNED_SOURCE))) ||
+            ((op->imm & REPEAT_OWNED_SOURCE) && e->function->storage[op->a].text_home != TEXT_HOME_OWNED))
             fatal("invalid native repeat source");
         if (op->pins) preserve_pins(e, op->pins, false);
         load_scalar(e, 8, op->b);

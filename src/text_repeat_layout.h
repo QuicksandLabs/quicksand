@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { REPEAT_NONUNIT = 1u << 18 };
+enum { REPEAT_NONUNIT = 1u << 18, REPEAT_OWNED_SOURCE = 1u << 19 };
 
 /*@ requires \valid(length);
     assigns *length;
@@ -20,8 +20,6 @@ static inline bool checked_repeated_length(size_t units, uint64_t times, size_t 
         return true;
     }
     if (times > MAX_LENGTH) return false;
-    // Both factors fit 31 bits, so no variable division or overflowing
-    // machine multiplication is needed to establish the length.
     uint64_t total = (uint64_t)units * times;
     if (total > MAX_LENGTH) return false;
     *length = (size_t)total;

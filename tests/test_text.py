@@ -212,6 +212,40 @@ print(wide_repeat(text))
         asm=self.command("build","--asm","--no-cache").stdout
         self.assertIn(b"<rt_repeat_native>",asm)
 
+    def test_runtime_repetition_of_owned_source_and_mixed_origins(self):
+        self.source("""
+noinline repeat_chain(str text, int n) {
+    let src=text+"!"
+    let a=src*n
+    let b=a*n
+    print(src, a, b, sep="|")
+}
+noinline repeat_return(str text, int n) {
+    let src=text+"?"
+    return src*n
+}
+noinline repeat_mixed(str text, int n, bool fresh) {
+    mut src=text
+    if fresh { src=text+"!" }
+    print(src*n)
+}
+repeat_chain("ab",2)
+repeat_chain("ab",1)
+repeat_chain("ab",0)
+repeat_chain("ab",-1)
+print(repeat_return("cd",2),repeat_return("cd",1),repeat_return("cd",0),sep="|")
+repeat_mixed("xy",1,false)
+repeat_mixed("xy",1,true)
+""")
+        expected=b"ab!|ab!ab!|ab!ab!ab!ab!\nab!|ab!|ab!\nab!||\nab!||\ncd?cd?|cd?|\nxy\nxy!\n"
+        self.assertEqual(self.command("run").stdout,expected)
+        self.assertEqual(self.command("run","--no-cache").stdout,expected)
+        lower=self.command("lower").stdout
+        self.assertGreaterEqual(lower.count(b"repeat into native whole-text header"),3)
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_repeat_native>",asm)
+        self.assertIn(b"<rt_text_repeat>",asm)
+
     def test_aliases_and_views(self):
         self.output(r"""
 s = "a\0b"

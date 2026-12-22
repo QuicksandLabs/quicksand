@@ -1,5 +1,6 @@
 #include "amd64.h"
 #include "text_repeat_layout.h"
+#include "text_ownership.h"
 #include "incremental.h"
 #include "native_machine.h"
 #include "native_ops.h"
@@ -382,6 +383,71 @@ static bool native_case_shape(Instruction *op) {
            string((Type)(op->imm >> 8)) && !op->b && !op->c;
 }
 
+static bool intrinsically_owned_text(Instruction *op) {
+    return op->op == TRANSCODE || native_case_shape(op) || replace_shape(op) ||
+           (op->op == INPUT && !op->a && !op->b && !op->c) || typed_scalar_format(op) ||
+           (native_format_shape_words(op) && !(op->imm >> 16)) ||
+           (op->op == CONCAT && !op->imm && !op->c) ||
+           (op->op == TEXT_JOIN && !(op->imm & GROW_TEXT)) ||
+           (op->op == TEXT_REPEAT && op->dst != op->a && (op->imm & (REPEAT_NONUNIT | REPEAT_OWNED_SOURCE)));
+}
+
+static bool text_growth_shape(Instruction *op) {
+    return (op->op == TEXT_EXTEND && op->a == op->dst && !(op->imm & ~(uint64_t)WIDE_TEXT) && !op->c) ||
+           (op->op == TEXT_JOIN && (op->imm & GROW_TEXT)) ||
+           (op->op == TEXT_REPEAT && op->dst == op->a);
+}
+
+static bool repeat_ownership_edge(Instruction *op) {
+    return op->op == TEXT_REPEAT && op->dst != op->a && !(op->imm & REPEAT_NONUNIT);
+}
+
+static void prove_repeat_sources(Instance *i) {
+    if (i->pointers || i->resources) return;
+    unsigned count = 0;
+    for (Instruction *op = i->first; op; op = op->next)
+        if (repeat_ownership_edge(op)) ++count;
+    if (!count) return;
+    size_t slots = (size_t)i->slots;
+    TextOrigin *origins = allocate(slots * sizeof(*origins));
+    unsigned *pending = allocate(slots * sizeof(*pending));
+    int *heads = allocate(slots * sizeof(*heads));
+    int *queue = allocate(slots * sizeof(*queue));
+    TextOwnershipEdge *edges = allocate(((size_t)count + 1) * sizeof(*edges));
+    for (int j = 0; j < i->slots; ++j) origins[j].parent = j;
+    for (int j = 1; j <= i->arguments; ++j) origins[j].blocked = true;
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (!op->dst || op->op == DROP || op->op >= KEEP_ALIVE) continue;
+        TextOrigin *dst = origins + op->dst;
+        if (text_alias_shape(op)) {
+            dst->defined = true;
+            text_origin_link(origins, op->a, op->dst);
+        } else if (repeat_ownership_edge(op)) {
+            op->imm &= ~(uint64_t)REPEAT_OWNED_SOURCE;
+            dst->defined = true;
+        } else if (intrinsically_owned_text(op)) {
+            dst->defined = dst->whole = true;
+        } else if (!text_growth_shape(op)) {
+            int width = argument_outputs(op);
+            for (int j = 0; j < width; ++j) dst[j].blocked = true;
+        }
+    }
+    text_origin_finish(origins, i->slots);
+    unsigned edge = 0;
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (!repeat_ownership_edge(op)) continue;
+        int source = text_origin_root(origins, op->a);
+        int dst = text_origin_root(origins, op->dst);
+        edges[++edge] = (TextOwnershipEdge){dst, heads[source], false};
+        heads[source] = (int)edge;
+        ++pending[dst];
+    }
+    prove_owned_edges(origins, i->slots, pending, heads, edges, queue);
+    edge = 0;
+    for (Instruction *op = i->first; op; op = op->next)
+        if (repeat_ownership_edge(op) && edges[++edge].proven) op->imm |= REPEAT_OWNED_SOURCE;
+}
+
 static unsigned text_result_kind(Instance *i, unsigned depth) {
     if (i->compact_visit == 2) return i->typed_text_result;
     if (i->compact_visit == 1 || depth > MAX_DEPTH || !text_result_signature(i)) return TEXT_HOME_VALUE;
@@ -401,14 +467,8 @@ static unsigned text_result_kind(Instance *i, unsigned depth) {
         unsigned kind = 0;
         if (op->op == TEXT || op->op == TEXT16) kind = RESULT_STATIC;
         else if (text_view_shape(op) && !op->c) kind = RESULT_SLICE;
-        else if (op->op == TRANSCODE || native_case_shape(op) || replace_shape(op) || (op->op == INPUT && !op->a && !op->b && !op->c) || typed_scalar_format(op) ||
-                 (native_format_shape_words(op) && !(op->imm >> 16)) ||
-                 (op->op == CONCAT && !op->imm && !op->c) ||
-                 (op->op == TEXT_JOIN && !(op->imm & GROW_TEXT)) ||
-                 (op->op == TEXT_REPEAT && op->dst != op->a && (op->imm & REPEAT_NONUNIT))) kind = RESULT_OWNED;
-        else if ((op->op == TEXT_EXTEND && op->a == op->dst && !(op->imm & ~(uint64_t)WIDE_TEXT) && !op->c) ||
-                 (op->op == TEXT_JOIN && (op->imm & GROW_TEXT)) ||
-                 (op->op == TEXT_REPEAT && op->dst == op->a)) {
+        else if (intrinsically_owned_text(op)) kind = RESULT_OWNED;
+        else if (text_growth_shape(op)) {
             kinds[op->dst] |= RESULT_GROW;
             continue;
         } else if (direct_argument_edge(op) && argument_outputs(op) == 1) {
@@ -488,11 +548,8 @@ static bool native_replace(Instance *i, Instruction *op) {
            (op->c > i->arguments || candidate_text_slot(i, op->c)) && op->c < i->slots;
 }
 
-// A nonunit count cannot return a borrowed static header as an owned
-// result. An in-place repeat is also safe when its chosen home is owned;
-// its unit-count branch leaves the existing owner unchanged.
 static bool native_repeat(Instance *i, Instruction *op) {
-    return op->op == TEXT_REPEAT && ((op->imm & REPEAT_NONUNIT) || op->dst == op->a) &&
+    return op->op == TEXT_REPEAT && ((op->imm & (REPEAT_NONUNIT | REPEAT_OWNED_SOURCE)) || op->dst == op->a) &&
            op->dst > i->arguments && op->dst < i->slots && op->a > 0 && op->a < i->slots &&
            (op->a > i->arguments || candidate_text_slot(i, op->a)) && op->b > 0 && op->b < i->slots;
 }
@@ -616,6 +673,8 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
                 (native_repeat(i, op) && op->dst == op->a))) {
                 if (kinds[root] != 2) return false;
             } else if (!whole_owner || !candidate_whole_copy(i, op)) {
+                if (native_repeat(i, op) && (op->imm & REPEAT_OWNED_SOURCE) &&
+                    kinds[text_origin_root(aliases, op->a)] != 2) return false;
                 unsigned char kind = (op->op == TEXT || op->op == TEXT16) && !op->target && !op->reasons ? 1 :
                                      whole_owner && text_result_call(op) ?
                                          (op->callee->typed_text_result == TEXT_HOME_STATIC ? 1 :
@@ -1458,6 +1517,8 @@ static void choose_typed_layouts(Program *p, bool results, bool text_views) {
 }
 
 void select_typed_arguments(Program *p) {
+    if (p->arch == ARCH_AMD64 && !p->coverage)
+        for (Instance *i = p->instances; i; i = i->next) prove_repeat_sources(i);
     if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library || p->has_tasks ||
         p->contexts || p->cpu_regions || !mixed_argument_program(p)) return;
     bool any_result = false, text_views = false, text_signatures = false;
@@ -2961,7 +3022,9 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             }
             if (native_text_transform(fn, op) || native_repeat(fn, op)) {
                 link_layout(ranges, op->dst, op->a);
-                if (fn->storage[op->dst].text_home != TEXT_HOME_OWNED) ranges[op->dst].pinned = true;
+                if (fn->storage[op->dst].text_home != TEXT_HOME_OWNED ||
+                    (native_repeat(fn, op) && (op->imm & REPEAT_OWNED_SOURCE) &&
+                     fn->storage[op->a].text_home != TEXT_HOME_OWNED)) ranges[op->dst].pinned = true;
                 continue;
             }
             if (whole_text_predicate(fn, op)) {

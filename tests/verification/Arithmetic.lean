@@ -599,3 +599,20 @@ theorem repeatCopyProgress (filled length : Nat)
   omega
 
 end Quicksand
+
+inductive OwnedTextOrigin (seed blocked : Nat → Prop) (edge : Nat → Nat → Prop) : Nat → Prop where
+  | establish (node : Nat) (clear : ¬blocked node)
+      (defined : seed node ∨ ∃ source, edge source node)
+      (dependencies : ∀ source, edge source node → OwnedTextOrigin seed blocked edge source) :
+      OwnedTextOrigin seed blocked edge node
+
+theorem ownedTextOriginSound (seed blocked actual : Nat → Prop) (edge : Nat → Nat → Prop)
+    (classify : ∀ node, ¬blocked node → (seed node ∨ ∃ source, edge source node) →
+      (∀ source, edge source node → actual source) → actual node)
+    {node : Nat} (origin : OwnedTextOrigin seed blocked edge node) : actual node := by
+  induction origin with
+  | establish node clear defined dependencies ih =>
+      exact classify node clear defined ih
+
+theorem ownedRepeatRetainBeforeRelease (references : Nat) (live : 0 < references) :
+    0 < references + 1 ∧ (references + 1) - 1 = references ∧ 0 < (references + 1) - 1 := by omega

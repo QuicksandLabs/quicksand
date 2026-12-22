@@ -186,7 +186,7 @@ class Verification(unittest.TestCase):
             for width, command in zip((0, 1, 2, 4, 8), direct_arrays):
                 self.assertIn(f"DIRECT_WIDTH={width}", command)
                 self.assertIn("--unsigned-overflow-check", command)
-            relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, formats, *views, search, wide_search, scalar_search, comparison, mutation, divide, relation, encoding, spread, validation, trim8, trim16, replace, repeat = [cmd for cmd in all_commands if cmd[-1] != "tests/verification/direct_array.c"]
+            relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, formats, *views, search, wide_search, scalar_search, comparison, mutation, divide, relation, encoding, spread, validation, trim8, trim16, replace, repeat, ownership = [cmd for cmd in all_commands if cmd[-1] != "tests/verification/direct_array.c"]
             size = int(relocation[relocation.index("-D") + 1].split("=")[1])
             self.assertEqual(size, 32 if large else 8)
             self.assertGreater(int(relocation[relocation.index("--unwind") + 1]), size)
@@ -218,6 +218,8 @@ class Verification(unittest.TestCase):
             self.assertEqual(len(dynamic), 9)
             self.assertEqual(repeat[-1], "tests/verification/text_repeat.c")
             self.assertIn("--unsigned-overflow-check", repeat)
+            self.assertEqual(ownership[-1], "tests/verification/text_ownership.c")
+            self.assertIn(f"OWNERSHIP_NODES={3 if large else 2}", ownership)
             self.assertEqual(search[-1], "tests/verification/search.c")
             self.assertIn(f"SEARCH_BYTES={8 if large else 4}", search)
             self.assertEqual(int(search[search.index("--unwind") + 1]), 10 if large else 6)

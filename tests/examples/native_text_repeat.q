@@ -14,3 +14,9 @@ utf16 text = "é𐐨"
 print(triple("ab"),unit_copy("ab"),empty_copy("ab"),sep="|")
 print(repeat_owned("ab",3),repeat_owned("ab",1),repeat_owned("ab",0),repeat_owned("ab",-1))
 print(wide_repeat(text))
+noinline repeated_result(str text, int n) {
+    let source=text+"!"
+    let repeated=source*n
+    return repeated*n
+}
+print(repeated_result("x",2),repeated_result("x",1),repeated_result("x",0),sep="|")

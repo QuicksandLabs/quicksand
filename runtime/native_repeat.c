@@ -1,9 +1,6 @@
 #include "runtime.h"
 #include "text_repeat_layout.h"
 
-// Native text carries a typed header, or a borrowed pointer/length pair.
-// For a distinct result the compiler establishes a nonunit count, because
-// a unit copy of a borrowed literal must not allocate or invent an owner.
 int rt_repeat_native(State *s, unsigned char **dst, const unsigned char *text,
                      size_t units, uint64_t times, unsigned info) {
     bool grow = info & GROW_TEXT;
@@ -14,8 +11,12 @@ int rt_repeat_native(State *s, unsigned char **dst, const unsigned char *text,
     }
     if (times == 1) {
         if (grow) return OK;
-        // This path is outside the compiler's nonunit calling contract.
-        return failure(s, E_MEMORY);
+        if (!(info & REPEAT_OWNED_SOURCE)) return failure(s, E_MEMORY);
+        unsigned char *header = (unsigned char *)(uintptr_t)(text - TEXT_PREFIX);
+        retain_reference(whole_text_owner(header));
+        release_whole_text(*dst);
+        *dst = header;
+        return OK;
     }
     size_t length;
     if (!checked_repeated_length(units, times, &length)) return failure(s, E_MEMORY);
