@@ -29,6 +29,11 @@ def workloads(scale):
         "generic N\nlength(int xs[N], n=N) { return n }\n"
         "call(int n) { return first([n,n+1,n+2]),length([n,n+1,n+2]) }\n" +
         "\n".join(f"print(call({n}))" for n in range(180 * scale)),
+        "fixed text capacities": 'generic N\ndescribe(str[N] text) { return N,text.len(),sizeof text }\n'
+        'generic N\nwide(utf16[N] text) { return N,text.len() }\n'
+        'generic N\nstruct Label { str[N] text }\n'
+        'generic N\ncapacity(Label(N) item) { return N }\n' +
+        '\n'.join(f'print(describe("item{n}"),wide("A𐐨"),capacity(Label("item{n}")))' for n in range(180 * scale)),
         "size-generic records": "generic T,N\nstruct Packet { T items[N] }\n"
         "generic T,N\nlength(Packet(T,N) p) { return N }\n"
         "generic T,N\nfirst(Packet(T,N) p) { return p.items[0] }\n"

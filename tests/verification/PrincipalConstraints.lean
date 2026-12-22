@@ -136,4 +136,20 @@ theorem fixedInputSound {actual expected : Nat}
   | staticallyKnown => rfl
   | guarded equality => exact equality
 
+/-- A fixed text capacity is an upper bound on length, not an exact
+length. An implicit conversion from a smaller storage capacity needs
+no runtime length guard, whereas a larger capacity does not suffice.
+The guard is valid for every length consistent with the input storage. -/
+theorem textCapacityGuardOmission (length source target : Nat)
+    (validLength : length ≤ source) (fits : source ≤ target) :
+    length ≤ target := Nat.le_trans validLength fits
+
+theorem textCapacityGuardNecessary (source target : Nat) :
+    (∀ length, length ≤ source → length ≤ target) ↔ source ≤ target := by
+  constructor
+  · intro h
+    exact h source (Nat.le_refl source)
+  · intro h length bound
+    exact Nat.le_trans bound h
+
 end Quicksand.PrincipalConstraints

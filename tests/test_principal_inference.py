@@ -1438,6 +1438,79 @@ print(call())
         self.assertEqual(self.command("run").stdout, b"(3, 7)\n")
         self.assertEqual(self.command("run", "--check-principal", "call").stdout, b"(3, 7)\n")
 
+    def test_principal_fixed_string_capacities_are_not_lengths(self):
+        source = """
+generic N
+size(str[N] text) { return N,text.len() }
+generic N
+wide_size(utf16[N] text) { return N,text.len() }
+call() { return size("hé"),wide_size("A𐐨") }
+str[16] buffer = "hi"
+print(call(),size(buffer))
+"""
+        self.source(source)
+        expected = b"((3, 3), (3, 3)) (16, 2)\n"
+        self.assertEqual(self.command("run").stdout, expected)
+        for name in ("call", "size", "wide_size"):
+            self.assertEqual(self.command("run", "--check-principal", name).stdout, expected)
+        bad = "generic N\nsize(str[N] text) { return N }\nbad(str text) { return size(text) }"
+        self.assertIn(b"generic size requires a fixed string", self.report(bad, "bad", 1).stderr)
+
+    def test_principal_fixed_string_guard_and_record_capacity(self):
+        source = """
+small(str[3] text) { return text.len() }
+caller(str text) { return small(text) }
+generic N
+struct Label { str[N] text }
+generic N
+width(Label(N) item) { return N }
+make() { return width(Label("hé")) }
+print(caller("xy"),make())
+match caller("long") { panic(e) => print(e) ok(v) => print(v) }
+"""
+        self.source(source)
+        expected = b"2 3\nOutOfBounds\n"
+        self.assertEqual(self.command("run").stdout, expected)
+        for name in ("caller", "make", "width", "small"):
+            self.assertEqual(self.command("run", "--check-principal", name).stdout, expected)
+        self.assertIn(b"OutOfBounds", self.report(source, "caller").stdout)
+        bad = 'small(str[3] text) { return text.len() }\nbad() { return small("long") }'
+        self.assertIn(b"string literal exceeds fixed capacity", self.report(bad, "bad", 1).stderr)
+
+    def test_principal_fixed_string_layout_and_unevaluated_operand(self):
+        source = """
+generic N
+fill(str[N] text) { return N,text.len(),sizeof text,alignof text }
+generic T,N
+pair(T xs[N]) { return N,sizeof xs,sizeof(T) }
+uint64 measure() { return sizeof(7 / 0) }
+str[16] buffer = "hi"
+print(fill(buffer),fill("hi"),pair([1,2,3]),measure())
+"""
+        self.source(source)
+        expected = b"(16, 2, 32, 8) (2, 2, 16, 8) (3, 12, 4) 8\n"
+        self.assertEqual(self.command("run").stdout, expected)
+        for name in ("fill", "pair", "measure"):
+            self.assertEqual(self.command("run", "--check-principal", name).stdout, expected)
+        bad = "bad() { return sizeof(void) }"
+        self.assertIn(b"void has no value layout", self.report(bad, "bad", 1).stderr)
+
+    def test_principal_fixed_text_capacity_guard_uses_storage_not_length(self):
+        source = """
+small(str[3] text) { return text.len() }
+big(str[8] input) { return small(input) }
+small_input(str[2] input) { return small(input) }
+print(big("xy"),small_input("ab"))
+match big("long") { panic(e) => print(e) ok(v) => print(v) }
+"""
+        self.source(source)
+        expected = b"2 2\nOutOfBounds\n"
+        self.assertEqual(self.command("run").stdout, expected)
+        for name in ("big", "small_input"):
+            self.assertEqual(self.command("run", "--check-principal", name).stdout, expected)
+        self.assertIn(b"OutOfBounds", self.report(source, "big").stdout)
+        self.assertNotIn(b"OutOfBounds", self.report(source, "small_input").stdout)
+
     def test_nominal_generic_values_keep_the_same_layout(self):
         self.source("""
 class Item { int id }

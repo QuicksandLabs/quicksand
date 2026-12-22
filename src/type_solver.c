@@ -40,6 +40,13 @@ typedef struct TypeDefault {
     struct TypeDefault *next;
 } TypeDefault;
 
+typedef struct TextCapacityGuard {
+    TypeTermId actual, expected;
+    EffectRowId effects;
+    Token *site;
+    struct TextCapacityGuard *next;
+} TextCapacityGuard;
+
 struct TypeSolver {
     TypeSlot *nodes;
     Bound *edges;
@@ -48,6 +55,7 @@ struct TypeSolver {
     TypeStore *stores, *last_store;
     TypeEquality *same;
     TypeDefault *defaults;
+    TextCapacityGuard *text_guards;
     unsigned store_count, operation_count, same_count;
     TypeOperation *operations, *last_operation;
     TypeOverloadInference overload_inference;
@@ -1051,10 +1059,14 @@ static bool solve_nominal_field(TypeSolver *s, const TypeTerm *from, const TypeT
     const Field *field = &r->fields[index];
     if (field->name && field->scope != request->scope && private_name(field->name))
         error(site, "cannot access a private field in principal inference");
-    if (field->merged || (field->shape && !type_plain_list(field->type))) return false;
+    if (field->merged || (field->shape && !type_plain_list(field->type) && !string(field->type))) return false;
     unsigned upper = request->result;
     unsigned lower = type_atom(s, field->type, site);
-    if (field->shape) lower = type_fixed_record_list(s, lower, type_size(s, field->shape, site), site);
+    if (field->shape) {
+        TypeTermId dimension = type_size(s, field->shape, site);
+        lower = string(field->type) ? type_fixed_text(s, field->type, dimension, site) :
+            type_fixed_record_list(s, lower, dimension, site);
+    }
     type_require_subtype(s, lower, upper, site);
     return true;
 }
@@ -1114,10 +1126,65 @@ static void solve_rest_spread(TypeSolver *s, TypeTermId source, const TypeTerm *
 /* A constant-size input can be guarded at the call boundary. A statically
    known fixed array must still match exactly; only an ordinary list needs
    a dynamic length check. The effect belongs to the caller, not the callee. */
+static uint32_t literal_text_units(const TypeTerm *term, Type target, Token *site) {
+    if (term->kind != LITERAL_SHAPE || !string(term->atom))
+        error(site, "expected a string literal in principal inference");
+    Node *literal = term->literal;
+    (void)parse_literal(literal, target, UNKNOWN);
+    Token *token = literal->token;
+    size_t length = token->length;
+    if (wide_string(target)) {
+        length = 0;
+        for (size_t at = 0; at < token->length;) {
+            size_t bytes = scalar_width((const unsigned char *)token->text + at, token->length - at);
+            if (!bytes) error(site, "invalid UTF-16 literal encoding in principal inference");
+            length += bytes == 4 ? 2 : 1;
+            at += bytes;
+        }
+    }
+    if (length > MAX_LENGTH) error(site, "string literal too long");
+    return (uint32_t)length;
+}
+
+static void defer_text_capacity_guard(TypeSolver *s, TypeTermId actual, TypeTermId expected,
+                                      EffectRowId effects, Token *site) {
+    TextCapacityGuard *guard = allocate(sizeof(*guard));
+    *guard = (TextCapacityGuard){actual, expected, effects, site, s->text_guards};
+    s->text_guards = guard;
+}
+
+static void solve_text_capacity_guards(TypeSolver *s) {
+    for (const TextCapacityGuard *guard = s->text_guards; guard; guard = guard->next) {
+        Type a = type_single_atom(s, guard->actual), b = type_single_atom(s, guard->expected);
+        if (!(a & SIZE_ARGUMENT) || !(b & SIZE_ARGUMENT) ||
+            (a & ~SIZE_ARGUMENT) > (b & ~SIZE_ARGUMENT))
+            type_reason_add(s, guard->effects, 1u << P_INDEX);
+    }
+}
+
 static void solve_fixed_guard(TypeSolver *s, TypeTermId source, const TypeTerm *guard, Token *site) {
     const TypeTerm *from = type_term(s, source), *formal = type_term(s, guard->result);
     TypeTermId target = guard->result;
     EffectRowId effects = guard->effects;
+    if (formal->kind == TEXT_CAPACITY_SHAPE) {
+        Type type = formal->atom;
+        TypeTermId expected = type_arguments_of(formal)[0];
+        TypeTermId base = type_atom(s, type, site);
+        if (from->kind == TEXT_CAPACITY_SHAPE) {
+            TypeTermId actual = type_arguments_of(from)[0];
+            defer_text_capacity_guard(s, actual, expected, effects, site);
+        } else if (from->kind == LITERAL_SHAPE && string(from->atom)) {
+            uint32_t units = literal_text_units(from, type, site);
+            Type limit = type_single_atom(s, expected);
+            if (!(limit & SIZE_ARGUMENT)) fatal("fixed string guard requires a known capacity");
+            if (units > (limit & ~SIZE_ARGUMENT))
+                error(site, "string literal exceeds fixed capacity in principal inference");
+        } else if (from->kind == ATOM_SHAPE && string(from->atom))
+            type_reason_add(s, effects, 1u << P_INDEX);
+        else error(site, "a fixed string parameter requires a string in principal inference");
+        type_require_subtype(s, source, base, site);
+        return;
+    }
     if (formal->kind != LIST_SHAPE || !formal->count) fatal("invalid fixed parameter guard");
     if (from->kind == LIST_SHAPE && from->count) {
         type_require_subtype(s, source, target, site);
@@ -1145,6 +1212,17 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
         }
         if (a->term.kind == VARIABLE_SHAPE || b->term.kind == VARIABLE_SHAPE ||
             b->term.kind == TYPE_LIST_SHAPE || (a->term.kind == ATOM_SHAPE && a->term.atom == NEVER)) continue;
+        if (b->term.kind == LAYOUT_SHAPE) {
+            const TypeTerm *term = &a->term;
+            Record *r = (term->kind == ATOM_SHAPE || term->kind == RECORD_SHAPE ||
+                         term->kind == APPLICATION_SHAPE) ? record(term->atom) : NULL;
+            if (term->kind == ATOM_SHAPE && term->atom == VOID)
+                error(bound.site, "void has no value layout");
+            if (r && r->capability) error(bound.site, "opaque capability has no public layout");
+            if (term->kind == SIZE_SHAPE) error(bound.site, "a generic size is not a value type");
+            b->term.indexed = true;
+            continue;
+        }
         if (a->term.kind == SIZE_SHAPE || b->term.kind == SIZE_SHAPE) {
             if (a->term.kind != SIZE_SHAPE || b->term.kind != SIZE_SHAPE || a->term.atom != b->term.atom)
                 error(bound.site, "incompatible generic sizes in principal inference");
@@ -1152,6 +1230,24 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
         }
         if (b->term.kind == FIXED_GUARD_SHAPE) {
             solve_fixed_guard(s, bound.lower, &b->term, bound.site);
+            continue;
+        }
+        if (b->term.kind == TEXT_CAPACITY_SHAPE) {
+            Type type = b->term.atom;
+            TypeTermId expected = type_arguments_of(&b->term)[0], actual;
+            if (a->term.kind == TEXT_CAPACITY_SHAPE) actual = type_arguments_of(&a->term)[0];
+            else if (a->term.kind == LITERAL_SHAPE && string(a->term.atom))
+                actual = type_size(s, literal_text_units(&a->term, type, bound.site), bound.site);
+            else error(bound.site, "generic size requires a fixed string or literal in principal inference");
+            TypeTermId base = type_atom(s, type, bound.site);
+            type_require_subtype(s, bound.lower, base, bound.site);
+            type_require_subtype(s, actual, expected, bound.site);
+            type_require_subtype(s, expected, actual, bound.site);
+            continue;
+        }
+        if (a->term.kind == TEXT_CAPACITY_SHAPE) {
+            TypeTermId base = type_atom(s, a->term.atom, bound.site);
+            type_require_subtype(s, base, bound.upper, bound.site);
             continue;
         }
         if (b->term.kind == REST_SPREAD_SHAPE) {
@@ -1320,6 +1416,7 @@ void type_solve(TypeSolver *s) {
                    op->representation) continue;
         error(op->site, "operator result is not stable under recursive principal inference");
     }
+    solve_text_capacity_guards(s);
     solve_effect_rows(s);
 }
 
@@ -1490,6 +1587,15 @@ TypeTermId type_fixed_record_list(TypeSolver *s, TypeTermId list, TypeTermId dim
     return id;
 }
 
+TypeTermId type_fixed_text(TypeSolver *s, Type type, TypeTermId capacity, Token *site) {
+    if (!string(type)) error(site, "a fixed string capacity requires a string type");
+    TypeTermId id = shape(s, TEXT_CAPACITY_SHAPE, site);
+    TypeTerm *term = &s->nodes[id].term;
+    term->atom = type;
+    shape_arguments(term, &capacity, 1);
+    return id;
+}
+
 TypeTermId type_fixed_guard(TypeSolver *s, TypeTermId formal, EffectRowId effects, Token *site) {
     TypeTermId id = shape(s, FIXED_GUARD_SHAPE, site);
     s->nodes[id].term.result = formal;
@@ -1622,9 +1728,26 @@ static Type fixed_item_representation(const TypeSolver *s, TypeTermId id) {
     return storage;
 }
 
+void type_require_layout(TypeSolver *s, TypeTermId operand, Token *site) {
+    TypeTermId id = shape(s, LAYOUT_SHAPE, site);
+    s->nodes[id].term.field = site;
+    type_require_subtype(s, operand, id, site);
+}
+
 void type_check_indexes(TypeSolver *s, bool concrete) {
     for (TypeTermId id = 0; id < s->node_count; ++id) {
         const TypeTerm *access = &s->nodes[id].term;
+        if (access->kind == LAYOUT_SHAPE) {
+            if (concrete && !access->indexed)
+                unsupported(access->field, "an unresolved measured layout in principal inference");
+            continue;
+        }
+        if (access->kind == TEXT_CAPACITY_SHAPE) {
+            Type dimension = type_single_atom(s, type_arguments_of(access)[0]);
+            if (dimension && !(dimension & SIZE_ARGUMENT)) error(access->field, "expected a generic size");
+            if (concrete && !dimension) unsupported(access->field, "an unresolved fixed string capacity in principal inference");
+            continue;
+        }
         if (access->kind == LIST_SHAPE && access->count) {
             Type dimension = type_single_atom(s, type_arguments_of(access)[0]);
             Type item = fixed_item_representation(s, access->result);
@@ -1694,7 +1817,8 @@ static Type concrete_lower_bound(const TypeSolver *s, TypeTermId id, unsigned de
     if (depth == 64) return UNKNOWN;
     const TypeSlot *slot = &s->nodes[id];
     if (slot->term.kind == ATOM_SHAPE || slot->term.kind == LITERAL_SHAPE ||
-        slot->term.kind == RECORD_SHAPE || slot->term.kind == SIZE_SHAPE)
+        slot->term.kind == RECORD_SHAPE || slot->term.kind == SIZE_SHAPE ||
+        slot->term.kind == TEXT_CAPACITY_SHAPE)
         return slot->term.atom;
     if (slot->term.kind == LIST_SHAPE) {
         Type item = concrete_lower_bound(s, slot->term.result, depth + 1);

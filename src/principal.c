@@ -79,6 +79,7 @@ typedef struct PrincipalScope {
     const struct PrincipalScope *parent;
     const FlowBinding *locals;
     TypeTermId *cycle;
+    const TypeTermId *formals;
     PrincipalExit *early_return;
     EffectRowId effects;
     TypeTermId post_result;
@@ -631,7 +632,7 @@ static unsigned principal_aggregate(Inference *s, const PrincipalScope *scope, N
             error(arg->token, "cannot construct a record with a private field");
         unsigned actual = expression_type(s, scope, arg->a, depth + 1);
         if (field->shape) {
-            if (!list_depth(field->type) || string(field->type))
+            if (!list_depth(field->type) && !string(field->type))
                 unsupported(arg->token, "this fixed field in principal inference");
             uint64_t mask = field_formals[at];
             while (mask) {
@@ -645,6 +646,12 @@ static unsigned principal_aggregate(Inference *s, const PrincipalScope *scope, N
             bool variable = field->shape & SHAPE_VARIABLE;
             TypeTermId dimension = variable ? formals[field->shape & ~SHAPE_VARIABLE] :
                 type_size(s->solver, field->shape, arg->token);
+            if (string(field->type)) {
+                expected = type_fixed_text(s->solver, field->type, dimension, arg->token);
+                if (!variable) expected = type_fixed_guard(s->solver, expected, scope->effects, arg->token);
+                type_require_subtype(s->solver, actual, expected, arg->token);
+                continue;
+            }
             if (arg->a->kind == ARRAY && arg->a->a) {
                 uint32_t length = 0;
                 for (Node *item = arg->a->a; item; item = item->next) ++length;
@@ -1003,6 +1010,29 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         type_effect_add(s->solver, scope->effects, 0, true);
         return result;
     }
+    case MEASURE: {
+        TypeTermId operand;
+        Type type = n->type;
+        if (type) {
+            if (type == VOID) error(n->token, "void has no value layout");
+            if (record(type) && record(type)->capability)
+                error(n->token, "opaque capability has no public layout");
+            if (scope->formals && generic_variable(type, scope->function->scheme->count))
+                operand = generic_layout(s->solver, type, scope->formals, n->token);
+            else if (scope->formals && open_type(type))
+                operand = generic_application(s, type, scope->formals, scope->function->module, n->token, depth);
+            else if (principal_atom(type))
+                operand = concrete_shape(s, type, scope->function->module, n->token, depth + 1);
+            else unsupported(n->token, "this measured type in principal inference");
+        } else {
+            PrincipalScope unevaluated = *scope;
+            unevaluated.effects = type_effect_row(s->solver, n->token);
+            unevaluated.early_return = NULL;
+            operand = expression_type(s, &unevaluated, n->a, depth + 1);
+        }
+        type_require_layout(s->solver, operand, n->token);
+        return type_atom(s->solver, U64, n->token);
+    }
     case CAST: {
         if (!principal_atom(n->type) || (n->type & LIST) || (record(n->type) && !record(n->type)->refinement))
             unsupported(n->token, "this explicit cast in principal inference");
@@ -1321,8 +1351,14 @@ static void print_shape(const Inference *s, unsigned id) {
         printf(") -> ");
         print_shape(s, t->result);
         break;
+    case LAYOUT_SHAPE: printf("value layout"); break;
+    case TEXT_CAPACITY_SHAPE:
+        printf("%s[", type_string(t->atom));
+        print_shape(s, type_arguments_of(t)[0]);
+        printf("]");
+        break;
     case FIXED_GUARD_SHAPE:
-        printf("checked fixed-array input -> ");
+        printf("checked fixed input -> ");
         print_shape(s, t->result);
         break;
     case SIZE_SHAPE:
@@ -2112,7 +2148,7 @@ static bool principal_application(Type type, unsigned count, bool *typed, bool *
         const Field *field = &model->fields[j];
         if (!field->name || field->merged) return false;
         if (field->shape) {
-            if (!list_depth(field->type) || string(field->type)) return false;
+            if (!list_depth(field->type) && !string(field->type)) return false;
             if (field->shape & SHAPE_VARIABLE) {
                 unsigned index = field->shape & ~SHAPE_VARIABLE;
                 if (index >= app->count) return false;
@@ -2157,7 +2193,7 @@ static bool supported_principal_scheme(const Function *f, uint64_t *dimensions) 
         const Param *parameter = &f->params[j];
         if (parameter->shape) {
             Type layout = scheme->parameters[j].variable ? scheme->parameters[j].variable : parameter->type;
-            if (!list_depth(layout) || string(layout)) return false;
+            if (!list_depth(layout) && !string(layout)) return false;
             if (parameter->shape & SHAPE_VARIABLE) {
                 unsigned index = parameter->shape & ~SHAPE_VARIABLE;
                 if (index >= scheme->count) return false;
@@ -2207,7 +2243,7 @@ static TypeTermId generic_projection(Inference *s, Record *model, const TypeTerm
     for (int j = 0; j < model->count; ++j) {
         const Field *field = &model->fields[j];
         if (private_name(field->name) && field->scope != module) continue;
-        if (field->merged || (field->shape && !list_depth(field->type)))
+        if (field->merged || (field->shape && !list_depth(field->type) && !string(field->type)))
             unsupported(site, "this fixed generic record field in principal inference");
         TypeTermId value;
         if (field->type & TYPE_VARIABLE) value = generic_layout(s->solver, field->type, args, site);
@@ -2217,7 +2253,8 @@ static TypeTermId generic_projection(Inference *s, Record *model, const TypeTerm
         if (field->shape) {
             TypeTermId dimension = field->shape & SHAPE_VARIABLE ? args[field->shape & ~SHAPE_VARIABLE] :
                 type_size(s->solver, field->shape, site);
-            value = type_fixed_record_list(s->solver, value, dimension, site);
+            value = string(field->type) ? type_fixed_text(s->solver, field->type, dimension, site) :
+                type_fixed_record_list(s->solver, value, dimension, site);
         }
         fields[count++] = type_field(s->solver, field->name, field->scope, value, writable);
     }
@@ -2270,6 +2307,7 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
     int visible = f->count - f->captures;
     TypeTermId formals[MAX_ARGS];
     if (f->scheme) {
+        scope.formals = formals;
         for (unsigned j = 0; j < f->scheme->count; ++j) {
             Formal *formal = &f->scheme->formals[j];
             formals[j] = type_variable(s->solver, formal->name);
@@ -2297,10 +2335,10 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
         else if (a->type) scope.parameters[j] = concrete_shape(s, a->type, f->module, a->name, depth + 1);
         else scope.parameters[j] = type_variable(s->solver, a->name);
         if (a->shape) {
-            if (string(a->type)) unsupported(a->name, "a fixed string capacity in principal inference");
             TypeTermId dimension = a->shape & SHAPE_VARIABLE ? formals[a->shape & ~SHAPE_VARIABLE] :
                 type_size(s->solver, a->shape, a->name);
-            scope.parameters[j] = type_fixed_list(s->solver, scope.parameters[j], dimension, a->name);
+            scope.parameters[j] = string(a->type) ? type_fixed_text(s->solver, a->type, dimension, a->name) :
+                type_fixed_list(s->solver, scope.parameters[j], dimension, a->name);
         }
     }
     const FlowBinding *receiver_fields = NULL;
@@ -2432,10 +2470,14 @@ static TypeTermId concrete_shape(Inference *s, Type type, Module *scope, Token *
     for (int j = 0; j < r->count; ++j) {
         const Field *field = &r->fields[j];
         if (private_name(field->name) && field->scope != scope) continue;
-        if (field->merged || (field->shape && !type_plain_list(field->type)))
+        if (field->merged || (field->shape && !type_plain_list(field->type) && !string(field->type)))
             unsupported(site, "this concrete record field in principal inference");
         TypeTermId value = concrete_shape(s, field->type, scope, site, depth + 1);
-        if (field->shape) value = type_fixed_record_list(s->solver, value, type_size(s->solver, field->shape, site), site);
+        if (field->shape) {
+            TypeTermId dimension = type_size(s->solver, field->shape, site);
+            value = string(field->type) ? type_fixed_text(s->solver, field->type, dimension, site) :
+                type_fixed_record_list(s->solver, value, dimension, site);
+        }
         fields[count++] = type_field(s->solver, field->name, field->scope, value, true);
     }
     return type_record(s->solver, fields, count, type, site);
@@ -2489,7 +2531,9 @@ static Type call_shape(Program *p, Function *f, const Type *args, const Type *si
                     unsupported(site, "an unresolved fixed-array specialization size in principal inference");
                 length = size_inputs[index] & ~SIZE_ARGUMENT;
             }
-            actual = type_fixed_list(s.solver, actual, type_size(s.solver, length, site), site);
+            TypeTermId dimension = type_size(s.solver, length, site);
+            actual = string(args[j]) ? type_fixed_text(s.solver, args[j], dimension, site) :
+                type_fixed_list(s.solver, actual, dimension, site);
         }
         type_require_subtype(s.solver, actual, bound, site);
         if (f->scheme && f->scheme->parameters[j].variable) {
