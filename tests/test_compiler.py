@@ -681,12 +681,40 @@ print(xs)
             ("for v in (inner for inner in 1..2) { print(inner) }", "undefined name 'inner'"),
             ("inner = 0\nfor v in (inner for inner in 1..2) { print(v) }", "cannot shadow 'inner'"),
             ("for v in (x for x in 1..2) { print(v) }\nprint(v)", "undefined name 'v'"),
-            ('for v in ("text" for x in 1..2) { print(v) }', "non-scalar values"),
             ("unroll(2) for v in (x for x in 1..2) { print(v) }", "loop directives on immediate generator iteration"),
             ("tainted bool ok = true\nfor v in (1 for x in 1..2 if ok) { int n = v; print(n) }", "tainted input"),
         ]:
             with self.subTest(src=src):
                 self.reject(src, message)
+
+    def test_for_generator_yields_strings_records_tuples_and_lists(self):
+        self.output("""
+dataclass P { str name; int x }
+ps = [P("ana", 1), P("ben", -3), P("cy", 5)]
+words = ["a", "bb", "ccc"]
+for w in (s.upper() for s in words if s.len() > 1) { print(w) }
+for p in (q for q in ps if q.x > 0) { print(p.name, p.x) }
+for q in (P(f"{p.name}!", p.x * 2) for p in ps) {
+    if q.x > 5 { break }
+    print(q.name, q.x)
+}
+for name, row in ((p.name, [p.x, p.x]) for p in ps) { print(name, row) }
+for row in (r for r in [[1], [2, 3]] if r.len() > 1) {
+    row.append(9)
+    print(row)
+}
+print([w for w in (s + "!" for s in words)], sum(w.len() for w in (s for s in words if s != "a")))
+""", "BB\nCCC\nana 1\ncy 5\nana! 2\nben! -6\nana [1, 1]\nben [-3, -3]\ncy [5, 5]\n"
+           "[2, 3, 9]\n[a!, bb!, ccc!] 5\n")
+        linear = "linear(commit) struct Ticket { int seat }\ncommit(Ticket t) { seat = destruct t; print(seat) }\n"
+        for source, message in [
+            (linear + "for t in (Ticket(n) for n in 1..2) { commit(t) }",
+             "a linear value from a generator that a loop consumes"),
+            ('words = ["a"]\nfor w in (s for s in words) { w += "!" }', "operation requires a growable string"),
+            ('words = ["a"]\nfor w in (s for s in words) { words.append(w) }', "while borrowed for iteration"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
 
     def test_for_generator_bounds_count_yields_not_source_items(self):
         source = """
@@ -780,7 +808,6 @@ match sum(y for y in (read(x) for x in 1..3) if y > 9) {
 """, "read 1\nread 2\nstop\n")
         for source, message in [
             ("print(sum(a for a, b in (x for x in 1..3)))", "generator destructuring requires a yielded tuple"),
-            ('print(list(1 for y in ("text" for x in 1..3)))', "non-scalar values"),
             ("tainted bool yes = true\nint n = sum(1 for y in (x for x in 1..3 if yes))", "tainted input"),
             ("xs = [1,2]\nfor z in (y for y in (x for x in xs)) { xs.append(z) }", "while borrowed for iteration"),
         ]:
@@ -871,7 +898,6 @@ match scan() { err(e) => print(e) }
 """, "1\nproducer\n")
         for source, diagnostic in [
             ("for a, b, c in ((n, n) for n in 1..2) { print(a, b, c) }", "expected 2 loop variables"),
-            ('for a, b in ((n, "text") for n in 1..2) { print(a, b) }', "non-scalar fields"),
             ("for a, b in ((n, n) for n in 1..2) { print(n) }", "undefined name 'n'"),
             ("tainted bool ok = true\nfor a, b in ((1, 2) for n in 1..2 if ok) { int x = b; print(x) }",
              "tainted input"),

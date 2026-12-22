@@ -305,22 +305,17 @@ static void tuple_bindings(Check *s, Node *n, Node *second, Ref base, int index,
     }
 }
 
-static bool scalar_yield(Type type) {
-    return integer(type) || floating(type) || unqualified(type) == BOOL;
-}
-
 static Ref copy_yield(Check *s, Token *name, Ref value, Type taint) {
     if (is(name, "_")) return (Ref){0};
-    Ref binding = reference(slots(s, name, 1), value.type | taint);
+    Ref binding = reference(slots(s, name, value_slots(value.type)), value.type | taint);
     emit(s, name, COPY, binding.slot, value.slot, 0, binding.type);
     return binding;
 }
 
 static Type generator_binding(Check *s, Token *name, Node *names, Node *element, Type taint, Variable *scope) {
     Ref yielded = value(s, element, UNKNOWN);
+    if (linear(yielded.type)) unsupported(element->token, "a linear value from a generator that a loop consumes");
     if (!names) {
-        if (!scalar_yield(yielded.type))
-            unsupported(element->token, "iteration over a generator of non-scalar values");
         Ref binding = copy_yield(s, name, yielded, taint);
         leave(s, scope);
         if (binding.slot) declare(s, name, binding, false)->parameter = true;
@@ -337,8 +332,6 @@ static Type generator_binding(Check *s, Token *name, Node *names, Node *element,
     Node *next = names;
     for (int j = 0; j < count; ++j) {
         Ref part = field_ref(yielded, tuple->fields[j]);
-        if (!scalar_yield(part.type))
-            unsupported(element->token, "destructuring a generator tuple with non-scalar fields");
         Token *target = j ? next->token : name;
         if (j) next = next->next;
         bindings[j] = copy_yield(s, target, part, control);
