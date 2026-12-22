@@ -2026,6 +2026,47 @@ demo()
                 result = self.report(read + bad, "bad", 1)
                 self.assertIn(diagnostic.encode(), result.stderr)
 
+    def test_multiple_iteration_clauses_share_lexical_bounds(self):
+        source = """
+pairs(list(int) counts) {
+    return [x * y for x in counts if x > 0 for y in 1..x if y < x]
+}
+total(list(int) counts) {
+    return sum(x * y for x in counts if x > 0 for y in 1..x if y < x)
+}
+mapping(list(int) counts) {
+    return {x * 10 + y: y for x in counts if x > 0 for y in 1..x}
+}
+print(pairs([0, 1, 3]), total([0, 1, 3]), mapping([0, 1, 3])[32])
+print(pairs([]), total([]))
+"""
+        for name in ("pairs", "total", "mapping"):
+            with self.subTest(name=name):
+                self.report(source, name)
+                self.assertEqual(self.command("run", "--check-principal", name).stdout,
+                                 b"[3, 6] 9 2\n[] 0\n")
+
+    def test_multiple_iteration_clauses_keep_filter_order_and_inner_effects(self):
+        source = """
+atomic wrap int attempts
+seen(int n) { attempts.add(1); return n }
+total(list(int) counts) {
+    return sum(y for x in counts if x > 0 for y in 1..seen(x) if y > 1)
+}
+print(total([0, 3, -2, 2]), attempts.load())
+"""
+        self.assertIn(b"thread.atomic", self.report(source, "total").stdout)
+        self.assertEqual(self.command("run", "--check-principal", "total").stdout, b"7 2\n")
+
+    def test_multiple_iteration_clauses_require_valid_scope_and_consumers(self):
+        for source, diagnostic in (
+            ("bad() { return [y for x in [1] if x for y in [x]] }", b"incompatible types"),
+            ("bad() { return sum(y for x in [1] if y > 0 for y in [x]) }", b"unknown parameter"),
+            ("bad() { return list(y for x in [1] for y in [x]) }", b"more than one for clause"),
+        ):
+            with self.subTest(source=source):
+                self.assertIn(diagnostic, self.report(source, "bad", 1).stderr)
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("parts(xs) { return xs[1, 2] }", "parts", 1)
         self.assertIn(b"multi-index access", failure.stderr)

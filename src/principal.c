@@ -497,30 +497,41 @@ static const FlowBinding *principal_iteration_bindings(Inference *s, const Princ
     return locals;
 }
 
-static unsigned principal_generator(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
+static unsigned principal_generator(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth,
+                                    bool sum) {
     PrincipalScope body = *scope;
     body.effects = type_effect_row(s->solver, n->token);
-    unsigned item = principal_element(s, &body, n->b, n->d, depth);
-    body.locals = principal_iteration_bindings(s, scope, item, n->name, n->d, false);
-    if (n->c) {
-        unsigned filter = expression_type(s, &body, n->c, depth + 1);
-        type_require_subtype(s->solver, filter, type_boolean(), n->c->token);
+    Node *clause = n;
+    for (;;) {
+        if (depth >= PRINCIPAL_DEPTH) error(clause->token, "principal inference nesting limit reached");
+        unsigned item = principal_element(s, &body, clause->b, clause->d, depth);
+        body.locals = principal_iteration_bindings(s, &body, item, clause->name, clause->d, false);
+        if (clause->c) {
+            unsigned filter = expression_type(s, &body, clause->c, depth + 1);
+            type_require_subtype(s->solver, filter, type_boolean(), clause->c->token);
+        }
+        if (clause->a->kind != FOR_CLAUSE) break;
+        if (n->kind != COMPREHENSION && !sum)
+            unsupported(clause->a->token, "more than one for clause outside a comprehension or sum");
+        clause = clause->a;
+        ++depth;
     }
+    Node *expression = clause->a;
     unsigned output;
     if (n->kind == COMPREHENSION && n->mode != BUILD_LIST) {
-        Node *entry = n->a;
+        Node *entry = expression;
         unsigned key = expression_type(s, &body, entry->a, depth + 1);
         bool dictionary = entry->b != NULL;
         unsigned value = dictionary ? expression_type(s, &body, entry->b, depth + 1) : 0;
         output = type_table_shape(s->solver, key, value, dictionary, n->mode >= BUILD_FLAT_DICT, n->token);
     } else {
-        output = expression_type(s, &body, n->a, depth + 1);
+        output = expression_type(s, &body, expression, depth + 1);
     }
     if (n->kind == GENERATOR) return type_iterable_shape(s->solver, output, body.effects, true, n->token);
     type_effect_include(s->solver, body.effects, scope->effects, n->token);
     type_effect_add(s->solver, scope->effects, 0, true);
     if (n->kind == QUANTIFIER) {
-        type_require_subtype(s->solver, output, type_boolean(), n->a->token);
+        type_require_subtype(s->solver, output, type_boolean(), expression->token);
         return type_boolean();
     }
     return n->mode == BUILD_LIST ? type_list_shape(s->solver, output, n->token) : output;
@@ -744,7 +755,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         return type_tuple_shape(s->solver, fields, count, n->token);
     }
     case GENERATOR: case COMPREHENSION: case QUANTIFIER:
-        return principal_generator(s, scope, n, depth);
+        return principal_generator(s, scope, n, depth, false);
     case RANGE: {
         unsigned left = expression_type(s, scope, n->a, depth + 1);
         unsigned right = expression_type(s, scope, n->b, depth + 1);
@@ -859,9 +870,18 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             Node *arg = n->b;
             if (!arg || arg->next || arg->name || arg->mode || arg->a->kind != GENERATOR)
                 unsupported(n->token, "this collection builtin call in principal inference");
-            unsigned item = principal_element(s, scope, arg->a, NULL, depth);
+            bool sum = is(n->a->token, "sum");
+            unsigned item;
+            if (sum) {
+                unsigned generator = principal_generator(s, scope, arg->a, depth + 1, true);
+                item = type_variable(s->solver, arg->token);
+                unsigned iterable = type_iterable_shape(s->solver, item, scope->effects, false, arg->token);
+                type_require_subtype(s->solver, generator, iterable, arg->token);
+            } else {
+                item = principal_element(s, scope, arg->a, NULL, depth);
+            }
             type_effect_add(s->solver, scope->effects, 0, true);
-            if (is(n->a->token, "list")) return type_list_shape(s->solver, item, n->token);
+            if (!sum) return type_list_shape(s->solver, item, n->token);
             return type_operator(s->solver, POS, item, 0, false, scope->function->module, n->a->token);
         }
         int variant;
