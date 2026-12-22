@@ -194,6 +194,17 @@ scan(int n) {{
 scan({loops})
 """, f"{((loops + 1) // 2) * (('ababa' * 64).count('aba') + 1) - loops // 2}\n".encode(),
             b"ababa" * 64 + b"\naba\nababaabababaabababaabababaabababaX\n"),
+        "native-text-repeat-frames": Case(f"""
+noinline repeat_text(str text, int n) {{
+    let triple=text*3
+    mut grown=triple+"!"
+    grown *= n
+    return triple.len()+grown.len()
+}}
+int64 total=0
+for i in 1..{loops} {{ total += repeat_text("abc",(i & 3)+1) }}
+print(total)
+""", f"{loops * 9 + 10 * ((loops // 4) * 10 + sum((i & 3) + 1 for i in range(1, loops % 4 + 1)))}\n".encode()),
         "whole-text-growth": Case(f"""
 consume() {{
     tainted int64 total = 0

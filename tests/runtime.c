@@ -1,5 +1,6 @@
 #include "runtime.h"
 #include "argument_layout.h"
+#include "text_repeat_layout.h"
 #include "cpu.h"
 #include <assert.h>
 #include <math.h>
@@ -1361,6 +1362,42 @@ static void scalar_whole_formats(State *s) {
     *heap_limit(s) = limit;
     rt_drop_whole_text(&whole);
     assert(!s->heap);
+}
+
+static void native_repetitions(State *s) {
+    static const unsigned char bytes[] = {'a', 0, 'b'};
+    unsigned char *out = NULL, *alias = NULL;
+    assert(rt_repeat_native(s, &out, bytes, 3, 3, I32 | REPEAT_NONUNIT) == OK);
+    assert(whole_text_length(out) == 9 && !memcmp(whole_text_chars(out), "a\0ba\0ba\0b", 9));
+    assert(!whole_text_chars(out)[9]);
+    rt_copy_whole_text(&alias, &out);
+    assert(rt_repeat_native(s, &out, whole_text_chars(out), 9, 2, I32 | GROW_TEXT) == OK);
+    assert(whole_text_length(out) == 18 && whole_text_length(alias) == 9);
+    assert(!memcmp(whole_text_chars(out), whole_text_chars(alias), 9));
+    assert(!memcmp(whole_text_chars(out) + 9, whole_text_chars(alias), 9));
+    size_t prior = *heap_limit(s), used = s->heap;
+    unsigned char *held = out;
+    *heap_limit(s) = used;
+    assert(rt_repeat_native(s, &out, whole_text_chars(out), 18, 1, I32 | GROW_TEXT) == OK);
+    assert(out == held && s->heap == used);
+    assert(rt_repeat_native(s, &out, whole_text_chars(out), 18, MAX_LENGTH / 18, U64 | GROW_TEXT) == ERROR);
+    assert(out == held && s->heap == used && whole_text_length(out) == 18 && s->problem == E_MEMORY);
+    rt_catch(s, NULL);
+    *heap_limit(s) = prior;
+    assert(rt_repeat_native(s, &out, whole_text_chars(out), 18, UINT64_MAX, U64 | GROW_TEXT) == ERROR);
+    assert(out == held && s->heap == used && whole_text_length(out) == 18 && s->problem == E_MEMORY);
+    rt_catch(s, NULL);
+    assert(rt_repeat_native(s, &out, whole_text_chars(out), 18, (uint64_t)-1, I32 | GROW_TEXT) == OK);
+    assert(!out && whole_text_length(alias) == 9);
+    rt_drop_whole_text(&alias);
+    assert(!s->heap);
+    uint16_t wide[] = {0x61, 0xd83d, 0xde00};
+    assert(rt_repeat_native(s, &out, (const unsigned char *)wide, 3, 2, U8 | WIDE_TEXT | REPEAT_NONUNIT) == OK);
+    assert(whole_text_length(out) == 6 && !memcmp(whole_text_chars(out), wide, sizeof(wide)));
+    assert(!memcmp(whole_text_chars(out) + sizeof(wide), wide, sizeof(wide)));
+    assert(!whole_text_chars(out)[12] && !whole_text_chars(out)[13]);
+    assert(rt_repeat_native(s, &out, whole_text_chars(out), 6, 0, I32 | WIDE_TEXT | GROW_TEXT) == OK);
+    assert(!out && !s->heap);
 }
 
 static void whole_text_operations(State *s) {
@@ -3537,6 +3574,7 @@ int main(void) {
     integer_input(&s);
     whole_input(&s);
     whole_text_operations(&s);
+    native_repetitions(&s);
     scalar_whole_formats(&s);
     native_interpolation_parts(&s);
     native_transcoding(&s);

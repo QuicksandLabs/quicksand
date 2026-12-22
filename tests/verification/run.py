@@ -27,6 +27,8 @@ INVENTORY = (
      "Discharge initial stack growth and environmental assumptions, extend beyond these restricted source and control-flow fragments, and prove compiler correctness; C16 remains open"),
     ("Typed native frame storage", "Lean slot-boundary, packed-list and dynamic-slice slot disjointness, scalar call register and stack bounds, zero-fill, descriptor-free frame and copy/move reference-count, static-pointer region, text-growth and affix arithmetic, discarded-outcome models; bounded C frame, direct fixed-array payload and scalar access bounds, packed-list and dynamic-slice slots, scalar call placement/stack, text-length and affix arithmetic, direct C and emitted ABI tests",
      "Prove slot classification, pointer lifetime and cleanup against actual emitted code"),
+    ("Typed text repetition", "Bounded C checked multiplication and doubling-copy progress; runtime alias, empty, unit-growth and allocation failure tests",
+     "Prove complete pointer ownership, calling contract and exact byte copies"),
     ("Whole-text join layout", "Lean cumulative length and copy bounds; bounded C checked accumulation and span alias rebasing; native tests of growth, aliases and failure",
      "Prove pointer ownership and actual byte copies end to end"),
     ("Typed variable-width argument packets", "Bounded C packet-offset, alignment, stride join and packed stride-word checks; native mixed list, text and scalar calls; Lean and bounded C contiguous borrowed-span byte access and borrowed subview projection; owned result transfer and absence tests",
@@ -118,12 +120,15 @@ def commands(tool, large):
             yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
                    "--unwind", "10", "--quiet", "-D", f"TRIM_ENCODING={encoding}", "tests/verification/native_trim.c"]
         yield [*checked, "tests/verification/text_replace.c"]
+        yield [*checked, "tests/verification/text_repeat.c"]
         for width in (0, 1, 2, 4, 8):
             yield [*checked, "-D", f"DIRECT_WIDTH={width}", "tests/verification/direct_array.c"]
     elif tool == "eva":
         yield [*FRAMAC, "-eva", "-eva-precision", "4", "-eva-slevel", "65536", RELOCATION]
         yield [*FRAMAC, "-eva", "-eva-precision", "2", "-eva-slevel", "64",
                "-warn-unsigned-overflow", "tests/verification/text_replace_contract.c"]
+        yield [*FRAMAC, "-eva", "-eva-precision", "2", "-eva-slevel", "64",
+               "-warn-unsigned-overflow", "tests/verification/text_repeat_contract.c"]
     elif tool == "wp":
         yield [*FRAMAC, "-wp", "-wp-rte", "-wp-split", "-wp-par", "2", "-wp-fct",
                "write_encoded32,put_displacement32,put_relative32", "-wp-prover", "qed,z3",

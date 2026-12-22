@@ -1,4 +1,5 @@
 #include "check.h"
+#include "text_repeat_layout.h"
 #include "quantity.h"
 #include "number_text.h"
 #include "unicode.h"
@@ -298,6 +299,24 @@ Ref text_product(Check *s, Token *t, Ref a, Ref b, bool grow) {
     if (!integer(count.type)) error(t, "string repetition requires an integer count");
     Type type = text.type | (count.type & TAINT);
     if (grow && type != text.type) error(t, "tainted count cannot grow an untainted string");
+    // Both operands have already been evaluated. Zero/negative repetition
+    // produces an empty string; one retains the same contents. Neither
+    // operation can allocate, even for a nonliteral source.
+    if (count.known && !s->unevaluated) {
+        if (!count.bits || negative(count.type, count.bits)) {
+            if (!grow) return text_value(s, t, type, "", 0);
+            // In-place clearing preserves the selected owned layout.
+            unsigned info = count.type | (wide_string(type) ? WIDE_TEXT : 0) | REPEAT_NONUNIT;
+            emit(s, t, TEXT_REPEAT, text.slot, text.slot, count.slot, info);
+            return reference(text.slot, type);
+        }
+        if (count.bits == 1) {
+            if (grow) return reference(text.slot, type);
+            int dst = slots(s, t, 1);
+            emit(s, t, COPY, dst, text.slot, 0, type);
+            return reference(dst, type);
+        }
+    }
     if (text.known && count.known && !s->unevaluated) {
         size_t width = text_width(type);
         size_t size = text.text->imm * width;
@@ -317,6 +336,7 @@ Ref text_product(Check *s, Token *t, Ref a, Ref b, bool grow) {
     allocation(s, t);
     int dst = grow ? text.slot : slots(s, t, 1);
     unsigned info = count.type | (wide_string(type) ? WIDE_TEXT : 0);
+    if (count.known && count.bits != 1 && !s->unevaluated) info |= REPEAT_NONUNIT;
     fallible(s, emit(s, t, TEXT_REPEAT, dst, text.slot, count.slot, info), ERROR);
     return reference(dst, type);
 }

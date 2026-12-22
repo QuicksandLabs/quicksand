@@ -187,6 +187,31 @@ repeat("q", 0)
 repeat("x", -1)
 """, "ababab:ababab::\nababab:ababab:ababab\nabababababab! ab\n::\n! q\n::\n! x\n")
 
+    def test_native_repeat_preserves_empty_unit_growth_and_wide_contents(self):
+        self.source("""
+noinline triple(str text) { return text*3 }
+noinline repeat_owned(str text, int n) {
+    mut result = text+"!"
+    let alias = copy(result)
+    result *= n
+    return result,alias
+}
+noinline unit_copy(str text) heap(0) { return text*1 }
+noinline empty_copy(str text) heap(0) { return text*0 }
+noinline wide_repeat(utf16 text) { return text*2 }
+utf16 text = "é𐐨"
+print(triple("ab"),unit_copy("ab"),empty_copy("ab"),sep="|")
+print(repeat_owned("ab",3),repeat_owned("ab",1),repeat_owned("ab",0),repeat_owned("ab",-1))
+print(wide_repeat(text))
+""")
+        expected=b"ababab|ab|\n(ab!ab!ab!, ab!) (ab!, ab!) (, ab!) (, ab!)\n" + "é𐐨é𐐨\n".encode()
+        self.assertEqual(self.command("run").stdout,expected)
+        self.assertEqual(self.command("run","--no-cache").stdout,expected)
+        lower=self.command("lower").stdout
+        self.assertGreaterEqual(lower.count(b"repeat into native whole-text header"),2)
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_repeat_native>",asm)
+
     def test_aliases_and_views(self):
         self.output(r"""
 s = "a\0b"

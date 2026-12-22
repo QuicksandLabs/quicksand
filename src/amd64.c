@@ -1,4 +1,5 @@
 #include "unit.h"
+#include "text_repeat_layout.h"
 #include "argument_layout.h"
 #include "amd64.h"
 #include "artifact.h"
@@ -1304,6 +1305,21 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         text_span_words(e, op->a, DX, CX);
         load_constant(e, 8, (op->imm & 255) == UPPER);
         invoke_helper(e, op, type == UTF16 ? rt_case_native16 : type == UTF8 ? rt_case_native8 : rt_case_native_byte);
+        check(e, op->target);
+        return;
+    }
+    if (op->op == TEXT_REPEAT && e->function->storage[op->dst].text_home == TEXT_HOME_OWNED) {
+        bool grow = op->dst == op->a;
+        if (!e->function->storage[op->a].text_home || (!grow && !(op->imm & REPEAT_NONUNIT)))
+            fatal("invalid native repeat source");
+        if (op->pins) preserve_pins(e, op->pins, false);
+        load_scalar(e, 8, op->b);
+        location(e, op->token);
+        context(e);
+        address(e, SI, op->dst);
+        text_span_words(e, op->a, DX, CX);
+        load_constant(e, 9, (unsigned)op->imm | (grow ? GROW_TEXT : 0));
+        invoke_helper(e, op, rt_repeat_native);
         check(e, op->target);
         return;
     }

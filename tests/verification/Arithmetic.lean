@@ -579,4 +579,23 @@ theorem omitStaticNativeCharge (accounted omitted frame peak ceiling : Nat)
     accounted ≤ ceiling ∧ frame ≤ ceiling - accounted ∧
     accounted + frame - frame = accounted := by omega
 
+/-- The native repetition length check uses a checked 31-bit-by-31-bit
+product instead of variable division. This lemma establishes machine width
+bounds and the equivalent nonempty reference admission condition. -/
+theorem repeatProductFits (units times : Nat)
+    (u : units ≤ 2147483647) (t : times ≤ 2147483647) :
+    units * times < 2^64 :=
+  Nat.lt_of_le_of_lt (Nat.mul_le_mul u t) (by decide)
+
+theorem repeatReferenceCheck (units times maximum : Nat) (nonempty : 0 < units) :
+    times ≤ maximum / units ↔ units * times ≤ maximum := by
+  rw [Nat.le_div_iff_mul_le nonempty, Nat.mul_comm]
+
+theorem repeatCopyProgress (filled length : Nat)
+    (nonempty : 0 < filled) (remaining : filled < length) :
+    let count := min (length - filled) filled
+    count > 0 ∧ count ≤ filled ∧ filled + count ≤ length := by
+  dsimp
+  omega
+
 end Quicksand

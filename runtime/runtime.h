@@ -698,6 +698,8 @@ int rt_extend_whole(State *s, unsigned char **dst, unsigned char *suffix);
 int rt_text_extend(State *s, Value *dst, Value *source, Value *suffix);
 int rt_text_set(State *s, Value *base, Value *value, Value *index, unsigned flags);
 int rt_text_repeat(State *s, Value *dst, Value *text, Value *count, unsigned type);
+int rt_repeat_native(State *s, unsigned char **dst, const unsigned char *text,
+                     size_t units, uint64_t times, unsigned info);
 void copy_elements(unsigned char *dst, Value source, size_t width);
 int duplicate(State *s, Value *dst, Value source, size_t capacity, Type list);
 int compare_value(Type type, Value a, Value b);

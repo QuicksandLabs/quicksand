@@ -438,6 +438,8 @@ void native_report(Program *p, Instance *i) {
             (op->imm >> 16 ? TEXT_HOME_STATIC : TEXT_HOME_OWNED))
             name = op->imm >> 16 ? "interpolate using native packet and fixed stack buffer" :
                                     "interpolate using native scalar and byte-span packet";
+        else if (op->op == TEXT_REPEAT && i->storage && i->storage[op->dst].text_home == TEXT_HOME_OWNED)
+            name = "repeat into native whole-text header";
         else if (op->op == TRANSCODE && i->storage && i->storage[op->dst].text_home == TEXT_HOME_OWNED)
             name = "transcode into native whole-text header";
         else if (op->op == STRING_OP && (op->imm & 255) == REPLACE && i->storage &&
