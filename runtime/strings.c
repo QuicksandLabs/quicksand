@@ -1,6 +1,6 @@
 #include "runtime.h"
 #include "case_tables.h"
-#include "text_trim.h"
+#include "unicode_space.h"
 #include <emmintrin.h>
 
 static void transfer(unsigned char *out, Value text) {
@@ -255,6 +255,10 @@ int rt_count(State *s, Value *dst, Value *v, Value *pattern, unsigned type) {
     return OK;
 }
 
+static bool whitespace(unsigned c) {
+    return c == ' ' || (c >= 9 && c <= 13);
+}
+
 static bool append_slice(State *s, Value *out, Value source, int64_t start, int64_t length, Type list) {
     Value part = substring(source, start, length);
     if (!rt_append(s, out, &part, NULL, list)) return true;
@@ -421,38 +425,12 @@ static int join(State *s, Value *dst, Value parts, Value sep, Type type) {
     return OK;
 }
 
-static int validate_span(State *s, const unsigned char *data, size_t length, Type type, AsciiSpan span) {
-    for (size_t at = 0; at < length;) {
-        if (data[at] < 128) {
-            at += span(data + at, length - at);
-            if (at == length) break;
-        }
-        size_t width = scalar_width(data + at, length - at);
-        if (!width || (unqualified(type) == ASCII && width > 1)) return failure(s, E_ENCODING);
-        at += width;
-    }
-    return OK;
-}
-
-int rt_validate_span(State *s, const unsigned char *data, size_t length, Type type) {
-    return validate_span(s, data, length, type, ascii_span);
-}
-
-int rt_validate_span_target(State *s, const unsigned char *data, size_t length, Type type) {
-    return validate_span(s, data, length, type, ascii_span_target);
-}
-
-int rt_validate_span_auto(State *s, const unsigned char *data, size_t length, Type type) {
-    return validate_span(s, data, length, type, select_ascii(s));
-}
-
 static int validate(State *s, Value *dst, Value source, Type type, AsciiSpan span) {
-    if (source.stride == 1) {
-        if (validate_span(s, data(source), (size_t)source.length, type, span) != OK) return ERROR;
-        replace(dst, retain(source));
-        return OK;
-    }
     for (int64_t i = 0; i < source.length;) {
+        if (source.stride == 1 && unit(source, i) < 128) {
+            i += (int64_t)span(data(source) + i, (size_t)(source.length - i));
+            if (i == source.length) break;
+        }
         unsigned char buf[4] = {0};
         size_t left = (size_t)(source.length - i);
         size_t n = left < 4 ? left : 4;
@@ -639,10 +617,27 @@ static size_t case_decode(Value source, int64_t at, bool wide, uint32_t *scalar)
 #define CASE_WIDE_UNIT(v, at) read_unit16(data(v) + (at) * (v).stride)
 #include "case_convert.h"
 
+static size_t case_span_decode(TextSpan source, int64_t at, bool wide, uint32_t *scalar) {
+    size_t left = (size_t)(source.length - at);
+    unsigned char bytes[4];
+    if (wide) {
+        const unsigned char *start = source.base + at * source.stride;
+        if (source.stride == 2) return decode_utf16(start, left, scalar);
+        store_unit16(bytes, read_unit16(start));
+        if (left > 1) store_unit16(bytes + 2, read_unit16(start + source.stride));
+        return decode_utf16(bytes, left, scalar);
+    }
+    if (source.stride == 1) return decode_utf8(source.base + at, left, scalar);
+    size_t count = left > 4 ? 4 : left;
+    for (size_t i = 0; i < count; ++i) bytes[i] = source.base[(at + (int64_t)i) * source.stride];
+    return decode_utf8(bytes, count, scalar);
+}
+
+
 #define CASE_SOURCE TextSpan
 #define CASE_SIGMA sigma_final_span
 #define CASE_CONVERT case_convert_span
-#define CASE_DECODE span_decode_scalar
+#define CASE_DECODE case_span_decode
 #define CASE_UNIT(v, at) ((v).base[(at) * (v).stride])
 #define CASE_WIDE_UNIT(v, at) read_unit16((v).base + (at) * (v).stride)
 #include "case_convert.h"
@@ -714,30 +709,143 @@ int rt_case_native16(State *s, unsigned char **dst, const unsigned char *data, s
 int rt_strip(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
     (void)s;
     (void)arg;
-    TrimWindow window = trim_default_byte(span_of(*v), info & 255);
-    replace(dst, retain(substring(*v, window.start, window.end - window.start)));
+    unsigned op = info & 255;
+    int64_t start = 0, end = v->length;
+    if (op != RSTRIP) while (start < end && whitespace(unit(*v, start))) ++start;
+    if (op != LSTRIP) while (start < end && whitespace(unit(*v, end - 1))) --end;
+    replace(dst, retain(substring(*v, start, end - start)));
     return OK;
+}
+
+static size_t strip_scalar(Value text, int64_t at, Type type, uint32_t *scalar) {
+    if (type == UTF16 || type == UTF8) {
+        size_t width = case_decode(text, at, type == UTF16, scalar);
+        if (width) return width;
+    }
+    *scalar = span_unit(type == UTF16, span_of(text), at);
+    return 1;
+}
+
+static int64_t scalar_start(Value text, int64_t start, int64_t end, Type type) {
+    int64_t last = end - 1;
+    if (type == UTF16) {
+        if (last > start && unit_kind(span_unit(true, span_of(text), last)) == LOW_SURROGATE) --last;
+    } else if (type == UTF8) {
+        while (last > start && end - last < 4 && (unit(text, last) & 0xc0) == 0x80) --last;
+    }
+    return last;
+}
+
+static inline __attribute__((always_inline)) bool unicode_ascii_space(uint32_t scalar) {
+#define ASCII_BITS(first, last) | (((UINT64_C(1) << ((last) - (first) + 1)) - 1) << (first))
+    const uint64_t spaces = 0 QS_UNICODE_ASCII_SPACES(ASCII_BITS);
+#undef ASCII_BITS
+    return scalar <= 32 && ((spaces >> scalar) & 1u);
+}
+
+static bool unicode_nonascii_space(uint32_t scalar) {
+#define MATCH_SPACE(first, last) if (scalar - (first) <= (last) - (first)) return true;
+    QS_UNICODE_NONASCII_SPACES(MATCH_SPACE)
+#undef MATCH_SPACE
+    return false;
+}
+
+static size_t space_utf8(Value text, int64_t at) {
+    uint32_t scalar;
+    size_t width = text.stride == 1 ?
+                   decode_utf8(data(text) + at, (size_t)(text.length - at), &scalar) :
+                   case_decode(text, at, false, &scalar);
+    return width && unicode_nonascii_space(scalar) ? width : 0;
+}
+
+static inline bool space_utf16(TextSpan text, int64_t at) {
+    unsigned scalar = span_unit(true, text, at);
+    return scalar < 0x80 ? unicode_ascii_space(scalar) : unicode_nonascii_space(scalar);
 }
 
 int rt_strip16(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
     (void)s;
     (void)arg;
-    TrimWindow window = trim_default16(span_of(*v), info & 255);
-    replace(dst, retain(substring(*v, window.start, window.end - window.start)));
+    unsigned op = info & 255;
+    int64_t start = 0, end = v->length;
+    TextSpan text = span_of(*v);
+    if (op != RSTRIP) while (start < end && space_utf16(text, start)) ++start;
+    if (op != LSTRIP) while (start < end && space_utf16(text, end - 1)) --end;
+    replace(dst, retain(substring(*v, start, end - start)));
     return OK;
 }
 
 int rt_strip8(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
     (void)s;
     (void)arg;
-    TrimWindow window = trim_default8(span_of(*v), info & 255);
-    replace(dst, retain(substring(*v, window.start, window.end - window.start)));
+    unsigned op = info & 255;
+    int64_t start = 0, end = v->length;
+    if (op != RSTRIP) while (start < end) {
+        unsigned first = unit(*v, start);
+        if (first < 0x80) {
+            if (!unicode_ascii_space(first)) break;
+            ++start;
+        } else {
+            size_t width = space_utf8(*v, start);
+            if (!width) break;
+            start += (int64_t)width;
+        }
+    }
+    if (op != LSTRIP) while (start < end) {
+        unsigned last = unit(*v, end - 1);
+        if (last < 0x80) {
+            if (!unicode_ascii_space(last)) break;
+            --end;
+        } else {
+            int64_t at = scalar_start(*v, start, end, UTF8);
+            if ((int64_t)space_utf8(*v, at) != end - at) break;
+            end = at;
+        }
+    }
+    replace(dst, retain(substring(*v, start, end - start)));
     return OK;
+}
+
+static bool strip_member(Value set, Type type, uint32_t scalar, const uint64_t *bytes, uint64_t mask) {
+    if (scalar < 256) return (bytes[scalar / 64] >> (scalar % 64)) & 1u;
+    if (!((mask >> (scalar % 64)) & 1u)) return false;
+    for (int64_t at = 0; at < set.length;) {
+        uint32_t member;
+        size_t width = strip_scalar(set, at, type, &member);
+        if (member == scalar) return true;
+        at += (int64_t)width;
+    }
+    return false;
 }
 
 int rt_strip_set(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
     (void)s;
-    TrimWindow window = trim_set(span_of(*v), span_of(*arg), unqualified(info >> 8), info & 255);
-    replace(dst, retain(substring(*v, window.start, window.end - window.start)));
+    unsigned op = info & 255;
+    Type type = unqualified(info >> 8);
+    uint64_t bytes[4] = {0}, mask = 0;
+    int64_t start = 0, end = v->length;
+    if (end && arg->length) {
+        for (int64_t at = 0; at < arg->length;) {
+            uint32_t scalar;
+            at += (int64_t)strip_scalar(*arg, at, type, &scalar);
+            uint64_t flag = UINT64_C(1) << (scalar % 64);
+            if (scalar < 256) bytes[scalar / 64] |= flag;
+            else mask |= flag;
+        }
+        if (op != RSTRIP) while (start < end) {
+            uint32_t scalar;
+            size_t width = strip_scalar(*v, start, type, &scalar);
+            if (!strip_member(*arg, type, scalar, bytes, mask)) break;
+            start += (int64_t)width;
+        }
+        if (op != LSTRIP) while (start < end) {
+            uint32_t scalar;
+            int64_t at = scalar_start(*v, start, end, type);
+            if ((int64_t)strip_scalar(*v, at, type, &scalar) != end - at ||
+                !strip_member(*arg, type, scalar, bytes, mask)) break;
+            end = at;
+        }
+    }
+    replace(dst, retain(substring(*v, start, end - start)));
     return OK;
 }
