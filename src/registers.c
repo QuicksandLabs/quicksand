@@ -11,10 +11,11 @@
 typedef struct {
     int first, last, block, writes;
     uint64_t weight;
-    int affinity, origin, available;
+    int affinity, origin;
+    union { int available, text_group; };
     int group;
     uint8_t second, third, vector;
-    bool pinned : 1, constant : 1, narrow : 1, scalar : 1, loaded : 1, shared : 1, text_use : 1;
+    bool pinned : 1, constant : 1, narrow : 1, scalar : 1, loaded : 1, shared : 1, text_use : 1, text_input : 1;
 } Range;
 
 typedef struct {
@@ -267,10 +268,34 @@ void refresh_cpu_reads(Instance *fn) {
     for (Instruction *op = fn->first; op; op = op->next) fn->reads_cpu |= operation_cpu(op);
 }
 
+static int text_root(Range *ranges, int slot) {
+    int root = slot;
+    if (!ranges[root].text_group) ranges[root].text_group = root;
+    while (ranges[root].text_group != root)
+        root = ranges[root].text_group;
+    while (slot != root) {
+        int next = ranges[slot].text_group;
+        ranges[slot].text_group = root;
+        slot = next;
+    }
+    return root;
+}
+
+static void link_text(Range *ranges, int dst, int src) {
+    int a = text_root(ranges, dst), b = text_root(ranges, src);
+    if (a < b) ranges[b].text_group = a;
+    else ranges[a].text_group = b;
+}
+
+static bool whole_copy(Instance *fn, Instruction *op) {
+    return op->op == COPY && byte_string((Type)op->imm) && op->a > fn->arguments &&
+           op->dst > fn->arguments && !op->b && !op->c && !op->target && !op->reasons;
+}
+
 static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf, bool *drops, bool whole_text) {
     bool vectors = false;
     int n = 0;
-    bool rows = false;
+    bool rows = false, copied_text = false;
     bool whole_owner = whole_text && !fn->tail_slots && !fn->tail_loop && !fn->resources;
     for (Instruction *op = fn->first; op; op = op->next) {
         ++n;
@@ -364,17 +389,28 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 }
                 if (op->b) ranges[op->b].pinned = true;
                 touch(&ranges[op->dst], pc, block + 1, weight, true);
+            } else if (whole_owner && whole_copy(fn, op)) {
+                Range *r = &ranges[op->dst];
+                Storage *slot = &fn->storage[op->dst];
+                r->text_use = ranges[op->a].text_use = true;
+                if (slot->literal_text || r->scalar || r->pinned) r->pinned = true;
+                else slot->owned_text = true;
+                link_text(ranges, op->dst, op->a);
+                copied_text = true;
             } else if (whole_text && op->dst > fn->arguments &&
                        ((op->op == TEXT && !op->target && !op->reasons) ||
                         (whole_owner && op->op == INPUT && !op->a && !op->b && !op->c))) {
                 Range *r = &ranges[op->dst];
                 Storage *slot = &fn->storage[op->dst];
                 r->text_use = true;
-                if (slot->literal_text || slot->owned_text || r->scalar || r->pinned) r->pinned = true;
+                if (slot->literal_text || r->scalar || r->pinned || (op->op == TEXT && slot->owned_text)) r->pinned = true;
                 else if (op->op == TEXT) {
                     slot->literal_text = true;
                     slot->literal = op;
-                } else slot->owned_text = true;
+                } else {
+                    slot->owned_text = true;
+                    r->text_input = true;
+                }
             } else if (whole_text && op->op == PRINT && byte_string((Type)op->imm))
                 ranges[op->a].text_use = true;
             else if (whole_text && op->op == DROP) ranges[op->dst].text_use = true;
@@ -427,7 +463,24 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             slot->literal_text = slot->owned_text = false;
         }
     }
+    for (int j = fn->arguments + 1; copied_text && j < fn->slots; ++j) {
+        Range *r = &ranges[j];
+        if (!r->text_group) continue;
+        Range *root = &ranges[text_root(ranges, j)];
+        if (r->text_input) root->text_input = true;
+        if (r->pinned || !fn->storage[j].owned_text) root->pinned = true;
+    }
+    for (int j = fn->arguments + 1; copied_text && j < fn->slots; ++j) {
+        Range *r = &ranges[j];
+        if (!r->text_group) continue;
+        Range *root = &ranges[text_root(ranges, j)];
+        if (root->pinned || !root->text_input) {
+            r->pinned = true;
+            fn->storage[j].literal_text = fn->storage[j].owned_text = false;
+        }
+    }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+        ranges[j].available = 0;
         int origin = ranges[j].origin;
         bool local = origin > fn->arguments && origin < j;
         fn->storage[j].packed = origin == CREATED_LIST || (local && fn->storage[origin].packed);
@@ -887,7 +940,11 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
         case LENGTH:
             if (!whole_storage(fn, op->a)) return false;
             break;
-        case CONSTANT: case COPY: case MATH: case CONVERT: case COMPARE: case IF_TRUE: case IF_FALSE:
+        case COPY:
+            if (fn->storage[op->a].owned_text && fn->storage[op->dst].owned_text) break;
+            if (!op->native || vector_op(op)) return false;
+            break;
+        case CONSTANT: case MATH: case CONVERT: case COMPARE: case IF_TRUE: case IF_FALSE:
             if (!op->native || vector_op(op)) return false;
             break;
         case IF_COMPARE:

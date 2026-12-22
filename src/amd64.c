@@ -651,6 +651,15 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         invoke_helper(e, op, rt_drop_whole_text);
         return;
     }
+    if (op->op == COPY && (e->function->storage[op->dst].owned_text || e->function->storage[op->a].owned_text)) {
+        if (!e->function->storage[op->dst].owned_text || !e->function->storage[op->a].owned_text)
+            fatal("invalid whole text copy");
+        if (op->pins) preserve_pins(e, op->pins, false);
+        address(e, DI, op->dst);
+        address(e, SI, op->a);
+        invoke_helper(e, op, transfer ? rt_move_whole_text : rt_copy_whole_text);
+        return;
+    }
     if (op->op == COPY || op->op == DROP) {
         runtime_context(e, op);
         address(e, 6, op->dst);

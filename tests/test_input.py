@@ -54,6 +54,82 @@ show()
                 self.command("build", "--no-cache", "-j4", target)
                 self.assertEqual((self.work / "main").read_bytes(), first)
 
+    def test_owned_text_copy_move_and_fallback(self):
+        self.source("""
+show() {
+    first = read_line(stdin)
+    saved = first
+    print(first, saved)
+    first = read_line(stdin)
+    print(saved, first, saved.len())
+}
+show()
+""")
+        for level in (1, 2, 3, 4):
+            with self.subTest(level=level):
+                target = f"--target=v{level}"
+                listing = self.command("build", "--asm", "--no-cache", target).stdout
+                for helper in (b"rt_copy_whole_text", b"rt_move_whole_text", b"rt_input_whole",
+                               b"rt_leave_owned"):
+                    self.assertIn(b"<" + helper + b">", listing)
+                self.assertNotRegex(listing, rb"<rt_(?:input|copy|move)>")
+                if level <= 3:
+                    self.assertEqual(self.command("run", target, stdin=b"alpha\nbeta\n").stdout,
+                                     b"alpha alpha\nalpha beta 5\n")
+                    self.assertEqual(self.command("run", target, stdin=b"\nother\n").stdout,
+                                     b" \n other 0\n")
+        self.source("""
+show() {
+    first = read_line(stdin)
+    saved = first
+    saved = "literal"
+    print(first, saved)
+}
+show()
+""")
+        self.assertEqual(self.command("run", stdin=b"owned\n").stdout, b"owned literal\n")
+        self.assertIn(b"<rt_input>", self.command("build", "--asm").stdout)
+        self.source("""
+show() {
+    first = read_line(stdin)
+    saved = first
+    print(first, saved[::-1])
+}
+show()
+""")
+        self.assertEqual(self.command("run", stdin=b"abc\n").stdout, b"abc cba\n")
+        self.assertIn(b"<rt_input>", self.command("build", "--asm").stdout)
+
+    def test_owned_text_copy_paths_and_failed_replacement(self):
+        self.source("""
+show() {
+    first = read_line(stdin)
+    other = read_line(stdin)
+    if first.len() == 0 { first = other }
+    saved = first
+    other = read_line(stdin)
+    print(first, saved, other)
+}
+show()
+""")
+        self.assertEqual(self.command("run", stdin=b"\nsecond\nthird\n").stdout, b"second second third\n")
+        self.assertEqual(self.command("run", stdin=b"first\nsecond\nthird\n").stdout, b"first first third\n")
+        self.assertIn(b"<rt_copy_whole_text>", self.command("build", "--asm").stdout)
+        self.source("""
+show() heap(128) {
+    first = read_line(stdin)
+    saved = first
+    print(first, saved)
+    first = read_line(stdin)
+    print(saved, first)
+}
+match show() { err(OutOfMemory _) => print("rejected") }
+print(read_line(stdin))
+""")
+        data = b"one\n" + b"x" * 4095 + b"\r\nnext\n"
+        self.assertEqual(self.command("run", stdin=data).stdout, b"one one\nrejected\nnext\n")
+        self.assertIn(b"<rt_copy_whole_text>", self.command("build", "--asm").stdout)
+
     def test_descriptor_free_frame_spills_and_tail_entry(self):
         values = ", ".join("abcdefgh")
         source = "collect() {\n" + "".join(f"    {c} = read_int(stdin)\n" for c in "abcdefgh")
@@ -80,6 +156,33 @@ print(relay())
         self.assertEqual(self.command("run", stdin=b"42\n").stdout, b"42\n")
         self.assertEqual(self.command("run", stdin=b"bad\n", status=1).stderr,
                          b"err at line 2: InvalidInteger\n")
+
+    def test_descriptor_free_exact_stack_threshold_with_live_owner(self):
+        source = """
+probe() stack(LIMIT) { int64 x = read_int(stdin); print(x + 1) }
+outer() {
+    held = read_line(stdin)
+    match probe() { panic(e) => print(e) err(e) => print(e) }
+    print(held)
+}
+outer()
+"""
+        self.source(source.replace("LIMIT", "1024"))
+        report = self.command("stack").stdout
+        frame = re.search(rb"probe: frame (\d+) bytes", report)
+        self.assertIsNotNone(frame)
+        budget = int(frame[1])
+        self.assertLessEqual(budget, 192)
+        self.source(source.replace("LIMIT", str(budget)))
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_leave_empty>", listing)
+        self.assertIn(b"<rt_leave_whole_plain>", listing)
+        self.assertEqual(self.command("run", stdin=b"retained\n42\n").stdout, b"43\nretained\n")
+        self.assertEqual(self.command("run", stdin=b"retained\nbad\n").stdout,
+                         b"InvalidInteger\nretained\n")
+        self.source(source.replace("LIMIT", str(budget - 1)))
+        self.assertEqual(self.command("run", stdin=b"retained\n42\n").stdout,
+                         b"StackOverflow\nretained\n")
 
     def test_descriptor_free_scalar_limit_and_failure(self):
         self.source("""

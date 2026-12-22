@@ -42,6 +42,22 @@ void rt_drop_whole_text(unsigned char **header) {
     *header = NULL;
 }
 
+void rt_copy_whole_text(unsigned char **dst, unsigned char **src) {
+    if (dst == src) return;
+    unsigned char *header = *src;
+    retain_reference(whole_text_owner(header));
+    release_whole_text(*dst);
+    *dst = header;
+}
+
+void rt_move_whole_text(unsigned char **dst, unsigned char **src) {
+    if (dst == src) return;
+    unsigned char *header = *src;
+    *src = NULL;
+    release_whole_text(*dst);
+    *dst = header;
+}
+
 void replace(Value *slot, Value v) {
     release(*slot);
     *slot = v;

@@ -60,6 +60,20 @@ consume() {{
 }}
 consume()
 """, f"{12345 * loops}\n".encode(), b"12345\n" * loops),
+        "whole-copy-parse": Case(f"""
+consume() {{
+    int64 total = 0
+    for i in 1..{loops} {{
+        first = read_line(stdin)
+        saved = first
+        total += int.parse(first)
+        first = read_line(stdin)
+        total += int.parse(saved) + int.parse(first)
+    }}
+    print(total)
+}}
+consume()
+""", f"{24683 * loops}\n".encode(), b"12345\n-7\n" * loops),
         "typed-frame-input": Case(f"""
 collect() stack(4096) {{
     int64 total = 0

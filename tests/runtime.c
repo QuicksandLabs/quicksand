@@ -697,6 +697,25 @@ static void whole_input(State *s) {
     assert(s->problem == E_BAD_VALUE && s->stack == sizeof(parent) && *heap_limit(s) == limit);
     rt_catch(s, NULL);
     assert(rt_leave_empty(s) == OK && !s->stack && !s->frame);
+    unsigned char *original = NULL, *alias = NULL, *moved = NULL;
+    assert(reserve_whole_text(s, &original, 17, 17));
+    Allocation *owner = whole_text_owner(original);
+    assert(reference_count(owner) == 1);
+    rt_copy_whole_text(&alias, &original);
+    assert(alias == original && reference_count(owner) == 2);
+    rt_copy_whole_text(&alias, &original);
+    rt_copy_whole_text(&alias, &alias);
+    assert(reference_count(owner) == 2);
+    rt_move_whole_text(&moved, &original);
+    assert(!original && moved == alias && reference_count(owner) == 2);
+    rt_move_whole_text(&moved, &moved);
+    assert(reference_count(owner) == 2);
+    rt_move_whole_text(&alias, &moved);
+    assert(!moved && reference_count(owner) == 1);
+    rt_drop_whole_text(&alias);
+    assert(!alias && !s->heap);
+    rt_copy_whole_text(&alias, &original);
+    assert(!alias && !s->heap);
 }
 
 static void size_classes(State *s) {

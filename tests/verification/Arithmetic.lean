@@ -116,4 +116,19 @@ theorem descriptorFreeSpillsDisjoint (owned left right : Nat) (order : left < ri
     wholeSlotOffset 0 owned + left * 8 + 8 ≤ wholeSlotOffset 0 owned + right * 8 := by
   omega
 
+def wholeOwnerContribution (owner : Nat) (slot : Option Nat) : Nat :=
+  if slot = some owner then 1 else 0
+
+theorem wholeCopyReferences (owner : Nat) (source destination : Option Nat) :
+    wholeOwnerContribution owner source + wholeOwnerContribution owner destination +
+      wholeOwnerContribution owner source - wholeOwnerContribution owner destination =
+    wholeOwnerContribution owner source + wholeOwnerContribution owner source := by
+  omega
+
+theorem wholeMoveReferences (owner : Nat) (source destination : Option Nat) :
+    wholeOwnerContribution owner source + wholeOwnerContribution owner destination -
+      wholeOwnerContribution owner destination =
+    wholeOwnerContribution owner none + wholeOwnerContribution owner source := by
+  simp [wholeOwnerContribution]
+
 end Quicksand

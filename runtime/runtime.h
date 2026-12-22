@@ -281,17 +281,20 @@ static inline bool exclusive_owner(const Allocation *p) {
     return reference_count(p) == 1;
 }
 
-static inline Value retain(Value v) {
-    Allocation *p = v.owner;
-    if (!p) return v;
+static inline __attribute__((always_inline)) void retain_reference(Allocation *p) {
+    if (!p) return;
     uint32_t count = reference_count(p);
 #ifdef QS_THREADS
     if (count & SHARED_REFERENCES) {
         __atomic_fetch_add(&p->references, 1, __ATOMIC_RELAXED);
-        return v;
+        return;
     }
 #endif
     p->references = count + 1;
+}
+
+static inline Value retain(Value v) {
+    retain_reference(v.owner);
     return v;
 }
 
@@ -460,6 +463,8 @@ bool reserve_text(State *s, Value *text, size_t needed, size_t max);
 bool reserve_whole_text(State *s, unsigned char **header, size_t needed, size_t max);
 void release_whole_text(unsigned char *header);
 void rt_drop_whole_text(unsigned char **header);
+void rt_copy_whole_text(unsigned char **dst, unsigned char **src);
+void rt_move_whole_text(unsigned char **dst, unsigned char **src);
 int rt_input_whole(State *s, unsigned char **dst, unsigned max);
 ScalarNumber rt_parse_whole_int(State *s, unsigned char *header, Type type);
 int rt_text_extend(State *s, Value *dst, Value *source, Value *suffix);
