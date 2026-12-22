@@ -40,6 +40,10 @@ show([3,-7,11],1)
                 asm = self.command("build", "--asm", "--no-cache", target).stdout
                 for helper in (b"rt_print_word", b"rt_print_flag", b"rt_print_float"):
                     self.assertIn(b"<" + helper + b">", asm)
+                for helper in (b"release", b"allocate_value"):
+                    entry = re.search(rb"(?m)^" + helper + rb":\n([0-9a-f]+)", asm)
+                    self.assertIsNotNone(entry)
+                    self.assertEqual(int(entry[1], 16) % 8, 0)
                 if level <= 3:
                     self.assertEqual(self.command("run", target).stdout, b"-7 true -3.5 42\n")
                 first = (self.work / "main").read_bytes()

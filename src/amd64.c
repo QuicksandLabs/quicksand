@@ -33,7 +33,7 @@ typedef struct RowLiteral {
 } RowLiteral;
 
 enum {
-    PAGE = 4096, TAIL_PREFIX = 18
+    PAGE = 4096, TAIL_PREFIX = 18, RUNTIME_FETCH_ALIGNMENT = 8, RUNTIME_ALIGN_THRESHOLD = 64
 };
 
 static void padding(Buffer *b, size_t alignment) {
@@ -156,7 +156,11 @@ static size_t link_runtime(Program *program, Encoder *e, ImageKind kind) {
         const RuntimeBlock *b = image->blocks + i;
         Buffer *out = b->executable ? &e->code : &e->data;
         if (!b->executable && b->alignment > alignment) alignment = b->alignment;
-        padding(out, b->alignment);
+        size_t block_alignment = b->alignment;
+        if (kind == NATIVE_IMAGE && b->executable && b->length >= RUNTIME_ALIGN_THRESHOLD &&
+            block_alignment < RUNTIME_FETCH_ALIGNMENT)
+            block_alignment = RUNTIME_FETCH_ALIGNMENT;
+        padding(out, block_alignment);
         address[i] = out->size;
         append(out, runtime_data + b->offset, b->length);
         if (b->executable) list_region(program, address[i], out->size, (const char *)runtime_data + b->label);
