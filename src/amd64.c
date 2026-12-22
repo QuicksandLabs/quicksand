@@ -643,6 +643,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         store_view(e, op->dst);
         return;
     }
+    if (op->op == DROP && e->function->storage[op->dst].owned_text) {
+        if (op->pins) preserve_pins(e, op->pins, false);
+        address(e, DI, op->dst);
+        invoke_helper(e, op, rt_drop_whole_text);
+        return;
+    }
     if (op->op == COPY || op->op == DROP) {
         runtime_context(e, op);
         address(e, 6, op->dst);
@@ -652,31 +658,49 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (length && op->op == COPY) frame_access(e, 0x8b, length, displacement(e, op->dst) + 16);
         return;
     }
+    if (op->op == INPUT && e->function->storage[op->dst].owned_text) {
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        load_constant(e, DX, (unsigned)op->imm);
+        invoke_helper(e, op, rt_input_whole);
+        check(e, op->target);
+        return;
+    }
     if (typed_integer_input(op)) {
         location(e, op->token);
         runtime_context(e, op);
+        size_t routine = rt_input_int;
         if (op->op == INPUT_INT) load_constant(e, SI, (unsigned)op->imm);
         else if (op->b) {
+            routine = rt_unit_parse;
             address(e, SI, op->a);
             address(e, DX, op->b);
             load_constant(e, CX, (unsigned)op->imm);
+        } else if (e->function->storage[op->a].literal_text || e->function->storage[op->a].owned_text) {
+            routine = rt_parse_whole_int;
+            if (e->function->storage[op->a].literal_text) whole_text_address(e, SI, op->a);
+            else load_scalar(e, SI, op->a);
+            load_constant(e, DX, (unsigned)op->imm);
         } else {
+            routine = rt_parse_int;
             unsigned src = displacement(e, op->a);
             frame_access(e, 0x8b, SI, src);
             frame_access(e, 0x8b, DX, src + 16);
             frame_access(e, 0x8b, CX, src + 24);
             load_constant(e, 8, (unsigned)op->imm);
         }
-        invoke_helper(e, op, op->op == INPUT_INT ? rt_input_int : op->b ? rt_unit_parse : rt_parse_int);
+        invoke_helper(e, op, routine);
         encode(e, 0x85, 0xd2);
         branch(e, 0x85, op->target);
         store_scalar(e, op->dst, AX);
         return;
     }
-    if (op->op == PRINT && e->function->storage[op->a].literal_text) {
+    if (op->op == PRINT && (e->function->storage[op->a].literal_text || e->function->storage[op->a].owned_text)) {
         location(e, op->token);
         runtime_context(e, op);
-        whole_text_address(e, SI, op->a);
+        if (e->function->storage[op->a].literal_text) whole_text_address(e, SI, op->a);
+        else load_scalar(e, SI, op->a);
         invoke_helper(e, op, e->threaded && (op->imm & END_PRINT) ? rt_thread_print_whole_end : rt_print_whole);
         check(e, op->target);
         return;
@@ -1219,7 +1243,7 @@ static void function(Encoder *e, Instance *i) {
             load_constant(e, CX, i->arguments * (SLOT_SIZE / 8));
             encode(e, 0xf3, 0x48, 0xa5);
         }
-    } else if (!i->arguments && i->full_slots == 1 && !f->optimize_size) {
+    } else if (!i->arguments && i->full_slots == 1 && !i->whole_slots && !f->optimize_size) {
         encode(e, 0x0f, 0x57, 0xc0, 0x0f, 0x11);
         frame_bytes(e, 0, 0);
         encode(e, 0x0f, 0x11);
@@ -1233,9 +1257,15 @@ static void function(Encoder *e, Instance *i) {
                 frame_access(e, 0x8b, 8, i->frame_bytes + FRAME_HEADER);
                 helper(e, rt_tail_enter);
             } else helper(e, i->receiver_result ? rt_take_arguments : rt_enter);
+            if (i->whole_slots) {
+                frame_access(e, 0x8d, DI, (unsigned)whole_slot_offset(i->full_slots, 0));
+                load_constant(e, AX, 0);
+                load_constant(e, CX, i->whole_slots);
+                encode(e, 0xf3, 0x48, 0xab);
+            }
         } else {
             load_constant(e, AX, 0);
-            load_constant(e, CX, i->full_slots * (SLOT_SIZE / 8));
+            load_constant(e, CX, frame_zero_words(i->full_slots, i->whole_slots));
             encode(e, 0xf3, 0x48, 0xab);
         }
     }
@@ -1262,7 +1292,10 @@ static void function(Encoder *e, Instance *i) {
         encode(e, 0x48, 0x89, e->frame_base == SP ? 0xe6 : 0xde);
         e->encoding = f->optimize_size ? ENCODE_SHORT : 0;
         load_constant(e, DX, i->full_slots);
-        helper(e, e->cleanup ? rt_leave : rt_leave_plain);
+        if (i->whole_slots) {
+            load_constant(e, CX, i->whole_slots);
+            helper(e, e->cleanup ? rt_leave_whole : rt_leave_whole_plain);
+        } else helper(e, e->cleanup ? rt_leave : rt_leave_plain);
     }
     adjust_frame(e, leaf ? frame + header : frame, false);
     if (!leaf) {

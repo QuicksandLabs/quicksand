@@ -1526,7 +1526,18 @@ static void emit_machine_op(Encoder *e, Instruction *op) {
         convert_scalar(e, op);
         break;
     }
-    case LENGTH: memory(e, 0x8b, AX, displacement(e, op->a) + 16); break;
+    case LENGTH:
+        if (e->function->storage[op->a].literal_text)
+            load_constant(e, AX, e->function->storage[op->a].literal->imm);
+        else if (e->function->storage[op->a].owned_text) {
+            Label *empty = allocate(sizeof(Label));
+            load_scalar(e, AX, op->a);
+            encode(e, 0x48, 0x85, 0xc0);
+            branch(e, 0x84, empty);
+            encode(e, 0x48, 0x8b, 0x00);
+            mark(e, empty);
+        } else memory(e, 0x8b, AX, displacement(e, op->a) + 16);
+        break;
     case COUNT: count_bytes(e, op); break;
     case CPU_VALUE:
         if (op->imm >= MACHINE_FIELDS) fatal("invalid machine field");

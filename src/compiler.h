@@ -480,7 +480,7 @@ static inline TextKernel text_kernel(Instruction *op) {
 typedef struct {
     unsigned offset;
     uint8_t reg, length_reg, vector_reg;
-    bool narrow : 1, packed : 1, vector : 1, inherited_layout : 1, memory_operand : 1, literal_text : 1;
+    bool narrow : 1, packed : 1, vector : 1, inherited_layout : 1, memory_operand : 1, literal_text : 1, owned_text : 1;
     union {
         uint64_t immediate;
         Instruction *literal;
@@ -575,7 +575,7 @@ struct Instance {
     Resource *resources;
     Storage *storage;
     uint16_t *pin_slots;
-    unsigned full_slots, frame_bytes, saved;
+    unsigned full_slots, whole_slots, frame_bytes, saved;
     Graph *graph;
     ResultUse *result_uses;
     struct StackUse *stack_args;

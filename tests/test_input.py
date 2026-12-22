@@ -1,5 +1,6 @@
 import os
 import random
+import re
 import subprocess
 
 from support import CompilerCase
@@ -25,6 +26,71 @@ while true {{
         )
         result = self.command("run", stdin=data)
         self.assertEqual(result.stdout, expected)
+
+    def test_owned_whole_lines_use_one_header_pointer(self):
+        self.source("""
+show() {
+    print(read_line(stdin), read_line(stdin).len(), int.parse(read_line(stdin)))
+}
+show()
+""")
+        for level in (1, 2, 3, 4):
+            with self.subTest(level=level):
+                target = f"--target=v{level}"
+                stack = self.command("stack", target).stdout
+                frame = re.search(rb"show: frame (\d+) bytes", stack)
+                self.assertIsNotNone(frame)
+                self.assertLessEqual(int(frame[1]), 256)
+                listing = self.command("build", "--asm", "--no-cache", target).stdout
+                for helper in (b"rt_input_whole", b"rt_parse_whole_int", b"rt_leave_whole_plain",
+                               b"rt_drop_whole_text", b"rt_print_whole"):
+                    self.assertIn(b"<" + helper + b">", listing)
+                self.assertNotIn(b"\nrt_input:", listing)
+                if level <= 3:
+                    self.assertEqual(self.command("run", target, stdin=b"label\nabc\n42\n").stdout,
+                                     b"label 3 42\n")
+                    self.assertEqual(self.command("run", target, stdin=b"\r\n\n-7").stdout, b" 0 -7\n")
+                first = (self.work / "main").read_bytes()
+                self.command("build", "--no-cache", "-j4", target)
+                self.assertEqual((self.work / "main").read_bytes(), first)
+
+    def test_whole_line_cleanup_limits_and_view_fallback(self):
+        self.source("""
+show() {
+    print(read_line(stdin), int.parse(read_line(stdin)))
+}
+show()
+""")
+        bad = self.command("run", stdin=b"label\ninvalid\n", status=1)
+        self.assertEqual((bad.stdout, bad.stderr), (b"", b"err at line 3: InvalidInteger\n"))
+        self.source("""
+show() heap(0) { print(int.parse(read_line(stdin))) }
+show()
+""")
+        failed = self.command("run", stdin=b"42\n", status=1)
+        self.assertIn(b"OutOfMemory", failed.stderr)
+        self.assertNotIn(b"storage imbalance", failed.stderr)
+        self.source("""
+show() heap(16) { print(read_line(stdin)) }
+match show() { err(OutOfMemory _) => print("rejected") }
+print(read_line(stdin))
+""")
+        data = b"x" * 4095 + b"\r\nnext\n"
+        self.assertEqual(self.command("run", stdin=data).stdout, b"rejected\nnext\n")
+        self.source('for i in 0..3 { print(read_line(stdin)) }')
+        self.assertEqual(self.command("run", stdin=b"one\n\nthree\nfour").stdout, b"one\n\nthree\nfour\n")
+        self.source('print(read_line(stdin)[::-1])')
+        listing = self.command("build", "--asm").stdout
+        self.assertIn(b"<rt_input>", listing)
+        self.assertEqual(self.command("run", stdin=b"abc\n").stdout, b"cba\n")
+
+    def test_whole_line_output_failure_releases_owned_storage(self):
+        self.source('print(read_line(stdin))')
+        self.command("build")
+        with open("/dev/full", "wb") as sink:
+            result = subprocess.run([self.work / "main"], input=b"owned\n", stdout=sink,
+                                    stderr=subprocess.PIPE, timeout=10)
+        self.assertEqual((result.returncode, result.stderr), (1, b"err at line 1: WriteFailed\n"))
 
     def test_crlf_and_cap_at_buffer_boundaries(self):
         for limit in [0, 1, 15, 16, 17, 4094, 4095, 4096, 8192]:

@@ -163,8 +163,7 @@ int rt_format_parts_plain(State *s, Value *dst, Value *parts, Value *unused,
 }
 
 static bool write_whole_text(const unsigned char *header) {
-    size_t length;
-    __builtin_memcpy(&length, header, TEXT_PREFIX);
+    size_t length = whole_text_length(header);
     return !length || rt_output_zf(1, header + TEXT_PREFIX, length) > 0;
 }
 

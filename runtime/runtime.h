@@ -223,6 +223,21 @@ static inline unsigned char *data(Value v) {
     return (unsigned char *)(uintptr_t)v.bits;
 }
 
+static inline Allocation *whole_text_owner(const unsigned char *header) {
+    return header ? (Allocation *)(uintptr_t)((uintptr_t)header - offsetof(Allocation, data)) : NULL;
+}
+
+static inline size_t whole_text_length(const unsigned char *header) {
+    size_t length = 0;
+    if (header) __builtin_memcpy(&length, header, TEXT_PREFIX);
+    return length;
+}
+
+static inline unsigned char *whole_text_chars(unsigned char *header) {
+    return header ? header + TEXT_PREFIX : NULL;
+}
+
+
 static inline void terminate_units(Value v, size_t width) {
     __builtin_memcpy(data(v) - TEXT_PREFIX, &v.length, TEXT_PREFIX);
     unsigned char *end = data(v) + (size_t)v.length * width;
@@ -414,6 +429,8 @@ void rt_take_arguments(Value *frame, Value *args, size_t count, size_t slots);
 void rt_tail_enter(Value *frame, Value *args, size_t count, size_t slots, Value *exchange);
 int rt_tail_depth(State *s);
 int rt_leave_plain(State *s, Value *frame, size_t slots);
+int rt_leave_whole_plain(State *s, Value *frame, size_t slots, size_t whole);
+int rt_leave_whole(State *s, Value *frame, size_t slots, size_t whole);
 int rt_tail_begin(State *s, Value *dst, Value *args, TailEntry fn, unsigned slots);
 int rt_tail_leave(State *s, Value *frame, size_t slots, Value *exchange, Value *args, unsigned count);
 void cleanup_entry(State *s, Entry run, Value *value);
@@ -438,6 +455,11 @@ int rt_db_write(State *s, Value *key, Value *receiver, Value *values, unsigned c
 int allocate_value(State *s, Value *dst, size_t length, Type type);
 bool reserve_units(State *s, Value *text, size_t needed, size_t max, size_t width);
 bool reserve_text(State *s, Value *text, size_t needed, size_t max);
+bool reserve_whole_text(State *s, unsigned char **header, size_t needed, size_t max);
+void release_whole_text(unsigned char *header);
+void rt_drop_whole_text(unsigned char **header);
+int rt_input_whole(State *s, unsigned char **dst, unsigned max);
+ScalarNumber rt_parse_whole_int(State *s, unsigned char *header, Type type);
 int rt_text_extend(State *s, Value *dst, Value *source, Value *suffix);
 int rt_text_set(State *s, Value *base, Value *value, Value *index, unsigned flags);
 int rt_text_repeat(State *s, Value *dst, Value *text, Value *count, unsigned type);

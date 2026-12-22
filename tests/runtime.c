@@ -633,6 +633,57 @@ static void integer_input(State *s) {
     rt_catch(s, NULL);
 }
 
+static void whole_input(State *s) {
+    unsigned char storage[INPUT_BYTES] = "abc\n123456\n\n42";
+    s->input = storage;
+    s->begin = 0;
+    s->end = strlen((char *)storage);
+    unsigned char *line = NULL;
+    assert(rt_input_whole(s, &line, 8) == OK);
+    assert(line && whole_text_length(line) == 3 && !memcmp(whole_text_chars(line), "abc", 4));
+    unsigned char *saved = line;
+    size_t charged = s->heap;
+    assert(rt_input_whole(s, &line, 3) == ERROR && s->problem == E_LONG);
+    assert(line == saved && whole_text_length(line) == 3 && s->heap == charged);
+    rt_catch(s, NULL);
+    assert(rt_input_whole(s, &line, 0) == OK && !line && !s->heap);
+    assert(rt_input_whole(s, &line, 8) == OK);
+    ScalarNumber number = rt_parse_whole_int(s, line, I32);
+    assert(number.reason == R_OK && number.bits == 42);
+    rt_drop_whole_text(&line);
+    assert(!line && !s->heap);
+    s->input = NULL;
+    assert(rt_input_whole(s, &line, 8) == ERROR && s->problem == E_READ && !line);
+    rt_catch(s, NULL);
+    unsigned char pressure[INPUT_BYTES] = "\nabc\n";
+    s->input = pressure;
+    s->begin = 0;
+    s->end = strlen((char *)pressure);
+    size_t previous = s->limit;
+    s->limit = 0;
+    assert(rt_input_whole(s, &line, 8) == OK && !line);
+    assert(rt_input_whole(s, &line, 8) == ERROR && s->problem == E_MEMORY && !line && !s->heap);
+    rt_catch(s, NULL);
+    s->limit = previous;
+    s->input = NULL;
+    assert(!s->heap);
+    struct { Value generic[2]; unsigned char *whole[2]; } slots = {0};
+    assert((size_t)((unsigned char *)&slots.whole[0] - (unsigned char *)&slots) == whole_slot_offset(2, 0));
+    assert((size_t)((unsigned char *)&slots.whole[1] - (unsigned char *)&slots) == whole_slot_offset(2, 1));
+    assert(sizeof(slots) == whole_slot_offset(2, 2) && frame_zero_words(2, 2) * 8 == sizeof(slots));
+    for (size_t full = 1; full < MAX_STACK / SLOT_SIZE; full *= 2) {
+        for (size_t whole = 0; whole < MAX_STACK / SLOT_SIZE - full; whole += 127) {
+            assert(whole_slot_offset(full, whole) <= (full + whole) * SLOT_SIZE);
+            assert(frame_zero_words(full, whole) * 8 == whole_slot_offset(full, whole));
+        }
+    }
+    Frame frame;
+    assert(rt_reserve_default(s, sizeof(slots) + sizeof(frame), &frame) == OK);
+    assert(reserve_whole_text(s, &slots.whole[0], 17, 17));
+    assert(reserve_whole_text(s, &slots.whole[1], 65, 65));
+    assert(rt_leave_whole_plain(s, slots.generic, 2, 2) == OK && !s->heap && !s->stack);
+}
+
 static void size_classes(State *s) {
     size_t last = 0;
     unsigned classes = 0;
@@ -1841,6 +1892,7 @@ int main(void) {
     protected_source(&s);
     restricted_input(&s);
     integer_input(&s);
+    whole_input(&s);
     diagnostic_payload(&s);
     page_churn(&s);
     direct_growth(&s);

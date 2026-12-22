@@ -76,4 +76,31 @@ theorem inclusiveRangeTerminal (cursor endpoint : Int)
     cursor = endpoint := by
   omega
 
+def wholeSlotOffset (generic index : Nat) : Nat :=
+  generic * 32 + index * 8
+
+theorem wholeSlotsDisjoint (generic left right : Nat) (order : left < right) :
+    wholeSlotOffset generic left + 8 ≤ wholeSlotOffset generic right := by
+  unfold wholeSlotOffset
+  omega
+
+theorem genericSlotsBeforeWhole (generic index whole : Nat) (bound : index < generic) :
+    index * 32 + 32 ≤ wholeSlotOffset generic whole := by
+  unfold wholeSlotOffset
+  omega
+
+theorem wholeSlotWithinFrame (generic count index : Nat) (bound : index < count) :
+    wholeSlotOffset generic index + 8 ≤ wholeSlotOffset generic count := by
+  exact wholeSlotsDisjoint generic index count bound
+
+theorem wholeFrameZeroWords (generic count : Nat) :
+    wholeSlotOffset generic count / 8 * 8 = wholeSlotOffset generic count := by
+  unfold wholeSlotOffset
+  omega
+
+theorem wholeFrameNoLarger (generic count : Nat) :
+    wholeSlotOffset generic count ≤ (generic + count) * 32 := by
+  unfold wholeSlotOffset
+  omega
+
 end Quicksand

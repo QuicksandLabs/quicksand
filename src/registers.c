@@ -271,8 +271,12 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
     bool vectors = false;
     int n = 0;
     bool rows = false;
+    bool whole_owner = whole_text && !fn->tail_slots && !fn->tail_loop && !fn->resources;
     for (Instruction *op = fn->first; op; op = op->next) {
         ++n;
+        if (op->resource || op->tail || op->op == ENTER_SCOPE || op->op == EXIT_SCOPE ||
+            op->op == ACQUIRE || op->op == GROUP_ENTER || op->op == SCHED_OPEN || op->op == UNWIND_DUTIES)
+            whole_owner = false;
         if (op->callee || op->dispatch || target_group(op) || op->op == ACQUIRE) fn->no_calls = false;
         if (op->op == ROW_GET || op->op == ROW_SET) rows = true;
         if (op->op == LABEL) {
@@ -354,18 +358,23 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             if (op->op == LABEL && !branch_label(op->target)) continue;
             if (typed_scalar_print(op)) touch(&ranges[op->a], pc, block, weight, false);
             else if (typed_integer_input(op)) {
-                if (op->a) ranges[op->a].pinned = true;
+                if (op->a) {
+                    if (whole_text && !op->b) ranges[op->a].text_use = true;
+                    else ranges[op->a].pinned = true;
+                }
                 if (op->b) ranges[op->b].pinned = true;
                 touch(&ranges[op->dst], pc, block + 1, weight, true);
-            } else if (whole_text && op->op == TEXT && op->dst > fn->arguments && !op->target && !op->reasons) {
+            } else if (whole_text && op->dst > fn->arguments &&
+                       ((op->op == TEXT && !op->target && !op->reasons) ||
+                        (whole_owner && op->op == INPUT && !op->a && !op->b && !op->c))) {
                 Range *r = &ranges[op->dst];
                 Storage *slot = &fn->storage[op->dst];
                 r->text_use = true;
-                if (slot->literal_text || r->scalar || r->pinned) r->pinned = true;
-                else {
+                if (slot->literal_text || slot->owned_text || r->scalar || r->pinned) r->pinned = true;
+                else if (op->op == TEXT) {
                     slot->literal_text = true;
                     slot->literal = op;
-                }
+                } else slot->owned_text = true;
             } else if (whole_text && op->op == PRINT && byte_string((Type)op->imm))
                 ranges[op->a].text_use = true;
             else if (whole_text && op->op == DROP) ranges[op->dst].text_use = true;
@@ -382,6 +391,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             continue;
         }
         if (op->op == POINTER_ADDRESS) pin(ranges, op->a, value_slots(op->imm));
+        else if (op->op == LENGTH && whole_text) ranges[op->a].text_use = true;
         else if (op->op == LENGTH || op->op == COUNT || op->op == GET || op->op == ROW_GET || op->op == CHECK_INDEX || op->op == PREFETCH ||
             op->op == ITER_BEGIN || op->op == ITER_END || op->op == ITER_LOAD || op->op == ITER_NEXT)
             ranges[op->a].pinned = true;
@@ -412,9 +422,9 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         Range *r = &ranges[j];
         Storage *slot = &fn->storage[j];
         if (!r->text_use) continue;
-        if (!slot->literal_text || r->pinned || r->scalar || r->group || j <= fn->arguments) {
+        if ((!slot->literal_text && !slot->owned_text) || r->pinned || r->scalar || r->group || j <= fn->arguments) {
             r->pinned = true;
-            slot->literal_text = false;
+            slot->literal_text = slot->owned_text = false;
         }
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
@@ -868,8 +878,13 @@ void assign_storage(Instance *fn, Program *program) {
         if (fn->storage[j].reg && fn->storage[j].reg != IMMEDIATE)
             fn->storage[j].narrow = ranges[j].narrow;
     }
-    unsigned size_bytes = fn->full_slots * SLOT_SIZE;
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+        if (!fn->storage[j].owned_text) continue;
+        fn->storage[j].offset = (unsigned)whole_slot_offset(fn->full_slots, fn->whole_slots++);
+    }
+    unsigned size_bytes = (unsigned)whole_slot_offset(fn->full_slots, fn->whole_slots);
+    for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+        if (fn->storage[j].owned_text) continue;
         if (fn->storage[j].vector && !fn->storage[j].vector_reg) {
             fn->storage[j].offset = size_bytes;
             size_bytes += vector_bytes(ranges[j].vector);

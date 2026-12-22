@@ -12,11 +12,19 @@ typedef struct {
 } Limits;
 
 enum {
-    SLOT_SIZE = 32, FRAME_HEADER = 48, FRAME_DUTIES = 32, FRAME_RESERVE = 128, MAX_STACK = 512 << 10,
+    SLOT_SIZE = 32, WHOLE_SLOT_SIZE = 8, FRAME_HEADER = 48, FRAME_DUTIES = 32, FRAME_RESERVE = 128, MAX_STACK = 512 << 10,
     STACK_RECOVERY = 16384, CLEANUP_RESERVE = 1024, THREAD_CORES = 8192,
     STACK_GRANULE = 4096, INPUT_BYTES = 4096, START_CPU_MASK = 7, START_READER = 8,
     TASK_RESERVE = 2048, TASK_STATE = 1 << 30
 };
+
+static inline size_t whole_slot_offset(size_t slots, size_t whole) {
+    return slots * SLOT_SIZE + whole * WHOLE_SLOT_SIZE;
+}
+
+static inline size_t frame_zero_words(size_t slots, size_t whole) {
+    return whole_slot_offset(slots, whole) / sizeof(uint64_t);
+}
 
 static inline size_t tail_bytes(unsigned slots) {
     return (size_t)slots * SLOT_SIZE + 2 * FRAME_RESERVE;

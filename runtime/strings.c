@@ -7,15 +7,15 @@ static void transfer(unsigned char *out, Value text) {
     copy_elements(out, text, 1);
 }
 
-bool reserve_units(State *s, Value *text, size_t needed, size_t max, size_t width) {
-    if (needed > max || needed > MAX_LENGTH || needed < (size_t)text->length) return false;
-    Allocation *old = text->owner;
-    bool exclusive = old && exclusive_owner(old) && text->stride == (int64_t)width &&
-                     data(*text) == old->data + TEXT_PREFIX &&
-                     ((old->extent & STACK_ALLOCATION) || allocation_region(old) == s->region);
+static Allocation *reserve_text_storage(State *s, Allocation *old, size_t length, size_t needed,
+                                        size_t max, size_t width, bool exclusive, bool *reused) {
+    if (needed > max || needed > MAX_LENGTH || needed < length) return NULL;
     size_t required = TEXT_PREFIX + (needed + 1) * width;
-    if (exclusive && required <= payload_bytes(old)) return true;
-    size_t units = 2 * (size_t)text->length;
+    if (exclusive && required <= payload_bytes(old)) {
+        *reused = true;
+        return old;
+    }
+    size_t units = 2 * length;
     size_t capacity = TEXT_PREFIX + ((units > max ? max : units) + 1) * width;
     bool remap = exclusive && direct_block(old);
     size_t available = available_heap(s) + (remap ? allocated_bytes(old) : 0);
@@ -23,14 +23,43 @@ bool reserve_units(State *s, Value *text, size_t needed, size_t max, size_t widt
     Allocation *fresh = remap ? grow_direct(s, old, capacity) : acquire(s, capacity);
     if (!fresh && capacity > required)
         fresh = remap ? grow_direct(s, old, required) : acquire(s, required);
+    *reused = remap;
+    return fresh;
+}
+
+bool reserve_units(State *s, Value *text, size_t needed, size_t max, size_t width) {
+    Allocation *old = text->owner;
+    bool exclusive = old && exclusive_owner(old) && text->stride == (int64_t)width &&
+                     data(*text) == old->data + TEXT_PREFIX &&
+                     ((old->extent & STACK_ALLOCATION) || allocation_region(old) == s->region);
+    bool reused;
+    Allocation *fresh = reserve_text_storage(s, old, (size_t)text->length, needed, max, width, exclusive, &reused);
     if (!fresh) return false;
-    if (!remap) {
+    if (!reused) {
         copy_elements(fresh->data + TEXT_PREFIX, *text, width);
         release(*text);
     }
     text->owner = fresh;
     text->bits = (uintptr_t)(fresh->data + TEXT_PREFIX);
     text->stride = (int64_t)width;
+    return true;
+}
+
+bool reserve_whole_text(State *s, unsigned char **header, size_t needed, size_t max) {
+    Allocation *old = whole_text_owner(*header);
+    size_t length = whole_text_length(*header);
+    bool exclusive = old && exclusive_owner(old) &&
+                     ((old->extent & STACK_ALLOCATION) || allocation_region(old) == s->region);
+    bool reused;
+    Allocation *fresh = reserve_text_storage(s, old, length, needed, max, 1, exclusive, &reused);
+    if (!fresh) return false;
+    if (!reused) {
+        move_bytes(fresh->data + TEXT_PREFIX, whole_text_chars(*header), length);
+        release_whole_text(*header);
+    }
+    __builtin_memcpy(fresh->data, &length, TEXT_PREFIX);
+    fresh->data[TEXT_PREFIX + length] = 0;
+    *header = fresh->data;
     return true;
 }
 

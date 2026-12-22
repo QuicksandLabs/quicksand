@@ -32,6 +32,16 @@ void release(Value v) {
     reclaim(p);
 }
 
+void release_whole_text(unsigned char *header) {
+    Allocation *owner = whole_text_owner(header);
+    if (owner && drop_reference(owner)) reclaim(owner);
+}
+
+void rt_drop_whole_text(unsigned char **header) {
+    release_whole_text(*header);
+    *header = NULL;
+}
+
 void replace(Value *slot, Value v) {
     release(*slot);
     *slot = v;
@@ -278,6 +288,18 @@ int rt_leave_plain(State *s, Value *frame, size_t slots) {
 int rt_leave(State *s, Value *frame, size_t slots) {
     if (s->tag && s->frame->duties) cleanup(s, 0);
     return rt_leave_plain(s, frame, slots);
+}
+
+int rt_leave_whole_plain(State *s, Value *frame, size_t slots, size_t whole) {
+    _Static_assert(sizeof(unsigned char *) == WHOLE_SLOT_SIZE, "whole text slots hold one pointer");
+    unsigned char **owned = (unsigned char **)(uintptr_t)((uintptr_t)frame + whole_slot_offset(slots, 0));
+    for (size_t i = 0; i < whole; ++i) release_whole_text(owned[i]);
+    return rt_leave_plain(s, frame, slots);
+}
+
+int rt_leave_whole(State *s, Value *frame, size_t slots, size_t whole) {
+    if (s->tag && s->frame->duties) cleanup(s, 0);
+    return rt_leave_whole_plain(s, frame, slots, whole);
 }
 
 int rt_fail(State *s, Value *unused, Value *reason, Value *other, unsigned problem) {
