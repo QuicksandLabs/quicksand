@@ -418,6 +418,8 @@ static Record *aggregate_target(const PrincipalScope *scope, Node *call, int *va
 }
 
 static bool principal_application(Type type, unsigned count, bool *typed, unsigned *budget);
+static bool generic_variable(Type type, unsigned count);
+static TypeTermId generic_layout(TypeSolver *s, Type pattern, const TypeTermId *formals, Token *site);
 static TypeTermId generic_application(Inference *s, Type pattern, const TypeTermId *formals,
                                       Module *module, Token *site, unsigned depth);
 
@@ -434,8 +436,10 @@ static unsigned principal_aggregate(Inference *s, const PrincipalScope *scope, N
     for (unsigned j = 0; j < MAX_ARGS; ++j) formals[j] = UINT32_MAX;
     Type pattern = UNKNOWN;
     unsigned formal_count = 0;
+    uint64_t field_formals[MAX_ARGS] = {0};
+    const Scheme *scheme = NULL;
     if (generic) {
-        const Scheme *scheme = model_scheme(result);
+        scheme = model_scheme(result);
         if (!scheme || scheme->dimensions || scheme->count > MAX_ARGS)
             unsupported(call->token, "this generic aggregate constructor in principal inference");
         formal_count = scheme->count;
@@ -444,16 +448,23 @@ static unsigned principal_aggregate(Inference *s, const PrincipalScope *scope, N
         unsigned budget = PRINCIPAL_DEPTH * 2;
         if (!principal_application(pattern, formal_count, typed, &budget))
             unsupported(call->token, "this generic aggregate constructor in principal inference");
-        for (int j = 0; j < shape->count; ++j) {
-            Type type = shape->fields[j].type;
+        for (int at = 0; at < shape->count; ++at) {
+            Type type = shape->fields[at].type;
             if (!open_type(type)) continue;
-            if (!(type & TYPE_VARIABLE) || list_depth(type) || pointer_type(type) ||
-                variable_index(type) >= formal_count)
+            bool used[MAX_ARGS] = {0};
+            unsigned field_budget = PRINCIPAL_DEPTH * 2;
+            if (generic_variable(type, formal_count)) used[variable_index(type)] = true;
+            else if (!principal_application(type, formal_count, used, &field_budget))
                 unsupported(call->token, "this compound generic constructor field in principal inference");
+            for (unsigned j = 0; j < formal_count; ++j) {
+                if (!used[j]) continue;
+                field_formals[at] |= UINT64_C(1) << j;
+            }
         }
     }
     bool provided[MAX_ARGS] = {0};
-    unsigned count = 0;
+    struct { TypeTermId value; unsigned formal; Token *site; } pending[MAX_ARGS];
+    unsigned pending_count = 0, count = 0;
     for (Node *arg = call->b; arg; arg = arg->next) {
         if (arg->mode || arg->a->kind == SPREAD)
             unsupported(arg->token, "these constructor arguments in principal inference");
@@ -468,12 +479,35 @@ static unsigned principal_aggregate(Inference *s, const PrincipalScope *scope, N
         if (field->shape) unsupported(arg->token, "this fixed field in principal inference");
         unsigned actual = expression_type(s, scope, arg->a, depth + 1);
         if (generic && open_type(field->type)) {
-            if (type_term(s->solver, actual)->kind == LITERAL_SHAPE)
-                unsupported(arg->token, "this contextual generic constructor literal in principal inference");
-            unsigned index = variable_index(field->type);
-            if (formals[index] != UINT32_MAX)
-                type_require_same(s->solver, actual, formals[index], arg->token);
-            else formals[index] = actual;
+            Type type = field->type;
+            if (generic_variable(type, formal_count) && !list_depth(type)) {
+                unsigned index = variable_index(type);
+                const TypeTerm *term = type_term(s->solver, actual);
+                if (term->kind == LITERAL_SHAPE) {
+                    // A contextual literal must not choose the representation
+                    // before the other fields or enclosing context do.
+                    pending[pending_count].value = actual;
+                    pending[pending_count].formal = index;
+                    pending[pending_count++].site = arg->token;
+                    continue;
+                }
+                if (formals[index] != UINT32_MAX)
+                    type_require_same(s->solver, actual, formals[index], arg->token);
+                else formals[index] = actual;
+            } else {
+                bool variable = generic_variable(type, formal_count);
+                uint64_t mask = field_formals[at];
+                while (mask) {
+                    unsigned j = (unsigned)__builtin_ctzll(mask);
+                    mask &= mask - 1;
+                    if (formals[j] == UINT32_MAX) formals[j] = type_variable(s->solver, arg->token);
+                }
+                TypeTermId expected = variable ? generic_layout(s->solver, type, formals, arg->token) :
+                    generic_application(s, type, formals, scope->function->module, arg->token, depth + 1);
+                // The application/list relation constrains type arguments
+                // invariantly. Do not infer a fresh unrelated field layout.
+                type_require_subtype(s->solver, actual, expected, arg->token);
+            }
         } else {
             unsigned expected = concrete_shape(s, field->type, scope->function->module, arg->token, depth + 1);
             type_require_subtype(s->solver, actual, expected, arg->token);
@@ -481,6 +515,32 @@ static unsigned principal_aggregate(Inference *s, const PrincipalScope *scope, N
     }
     if (count != (unsigned)shape->count) error(call->token, "missing field in constructor");
     if (generic) {
+        // When no nonliteral field determines a type argument, infer the
+        // same default numeric representation as delayed source literals.
+        Type hints[MAX_ARGS] = {0};
+        for (unsigned j = 0; j < pending_count; ++j) {
+            unsigned index = pending[j].formal;
+            if (formals[index] != UINT32_MAX) continue;
+            const Node *literal = type_term(s->solver, pending[j].value)->literal;
+            if (literal->kind == UNARY) literal = literal->a;
+            if (literal->token->kind == REAL) hints[index] = F64;
+        }
+        for (unsigned j = 0; j < pending_count; ++j) {
+            unsigned index = pending[j].formal;
+            if (formals[index] != UINT32_MAX || hints[index] == F64) continue;
+            Type atom = type_term(s->solver, pending[j].value)->atom;
+            hints[index] = type_concrete_join(hints[index], atom, pending[j].site);
+        }
+        for (unsigned j = 0; j < pending_count; ++j) {
+            unsigned index = pending[j].formal;
+            if (formals[index] == UINT32_MAX) {
+                formals[index] = type_variable(s->solver, pending[j].site);
+                type_default_atom(s->solver, formals[index], hints[index]);
+            }
+            // This is a field initializer into an already chosen storage
+            // representation. A literal can fit it but cannot widen it.
+            type_require_store(s->solver, pending[j].value, formals[index], pending[j].site);
+        }
         for (unsigned j = 0; j < formal_count; ++j)
             if (formals[j] == UINT32_MAX) unsupported(call->token, "this unbound generic constructor argument in principal inference");
         return generic_application(s, pattern, formals, scope->function->module, call->token, depth + 1);
@@ -1084,6 +1144,11 @@ static void print_shape(const Inference *s, unsigned id) {
         printf(")");
         break;
     case RECORD_SHAPE:
+        if (t->atom && record(t->atom) && record(t->atom)->application &&
+            !record(t->atom)->application->open) {
+            printf("%s", type_string(t->atom));
+            break;
+        }
         printf("{");
         for (unsigned j = 0; j < t->count; ++j) {
             if (j) printf(", ");
@@ -1898,11 +1963,33 @@ static TypeTermId generic_layout(TypeSolver *s, Type pattern, const TypeTermId *
     return type;
 }
 
+static TypeTermId generic_projection(Inference *s, Record *model, const TypeTermId *args,
+                                      Module *module, Token *site, unsigned depth,
+                                      Type nominal, bool writable) {
+    if (depth >= PRINCIPAL_DEPTH || model->count > MAX_ARGS)
+        unsupported(site, "this generic record projection in principal inference");
+    TypeTermId fields[MAX_ARGS];
+    unsigned count = 0;
+    for (int j = 0; j < model->count; ++j) {
+        const Field *field = &model->fields[j];
+        if (private_name(field->name) && field->scope != module) continue;
+        if (field->shape || field->merged)
+            unsupported(site, "this fixed generic record field in principal inference");
+        TypeTermId value;
+        if (field->type & TYPE_VARIABLE) value = generic_layout(s->solver, field->type, args, site);
+        else if (open_type(field->type))
+            value = generic_application(s, field->type, args, module, site, depth + 1);
+        else value = concrete_shape(s, field->type, module, site, depth + 1);
+        fields[count++] = type_field(s->solver, field->name, field->scope, value, writable);
+    }
+    return type_record(s->solver, fields, count, nominal, site);
+}
+
 static TypeTermId generic_application(Inference *s, Type pattern, const TypeTermId *formals,
                                       Module *module, Token *site, unsigned depth) {
     if (depth >= PRINCIPAL_DEPTH) error(site, "principal inference type nesting limit reached");
     const RecordApplication *app = record(pattern)->application;
-    TypeTermId args[MAX_ARGS], fields[MAX_ARGS];
+    TypeTermId args[MAX_ARGS];
     Record *model = app->model;
     for (unsigned j = 0; j < app->count; ++j) {
         Type arg = app->arguments[j];
@@ -1910,18 +1997,7 @@ static TypeTermId generic_application(Inference *s, Type pattern, const TypeTerm
         else if (open_type(arg)) args[j] = generic_application(s, arg, formals, module, site, depth + 1);
         else args[j] = concrete_shape(s, arg, module, site, depth + 1);
     }
-    unsigned count = 0;
-    for (int j = 0; j < model->count; ++j) {
-        const Field *field = &model->fields[j];
-        if (private_name(field->name) && field->scope != module) continue;
-        TypeTermId value;
-        if (field->type & TYPE_VARIABLE) value = generic_layout(s->solver, field->type, args, site);
-        else if (open_type(field->type))
-            value = generic_application(s, field->type, args, module, site, depth + 1);
-        else value = concrete_shape(s, field->type, module, site, depth + 1);
-        fields[count++] = type_field(s->solver, field->name, field->scope, value, false);
-    }
-    TypeTermId projection = type_record(s->solver, fields, count, UNKNOWN, site);
+    TypeTermId projection = generic_projection(s, model, args, module, site, depth, UNKNOWN, false);
     return type_application(s->solver, model->type, args, app->count, projection, site);
 }
 
@@ -2065,7 +2141,11 @@ static TypeTermId callable_shape(Inference *s, const TypeRule *view, Module *sco
 
 static TypeTermId concrete_shape(Inference *s, Type type, Module *scope, Token *site, unsigned depth) {
     if (depth >= PRINCIPAL_DEPTH) error(site, "principal inference concrete type nesting limit reached");
-    if (principal_atom(type) || type == VOID) return type_atom(s->solver, type, site);
+    Record *pending = record(type);
+    bool lazy = pending && pending->application && !pending->application->open &&
+                pending->application->model != pending &&
+                pending->count != pending->application->model->count;
+    if ((principal_atom(type) && !lazy) || type == VOID) return type_atom(s->solver, type, site);
     TypeRule *view = callable_view_rule(type);
     if (view) return callable_shape(s, view, scope, site, depth);
     Record *r = record(type);
@@ -2083,6 +2163,22 @@ static TypeTermId concrete_shape(Inference *s, Type type, Module *scope, Token *
         (r->application && (record_model(r) == r || r->application->open || r->active)) ||
         r->pool || r->links || r->tag_type || r->callable || r->constrained || r->destroyers)
         unsupported(site, "this concrete argument type in principal inference");
+    // A closed generic type can be mentioned before the layout pass has
+    // populated its fields. Derive the same projection from its model and
+    // exact type arguments; an unmaterialized record is not an empty record.
+    if (r->application && r->count != r->application->model->count) {
+        const RecordApplication *app = r->application;
+        const Scheme *scheme = model_scheme(app->model);
+        if (!scheme || scheme->dimensions || scheme->count != app->count || app->count > MAX_ARGS)
+            unsupported(site, "this unresolved generic record layout in principal inference");
+        TypeTermId args[MAX_ARGS];
+        for (unsigned j = 0; j < app->count; ++j) {
+            if (app->arguments[j] & SIZE_ARGUMENT)
+                unsupported(site, "this unresolved size-dependent generic layout in principal inference");
+            args[j] = concrete_shape(s, app->arguments[j], scope, site, depth + 1);
+        }
+        return generic_projection(s, app->model, args, scope, site, depth + 1, type, true);
+    }
     TypeTermId fields[MAX_ARGS];
     unsigned count = 0;
     for (int j = 0; j < r->count; ++j) {

@@ -32,6 +32,13 @@ typedef struct {
     bool open;
 } EffectRow;
 
+typedef struct TypeDefault {
+    TypeTermId term;
+    Type atom;
+    bool resolved;
+    struct TypeDefault *next;
+} TypeDefault;
+
 struct TypeSolver {
     TypeSlot *nodes;
     Bound *edges;
@@ -39,6 +46,7 @@ struct TypeSolver {
     unsigned row_count, row_capacity;
     TypeStore *stores, *last_store;
     TypeEquality *same;
+    TypeDefault *defaults;
     unsigned store_count, operation_count, same_count;
     TypeOperation *operations, *last_operation;
     TypeOverloadInference overload_inference;
@@ -152,6 +160,16 @@ void type_require_same(TypeSolver *s, TypeTermId left, TypeTermId right, Token *
     s->same = bound;
     type_require_subtype(s, left, right, site);
     type_require_subtype(s, right, left, site);
+}
+
+/* A literal supplies a representation only if surrounding constraints
+   have not supplied one. Keep this out of the lower-bound relation until
+   those constraints have propagated; otherwise a default could widen a
+   contextually typed generic argument. */
+void type_default_atom(TypeSolver *s, TypeTermId term, Type atom) {
+    TypeDefault *entry = allocate(sizeof(*entry));
+    *entry = (TypeDefault){.term = term, .atom = atom, .next = s->defaults};
+    s->defaults = entry;
 }
 
 void type_require_type_list(TypeSolver *s, TypeTermId value, const TypeRule *rule, Token *site) {
@@ -1189,9 +1207,36 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
 
 void type_solve(TypeSolver *s) {
     unsigned next = 1;
+    bool defaulted;
     do {
-        next = solve_type_edges(s, next);
-    } while (solve_operations(s, false) || solve_operations(s, true));
+        do {
+            next = solve_type_edges(s, next);
+        } while (solve_operations(s, false) || solve_operations(s, true));
+        defaulted = false;
+        for (TypeDefault *entry = s->defaults; entry; entry = entry->next) {
+            TypeSlot *slot = &s->nodes[entry->term];
+            // Invariant/contextual constraints have an incoming edge.
+            // A literal must not default those type arguments. An
+            // unconstrained producer may have outgoing variable consumers
+            // (e.g. a field projection), which inherit its default.
+            if (entry->resolved || slot->term.kind != VARIABLE_SHAPE || slot->incoming) continue;
+            bool context = false;
+            for (unsigned edge = slot->outgoing; edge; edge = s->edges[edge].next_out)
+                context |= s->nodes[s->edges[edge].upper].term.kind != VARIABLE_SHAPE;
+            if (context) continue;
+            entry->resolved = true;
+            if (!slot->outgoing) {
+                slot->term.kind = ATOM_SHAPE;
+                slot->term.atom = entry->atom;
+            } else {
+                Token *site = slot->term.field;
+                TypeTermId atom = type_atom(s, entry->atom, site);
+                type_require_subtype(s, atom, entry->term, site);
+                type_require_subtype(s, entry->term, atom, site);
+            }
+            defaulted = true;
+        }
+    } while (defaulted);
     // A known input can seed a monomorphic cycle, but further bounds must not
     // change the representation assumed when its operators were discharged.
     for (const TypeOperation *op = s->operations; op; op = op->next) {

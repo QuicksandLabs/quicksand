@@ -18,6 +18,13 @@ def workloads(scale):
         "record projections": "get(row) { return row.id }\n" +
         "\n".join(f"class Item{n} {{ int id; bool valid }}\nprint(get(Item{n}({n}, true)))"
                   for n in range(min(48 * scale, 60))),
+        "nested generic constructors": "generic T\nstruct Box { T item }\n"
+        "generic T\nstruct Envelope { Box(T) content; T key }\n"
+        "generic T\nstruct Pair { T first; T second }\n"
+        "make(box,key) { return Envelope(box,key) }\n"
+        "pair(x) { return Pair(1,x) }\n" +
+        "\n".join(f"print(make(Box({n}), {n}).content.item, pair({n}).first)"
+                  for n in range(180 * scale)),
         "chains of named calls": "id(x) { return x }\n" +
         "\n".join(f"relay{n}(x) {{ return id(id(x)) }}\nprint(relay{n}({n}))"
                   for n in range(180 * scale)),

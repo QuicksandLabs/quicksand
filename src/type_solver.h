@@ -113,6 +113,7 @@ TypeTermId type_application(TypeSolver *s, Type model, const TypeTermId *args, u
 TypeTermId type_record(TypeSolver *s, const TypeTermId *fields, unsigned count, Type nominal, Token *site);
 void type_require_subtype(TypeSolver *s, TypeTermId lower, TypeTermId upper, Token *site);
 void type_require_same(TypeSolver *s, TypeTermId left, TypeTermId right, Token *site);
+void type_default_atom(TypeSolver *s, TypeTermId term, Type atom);
 void type_check_same(TypeSolver *s, bool concrete);
 const TypeEquality *type_equalities(const TypeSolver *s);
 EffectRowId type_effect_row(TypeSolver *s, Token *site);

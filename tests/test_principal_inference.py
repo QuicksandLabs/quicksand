@@ -1132,6 +1132,75 @@ result(12, true)
         self.assertEqual(self.command("run").stdout, b"12 true 3\n")
         self.assertEqual(self.command("run", "--check-principal", "result").stdout, b"12 true 3\n")
 
+    def test_generic_constructor_infers_nested_applications_lists_and_literals(self):
+        source = """
+generic T
+struct Box { T item }
+generic T
+struct Envelope { Box(T) content; T key }
+generic T
+struct Batch { list(T) items; T first }
+make(box, key) { return Envelope(content=box, key=key) }
+make_list(items, first) { return Batch(items,first) }
+literal() { return Box(42) }
+show(int n, bool flag, list(int) numbers) {
+    print(make(Box(n), n).content.item, make(Box(flag), flag).key, literal().item)
+    print(make_list(numbers,n).first, make_list(numbers,n).items[1])
+}
+show(12, true, [12,34])
+"""
+        report = self.report(source, "make").stdout
+        self.assertIn(b"make(box: t0, key: t1) -> Envelope(t2)", report)
+        self.assertIn(b"t0 <: Box(t2)", report)
+        self.assertIn(b"same t1 = t2", report)
+        report = self.report(source, "make_list").stdout
+        self.assertIn(b"make_list(items: t0, first: t1) -> Batch(t2)", report)
+        self.assertIn(b"t0 <: list(t2)", report)
+        self.assertIn(b"literal() -> Box(int)", self.report(source, "literal").stdout)
+        self.assertEqual(self.command("run").stdout, b"12 true 42\n12 34\n")
+        self.assertEqual(self.command("run", "--check-principal", "show").stdout, b"12 true 42\n12 34\n")
+
+    def test_generic_constructor_compound_constraints_reject_mismatches(self):
+        source = """
+generic T
+struct Box { T item }
+generic T
+struct Other { T item }
+generic T
+struct Envelope { Box(T) content; T key }
+generic T
+struct Batch { list(T) items; T first }
+"""
+        for body, diagnostic in (
+            ("bad(Box(bool) box, int key) { return Envelope(box,key) }", b"incompatible types"),
+            ("bad(Other(int) box, int key) { return Envelope(box,key) }", b"incompatible generic record applications"),
+            ("bad(list(bool) items, int first) { return Batch(items,first) }", b"incompatible types"),
+        ):
+            with self.subTest(body=body):
+                self.assertIn(diagnostic, self.report(source + body, "bad", 1).stderr)
+
+    def test_generic_constructor_contextual_shared_literals_do_not_widen_fields(self):
+        source = """
+generic T
+struct Pair { T first; T second }
+make(x) { return Pair(1,x) }
+backwards(x) { return Pair(second=x,first=2) }
+literal() { return Pair(1,2) }
+real_pair() { return Pair(1,2.5) }
+show(uint8 n) {
+    print(make(n).first, make(n).second, backwards(n).first, literal().second, real_pair().first)
+}
+show(7)
+"""
+        self.assertIn(b"make(x: t0) -> Pair(t0)", self.report(source, "make").stdout)
+        self.assertIn(b"store int into t0", self.report(source, "make").stdout)
+        self.assertIn(b"literal() -> Pair(int)", self.report(source, "literal").stdout)
+        self.assertIn(b"real_pair() -> Pair(double)", self.report(source, "real_pair").stdout)
+        self.assertEqual(self.command("run").stdout, b"1 7 2 2 1.0\n")
+        self.assertEqual(self.command("run", "--check-principal", "show").stdout, b"1 7 2 2 1.0\n")
+        bad = "generic T\nstruct Pair { T first; T second }\nbad(uint8 x) { return Pair(256,x) }"
+        self.assertIn(b"literal does not fit uint8", self.report(bad, "bad", 1).stderr)
+
     def test_generic_aggregate_construction_rejects_invalid_fields_and_nominal_mismatch(self):
         source = """
 generic T
@@ -1200,12 +1269,24 @@ print(make().first, make().second)
         self.assertEqual(self.command("run").stdout, b"true false\n")
         self.assertEqual(self.command("run", "--check-principal", "make").stdout, b"true false\n")
 
-    def test_generic_aggregate_construction_leaves_contextual_literals_unresolved(self):
-        for declaration in ("make() { return Box(4) }", "Box(uint8) make() { return Box(4) }"):
+    def test_generic_aggregate_construction_contextual_literals(self):
+        for declaration, inferred in (("make() { return Box(4) }", b"make() -> Box(int)"),
+                                     ("Box(uint8) make() { return Box(4) }", b"make() -> Box(uint8)")):
             source = "generic T\nstruct Box { T item }\n" + declaration + "\nprint(make().item)"
-            self.source(source)
+            self.assertIn(inferred, self.report(source, "make").stdout)
             self.assertEqual(self.command("run").stdout, b"4\n")
-            self.assertIn(b"unsupported feature", self.report(source, "make", 1).stderr)
+            self.assertEqual(self.command("run", "--check-principal", "make").stdout, b"4\n")
+        source = """
+generic T
+struct Box { T item }
+accept(Box(uint8) box) { return box.item }
+make() { return accept(Box(4)) }
+print(make())
+"""
+        self.assertIn(b"uint8", self.report(source, "make").stdout)
+        self.assertEqual(self.command("run", "--check-principal", "make").stdout, b"4\n")
+        bad = "generic T\nstruct Box { T item }\nBox(uint8) bad() { return Box(256) }"
+        self.assertIn(b"literal does not fit uint8", self.report(bad, "bad", 1).stderr)
 
     def test_principal_generic_record_applications_do_not_accept_size_parameters(self):
         source = """
