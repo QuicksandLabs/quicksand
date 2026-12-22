@@ -1,3 +1,4 @@
+// TARGETS: x86-64
 noinline read_fixed(int xs[4]) { return xs[1]+xs[3] }
 noinline left(int n, int xs[4]) { return n+xs[0] }
 noinline right(int xs[4], int n) { return xs[3]-n }

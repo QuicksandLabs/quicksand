@@ -1,3 +1,4 @@
+// TARGETS: x86-64
 apply_named(f,x) { return f(step=5,x=x),f(...(x=x,step=1),step=7),f(x=x) }
 inc(int x, step=2) { return x+step }
 identity(x) { return x }
