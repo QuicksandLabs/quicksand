@@ -937,6 +937,26 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (length && op->op == COPY) frame_access(e, 0x8b, length, displacement(e, op->dst) + 16);
         return;
     }
+    if (text_kernel(op) == TEXT_VALIDATE && e->function->storage[op->dst].text_home) {
+        if (!e->function->storage[op->a].text_home) fatal("invalid native validation source");
+        static const size_t routines[] = {rt_validate_span, rt_validate_span_target, rt_validate_span_auto};
+        location(e, op->token);
+        runtime_context(e, op);
+        text_span_words(e, op->a, SI, DX);
+        load_constant(e, CX, (unsigned)(op->imm >> 8));
+        invoke_helper(e, op, routines[text_variant(e, narrow_helper(e, op))]);
+        check(e, op->target);
+        // No allocation or reencoding. Only publish the same typed storage
+        // after validation succeeds; a failed assignment keeps its old owner.
+        Instruction copy = *op;
+        copy.op = COPY;
+        copy.imm = op->imm >> 8;
+        copy.target = NULL;
+        copy.reasons = 0;
+        copy.native = false;
+        emit_operation(e, &copy, false);
+        return;
+    }
     if (op->op == STRING_OP && (op->imm & 255) <= LOWER && !op->b && !op->c &&
         e->function->storage[op->dst].text_home == TEXT_HOME_OWNED) {
         if (!e->function->storage[op->a].text_home) fatal("invalid native case source");

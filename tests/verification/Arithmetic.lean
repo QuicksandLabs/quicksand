@@ -514,4 +514,11 @@ theorem caseConversionCount64 (input output : Nat)
     (bounded : input ≤ 2147483647) (expansion : output ≤ 12 * input) :
     output < 2 ^ 64 := by omega
 
+-- Progress of a validated scalar or ASCII run, assuming that the
+-- decoder/scan has established the returned width and bounds.
+theorem nativeValidationProgress (position length decoded : Nat)
+    (remaining : decoded ≤ length - position) (inside : position < length)
+    (nonzero : 0 < decoded) :
+    position < position + decoded ∧ position + decoded ≤ length := by omega
+
 end Quicksand

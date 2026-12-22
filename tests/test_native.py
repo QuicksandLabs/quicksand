@@ -1065,6 +1065,43 @@ consume()
         self.assertNotIn(b"<rt_case>", listing)
         self.assertEqual(self.command("run", stdin="hé𐐨\n".encode()).stdout, "HÉ𐐀\n".encode())
 
+    def test_native_validation_keeps_alias_and_case_layout(self):
+        self.source("""
+noinline inspect(tainted str text) {
+    valid = utf8(text)
+    print(valid.upper(), valid.len(), sep="|")
+}
+consume() {
+    line = read_line(stdin)
+    wide = utf8(line)
+    first = wide[1:]
+    inspect(str(first))
+    print(wide)
+}
+consume()
+""")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_validate_span", listing)
+        self.assertNotIn(b"<rt_validate>", listing)
+        self.assertIn(b"<rt_case_native8>", listing)
+        self.assertEqual(self.command("run", stdin="xhé𐐨\n".encode()).stdout, "HÉ𐐀|7\nxhé𐐨\n".encode())
+
+    def test_native_validation_failure_preserves_prior_value(self):
+        self.source("""
+consume() {
+    mut text = utf8(read_line(stdin))
+    match text = utf8(read_line(stdin)) {
+        err(e) => print(e, text)
+        ok(_) => print(text)
+    }
+}
+consume()
+""")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_validate_span", listing)
+        self.assertEqual(self.command("run", stdin=b"old\n\xff\n").stdout, b"InvalidEncoding old\n")
+        self.assertEqual(self.command("run", stdin=b"old\nnew\n").stdout, b"new\n")
+
     def test_native_case_encoding_and_subview(self):
         self.source("""
 noinline upper(utf8 text) { return text.upper() }

@@ -349,6 +349,15 @@ static bool text_result_signature(Instance *i) {
            !i->needs_cleanup && !i->pointers && !i->recursive && !i->tail_loop && !i->tail_slots;
 }
 
+static bool native_validation(Instruction *op) {
+    return text_kernel(op) == TEXT_VALIDATE && !op->b && !op->c && op->a && op->dst;
+}
+
+static bool text_alias_shape(Instruction *op) {
+    return (op->op == COPY && string((Type)op->imm) && op->a && !op->b && !op->c &&
+            !op->target && !op->reasons) || native_validation(op);
+}
+
 static bool native_case_shape(Instruction *op) {
     return op->op == STRING_OP && (op->imm & 255) <= LOWER &&
            string((Type)(op->imm >> 8)) && !op->b && !op->c;
@@ -365,8 +374,7 @@ static unsigned text_result_kind(Instance *i, unsigned depth) {
     for (Instruction *op = i->first; op; op = op->next) {
         if (!op->dst || op->op == DROP || op->op >= KEEP_ALIVE) continue;
         TextOrigin *dst = origins + op->dst;
-        if (op->op == COPY && string((Type)op->imm) && op->a && !op->b && !op->c &&
-            !op->target && !op->reasons) {
+        if (text_alias_shape(op)) {
             dst->defined = true;
             text_origin_link(origins, op->a, op->dst);
             continue;
@@ -447,9 +455,9 @@ static unsigned whole_join_stack(Instance *i, Instruction *op) {
 }
 
 static bool candidate_whole_copy(Instance *i, Instruction *op) {
-    return op->op == COPY && string((Type)op->imm) &&
+    return text_alias_shape(op) &&
            (op->a > i->arguments || candidate_text_slot(i, op->a)) && op->a < i->slots &&
-           op->dst > i->arguments && op->dst < i->slots && !op->b && !op->c && !op->target && !op->reasons;
+           op->dst > i->arguments && op->dst < i->slots;
 }
 
 static bool native_text_transform(Instance *i, Instruction *op) {
@@ -1062,8 +1070,7 @@ static TextOrigin *text_origins(Instance *i, bool text_views) {
     for (Instruction *op = i->first; op; op = op->next) {
         if (!op->dst || op->op == DROP || op->op >= KEEP_ALIVE) continue;
         TextOrigin *dst = origins + op->dst;
-        if (op->op == COPY && string((Type)op->imm) && op->a && !op->b && !op->c &&
-            !op->target && !op->reasons) {
+        if (text_alias_shape(op)) {
             dst->defined = true;
             text_origin_link(origins, op->a, op->dst);
         } else if (op->op == VIEW && string(instruction_type(op->imm)) &&
@@ -1091,8 +1098,7 @@ typedef struct {
 } TextShapeEdge;
 
 static bool text_shape_copy(Instruction *op) {
-    return op->op == COPY && string(op->imm) && op->a && op->dst &&
-           !op->b && !op->c && !op->target && !op->reasons;
+    return text_alias_shape(op) && op->dst;
 }
 
 static bool *text_span_shapes(Instance *i, bool include_views, Range *ranges) {
@@ -2279,7 +2285,7 @@ static void borrow_local_text_views(Instance *fn, int operations) {
     int *rewind = allocate(((size_t)operations + 1) * sizeof(*rewind));
     for (int j = 0; j < fn->slots; ++j) groups[j].parent = j;
     for (Instruction *op = fn->first; op; op = op->next)
-        if ((op->op == VIEW || op->op == COPY) && fn->storage[op->dst].text_home == TEXT_HOME_SLICE) {
+        if ((op->op == VIEW || text_alias_shape(op)) && fn->storage[op->dst].text_home == TEXT_HOME_SLICE) {
             unsigned source = fn->storage[op->a].text_home;
             if (source != TEXT_HOME_OWNED && source != TEXT_HOME_SLICE) fatal("inconsistent text slice origin");
             text_origin_link(groups, op->dst, op->a);
@@ -2413,6 +2419,9 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 unsigned width = (unsigned)text_width(instruction_type(op->imm));
                 text_slot_width(fn, ranges, op->dst, width);
                 text_slot_width(fn, ranges, op->a, width);
+            } else if (native_validation(op)) {
+                text_slot_width(fn, ranges, op->dst, 1);
+                text_slot_width(fn, ranges, op->a, 1);
             } else if (native_case_shape(op)) {
                 unsigned width = (unsigned)text_width((Type)(op->imm >> 8));
                 text_slot_width(fn, ranges, op->dst, width);
@@ -3338,6 +3347,7 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (!op->native || vector_op(op)) return false;
             break;
         case COMPARE: case STRING_OP: case FIND: case COUNT: case SUBSTRING:
+            if (native_validation(op) && whole_storage(fn, op->a) && whole_storage(fn, op->dst)) break;
             if (native_case_shape(op) && native_text_transform(fn, op) &&
                 fn->storage[op->dst].text_home == TEXT_HOME_OWNED && whole_storage(fn, op->a)) break;
             if (packed_comparison(op) && compact_list_storage(&fn->storage[op->a]) &&

@@ -944,6 +944,31 @@ static void native_transcoding(State *s) {
     assert(!s->heap);
 }
 
+static void native_validation(State *s) {
+    static const unsigned char valid[] = {'a', 0, 0xc3, 0xa9, 0xf0, 0x90, 0x90, 0xa8};
+    static const unsigned char invalid[][4] = {{0xc0, 0x80}, {0xed, 0xa0, 0x80}, {0xf4, 0x90, 0x80, 0x80},
+                                               {0xf0, 0x90, 0x90}, {0x80}};
+    const unsigned lengths[] = {2, 3, 4, 3, 1};
+    assert(rt_validate_span(s, NULL, 0, UTF8) == OK);
+    assert(rt_validate_span(s, valid, sizeof(valid), UTF8) == OK);
+    assert(rt_validate_span_auto(s, valid, sizeof(valid), UTF8) == OK);
+    assert(rt_validate_span(s, valid, 2, ASCII) == OK);
+    assert(rt_validate_span(s, valid, sizeof(valid), ASCII) == ERROR && s->problem == E_ENCODING);
+    rt_catch(s, NULL);
+    for (unsigned i = 0; i < sizeof(lengths) / sizeof(*lengths); ++i) {
+        assert(rt_validate_span(s, invalid[i], lengths[i], UTF8) == ERROR && s->problem == E_ENCODING);
+        rt_catch(s, NULL);
+    }
+    unsigned char ascii[513];
+    memset(ascii, 'q', sizeof(ascii));
+    assert(rt_validate_span(s, ascii, sizeof(ascii), ASCII) == OK);
+    assert(rt_validate_span_auto(s, ascii, sizeof(ascii), ASCII) == OK);
+    ascii[sizeof(ascii)-1] = 0xff;
+    assert(rt_validate_span_auto(s, ascii, sizeof(ascii), UTF8) == ERROR && s->problem == E_ENCODING);
+    rt_catch(s, NULL);
+    assert(!s->heap);
+}
+
 static void native_cases(State *s) {
     static const uint32_t alphabet[] = {'a', 'Z', 0, 0xdf, 0x130, 0x3a3, 0x391, 0x301, 0x10428,
                                         0xfb03, 0x1f600, 0x7ff, 0x800, 0x10ffff, 0x20};
@@ -3395,6 +3420,7 @@ int main(void) {
     native_wide_predicates(&s);
     native_wide_views(&s);
     native_cases(&s);
+    native_validation(&s);
     whole_text_comparisons(&s);
     borrowed_text_spans(&s);
     owned_text_slices(&s);

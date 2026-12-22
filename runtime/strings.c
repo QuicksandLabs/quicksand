@@ -425,12 +425,38 @@ static int join(State *s, Value *dst, Value parts, Value sep, Type type) {
     return OK;
 }
 
-static int validate(State *s, Value *dst, Value source, Type type, AsciiSpan span) {
-    for (int64_t i = 0; i < source.length;) {
-        if (source.stride == 1 && unit(source, i) < 128) {
-            i += (int64_t)span(data(source) + i, (size_t)(source.length - i));
-            if (i == source.length) break;
+static int validate_span(State *s, const unsigned char *data, size_t length, Type type, AsciiSpan span) {
+    for (size_t at = 0; at < length;) {
+        if (data[at] < 128) {
+            at += span(data + at, length - at);
+            if (at == length) break;
         }
+        size_t width = scalar_width(data + at, length - at);
+        if (!width || (unqualified(type) == ASCII && width > 1)) return failure(s, E_ENCODING);
+        at += width;
+    }
+    return OK;
+}
+
+int rt_validate_span(State *s, const unsigned char *data, size_t length, Type type) {
+    return validate_span(s, data, length, type, ascii_span);
+}
+
+int rt_validate_span_target(State *s, const unsigned char *data, size_t length, Type type) {
+    return validate_span(s, data, length, type, ascii_span_target);
+}
+
+int rt_validate_span_auto(State *s, const unsigned char *data, size_t length, Type type) {
+    return validate_span(s, data, length, type, select_ascii(s));
+}
+
+static int validate(State *s, Value *dst, Value source, Type type, AsciiSpan span) {
+    if (source.stride == 1) {
+        if (validate_span(s, data(source), (size_t)source.length, type, span) != OK) return ERROR;
+        replace(dst, retain(source));
+        return OK;
+    }
+    for (int64_t i = 0; i < source.length;) {
         unsigned char buf[4] = {0};
         size_t left = (size_t)(source.length - i);
         size_t n = left < 4 ? left : 4;
