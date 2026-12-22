@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from verification.run import commands, main, run_command, verified
 from verification.proof_cache import ProofCache, local_sources
-from verification.final_bytes import source_literal, fixture, changed
+from verification.final_bytes import source_literal, fixture, changed, model_environment, MODEL, LEAN_COMMIT
 
 
 class Verification(unittest.TestCase):
@@ -20,6 +20,29 @@ class Verification(unittest.TestCase):
                        b"main() { return 01 }", b"main() { return 4+2 }"):
             with self.assertRaises(ValueError):
                 source_literal(source)
+
+    def test_final_check_requires_pinned_fresh_model(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            model = root / "x86-model"
+            for package in ("x86/lean", "x86-user/lean", "x86-demo"):
+                (model / package / ".lake/build/lib/lean").mkdir(parents=True)
+            lean = root / "tools/lean"
+            version = f"Lean (version 4.33.1, commit {LEAN_COMMIT}, Release)"
+            with patch("verification.final_bytes.run", side_effect=[MODEL, "", version, "", ""]) as runner:
+                env = model_environment(model, lean, root)
+                self.assertIn(str(model / "x86/lean/.lake/build/lib/lean"), env["LEAN_PATH"])
+                for call in runner.call_args_list[-2:]:
+                    self.assertIn("--no-build", call.args[0])
+                    self.assertIn("--no-cache", call.args[0])
+                self.assertEqual(runner.call_count, 5)
+            with patch("verification.final_bytes.run", side_effect=[MODEL, "", version,
+                       RuntimeError("stale build")]):
+                with self.assertRaisesRegex(RuntimeError, "stale build"):
+                    model_environment(model, lean, root)
+            with patch("verification.final_bytes.run", side_effect=[MODEL, "", "Lean (version 4.33.1,)"]):
+                with self.assertRaisesRegex(ValueError, "pinned Lean"):
+                    model_environment(model, lean, root)
 
     def test_final_check_embeds_exact_bytes_and_source(self):
         data = bytes((0, 255, 42))

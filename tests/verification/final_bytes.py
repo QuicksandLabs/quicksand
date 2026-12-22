@@ -17,6 +17,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
 VERSION = "4.33.1"
+LEAN_COMMIT = "819816b2e0a3bf405af45ae5c7af2491d8f5bee6"
 TARGETS = ("x86-64-v1", "x86-64-v2", "x86-64-v3", "x86-64-v4")
 SOURCE = re.compile(rb"main\(\) \{ return (-?(?:0|[1-9][0-9]*)) \}\n?")
 
@@ -52,8 +53,17 @@ def model_environment(model, lean, work):
         raise ValueError("Rattle checkout does not match pinned model")
     if run(["git", "-C", model, "status", "--porcelain", "--untracked-files=no", "--", "."]):
         raise ValueError("Rattle model checkout has tracked modifications")
-    if f"version {VERSION}," not in run([lean, "--version"]):
-        raise ValueError(f"expected Lean {VERSION} for Rattle, not the normal QS proof toolchain")
+    version = run([lean, "--version"])
+    if f"version {VERSION}," not in version or f"commit {LEAN_COMMIT}," not in version:
+        raise ValueError(f"expected pinned Lean {VERSION} commit {LEAN_COMMIT} for Rattle")
+    # Ask Lake to validate dependency traces without compiling, downloading
+    # caches, updating the checkout, or accepting stale model build objects.
+    lake = lean.parent / "lake"
+    build_env = dict(os.environ, PATH=str(lean.parent) + os.pathsep + os.environ.get("PATH", ""))
+    build_env.pop("LEAN_PATH", None)
+    for package, target in (("x86/lean", "X86.Proofs.Instances"), ("x86-demo", "X86Demo")):
+        run([lake, "--no-build", "--no-cache", "build", target],
+            cwd=model / package, env=build_env)
     paths = [model / p / ".lake/build/lib/lean" for p in ("x86/lean", "x86-user/lean", "x86-demo")]
     if any(not p.is_dir() for p in paths):
         raise ValueError("build the pinned x86-model Lean libraries with lake first")
