@@ -39,7 +39,7 @@ INVENTORY = (
      "Sound invalidation and validated reuse relative to clean compilation"),
     ("Allocator and row representation", "Lean layout models, bounded ESBMC C layout harnesses and direct C tests",
      "Relate full allocator, ownership, lifetimes and row operations to the models"),
-    ("Runtime text, collections and I/O", "C and executable conformance tests; Lean output-buffer arithmetic and bounded C width-aware text allocation/terminator size and native transcode parity, bounded Unicode scalar encode/decode, arbitrary UTF-8 prefix canonical validation, bounded two-scalar Unicode trim semantics and windows and case expansion arithmetic, span-fit, scalar cell decoding and contiguous and fixed-stride slice-layout checks, owned byte-text nested window and reference transfer arithmetic, UTF-16 contiguous window and surrogate boundary model, native format packet and capacity checks, bounded backward-control-flow closure for local text loans, dynamic stride composition with representative source strides, bounded byte/UTF-16 short-pattern search and nonoverlapping counts, wide affix byte bounds and checked nonoverlapping replacement lengths, scalar-cell index, count and extrema with signed stride and mutation index/span bounds, extension span model, bounded lexicographic scalar comparison with signed strides",
+    ("Runtime text, collections and I/O", "C and executable conformance tests; Lean output-buffer arithmetic and bounded C width-aware text allocation/terminator size and native transcode parity, bounded Unicode scalar encode/decode, arbitrary UTF-8 prefix canonical validation, bounded two-scalar Unicode trim semantics and windows and case expansion arithmetic, span-fit, scalar cell decoding and contiguous and fixed-stride slice-layout checks, owned byte-text nested window and reference transfer arithmetic, UTF-16 contiguous window and surrogate boundary model, native format packet and capacity checks, bounded backward-control-flow closure for local text loans, dynamic stride composition with representative source strides, bounded byte/UTF-16 short-pattern search and nonoverlapping counts, wide affix byte bounds and checked nonoverlapping replacement lengths; Frama-C EVA on fourteen length boundary/failure cases, ACSL replacement-length contract with WP pending; scalar-cell index, count and extrema with signed stride and mutation index/span bounds, extension span model, bounded lexicographic scalar comparison with signed strides",
      "Specify and verify runtime state, bounds, failure paths and host contracts"),
     ("Concurrency and task runtime", "Deterministic, sanitizer and race regression tests",
      "Memory model, scheduler assumptions and concurrent ownership"),
@@ -120,6 +120,8 @@ def commands(tool, large):
         yield [*checked, "tests/verification/text_replace.c"]
     elif tool == "eva":
         yield [*FRAMAC, "-eva", "-eva-precision", "4", "-eva-slevel", "65536", RELOCATION]
+        yield [*FRAMAC, "-eva", "-eva-precision", "2", "-eva-slevel", "64",
+               "-warn-unsigned-overflow", "tests/verification/text_replace_contract.c"]
     elif tool == "wp":
         yield [*FRAMAC, "-wp", "-wp-rte", "-wp-split", "-wp-par", "2", "-wp-fct",
                "write_encoded32,put_displacement32,put_relative32", "-wp-prover", "qed,z3",
