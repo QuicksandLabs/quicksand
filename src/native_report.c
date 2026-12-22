@@ -208,8 +208,9 @@ static const char *instruction(Program *p, Instruction *op) {
                           op->callee->function->name->text, aggregate ? "aggregate" : "scalar");
         }
         if (op->callee->typed_arguments)
-            return format("%s%s, typed argument frame ABI%s", op->callee->function->inlining == NOINLINE_CALL ? "noinline " : "call ",
-                          op->callee->function->name->text, op->callee->typed_text_borrowed ? ", borrowed text leaf" : "");
+            return format("%s%s, typed argument frame ABI%s%s", op->callee->function->inlining == NOINLINE_CALL ? "noinline " : "call ",
+                          op->callee->function->name->text, op->callee->typed_text_borrowed ? ", borrowed text leaf" : "",
+                          op->callee->typed_text_result ? ", whole-text result" : "");
         if (op->callee->function->inlining == NOINLINE_CALL)
             return format("noinline %s", op->callee->function->name->text);
         return NULL;

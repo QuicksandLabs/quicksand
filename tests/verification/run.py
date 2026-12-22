@@ -21,6 +21,8 @@ INVENTORY = (
      "Prove slot classification, pointer lifetime and cleanup against actual emitted code"),
     ("Whole-text join layout", "Lean cumulative length and copy bounds; bounded C arithmetic for checked accumulation; native tests of growth, aliases and failure",
      "Prove pointer ownership and actual byte copies end to end"),
+    ("Whole-text result layout", "Lean disjoint ABI and local layout graph indices; bounded origin/result dependency closure; native ownership-transfer and absence tests",
+     "Prove selected result source lifetime and caller storage transfer end to end"),
     ("Whole-text argument provenance", "Bounded C checks of production origin, layout-group and call-dependency closure against independent graph reachability; native tests of whole and view callers",
      "Prove IR producer classification, call-edge completeness and borrowed lifetime end to end"),
     ("Cache and incremental builds", "Cold/warm equivalence tests and artifact validation",

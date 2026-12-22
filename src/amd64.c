@@ -1328,7 +1328,19 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         branch(e, 0x84, op->target);
         return;
     case FINISH:
-        if (op->a) {
+        if (op->a && e->function->typed_text_result) {
+            if (e->function->storage[op->a].text_home != TEXT_HOME_OWNED) fatal("invalid whole text result");
+            if (op->pins) preserve_pins(e, op->pins, false);
+            result_address(e);
+            encode(e, 0x48, 0x85, 0xf6);
+            Label *discard = allocate(sizeof(Label));
+            branch(e, 0x84, discard);
+            encode(e, 0x48, 0x89, 0xf7);
+            address(e, SI, op->a);
+            helper(e, rt_move_whole_text);
+            mark(e, discard);
+            if (op->pins) preserve_pins(e, op->pins, true);
+        } else if (op->a) {
             runtime_context(e, op);
             result_address(e);
             address(e, 2, op->a);
@@ -1510,7 +1522,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 }
             }
             runtime_context(e, op);
-            address(e, SI, op->dst);
+            if (op->callee->typed_text_result && !op->dst) load_constant(e, SI, 0);
+            else address(e, SI, op->dst);
             if (direct) address(e, DX, op->a);
             else encode(e, 0x48, 0x89, 0xe2);
             call_instance(e, op->callee);

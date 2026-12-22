@@ -925,6 +925,96 @@ run()
         self.assertEqual(self.command("run", stdin=b"abcdef\n").stdout, b"ace!ace 7\n")
         self.assertEqual(self.command("run", stdin=b"\n").stdout, b"! 1\n")
 
+    def test_whole_text_owned_result_forwarding(self):
+        self.source("""
+noinline line() { return read_line(stdin) }
+noinline relay() { return line() }
+noinline parse_number(tainted str text) { return int.parse(text) }
+run() {
+    text = relay()
+    print(text, text.len(), parse_number(text))
+}
+run()
+""")
+        report = self.command("lower").stdout
+        for name in (b"line", b"relay"):
+            self.assertIn(b"noinline " + name + b", typed argument frame ABI, whole-text result", report)
+        self.assertIn(b"noinline parse_number, typed argument frame ABI", report)
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_move_whole_text>", listing)
+        self.assertEqual(self.command("run", stdin=b"42\n").stdout, b"42 2 42\n")
+
+    def test_whole_text_owned_result_copy_on_write(self):
+        self.source("""
+noinline make(str a, str b) { return a + ":" + b }
+noinline relay(str a, str b) { return make(a, b) }
+run() {
+    ebx int keep = 23
+    text = relay("ab", "cd")
+    saved = text
+    text += "!"
+    print(text, saved, text.len(), keep, sep="|")
+}
+run()
+""")
+        report = self.command("lower").stdout
+        for name in (b"make", b"relay"):
+            self.assertIn(b"noinline " + name + b", typed argument frame ABI, whole-text result", report)
+        self.command("build", "--no-cache")
+        fresh = (self.work / "main").read_bytes()
+        self.command("build", "-j4")
+        self.assertEqual((self.work / "main").read_bytes(), fresh)
+        self.assertEqual(self.command("run").stdout, b"ab:cd!|ab:cd|6|23\n")
+
+    def test_whole_text_owned_result_absence_keeps_previous_owner(self):
+        self.source("""
+noinline line() { return read_line(stdin) }
+run() {
+    text = line()
+    match text = line() { ok(_) => print(text) none => print(text) }
+}
+run()
+""")
+        self.assertIn(b"noinline line, typed argument frame ABI, whole-text result", self.command("lower").stdout)
+        self.assertEqual(self.command("run", stdin=b"abc\n").stdout, b"abc\n")
+        self.assertEqual(self.command("run", stdin=b"abc\ndef\n").stdout, b"def\n")
+        self.assertEqual(self.command("run", stdin=b"abc\n\n").stdout, b"\n")
+
+    def test_whole_text_result_fallback_keeps_existing_argument_abi(self):
+        self.source("""
+noinline message(str text, int n) {
+    print(text.len())
+    return "x" + str(n)
+}
+print(message("abc", 7))
+""")
+        report = self.command("lower").stdout
+        self.assertIn(b"noinline message, typed argument frame ABI", report)
+        self.assertNotIn(b"noinline message, typed argument frame ABI, whole-text result", report)
+        self.assertEqual(self.command("run").stdout, b"3\nx7\n")
+
+    def test_whole_text_result_fallback_propagates_to_all_callers(self):
+        self.source("""
+noinline make(str a, str b) { return a + ":" + b }
+noinline relay(str a, str b) { return make(a, b) }
+print(relay("ab", "cd").upper())
+print(make("x", "y"))
+""")
+        report = self.command("lower").stdout
+        self.assertNotIn(b", whole-text result", report)
+        self.assertEqual(self.command("run").stdout, b"AB:CD\nx:y\n")
+
+    def test_whole_text_result_mixed_owned_and_static_fallback(self):
+        self.source("""
+noinline choose(bool known, str text) {
+    if known { return "literal" }
+    return text + "!"
+}
+print(choose(true, "abc"), choose(false, "abc"))
+""")
+        self.assertNotIn(b", whole-text result", self.command("lower").stdout)
+        self.assertEqual(self.command("run").stdout, b"literal abc!\n")
+
     def test_owned_scalar_list_layout_and_copy_on_write(self):
         self.source("""
 scan(int n) {

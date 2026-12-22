@@ -436,6 +436,16 @@ consume() {{
 }}
 consume()
 """, f"{size}\n".encode(), b"42\n"),
+        "whole-text-result-frames": Case(f"""
+noinline line() {{ return read_line(stdin) }}
+noinline relay() {{ return line() }}
+consume() {{
+    int64 total = 0
+    for i in 1..{loops} {{ total += int.parse(relay()) }}
+    print(total)
+}}
+consume()
+""", f"{42 * loops}\n".encode(), b"42\n" * loops),
         "whole-text-join-frames": Case(f"""
 noinline measure(tainted str first, str middle, str last) {{
     text = first + middle + last

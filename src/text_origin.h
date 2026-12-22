@@ -5,7 +5,7 @@
 
 typedef struct {
     int parent;
-    bool defined, whole, blocked;
+    bool defined, whole, blocked, result;
 } TextOrigin;
 
 static inline int text_origin_root(TextOrigin *origins, int slot) {
@@ -35,6 +35,7 @@ static inline void text_origin_finish(TextOrigin *origins, int slots) {
     for (int j = 1; j < slots; ++j) {
         TextOrigin *root = origins + text_origin_root(origins, j);
         root->whole |= origins[j].whole;
+        root->result |= origins[j].result;
         root->blocked |= origins[j].blocked || !origins[j].defined;
     }
 }
