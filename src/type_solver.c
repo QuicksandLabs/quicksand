@@ -369,6 +369,13 @@ TypeTermId type_cast_operation(TypeSolver *s, TypeTermId value, Type target, Mod
     return result;
 }
 
+TypeTermId type_generator_sum(TypeSolver *s, TypeTermId item, EffectRowId effects, Module *module, Token *site) {
+    TypeTermId result = type_operator(s, ADD, item, 0, false, module, site);
+    s->last_operation->generator_sum = true;
+    type_operator_effect_row(s, effects);
+    return result;
+}
+
 TypeTermId type_range_operation(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site) {
     TypeTermId result = type_operator(s, ADD, left, right, true, module, site);
     s->last_operation->range = true;
@@ -574,6 +581,11 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
             error(op->site, "a composed predicate requires boolean operands");
         return BOOL | ((left | right) & TAINT);
     }
+    if (op->generator_sum) {
+        Type item = refined_value((Ref){.type = left}).type;
+        if (!integer(item) && !floating(item)) error(op->site, "sum over a generator requires numeric values");
+        return item;
+    }
     if (op->address) {
         if (integer(left) || floating(left) || unqualified(left) == BOOL)
             return POINTER_TYPE | left | (op->read_only ? CONST_POINTER : 0);
@@ -637,7 +649,7 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
 }
 
 static Function *body_operator_candidate(const TypeSolver *s, const TypeOperation *op, Type *arguments) {
-    if (op->method || op->cast_target || op->formatting || op->range || op->address || op->predicate_join) return NULL;
+    if (op->method || op->cast_target || op->formatting || op->range || op->address || op->predicate_join || op->generator_sum) return NULL;
     Type left = type_single_atom(s, op->left);
     Type right = op->binary ? type_single_atom(s, op->right) : UNKNOWN;
     left = refined_value((Ref){.type = left}).type;
@@ -711,6 +723,8 @@ static bool solve_operations(TypeSolver *s, bool provisional) {
             if (solve_operator_body(s, op)) return true;
             continue;
         }
+        if (op->generator_sum && integer(result) && !(result & WRAP))
+            type_reason_add(s, op->evaluation, 1u << P_OVERFLOW);
         TypeTermId bound = type_atom(s, result, op->site);
         type_require_subtype(s, bound, op->result, op->site);
         op->representation = result;

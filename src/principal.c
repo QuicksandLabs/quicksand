@@ -882,7 +882,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             }
             type_effect_add(s->solver, scope->effects, 0, true);
             if (!sum) return type_list_shape(s->solver, item, n->token);
-            return type_operator(s->solver, POS, item, 0, false, scope->function->module, n->a->token);
+            return type_generator_sum(s->solver, item, scope->effects, scope->function->module, n->a->token);
         }
         int variant;
         Record *aggregate = aggregate_target(scope, n, &variant);
@@ -2277,7 +2277,8 @@ void principal_type(Program *p, const char *name) {
     for (const TypeOperation *op = type_operations(s->solver); op; op = op->next) {
         if (op->solved) continue;
         const char *kind = op->method ? "method" : op->cast_target ? "cast" : op->formatting ? "format" :
-                           op->range ? "range" : op->address ? "borrow" : op->predicate_join ? "predicate" : "operator";
+                           op->range ? "range" : op->address ? "borrow" : op->predicate_join ? "predicate" :
+                           op->generator_sum ? "reduction" : "operator";
         const char *label_text = op->method ? op->method->text : op->cast_target ? type_string(op->cast_target) : op->site->text;
         printf("  %s %s (", kind, label_text);
         print_shape(s, op->left);

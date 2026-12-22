@@ -2187,6 +2187,45 @@ print(wrapping([100, 100]), total([]))
         invalid = self.report("int8 bad(list(int8) xs) { return xs.min() }", "bad", 1)
         self.assertIn(b"principal outcome bound", invalid.stderr)
 
+    def test_streaming_sum_tracks_accumulator_overflow_at_the_element_width(self):
+        source = """
+checked_sum(list(int8) samples) { return sum(x for x in samples if x > 0) }
+wrapping_sum(list(wrap int8) samples) { return sum(x for x in samples) }
+floating_sum(list(double) samples) { return sum(x for x in samples) }
+print(checked_sum([12, -3, 4]), checked_sum([]))
+match checked_sum([100, 100]) {
+    ok(v) => print(v)
+    panic(IntegerOverflow _) => print("overflow")
+}
+print(wrapping_sum([100, 100]), floating_sum([1.5, 2.5]) == 4.0)
+"""
+        checked = self.report(source, "checked_sum").stdout
+        self.assertIn(b"reasons panic(IntegerOverflow)", checked)
+        self.assertNotIn(b"effects alloc", checked)
+        self.assertNotIn(b"reasons panic", self.report(source, "wrapping_sum").stdout)
+        self.assertNotIn(b"reasons panic", self.report(source, "floating_sum").stdout)
+        expected = b"16 0\noverflow\n-56 true\n"
+        self.assertEqual(self.command("run").stdout, expected)
+        for name in ("checked_sum", "wrapping_sum", "floating_sum"):
+            self.assertEqual(self.command("run", "--check-principal", name).stdout, expected)
+
+    def test_streaming_sum_keeps_yield_failures_and_checks_numeric_results(self):
+        source = """
+count(dict(str,int8) table, list(str) keys) {
+    return sum(table.get(key) for key in keys)
+}
+let dict(str,int8) table = {"east": 7, "west": 3}
+print(count(table, ["east", "west"]) ?? -1, count(table, ["east", "north"]) ?? -1)
+"""
+        report = self.report(source, "count").stdout
+        self.assertIn(b"outcomes none panic", report)
+        self.assertIn(b"reasons panic(IntegerOverflow)", report)
+        self.assertEqual(self.command("run", "--check-principal", "count").stdout, b"10 -1\n")
+        bad = self.report("int8 bad(list(int8) xs) { return sum(x for x in xs) }", "bad", 1)
+        self.assertIn(b"principal outcome bound: panic(IntegerOverflow)", bad.stderr)
+        bad = self.report("bad(list(bool) xs) { return sum(x for x in xs) }", "bad", 1)
+        self.assertIn(b"sum over a generator requires numeric values", bad.stderr)
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("parts(xs) { return xs[1, 2] }", "parts", 1)
         self.assertIn(b"multi-index access", failure.stderr)
