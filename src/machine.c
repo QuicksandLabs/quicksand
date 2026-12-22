@@ -836,6 +836,10 @@ static bool compact_sequence(Encoder *e, int slot) {
     return v->list_home || v->slice_home;
 }
 
+static unsigned sequence_header(Encoder *e, int slot) {
+    return compact_sequence(e, slot) && !e->function->storage[slot].borrowed_list ? ALLOCATION_HEADER : 0;
+}
+
 static unsigned sequence_length_offset(Encoder *e, int slot) {
     return displacement(e, slot) + (compact_sequence(e, slot) ? 8 : 16);
 }
@@ -937,7 +941,7 @@ static void prefetch_data(Encoder *e, Instruction *op) {
         slice_offset(e, DX, op->a);
     }
     encode(e, 0x0f, 0x18);
-    element_address(e, hint, DX, scale, compact_sequence(e, op->a) ? ALLOCATION_HEADER : 0);
+    element_address(e, hint, DX, scale, sequence_header(e, op->a));
     if (done) mark(e, done);
 }
 
@@ -949,7 +953,7 @@ static unsigned get(Encoder *e, Instruction *op) {
     unsigned offset = op->op == ITER_LOAD ? op->cursor_bytes : 0;
     if (op->op == GET) {
         scale = indexed_address(e, op);
-        if (compact_sequence(e, op->a)) offset = ALLOCATION_HEADER;
+        offset = sequence_header(e, op->a);
     }
     else if (op->op == NODE_LOAD) {
         pointer = operand(e, CX, op->a, true);
@@ -993,7 +997,7 @@ static unsigned cursor(Encoder *e, Instruction *op) {
     if (op->op == ITER_BEGIN) {
         memory(e, 0x8b, reg, base);
         slice_offset(e, reg, op->a);
-        if (compact_sequence(e, op->a)) binary_immediate(e, reg, 0, ALLOCATION_HEADER, true);
+        if (sequence_header(e, op->a)) binary_immediate(e, reg, 0, ALLOCATION_HEADER, true);
     } else if (op->op == ITER_END) {
         sequence_length(e, reg, op->a);
         if (packed) {
@@ -1010,7 +1014,7 @@ static unsigned cursor(Encoder *e, Instruction *op) {
         }
         memory(e, 0x03, reg, base);
         slice_offset(e, reg, op->a);
-        if (compact_sequence(e, op->a)) binary_immediate(e, reg, 0, ALLOCATION_HEADER, true);
+        if (sequence_header(e, op->a)) binary_immediate(e, reg, 0, ALLOCATION_HEADER, true);
     } else {
         load_scalar(e, reg, op->b);
         if (op->cursor_bytes) binary_immediate(e, reg, 0, op->cursor_bytes, true);

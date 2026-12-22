@@ -1097,6 +1097,9 @@ run(5)
         self.source(source)
         self.assertIn(b"noinline scan, typed argument frame ABI, packed list arguments", self.command("lower").stdout)
         self.assertEqual(self.command("run").stdout, b"15 5\n")
+        self.source(source.replace("scan(values)", "scan(values[1:4])"))
+        self.assertIn(b"noinline scan, typed argument frame ABI, packed list arguments", self.command("lower").stdout)
+        self.assertEqual(self.command("run").stdout, b"9 5\n")
         self.source(source.replace("scan(values)", "scan(values[::2])"))
         self.assertNotIn(b"noinline scan, typed argument frame ABI", self.command("lower").stdout)
         self.assertEqual(self.command("run").stdout, b"9 5\n")
@@ -1127,6 +1130,46 @@ run(2)
         for name in (b"scan", b"relay"):
             self.assertNotIn(b"noinline " + name + b", typed argument frame ABI", report)
         self.assertEqual(self.command("run").stdout, b"ok:7 3\n")
+
+    def test_borrowed_contiguous_span_mixed_whole_and_slices(self):
+        self.source("""
+noinline scan(list(int) values, int needle) {
+    print(values, values.len(), values.count(needle), values.sum())
+}
+noinline relay(list(int) values, int needle) {
+    saved = values
+    scan(saved,needle)
+}
+run(int n) {
+    values = [n,n+1,n+2,n+3,n+4]
+    window = values[1:4]
+    relay(values,n+2)
+    relay(window,n+2)
+    relay(window[1:2],n+2)
+    relay(values[2:2],n+2)
+    values[2] = 99
+    relay(window,n+2)
+}
+run(1)
+""")
+        report = self.command("lower").stdout
+        for name in (b"scan", b"relay"):
+            self.assertIn(b"noinline " + name + b", typed argument frame ABI, packed list arguments", report)
+        self.assertEqual(self.command("run").stdout,
+                         b"[1, 2, 3, 4, 5] 5 1 15\n[2, 3, 4] 3 1 9\n[3] 1 1 3\n[] 0 0 0\n[2, 3, 4] 3 1 9\n")
+
+    def test_borrowed_span_runtime_stride_fallback(self):
+        self.source("""
+noinline scan(list(int) values) { return values.sum() }
+run(int n, int step) {
+    values = [i for i in 1..n]
+    print(scan(values[::step]))
+}
+run(5,2)
+run(5,1)
+""")
+        self.assertNotIn(b"noinline scan, typed argument frame ABI", self.command("lower").stdout)
+        self.assertEqual(self.command("run").stdout, b"9\n15\n")
 
     def test_borrowed_packed_list_forwarding_branch_aliases(self):
         self.source("""

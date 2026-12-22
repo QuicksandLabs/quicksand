@@ -689,8 +689,43 @@ static bool read_packed_results(Instance *i, ArgumentGraph *graph, bool incoming
     return true;
 }
 
+static bool contiguous_view(Instance *i, Instruction *op, Instruction **definitions) {
+    if (op->op != VIEW || !scalar_list_type(instruction_type(op->imm))) return false;
+    int slot = op->b + 2;
+    for (unsigned depth = 0; depth < 8 && slot > i->arguments && slot < i->slots; ++depth) {
+        Instruction *definition = definitions[slot];
+        if (!definition) return false;
+        if (definition->op == CONSTANT) return definition->imm == 1;
+        if (definition->op != COPY || definition->target || definition->reasons ||
+            value_slots(definition->imm) != 1) return false;
+        slot = definition->a;
+    }
+    return false;
+}
+
+static Instruction **list_view_definitions(Instance *i) {
+    bool views = false;
+    for (Instruction *op = i->first; op; op = op->next)
+        if (op->op == VIEW && scalar_list_type(instruction_type(op->imm))) views = true;
+    if (!views) return NULL;
+    Instruction **definitions = allocate((size_t)i->slots * sizeof(*definitions));
+    bool *written = allocate((size_t)i->slots * sizeof(*written));
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (!op->dst || op->op >= KEEP_ALIVE || op->op == DROP) continue;
+        int count = argument_outputs(op);
+        if (op->dst < 0 || op->dst >= i->slots || count < 0 || count > i->slots - op->dst)
+            return NULL;
+        for (int j = op->dst; j < op->dst + count; ++j) {
+            definitions[j] = written[j] || count != 1 ? NULL : op;
+            written[j] = true;
+        }
+    }
+    return definitions;
+}
+
 static TextOrigin *packed_argument_origins(Instance *i) {
     if (i->pointers || i->resources) return NULL;
+    Instruction **definitions = list_view_definitions(i);
     TextOrigin *origins = allocate((size_t)i->slots * sizeof(*origins));
     for (int j = 0; j < i->slots; ++j) origins[j].parent = j;
     for (int j = 1; j <= i->arguments; ++j) {
@@ -703,6 +738,9 @@ static TextOrigin *packed_argument_origins(Instance *i) {
         Type type = instruction_type(op->imm);
         bool list = scalar_list_type(type);
         if (op->op == COPY && list && op->a && !op->b && !op->c && !op->target && !op->reasons) {
+            dst->defined = true;
+            text_origin_link(origins, op->a, op->dst);
+        } else if (definitions && contiguous_view(i, op, definitions)) {
             dst->defined = true;
             text_origin_link(origins, op->a, op->dst);
         } else if (list_result_call(op)) {
@@ -2551,7 +2589,7 @@ bool typed_argument_direct(Instance *i, Instruction *op) {
         Storage slot = first[j];
         if (!word_packet_slot(slot, first->offset + typed_argument_packet_offset(op->callee->typed_list_arguments, (size_t)j)) ||
             (typed_text_argument(op->callee, j) && !slot.text_home) ||
-            (typed_list_argument(op->callee, j) && (!slot.list_home || slot.slice_home))) return false;
+            (typed_list_argument(op->callee, j) && (!slot.list_home || !slot.borrowed_list || slot.slice_home))) return false;
     }
     return true;
 }

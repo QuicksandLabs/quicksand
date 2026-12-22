@@ -64,9 +64,6 @@ int main(void) {
     unsigned lines[] = {1, 5, 9};
     bool packed[] = {""" + layouts + """};
     int32_t data[] = {37};
-    _Alignas(Allocation) unsigned char raw[sizeof(Allocation) + sizeof(data)] = {0};
-    Allocation *owner = (Allocation *)(void *)raw;
-    __builtin_memcpy(owner->data, data, sizeof(data));
     for (unsigned j = 0; j < 3; ++j) {
         size_t size = sizes[j];
         size_t bounds[] = {0, 1, size-1, size, size+1, MAX_STACK, UINT64_MAX};
@@ -84,7 +81,7 @@ int main(void) {
                 };
                 size_t total;
                 bool exhausted = __builtin_add_overflow(used[n], size, &total) || total > ceiling;
-                uint64_t packet[] = {(uintptr_t)owner, 1, index};
+                uint64_t packet[] = {(uintptr_t)data, 1, index};
                 int status = entries[j](&s, &out, packed[j] ? (Value *)(void *)packet : args);
                 if (exhausted) assert(status == PANIC && s.problem == P_STACK && !out.bits);
                 else if (index) assert(status == PANIC && s.problem == P_INDEX && s.line == lines[j] && !out.bits);

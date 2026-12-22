@@ -307,7 +307,7 @@ static void whole_text_pointer(Encoder *e, unsigned reg, int slot) {
 static void packed_span(Encoder *e, int slot) {
     unsigned base = displacement(e, slot);
     frame_access(e, 0x8b, SI, base);
-    encode(e, 0x48, 0x83, 0xc6, ALLOCATION_HEADER);
+    if (!e->function->storage[slot].borrowed_list) encode(e, 0x48, 0x83, 0xc6, ALLOCATION_HEADER);
     if (e->function->storage[slot].slice_home) {
         byte(e, 0x8b);
         frame_bytes(e, AX, base + 12);
@@ -1539,7 +1539,14 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                     if (typed_list_argument(op->callee, j)) {
                         Storage source = e->function->storage[slot];
                         unsigned base = displacement(e, slot);
-                        frame_access(e, 0x8b, AX, base + (source.list_home || source.slice_home ? 0 : 8));
+                        frame_access(e, 0x8b, AX, base);
+                        if ((source.list_home || source.slice_home) && !source.borrowed_list)
+                            encode(e, 0x48, 0x83, 0xc0, ALLOCATION_HEADER);
+                        if (source.slice_home) {
+                            byte(e, 0x8b);
+                            frame_bytes(e, DX, base + 12);
+                            encode(e, 0x48, 0x01, 0xd0);
+                        }
                         encode(e, 0x48, 0x89);
                         address_bytes(e, SP, AX, offset);
                         if (source.slice_home) {
