@@ -93,6 +93,23 @@ static void scalar_argument_layout(void) {
     }
 }
 
+static void scalar_argument_spans(void) {
+    size_t first = nondet_size_t(), second = nondet_size_t(), third = nondet_size_t();
+    size_t index = nondet_size_t();
+    if (!first || !second || !third || first > 64 || second > 64 - first ||
+        third > 64 - first - second || index >= first + second + third) return;
+    unsigned relative = (unsigned)index;
+    if (scalar_arg_span((unsigned)first, &relative)) {
+        assert(index < first && relative == index);
+    } else if (scalar_arg_span((unsigned)second, &relative)) {
+        assert(index >= first && index < first + second && first + relative == index);
+    } else {
+        assert(index >= first + second);
+        assert(scalar_arg_span((unsigned)third, &relative));
+        assert(relative < third && first + second + relative == index);
+    }
+}
+
 static void compact_call_bound(void) {
     size_t words = nondet_size_t(), index = nondet_size_t();
     if (words <= MAX_STACK / 8) {
@@ -153,6 +170,7 @@ int main(void) {
         if (!generic) assert(first_owner == 0);
     }
     scalar_argument_layout();
+    scalar_argument_spans();
     compact_call_bound();
     packed_bound();
     dynamic_slice_bound();

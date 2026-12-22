@@ -344,4 +344,17 @@ theorem scalarExtensionTailWithin (length added width index : Nat) (source : ind
   have product := Nat.mul_le_mul_right width h
   simpa [Nat.add_mul, Nat.add_assoc] using product
 
+
+theorem argumentSpanRelative (prior fields index : Nat)
+    (lower : prior ≤ index) (upper : index < prior + fields) :
+    index - prior < fields ∧ prior + (index - prior) = index := by
+  omega
+
+theorem argumentSpanSkip (prior fields remaining index : Nat)
+    (lower : prior + fields ≤ index)
+    (upper : index < prior + fields + remaining) :
+    (index - prior) - fields = index - (prior + fields) ∧
+      index - (prior + fields) < remaining := by
+  omega
+
 end Quicksand

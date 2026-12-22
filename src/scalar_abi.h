@@ -10,6 +10,12 @@ typedef struct {
     unsigned gp, fp, stack;
 } ScalarCallLayout;
 
+static inline bool scalar_arg_span(unsigned fields, unsigned *index) {
+    if (*index < fields) return true;
+    *index -= fields;
+    return false;
+}
+
 static inline unsigned scalar_arg_place(ScalarCallLayout *layout, bool real) {
     static const uint8_t gpr[] = {7, 6, 2, 1, 8, 9};
     if (real && layout->fp < SYSV_SSE) return ARG_SSE + layout->fp++;

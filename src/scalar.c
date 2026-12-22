@@ -12,6 +12,19 @@ static bool scalar_type(Type type) {
     return type == ATOMIC_REF || integer(type) || floating(type) || unqualified(type) == BOOL;
 }
 
+static Type argument_type(Instance *i, int slot) {
+    if (!i->compact_call) return i->args[slot];
+    if (i->arguments == i->function->count && scalar_type(i->args[slot])) return i->args[slot];
+    unsigned index = (unsigned)slot;
+    for (int j = 0; j < i->function->count; ++j) {
+        Type type = i->args[j];
+        Record *r = record(type);
+        unsigned count = r ? (unsigned)r->slots : 1;
+        if (scalar_arg_span(count, &index)) return r ? r->flat[index] : type;
+    }
+    fatal("invalid compact argument");
+}
+
 static unsigned convention(Instance *i, uint8_t *places);
 
 static bool compact_input(Instruction *op) {
@@ -158,9 +171,9 @@ static void real_registers(Instance *i, ScalarSlot *slots) {
     unsigned incoming = 0, available = 0xff00;
     for (int j = 1; j < i->slots; ++j) {
         bool arg = j <= i->arguments;
-        unsigned src = arg && floating(unit_storage(i->args[j - 1])) ? incoming++ : SYSV_SSE;
+        unsigned src = arg && floating(unit_storage(argument_type(i, j - 1))) ? incoming++ : SYSV_SSE;
         if (!slots[j].precision || slots[j].precision == UINT8_MAX) continue;
-        if (arg && slots[j].precision != unqualified(unit_storage(i->args[j - 1]))) {
+        if (arg && slots[j].precision != unqualified(unit_storage(argument_type(i, j - 1)))) {
             slots[j].precision = UINT8_MAX;
             continue;
         }
@@ -178,7 +191,7 @@ static unsigned convention(Instance *i, uint8_t *places) {
     _Static_assert(ARG_STACK + MAX_ARGS <= UINT8_MAX, "System V arguments");
     ScalarCallLayout layout = {0};
     for (int j = 0; j < i->arguments; ++j) {
-        unsigned reg = scalar_arg_place(&layout, floating(unit_storage(i->args[j])));
+        unsigned reg = scalar_arg_place(&layout, floating(unit_storage(argument_type(i, j))));
         if (places) places[j] = (uint8_t)reg;
     }
     return layout.stack * 8;
@@ -276,7 +289,7 @@ void scalar_direct_invoke(Encoder *e, Instruction *op) {
     for (int j = 0; j < callee->arguments; ++j) {
         int slot = op->a + j;
         unsigned reg = places[j];
-        bool single = unqualified(unit_storage(callee->args[j])) == F32;
+        bool single = unqualified(unit_storage(argument_type(callee, j))) == F32;
         if (reg < ARG_SSE) {
             Storage src = e->function->storage[slot];
             if (reg != src.reg || src.narrow)
@@ -331,7 +344,7 @@ static void arguments(Encoder *e, Instance *i, unsigned stack) {
     for (int j = 0; j < i->arguments; ++j) {
         unsigned src = places[j];
         if (src < ARG_SSE) continue;
-        bool single = unqualified(unit_storage(i->args[j])) == F32;
+        bool single = unqualified(unit_storage(argument_type(i, j))) == F32;
         if (src < ARG_STACK) {
             unsigned reg = src - ARG_SSE;
             if (single && !scalar_real(e, j + 1, true)) {
@@ -381,7 +394,7 @@ static void invoke(Encoder *e, Instruction *op, ScalarSlot *slots, ScalarFrame l
         int id = op->a + j;
         int slot = slots[id].staged ? slots[id].source : id;
         unsigned reg = places[j];
-        bool single = unqualified(unit_storage(callee->args[j])) == F32;
+        bool single = unqualified(unit_storage(argument_type(callee, j))) == F32;
         if (reg < ARG_SSE) {
             Storage src = e->function->storage[slot];
             if (reg != src.reg || src.narrow)

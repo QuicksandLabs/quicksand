@@ -415,6 +415,17 @@ scan() heap(0, static) {{
 }}
 scan()
 """, f"{collection} -1\n".encode()),
+        "aggregate-register-calls": Case(f"""
+struct Pair {{ wrap int a; wrap int b }}
+noinline combine(Pair item) {{ return item.a * 31 + item.b }}
+consume() {{
+    marker = read_line(stdin)
+    wrap int total = 0
+    for i in 1..{size} {{ total += combine(Pair((wrap int)i, (wrap int)i)) }}
+    print(total & 2147483647, marker)
+}}
+consume()
+""", f"{(16 * size * (size + 1)) & 0x7fffffff} ok\n".encode(), b"ok\n"),
         "mixed-scalar-calls": Case(f"""
 noinline combine(wrap int a, wrap int b) {{ return a * 31 + b }}
 consume() {{

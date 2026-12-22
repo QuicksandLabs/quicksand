@@ -73,17 +73,31 @@ static bool abi_scalar(Type type) {
     return integer(type) || floating(type) || unqualified(type) == BOOL;
 }
 
+static bool compact_arguments(Instance *i) {
+    if (i->arguments > MAX_ARGS) return false;
+    int slots = 0;
+    for (int j = 0; j < i->function->count; ++j) {
+        Type type = i->args[j];
+        if (abi_scalar(type)) {
+            ++slots;
+            continue;
+        }
+        Record *r = record(type);
+        if (!r || !plain_result(type) || r->has_subclass || r->bytes > 16) return false;
+        slots += r->slots;
+    }
+    return slots == i->arguments;
+}
+
 static bool compact_signature(Instance *i) {
     Function *f = i->function;
     if (i->exported || i->external_variant || i->entry_dispatch || i->thread_entry || i->profile ||
         i->resources || i->pointers || i->recursive || i->tail_loop || i->tail_slots ||
         i->needs_cleanup || i->arrays || i->receiver_result || f->receiver || f->stack || f->heap || f->recursion ||
-        f->inlining == INLINE_CALL || f->test || i->arguments != f->count || i->results != 1)
+        f->inlining == INLINE_CALL || f->test || i->results != 1)
         return false;
     if (i->result != VOID && i->result != NEVER && !abi_scalar(i->result)) return false;
-    for (int j = 0; j < i->arguments; ++j)
-        if (!abi_scalar(i->args[j])) return false;
-    return true;
+    return compact_arguments(i);
 }
 
 static bool compact_body(Instance *i, bool before_flow) {
@@ -105,7 +119,11 @@ static bool compact_body(Instance *i, bool before_flow) {
         case FINISH:
             if (op->a && (!direct(op) || !abi_scalar(op->imm))) return false;
             break;
-        case CONSTANT: case COPY: case MATH: case COMPARE: case CONVERT: case INTRINSIC:
+        case COPY:
+            if (before_flow && op->a && plain_result(op->imm)) break;
+            if (!direct(op)) return false;
+            break;
+        case CONSTANT: case MATH: case COMPARE: case CONVERT: case INTRINSIC:
             if (!direct(op)) return false;
             break;
         default: return false;
@@ -117,9 +135,8 @@ static bool compact_body(Instance *i, bool before_flow) {
 void prepare_compact_body(Instance *i) {
     if (i->compact_raw_known) return;
     i->compact_raw_known = true;
-    if (i->arguments != i->function->count || i->results != 1 ||
+    if (i->results != 1 || !compact_arguments(i) ||
         (i->result != VOID && i->result != NEVER && !abi_scalar(i->result))) return;
-    for (int j = 0; j < i->arguments; ++j) if (!abi_scalar(i->args[j])) return;
     i->compact_raw_safe = compact_body(i, true);
 }
 

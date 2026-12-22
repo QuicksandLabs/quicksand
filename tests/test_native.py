@@ -354,10 +354,64 @@ leaf(wrap int n) { return n+1 }
         warm = (self.work / "main").read_bytes()
         report = self.command("lower").stdout
         self.assertIn(b"call leaf, scalar register ABI", report)
-        self.assertNotIn(b"call with_pair, scalar register ABI", report)
+        self.assertIn(b"call with_pair, scalar register ABI", report)
         self.command("build", "--no-cache", "-j1")
         self.assertEqual((self.work / "main").read_bytes(), warm)
         self.assertEqual(self.command("run").stdout, b"[1, 2] 6 42\n")
+
+    def test_aggregate_register_arguments_preserve_values_and_failures(self):
+        source = """
+struct Pair { int a; int b }
+struct Mixed { float x; int y; double z }
+struct Nested { Pair item; float extra }
+struct Large { int64 a; int64 b; int64 c }
+noinline sum(Pair p) { return p.a+p.b }
+noinline changed(Pair p) { p.a += 7; return p.a+p.b }
+noinline blend(Mixed p) { return (double)p.x + p.y + p.z }
+noinline nested(Nested p) { return (double)p.item.a + p.item.b + p.extra }
+noinline large(Large p) { return p.a+p.b+p.c }
+noinline relay(Pair p) { return sum(p) + changed(p) }
+show() {
+    n = read_int(stdin)
+    p = Pair(n, 3)
+    match relay(p) { ok(v) => print(v) panic(e) => print(e) }
+    print(p.a, blend(Mixed(1.25,4,2.5)), nested(Nested(Pair(3,6),0.5)), large(Large(1,2,3)))
+}
+show()
+"""
+        self.source(source)
+        for level in (1, 2, 3, 4):
+            with self.subTest(level=level):
+                target = f"--target=v{level}"
+                lowering = self.command("lower", target).stdout
+                for name in (b"sum", b"changed", b"blend", b"nested", b"relay"):
+                    self.assertIn(b"noinline " + name + b", aggregate register ABI", lowering)
+                self.assertNotIn(b"noinline large, aggregate register ABI", lowering)
+                self.command("build", "--no-cache", "-j1", target)
+                direct = (self.work / "main").read_bytes()
+                self.command("build", "-j4", target)
+                self.assertEqual((self.work / "main").read_bytes(), direct)
+                if level < 4:
+                    self.assertEqual(self.command("run", target, stdin=b"5\n").stdout, b"23\n5 7.75 9.5 6\n")
+                    self.assertEqual(self.command("run", target, stdin=b"2147483647\n").stdout,
+                                     b"IntegerOverflow\n2147483647 7.75 9.5 6\n")
+
+    def test_aggregate_register_arguments_mixed_overflow_and_slot_limit(self):
+        for count in (7, 16, 32, 33):
+            with self.subTest(count=count):
+                params = ", ".join(f"Pair p{i}" for i in range(count))
+                terms = "+".join(f"p{i}.x+p{i}.y" for i in range(count))
+                args = ", ".join(f"Pair({i}.5,{i})" for i in range(count))
+                self.source("""struct Pair { double x; int y }
+noinline collect(""" + params + ") { return " + terms + " }\n" +
+                            "print([1], collect(" + args + "))\n")
+                lowering = self.command("lower").stdout
+                if count <= 32:
+                    self.assertIn(b"noinline collect, aggregate register ABI", lowering)
+                else:
+                    self.assertNotIn(b"noinline collect, aggregate register ABI", lowering)
+                total = count * (count - 1) + count / 2
+                self.assertEqual(self.command("run").stdout, f"[1] {total}\n".encode())
 
     def test_owned_scalar_list_layout_and_copy_on_write(self):
         self.source("""
