@@ -944,6 +944,46 @@ static void native_transcoding(State *s) {
     assert(!s->heap);
 }
 
+static void native_wide_joins(State *s) {
+    unsigned char *a = NULL, *b = NULL, *out = NULL, *alias = NULL;
+    static const unsigned char first[] = {0xc3, 0xa9, 0};
+    static const unsigned char second[] = {0xf0, 0x90, 0x90, 0xa8};
+    assert(rt_transcode_native(s, &a, first, sizeof(first), UTF16) == OK);
+    assert(rt_transcode_native(s, &b, second, sizeof(second), UTF16) == OK);
+    assert(rt_concat_whole16(s, &out, a, b) == OK);
+    size_t units = whole_text_length(a) + whole_text_length(b);
+    assert(whole_text_length(out) == units && units == 4);
+    unsigned char expected[16];
+    memcpy(expected, whole_text_chars(out), units * 2 + 2);
+    assert(!memcmp(expected, whole_text_chars(a), whole_text_length(a) * 2));
+    assert(!memcmp(expected + whole_text_length(a) * 2, whole_text_chars(b), whole_text_length(b) * 2));
+    rt_copy_whole_text(&alias, &out);
+    assert(rt_extend_whole16(s, &out, out) == OK);
+    assert(whole_text_length(alias) == units && whole_text_length(out) == 2 * units);
+    assert(!memcmp(whole_text_chars(out), expected, units * 2));
+    assert(!memcmp(whole_text_chars(out) + units * 2, expected, units * 2 + 2));
+    unsigned char *parts[] = {a, b, alias};
+    assert(rt_join_whole16(s, &out, parts, 3 | WIDE_TEXT) == OK && whole_text_length(out) == 2 * units);
+    assert(!memcmp(whole_text_chars(out), expected, units * 2));
+    assert(!memcmp(whole_text_chars(out) + units * 2, expected, units * 2 + 2));
+    assert(rt_join_whole16(s, &out, parts, 3 | WIDE_TEXT | GROW_TEXT) == OK && whole_text_length(out) == 4 * units);
+    for (size_t j = 0; j < 4; ++j)
+        assert(!memcmp(whole_text_chars(out) + j * units * 2, expected, units * 2));
+    assert(!whole_text_chars(out)[8 * units] && !whole_text_chars(out)[8 * units + 1]);
+    unsigned char *saved = out;
+    size_t limit = *heap_limit(s), used = s->heap;
+    *heap_limit(s) = used;
+    assert(rt_concat_whole16(s, &out, a, b) == ERROR && s->problem == E_MEMORY);
+    assert(out == saved && s->heap == used && whole_text_length(out) == 4 * units);
+    rt_catch(s, NULL);
+    *heap_limit(s) = limit;
+    rt_drop_whole_text(&out);
+    rt_drop_whole_text(&alias);
+    rt_drop_whole_text(&a);
+    rt_drop_whole_text(&b);
+    assert(!s->heap);
+}
+
 static void native_interpolation_parts(State *s) {
     static const unsigned char text[] = {'a', 0, 'b'};
     unsigned char types[] = {STR, I64, BOOL, F64};
@@ -3204,6 +3244,7 @@ int main(void) {
     scalar_whole_formats(&s);
     native_interpolation_parts(&s);
     native_transcoding(&s);
+    native_wide_joins(&s);
     whole_text_comparisons(&s);
     borrowed_text_spans(&s);
     owned_text_slices(&s);

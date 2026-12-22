@@ -456,6 +456,19 @@ consume() {{
 }}
 consume()
 """, f"{(11 * loops) & 0x7fffffff} hé𐐨\n".encode(), "hé𐐨\n".encode()),
+        "native-wide-join-frames": Case(f"""
+consume() {{
+    text = read_line(stdin)
+    wide = utf16(text)
+    tainted wrap int total = 0
+    for i in 1..{loops} {{
+        joined = wide + utf16("x") + wide
+        total += (tainted wrap int)joined.len()
+    }}
+    print(total & 2147483647, text)
+}}
+consume()
+""", f"{(9 * loops) & 0x7fffffff} hé𐐨\n".encode(), "hé𐐨\n".encode()),
         "native-fixed-interpolation-frames": Case(f"""
 run(int n) heap(0) {{
     wrap int total = 0

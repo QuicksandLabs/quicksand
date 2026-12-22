@@ -419,13 +419,13 @@ static bool text_predicate_shape(Instance *i, Instruction *op) {
 
 static bool whole_binary_text(Instance *i, Instruction *op) {
     return (op->op == CONCAT || (op->op == TEXT_EXTEND && op->dst == op->a)) &&
-           !op->imm && !op->c && op->dst > i->arguments && op->dst < i->slots &&
+           !(op->imm & ~(uint64_t)WIDE_TEXT) && !op->c && op->dst > i->arguments && op->dst < i->slots &&
            (op->a > i->arguments || candidate_text_slot(i, op->a)) && op->a < i->slots &&
            (op->b > i->arguments || candidate_text_slot(i, op->b)) && op->b < i->slots;
 }
 
 static unsigned whole_join_parts(Instance *i, Instruction *op) {
-    if (op->op != TEXT_JOIN || (op->imm & ~(uint64_t)(TEXT_PARTS | GROW_TEXT)) || op->c ||
+    if (op->op != TEXT_JOIN || (op->imm & ~(uint64_t)(TEXT_PARTS | GROW_TEXT | WIDE_TEXT)) || op->c ||
         op->dst <= i->arguments || op->dst >= i->slots || op->a <= i->arguments || op->a >= i->slots ||
         ((op->imm & GROW_TEXT) ? op->b != op->dst : op->b != 0)) return 0;
     unsigned count = (unsigned)(op->imm & TEXT_PARTS);
@@ -2183,6 +2183,7 @@ static bool text_range_home(Storage slot) {
 }
 
 unsigned text_span_parts(Instance *fn, Instruction *op) {
+    if ((op->op == TEXT_JOIN || op->op == CONCAT || op->op == TEXT_EXTEND) && (op->imm & WIDE_TEXT)) return 0;
     if (op->op == TEXT_JOIN && fn->storage[op->dst].text_home == TEXT_HOME_OWNED) {
         unsigned count = whole_join_parts(fn, op);
         for (unsigned j = 0; j < count; ++j)
@@ -2404,6 +2405,16 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 unsigned width = (unsigned)text_width((Type)op->imm);
                 text_slot_width(fn, ranges, op->dst, width);
                 text_slot_width(fn, ranges, op->a, 3 - width);
+            } else if (whole_join_parts(fn, op)) {
+                unsigned width = op->imm & WIDE_TEXT ? 2 : 1;
+                text_slot_width(fn, ranges, op->dst, width);
+                for (unsigned j = 0; j < whole_join_parts(fn, op); ++j)
+                    text_slot_width(fn, ranges, op->a + (int)j, width);
+            } else if (whole_text_operation(fn, op)) {
+                unsigned width = op->imm & WIDE_TEXT ? 2 : 1;
+                text_slot_width(fn, ranges, op->dst, width);
+                text_slot_width(fn, ranges, op->a, width);
+                text_slot_width(fn, ranges, op->b, width);
             } else if (op->op == PRINT && string((Type)op->imm))
                 text_slot_width(fn, ranges, op->a, (unsigned)text_width((Type)op->imm));
         }

@@ -63,6 +63,24 @@ bool reserve_whole_text(State *s, unsigned char **header, size_t needed, size_t 
     return true;
 }
 
+bool reserve_whole_text16(State *s, unsigned char **header, size_t needed, size_t max) {
+    Allocation *old = whole_text_owner(*header);
+    size_t length = whole_text_length(*header);
+    bool exclusive = old && exclusive_owner(old) &&
+                     ((old->extent & STACK_ALLOCATION) || allocation_region(old) == s->region);
+    bool reused;
+    Allocation *fresh = reserve_text_storage(s, old, length, needed, max, 2, exclusive, &reused);
+    if (!fresh) return false;
+    if (!reused) {
+        move_bytes(fresh->data + TEXT_PREFIX, whole_text_chars(*header), length * 2);
+        release_whole_text(*header);
+    }
+    __builtin_memcpy(fresh->data, &length, TEXT_PREFIX);
+    store_unit16(fresh->data + TEXT_PREFIX + length * 2, 0);
+    *header = fresh->data;
+    return true;
+}
+
 bool reserve_text(State *s, Value *text, size_t needed, size_t max) {
     return reserve_units(s, text, needed, max, 1);
 }

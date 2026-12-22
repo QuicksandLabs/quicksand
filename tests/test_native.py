@@ -918,6 +918,40 @@ consume()
         self.assertIn(b"<rt_extend_text_spans>", listing)
         self.assertEqual(self.command("run", stdin=b"abcabc\n").stdout, b"[bca]bca [abcabc]abcabc\n")
 
+    def test_native_wide_join_and_growth(self):
+        self.source("""
+consume() {
+    text = read_line(stdin)
+    wide = utf16(text)
+    suffix = utf16("𐐨")
+    joined = wide + suffix + wide
+    print(joined, joined.len(), sep="|")
+}
+consume()
+""")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_join_whole16>", listing)
+        self.assertNotIn(b"<rt_text_join>", listing)
+        self.assertEqual(self.command("run", stdin="hé\n".encode()).stdout,
+                         "hé𐐨hé|6\n".encode())
+        self.source("""
+noinline grow(bool choose) {
+    mut str base = "é"
+    if choose { base = "東京" }
+    let initial = utf16(base)
+    mut growable(utf16) text = initial
+    let saved = text
+    text += initial
+    print(saved, text, text.len(), sep="|")
+}
+grow(false)
+grow(true)
+""")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_extend_whole16>", listing)
+        self.assertNotIn(b"<rt_extend16>", listing)
+        self.assertEqual(self.command("run").stdout, "é|éé|2\n東京|東京東京|4\n".encode())
+
     def test_native_wide_transcoding_and_whole_header_copies(self):
         self.source("""
 noinline display() {

@@ -1049,7 +1049,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (op->op == TEXT_JOIN && text_home == TEXT_HOME_OWNED) {
         unsigned count = (unsigned)(op->imm & TEXT_PARTS);
         bool grow = op->imm & GROW_TEXT;
-        if (!count || (op->imm & WIDE_TEXT)) fatal("invalid whole text join");
+        bool wide = op->imm & WIDE_TEXT;
+        if (!count) fatal("invalid whole text join");
         for (unsigned j = 0; j < count; ++j)
             if (!e->function->storage[op->a + (int)j].text_home) fatal("invalid whole text join source");
         location(e, op->token);
@@ -1058,7 +1059,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             address(e, SI, op->dst);
             whole_text_pointer(e, DX, op->a);
             if (!grow) whole_text_pointer(e, CX, op->a + 1);
-            invoke_helper(e, op, grow ? rt_extend_whole : rt_concat_whole);
+            invoke_helper(e, op, grow ? (wide ? rt_extend_whole16 : rt_extend_whole) :
+                                      (wide ? rt_concat_whole16 : rt_concat_whole));
         } else {
             bool direct = whole_join_direct(e->function, op);
             unsigned reserve = direct ? 0 : (unsigned)typed_argument_bytes(count);
@@ -1077,7 +1079,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             if (direct) address(e, DX, op->a);
             else encode(e, 0x48, 0x89, 0xe2);
             load_constant(e, CX, (unsigned)op->imm);
-            invoke_helper(e, op, rt_join_whole);
+            invoke_helper(e, op, wide ? rt_join_whole16 : rt_join_whole);
             adjust_frame(e, reserve, false);
             e->temporary_stack = 0;
         }
@@ -1093,10 +1095,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (op->op == CONCAT) {
             whole_text_pointer(e, DX, op->a);
             whole_text_pointer(e, CX, op->b);
-            invoke_helper(e, op, rt_concat_whole);
+            invoke_helper(e, op, op->imm & WIDE_TEXT ? rt_concat_whole16 : rt_concat_whole);
         } else {
             whole_text_pointer(e, DX, op->b);
-            invoke_helper(e, op, rt_extend_whole);
+            invoke_helper(e, op, op->imm & WIDE_TEXT ? rt_extend_whole16 : rt_extend_whole);
         }
         check(e, op->target);
         return;

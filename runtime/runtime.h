@@ -619,6 +619,7 @@ int rt_set_packed(State *s, PackedList *list, uint64_t bits, uint64_t index, uns
 bool reserve_units(State *s, Value *text, size_t needed, size_t max, size_t width);
 bool reserve_text(State *s, Value *text, size_t needed, size_t max);
 bool reserve_whole_text(State *s, unsigned char **header, size_t needed, size_t max);
+bool reserve_whole_text16(State *s, unsigned char **header, size_t needed, size_t max);
 void release_whole_text(unsigned char *header);
 void rt_drop_whole_text(unsigned char **header);
 void rt_copy_whole_text(unsigned char **dst, unsigned char **src);
@@ -704,6 +705,9 @@ int rt_output_zf(int fd, const unsigned char *data, size_t length);
 int rt_print_whole(State *s, const unsigned char *header);
 int rt_print_native16(State *s, const unsigned char *text, size_t length);
 int rt_transcode_native(State *s, unsigned char **dst, const unsigned char *src, size_t n, Type type);
+int rt_extend_whole16(State *s, unsigned char **dst, unsigned char *suffix);
+int rt_concat_whole16(State *s, unsigned char **dst, unsigned char *a, unsigned char *b);
+int rt_join_whole16(State *s, unsigned char **dst, unsigned char *const *parts, unsigned info);
 int rt_print_text_span(State *s, const unsigned char *text, size_t length);
 #ifdef QS_THREADS
 int rt_thread_print_whole_end(State *s, const unsigned char *header);
