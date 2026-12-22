@@ -560,6 +560,33 @@ static Unit *target_unit(Program *p, Module *module, Node *target, int depth) {
     error(site, "expected a unit name or product");
 }
 
+bool unit_target_candidate(Module *module, Node *target, unsigned depth) {
+    if (depth > MAX_DEPTH) return false;
+    if (target->kind == IDENT) {
+        Token *name = target->token;
+        if (declared(module, name)) return true;
+        for (unsigned j = 0; j < sizeof(standard) / sizeof(*standard); ++j)
+            if (is(name, standard[j].name)) return true;
+        for (Import *i = module->imports; i; i = i->next) {
+            if (!i->module || i->qualified || !is(name, i->alias->text)) continue;
+            UnitDeclaration *d = declared(i->module, name);
+            if (d && !private_name(d->name)) return true;
+        }
+        return false;
+    }
+    if (target->kind == FIELD && target->a->kind == IDENT) {
+        for (Import *i = module->imports; i; i = i->next) {
+            if (!i->qualified || !i->module || !is(i->alias, target->a->token->text)) continue;
+            UnitDeclaration *d = declared(i->module, target->name);
+            return d && !private_name(d->name);
+        }
+        return false;
+    }
+    return target->kind == BINARY && (target->mode == MUL || target->mode == DIV) &&
+           unit_target_candidate(module, target->a, depth + 1) &&
+           unit_target_candidate(module, target->b, depth + 1);
+}
+
 Unit *unit_target(Program *p, Module *module, Node *target) {
     return target_unit(p, module, target, 0);
 }

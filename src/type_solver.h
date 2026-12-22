@@ -61,10 +61,11 @@ typedef struct TypeOperation {
     EffectRowId evaluation;
     bool has_evaluation;
     Token *method;
-    const Function *requirement;
+    union { const Function *requirement; struct Unit *quantity_unit; };
     const TypeTermId *arguments;
     unsigned count;
-    bool binary, formatting, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved;
+    bool binary, formatting, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved, quantity_conversion;
+    uint8_t unit_mode;
     struct TypeOperation *next;
 } TypeOperation;
 
@@ -183,6 +184,7 @@ TypeTermId type_cast_operation(TypeSolver *s, TypeTermId value, Type target, Mod
 TypeTermId type_format_operation(TypeSolver *s, TypeTermId value, Module *module, Token *site);
 TypeTermId type_address_operation(TypeSolver *s, TypeTermId value, bool read_only, Module *module, Token *site);
 const TypeOperation *type_operations(const TypeSolver *s);
+TypeTermId type_quantity_to(TypeSolver *s, TypeTermId receiver, struct Unit *unit, unsigned mode, Module *module, Token *site);
 void type_operator_effect_row(TypeSolver *s, EffectRowId row);
 void type_method_read_only(TypeSolver *s, bool read_only);
 void type_infer_overloads(TypeSolver *s, TypeOverloadInference inference, void *context);

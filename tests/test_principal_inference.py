@@ -2721,6 +2721,55 @@ print(relay(3),relay(true),twice(4),unpack(5,true),unpack(6,false))
         self.assertIn(b"overlapping tuple assignment",self.report(
             "bad() { a,a=1,2; return a }","bad",1).stderr)
 
+    def test_principal_quantity_arithmetic_and_parsing(self):
+        self.source("""
+unit ticks
+unit group=4 ticks
+combine(x,y) { return x+y,x-y,x*y,floordiv(x,y),x>y }
+add_zero(x) { return 0+x,x+0,x>0 }
+round_it(int64(ms) value) { return (int64)value.to(s,round) }
+deferred_scale(value) { return value.to(s,round) }
+computed_scale(value) { return (value+500ms).to(s,floor) }
+parse(tainted str value) { return int(ms).parse(value) }
+widths() { return sizeof 1ms, int(min).parse("4min") }
+print(combine(9ticks,2group),add_zero(3ticks),round_it(2500ms),parse("42ms"),widths(),
+      deferred_scale(2500ms),computed_scale(1750ms))
+""")
+        expected=self.command("run").stdout
+        for name in ("combine","add_zero","round_it","parse","widths","deferred_scale","computed_scale"):
+            with self.subTest(name=name):
+                self.assertEqual(self.command("run","--check-principal",name).stdout,expected)
+        self.assertIn(b"reasons err(InvalidInteger)",self.command("lower","--principal","parse").stdout)
+        self.assertIn(b"unit conversion s",self.command("lower","--principal","deferred_scale").stdout)
+        source="unit ticks\nunit bins\nbad(int(ticks) a,int(bins) b) { return a+b }"
+        self.assertIn(b"incompatible units",self.report(source,"bad",1).stderr)
+        bad=self.report("bad(int(ms) v) { return v.to(s) }","bad",1)
+        self.assertIn(b"lossy unit conversion",bad.stderr)
+
+    def test_principal_quantity_conversion_rules_and_unit_method_shadowing(self):
+        self.source("""
+unit road = km/h
+int(ms) panic seconds_to_ms(int(s) t) { return t }
+generic_scale(x) { return x.to(m/s) }
+struct Widget { int v; int panic to(int s) { return v+s } }
+call_method(w, int s) { return w.to(s) }
+message(int(ms) t) { return f"value={t}" }
+print(seconds_to_ms(2s),generic_scale(3.6road),call_method(Widget(4),2),message(3ms))
+""")
+        actual=self.command("run").stdout
+        for name in ("seconds_to_ms","generic_scale","call_method","message"):
+            self.assertEqual(self.command("run","--check-principal",name).stdout,actual)
+        self.assertIn(b"unit conversion",self.command("lower","--principal","generic_scale").stdout)
+        self.assertIn(b"effects ...",self.command("lower","--principal","seconds_to_ms").stdout)
+        for code,diagnostic in (
+            ("bad(int(ms) t) { return t+3kg }",b"incompatible units"),
+            ("bad(Instant a,Instant b) { return a+b }",b"cannot add two points"),
+            ("bad(Instant a) { return -a }",b"a point cannot be negated"),
+            ("bad(int(ms) x) { return x+1 }",b"quantity requires a unit"),
+        ):
+            with self.subTest(code=code):
+                self.assertIn(diagnostic,self.report(code,"bad",1).stderr)
+
     def test_principal_task_results_and_worker_outcomes(self):
         self.source("""
 identity(x) { return x }

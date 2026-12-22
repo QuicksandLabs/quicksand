@@ -1,5 +1,6 @@
 #include "quantity.h"
 #include "unit_scale.h"
+#include "unit_point_rules.h"
 #include <string.h>
 
 Ref quantity_scalar(Ref value) {
@@ -87,17 +88,25 @@ static Type common_scale(Token *site, Ref left, Ref right, Unit *unit) {
     return literal_width(site, right, scalar, unit, UNIT_EXACT);
 }
 
-static Ref product(Check *s, Token *site, Operator op, Ref left, Ref right, Unit *a, Unit *b) {
+static Unit *product_units(Token *site, Operator op, Unit *a, Unit *b, Unit **common) {
     if ((a && unit_point(a)) || (b && unit_point(b))) error(site, "cannot multiply or divide a point");
-    Unit *result = NULL;
-    Ref x, y;
+    *common = NULL;
     if (op != MUL && a && b && unit_compatible(a, b)) {
-        Unit *u = unit_finer(site, a, b);
-        Type scalar = common_scale(site, left, right, u);
-        x = rescale(s, site, left, scalar, u, UNIT_EXACT, false);
-        y = rescale(s, site, right, scalar, u, UNIT_EXACT, false);
+        *common = unit_finer(site, a, b);
+        return NULL;
+    }
+    return unit_product(site, a, b, op != MUL);
+}
+
+static Ref product(Check *s, Token *site, Operator op, Ref left, Ref right, Unit *a, Unit *b) {
+    Unit *common;
+    Unit *result = product_units(site, op, a, b, &common);
+    Ref x, y;
+    if (common) {
+        Type scalar = common_scale(site, left, right, common);
+        x = rescale(s, site, left, scalar, common, UNIT_EXACT, false);
+        y = rescale(s, site, right, scalar, common, UNIT_EXACT, false);
     } else {
-        result = unit_product(site, a, b, op != MUL);
         x = quantity_scalar(left);
         y = quantity_scalar(right);
     }
@@ -114,6 +123,36 @@ static Unit *operand_unit(Type type) {
     return q ? q->unit : NULL;
 }
 
+static Unit *additive_units(Token *site, Operator op, Ref *left, Ref *right, Unit **units, Type *scalar) {
+    Unit *a = operand_unit(left->type), *b = operand_unit(right->type);
+    bool comparison = op >= EQ && op <= GE;
+    if (!comparison && op != ADD && op != SUB && op != MOD)
+        error(site, "operator '%s' is undefined for quantities", site->text);
+    if (!a && left->zero_literal) {
+        a = comparison ? b : unit_displacement(b);
+        left->type = unit_type(site, a, quantity(right->type)->scalar);
+    }
+    if (!b && right->zero_literal) {
+        b = comparison ? a : unit_displacement(a);
+        right->type = unit_type(site, b, quantity(left->type)->scalar);
+    }
+    if (!a || !b)
+        error(site, "cannot combine %s and %s, a quantity requires a unit", type_string(left->type), type_string(right->type));
+    bool x = unit_point(a), y = unit_point(b);
+    switch (unit_additive_point_rule(op, x, y, a == b)) {
+    case POINT_INCOMPATIBLE: error(site, "incompatible point types %s and %s", unit_name(a), unit_name(b));
+    case POINT_ADD_BOTH: error(site, "cannot add two points");
+    case POINT_SUBTRACT_RIGHT: error(site, "cannot subtract a point from a displacement");
+    case POINT_REMAINDER: error(site, "a point has no remainder");
+    case POINT_ALLOWED: break;
+    }
+    Unit *point = x ? a : y ? b : NULL;
+    Unit *result = point && !(x && y) ? point : unit_finer(site, unit_displacement(a), unit_displacement(b));
+    *units = comparison ? unit_finer(site, a, b) : result;
+    *scalar = common_scale(site, *left, *right, *units);
+    return result;
+}
+
 Ref quantity_operation(Check *s, Token *site, Operator op, Ref left, Ref right) {
     Unit *a = operand_unit(left.type), *b = operand_unit(right.type);
     if (op == NEG || op == POS) {
@@ -121,34 +160,66 @@ Ref quantity_operation(Check *s, Token *site, Operator op, Ref left, Ref right) 
         return tagged(site, math_op(s, site, op, quantity_scalar(left), (Ref){0}), a);
     }
     if (op == MUL || op == DIV || op == FLOOR_DIV) return product(s, site, op, left, right, a, b);
-    bool comparison = op >= EQ && op <= GE;
-    if (!comparison && op != ADD && op != SUB && op != MOD)
-        error(site, "operator '%s' is undefined for quantities", site->text);
-    if (!a && left.zero_literal) {
-        a = comparison ? b : unit_displacement(b);
-        left.type = unit_type(site, a, quantity(right.type)->scalar);
-    }
-    if (!b && right.zero_literal) {
-        b = comparison ? a : unit_displacement(a);
-        right.type = unit_type(site, b, quantity(left.type)->scalar);
-    }
-    if (!a || !b)
-        error(site, "cannot combine %s and %s, a quantity requires a unit", type_string(left.type), type_string(right.type));
-    bool x = unit_point(a), y = unit_point(b);
-    if (x && y && a != b) error(site, "incompatible point types %s and %s", unit_name(a), unit_name(b));
-    if (op == ADD && x && y) error(site, "cannot add two points");
-    if (op == SUB && !x && y) error(site, "cannot subtract a point from a displacement");
-    if (op == MOD && (x || y)) error(site, "a point has no remainder");
-    Unit *point = x ? a : y ? b : NULL;
-    Unit *result = point && !(x && y) ? point : unit_finer(site, unit_displacement(a), unit_displacement(b));
-    Unit *units = comparison ? unit_finer(site, a, b) : result;
-    Type scalar = common_scale(site, left, right, units);
+    Unit *units;
+    Type scalar;
+    Unit *result = additive_units(site, op, &left, &right, &units, &scalar);
     Ref lhs = rescale(s, site, left, scalar, units, UNIT_EXACT, false);
     Ref rhs = rescale(s, site, right, scalar, units, UNIT_EXACT, false);
-    if (comparison) return compare(s, site, op, lhs, rhs);
+    if (op >= EQ && op <= GE) return compare(s, site, op, lhs, rhs);
     Ref combined = tagged(site, math_op(s, site, op, lhs, rhs), result);
     combined.unit_literal = left.unit_literal && right.unit_literal && combined.known;
     return combined;
+}
+
+Type quantity_principal_operation(Token *site, Operator op, Ref left, Ref right) {
+    Unit *a = operand_unit(left.type), *b = operand_unit(right.type);
+    if (op == NEG || op == POS) {
+        if (unit_point(a)) error(site, "a point cannot be negated");
+        return unit_type(site, a, unit_storage(left.type));
+    }
+    if (op == MUL || op == DIV || op == FLOOR_DIV) {
+        Unit *common;
+        Unit *result = product_units(site, op, a, b, &common);
+        Type scalar = common ? common_scale(site, left, right, common) :
+                              type_concrete_join(unit_storage(left.type), unit_storage(right.type), site);
+        Type output = type_scalar_result(op, scalar);
+        if (!output || (!integer(scalar) && !floating(scalar))) error(site, "a quantity requires a numeric factor");
+        UnitRatio scale;
+        if (unit_dimensionless(result, &scale)) {
+            if (integer(output) && scale.denominator != 1)
+                error(site, "lossy unit conversion requires .to(unit, floor) or .to(unit, round)");
+            return output;
+        }
+        return unit_type(site, result, output);
+    }
+    Unit *units;
+    Type scalar;
+    Unit *result = additive_units(site, op, &left, &right, &units, &scalar);
+    if (integer(scalar) && (unit_ratio(site, operand_unit(left.type), units).denominator != 1 ||
+                            unit_ratio(site, operand_unit(right.type), units).denominator != 1))
+        error(site, "lossy unit conversion requires .to(unit, floor) or .to(unit, round)");
+    return op >= EQ && op <= GE ? BOOL | (scalar & TAINT) : unit_type(site, result, scalar);
+}
+
+bool quantity_principal_convertible(Token *site, Type from, Type to, bool cast) {
+    Quantity *a = quantity(from), *b = quantity(to);
+    if (!a || !b) return a && !b && cast && (integer(to) || floating(to));
+    if ((from & TAINT) && !(to & TAINT) && !cast) return false;
+    if ((unit_point(a->unit) || unit_point(b->unit)) && a->unit != b->unit) return false;
+    if (!unit_compatible(a->unit, b->unit)) return false;
+    if (!cast && !type_concrete_subtype(a->scalar, b->scalar)) return false;
+    return !integer(b->scalar) || unit_ratio(site, a->unit, b->unit).denominator == 1;
+}
+
+Type quantity_principal_to(Token *site, Ref value, Unit *target, unsigned mode) {
+    Quantity *q = quantity(value.type);
+    if (!q) error(site, "unit conversion requires a quantity");
+    if (unit_point(q->unit) || unit_point(target)) error(site, "convert a displacement instead of a point");
+    Type scalar = literal_width(site, value, unit_storage(value.type), target, mode);
+    UnitRatio ratio = unit_ratio(site, q->unit, target);
+    if (integer(scalar) && !mode && ratio.denominator != 1)
+        error(site, "lossy unit conversion requires .to(unit, floor) or .to(unit, round)");
+    return unit_type(site, target, scalar);
 }
 
 Ref quantity_method(Check *s, Node *n, Ref value) {

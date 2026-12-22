@@ -3,6 +3,7 @@
 #include "principal_effects.h"
 #include "check.h"
 #include "effects.h"
+#include "quantity.h"
 #include "links.h"
 #include "numeric.h"
 #include <string.h>
@@ -235,7 +236,9 @@ const TypeStore *type_stores(const TypeSolver *s) {
     return s->stores;
 }
 
-static bool principal_subtype(Type from, Type to) {
+static bool principal_subtype(Type from, Type to, Token *site) {
+    if (from == NEVER) return true;
+    if (quantity(from) || quantity(to)) return quantity_principal_convertible(site, from, to, false);
     if (record(to) && record(to)->refinement)
         return unqualified(from) == unqualified(to) && !(from & ~to & TAINT);
     return type_concrete_subtype(refined_value((Ref){.type = from}).type, to);
@@ -254,7 +257,7 @@ void type_check_stores(TypeSolver *s, bool concrete) {
          */
         if (!value || !storage) {
             if (concrete) unsupported(bound->site, "unresolved mutable storage type in principal inference");
-        } else if (!principal_subtype(value, storage)) {
+        } else if (!principal_subtype(value, storage, bound->site)) {
             error(bound->site, "incompatible store type in algebraic inference");
         }
     }
@@ -413,6 +416,14 @@ TypeTermId type_operator(TypeSolver *s, Operator op, TypeTermId left, TypeTermId
     else s->operations = operation;
     s->last_operation = operation;
     return operation->result;
+}
+
+TypeTermId type_quantity_to(TypeSolver *s, TypeTermId receiver, Unit *unit, unsigned mode, Module *module, Token *site) {
+    TypeTermId result = type_operator(s, POS, receiver, 0, false, module, site);
+    s->last_operation->quantity_conversion = true;
+    s->last_operation->quantity_unit = unit;
+    s->last_operation->unit_mode = (uint8_t)mode;
+    return result;
 }
 
 TypeTermId type_predicate_join(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site) {
@@ -708,10 +719,26 @@ static Type method_representation(TypeSolver *s, const TypeOperation *op, bool c
     return f->result;
 }
 
+static Ref quantity_operand(const TypeSolver *s, TypeTermId term, Type type, Type adjacent) {
+    const TypeTerm *shape = type_term(s, term);
+    Ref value = {.type = type};
+    if (shape->kind == LITERAL_SHAPE) {
+        Literal parsed = parse_literal(shape->literal, UNKNOWN, adjacent);
+        Node *literal = shape->literal;
+        value = (Ref){.type = parsed.type, .known = true, .bits = parsed.bits,
+                      .unit_literal = quantity(parsed.type) != NULL,
+                      .zero_literal = literal->kind == LITERAL && !literal->name &&
+                                      literal->token->kind == NUMBER && !parsed.bits};
+    }
+    return value;
+}
+
 static Type operator_representation(const TypeSolver *s, const TypeOperation *op) {
     Type left = type_single_atom(s, op->left);
     Type right = op->binary ? type_single_atom(s, op->right) : UNKNOWN;
     if (!left || (op->binary && !right)) return UNKNOWN;
+    if (op->quantity_conversion)
+        return quantity_principal_to(op->site, quantity_operand(s, op->left, left, UNKNOWN), op->quantity_unit, op->unit_mode);
     if (op->predicate_join) {
         if (unqualified(left) != BOOL || unqualified(right) != BOOL)
             error(op->site, "a composed predicate requires boolean operands");
@@ -735,7 +762,7 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
     if (op->formatting) {
         left = refined_value((Ref){.type = left}).type;
         if (string(left)) return left;
-        if (integer(left) || floating(left) || unqualified(left) == BOOL) return ASCII | (left & TAINT);
+        if (integer(left) || floating(left) || unqualified(left) == BOOL || quantity(left)) return ASCII | (left & TAINT);
         if (type_plain_list(left)) return STR | (left & TAINT);
         return UNKNOWN;
     }
@@ -743,13 +770,25 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
         Type target = op->cast_target | (left & TAINT);
         Type a = refined_value((Ref){.type = left}).type;
         Type b = refined_value((Ref){.type = target}).type;
+        if (quantity(target) && type_term(s, op->left)->kind == LITERAL_SHAPE) {
+            Literal parsed = parse_literal(type_term(s, op->left)->literal, target, UNKNOWN);
+            if (quantity_principal_convertible(op->site, parsed.type, target, true)) return target;
+        }
         if (((integer(a) || floating(a)) && (integer(b) || floating(b))) ||
-            principal_subtype(left, target))
+            ((quantity(left) || quantity(target)) && quantity_principal_convertible(op->site, left, target, true)) ||
+            principal_subtype(left, target, op->site))
             return target;
         return UNKNOWN;
     }
     left = refined_value((Ref){.type = left}).type;
     right = refined_value((Ref){.type = right}).type;
+    if (quantity(left) || quantity(right)) {
+        bool left_literal = type_term(s, op->left)->kind == LITERAL_SHAPE;
+        bool right_literal = op->binary && type_term(s, op->right)->kind == LITERAL_SHAPE;
+        Ref a = quantity_operand(s, op->left, left, right_literal ? UNKNOWN : right);
+        Ref b = op->binary ? quantity_operand(s, op->right, right, left_literal ? UNKNOWN : left) : (Ref){0};
+        return quantity_principal_operation(op->site, op->op, a, b);
+    }
     bool left_scalar = integer(left) || floating(left) || unqualified(left) == BOOL;
     bool right_scalar = integer(right) || floating(right) || unqualified(right) == BOOL;
     if (!left_scalar || (op->binary && !right_scalar)) {
@@ -785,7 +824,7 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
 }
 
 static Function *body_operator_candidate(const TypeSolver *s, const TypeOperation *op, Type *arguments) {
-    if (op->method || op->index_read || op->index_write || op->cast_target || op->formatting || op->range || op->address || op->predicate_join || op->generator_sum) return NULL;
+    if (op->method || op->index_read || op->index_write || op->cast_target || op->formatting || op->range || op->address || op->predicate_join || op->generator_sum || op->quantity_conversion) return NULL;
     Type left = type_single_atom(s, op->left);
     Type right = op->binary ? type_single_atom(s, op->right) : UNKNOWN;
     left = refined_value((Ref){.type = left}).type;
@@ -831,7 +870,7 @@ static Function *body_operation_candidate(const TypeSolver *s, const TypeOperati
             Type actual = type_single_atom(s, op->arguments[j]);
             Type target = method_parameter(op, method, offset, j);
             if (arg->kind == LITERAL_SHAPE) actual = parse_literal(arg->literal, target, UNKNOWN).type;
-            if (!actual || !principal_subtype(actual, target)) return NULL;
+            if (!actual || !principal_subtype(actual, target, op->site)) return NULL;
             args[offset + j] = target;
         }
         *count = offset + op->count;
@@ -1508,7 +1547,7 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
                 !(record(b->term.atom) && record(b->term.atom)->refinement))
                 source = parse_literal(a->term.literal, b->term.atom, UNKNOWN).type;
             if ((lower_kind != ATOM_SHAPE && lower_kind != LITERAL_SHAPE) || b->term.kind != ATOM_SHAPE ||
-                !principal_subtype(source, b->term.atom))
+                !principal_subtype(source, b->term.atom, bound.site))
                 error(bound.site, "incompatible types in algebraic inference");
         }
     }
@@ -1588,7 +1627,7 @@ void type_solve(TypeSolver *s) {
     // change the representation assumed when its operators were discharged.
     for (const TypeOperation *op = s->operations; op; op = op->next) {
         if (!op->solved) {
-            Type receiver = op->requirement ? type_single_atom(s, op->left) : UNKNOWN;
+            Type receiver = op->method && op->requirement ? type_single_atom(s, op->left) : UNKNOWN;
             if (receiver && receiver != NEVER)
                 error(op->site, "%s does not satisfy the method bound '%s'", type_string(receiver), op->method->text);
             continue;

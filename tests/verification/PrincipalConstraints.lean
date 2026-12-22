@@ -325,4 +325,30 @@ theorem taskAwaitPublishesOnlyUnhandledWorkerOutcome (argument worker handled : 
     taskAwaitReasons (taskSpawnReasons argument worker) worker handled reason ↔ worker reason ∧ ¬ handled reason := by
   simp [taskAwaitReasons, taskSpawnReasons, absent]
 
+inductive AdditiveUnitOperation where
+  | add | sub | remainder | compare
+  deriving DecidableEq
+
+def acceptsPointOperation (operation : AdditiveUnitOperation) (left right same : Bool) : Prop :=
+  (left = true ∧ right = true → same = true) ∧
+  (operation = .add → ¬ (left = true ∧ right = true)) ∧
+  (operation = .sub → ¬ (left = false ∧ right = true)) ∧
+  (operation = .remainder → left = false ∧ right = false)
+
+theorem pointDifferenceOfSameOrigin (same : Bool) :
+    acceptsPointOperation .sub true true same ↔ same = true := by
+  simp [acceptsPointOperation]
+
+theorem additiveDisplacementsAllowed (operation : AdditiveUnitOperation) :
+    acceptsPointOperation operation false false false := by
+  simp [acceptsPointOperation]
+
+theorem pointAdditionRejectsTwoPoints (same : Bool) :
+    ¬ acceptsPointOperation .add true true same := by
+  simp [acceptsPointOperation]
+
+theorem pointRemainderRequiresDisplacements (left right same : Bool) :
+    acceptsPointOperation .remainder left right same ↔ left = false ∧ right = false := by
+  cases left <;> cases right <;> simp [acceptsPointOperation]
+
 end Quicksand.PrincipalConstraints

@@ -11,6 +11,8 @@
 #include "type_solver.h"
 #include "principal_spread.h"
 #include "principal_outputs.h"
+#include "quantity.h"
+#include "unit_scale.h"
 
 enum { PRINCIPAL_DEPTH = 64, INLINE_LOCALS = 8 };
 
@@ -31,7 +33,7 @@ static const FlowBinding *local_binding(const FlowBinding *binding, Token *name)
 }
 
 static bool principal_atom(Type type) {
-    if (type_atom_set(unqualified(type)) || string(type) || type_plain_list(type) || pointer_type(type) ||
+    if (quantity(type) || type_atom_set(unqualified(type)) || string(type) || type_plain_list(type) || pointer_type(type) ||
         (table_type(type) && !open_type(type)))
         return true;
     Record *view = record(type);
@@ -210,6 +212,14 @@ static TypeTermId named_type(Inference *s, const PrincipalScope *scope, Function
         return *current->cycle;
     }
     return infer_function(s, f, scope, depth + 1, NULL, NULL);
+}
+
+static void quantity_conversion_effect(TypeSolver *s, TypeTermId actual, TypeTermId target, EffectRowId row) {
+    const TypeTerm *formal = type_term(s, target);
+    if (formal->kind != ATOM_SHAPE || !quantity(formal->atom)) return;
+    const TypeTerm *value = type_term(s, actual);
+    Type source = value->kind == ATOM_SHAPE || value->kind == LITERAL_SHAPE ? value->atom : UNKNOWN;
+    if (source != formal->atom && source != NEVER) type_effect_add(s, row, 0, true);
 }
 
 static TypeTermId symbolic_operation(Inference *s, const PrincipalScope *scope, Operator op,
@@ -430,6 +440,7 @@ static unsigned finish_term_arguments(Inference *s, const PrincipalScope *scope,
                 actual->values[j] = formal;
             } else actual->values[j] = principal_argument(s, f, callee, (unsigned)j, actual->values[j], actual->sites[j]);
         }
+        quantity_conversion_effect(s->solver, actual->values[j], formal, actual->effects);
         defaults.parameters[j] = formal;
         args[j] = actual->values[j];
     }
@@ -1165,6 +1176,15 @@ static TypeTermId principal_return_value(Inference *s, const PrincipalScope *sco
     return scope->output_result;
 }
 
+static bool unit_target_not_local(const PrincipalScope *scope, Node *target, unsigned depth) {
+    if (depth >= PRINCIPAL_DEPTH || !target) return false;
+    if (target->kind == FIELD && target->a->kind == IDENT) target = target->a;
+    if (target->kind == IDENT)
+        return !local_binding(scope->locals, target->token) && scope_parameter(scope->function, target->token) < 0;
+    return target->kind == BINARY && unit_target_not_local(scope, target->a, depth + 1) &&
+           unit_target_not_local(scope, target->b, depth + 1);
+}
+
 static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
     if (depth >= PRINCIPAL_DEPTH) error(n->token, "principal inference nesting limit reached");
     switch (n->kind) {
@@ -1228,7 +1248,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             return type_atom(s->solver, NEVER, n->token);
         }
         if (n->token->kind == STRING || n->token->kind == CHARACTER ||
-            ((n->token->kind == NUMBER || n->token->kind == REAL) && !n->name))
+            ((n->token->kind == NUMBER || n->token->kind == REAL) && (!n->name || quantity(n->type))))
             return type_literal(s->solver, n);
         unsupported(n->token, "this literal in principal inference");
     case LAMBDA: return principal_lambda(s, scope, n, depth);
@@ -1275,14 +1295,14 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         return type_atom(s->solver, U64, n->token);
     }
     case CAST: {
-        if (!principal_atom(n->type) || (n->type & LIST) || (record(n->type) && !record(n->type)->refinement))
+        if (!principal_atom(n->type) || (n->type & LIST) || (record(n->type) && !record(n->type)->refinement && !quantity(n->type)))
             unsupported(n->token, "this explicit cast in principal inference");
         unsigned source = expression_type(s, scope, n->a, depth + 1);
         type_effect_add(s->solver, scope->effects, 0, true);
         return type_cast_operation(s->solver, source, n->type, scope->function->module, n->token);
     }
     case UNARY: {
-        if (n->mode == NEG && literal(n) && !n->a->name) return type_literal(s->solver, n);
+        if (n->mode == NEG && literal(n) && (!n->a->name || quantity(n->a->type))) return type_literal(s->solver, n);
         unsigned operand = expression_type(s, scope, n->a, depth + 1);
         return symbolic_operation(s, scope, n->mode, operand, 0, false, n->token);
     }
@@ -1428,6 +1448,17 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                 !(n->kind == CALL && n->a->kind == IDENT && local_binding(scope->locals, n->a->token)))
                 error(spawn->token, "spawn requires a named function call or a lambda binding");
         }
+        if (n->kind == METHOD && n->a->kind == IDENT && quantity(n->a->type)) {
+            Quantity *q = quantity(n->a->type);
+            if (!is(n->name, "parse") || !integer(q->scalar)) error(n->name, "expected an integer quantity parser");
+            Node *arg = n->b;
+            if (!arg || arg->next || arg->mode || arg->name)
+                error(n->name, "quantity parse expects one argument");
+            TypeTermId input = expression_type(s, scope, arg->a, depth + 1);
+            type_require_subtype(s->solver, input, type_atom(s->solver, STR | TAINT, n->name), n->name);
+            type_reason_add(s->solver, scope->effects, 1u << E_INTEGER);
+            return type_atom(s->solver, n->a->type, n->name);
+        }
         if (n->kind == METHOD && n->a->kind == IDENT) {
             bool indirect;
             Type type = principal_atomic(scope, n->a->token, &indirect);
@@ -1443,6 +1474,14 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             if (index < 0) error(name, "old requires a function parameter");
             if (scope->function->params[index].atomic) error(name, "an atomic operation needs an executable body");
             return scope->parameters[index];
+        }
+        if (builtin_named(scope->function, scope->locals, n, "floordiv")) {
+            Node *left = n->b, *right = left ? left->next : NULL;
+            if (!left || !right || right->next || left->name || right->name || left->mode || right->mode)
+                error(n->token, "floordiv expects two positional values");
+            TypeTermId a = expression_type(s, scope, left->a, depth + 1);
+            TypeTermId b = expression_type(s, scope, right->a, depth + 1);
+            return symbolic_operation(s, scope, FLOOR_DIV, a, b, true, n->token);
         }
         if (builtin_named(scope->function, scope->locals, n, "copy")) {
             Node *arg = n->b;
@@ -1501,6 +1540,28 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         }
         if (spawn && (!named || named->receiver || operator_function(named) || named->test))
             error(spawn->token, "spawn requires a named function call or a lambda binding");
+        Type measure = n->kind == METHOD && !named ? type_single_atom(s->solver, callee) : UNKNOWN;
+        bool deferred_unit = !measure && n->kind == METHOD && !named && is(n->name, "to") && n->b &&
+            unit_target_not_local(scope, n->b->a, 0) && unit_target_candidate(scope->function->module, n->b->a, 0);
+        if (quantity(measure) || deferred_unit) {
+            if (!is(n->name, "to")) error(n->name, "unknown method '%s' on %s", n->name->text, type_string(measure));
+            Node *arg = n->b;
+            if (!arg || arg->name) error(n->name, "expected .to(unit, floor) or .to(unit, round)");
+            Unit *unit = unit_target(s->program, scope->function->module, arg->a);
+            unsigned mode = UNIT_EXACT;
+            if (arg->next) {
+                arg = arg->next;
+                if (arg->next || arg->name || arg->a->kind != IDENT)
+                    error(n->name, "expected a single rounding mode, floor or round");
+                if (is(arg->a->token, "floor")) mode = UNIT_FLOOR;
+                else if (is(arg->a->token, "round")) mode = UNIT_ROUND;
+                else error(arg->a->token, "expected floor or round");
+            }
+            type_effect_add(s->solver, scope->effects, 0, true);
+            TypeTermId result = type_quantity_to(s->solver, callee, unit, mode, scope->function->module, n->name);
+            type_operator_effect_row(s->solver, scope->effects);
+            return result;
+        }
         const TypeTerm *callee_signature = type_term(s->solver, callee);
         unsigned result = n->kind == METHOD && !named ? 0 :
             callee_signature->kind == FUNCTION_SHAPE && known_callable(s, callee_signature->result) ?
@@ -2294,6 +2355,7 @@ static bool symbolic_store(void *state, unsigned src, const FlowBinding *storage
     SymbolicDriver *s = state;
     if (storage->table_value) type_effect_add(s->inference->solver, s->scope.effects, 0, true);
     TypeSolver *solver = s->inference->solver;
+    quantity_conversion_effect(solver, src, storage->type, s->scope.effects);
     const TypeTerm *type = type_term(solver, storage->type);
     if (type->kind == TEXT_CAPACITY_SHAPE || (type->kind == LIST_SHAPE && type->count)) {
         TypeTermId guard = type_fixed_initializer(solver, storage->type, s->scope.effects, site);
@@ -2392,6 +2454,7 @@ static unsigned symbolic_annotation(void *state, unsigned src, Type declared, To
     SymbolicDriver *s = state;
     TypeSolver *solver = s->inference->solver;
     unsigned storage = type_atom(solver, declared, site);
+    quantity_conversion_effect(solver, src, storage, s->scope.effects);
     TypeTermKind kind = type_term(solver, src)->kind;
     if ((kind == LIST_SHAPE && type_plain_list(declared)) || (kind == TABLE_SHAPE && table_type(declared)))
         type_require_subtype(solver, src, storage, site);
@@ -2958,6 +3021,7 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
         else if (f->scheme->result & TYPE_VARIABLE)
             declared = generic_layout(s->solver, f->scheme->result, formals, f->name);
         else declared = generic_application(s, f->scheme->result, formals, f->module, f->name, depth + 1);
+        quantity_conversion_effect(s->solver, flow.result, declared, scope.effects);
         type_require_subtype(s->solver, flow.result, declared, f->name);
         flow.result = declared;
     }
@@ -3565,8 +3629,8 @@ void principal_type(Program *p, const char *name) {
         if (op->solved) continue;
         const char *kind = op->method ? "method" : op->cast_target ? "cast" : op->formatting ? "format" :
                            op->range ? "range" : op->address ? "borrow" : op->predicate_join ? "predicate" :
-                           op->generator_sum ? "reduction" : "operator";
-        const char *label_text = op->method ? op->method->text : op->cast_target ? type_string(op->cast_target) : op->site->text;
+                           op->generator_sum ? "reduction" : op->quantity_conversion ? "unit conversion" : "operator";
+        const char *label_text = op->method ? op->method->text : op->cast_target ? type_string(op->cast_target) : op->quantity_conversion ? unit_name(op->quantity_unit) : op->site->text;
         printf("  %s %s (", kind, label_text);
         print_shape(s, op->left);
         if (op->binary) {

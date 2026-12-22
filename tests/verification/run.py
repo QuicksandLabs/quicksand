@@ -18,7 +18,7 @@ RELOCATION = "tests/verification/relocation.c"
 
 INVENTORY = (
     ("Lexing and parsing", "C/Python and fuzz regression tests", "Formal syntax model and parser refinement"),
-    ("Type, effect and ownership checking", "Conformance and negative tests; Lean soundness model for variable-edge propagation, exact dimension equality, fixed-input guard contract and idempotent admission; bounded C production relation-row mark/read and nonaliasing, positional spread arity bounds, named output assignment masks and outcome forwarding/replacement bits, Lean ordered tuple-label compatibility, continuing-branch definite assignment and latent task outcomes", "Refine the complete C solver, shape decomposition, defaulting, effects, ownership and source soundness against the model"),
+    ("Type, effect and ownership checking", "Conformance and negative tests; Lean soundness model for variable-edge propagation, exact dimension equality, fixed-input guard contract and idempotent admission; bounded C production relation-row mark/read and nonaliasing, positional spread arity bounds, named output assignment masks, outcome forwarding/replacement bits and quantity point-operation rules, Lean ordered tuple-label compatibility, continuing-branch definite assignment and latent task outcomes", "Refine the complete C solver, shape decomposition, defaulting, effects, ownership and source soundness against the model"),
     ("Numeric semantics and range analysis", "Lean arithmetic models, replay, bounded C division harness",
      "Relate all IR transfers and emitted arithmetic to the source model"),
     ("Native instruction selection and code layout", "Bounded C encoding and relocation harnesses; EVA and WP relocation checks",
@@ -117,6 +117,7 @@ def commands(tool, large):
         yield [*checked, "tests/verification/principal_spread.c"]
         yield [*checked, "tests/verification/principal_outputs.c"]
         yield [*checked, "tests/verification/principal_effects.c"]
+        yield [*checked, "tests/verification/unit_point.c"]
         yield [*checked, "tests/verification/unit_rounding.c"]
         unit_cells = 8 if large else 4
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
