@@ -94,7 +94,7 @@ def local_sources(root, command):
 
 
 class ProofCache:
-    def __init__(self, root, directory):
+    def __init__(self, root, directory, invocation="direct"):
         self.root = root.resolve()
         self.directory = directory.resolve()
         self.tool = None
@@ -112,7 +112,7 @@ class ProofCache:
                                 if k in ENVIRONMENT or k.startswith(("ESBMC_", "LC_"))}
             self.fingerprint = digest_json({
                 "tool": digest_file(self.tool),
-                "runner": digest_file(self.root / "tests/verification/run.py"),
+                "invocation": invocation,
                 "cache": digest_file(Path(__file__)),
                 "environment": self.environment,
             })

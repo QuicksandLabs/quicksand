@@ -1,5 +1,6 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import inspect
 from pathlib import Path
 import re
 import subprocess
@@ -174,7 +175,7 @@ def main():
         parser.error("--jobs must be positive")
     selected = tuple(dict.fromkeys(args.tool or TOOLS))
     work = [(tool, command, args.large) for tool in selected for command in commands(tool, args.large)]
-    cache = ProofCache(ROOT, args.cache_dir) if args.cache_dir and "esbmc" in selected else None
+    cache = ProofCache(ROOT, args.cache_dir, inspect.getsource(run_command)) if args.cache_dir and "esbmc" in selected else None
     with ThreadPoolExecutor(max_workers=min(args.jobs, len(work))) as pool:
         results = list(pool.map(lambda item: run_command(item, cache), work))
     for ok, log in results:

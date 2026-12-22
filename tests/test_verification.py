@@ -127,7 +127,7 @@ class Verification(unittest.TestCase):
             struct.pack_into("<I", elf, 64, 1)
             tool.write_bytes(elf)
             with patch("verification.proof_cache.shutil.which", return_value=str(tool)):
-                cache = ProofCache(root, root / "cache")
+                cache = ProofCache(root, root / "cache", "invoke-v1")
             command = ["esbmc", "--64", "check.c"]
             def model(timing, statement="RETURN: 0"):
                 return SimpleNamespace(returncode=0, stdout=f"Target with esbmclibc\nGOTO program creation time: {timing}s\n{statement}\nEND_FUNCTION\n")
@@ -136,6 +136,13 @@ class Verification(unittest.TestCase):
                 self.assertIsNotNone(key)
                 self.assertEqual(key, cache.key(command))
                 self.assertNotEqual(key, cache.key(command))
+            (root / "tests/verification/run.py").write_text("new-unrelated-inventory")
+            with patch("verification.proof_cache.shutil.which", return_value=str(tool)):
+                same = ProofCache(root, root / "cache", "invoke-v1")
+                changed = ProofCache(root, root / "cache", "invoke-v2")
+            with patch("verification.proof_cache.subprocess.run", return_value=model(5)):
+                self.assertEqual(same.key(command), key)
+                self.assertNotEqual(changed.key(command), key)
             cache.write(key, ok)
             self.assertEqual(cache.read(key), ok)
             with patch.object(cache, "key", return_value=key), patch("verification.run.subprocess.run") as runner:
