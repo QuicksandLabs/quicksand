@@ -427,4 +427,17 @@ theorem variableArgumentPacketAdjacent (index pairs : Nat) (pair : Bool) :
     (index + 1 + pairs + (if pair then 1 else 0)) * 8 := by
   cases pair <;> simp <;> omega
 
+theorem borrowedContiguousSpanAccess (owner header offset first index count length width : Nat)
+    (window : first + count ≤ length) (inside : index < count) :
+    (owner + header + offset + first * width) + index * width + width =
+      owner + header + offset + (first + index + 1) * width ∧
+    (owner + header + offset + first * width) + index * width + width ≤
+      owner + header + offset + length * width := by
+  constructor
+  · simp [Nat.add_mul, Nat.add_assoc]
+  · have bound : first + index + 1 ≤ length := by omega
+    have scaled := Nat.mul_le_mul_right width bound
+    simp only [Nat.add_mul, Nat.one_mul] at scaled
+    omega
+
 end Quicksand

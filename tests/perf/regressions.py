@@ -426,6 +426,19 @@ consume() {{
 }}
 consume()
 """, f"{(size * 42) & 0x7fffffff} 2\n".encode(), b"42\n"),
+        "borrowed-contiguous-span-frames": Case(f"""
+noinline measure(list(int) values, int k) {{ return values[k] + values.len() }}
+noinline relay(list(int) values, int k) {{ return measure(values,k) }}
+consume() {{
+    n = read_int(stdin)
+    xs = [n,n+1,n+2,n+3,n+4,n+5]
+    window = xs[1:5]
+    wrap int total = 0
+    for i in 1..{size} {{ total += (wrap int)relay(window, i & 3) }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(66 * (size // 4) + sum((16, 17, 18, 15)[:size % 4])) & 0x7fffffff}\n".encode(), b"10\n"),
         "packed-list-result-frames": Case(f"""
 noinline make(int n) {{ return [n,n+1,n+2] }}
 noinline relay(int n) {{ return make(n) }}
