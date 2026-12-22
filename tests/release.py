@@ -107,11 +107,14 @@ def main():
     parser.add_argument("--ccache", help="path to an optional local compiler cache")
     parser.add_argument("--verify", action="store_true")
     parser.add_argument("--verify-large", action="store_true")
+    parser.add_argument("--verify-cache", action="store_true", help="reuse checked ESBMC results in the release output cache")
     parser.add_argument("--build-only", action="store_true", help="prepare cached objects; do not run tests")
     parser.add_argument("--smoke", action="store_true", help="only 256 mutations; not a release pass")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("jobs must be positive")
+    if args.verify_cache and not (args.verify or args.verify_large):
+        parser.error("--verify-cache requires --verify or --verify-large")
     cache = shutil.which(args.ccache) if args.ccache else None
     if args.ccache and not cache:
         parser.error("compiler cache executable not found")
@@ -167,6 +170,8 @@ def main():
         ]
         if args.verify or args.verify_large:
             options = "--jobs " + str(split["proof"])
+            if args.verify_cache:
+                options += " --cache-dir " + shlex.quote(str(work / "verification-cache"))
             checks.append(("proof", gcc, ["make", "-j1", gcc_cc, "verify", "VERIFY_ARGS=" + options]))
             if args.verify_large:
                 checks.append(("proof-large", gcc, ["make", "-j1", gcc_cc, "verify", "VERIFY_ARGS=" + options + " --large"]))

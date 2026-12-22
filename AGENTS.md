@@ -29,6 +29,8 @@
 - Expand Lean proofs for runtime and compiler invariants, starting with changed or high-risk code. State assumptions and bounds, and connect models to implementation decisions through checked replay or conformance tests. Use ESBMC to check concrete C paths within explicit bounds and Frama-C EVA/WP for memory, value, and contract properties. A model proof alone is not a claim about the emitted binary.
 - Check proof-sensitive arithmetic and relocation changes with `make verify` and `make verify VERIFY_ARGS=--large` using Lean, ESBMC, Frama-C with EVA and WP, Why3, and Z3. Investigate alarms, timeouts, skipped tools, or open goals; retain the relevant runtime checks and do not advertise an unproved property. Record the exact scope of what was verified.
 
+- For iterative ESBMC checks, pass `--cache-dir build/verification-cache` in `VERIFY_ARGS` or run `make release-check RELEASE_ARGS="--verify --verify-cache"`. Reuse requires identical proof command, self-contained tool, source/include contents and regenerated GOTO-model fingerprint. This is local evidence reuse, not a fresh independent proof; omit the cache option for fresh release evidence. Lean and replay checks always execute.
+
 ## Type inference architecture
 
 - Make one algebraic constraint solver authoritative for source types. Generate constraints from resolved syntax, solve before concrete lowering, and retain principal schemes at declaration and import boundaries. The backend instantiates solved schemes, chooses layouts and emits instructions; it must not independently redo source type inference.

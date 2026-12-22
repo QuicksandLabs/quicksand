@@ -1,8 +1,12 @@
+from pathlib import Path
+import struct
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from verification.run import commands, main, verified
+from verification.run import commands, main, run_command, verified
+from verification.proof_cache import ProofCache, local_sources
 
 
 class Verification(unittest.TestCase):
@@ -85,6 +89,64 @@ class Verification(unittest.TestCase):
             for cmd in (relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, *views, search, scalar_search, comparison, mutation, divide):
                 self.assertIn("--overflow-check", cmd)
                 self.assertNotIn("--no-unwinding-assertions", cmd)
+
+    def test_proof_cache_tracks_transitive_headers_and_rejects_dynamic_includes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src/a.h").write_text('#include "b.h"\n')
+            (root / "src/b.h").write_text('enum { X=1 };\n')
+            (root / "src/unrelated.h").write_text('enum { U=1 };\n')
+            (root / "check.c").write_text('#include "a.h"\n#include <assert.h>\n')
+            command = ["esbmc", "-Isrc", "--64", "check.c"]
+            initial = local_sources(root, command)
+            self.assertEqual(set(initial), {"check.c", "src/a.h", "src/b.h"})
+            (root / "src/unrelated.h").write_text('enum { U=2 };\n')
+            self.assertEqual(initial, local_sources(root, command))
+            (root / "src/b.h").write_text('enum { X=2 };\n')
+            self.assertNotEqual(initial, local_sources(root, command))
+            (root / "src/a.h").write_text('#define HEADER "b.h"\n#include HEADER\n')
+            self.assertIsNone(local_sources(root, command))
+            (root / "src/a.h").write_text('#include <external.h>\n')
+            self.assertIsNone(local_sources(root, command))
+
+    def test_proof_cache_requires_exact_model_tool_and_valid_report(self):
+        ok = "** 0 of 1 properties failed, 1 passed\nVERIFICATION SUCCESSFUL\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests/verification").mkdir(parents=True)
+            (root / "tests/verification/run.py").write_text("runner-v1")
+            (root / "check.c").write_text("int main(void) { return 0; }")
+            tool = root / "esbmc"
+            elf = bytearray(120)
+            elf[:6] = b"\x7fELF\x02\x01"
+            struct.pack_into("<Q", elf, 32, 64)
+            struct.pack_into("<HH", elf, 54, 56, 1)
+            struct.pack_into("<I", elf, 64, 1)
+            tool.write_bytes(elf)
+            with patch("verification.proof_cache.shutil.which", return_value=str(tool)):
+                cache = ProofCache(root, root / "cache")
+            command = ["esbmc", "--64", "check.c"]
+            def model(timing, statement="RETURN: 0"):
+                return SimpleNamespace(returncode=0, stdout=f"Target with esbmclibc\nGOTO program creation time: {timing}s\n{statement}\nEND_FUNCTION\n")
+            with patch("verification.proof_cache.subprocess.run", side_effect=[model(1), model(2), model(3, "RETURN: 1")]):
+                key = cache.key(command)
+                self.assertIsNotNone(key)
+                self.assertEqual(key, cache.key(command))
+                self.assertNotEqual(key, cache.key(command))
+            cache.write(key, ok)
+            self.assertEqual(cache.read(key), ok)
+            with patch.object(cache, "key", return_value=key), patch("verification.run.subprocess.run") as runner:
+                self.assertTrue(run_command(("esbmc", command, False), cache)[0])
+                runner.assert_not_called()
+            cache.write(key, "VERIFICATION FAILED")
+            with patch.object(cache, "key", return_value=key), patch("verification.run.subprocess.run",
+                        return_value=SimpleNamespace(returncode=1, stdout="VERIFICATION FAILED")) as runner:
+                self.assertFalse(run_command(("esbmc", command, False), cache)[0])
+                runner.assert_called_once()
+            self.assertEqual(cache.read(key), "VERIFICATION FAILED")
+            tool.write_bytes(bytes(elf) + b"modified")
+            self.assertIsNone(cache.key(command))
 
     def test_runner_checks_status_and_report(self):
         for tool, status, text in [("lean", 1, ""), ("lean", 0, "warning: sorry"),

@@ -5,6 +5,11 @@ import re
 import subprocess
 import sys
 
+try:
+    from .proof_cache import ProofCache
+except ImportError:
+    from proof_cache import ProofCache
+
 ROOT = Path(__file__).resolve().parents[2]
 TOOLS = ("lean", "esbmc", "eva", "wp")
 FRAMAC = ["frama-c", "-machdep", "x86_64", "-cpp-extra-args=-Isrc"]
@@ -125,9 +130,15 @@ def verified(tool, output):
     return False
 
 
-def run_command(work):
+def run_command(work, cache=None):
     tool, command, large = work
     log = [" ".join(command)]
+    key = cache.key(command) if cache is not None and tool == "esbmc" else None
+    old = cache.read(key) if key is not None else None
+    if old is not None and verified(tool, old):
+        log.append("Reused verified ESBMC result")
+        log.extend(line.strip() for line in old.splitlines() if "properties failed" in line)
+        return True, log
     try:
         result = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 timeout=1800 if large else 600, text=True)
@@ -137,6 +148,8 @@ def run_command(work):
     if result.returncode or not verified(tool, result.stdout):
         log.extend([result.stdout, f"Verification incomplete for {tool}"])
         return False, log
+    if key is not None and cache.key(command) == key:
+        cache.write(key, result.stdout)
     for line in result.stdout.splitlines():
         if "properties failed" in line or "Proved goals:" in line or "alarms generated" in line:
             log.append(line.strip())
@@ -149,9 +162,10 @@ def main():
     parser.add_argument("--large", action="store_true")
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--inventory", action="store_true", help="list verification coverage and open obligations")
+    parser.add_argument("--cache-dir", type=Path, help="reuse completed ESBMC checks by tool, source and GOTO-model fingerprint")
     args = parser.parse_args()
     if args.inventory:
-        if args.tool or args.large:
+        if args.tool or args.large or args.cache_dir:
             parser.error("--inventory cannot be combined with proof execution options")
         print_inventory()
         return 0
@@ -159,8 +173,9 @@ def main():
         parser.error("--jobs must be positive")
     selected = tuple(dict.fromkeys(args.tool or TOOLS))
     work = [(tool, command, args.large) for tool in selected for command in commands(tool, args.large)]
+    cache = ProofCache(ROOT, args.cache_dir) if args.cache_dir and "esbmc" in selected else None
     with ThreadPoolExecutor(max_workers=min(args.jobs, len(work))) as pool:
-        results = list(pool.map(run_command, work))
+        results = list(pool.map(lambda item: run_command(item, cache), work))
     for ok, log in results:
         print("\n".join(log), file=sys.stdout if ok else sys.stderr, flush=True)
     return int(not all(ok for ok, _ in results))
