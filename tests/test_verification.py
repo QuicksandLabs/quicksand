@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from verification.run import claim_cache_command, native_claim_cache_available, commands, main, run_command, verified
 from verification.proof_cache import ProofCache, local_sources
-from verification.final_bytes import source_literal, source_arithmetic, source_identity, source_increment, fixture, changed, model_environment, proof_batches, prove_batch, MODEL, LEAN_COMMIT
+from verification.final_bytes import source_literal, source_arithmetic, source_identity, source_increment, source_binary_sum, fixture, changed, model_environment, proof_batches, prove_batch, MODEL, LEAN_COMMIT
 
 
 class Verification(unittest.TestCase):
@@ -24,6 +24,17 @@ class Verification(unittest.TestCase):
         with patch("verification.run.subprocess.check_output",return_value="--proof-cache <dir>"):
             self.assertTrue(native_claim_cache_available())
             self.assertFalse(native_claim_cache_available(True))
+
+    def test_binary_sum_source_witness_and_certificate(self):
+        source=b"noinline sum_two(int x, int y) { return x+y }\nmain() { return sum_two(40,2) }\n"
+        self.assertEqual(source_binary_sum(source),(40,2))
+        for invalid in (source.replace(b"40,2",b"2147483647,1"),source.replace(b"x+y",b"x-y"),
+                        source.replace(b"40,2",b"0,2"),source+b"print(1)\n"):
+            with self.assertRaises(ValueError):
+                source_binary_sum(invalid)
+        term=fixture(bytes([0,255,42]),(40,2),True,"binary_sum",source,("binary_sum",))
+        self.assertIn("BinarySumProgramTheorem",term)
+        self.assertIn("checkedBinarySumProgram binary_sum_checked",term)
 
     def test_increment_source_witness_and_certificate(self):
         source = b"noinline inc(int x) { return x+1 }\nmain() { return inc(41) }\n"

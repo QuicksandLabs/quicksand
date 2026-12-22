@@ -2,7 +2,7 @@
 
 This is not full C16 evidence. It kernel-checks a conditional model program
 theorem for literal and closed checked arithmetic exits and a canonical
-positive-int noinline identity or checked increment call with a valid loaded state, one or three
+positive-int noinline identity, checked increment or binary sum call with a valid loaded state, one or three
 mapped private stack words, passed syscalls and a passive world. Compiler correctness and
 other executions/source constructs remain open.
 """
@@ -69,6 +69,19 @@ def source_increment(source):
     if not 0 < n + 1 < (1 << 31):
         raise ValueError("increment outside checked int range")
     return n
+
+
+BINARY_SUM_SOURCE = re.compile(rb"noinline sum_two\(int x, int y\) \{ return x\+y \}\nmain\(\) \{ return sum_two\(([1-9][0-9]{0,9}),([1-9][0-9]{0,9})\) \}\n?")
+
+
+def source_binary_sum(source):
+    match = BINARY_SUM_SOURCE.fullmatch(source)
+    if not match:
+        raise ValueError("unsupported binary sum call source")
+    a, b = int(match[1]), int(match[2])
+    if not 0 < a or not 0 < b or a + b >= (1 << 31):
+        raise ValueError("binary sum outside checked int range")
+    return a, b
 
 
 def source_arithmetic(source):
@@ -164,6 +177,18 @@ def fixture(bytes_, literal, accepted, name, source=None, expression=None):
         raise ValueError("image outside this small validator's scope")
     values = ", ".join(f"{b}#8" for b in bytes_)
     term = f"def {name} : List X86.Byte := [{values}]\n"
+    if expression == ("binary_sum",):
+        if source is None:
+            raise ValueError("binary sum witness requires source bytes")
+        a, b = literal
+        source_values = ", ".join(f"{byte}#8" for byte in source)
+        predicate = f"checkBinarySum [{source_values}] {name} ({a}) ({b})"
+        if accepted:
+            return term + (f"theorem {name}_checked : {predicate} = true := by decide +kernel\n"
+                           f"theorem {name}_execution : BinarySumProgramTheorem [{source_values}] "
+                           f"{name} ({a}) ({b}) := checkedBinarySumProgram {name}_checked\n"
+                           f"#print axioms {name}_execution\n")
+        return term + f"example : {predicate} = false := by decide +kernel\n"
     if expression == ("increment",):
         if source is None:
             raise ValueError("increment witness requires source bytes")
@@ -329,6 +354,32 @@ def cases(compiler, work):
                      source.replace(b"inc(41)", b"inc(2147483647)"), ("increment",)),
                     (data[:204], n, False, "reject_increment_truncated", source, ("increment",)),
                 ])
+    for target in TARGETS:
+        for a, b in ((1, 1), (40, 2), (127, 129), (255, 256), (2147483646, 1)):
+            source = f"noinline sum_two(int x, int y) {{ return x+y }}\nmain() {{ return sum_two({a},{b}) }}\n".encode()
+            name = f"binary_sum_{target[-2:]}_{a}_{b}"
+            q = work / f"{name}.q"
+            q.write_bytes(source)
+            image = work / name
+            run([compiler, "build", q, "-o", image, f"--target={target}"], env=env, cwd=work)
+            data = image.read_bytes()
+            result.append((data, source_binary_sum(source), True, name, source, ("binary_sum",)))
+            if target == "x86-64-v3" and (a, b) == (40, 2):
+                for label, offset, value in (
+                    ("first_arg", 178, 41), ("second_arg", 183, 3),
+                    ("call_body", 188, 15), ("add", 218, 0x29), ("source_register", 219, 0xc7),
+                    ("sign_extend", 221, 0x89), ("return", 223, 0x90), ("call_main", 225, 0),
+                ):
+                    result.append((changed(data, offset, value), (a, b), False,
+                                   "reject_binary_sum_" + label, source, ("binary_sum",)))
+                result.extend([
+                    (data, (a, b), False, "reject_binary_sum_source", source.replace(b"x+y", b"x-y"), ("binary_sum",)),
+                    (data, (a, b), False, "reject_binary_sum_extra", source + b"print(1)\n", ("binary_sum",)),
+                    (data, (a, b + 1), False, "reject_binary_sum_wrong_arg", source, ("binary_sum",)),
+                    (data, (2147483647, 1), False, "reject_binary_sum_overflow",
+                     source.replace(b"sum_two(40,2)", b"sum_two(2147483647,1)"), ("binary_sum",)),
+                    (data[:223], (a, b), False, "reject_binary_sum_truncated", source, ("binary_sum",)),
+                ])
     return result
 
 
@@ -351,7 +402,7 @@ def prove_batch(trials, lean, work, env, certificate=None):
             expected.append(f"'{name}_execution' depends on axioms: [propext, Classical.choice, Quot.sound]")
         reports.append(f"PASS {name}: {'valid' if accepted else 'rejected'} sha256={digest(data)}")
     path = work / f"{trials[0][3]}.lean"
-    path.write_text("import RattleArithmetic\nimport RattleIdentity\nimport RattleIncrement\nopen Quicksand.FinalImage\n"
+    path.write_text("import RattleArithmetic\nimport RattleIdentity\nimport RattleIncrement\nimport RattleBinarySum\nopen Quicksand.FinalImage\n"
                     "set_option maxRecDepth 4096\nset_option maxHeartbeats 4000000\n" + "".join(terms))
     report = run([lean, "-DwarningAsError=true", path], cwd=work, env=env)
     if report.splitlines() != expected:
@@ -387,7 +438,7 @@ def main():
         env = model_environment(model, lean, work)
         for name in ("RattleFinal", "RattleExecution", "RattleExitPlan", "RattleArithmetic",
                      "RattleCallRules", "RattleCallPlan", "RattleIdentity",
-                     "RattleUnaryPlan", "RattleIncrementRules", "RattleIncrement"):
+                     "RattleUnaryPlan", "RattleIncrementRules", "RattleIncrement", "RattleBinarySum"):
             module = work / f"{name}.lean"
             module.write_bytes((ROOT / "tests/verification" / module.name).read_bytes())
             run([lean, "-DwarningAsError=true", "-o", work / f"{name}.olean",
@@ -404,8 +455,11 @@ def main():
                     try:
                         trials = [(image, source_increment(source), True, "supplied_image", source, ("increment",))]
                     except ValueError:
-                        expr, result = source_arithmetic(source)
-                        trials = [(image, result, True, "supplied_image", source, expr)]
+                        try:
+                            trials = [(image, source_binary_sum(source), True, "supplied_image", source, ("binary_sum",))]
+                        except ValueError:
+                            expr, result = source_arithmetic(source)
+                            trials = [(image, result, True, "supplied_image", source, expr)]
             print(f"source SHA256 {digest(source)}; image SHA256 {digest(image)}", flush=True)
         else:
             trials = cases(args.compiler.resolve(), work)
@@ -414,7 +468,7 @@ def main():
             for reports in pool.map(lambda batch: prove_batch(batch, lean, work, env, args.certificate), batches):
                 for report in reports:
                     print(report, flush=True)
-        print(f"{len(trials)} exact-byte model checks; literal, closed checked arithmetic, and canonical noinline identity/increment calls have conditional model theorems; C16 remains open")
+        print(f"{len(trials)} exact-byte model checks; literal, closed checked arithmetic, and canonical noinline identity/increment/binary sum calls have conditional model theorems; C16 remains open")
 
 
 if __name__ == "__main__":
