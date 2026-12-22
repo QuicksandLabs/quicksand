@@ -468,6 +468,10 @@ void native_report(Program *p, Instance *i) {
                    i->storage[op->dst].packed ? "16-byte contiguous scalar slice, static stride" :
                    format("16-byte scalar slice, static byte stride %d", i->storage[op->dst].slice_stride);
         if (p->arch == ARCH_AMD64 && i->storage) {
+            if (op->op == ARRAY_STORAGE && i->storage[op->dst].fixed_array)
+                name = format("%s, descriptor-free frame", name);
+            else if (op->op == SET && i->storage[op->dst].fixed_array)
+                name = "direct fixed-array store, no copy on write";
             int searched = packed_search_list(op);
             if (searched && (i->storage[searched].list_home || i->storage[searched].slice_home))
                 name = format("typed %s scalar list %s", i->storage[searched].packed || (i->storage[searched].list_home && !i->storage[searched].borrowed_list) ?

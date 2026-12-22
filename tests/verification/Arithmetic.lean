@@ -535,4 +535,17 @@ theorem replacementPrefixFits (gaps restGaps matched restMatches replacement : N
     gaps + matched * replacement ≤
       gaps + matched * replacement + restGaps + restMatches * replacement := by omega
 
+/-- Round direct scalar frame storage up to the existing 16-byte frame
+alignment. Both a scalar access and a final full-word zero store fit. -/
+theorem fixedFrameRounding (payload : Nat) (fits : payload ≤ 524288) :
+    payload ≤ (payload + 15) / 16 * 16 ∧
+    (payload + 15) / 16 * 16 < payload + 16 ∧
+    (payload + 7) / 8 * 8 ≤ (payload + 15) / 16 * 16 ∧
+    (payload + 15) / 16 * 16 ≤ 524288 := by omega
+
+theorem fixedFrameElement (count width index : Nat) (inside : index < count) :
+    index * width + width ≤ count * width := by
+  have next : index + 1 ≤ count := by omega
+  simpa [Nat.add_mul] using Nat.mul_le_mul_right width next
+
 end Quicksand

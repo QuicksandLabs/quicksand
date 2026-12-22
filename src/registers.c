@@ -12,6 +12,7 @@
 #include "text_loan.h"
 #include "argument_layout.h"
 #include "text_result.h"
+#include "direct_array_layout.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -3284,9 +3285,15 @@ void argument_storage(Instance *fn) {
         size_t bytes = fixed ? array_payload(layout, stack_type(op), capacity) :
                        layout ? row_payload(layout, capacity) : capacity * element_bytes(element(stack_type(op)));
         if (fixed) {
-            if (bytes > MAX_STACK - ALLOCATION_ALIGNMENT) error(op->token, "fixed storage exceeds the stack limit");
             fn->arrays = true;
-            bytes += ALLOCATION_ALIGNMENT;
+            if (fn->storage[op->dst].fixed_array) {
+                if (!direct_array_bytes(capacity, element_bytes(element(stack_type(op))), &bytes))
+                    error(op->token, "fixed storage exceeds the stack limit");
+            } else {
+                if (bytes > MAX_STACK - ALLOCATION_ALIGNMENT)
+                    error(op->token, "fixed storage exceeds the stack limit");
+                bytes += ALLOCATION_ALIGNMENT;
+            }
         }
         if (!capacity && op->contract) bytes = MANAGED_PREFIX;
         if (bytes <= MAX_STACK) bytes = (bytes + 15) & ~(size_t)15;
@@ -3322,11 +3329,102 @@ static bool whole_storage(Instance *fn, int slot) {
     return slot > 0 && fn->storage[slot].text_home;
 }
 
+static bool fixed_array_origin(Instance *fn, Instruction *op) {
+    return op->op == ARRAY_STORAGE && op->native && !op->contract &&
+           !(op->imm & (PACK_OWNED | PACK_LAZY)) && scalar_list_type(instruction_type(op->imm)) &&
+           (array_mode(op->imm) == ARRAY_ZERO || array_mode(op->imm) == ARRAY_VALUES) &&
+           op->dst > fn->arguments && op->dst < fn->slots && !op->inactive && !op->pins;
+}
+
+static bool fixed_array_transfer(Instance *fn, Instruction *op) {
+    Instruction *drop = op->next;
+    return op->op == COPY && scalar_list_type((Type)op->imm) && !op->native &&
+           op->a > fn->arguments && op->a < fn->slots && op->dst > fn->arguments &&
+           op->dst < fn->slots && op->a != op->dst && !op->b && !op->c &&
+           drop && drop->op == DROP && drop->dst == op->a &&
+           !op->target && !drop->target && !op->reasons && !drop->reasons &&
+           !op->inactive && !drop->inactive && !op->pins && !drop->pins && op->profile == drop->profile;
+}
+
+static void fixed_block_range(TextOrigin *groups, int slots, int first, int count) {
+    if (!first || !count) return;
+    if (first < 0 || first >= slots || count < 0 || count > slots - first) {
+        for (int j = 1; j < slots; ++j) groups[j].blocked = true;
+        return;
+    }
+    for (int j = first; j < first + count; ++j)
+        groups[text_origin_root(groups, j)].blocked = true;
+}
+
+static void select_fixed_arrays(Instance *fn, Range *ranges, Program *program) {
+    if (!fn->arrays || fn->resources || fn->needs_cleanup ||
+        fn->pointers || fn->directives || fn->tail_slots || fn->tail_loop ||
+        program->arch != ARCH_AMD64 || program->coverage || program->testing || program->has_tasks ||
+        program->contexts || program->cpu_regions) return;
+    TextOrigin *groups = allocate((size_t)fn->slots * sizeof(*groups));
+    Instruction **origin = allocate((size_t)fn->slots * sizeof(*origin));
+    for (int j = 0; j < fn->slots; ++j) groups[j].parent = j;
+    int operations = 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++operations;
+        if (fixed_array_transfer(fn, op)) text_origin_link(groups, op->a, op->dst);
+    }
+    int *rewind = allocate((size_t)(operations + 1) * sizeof(*rewind));
+    int pc = 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        if (op->target && op->op != LABEL && op->target->position < (size_t)pc)
+            rewind[op->target->position] = pc;
+    }
+    text_loan_rewinds(rewind, operations);
+    pc = 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        if (!fixed_array_origin(fn, op)) continue;
+        int root = text_origin_root(groups, op->dst);
+        if (origin[root] || rewind[pc] >= pc) groups[root].blocked = true;
+        else origin[root] = op;
+    }
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->op >= KEEP_ALIVE || op->op == IF_TAG || op->op == IF_REASON || fixed_array_transfer(fn, op)) continue;
+        int output = argument_outputs(op), input = argument_inputs(op);
+        int other = op->op == DB_WRITE ? (int)op->imm :
+                    op->op == VIEW || op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+        int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+        bool origin_definition = fixed_array_origin(fn, op);
+        bool drop = op->op == DROP && !op->target && !op->reasons && !op->pins;
+        bool write = op->op == SET && op->native && !op->contract && !path_indices(op) && !op->c &&
+                     scalar_list_type(instruction_type(op->imm));
+        bool read = op->native && !op->c && (op->op == GET || op->op == CHECK_INDEX ||
+                    op->op == PREFETCH || op->op == LENGTH || op->op == ITER_BEGIN ||
+                    op->op == ITER_END || op->op == ITER_LOAD || op->op == ITER_NEXT);
+        if (!origin_definition && !drop && !write) fixed_block_range(groups, fn->slots, op->dst, output);
+        if (!read) fixed_block_range(groups, fn->slots, op->a, input);
+        fixed_block_range(groups, fn->slots, op->b, other);
+        fixed_block_range(groups, fn->slots, op->c, third);
+    }
+    for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+        int root = text_origin_root(groups, j);
+        if (!origin[root] || groups[root].blocked) continue;
+        Storage *slot = fn->storage + j;
+        if (slot->text_home || slot->list_home || slot->slice_home || slot->reg || ranges[j].group ||
+            ranges[j].scalar || ranges[j].compact_word || ranges[j].packet_home)
+            groups[root].blocked = true;
+    }
+    for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+        int root = text_origin_root(groups, j);
+        if (!origin[root] || groups[root].blocked) continue;
+        fn->storage[j].fixed_array = fn->storage[j].packed = true;
+        fn->storage[j].fixed_origin = origin[root];
+        ranges[j].pinned = true;
+    }
+}
+
 static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
     if ((fn->arguments && !fn->typed_arguments) || fn->tail_slots || fn->tail_loop || fn->resources || fn->needs_cleanup ||
-        fn->pin_slots || fn->arrays || fn->directives || fn->receiver_result != UNKNOWN) return false;
+        fn->pin_slots || fn->directives || fn->receiver_result != UNKNOWN) return false;
     for (int j = 1; j < fn->slots; ++j)
-        if (ranges[j].pinned && !ranges[j].compact_word && fn->storage[j].text_home != TEXT_HOME_SPAN &&
+        if (ranges[j].pinned && !ranges[j].compact_word && !fn->storage[j].fixed_array && fn->storage[j].text_home != TEXT_HOME_SPAN &&
             !compact_list_storage(&fn->storage[j])) return false;
     for (Instruction *op = fn->first; op; op = op->next) {
         if (op->pins || op->resource || (op->callee && !op->callee->compact_call) || op->dispatch || op->tail || path_indices(op)) return false;
@@ -3343,13 +3441,16 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (op->dst) return false;
             break;
         case TEXT: case TEXT16: case DROP:
-            if (!whole_storage(fn, op->dst) && !(op->op == DROP && compact_list_storage(&fn->storage[op->dst]))) return false;
+            if (!whole_storage(fn, op->dst) && !(op->op == DROP && (compact_list_storage(&fn->storage[op->dst]) || fn->storage[op->dst].fixed_array))) return false;
+            break;
+        case ARRAY_STORAGE:
+            if (!fn->storage[op->dst].fixed_array) return false;
             break;
         case NEW_LIST:
             if (!compact_list_storage(&fn->storage[op->dst])) return false;
             break;
         case APPEND: case SET:
-            if (!compact_list_storage(&fn->storage[op->dst])) return false;
+            if (!compact_list_storage(&fn->storage[op->dst]) && !fn->storage[op->dst].fixed_array) return false;
             break;
         case POP: case REMOVE: case INSERT: case REVERSE: case SORT:
             if (!packed_mutation_list(op) || !compact_list_storage(&fn->storage[packed_mutation_list(op)])) return false;
@@ -3370,7 +3471,7 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (!packed_reduction(op) || !compact_list_storage(&fn->storage[op->a])) return false;
             break;
         case GET: case CHECK_INDEX: case PREFETCH: case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT:
-            if (!compact_list_storage(&fn->storage[op->a]) || !op->native) return false;
+            if ((!compact_list_storage(&fn->storage[op->a]) && !fn->storage[op->a].fixed_array) || !op->native) return false;
             break;
         case TRANSCODE:
             if (!native_text_transform(fn, op) || fn->storage[op->dst].text_home != TEXT_HOME_OWNED ||
@@ -3408,9 +3509,10 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (!typed_scalar_print(op) && !whole_storage(fn, op->a) && !compact_list_storage(&fn->storage[op->a])) return false;
             break;
         case LENGTH:
-            if (!whole_storage(fn, op->a) && !compact_list_storage(&fn->storage[op->a])) return false;
+            if (!whole_storage(fn, op->a) && !compact_list_storage(&fn->storage[op->a]) && !fn->storage[op->a].fixed_array) return false;
             break;
         case COPY:
+            if (fn->storage[op->dst].fixed_array && fn->storage[op->a].fixed_array) break;
             if (whole_storage(fn, op->a) && whole_storage(fn, op->dst)) break;
             if (compact_list_storage(&fn->storage[op->a]) && compact_list_storage(&fn->storage[op->dst])) break;
             if (!op->native || vector_op(op)) return false;
@@ -3549,6 +3651,7 @@ void assign_storage(Instance *fn, Program *program) {
     LoopWindow *loops;
     bool leaf = true, drops = false;
     bool vectors = usage(fn, ranges, &loops, &leaf, &drops, program->arch == ARCH_AMD64 && !program->coverage);
+    select_fixed_arrays(fn, ranges, program);
     for (int j = 1; j <= fn->arguments; ++j)
         if (typed_text_argument(fn, j - 1) &&
             fn->storage[j].text_home != (typed_text_span_argument(fn, j - 1) ? TEXT_HOME_SPAN : TEXT_HOME_STATIC))
@@ -3584,7 +3687,7 @@ void assign_storage(Instance *fn, Program *program) {
                    !program->testing && descriptor_free_frame(fn, ranges);
     for (int j = compact ? 1 : 0; j < fn->slots; ++j) {
         if (!j || (j <= fn->arguments && !fn->typed_arguments) ||
-            (ranges[j].pinned && !ranges[j].compact_word && fn->storage[j].text_home != TEXT_HOME_SPAN &&
+            (ranges[j].pinned && !ranges[j].compact_word && !fn->storage[j].fixed_array && fn->storage[j].text_home != TEXT_HOME_SPAN &&
             !compact_list_storage(&fn->storage[j])))
             fn->storage[j].offset = fn->full_slots++ * SLOT_SIZE;
         if (fn->storage[j].reg && fn->storage[j].reg != IMMEDIATE)

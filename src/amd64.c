@@ -780,6 +780,9 @@ static unsigned native_loop_alignment(const Instruction *head) {
 
 static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (omitted_check(op)) return;
+    if ((op->op == DROP && e->function->storage[op->dst].fixed_array) ||
+        (op->op == COPY && e->function->storage[op->dst].fixed_array &&
+         e->function->storage[op->a].fixed_array)) return;
     if (op->op == DROP && (e->frame_mode != FULL_FRAME || e->function->storage[op->dst].borrowed_list)) return;
     unsigned text_home = (op->op == TEXT || op->op == TEXT16 || op->op == DROP || op->op == COPY || op->op == INPUT ||
                           op->op == CONCAT || op->op == TEXT_EXTEND || op->op == TEXT_JOIN) ?

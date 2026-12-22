@@ -831,6 +831,15 @@ static void convert_scalar(Encoder *e, Instruction *op) {
     }
 }
 
+static unsigned direct_array_count(Encoder *e, int slot) {
+    const Instruction *origin = e->function->storage[slot].fixed_origin;
+    return (unsigned)(origin->imm >> 32);
+}
+
+static unsigned direct_array_offset(Encoder *e, int slot) {
+    return e->function->storage[slot].fixed_origin->scratch;
+}
+
 static bool compact_sequence(Encoder *e, int slot) {
     Storage *v = &e->function->storage[slot];
     return v->list_home || v->slice_home;
@@ -850,6 +859,10 @@ static bool short_sequence_length(Encoder *e, int slot) {
 }
 
 static void sequence_length(Encoder *e, unsigned reg, int slot) {
+    if (e->function->storage[slot].fixed_array) {
+        load_constant(e, reg, direct_array_count(e, slot));
+        return;
+    }
     stack_operand(e, 0x8b, reg, sequence_length_offset(e, slot), !short_sequence_length(e, slot));
 }
 
@@ -865,6 +878,15 @@ static void position(Encoder *e, Instruction *op, unsigned base) {
     int slot = op->op == SET || op->op == ROW_SET || op->op == PAR_STORE ? op->dst : op->a;
     unsigned length = base + (compact_sequence(e, slot) ? 8 : 16);
     load_scalar(e, CX, op->b);
+    if (e->function->storage[slot].fixed_array) {
+        unsigned count = direct_array_count(e, slot);
+        if (op->imm & RELATIVE) binary_immediate(e, CX, 0, count, true);
+        if (op->reasons & (1u << P_INDEX)) {
+            binary_immediate(e, CX, 7, count, true);
+            branch(e, 0x83, &slow_path(e, op, P_INDEX)->start);
+        }
+        return;
+    }
     if (short_sequence_length(e, slot)) {
         if ((op->imm & RELATIVE) || (op->reasons & (1u << P_INDEX)))
             sequence_length(e, AX, slot);
@@ -911,10 +933,15 @@ static void dynamic_stride(Encoder *e, unsigned reg, int slot, bool multiply) {
 }
 
 static int indexed_address(Encoder *e, Instruction *op) {
+    Storage source = e->function->storage[op->a];
+    if (source.fixed_array) {
+        position(e, op, 0);
+        frame_access(e, 0x8d, DX, direct_array_offset(e, op->a));
+        return __builtin_ctz(element_bytes(element(instruction_type(op->imm))));
+    }
     unsigned base = displacement(e, op->a);
     position(e, op, base);
     int scale = 0;
-    Storage source = e->function->storage[op->a];
     if (source.packed)
         scale = __builtin_ctz(element_bytes(element(instruction_type(op->imm))));
     else if (source.dynamic_slice) dynamic_stride(e, CX, op->a, true);
@@ -932,6 +959,15 @@ static int indexed_address(Encoder *e, Instruction *op) {
 }
 
 static void prefetch_data(Encoder *e, Instruction *op) {
+    if (!op->b && e->function->storage[op->a].fixed_array) {
+        unsigned locality = (op->imm >> 24) & 3;
+        unsigned hint = locality ? 4 - locality : 0;
+        frame_access(e, 0x8d, DX, direct_array_offset(e, op->a));
+        encode(e, 0x0f, 0x18);
+        element_address(e, hint, DX, -1, 0);
+        return;
+    }
+
     unsigned locality = (op->imm >> 24) & 3;
     unsigned hint = locality ? 4 - locality : 0;
     Label *done = NULL;
@@ -997,9 +1033,20 @@ static unsigned get(Encoder *e, Instruction *op) {
 
 static unsigned cursor(Encoder *e, Instruction *op) {
     unsigned reg = e->function->storage[op->dst].reg;
+    unsigned stride = element_bytes(element(instruction_type(op->imm)));
+    if (e->function->storage[op->a].fixed_array) {
+        unsigned offset = direct_array_offset(e, op->a);
+        if (op->op == ITER_BEGIN || op->op == ITER_END) {
+            if (op->op == ITER_END) offset += direct_array_count(e, op->a) * stride;
+            frame_access(e, 0x8d, reg, offset);
+        } else {
+            load_scalar(e, reg, op->b);
+            binary_immediate(e, reg, 0, op->cursor_bytes ? op->cursor_bytes : stride, true);
+        }
+        return reg;
+    }
     unsigned base = displacement(e, op->a);
     bool packed = e->function->storage[op->a].packed;
-    unsigned stride = element_bytes(element(instruction_type(op->imm)));
     if (op->op == ITER_BEGIN) {
         memory(e, 0x8b, reg, base);
         slice_offset(e, reg, op->a);
@@ -1114,6 +1161,26 @@ static void fixed_array(Encoder *e, Instruction *op) {
     Type type = element(instruction_type(op->imm));
     unsigned stride = element_bytes(type), count = (unsigned)(op->imm >> 32);
     unsigned payload = count * stride;
+    if (e->function->storage[op->dst].fixed_array) {
+        unsigned elements = op->scratch;
+        frame_access(e, 0x8d, DX, elements);
+        if (array_mode(op->imm) == ARRAY_VALUES) {
+            for (unsigned j = 0; j < count; ++j)
+                write_numeric(e, op->a + (int)j, type, -1, j * stride, false);
+        } else if (payload <= 32) {
+            encode(e, 0x31, 0xc0);
+            for (unsigned j = 0; j < payload; j += 8) memory(e, 0x89, AX, elements + j);
+        } else {
+            copy_register(e, AX, DI, true);
+            copy_register(e, DI, DX, true);
+            copy_register(e, DX, AX, true);
+            encode(e, 0x31, 0xc0);
+            immediate(e, CX, (payload + 7) / 8);
+            encode(e, 0xf3, 0x48, 0xab);
+            copy_register(e, DI, DX, true);
+        }
+        return;
+    }
     unsigned header = op->scratch + ALLOCATION_ALIGNMENT - ALLOCATION_HEADER;
     unsigned elements = header + ALLOCATION_HEADER;
     unsigned base = displacement(e, op->dst);
@@ -1148,6 +1215,13 @@ static void fixed_array(Encoder *e, Instruction *op) {
 }
 
 static void write_element(Encoder *e, Instruction *op) {
+    if (e->function->storage[op->dst].fixed_array) {
+        Type type = element(instruction_type(op->imm));
+        position(e, op, 0);
+        frame_access(e, 0x8d, DX, direct_array_offset(e, op->dst));
+        write_numeric(e, op->a, type, __builtin_ctz(element_bytes(type)), 0, (op->imm & STREAM_STORE) != 0);
+        return;
+    }
     unsigned base = displacement(e, op->dst);
     if (op->op == PAR_STORE) {
         Type type = element(instruction_type(op->imm));
@@ -1704,7 +1778,8 @@ static void emit_machine_op(Encoder *e, Instruction *op) {
         if (!out.memory_operand) store_scalar(e, op->dst, get(e, op));
         return;
     case CHECK_INDEX:
-        if (op->reasons & (1u << P_INDEX)) position(e, op, displacement(e, op->a));
+        if (op->reasons & (1u << P_INDEX))
+            position(e, op, e->function->storage[op->a].fixed_array ? 0 : displacement(e, op->a));
         return;
     case PREFETCH: prefetch_data(e, op); return;
     case ITER_BEGIN: case ITER_END: case ITER_NEXT: store_scalar(e, op->dst, cursor(e, op)); return;

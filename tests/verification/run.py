@@ -25,7 +25,7 @@ INVENTORY = (
      "Prove register assignment, complete lowering, ELF assembly and cross-target execution"),
     ("Independent final x86-64 image", "Optional pinned Rattle ELF parser and decoder; kernel-checked exact canonical literal and closed checked arithmetic main source/image certificates and conditional total model execution theorem; portable decoding, movable loaded mapping, one mapped stack slot, actual Linux exit syscall; malformed and wrong-result rejection",
      "Discharge initial stack growth and environmental assumptions, extend beyond closed arithmetic exits, and prove compiler correctness; C16 remains open"),
-    ("Typed native frame storage", "Lean slot-boundary, packed-list and dynamic-slice slot disjointness, scalar call register and stack bounds, zero-fill, descriptor-free frame and copy/move reference-count, static-pointer region, text-growth and affix arithmetic, discarded-outcome models; bounded C frame, packed-list and dynamic-slice slots, scalar call placement/stack, text-length and affix arithmetic, direct C and emitted ABI tests",
+    ("Typed native frame storage", "Lean slot-boundary, packed-list and dynamic-slice slot disjointness, scalar call register and stack bounds, zero-fill, descriptor-free frame and copy/move reference-count, static-pointer region, text-growth and affix arithmetic, discarded-outcome models; bounded C frame, direct fixed-array payload and scalar access bounds, packed-list and dynamic-slice slots, scalar call placement/stack, text-length and affix arithmetic, direct C and emitted ABI tests",
      "Prove slot classification, pointer lifetime and cleanup against actual emitted code"),
     ("Whole-text join layout", "Lean cumulative length and copy bounds; bounded C checked accumulation and span alias rebasing; native tests of growth, aliases and failure",
      "Prove pointer ownership and actual byte copies end to end"),
@@ -118,6 +118,8 @@ def commands(tool, large):
             yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
                    "--unwind", "10", "--quiet", "-D", f"TRIM_ENCODING={encoding}", "tests/verification/native_trim.c"]
         yield [*checked, "tests/verification/text_replace.c"]
+        for width in (0, 1, 2, 4, 8):
+            yield [*checked, "-D", f"DIRECT_WIDTH={width}", "tests/verification/direct_array.c"]
     elif tool == "eva":
         yield [*FRAMAC, "-eva", "-eva-precision", "4", "-eva-slevel", "65536", RELOCATION]
         yield [*FRAMAC, "-eva", "-eva-precision", "2", "-eva-slevel", "64",

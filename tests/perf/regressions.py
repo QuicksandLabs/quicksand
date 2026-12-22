@@ -33,6 +33,29 @@ def workloads(size):
     index_total = 12 * blocks * blocks - blocks + 8 * blocks * min(tail, 2) + sum(range(1, min(tail, 2) + 1))
     checksum = (index_total * 1664525 + selected * 1013904223) & 0x7fffffff
     return {
+        "fixed-array-local-frames": Case(f"""
+work(int n) {{
+    int values[9] = [1,2,3,4,5,6,7,8,9]
+    int64 total = 0
+    for i in 1..n {{
+        at = i & 7
+        values[at] = i & 255
+        total += values[at] + values[-1]
+    }}
+    return total
+}}
+print(work({size}))
+""", f"{size * 9 + (size // 256) * 32640 + sum(range(1, size % 256 + 1))}\n".encode()),
+        "fixed-array-call-frames": Case(f"""
+work(int x) {{
+    int values[5] = [x,x+1,x+2,x+3,x+4]
+    values[2] = x+1
+    return values[0]+values[2]+values[4]
+}}
+int64 total=0
+for i in 1..{loops} {{ total += work(i) }}
+print(total)
+""", f"{3 * loops * (loops + 1) // 2 + 5 * loops}\n".encode()),
         "filter-fixed": Case(f"""
 n = {size}
 wrap int total = sum((wrap int)i * 1664525 + 1013904223 for i in 1..n if (i & 7) < 3)

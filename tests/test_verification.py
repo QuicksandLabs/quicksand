@@ -138,7 +138,13 @@ class Verification(unittest.TestCase):
 
     def test_esbmc_covers_the_whole_window(self):
         for large in (False, True):
-            relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, formats, *views, search, wide_search, scalar_search, comparison, mutation, divide, relation, encoding, spread, validation, trim8, trim16, replace = commands("esbmc", large)
+            all_commands = list(commands("esbmc", large))
+            direct_arrays = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/direct_array.c"]
+            self.assertEqual(len(direct_arrays), 5)
+            for width, command in zip((0, 1, 2, 4, 8), direct_arrays):
+                self.assertIn(f"DIRECT_WIDTH={width}", command)
+                self.assertIn("--unsigned-overflow-check", command)
+            relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, formats, *views, search, wide_search, scalar_search, comparison, mutation, divide, relation, encoding, spread, validation, trim8, trim16, replace = [cmd for cmd in all_commands if cmd[-1] != "tests/verification/direct_array.c"]
             size = int(relocation[relocation.index("-D") + 1].split("=")[1])
             self.assertEqual(size, 32 if large else 8)
             self.assertGreater(int(relocation[relocation.index("--unwind") + 1]), size)

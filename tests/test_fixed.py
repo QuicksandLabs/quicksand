@@ -4,6 +4,45 @@ from support import CompilerCase
 
 
 class FixedStorage(CompilerCase):
+    def test_unique_fixed_arrays_use_direct_frame_without_descriptor(self):
+        source = """
+work(int index) {
+    int values[9] = [2,4,6,8,10,12,14,16,18]
+    values[index] = 99
+    return values[index],values[-1],values.len()
+}
+print(work(3))
+match work(9) { panic(e) => print(e) ok(v) => print(v) }
+"""
+        self.source(source)
+        expected = b"(99, 18, 9)\nOutOfBounds\n"
+        for target in ("x86-64-v1", "x86-64-v2", "x86-64-v3"):
+            self.assertEqual(self.command("run","--target="+target).stdout, expected)
+        lower = self.command("lower").stdout
+        self.assertIn(b"descriptor-free frame", lower)
+        self.assertIn(b"direct fixed-array store, no copy on write", lower)
+        self.assertNotIn(b"copy on write", lower.replace(b"no copy on write",b""))
+        self.assertEqual(self.command("run","--no-cache").stdout, expected)
+
+    def test_direct_fixed_arrays_preserve_aliasing_and_repeat_fallback(self):
+        self.source("""
+work(int n) {
+    mut int values[4] = [1,2,3,4]
+    let held = values[1:]
+    values[1] = n
+    return held[0],values[1]
+}
+repeat() {
+    int total = 0
+    for i in 1..5 { int a[4] = [i,2,3,4]; total += a[0] }
+    return total
+}
+print(work(99),repeat())
+""")
+        self.assertEqual(self.command("run").stdout,b"(2, 99) 15\n")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"(2, 99) 15\n")
+        self.assertNotIn(b"descriptor-free frame", self.command("lower").stdout)
+
     def test_native_initialization_of_scalars_and_zeroes(self):
         cases = [
             ("bool", "true, false, true"),
