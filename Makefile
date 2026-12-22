@@ -6,6 +6,12 @@ WARN = -std=c17 -Wall -Wextra -Wpedantic -Werror -Wformat=2 -Wshadow
 THREADS = -pthread
 TEST_JOBS ?= 1
 FUZZ_JOBS ?= 4
+FUZZ_MODE ?= fork
+ifneq ($(FUZZ_MODE),fork)
+ifneq ($(FUZZ_MODE),exec)
+$(error FUZZ_MODE must be fork or exec)
+endif
+endif
 QUICK_TESTS ?= test_compiler test_fuzz_runner test_validation_runner test_verification
 QUICK_FUZZ_CASES ?= 256
 QUICK_FUZZ_START ?= 0
@@ -199,6 +205,16 @@ build/san-%.o: src/%.c Makefile | build
 build/qs-sanitize: $(SANITIZED)
 	$(CC) $(SAN) $(THREADS) -no-pie $^ -o $@
 
+# Link the same sanitized compiler as the ordinary executable, with its
+# entry point renamed solely for a fresh-process test driver.
+build/fuzz-main.o: src/main.c Makefile | build
+	$(CC) $(CPPFLAGS) $(WARN) $(SAN) $(THREADS) -ffp-contract=off -Dmain=qs_compiler_main -MMD -MP -c $< -o $@
+
+build/qs-fuzz-fork: tests/fuzz_fork.c $(patsubst build/san-main.o,build/fuzz-main.o,$(SANITIZED))
+	$(CC) $(CPPFLAGS) $(WARN) $(SAN) $(THREADS) -no-pie $^ -o $@
+
+FUZZ_DRIVER = $(if $(filter fork,$(FUZZ_MODE)),build/qs-fuzz-fork)
+
 build/numeric-sanitize: tests/numeric.c src/numeric.h src/decimal_integer.h src/types.h src/native_fma.h | build
 	$(CC) $(CPPFLAGS) $(WARN) $(SAN) -no-pie $< -o $@ -lm
 
@@ -243,13 +259,13 @@ sanitize: $(SANITIZE_ARTIFACTS)
 	./build/risc-sanitize
 	QS=build/qs-sanitize QS_IMAGE_TEST=build/artifacts-sanitize QS_DIGEST_TEST=build/digest-sanitize python3 -B tests/run_tests.py --jobs $(TEST_JOBS)
 
-release-build: $(TEST_ARTIFACTS) $(SANITIZE_ARTIFACTS)
+release-build: $(TEST_ARTIFACTS) $(SANITIZE_ARTIFACTS) $(FUZZ_DRIVER)
 
 release-check:
 	python3 -B tests/release.py $(RELEASE_ARGS)
 
-fuzz: build/qs-sanitize
-	QS=build/qs-sanitize python3 -B tests/fuzz.py --cases $(FUZZ_CASES) --jobs $(FUZZ_JOBS)
+fuzz: build/qs-sanitize $(FUZZ_DRIVER)
+	QS=build/qs-sanitize python3 -B tests/fuzz.py --cases $(FUZZ_CASES) --jobs $(FUZZ_JOBS) $(if $(FUZZ_DRIVER),--fork-driver $(FUZZ_DRIVER))
 
 examples: qs
 	python3 -B tests/example_runner.py $(EXAMPLE_ARGS)
@@ -313,5 +329,5 @@ build/runtime-test build/team-test: $(RUNTIME_TEST) $(RUNTIME_HEADERS) | build
 build/runtime-sanitize build/team-sanitize: $(RUNTIME_TEST) $(RUNTIME_HEADERS) | build
 	$(CC) $(CPPFLAGS) $(WARN) $(SAN) $(THREADS) -no-pie -DQS_ASAN -Iruntime $(filter %.c %.S,$^) -o $@
 
-DEPS = $(OBJECTS) $(SANITIZED) $(RACE_OBJECTS) $(RUNTIME) $(V3) $(TEAM) $(TEAM_V3) $(NUMA) $(NUMA_TEAM)
+DEPS = $(OBJECTS) $(SANITIZED) build/fuzz-main.o $(RACE_OBJECTS) $(RUNTIME) $(V3) $(TEAM) $(TEAM_V3) $(NUMA) $(NUMA_TEAM)
 -include $(sort $(DEPS:.o=.d))

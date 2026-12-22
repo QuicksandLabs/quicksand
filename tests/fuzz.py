@@ -1,7 +1,11 @@
 import argparse
 import concurrent.futures
+import itertools
 import os
 import random
+import select
+import signal
+import threading
 import subprocess
 import tempfile
 from pathlib import Path
@@ -117,17 +121,77 @@ def mutate(index):
     return code
 
 
-def check(case):
+class ForkCompiler:
+    def __init__(self, driver):
+        self.driver = Path(driver).resolve()
+        self.local = threading.local()
+        self.clients = []
+        self.lock = threading.Lock()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        failed = False
+        for client in self.clients:
+            try:
+                client.stdin.close()
+                client.wait(timeout=1)
+            except (BrokenPipeError, subprocess.TimeoutExpired):
+                try:
+                    os.killpg(client.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                client.wait()
+            finally:
+                client.stdout.close()
+            failed |= client.returncode != 0
+        if failed and exc[0] is None:
+            raise RuntimeError("fork driver failed during cleanup")
+
+    def __call__(self, folder):
+        client = getattr(self.local, "client", None)
+        if client is None:
+            client = subprocess.Popen([self.driver], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      start_new_session=True)
+            self.local.client = client
+            with self.lock:
+                self.clients.append(client)
+        target = os.fsencode(folder)
+        if b"\n" in target:
+            raise ValueError("fuzz scratch path must not contain a newline")
+        client.stdin.write(target + b"\n")
+        client.stdin.flush()
+        if not select.select([client.stdout], [], [], 10)[0]:
+            raise TimeoutError("fork driver did not report a compiler termination")
+        response = client.stdout.readline()
+        if not response:
+            raise RuntimeError("fork driver exited before reporting compiler termination")
+        try:
+            code = int(response)
+        except ValueError as error:
+            raise RuntimeError("invalid fork driver response") from error
+        log = Path(folder).parent / ".fuzz-diagnostics"
+        return code, log.read_bytes() if log.is_file() else b""
+
+
+def exec_compiler(folder):
+    result = subprocess.run([QS, "build", "--no-cache"], cwd=folder, capture_output=True, timeout=8)
+    return result.returncode, result.stderr
+
+
+def check(case, compiler=exec_compiler):
     index, code = case
-    with tempfile.TemporaryDirectory() as folder:
-        path = Path(folder) / "main.q"
-        path.write_bytes(code)
-        result = subprocess.run([QS, "build", "--no-cache"], cwd=folder, capture_output=True, timeout=8)
-        if result.returncode not in (0, 1) or b"Sanitizer" in result.stderr or b"runtime error:" in result.stderr:
-            raise AssertionError((index, code[:300], result.returncode, result.stderr[:1500]))
-        if (Path(folder) / "main").exists() != (result.returncode == 0):
+    with tempfile.TemporaryDirectory() as scratch:
+        folder = Path(scratch) / "case"
+        folder.mkdir()
+        (folder / "main.q").write_bytes(code)
+        status, diagnostics = compiler(folder)
+        if status not in (0, 1) or b"Sanitizer" in diagnostics or b"runtime error:" in diagnostics:
+            raise AssertionError((index, code[:300], status, diagnostics[:1500]))
+        if (Path(folder) / "main").exists() != (status == 0):
             raise AssertionError((index, "wrong output publication"))
-        return result.returncode
+        return status
 
 
 def cases(count, start=0):
@@ -153,14 +217,34 @@ def cases(count, start=0):
     )
 
 
+def run_cases(inputs, jobs, compiler=exec_compiler):
+    pending = iter(inputs)
+    outcomes = []
+    pool = concurrent.futures.ThreadPoolExecutor(jobs)
+    try:
+        while batch := list(itertools.islice(pending, 128 * jobs)):
+            outcomes.extend(pool.map(lambda case: check(case, compiler), batch))
+        return outcomes
+    finally:
+        # Do not submit the remainder of a corpus after finding a failure.
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--cases", type=int, default=2000)
     parser.add_argument("--start", type=int, default=0, help="first deterministic mutation index")
     parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--fork-driver", type=Path, help="sanitizer test driver; each case still forks a clean compiler")
+    parser.add_argument("--results", type=Path, help="write per-case exit statuses in deterministic order")
     args = parser.parse_args()
     if args.start < 0 or args.cases < 0 or args.jobs < 1:
         parser.error("start and case count must be nonnegative; jobs must be positive")
-    with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-        results = list(pool.map(check, cases(args.cases, args.start)))
+    if args.fork_driver:
+        with ForkCompiler(args.fork_driver) as compiler:
+            results = run_cases(cases(args.cases, args.start), args.jobs, compiler)
+    else:
+        results = run_cases(cases(args.cases, args.start), args.jobs)
+    if args.results:
+        args.results.write_bytes(bytes(results))
     print(f"{len(results)} mutation and depth cases, {sum(results)} safely rejected")

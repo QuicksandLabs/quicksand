@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from release import MARKER, compiler_command, run_stage, snapshot, worker_counts
+from release import MARKER, compiler_command, make_command, run_stage, snapshot, worker_counts
 
 
 class ReleaseRunnerTests(unittest.TestCase):
@@ -16,10 +16,23 @@ class ReleaseRunnerTests(unittest.TestCase):
             self.assertEqual(sum(worker_counts(stages, jobs).values()), jobs)
         self.assertEqual(set(worker_counts(stages, 2).values()), {1})
         self.assertEqual(worker_counts(stages, 10),
-                         {"fuzz": 4, "sanitize": 3, "gcc-test": 1, "examples": 1, "clang-test": 1})
+                         {"fuzz": 3, "sanitize": 3, "gcc-test": 2, "examples": 1, "clang-test": 1})
+        self.assertEqual(worker_counts(["fuzz", "sanitize", "gcc-test"], 9),
+                         {"fuzz": 3, "sanitize": 4, "gcc-test": 2})
+        self.assertGreaterEqual(worker_counts(["fuzz", "sanitize", "gcc-test"], 9, "exec")["fuzz"],4)
         with_proof = [*stages, "proof"]
         self.assertEqual(sum(worker_counts(with_proof, 12).values()), 12)
         self.assertGreaterEqual(worker_counts(with_proof, 12)["proof"], 2)
+
+    def test_make_jobserver_is_portable(self):
+        from unittest.mock import patch
+        for output, expected in (
+            ("GNU Make 4.4.1\n", ["make","--jobserver-style=pipe"]),
+            ("GNU Make 4.3\n", ["make"]),
+            ("BSD make\n", ["make"]),
+        ):
+            with patch("release.subprocess.check_output", return_value=output):
+                self.assertEqual(make_command(), expected)
 
     def test_clean_snapshot_replaces_only_owned_lane(self):
         with tempfile.TemporaryDirectory() as path:

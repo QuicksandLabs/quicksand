@@ -1,5 +1,5 @@
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import fcntl
 import os
 from pathlib import Path
@@ -17,9 +17,9 @@ CLANG_TESTS = ("test_compiler", "test_lambdas", "test_native_integer",
                "test_stored_generators", "test_static_text", "test_verification", "test_release_runner", "test_runtime_sections")
 
 
-def worker_counts(lanes, capacity):
+def worker_counts(lanes, capacity, fuzz_mode="fork"):
     counts = {name: 1 for name in lanes}
-    weights = {"fuzz": 7, "sanitize": 4, "gcc-test": 2, "proof": 3}
+    weights = {"fuzz": 4 if fuzz_mode == "fork" else 7, "sanitize": 5, "gcc-test": 2, "proof": 3}
     heavy = [name for name in weights if name in counts]
     if heavy:
         for _ in range(max(0, capacity - len(lanes))):
@@ -81,11 +81,20 @@ def run_phases(stages, jobs, logs, env):
     with ThreadPoolExecutor(max_workers=min(jobs, len(stages))) as pool:
         work = [pool.submit(run_stage, stage, logs, env) for stage in stages]
         ok = True
-        for future in work:
+        for future in as_completed(work):
             name, status, elapsed, log = future.result()
             print(f"{name:14} {elapsed:7.2f} s {'PASS' if status == 0 else 'FAIL'}  {log}", flush=True)
             ok &= status == 0
     return ok
+
+
+def make_command():
+    version = subprocess.check_output(["make", "--version"], text=True).splitlines()[0].split()
+    if version[:2] == ["GNU", "Make"]:
+        numbers = version[2].split(".")
+        if tuple(map(int, numbers[:2])) >= (4, 4):
+            return ["make", "--jobserver-style=pipe"]
+    return ["make"]
 
 
 def compiler_command(command, cache):
@@ -110,6 +119,7 @@ def main():
     parser.add_argument("--verify-cache", action="store_true", help="reuse checked ESBMC results in the release output cache")
     parser.add_argument("--build-only", action="store_true", help="prepare cached objects; do not run tests")
     parser.add_argument("--smoke", action="store_true", help="only 256 mutations; not a release pass")
+    parser.add_argument("--fuzz-mode", choices=("fork", "exec"), default="fork", help="fresh child per case; exec also repeats process startup")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("jobs must be positive")
@@ -146,35 +156,43 @@ def main():
         clang_jobs = max(1, args.jobs // 4)
         gcc_jobs = max(1, args.jobs - clang_jobs)
         gcc_cc, clang_cc = compiler_command(args.gcc, cache), compiler_command(args.clang, cache)
+        make = make_command()
         print(f"{ref} | {args.jobs} workers | {'cached objects' if cache else 'uncached objects'}", flush=True)
         builds = [
-            ("gcc-build", gcc, ["make", f"-j{gcc_jobs}", gcc_cc, "release-build"]),
-            ("clang-build", clang, ["make", f"-j{clang_jobs}", clang_cc, "qs"]),
+            ("gcc-build", gcc, [*make, f"-j{gcc_jobs}", gcc_cc, "release-build", f"FUZZ_MODE={args.fuzz_mode}"]),
+            ("clang-build", clang, [*make, f"-j{clang_jobs}", clang_cc, "qs"]),
         ]
         if not run_phases(builds, args.jobs, logs, env):
             return 1
         if args.build_only:
             print("BUILDS PASSED (tests were not run)", flush=True)
             return 0
-        names = ["fuzz", "sanitize", "gcc-test", "examples", "clang-test"]
+        # Short example and Clang lanes end much earlier than the long
+        # suites. Finish them first rather than reserving idle worker slots
+        # for their entire duration.
+        short = [
+            ("examples", gcc, [*make, "-j1", gcc_cc, "examples", "EXAMPLE_ARGS=--coverage"]),
+            ("clang-test", clang, [sys.executable, "-B", "-m", "unittest", *CLANG_TESTS]),
+        ]
+        if not run_phases(short, args.jobs, logs, env):
+            return 1
+        names = ["fuzz", "sanitize", "gcc-test"]
         if args.verify or args.verify_large:
             names.append("proof")
-        split = worker_counts(names, args.jobs)
+        split = worker_counts(names, args.jobs, args.fuzz_mode)
         checks = [
-            ("fuzz", gcc, ["make", "-j1", gcc_cc, "fuzz", f"FUZZ_JOBS={split['fuzz']}",
-                           "FUZZ_CASES=256" if args.smoke else "FUZZ_CASES=50000"]),
-            ("sanitize", gcc, ["make", "-j1", gcc_cc, "sanitize", f"TEST_JOBS={split['sanitize']}"]),
-            ("gcc-test", gcc, ["make", "-j1", gcc_cc, "test", f"TEST_JOBS={split['gcc-test']}"]),
-            ("examples", gcc, ["make", "-j1", gcc_cc, "examples", "EXAMPLE_ARGS=--coverage"]),
-            ("clang-test", clang, [sys.executable, "-B", "-m", "unittest", *CLANG_TESTS]),
+            ("fuzz", gcc, [*make, "-j1", gcc_cc, "fuzz", f"FUZZ_JOBS={split['fuzz']}",
+                           "FUZZ_CASES=256" if args.smoke else "FUZZ_CASES=50000", f"FUZZ_MODE={args.fuzz_mode}"]),
+            ("sanitize", gcc, [*make, "-j1", gcc_cc, "sanitize", f"TEST_JOBS={split['sanitize']}"]),
+            ("gcc-test", gcc, [*make, "-j1", gcc_cc, "test", f"TEST_JOBS={split['gcc-test']}"]),
         ]
         if args.verify or args.verify_large:
             options = "--jobs " + str(split["proof"])
             if args.verify_cache:
                 options += " --cache-dir " + shlex.quote(str(work / "verification-cache"))
-            checks.append(("proof", gcc, ["make", "-j1", gcc_cc, "verify", "VERIFY_ARGS=" + options]))
+            checks.append(("proof", gcc, [*make, "-j1", gcc_cc, "verify", "VERIFY_ARGS=" + options]))
             if args.verify_large:
-                checks.append(("proof-large", gcc, ["make", "-j1", gcc_cc, "verify", "VERIFY_ARGS=" + options + " --large"]))
+                checks.append(("proof-large", gcc, [*make, "-j1", gcc_cc, "verify", "VERIFY_ARGS=" + options + " --large"]))
         if args.verify_large:
             large = checks.pop()
             ok = run_phases(checks, args.jobs, logs, env)
