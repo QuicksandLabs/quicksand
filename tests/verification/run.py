@@ -25,7 +25,7 @@ INVENTORY = (
      "Prove register assignment, complete lowering, ELF assembly and cross-target execution"),
     ("Independent final x86-64 image", "Optional pinned Rattle ELF parser and decoder; kernel-checked exact canonical literal, closed checked arithmetic and positive-int noinline identity and checked increment source/image certificates and conditional total model execution theorem; portable decoding, movable loaded mapping, one or three mapped stack words, actual nested CALL/RET, ADD/MOVSXD and Linux exit syscall; malformed and wrong-result rejection",
      "Discharge initial stack growth and environmental assumptions, extend beyond these restricted source and control-flow fragments, and prove compiler correctness; C16 remains open"),
-    ("Typed native frame storage", "Lean slot-boundary, packed-list and dynamic-slice slot disjointness, scalar call register and stack bounds, zero-fill, descriptor-free frame and copy/move reference-count, static-pointer region, text-growth and affix arithmetic, discarded-outcome models; bounded C frame, direct fixed-array payload and scalar access bounds, packed-list and dynamic-slice slots, scalar call placement/stack, text-length and affix arithmetic, direct C and emitted ABI tests",
+    ("Typed native frame storage", "Lean slot-boundary, packed-list and dynamic-slice slot disjointness, scalar call register and stack bounds, zero-fill, descriptor-free frame and copy/move reference-count, static-pointer region, text-growth and affix arithmetic, discarded-outcome models; bounded C frame, direct fixed-array payload, scalar access bounds and bounded live-interval branch-entry checks, packed-list and dynamic-slice slots, scalar call placement/stack, text-length and affix arithmetic, direct C and emitted ABI tests",
      "Prove slot classification, pointer lifetime and cleanup against actual emitted code"),
     ("Typed text repetition", "Lean ownership-origin soundness and retain arithmetic; bounded C ownership-edge closure over all two/three-node graphs, checked multiplication and doubling-copy progress; runtime alias, empty, unit-growth and allocation failure tests; Frama-C EVA length boundaries",
      "Prove complete pointer ownership, calling contract and exact byte copies"),
@@ -124,6 +124,9 @@ def commands(tool, large):
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind",
                str(6 if large else 4), "--quiet", "-D", f"OWNERSHIP_NODES={3 if large else 2}",
                "tests/verification/text_ownership.c"]
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind",
+               str(18 if large else 10), "--quiet", "-D", f"LIFETIME_TARGETS={8 if large else 4}",
+               "tests/verification/fixed_lifetime.c"]
         for width in (0, 1, 2, 4, 8):
             yield [*checked, "-D", f"DIRECT_WIDTH={width}", "tests/verification/direct_array.c"]
     elif tool == "eva":

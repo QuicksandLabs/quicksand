@@ -24,7 +24,7 @@ match work(9) { panic(e) => print(e) ok(v) => print(v) }
         self.assertNotIn(b"copy on write", lower.replace(b"no copy on write",b""))
         self.assertEqual(self.command("run","--no-cache").stdout, expected)
 
-    def test_direct_fixed_arrays_preserve_aliasing_and_repeat_fallback(self):
+    def test_direct_fixed_arrays_preserve_aliasing_and_reuse_loop_payload(self):
         self.source("""
 work(int n) {
     mut int values[4] = [1,2,3,4]
@@ -41,7 +41,72 @@ print(work(99),repeat())
 """)
         self.assertEqual(self.command("run").stdout,b"(2, 99) 15\n")
         self.assertEqual(self.command("run","--no-cache").stdout,b"(2, 99) 15\n")
-        self.assertNotIn(b"descriptor-free frame", self.command("lower").stdout)
+        report=self.command("lower").stdout
+        self.assertEqual(report.count(b"descriptor-free frame"),1)
+        self.assertIn(b"indexed store, copy on write",report)
+
+    def test_loop_fixed_arrays_keep_readonly_copies_and_reject_escaping_generations(self):
+        self.source("""
+noinline local(int n) {
+    mut int64 total=0
+    for i in 1..n {
+        if i % 3 == 0 { continue }
+        let int values[3]=[i,2,3]
+        let saved=values
+        total += saved[0]+values.sum()
+    }
+    return total
+}
+noinline snapshots(int n) {
+    list(int) last=[0,0,0]
+    int total=0
+    for i in 1..n {
+        int values[3]=[i,2,3]
+        total += last[0]
+        last=values
+    }
+    return total,last[0]
+}
+noinline copy_on_write(int n) {
+    mut int total=0
+    for i in 1..n {
+        mut int values[3]=[i,2,3]
+        let saved=values
+        values[0]=99
+        total += saved[0]+values[0]
+    }
+    return total
+}
+print(local(6),snapshots(6),copy_on_write(6))
+""")
+        expected=b"44 (15, 6) 615\n"
+        self.assertEqual(self.command("run","--no-cache").stdout,expected)
+        self.assertEqual(self.command("run").stdout,expected)
+        report=self.command("lower").stdout
+        self.assertEqual(report.count(b"descriptor-free frame"),1)
+        self.assertIn(b"read-only fixed-array alias, no payload copy",report)
+
+    def test_expanded_readonly_fixed_array_failures_have_no_descriptor_calls(self):
+        self.source("""
+inline inspect(int xs[3], int at) { return xs[at]+xs.sum() }
+noinline probe(int n, int at) {
+    int values[3]=[n,2,3]
+    return inspect(values,at)
+}
+print(probe(7,0))
+match probe(7,3) { panic(e) => print(e) }
+match probe(2147483647,0) { panic(e) => print(e) }
+""")
+        expected=b"19\nOutOfBounds\nIntegerOverflow\n"
+        self.assertEqual(self.command("run","--no-cache").stdout,expected)
+        self.assertEqual(self.command("run").stdout,expected)
+        report=self.command("lower").stdout
+        self.assertIn(b"noinline probe, typed argument frame ABI, register scalar result",report)
+        asm=self.command("build","--asm","--no-cache").stdout
+        import re
+        body=re.split(rb"\n[A-Za-z_][A-Za-z_0-9]*:\n",asm.split(b"\nprobe:\n",1)[1],maxsplit=1)[0]
+        for helper in (b"rt_drop",b"rt_copy",b"rt_move",b"rt_sum_i32",b"rt_reserve_default",b"rt_enter"):
+            self.assertNotIn(b"<"+helper+b">",body)
 
     def test_direct_fixed_array_reductions_and_searches(self):
         self.source("""

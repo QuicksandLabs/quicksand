@@ -93,6 +93,7 @@ static Instruction *append_op(Invocation *call, Instruction op) {
     next->next = NULL;
     next->inactive |= call->inactive;
     if (op.op == PIN) e->pins = true;
+    if (op.op == ARRAY_STORAGE) body->arrays = true;
     if (body->last) body->last->next = next;
     else body->first = next;
     body->last = next;
@@ -546,6 +547,37 @@ static void expand_region(Invocation *call, Region *region) {
     }
 }
 
+typedef struct {
+    Label *target;
+    bool trivial;
+} PropagationPath;
+
+static void simplify_empty_propagation(Instance *body, size_t count) {
+    Instruction **code = allocate((count + 1) * sizeof(*code));
+    PropagationPath *paths = allocate((count + 2) * sizeof(*paths));
+    size_t pc = 0;
+    for (Instruction *op = body->first; op; op = op->next) code[++pc] = op;
+    if (pc != count) fatal("native expansion instruction count changed");
+    while (pc) {
+        Instruction *op = code[pc];
+        if (op->op == PROPAGATE) paths[pc] = (PropagationPath){op->target, true};
+        else if (op->op == LABEL || (op->op == DROP && !op->target && !op->reasons && !op->pins && !op->resource &&
+                 (body->storage[op->dst].fixed_array || body->storage[op->dst].borrowed_list)))
+            paths[pc] = paths[pc + 1];
+        --pc;
+    }
+    for (Instruction *op = body->first; op; op = op->next) {
+        if (op->op == LABEL || !op->target) continue;
+        Label *target = op->target;
+        size_t steps = 0;
+        while (target && target->position && target->position <= count && paths[target->position].trivial) {
+            target = paths[target->position].target;
+            if (++steps > MAX_DEPTH) break;
+        }
+        if (steps <= MAX_DEPTH) op->target = target;
+    }
+}
+
 static void expand_instance(Program *program, Instance *instance) {
     if (!instance->directives) return;
     uint64_t started = program->timings ? nanos() : 0;
@@ -576,6 +608,9 @@ static void expand_instance(Program *program, Instance *instance) {
     expand_body(&call, instance->first);
     if (e.pins) output->count = lower_pins(body);
     assign_storage(body, program);
+    if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing &&
+        (body->arrays || body->typed_list_arguments))
+        simplify_empty_propagation(body, output->count);
     argument_storage(body);
     inherit_layout(body);
     instance->reads_cpu |= body->reads_cpu;

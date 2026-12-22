@@ -1167,6 +1167,7 @@ static void fixed_array(Encoder *e, Instruction *op) {
     unsigned stride = element_bytes(type), count = (unsigned)(op->imm >> 32);
     unsigned payload = count * stride;
     if (e->function->storage[op->dst].fixed_array) {
+        if (e->function->storage[op->dst].fixed_origin != op) return;
         unsigned elements = op->scratch;
         frame_access(e, 0x8d, DX, elements);
         if (array_mode(op->imm) == ARRAY_VALUES) {

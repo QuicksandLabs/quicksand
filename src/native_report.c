@@ -476,7 +476,8 @@ void native_report(Program *p, Instance *i) {
                    format("16-byte scalar slice, static byte stride %d", i->storage[op->dst].slice_stride);
         if (p->arch == ARCH_AMD64 && i->storage) {
             if (op->op == ARRAY_STORAGE && i->storage[op->dst].fixed_array)
-                name = format("%s, descriptor-free frame", name);
+                name = i->storage[op->dst].fixed_origin == op ? format("%s, descriptor-free frame", name) :
+                       "read-only fixed-array alias, no payload copy";
             else if (op->op == SET && i->storage[op->dst].fixed_array)
                 name = "direct fixed-array store, no copy on write";
             int searched = packed_search_list(op);

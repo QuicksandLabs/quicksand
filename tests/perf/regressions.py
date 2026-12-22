@@ -46,6 +46,31 @@ work(int n) {{
 }}
 print(work({size}))
 """, f"{size * 9 + (size // 256) * 32640 + sum(range(1, size % 256 + 1))}\n".encode()),
+        "fixed-array-inline-loop": Case(f"""
+inline inspect(int values[5]) {{
+    return values[0]+values.sum()+values.count(values[2])
+}}
+inline sample(int index) {{
+    base=index & 255
+    int values[5]=[base,base+1,base+2,base+3,base+4]
+    return inspect(values)
+}}
+int64 total=0
+for i in 1..{size} {{ total += sample(i) }}
+print(total)
+""", f"{6 * ((size // 256) * 32640 + (size % 256) * (size % 256 + 1) // 2) + 11 * size}\n".encode()),
+        "fixed-array-readonly-loop-copy": Case(f"""
+work(int n) {{
+    mut int64 total=0
+    for i in 1..n {{
+        let int values[3]=[i & 255,2,3]
+        let saved=values
+        total += saved[0]+values.sum()
+    }}
+    return total
+}}
+print(work({size}))
+""", f"{2 * ((size // 256) * 32640 + (size % 256) * (size % 256 + 1) // 2) + 5 * size}\n".encode()),
         "fixed-array-call-frames": Case(f"""
 work(int x) {{
     int values[5] = [x,x+1,x+2,x+3,x+4]

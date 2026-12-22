@@ -598,7 +598,6 @@ theorem repeatCopyProgress (filled length : Nat)
   dsimp
   omega
 
-end Quicksand
 
 inductive OwnedTextOrigin (seed blocked : Nat → Prop) (edge : Nat → Nat → Prop) : Nat → Prop where
   | establish (node : Nat) (clear : ¬blocked node)
@@ -616,3 +615,22 @@ theorem ownedTextOriginSound (seed blocked actual : Nat → Prop) (edge : Nat �
 
 theorem ownedRepeatRetainBeforeRelease (references : Nat) (live : 0 < references) :
     0 < references + 1 ∧ (references + 1) - 1 = references ∧ 0 < (references + 1) - 1 := by omega
+
+theorem fixedLifetimeSequentialEntry (definition last previous next : Nat)
+    (beforeOrAfter : previous < definition ∨ last < previous)
+    (inside : definition < next ∧ next ≤ last) :
+    next ≠ previous + 1 := by omega
+
+theorem fixedLifetimeNoInteriorEntry (definition last previous next earliest latest : Nat)
+    (beforeOrAfter : previous ≤ definition ∨ last < previous)
+    (_inside : definition < next ∧ next ≤ last)
+    (bounds : earliest ≤ previous ∧ previous ≤ latest)
+    (admitted : definition < earliest ∧ latest ≤ last) : False := by omega
+
+theorem fixedLifetimeReentryNeedsDefinition (definition last previous next : Nat)
+    (inside : definition ≤ next ∧ next ≤ last)
+    (entry : previous < definition ∨ last < previous)
+    (edge : next = previous + 1 ∨ next = definition) :
+    next = definition := by omega
+
+end Quicksand
