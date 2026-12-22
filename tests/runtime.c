@@ -27,6 +27,7 @@ void rt_move(State *, Value *, Value *);
 int rt_reserve_default(State *, size_t, Frame *);
 int rt_reserve(State *, size_t, Frame *, const Limits *);
 int rt_leave(State *, Value *, size_t);
+int rt_replace(State *, Value *, Value *, Value *, unsigned, Value *);
 void foreign_tests(void);
 typedef int Operation(State *, Value *, Value *, Value *, unsigned);
 Operation rt_wrap8, rt_wrap16, rt_wrap32, rt_wrap64;
@@ -941,6 +942,87 @@ static void native_transcoding(State *s) {
     assert(rt_transcode_native(s, &wide, NULL, 0, UTF16) == OK && whole_text_length(wide) == 0);
     assert(!whole_text_chars(wide)[0] && !whole_text_chars(wide)[1]);
     rt_drop_whole_text(&wide);
+    assert(!s->heap);
+}
+
+static void native_replacements(State *s) {
+    static const unsigned char text[] = {'a','a','a','a','a'}, needle[] = {'a','a'}, x[] = {'x'};
+    unsigned char *out = NULL;
+    TextBytes parts[] = {{(uintptr_t)text, sizeof(text)}, {(uintptr_t)needle, sizeof(needle)}, {(uintptr_t)x, sizeof(x)}};
+    assert(rt_replace_spans(s, &out, parts) == OK);
+    assert(whole_text_length(out) == 3 && !memcmp(whole_text_chars(out), "xxa", 4));
+    assert(rt_replace_spans_auto(s, &out, parts) == OK && whole_text_length(out) == 3);
+    unsigned char *saved = out;
+    size_t used = s->heap;
+    parts[1].length = 0;
+    assert(rt_replace_spans(s, &out, parts) == ERROR && s->problem == E_SEPARATOR);
+    assert(out == saved && s->heap == used);
+    rt_catch(s, NULL);
+    parts[1].length = sizeof(needle);
+    size_t limit = *heap_limit(s);
+    *heap_limit(s) = used;
+    assert(rt_replace_spans(s, &out, parts) == ERROR && s->problem == E_MEMORY);
+    assert(out == saved && s->heap == used);
+    rt_catch(s, NULL);
+    *heap_limit(s) = limit;
+    parts[2] = (TextBytes){0};
+    assert(rt_replace_spans(s, &out, parts) == OK && whole_text_length(out) == 1);
+    assert(whole_text_chars(out)[0] == 'a' && whole_text_chars(out)[1] == 0);
+    rt_drop_whole_text(&out);
+    assert(!s->heap);
+
+    static const unsigned char utf8[] = {'a',0xf0,0x90,0x90,0xa8,'b',0xf0,0x90,0x90,0xa8};
+    unsigned char *wide = NULL, *query = NULL, *replacement = NULL, *alias = NULL;
+    assert(rt_transcode_native(s, &wide, utf8, sizeof(utf8), UTF16) == OK);
+    assert(rt_transcode_native(s, &query, utf8 + 1, 4, UTF16) == OK);
+    assert(rt_transcode_native(s, &replacement, utf8 + 5, 1, UTF16) == OK);
+    rt_copy_whole_text(&alias, &wide);
+    assert(rt_replace_whole16(s, &wide, wide, query, replacement) == OK);
+    assert(whole_text_length(wide) == 4 && whole_text_length(alias) == 6);
+    for (unsigned j = 0; j < 4; ++j) assert(read_unit16(whole_text_chars(wide) + j * 2) == (j ? 'b' : 'a'));
+    assert(!read_unit16(whole_text_chars(wide) + 8));
+    TextBytes ranged[] = {{(uintptr_t)whole_text_chars(alias), 6},
+                          {(uintptr_t)whole_text_chars(alias) + 2, 2},
+                          {(uintptr_t)whole_text_chars(alias) + 6, 1}};
+    assert(rt_replace_spans16(s, &alias, ranged) == OK && whole_text_length(alias) == 4);
+    assert(!memcmp(whole_text_chars(alias), whole_text_chars(wide), 10));
+    rt_drop_whole_text(&alias);
+    rt_drop_whole_text(&wide);
+    rt_drop_whole_text(&query);
+    rt_drop_whole_text(&replacement);
+    assert(!s->heap);
+
+    uint32_t random = 17;
+    for (unsigned trial = 0; trial < 160; ++trial) {
+        unsigned char hay[80], find[24], put[12];
+        size_t n = trial % sizeof(hay), m = 1 + trial % sizeof(find), k = trial % sizeof(put);
+        for (size_t j = 0; j < n; ++j) {
+            random = random * UINT32_C(1664525) + UINT32_C(1013904223);
+            hay[j] = 'a' + (unsigned char)((random >> 24) % 3);
+        }
+        for (size_t j = 0; j < m; ++j) {
+            random = random * UINT32_C(1664525) + UINT32_C(1013904223);
+            find[j] = 'a' + (unsigned char)((random >> 24) % 3);
+        }
+        for (size_t j = 0; j < k; ++j) {
+            random = random * UINT32_C(1664525) + UINT32_C(1013904223);
+            put[j] = (unsigned char)(random >> 24);
+        }
+        if (trial % 4 == 0 && n >= m) {
+            memcpy(find, hay, m);
+            if (n >= 2*m) memcpy(hay + m, find, m);
+        }
+        Value hay_value = bytes(hay, (int64_t)n), find_value = bytes(find, (int64_t)m),
+              put_value = bytes(put, (int64_t)k), generic = {0};
+        assert(rt_replace(s, &generic, &hay_value, &find_value, 0, &put_value) == OK);
+        TextBytes packet[] = {{(uintptr_t)hay,n}, {(uintptr_t)find,m}, {(uintptr_t)put,k}};
+        assert(rt_replace_spans_auto(s, &out, packet) == OK);
+        assert(whole_text_length(out) == (size_t)generic.length);
+        assert(!memcmp(whole_text_chars(out), data(generic), (size_t)generic.length + 1));
+        assert(allocated_bytes(whole_text_owner(out)) == allocated_bytes(generic.owner));
+        release(generic);
+    }
+    rt_drop_whole_text(&out);
     assert(!s->heap);
 }
 
@@ -3459,6 +3541,7 @@ int main(void) {
     native_cases(&s);
     native_validation(&s);
     native_trims(&s);
+    native_replacements(&s);
     whole_text_comparisons(&s);
     borrowed_text_spans(&s);
     owned_text_slices(&s);

@@ -525,4 +525,14 @@ theorem nativeTrimWindowFits (length start finish : Nat)
     (ordered : start ≤ finish) (within : finish ≤ length) :
     start + (finish - start) ≤ length := by omega
 
+-- With nonoverlapping matches, the original and resulting lengths are
+-- the same untouched gaps plus the respective matched/replacement widths.
+theorem replacementLength (source gaps count needle replacement : Nat)
+    (partition : source = gaps + count * needle) :
+    source - count * needle + count * replacement = gaps + count * replacement := by omega
+
+theorem replacementPrefixFits (gaps restGaps matched restMatches replacement : Nat) :
+    gaps + matched * replacement ≤
+      gaps + matched * replacement + restGaps + restMatches * replacement := by omega
+
 end Quicksand

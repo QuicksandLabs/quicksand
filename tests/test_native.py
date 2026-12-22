@@ -1065,6 +1065,81 @@ consume()
         self.assertNotIn(b"<rt_case>", listing)
         self.assertEqual(self.command("run", stdin="hé𐐨\n".encode()).stdout, "HÉ𐐀\n".encode())
 
+    def test_native_replacement_whole_results_and_failure(self):
+        self.source("""
+noinline replace3(tainted str text, str query, str replacement) {
+    return text.replace(query,replacement)
+}
+consume() {
+    line = read_line(stdin)
+    print(replace3(line,"aa","x"), replace3(line,"aa",""))
+}
+consume()
+""")
+        report = self.command("lower").stdout
+        self.assertIn(b"noinline replace3, typed argument frame ABI, whole-text result", report)
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_replace_whole", listing)
+        self.assertNotIn(b"<rt_replace>", listing)
+        self.assertEqual(self.command("run", stdin=b"aaaaa\n").stdout, b"xxa a\n")
+        self.source("""
+consume() {
+    mut input = read_line(stdin)
+    match input = input.replace("","x") {
+        err(e) => print(e,input)
+        ok(_) => print(input)
+    }
+}
+consume()
+""")
+        self.assertEqual(self.command("run", stdin=b"old\n").stdout, b"EmptySeparator old\n")
+        self.source("""
+noinline change(str text) heap(0) { return text.replace("a","aa") }
+match change("a") { err(e) => print(e) ok(v) => print(v) }
+""")
+        self.assertIn(b"<rt_replace_whole", self.command("build", "--asm", "--no-cache").stdout)
+        self.assertEqual(self.command("run").stdout,b"OutOfMemory\n")
+
+
+    def test_native_replacement_utf16_span_arguments_and_alias(self):
+        self.source("""
+noinline apply(tainted utf16 text, tainted utf16 query, tainted utf16 replacement) {
+    return text.replace(query,replacement)
+}
+consume() {
+    line = read_line(stdin)
+    text = utf16(line)
+    query = text[1:3]
+    replacement = text[3:4]
+    result = apply(text,query,replacement)
+    print(result,text,sep="|")
+}
+consume()
+""")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_replace_spans16>", listing)
+        self.assertNotIn(b"<rt_replace16>", listing)
+        self.assertEqual(self.command("run", stdin="a𐐨b𐐨\n".encode()).stdout,
+                         "abbb|a𐐨b𐐨\n".encode())
+
+    def test_native_trim_python_whitespace_and_raw_boundaries_without_heap(self):
+        self.source("""
+noinline wide(utf16 text) heap(0) { print(text.strip()) }
+noinline narrow(utf8 text) heap(0) { print(text.strip()) }
+noinline raw(str text) heap(0) { print(text.strip()) }
+noinline ascii_only(ascii text) heap(0) { print(text.strip()) }
+wide(utf16("\\u{1c}\\u{a0}𐐨\\u{200b}\\u{3000}\\u{1f}"))
+narrow(utf8("\\u{1c}\\u{a0}𐐨\\u{200b}\\u{3000}\\u{1f}"))
+raw(" \\u{1c}\\u{a0}𐐨\\u{200b}\\u{3000}\\u{1f} ")
+ascii_only(ascii(" \\u{1c}x\\u{1f} "))
+""")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        for helper in (b"<rt_trim_native16>", b"<rt_trim_native8>", b"<rt_trim_native_byte>"):
+            self.assertIn(helper, listing)
+        self.assertNotIn(b"<rt_strip>", listing)
+        self.assertEqual(self.command("run").stdout,
+                         "𐐨\u200b\n𐐨\u200b\n\x1c\u00a0𐐨\u200b\u3000\x1f\n\x1cx\x1f\n".encode())
+
     def test_native_trim_borrowed_retained_and_explicit_sets(self):
         self.source("""
 noinline cut(tainted str line) {

@@ -456,6 +456,38 @@ consume() {{
 }}
 consume()
 """, f"{(11 * loops) & 0x7fffffff} hé𐐨\n".encode(), "hé𐐨\n".encode()),
+        "native-replacement-frames": Case(f"""
+noinline transform(tainted str text, str query, str replacement) {{
+    return text.replace(query,replacement)
+}}
+consume() {{
+    line = read_line(stdin)
+    tainted wrap int total = 0
+    for i in 1..{loops} {{
+        changed = transform(line,"aba","xy")
+        total += (tainted wrap int)(changed.len() + changed.count("xy"))
+    }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(6 * loops) & 0x7fffffff}\n".encode(), b"abaaba\n"),
+        "native-wide-replacement-frames": Case(f"""
+noinline transform(tainted utf16 text, tainted utf16 query, tainted utf16 replacement) {{
+    return text.replace(query,replacement)
+}}
+consume() {{
+    text = utf16(read_line(stdin))
+    query = text[1:3]
+    replacement = text[3:4]
+    tainted wrap int total = 0
+    for i in 1..{loops} {{
+        changed = transform(text,query,replacement)
+        total += (tainted wrap int)(changed.len() + changed.count(utf16("b")))
+    }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(7 * loops) & 0x7fffffff}\n".encode(), "a𐐨b𐐨\n".encode()),
         "native-trim-frames": Case(f"""
 noinline clean(tainted str line) {{ return utf16(line).strip() }}
 noinline measure(tainted utf16 text) {{ return text.strip(utf16("xy")).len() }}

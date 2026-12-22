@@ -937,6 +937,50 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (length && op->op == COPY) frame_access(e, 0x8b, length, displacement(e, op->dst) + 16);
         return;
     }
+    if (op->op == STRING_OP && (op->imm & 255) == REPLACE &&
+        e->function->storage[op->dst].text_home == TEXT_HOME_OWNED) {
+        static const size_t whole[] = {rt_replace_whole, rt_replace_whole_target, rt_replace_whole_auto};
+        static const size_t spans[] = {rt_replace_spans, rt_replace_spans_target, rt_replace_spans_auto};
+        int sources[] = {op->a, op->b, op->c};
+        bool span = false;
+        for (unsigned j = 0; j < 3; ++j) {
+            Storage source = e->function->storage[sources[j]];
+            if (!source.text_home) fatal("invalid native replacement source");
+            span |= text_range_home(source);
+        }
+        bool wide = wide_string((Type)(op->imm >> 8));
+        unsigned variant = text_variant(e, narrow_helper(e, op));
+        location(e, op->token);
+        if (span) {
+            unsigned reserve = (unsigned)typed_argument_bytes(6);
+            if (reserve > e->function->call_stack_bytes || e->temporary_stack)
+                fatal("invalid native replacement span packet");
+            adjust_frame(e, reserve, true);
+            e->temporary_stack = reserve;
+            for (unsigned j = 0; j < 3; ++j) {
+                text_span_words(e, sources[j], AX, DX);
+                encode(e, 0x48, 0x89);
+                address_bytes(e, SP, AX, j * 16);
+                encode(e, 0x48, 0x89);
+                address_bytes(e, SP, DX, j * 16 + 8);
+            }
+            runtime_context(e, op);
+            address(e, SI, op->dst);
+            encode(e, 0x48, 0x89, 0xe2);
+            invoke_helper(e, op, wide ? rt_replace_spans16 : spans[variant]);
+            adjust_frame(e, reserve, false);
+            e->temporary_stack = 0;
+        } else {
+            runtime_context(e, op);
+            address(e, SI, op->dst);
+            whole_text_pointer(e, DX, op->a);
+            whole_text_pointer(e, CX, op->b);
+            whole_text_pointer(e, 8, op->c);
+            invoke_helper(e, op, wide ? rt_replace_whole16 : whole[variant]);
+        }
+        check(e, op->target);
+        return;
+    }
     if (op->op == STRING_OP && (op->imm & 255) >= STRIP && (op->imm & 255) <= RSTRIP &&
         text_range_home(e->function->storage[op->dst])) {
         Storage source = e->function->storage[op->a], destination = e->function->storage[op->dst];

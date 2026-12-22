@@ -435,6 +435,9 @@ void native_report(Program *p, Instance *i) {
                                     "interpolate using native scalar and byte-span packet";
         else if (op->op == TRANSCODE && i->storage && i->storage[op->dst].text_home == TEXT_HOME_OWNED)
             name = "transcode into native whole-text header";
+        else if (op->op == STRING_OP && (op->imm & 255) == REPLACE && i->storage &&
+                 i->storage[op->dst].text_home == TEXT_HOME_OWNED)
+            name = "replace into native whole-text header";
         else if (op->op == STRING_OP && (op->imm & 255) >= STRIP && (op->imm & 255) <= RSTRIP &&
                  i->storage && (i->storage[op->dst].text_home == TEXT_HOME_SPAN ||
                                 i->storage[op->dst].text_home == TEXT_HOME_SLICE))
