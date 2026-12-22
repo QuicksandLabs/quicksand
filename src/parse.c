@@ -165,7 +165,7 @@ static void refinement_alias(Parser *p, TypeRule *rule) {
     Token *at = p->at;
     if (rule->count != 1) error(at, "a refinement type needs a single base type");
     Type base = rule->types[0];
-    if ((!integer(base) && !floating(base)) || (base & (WRAP | TAINT)))
+    if ((!integer(base) && !floating(base) && !string(base)) || (base & (WRAP | TAINT)))
         unsupported(at, format("refinement types over %s", type_string(base)));
     Node *condition = node(CLAUSE, at);
     if (take(p, "where")) condition->a = expression(p, 1);

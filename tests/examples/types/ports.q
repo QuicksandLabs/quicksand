@@ -28,3 +28,12 @@ refund(OrderId order, UserId user) {
 }
 
 refund((OrderId) 1042, (UserId) 7)
+
+type Host = str where self.len() > 0 && self.len() <= 253
+
+connect(Host host, Port port) {
+    print(f"connecting to {host}:{port}")
+}
+
+connect("example.org", 443)
+connect((Host) "db.internal", parse_port(5432))
