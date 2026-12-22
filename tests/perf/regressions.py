@@ -418,11 +418,11 @@ scan()
         "owned-text-slice-frames": Case(f"""
 consume() {{
     text = read_line(stdin)
-    wrap int total = 0
+    tainted wrap int total = 0
     for i in 1..{size} {{
         first = text[1:4]
         second = first[1:3]
-        total += (wrap int)(second.count("c") + second.len())
+        total += (tainted wrap int)(second.count("c") + second.len())
     }}
     print(total & 2147483647, text)
 }}
