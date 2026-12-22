@@ -937,6 +937,45 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (length && op->op == COPY) frame_access(e, 0x8b, length, displacement(e, op->dst) + 16);
         return;
     }
+    if (op->op == STRING_OP && (op->imm & 255) >= STRIP && (op->imm & 255) <= RSTRIP &&
+        text_range_home(e->function->storage[op->dst])) {
+        Storage source = e->function->storage[op->a], destination = e->function->storage[op->dst];
+        Type type = unqualified((Type)(op->imm >> 8));
+        if (!source.text_home || (op->b && !e->function->storage[op->b].text_home))
+            fatal("invalid native trim source");
+        if (op->pins) preserve_pins(e, op->pins, false);
+        text_span_words(e, op->a, DI, SI);
+        if (op->b) {
+            text_span_words(e, op->b, DX, CX);
+            load_constant(e, 8, op->imm & 255);
+            invoke_helper(e, op, type == UTF16 ? rt_trim_set_native16 :
+                                  type == UTF8 ? rt_trim_set_native8 : rt_trim_set_native_byte);
+        } else {
+            load_constant(e, DX, op->imm & 255);
+            invoke_helper(e, op, type == UTF16 ? rt_trim_native16 :
+                                  type == UTF8 ? rt_trim_native8 : rt_trim_native_byte);
+        }
+        if (destination.text_home == TEXT_HOME_SPAN) {
+            unsigned base = displacement(e, op->dst);
+            frame_access(e, 0x89, AX, base);
+            frame_access(e, 0x89, DX, base + 8);
+        } else {
+            if (source.text_home != TEXT_HOME_OWNED && source.text_home != TEXT_HOME_SLICE)
+                fatal("invalid native trim owner");
+            if (op->pins) preserve_pins(e, op->pins, false);
+            move_scalar(e, CX, DX, false);
+            move_scalar(e, DX, AX, false);
+            address(e, DI, op->dst);
+            if (source.text_home == TEXT_HOME_SLICE) {
+                address(e, SI, op->a);
+                invoke_helper(e, op, rt_keep_trimmed_slice);
+            } else {
+                whole_text_pointer(e, SI, op->a);
+                invoke_helper(e, op, rt_keep_trimmed_whole);
+            }
+        }
+        return;
+    }
     if (text_kernel(op) == TEXT_VALIDATE && e->function->storage[op->dst].text_home) {
         if (!e->function->storage[op->a].text_home) fatal("invalid native validation source");
         static const size_t routines[] = {rt_validate_span, rt_validate_span_target, rt_validate_span_auto};

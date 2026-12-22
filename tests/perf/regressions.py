@@ -456,6 +456,21 @@ consume() {{
 }}
 consume()
 """, f"{(11 * loops) & 0x7fffffff} hé𐐨\n".encode(), "hé𐐨\n".encode()),
+        "native-trim-frames": Case(f"""
+noinline clean(tainted str line) {{ return utf16(line).strip() }}
+noinline measure(tainted utf16 text) {{ return text.strip(utf16("xy")).len() }}
+consume() {{
+    line = read_line(stdin)
+    wide = utf16(line)
+    tainted wrap int total = 0
+    for i in 1..{loops} {{
+        saved = clean(line)
+        total += (tainted wrap int)(saved.len() + measure(wide.strip()))
+    }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(8 * loops) & 0x7fffffff}\n".encode(), " xé𐐨y　\n".encode()),
         "native-validation-frames": Case(f"""
 noinline measure(tainted str text) {{
     valid = utf8(text)

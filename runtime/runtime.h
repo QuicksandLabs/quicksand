@@ -711,6 +711,16 @@ bool write_all(int fd, Value text);
 int rt_output_zf(int fd, const unsigned char *data, size_t length);
 int rt_print_whole(State *s, const unsigned char *header);
 int rt_print_native16(State *s, const unsigned char *text, size_t length);
+#define NATIVE_TRIM_PROTO(suffix) \
+TextBytes rt_trim_native##suffix(const unsigned char *data, size_t length, unsigned op); \
+TextBytes rt_trim_set_native##suffix(const unsigned char *data, size_t length, \
+                                    const unsigned char *set, size_t set_length, unsigned op);
+NATIVE_TRIM_PROTO(_byte)
+NATIVE_TRIM_PROTO(8)
+NATIVE_TRIM_PROTO(16)
+#undef NATIVE_TRIM_PROTO
+void rt_keep_trimmed_whole(PackedSlice *dst, unsigned char *header, uintptr_t address, size_t length);
+void rt_keep_trimmed_slice(PackedSlice *dst, const PackedSlice *source, uintptr_t address, size_t length);
 int rt_validate_span(State *s, const unsigned char *data, size_t length, Type type);
 int rt_validate_span_target(State *s, const unsigned char *data, size_t length, Type type);
 int rt_validate_span_auto(State *s, const unsigned char *data, size_t length, Type type);

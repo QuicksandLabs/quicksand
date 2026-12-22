@@ -435,6 +435,11 @@ void native_report(Program *p, Instance *i) {
                                     "interpolate using native scalar and byte-span packet";
         else if (op->op == TRANSCODE && i->storage && i->storage[op->dst].text_home == TEXT_HOME_OWNED)
             name = "transcode into native whole-text header";
+        else if (op->op == STRING_OP && (op->imm & 255) >= STRIP && (op->imm & 255) <= RSTRIP &&
+                 i->storage && (i->storage[op->dst].text_home == TEXT_HOME_SPAN ||
+                                i->storage[op->dst].text_home == TEXT_HOME_SLICE))
+            name = i->storage[op->dst].text_home == TEXT_HOME_SPAN ?
+                "trim into 16-byte borrowed text span" : "trim into 16-byte retained text slice";
         else if (text_kernel(op) == TEXT_VALIDATE && i->storage && i->storage[op->dst].text_home)
             name = "validate native text span without allocation";
         else if (op->op == STRING_OP && (op->imm & 255) <= LOWER && i->storage &&

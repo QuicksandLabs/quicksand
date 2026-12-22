@@ -521,4 +521,8 @@ theorem nativeValidationProgress (position length decoded : Nat)
     (nonzero : 0 < decoded) :
     position < position + decoded ∧ position + decoded ≤ length := by omega
 
+theorem nativeTrimWindowFits (length start finish : Nat)
+    (ordered : start ≤ finish) (within : finish ≤ length) :
+    start + (finish - start) ≤ length := by omega
+
 end Quicksand

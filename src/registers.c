@@ -349,6 +349,16 @@ static bool text_result_signature(Instance *i) {
            !i->needs_cleanup && !i->pointers && !i->recursive && !i->tail_loop && !i->tail_slots;
 }
 
+static bool text_trim_shape(Instruction *op) {
+    unsigned method = (unsigned)(op->imm & 255);
+    return op->op == STRING_OP && method >= STRIP && method <= RSTRIP &&
+           string((Type)(op->imm >> 8)) && op->a && op->dst && !op->c;
+}
+
+static bool text_view_shape(Instruction *op) {
+    return (op->op == VIEW && string(instruction_type(op->imm))) || text_trim_shape(op);
+}
+
 static bool native_validation(Instruction *op) {
     return text_kernel(op) == TEXT_VALIDATE && !op->b && !op->c && op->a && op->dst;
 }
@@ -381,7 +391,7 @@ static unsigned text_result_kind(Instance *i, unsigned depth) {
         }
         unsigned kind = 0;
         if (op->op == TEXT || op->op == TEXT16) kind = RESULT_STATIC;
-        else if (op->op == VIEW && string(instruction_type(op->imm)) && !op->c) kind = RESULT_SLICE;
+        else if (text_view_shape(op) && !op->c) kind = RESULT_SLICE;
         else if (op->op == TRANSCODE || native_case_shape(op) || (op->op == INPUT && !op->a && !op->b && !op->c) || typed_scalar_format(op) ||
                  (native_format_shape_words(op) && !(op->imm >> 16)) ||
                  (op->op == CONCAT && !op->imm && !op->c) ||
@@ -497,10 +507,12 @@ static Instruction **text_view_definitions(Instance *i) {
 }
 
 static bool candidate_text_view(Instance *i, Instruction *op, Instruction **definitions) {
-    return op->op == VIEW && string(instruction_type(op->imm)) &&
-           (op->a > i->arguments || candidate_text_slot(i, op->a)) && op->a < i->slots &&
-           op->dst > i->arguments && op->dst < i->slots && op->b > i->arguments && op->b < i->slots - 2 &&
-           !op->c && packet_view_step(i, op, definitions) == 1;
+    if (!text_view_shape(op) ||
+        !(op->a > i->arguments || candidate_text_slot(i, op->a)) || op->a >= i->slots ||
+        op->dst <= i->arguments || op->dst >= i->slots || op->c) return false;
+    if (text_trim_shape(op))
+        return !op->b || ((op->b > i->arguments || candidate_text_slot(i, op->b)) && op->b < i->slots);
+    return op->b > i->arguments && op->b < i->slots - 2 && packet_view_step(i, op, definitions) == 1;
 }
 
 static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, bool text_views,
@@ -531,7 +543,10 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
         if (candidate_whole_copy(i, op)) {
             text_origin_link(groups, op->a, op->dst);
             text_origin_link(aliases, op->a, op->dst);
-        } else if (candidate_text_view(i, op, definitions)) text_origin_link(groups, op->a, op->dst);
+        } else if (candidate_text_view(i, op, definitions)) {
+            text_origin_link(groups, op->a, op->dst);
+            if (text_trim_shape(op) && op->b) text_origin_link(groups, op->a, op->b);
+        }
     }
     for (int j = 1; j <= i->arguments; ++j) {
         if (!candidate_text_slot(i, j)) continue;
@@ -599,7 +614,9 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
         if (whole_owner && whole_join_parts(i, op) && a) continue;
         if (whole_owner && whole_binary_text(i, op) && a && b) continue;
         if (whole_owner && native_text_transform(i, op) && a && !b) continue;
-        if (whole_owner && (candidate_whole_copy(i, op) || candidate_text_view(i, op, definitions)) && a && !b) continue;
+        if (whole_owner && candidate_whole_copy(i, op) && a && !b) continue;
+        if (whole_owner && candidate_text_view(i, op, definitions) && a &&
+            (text_trim_shape(op) ? (!op->b || b) : !b)) continue;
         if (whole_owner && direct_argument_edge(op) && a && !b && op->callee->typed_text_arguments) {
             int count = argument_inputs(op);
             if (op->a <= 0 || op->a >= i->slots || count > i->slots - op->a) return false;
@@ -1073,8 +1090,8 @@ static TextOrigin *text_origins(Instance *i, bool text_views) {
         if (text_alias_shape(op)) {
             dst->defined = true;
             text_origin_link(origins, op->a, op->dst);
-        } else if (op->op == VIEW && string(instruction_type(op->imm)) &&
-                   packet_view_step(i, op, definitions) == 1) {
+        } else if (text_trim_shape(op) || (op->op == VIEW && string(instruction_type(op->imm)) &&
+                   packet_view_step(i, op, definitions) == 1)) {
             dst->defined = true;
             text_origin_link(origins, op->a, op->dst);
         } else if (text_result_call(op)) {
@@ -1105,7 +1122,7 @@ static bool *text_span_shapes(Instance *i, bool include_views, Range *ranges) {
     bool any = i->typed_text_spans != 0, views = false;
     unsigned copies = 0;
     for (Instruction *op = i->first; op; op = op->next) {
-        if (op->op == VIEW && string(instruction_type(op->imm)) &&
+        if (text_view_shape(op) &&
             (include_views || (ranges && ranges[op->dst].text_view && !ranges[op->dst].text_slice))) views = any = true;
         if (include_views && text_result_call(op) && op->callee->typed_text_result == TEXT_HOME_SLICE) any = true;
         if (text_shape_copy(op)) ++copies;
@@ -1129,8 +1146,8 @@ static bool *text_span_shapes(Instance *i, bool include_views, Range *ranges) {
             edges[++edge] = (TextShapeEdge){op->dst, heads[op->a]};
             heads[op->a] = (int)edge;
         } else if (((include_views && text_result_call(op) && op->callee->typed_text_result == TEXT_HOME_SLICE) ||
-                    (views && op->op == VIEW && string(instruction_type(op->imm)) &&
-                     ((include_views && packet_view_step(i, op, definitions) == 1) ||
+                    (views && text_view_shape(op) &&
+                     ((include_views && (text_trim_shape(op) || packet_view_step(i, op, definitions) == 1)) ||
                       (ranges && ranges[op->dst].text_view && !ranges[op->dst].text_slice)))) && !spans[op->dst]) {
             spans[op->dst] = true;
             queue[end++] = op->dst;
@@ -1378,7 +1395,7 @@ void select_typed_arguments(Program *p) {
     if (text_signatures)
         for (Instance *i = p->instances; i && !text_views; i = i->next)
             for (Instruction *op = i->first; op; op = op->next)
-                if (op->op == VIEW && string(instruction_type(op->imm))) {
+                if (text_view_shape(op)) {
                     text_views = true;
                     break;
                 }
@@ -2213,7 +2230,7 @@ static void borrowed_text_homes(Instance *fn, Range *ranges) {
     bool any = fn->typed_text_spans != 0 || fn->typed_text_result == TEXT_HOME_SLICE;
     if (!any)
         for (Instruction *op = fn->first; op; op = op->next)
-            if ((op->op == VIEW && ranges[op->dst].text_view) ||
+            if ((text_view_shape(op) && ranges[op->dst].text_view) ||
                 (text_result_call(op) && op->callee->typed_text_result == TEXT_HOME_SLICE)) {
                 any = true;
                 break;
@@ -2275,7 +2292,7 @@ static void record_text_loan(Instance *fn, TextOrigin *groups, LocalTextLoan *lo
 static void borrow_local_text_views(Instance *fn, int operations) {
     bool any = false;
     for (Instruction *op = fn->first; op; op = op->next)
-        if (op->op == VIEW && fn->storage[op->dst].text_home == TEXT_HOME_SLICE) {
+        if (text_view_shape(op) && fn->storage[op->dst].text_home == TEXT_HOME_SLICE) {
             any = true;
             break;
         }
@@ -2285,7 +2302,7 @@ static void borrow_local_text_views(Instance *fn, int operations) {
     int *rewind = allocate(((size_t)operations + 1) * sizeof(*rewind));
     for (int j = 0; j < fn->slots; ++j) groups[j].parent = j;
     for (Instruction *op = fn->first; op; op = op->next)
-        if ((op->op == VIEW || text_alias_shape(op)) && fn->storage[op->dst].text_home == TEXT_HOME_SLICE) {
+        if ((text_view_shape(op) || text_alias_shape(op)) && fn->storage[op->dst].text_home == TEXT_HOME_SLICE) {
             unsigned source = fn->storage[op->a].text_home;
             if (source != TEXT_HOME_OWNED && source != TEXT_HOME_SLICE) fatal("inconsistent text slice origin");
             text_origin_link(groups, op->dst, op->a);
@@ -2355,7 +2372,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             whole_owner = false;
         if (op->callee || op->dispatch || target_group(op) || op->op == ACQUIRE) fn->no_calls = false;
         if (op->op == ROW_GET || op->op == ROW_SET) rows = true;
-        if (op->op == VIEW && string(instruction_type(op->imm))) text_views = true;
+        if (text_view_shape(op)) text_views = true;
         if (text_result_call(op) && op->callee->typed_text_result == TEXT_HOME_SLICE) slice_results = true;
         if ((op->op == NEW_LIST && scalar_list(instruction_type(op->imm))) ||
             (op->op == INVOKE && (op->callee->typed_list_arguments || op->callee->typed_list_result))) packed_lists = true;
@@ -2419,6 +2436,11 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 unsigned width = (unsigned)text_width(instruction_type(op->imm));
                 text_slot_width(fn, ranges, op->dst, width);
                 text_slot_width(fn, ranges, op->a, width);
+            } else if (text_trim_shape(op)) {
+                unsigned width = (unsigned)text_width((Type)(op->imm >> 8));
+                text_slot_width(fn, ranges, op->dst, width);
+                text_slot_width(fn, ranges, op->a, width);
+                if (op->b) text_slot_width(fn, ranges, op->b, width);
             } else if (native_validation(op)) {
                 text_slot_width(fn, ranges, op->dst, 1);
                 text_slot_width(fn, ranges, op->a, 1);
@@ -2515,7 +2537,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 } else if (op->dst) pin(ranges, op->dst, call_outputs(op));
             } else if (whole_owner && op->op == FINISH && fn->typed_text_result && op->a) {
                 ranges[op->a].text_use = true;
-            } else if (whole_text && op->op == VIEW) {
+            } else if (whole_text && (op->op == VIEW || text_trim_shape(op))) {
                 if (ranges[op->dst].text_view) {
                     ranges[op->dst].text_use = ranges[op->a].text_use = true;
                     if (ranges[op->dst].text_slice) {
@@ -2526,7 +2548,12 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                         fn->storage[op->dst].text_home = TEXT_HOME_STATIC;
                     }
                 } else ranges[op->dst].pinned = ranges[op->a].pinned = true;
-                for (int j = 0; j < 3; ++j) {
+                if (text_trim_shape(op)) {
+                    if (op->b) {
+                        if (ranges[op->dst].text_view) ranges[op->b].text_use = true;
+                        else ranges[op->b].pinned = true;
+                    }
+                } else for (int j = 0; j < 3; ++j) {
                     Range *bound = &ranges[op->b + j];
                     touch(bound, pc, block, weight, false);
                     if (op->b + j > fn->arguments) bound->compact_word = true;
@@ -3347,6 +3374,8 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (!op->native || vector_op(op)) return false;
             break;
         case COMPARE: case STRING_OP: case FIND: case COUNT: case SUBSTRING:
+            if (text_trim_shape(op) && text_range_home(fn->storage[op->dst]) && whole_storage(fn, op->a) &&
+                (!op->b || whole_storage(fn, op->b))) break;
             if (native_validation(op) && whole_storage(fn, op->a) && whole_storage(fn, op->dst)) break;
             if (native_case_shape(op) && native_text_transform(fn, op) &&
                 fn->storage[op->dst].text_home == TEXT_HOME_OWNED && whole_storage(fn, op->a)) break;

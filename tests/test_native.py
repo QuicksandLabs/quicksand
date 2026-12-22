@@ -1065,6 +1065,50 @@ consume()
         self.assertNotIn(b"<rt_case>", listing)
         self.assertEqual(self.command("run", stdin="hé𐐨\n".encode()).stdout, "HÉ𐐀\n".encode())
 
+    def test_native_trim_borrowed_retained_and_explicit_sets(self):
+        self.source("""
+noinline cut(tainted str line) {
+    wide = utf16(line)
+    return wide.strip()
+}
+noinline show(tainted utf16 text) { print(text, text.len(), sep="|") }
+consume() {
+    line = read_line(stdin)
+    text = utf16(line)
+    show(text.strip())
+    saved = cut(line)
+    show(saved.strip(utf16("xy")))
+    show(saved)
+}
+consume()
+""")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_trim_native16>", listing)
+        self.assertIn(b"<rt_trim_set_native16>", listing)
+        self.assertIn(b"<rt_keep_trimmed_whole>", listing)
+        self.assertNotIn(b"<rt_strip16>", listing)
+        self.assertEqual(self.command("run", stdin="　x𐐨y \n".encode()).stdout,
+                         "x𐐨y|4\n𐐨|2\nx𐐨y|4\n".encode())
+
+    def test_native_trim_keeps_snapshot_and_default_byte_rules(self):
+        self.source("""
+noinline consume(str a, str b) {
+    let line = a+b
+    let initial = utf8(line)
+    mut growable(utf8) text = initial
+    let saved = text.strip()
+    text += "!"
+    print(saved, text, sep="|")
+    print(str(text).strip())
+}
+consume(" ","hé ")
+""")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_trim_native8>", listing)
+        self.assertIn(b"<rt_keep_trimmed_whole>", listing)
+        self.assertEqual(self.command("run").stdout,
+                         "hé| hé !\n hé !\n".encode())
+
     def test_native_validation_keeps_alias_and_case_layout(self):
         self.source("""
 noinline inspect(tainted str text) {
@@ -1236,14 +1280,14 @@ match consume() { err(e) => print(e) ok(_) => print("ok") }
 noinline consume() {
     line = read_line(stdin)
     wide = utf16(line)
-    print(wide.strip())
+    print(wide.lines().len())
 }
 consume()
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertIn(b"<rt_transcode>", listing)
         self.assertNotIn(b"<rt_transcode_native>", listing)
-        self.assertEqual(self.command("run", stdin="hé𐐨\n".encode()).stdout, "hé𐐨\n".encode())
+        self.assertEqual(self.command("run", stdin=b"1\n").stdout, b"1\n")
 
     def test_native_interpolation_packet_mixed_scalars_and_borrowed_text(self):
         self.source("""
@@ -1680,11 +1724,11 @@ noinline cut(str a,str b) {
     text = a+b
     return text[1:4]
 }
-print(cut("abc","def").strip())
+print(cut("abc","def").lines().len())
 print(cut("xyz","abc"))
 """)
         self.assertNotIn(b"owned-text slice result", self.command("lower").stdout)
-        self.assertEqual(self.command("run").stdout, b"bcd\nyza\n")
+        self.assertEqual(self.command("run").stdout, b"1\nyza\n")
 
     def test_whole_text_owned_result_absence_keeps_previous_owner(self):
         self.source("""
@@ -1717,12 +1761,12 @@ print(message("abc", 7))
         self.source("""
 noinline make(str a, str b) { return a + ":" + b }
 noinline relay(str a, str b) { return make(a, b) }
-print(relay("ab", "cd").strip())
+print(relay("ab", "cd").lines().len())
 print(make("x", "y"))
 """)
         report = self.command("lower").stdout
         self.assertNotIn(b", whole-text result", report)
-        self.assertEqual(self.command("run").stdout, b"ab:cd\nx:y\n")
+        self.assertEqual(self.command("run").stdout, b"1\nx:y\n")
 
     def test_whole_text_static_result_forwarding(self):
         self.source("""

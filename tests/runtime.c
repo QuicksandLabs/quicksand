@@ -944,6 +944,43 @@ static void native_transcoding(State *s) {
     assert(!s->heap);
 }
 
+static void native_trims(State *s) {
+    static const unsigned char raw[] = {' ', '\t', 'x', 'y', 'x', '\n'};
+    TextBytes span = rt_trim_native_byte(raw, sizeof(raw), STRIP);
+    assert(span.address == (uintptr_t)raw + 2 && span.length == 3);
+    span = rt_trim_set_native_byte(raw + 2, 3, raw + 2, 1, STRIP);
+    assert(span.address == (uintptr_t)raw + 3 && span.length == 1);
+    span = rt_trim_set_native_byte(raw, sizeof(raw), NULL, 0, STRIP);
+    assert(span.address == (uintptr_t)raw && span.length == sizeof(raw));
+    static const unsigned char unicode[] = {0xe3, 0x80, 0x80, 'x', 0xf0, 0x90, 0x90, 0xa8, 'y',
+                                             0xc2, 0xa0};
+    span = rt_trim_native8(unicode, sizeof(unicode), STRIP);
+    assert(span.address == (uintptr_t)unicode + 3 && span.length == 6);
+    span = rt_trim_native8(unicode, sizeof(unicode), LSTRIP);
+    assert(span.address == (uintptr_t)unicode + 3 && span.length == 8);
+    span = rt_trim_native8(unicode, sizeof(unicode), RSTRIP);
+    assert(span.address == (uintptr_t)unicode && span.length == 9);
+    unsigned char *owner = NULL;
+    assert(rt_transcode_native(s, &owner, unicode, sizeof(unicode), UTF16) == OK);
+    size_t used = s->heap;
+    span = rt_trim_native16(whole_text_chars(owner), whole_text_length(owner), STRIP);
+    assert(span.address == (uintptr_t)whole_text_chars(owner) + 2 && span.length == 4);
+    PackedSlice saved = {0};
+    rt_keep_trimmed_whole(&saved, owner, span.address, span.length);
+    assert(s->heap == used && saved.length == 4 && saved.offset == TEXT_PREFIX + 2);
+    const unsigned char *inner = saved.allocation->data + saved.offset;
+    static const uint16_t set[] = {'x','y'};
+    span = rt_trim_set_native16(inner, saved.length, (const unsigned char *)set, 2, STRIP);
+    assert(span.address == (uintptr_t)inner + 2 && span.length == 2);
+    rt_keep_trimmed_slice(&saved, &saved, span.address, span.length);
+    assert(saved.length == 2 && saved.offset == TEXT_PREFIX + 4);
+    rt_drop_whole_text(&owner);
+    assert(read_unit16(saved.allocation->data + saved.offset) == 0xd801);
+    assert(read_unit16(saved.allocation->data + saved.offset + 2) == 0xdc28);
+    rt_drop_slice(&saved);
+    assert(!s->heap);
+}
+
 static void native_validation(State *s) {
     static const unsigned char valid[] = {'a', 0, 0xc3, 0xa9, 0xf0, 0x90, 0x90, 0xa8};
     static const unsigned char invalid[][4] = {{0xc0, 0x80}, {0xed, 0xa0, 0x80}, {0xf4, 0x90, 0x80, 0x80},
@@ -3421,6 +3458,7 @@ int main(void) {
     native_wide_views(&s);
     native_cases(&s);
     native_validation(&s);
+    native_trims(&s);
     whole_text_comparisons(&s);
     borrowed_text_spans(&s);
     owned_text_slices(&s);
