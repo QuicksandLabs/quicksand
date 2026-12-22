@@ -1799,6 +1799,11 @@ static void emit_machine_op(Encoder *e, Instruction *op) {
         return;
     }
     case FINISH: {
+        if (e->function->typed_register_result) {
+            load_scalar(e, DX, op->a);
+            branch(e, 0, e->leave);
+            return;
+        }
         bool alternate = uses_pin(e->function, PIN_RESULT);
         if (alternate) {
             frame_access(e, 0x8b, DX, e->function->frame_bytes - 8);

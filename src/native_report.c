@@ -216,7 +216,7 @@ static const char *instruction(Program *p, Instruction *op) {
                 dynamic |= stride == DYNAMIC_BYTE_STRIDE;
                 strided |= stride != DYNAMIC_BYTE_STRIDE && stride != (int32_t)typed_list_width(op->callee, j);
             }
-            return format("%s%s, typed argument frame ABI%s%s%s%s%s%s%s%s", op->callee->function->inlining == NOINLINE_CALL ? "noinline " : "call ",
+            return format("%s%s, typed argument frame ABI%s%s%s%s%s%s%s%s%s", op->callee->function->inlining == NOINLINE_CALL ? "noinline " : "call ",
                           op->callee->function->name->text, op->callee->typed_text_borrowed ? ", borrowed text leaf" : "",
                           op->callee->typed_list_arguments ? ", packed list arguments" : "",
                           op->callee->typed_fixed_arguments ? ", pointer-only fixed array arguments" : "",
@@ -226,7 +226,8 @@ static const char *instruction(Program *p, Instruction *op) {
                           op->callee->typed_list_result ? ", packed list result" : "",
                           strided ? ", static borrowed byte stride" : "",
                           dynamic ? ", 16-byte borrowed span, packed dynamic length/stride" : "",
-                          op->callee->typed_text_spans ? ", 16-byte borrowed text span" : "");
+                          op->callee->typed_text_spans ? ", 16-byte borrowed text span" : "",
+                          op->callee->typed_register_result ? ", register scalar result" : "");
         }
         if (op->callee->function->inlining == NOINLINE_CALL)
             return format("noinline %s", op->callee->function->name->text);

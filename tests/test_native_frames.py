@@ -20,6 +20,25 @@ class LeafFrames(CompilerCase):
         self.assertNotRegex(text, r"<rt_(?:enter|leave|reserve|drop|copy)")
         return text
 
+    def scalar_entries(self, names, lowering):
+        # These tests deliberately enter the compiler's private native ABI.
+        # Read the actual selected result layout; exercise each return path
+        # directly without treating an internal entry as a public C interface.
+        declarations = ["typedef struct { unsigned status; uint64_t bits; } RegisterResult;",
+                        '_Static_assert(sizeof(RegisterResult) == 16 && offsetof(RegisterResult, bits) == 8, "register result ABI");']
+        for name in names:
+            pattern = rb"(?:call |noinline )" + name.encode() + rb", typed argument frame ABI[^\n]*, register scalar result"
+            if re.search(pattern, lowering):
+                declarations.append(f"""extern RegisterResult {name}(State *, Value *, Value *);
+static int call_{name}(State *s, Value *out, Value *args) {{
+    RegisterResult r = {name}(s, 0, args);
+    if (!r.status && out) out->bits = r.bits;
+    return (int)r.status;
+}}""")
+            else:
+                declarations.append(f"extern int {name}(State *, Value *, Value *);\n#define call_{name} {name}")
+        return "\n".join(declarations)
+
     def test_native_stack_guards_and_tail_failures(self):
         if not shutil.which("cc"):
             self.skipTest("a C compiler is unavailable")
@@ -57,11 +76,9 @@ for i in -1..2 {
                 (self.work / "guards.c").write_text("""
 #include "runtime.h"
 #include <assert.h>
-extern int kernel(State *, Value *, Value *);
-extern int pinned(State *, Value *, Value *);
-extern int staged(State *, Value *, Value *);
+""" + self.scalar_entries(names, lowering) + """
 int main(void) {
-    Entry entries[] = {kernel, pinned, staged};
+    Entry entries[] = {call_kernel, call_pinned, call_staged};
     size_t sizes[] = {""" + budgets + """};
     unsigned lines[] = {1, 5, 9};
     bool packed[] = {""" + layouts + """};
@@ -165,14 +182,14 @@ run(4)
         (self.work / "span.c").write_text("""
 #include "runtime.h"
 #include <assert.h>
-extern int count_text(State *, Value *, Value *);
+""" + self.scalar_entries(["count_text"], self.command("lower").stdout) + """
 int main(void) {
     unsigned char data[] = {'a','b',0,'c','d'};
     for (unsigned j = 0; j <= sizeof(data); ++j) {
         State state = {.stack_limit = MAX_STACK};
         Value out = {0};
         uint64_t words[] = {(uintptr_t)(j ? data : 0), j};
-        assert(count_text(&state,&out,(Value *)(void *)words) == OK);
+        assert(call_count_text(&state,&out,(Value *)(void *)words) == OK);
         assert(out.bits == j && !state.problem && !state.heap && !state.stack);
     }
     return 0;
@@ -199,7 +216,7 @@ print(access_at(values[::-1],0))
 #include "runtime.h"
 #include "argument_layout.h"
 #include <assert.h>
-extern int access_at(State *, Value *, Value *);
+""" + self.scalar_entries(["access_at"], report) + """
 int main(void) {
     int32_t values[] = {3,10,19};
     for (unsigned j = 0; j <= 3; ++j) {
@@ -208,7 +225,7 @@ int main(void) {
         uint64_t words[] = {(uintptr_t)&values[2], """ +
                     ("packet_span_word(3,-4)" if dynamic else "3") +
                     """, j};
-        int status = access_at(&state,&out,(Value *)(void *)words);
+        int status = call_access_at(&state,&out,(Value *)(void *)words);
         if (j == 3) assert(status == PANIC && state.problem == P_INDEX && !out.bits);
         else assert(status == OK && !state.problem && out.bits == (uint64_t)values[2-j]);
         assert(!state.stack && !state.heap && values[0] == 3 && values[1] == 10 && values[2] == 19);

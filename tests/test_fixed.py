@@ -304,6 +304,28 @@ print(work(2))
         self.assertNotIn(b"<rt_stack_probe>",body)
         self.assertIn(b"statically bounded stack guard",self.command("stack").stdout)
 
+    def test_typed_call_register_results_preserve_scalar_bits_and_failure(self):
+        self.source("""
+noinline read_long(int64 xs[2], int index) { return xs[index] }
+noinline read_float(double xs[2], int index) { return xs[index] }
+noinline read_flag(bool xs[2], int index) { return xs[index] }
+work(int index) {
+    int64 xs[2] = [-9223372036854775807,9223372036854775807]
+    double ys[2] = [-0.0,3.5]
+    bool zs[2] = [true,false]
+    return read_long(xs,index),read_float(ys,index),read_flag(zs,index)
+}
+print(work(0),work(1))
+match work(2) { panic(e) => print(e) ok(v) => print(v) }
+print(work(0))
+""")
+        expected=b'(-9223372036854775807, -0.0, true) (9223372036854775807, 3.5, false)\nOutOfBounds\n(-9223372036854775807, -0.0, true)\n'
+        self.assertEqual(self.command("run").stdout,expected)
+        self.assertEqual(self.command("run","--no-cache").stdout,expected)
+        lower=self.command("lower").stdout
+        for name in (b"read_long",b"read_float",b"read_flag"):
+            self.assertIn(b"noinline "+name+b", typed argument frame ABI, packed list arguments, pointer-only fixed array arguments, register scalar result",lower)
+
     def test_directly_accounted_fixed_call_frames_respect_nested_stack_ceiling(self):
         source="""
 noinline inspect(int xs[5]) { return xs.sum()+xs.count(xs[2]) }

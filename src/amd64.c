@@ -524,14 +524,16 @@ static void check(Encoder *e, Label *target) {
 }
 
 static unsigned frame_header(Instance *i, bool leaf) {
-    return (leaf ? 0 : FRAME_HEADER) + (i->saved & 1) * 8 + (i->tail_slots ? 16 : 0);
+    return (leaf ? 0 : FRAME_HEADER) + ((i->saved + i->typed_register_result) & 1) * 8 +
+           (i->tail_slots ? 16 : 0);
 }
 
 static void restore_registers(Encoder *e, Instance *i) {
     if (i->saved >= 3) encode(e, 0x41, 0x5f);
     if (i->saved >= 2) encode(e, 0x41, 0x5e);
     if (i->saved >= 1) byte(e, 0x5d);
-    encode(e, 0x41, 0x5d, 0x41, 0x5c, 0x5b);
+    if (!i->typed_register_result) encode(e, 0x41, 0x5d);
+    encode(e, 0x41, 0x5c, 0x5b);
 }
 
 static void leaf_guard(Encoder *e, unsigned budget) {
@@ -2285,8 +2287,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 }
             }
             runtime_context(e, op);
-            if ((op->callee->typed_text_result || op->callee->typed_list_result) && !op->dst) load_constant(e, SI, 0);
-            else address(e, SI, op->dst);
+            if (!op->callee->typed_register_result) {
+                if ((op->callee->typed_text_result || op->callee->typed_list_result) && !op->dst) load_constant(e, SI, 0);
+                else address(e, SI, op->dst);
+            }
             if (direct) address(e, DX, op->a);
             else encode(e, 0x48, 0x89, 0xe2);
             call_instance(e, op->callee);
@@ -2294,6 +2298,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             e->temporary_stack = 0;
             if (op->pins) preserve_pins(e, op->pins, true);
             check(e, op->target);
+            if (op->callee->typed_register_result && op->dst) store_scalar(e, op->dst, DX);
             return;
         }
         runtime_context(e, op);
@@ -2562,12 +2567,14 @@ static void function(Encoder *e, Instance *i) {
         runtime_reference(e, rt_tail_begin);
         if (e->code.size - first != TAIL_PREFIX) fatal("invalid tail entry offset");
     }
-    encode(e, 0x53, 0x41, 0x54, 0x41, 0x55);
+    encode(e, 0x53, 0x41, 0x54);
+    if (!i->typed_register_result) encode(e, 0x41, 0x55);
     if (i->saved >= 1) byte(e, 0x55);
     if (i->saved >= 2) encode(e, 0x41, 0x56);
     if (i->saved >= 3) encode(e, 0x41, 0x57);
     unsigned header = e->frame_mode == BORROWED_ARGUMENTS ? 0 : frame_header(i, leaf);
-    encode(e, 0x49, 0x89, 0xfc, 0x49, 0x89, 0xf5);
+    encode(e, 0x49, 0x89, 0xfc);
+    if (!i->typed_register_result) encode(e, 0x49, 0x89, 0xf5);
     if (i->arguments) encode(e, 0x48, 0x89, 0xd3);
     if (accounted) account_stack(e, budget, true);
     if (!leaf) {

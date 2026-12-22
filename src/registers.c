@@ -1653,6 +1653,31 @@ void select_static_stack_guards(Program *p) {
         if (i->storage && (i->compact_call || native_frame(i) != FULL_FRAME)) i->static_stack = true;
 }
 
+// Native non-owning typed entries already return the outcome status in RAX.
+// A single scalar value can use RDX instead of an addressable result slot;
+// no managed object, tagged payload or external entry participates in this ABI.
+void select_typed_register_results(Program *p) {
+    if (p->arch != ARCH_AMD64 || p->testing || p->coverage || p->library ||
+        p->has_tasks || p->threaded || p->contexts || p->cpu_regions) return;
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (!i->typed_arguments || i->directives || i->lowered ||
+            i->pin_slots || i->results != 1 || !abi_scalar(i->result) ||
+            i->typed_text_result || i->typed_list_result || native_frame(i) == FULL_FRAME) continue;
+        bool valid = i->caller_count != 0, returns = false;
+        for (unsigned j = 0; j < i->caller_count && valid; ++j) {
+            Caller via = i->callers[j];
+            valid = via.op && direct_argument_edge(via.op) && !via.op->pins &&
+                    !via.instance->lowered && !via.instance->directives;
+        }
+        for (Instruction *op = i->first; op && valid; op = op->next) {
+            if (op->op != FINISH) continue;
+            returns = true;
+            valid = op->native && op->a && !op->split_result && abi_scalar(instruction_type(op->imm));
+        }
+        i->typed_register_result = valid && returns;
+    }
+}
+
 FrameMode native_frame(Instance *i) {
     if (i->accounted_calls) return ACCOUNTED_SPILLS;
     Function *f = i->function;
