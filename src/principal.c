@@ -1745,7 +1745,9 @@ static bool principal_application(Type type, unsigned count, bool *typed, unsign
         const Field *field = &model->fields[j];
         if (!field->name || field->shape || field->merged) return false;
         if (generic_variable(field->type, app->count)) type_field_use[variable_index(field->type)] = true;
-        else if (open_type(field->type) || !principal_atom(field->type)) return false;
+        else if (open_type(field->type)) {
+            if (!principal_application(field->type, app->count, type_field_use, budget)) return false;
+        } else if (!principal_atom(field->type)) return false;
     }
     for (unsigned j = 0; j < app->count; ++j) {
         Type arg = app->arguments[j];
@@ -1811,9 +1813,11 @@ static TypeTermId generic_application(Inference *s, Type pattern, const TypeTerm
     for (int j = 0; j < model->count; ++j) {
         const Field *field = &model->fields[j];
         if (private_name(field->name) && field->scope != module) continue;
-        TypeTermId value = (field->type & TYPE_VARIABLE) ?
-            generic_layout(s->solver, field->type, args, site) :
-            concrete_shape(s, field->type, module, site, depth + 1);
+        TypeTermId value;
+        if (field->type & TYPE_VARIABLE) value = generic_layout(s->solver, field->type, args, site);
+        else if (open_type(field->type))
+            value = generic_application(s, field->type, args, module, site, depth + 1);
+        else value = concrete_shape(s, field->type, module, site, depth + 1);
         fields[count++] = type_field(s->solver, field->name, field->scope, value, false);
     }
     TypeTermId projection = type_record(s->solver, fields, count, UNKNOWN, site);

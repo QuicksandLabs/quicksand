@@ -1022,6 +1022,38 @@ T nested(Box(Box(T)) box) { return box.item.item }
             with self.subTest(body=body):
                 self.assertIn(b"incompatible generic record applications", self.report(source + body, name, 1).stderr)
 
+    def test_principal_nested_generic_fields_substitute_the_models_type_arguments(self):
+        source = """
+generic A, B
+struct Pair { A first; B second }
+generic X, Y
+struct Envelope { Pair(Y,X) content }
+generic X, Y
+X original_first(Envelope(X,Y) envelope) { return envelope.content.second }
+generic X, Y
+Y original_second(Envelope(X,Y) envelope) { return envelope.content.first }
+generic X, Y
+Pair(Y,X) unwrap(Envelope(X,Y) envelope) { return envelope.content }
+show(Envelope(int,bool) envelope) {
+    print(original_first(envelope), original_second(envelope), unwrap(envelope).second)
+}
+show(Envelope(Pair(true, 12)))
+"""
+        first = self.report(source, "original_first").stdout
+        self.assertIn(b"original_first(envelope: Envelope(t0, t1)) -> t0", first)
+        self.assertIn(b"Pair(t1, t0)", first)
+        second = self.report(source, "original_second").stdout
+        self.assertIn(b"original_second(envelope: Envelope(t0, t1)) -> t1", second)
+        self.assertIn(b"unwrap(envelope: Envelope(t0, t1)) -> Pair(t1, t0)", self.report(source, "unwrap").stdout)
+        self.assertEqual(self.command("run").stdout, b"12 true 12\n")
+        self.assertEqual(self.command("run", "--check-principal", "show").stdout, b"12 true 12\n")
+        wrong = source + """
+generic X, Y
+Pair(X,Y) wrong(Envelope(X,Y) envelope) { return envelope.content }
+bad(Envelope(int,bool) envelope) { return wrong(envelope) }
+"""
+        self.assertIn(b"incompatible types", self.report(wrong, "bad", 1).stderr)
+
     def test_principal_generic_record_applications_do_not_accept_size_parameters(self):
         source = """
 generic T, N
