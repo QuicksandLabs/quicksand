@@ -48,7 +48,6 @@ print(half * 3.0, e + 1, b, doubled(21))
             ("type X = int where self + 1\nlet X v = 3", "condition requires bool"),
             ("type X = str where self.len() > 0\n", "refinement types over str"),
             ("type X = int | double where self > 0\n", "a refinement type needs a single base type"),
-            ("distinct type UserId = int where self > 0\n", "distinct types"),
         ]:
             with self.subTest(source=source):
                 self.reject(source, message)
@@ -57,3 +56,32 @@ print(half * 3.0, e + 1, b, doubled(21))
         self.source(PORT + "let Port p = 80\nprint(p)\n")
         self.command("fmt", "--check", "main.q")
         self.assertEqual(self.command("run").stdout, b"80\n")
+
+
+IDS = "distinct type UserId = int where self > 0\ndistinct type OrderId = int where self > 0\n"
+
+
+class DistinctTypes(CompilerCase):
+    def test_casts_and_base_uses(self):
+        self.output(IDS + """
+distinct type Meters = double
+refund(OrderId o) { return o + 1 }
+twice(long long x) { return x * 2 }
+let user = (UserId) 7
+let list(OrderId) orders = [(OrderId) 42, (OrderId) user]
+let Meters m = (Meters) 2.5
+print(refund(orders[0]), refund(orders[1]), twice(user), user == 7, m * 2.0, orders)
+""", "43 8 14 true 5.0 [42, 7]\n")
+
+    def test_rejections(self):
+        refund = "refund(OrderId o) { print(o) }\n"
+        for source, message in [
+            (IDS + refund + "let user = (UserId) 7\nrefund(user)",
+             "UserId becomes OrderId only by a cast, such as (OrderId) value"),
+            (IDS + refund + "refund(5)", "int becomes OrderId only by a cast"),
+            (IDS + "let list(OrderId) orders = [1]", "int becomes OrderId only by a cast"),
+            (IDS + "let o = (OrderId) 0", "0 does not meet the condition of OrderId"),
+            ("distinct type Name = str\n", "refinement types over str"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)

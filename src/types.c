@@ -238,11 +238,12 @@ Ref convert(Check *s, Token *t, Ref v, Type target, bool cast) {
     if (cast) target |= v.type & TAINT;
     if ((v.type & TAINT) && !(target & TAINT))
         error(t, "tainted input cannot be used as %s, parse it or accept a tainted value", type_string(target));
+    if (record(target) && record(target)->refinement && unqualified(v.type) != unqualified(target))
+        return refine_value(s, t, v, target, cast);
     if (record(v.type) && record(v.type)->refinement && unqualified(v.type) != unqualified(target)) {
         v = refined_value(v);
         if (unqualified(v.type) == unqualified(target)) return v;
     }
-    if (record(target) && record(target)->refinement) return refine_value(s, t, v, target, cast);
     if (quantity(v.type) || quantity(target)) return quantity_convert(s, t, v, target, cast);
     if (unqualified(v.type) == unqualified(target) ||
         (record(v.type) && record(target) && type_concrete_subtype(v.type, target)) ||

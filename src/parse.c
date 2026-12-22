@@ -162,13 +162,13 @@ static void type_choices(Parser *p, TypeRule *rule, bool group) {
 }
 
 static void refinement_alias(Parser *p, TypeRule *rule) {
-    Token *at = p->at++;
+    Token *at = p->at;
     if (rule->count != 1) error(at, "a refinement type needs a single base type");
     Type base = rule->types[0];
     if ((!integer(base) && !floating(base)) || (base & (WRAP | TAINT)))
         unsupported(at, format("refinement types over %s", type_string(base)));
     Node *condition = node(CLAUSE, at);
-    condition->a = expression(p, 1);
+    if (take(p, "where")) condition->a = expression(p, 1);
     Record *r = new_record(rule->module, rule->name);
     r->defined = r->constrained = true;
     r->fields = allocate(sizeof(Field));
@@ -181,6 +181,7 @@ static void refinement_alias(Parser *p, TypeRule *rule) {
     r->fields[0] = (Field){.name = self, .type = base};
     r->self = self;
     r->refinement = condition;
+    r->distinct = rule->distinct;
     value_slots(r->type);
     rule->types[0] = r->type;
     rule->end = p->at;
@@ -196,7 +197,7 @@ static void resolve_alias(Parser *p, TypeRule *rule) {
     alias.function = NULL;
     expect(&alias, "=");
     type_choices(&alias, rule, type_list_group(&alias));
-    if (is(alias.at, "where")) refinement_alias(&alias, rule);
+    if (is(alias.at, "where") || rule->distinct) refinement_alias(&alias, rule);
     if (!boundary(&alias)) error(alias.at, "expected a type list or a type alias");
     --p->depth;
     rule->resolving = false;
@@ -2899,8 +2900,10 @@ static void collect_types(Parser *p) {
                 if (is(last, "(")) ++group;
                 if (is(last, ")")) --group;
             }
-            Token *start = t != p->at && is(t - 1, "private") ? t - 1 : t;
-            declare_type_rule(p->module, t + 1, TYPE_LIST, start, last);
+            bool distinct = t != p->at && is(t - 1, "distinct");
+            Token *start = distinct ? t - 1 : t;
+            if (start != p->at && is(start - 1, "private")) --start;
+            declare_type_rule(p->module, t + 1, TYPE_LIST, start, last)->distinct = distinct;
             t = last;
         } else if (is(t, "interface") && is(t + 2, "{")) {
             Token *start = t;
@@ -3369,9 +3372,9 @@ Module *parse(Program *program, char *path, Token *site) {
             *cell = (AtomicCell){.name = subject, .value = n->a, .type = n->type, .next = m->atomics};
             m->atomics = cell;
             terminate(p);
-        } else if (is(p->at, "distinct") && is(ahead(p, 1), "type")) {
-            unsupported(p->at, "distinct types");
-        } else if (is(p->at, "type") && ahead(p, 1)->kind == NAME) {
+        } else if ((is(p->at, "distinct") && is(ahead(p, 1), "type")) ||
+                   (is(p->at, "type") && ahead(p, 1)->kind == NAME)) {
+            if (take(p, "distinct") && ahead(p, 1)->kind != NAME) error(p->at, "expected a type name");
             ++p->at;
             Token *site_name = name(p, false);
             TypeRule *rule = find_type_rule(m, site_name);
