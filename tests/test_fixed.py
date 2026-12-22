@@ -125,6 +125,61 @@ print(local(9),strided([1,2,3,4,5,6,7]))
         self.assertIn(b"descriptor-free frame",report)
         self.assertIn(b"16-byte borrowed span, packed dynamic length/stride",report)
 
+    def test_pointer_only_fixed_argument_packets_mixed_and_forwarded(self):
+        self.source("""
+noinline fold(int left[3], int scale, list(int) tail, int right[2]) {
+    int total = 0
+    for item in left { total += item }
+    return total*scale + tail.sum() + right[-1] + right.len()
+}
+noinline relay(int left[3], list(int) tail, int right[2]) { return fold(left,2,tail,right) }
+noinline lookup(int xs[3], int n) { return xs[n],xs.count(2),xs.min() ?? -1 }
+noinline view(int xs[3]) { return xs[::-1].sum() }
+work(list(int) unknown, int n) {
+    int left[3]=[n,2,3]
+    int right[2]=[8,n+1]
+    print(relay(left,unknown,right),lookup(left,2),view(left))
+    match lookup(left,3) { panic(e) => print(e) ok(v) => print(v) }
+}
+work([4,5],7)
+""")
+        expected=b"43 (3, 1, 2) 12\nOutOfBounds\n"
+        for version in ("v1","v2","v3"):
+            self.assertEqual(self.command("run","--target="+version).stdout,expected)
+        self.assertEqual(self.command("run","--no-cache").stdout,expected)
+        report=self.command("lower").stdout
+        for name in (b"fold",b"relay",b"lookup"):
+            self.assertIn(b"noinline "+name+b", typed argument frame ABI, packed list arguments, pointer-only fixed array arguments",report)
+        self.assertNotIn(b"noinline view, typed argument frame ABI, packed list arguments, pointer-only",report)
+
+    def test_pointer_only_fixed_generic_size_guard_and_cache(self):
+        source="""
+generic N
+noinline measure(int xs[N]) { return xs[-1]+N }
+noinline exact(int xs[3]) { return xs[1]+xs.len() }
+run(list(int) xs) { return exact(xs) }
+work(int n) {
+    int xs[4]=[1,2,3,n]
+    return measure(xs)
+}
+print(work(7),run([1,2,3]))
+match run([1,2]) { panic(e) => print(e) ok(v) => print(v) }
+"""
+        expected=b"11 5\nOutOfBounds\n"
+        self.source(source)
+        self.assertEqual(self.command("run").stdout,expected)
+        report=self.command("lower").stdout
+        self.assertIn(b"noinline measure, typed argument frame ABI, packed list arguments, pointer-only",report)
+        self.assertIn(b"noinline exact, typed argument frame ABI, packed list arguments, pointer-only",report)
+        self.source(source.replace("xs[-1]+N","xs[0]+N"))
+        changed=b"5 5\nOutOfBounds\n"
+        self.assertEqual(self.command("run").stdout,changed)
+        self.command("build")
+        image=(self.work/"main").read_bytes()
+        self.command("build","--no-cache")
+        self.assertEqual((self.work/"main").read_bytes(),image)
+        self.assertEqual(self.command("run","--no-cache").stdout,changed)
+
     def test_native_initialization_of_scalars_and_zeroes(self):
         cases = [
             ("bool", "true, false, true"),

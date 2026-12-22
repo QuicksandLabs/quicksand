@@ -10,6 +10,14 @@ extern uint64_t nondet_uint64_t(void);
 
 int main(void) {
     uint64_t mask = nondet_uint64_t() & ((UINT64_C(1) << PACKET_SLOTS) - 1);
+    uint64_t fixed = nondet_uint64_t() & mask;
+    uint64_t text = nondet_uint64_t() & ~mask & ((UINT64_C(1) << PACKET_SLOTS) - 1);
+    uint64_t pairs = typed_argument_pair_mask(mask, fixed, text);
+    assert((pairs & fixed) == 0);
+    assert((pairs & text) == text);
+    assert((pairs & mask) == (mask & ~fixed));
+    assert(typed_argument_packet_word(pairs, PACKET_SLOTS) + (size_t)__builtin_popcountll(fixed) ==
+           typed_argument_packet_word(mask | text, PACKET_SLOTS));
     size_t words = 0;
     for (size_t j = 0; j <= PACKET_SLOTS; ++j) {
         assert(typed_argument_packet_word(mask, j) == words);

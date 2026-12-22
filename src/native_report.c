@@ -215,9 +215,10 @@ static const char *instruction(Program *p, Instruction *op) {
                 dynamic |= stride == DYNAMIC_BYTE_STRIDE;
                 strided |= stride != DYNAMIC_BYTE_STRIDE && stride != (int32_t)typed_list_width(op->callee, j);
             }
-            return format("%s%s, typed argument frame ABI%s%s%s%s%s%s%s", op->callee->function->inlining == NOINLINE_CALL ? "noinline " : "call ",
+            return format("%s%s, typed argument frame ABI%s%s%s%s%s%s%s%s", op->callee->function->inlining == NOINLINE_CALL ? "noinline " : "call ",
                           op->callee->function->name->text, op->callee->typed_text_borrowed ? ", borrowed text leaf" : "",
                           op->callee->typed_list_arguments ? ", packed list arguments" : "",
+                          op->callee->typed_fixed_arguments ? ", pointer-only fixed array arguments" : "",
                           op->callee->typed_text_result == TEXT_HOME_STATIC ? ", whole-text result (static)" :
                           op->callee->typed_text_result == TEXT_HOME_OWNED ? ", whole-text result" :
                           op->callee->typed_text_result == TEXT_HOME_SLICE ? ", 16-byte owned-text slice result" : "",

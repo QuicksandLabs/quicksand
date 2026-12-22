@@ -863,7 +863,9 @@ static void sequence_length(Encoder *e, unsigned reg, int slot) {
         load_constant(e, reg, direct_array_count(e, slot));
         return;
     }
-    stack_operand(e, 0x8b, reg, sequence_length_offset(e, slot), !short_sequence_length(e, slot));
+    uint32_t count = borrowed_fixed_count(e->function->storage[slot]);
+    if (count) load_constant(e, reg, count);
+    else stack_operand(e, 0x8b, reg, sequence_length_offset(e, slot), !short_sequence_length(e, slot));
 }
 
 static void slice_offset(Encoder *e, unsigned pointer, int slot) {
@@ -878,8 +880,9 @@ static void position(Encoder *e, Instruction *op, unsigned base) {
     int slot = op->op == SET || op->op == ROW_SET || op->op == PAR_STORE ? op->dst : op->a;
     unsigned length = base + (compact_sequence(e, slot) ? 8 : 16);
     load_scalar(e, CX, op->b);
-    if (e->function->storage[slot].fixed_array) {
-        unsigned count = direct_array_count(e, slot);
+    uint32_t count = e->function->storage[slot].fixed_array ? direct_array_count(e, slot) :
+                     borrowed_fixed_count(e->function->storage[slot]);
+    if (count) {
         if (op->imm & RELATIVE) binary_immediate(e, CX, 0, count, true);
         if (op->reasons & (1u << P_INDEX)) {
             binary_immediate(e, CX, 7, count, true);
@@ -974,11 +977,13 @@ static void prefetch_data(Encoder *e, Instruction *op) {
     int scale = -1;
     if (op->b) scale = indexed_address(e, op);
     else {
-        done = allocate(sizeof(Label));
         unsigned base = displacement(e, op->a);
-        stack_operand(e, 0x83, 7, sequence_length_offset(e, op->a), !short_sequence_length(e, op->a));
-        byte(e, 0);
-        branch(e, 0x84, done);
+        if (!borrowed_fixed_count(e->function->storage[op->a])) {
+            done = allocate(sizeof(Label));
+            stack_operand(e, 0x83, 7, sequence_length_offset(e, op->a), !short_sequence_length(e, op->a));
+            byte(e, 0);
+            branch(e, 0x84, done);
+        }
         memory(e, 0x8b, DX, base);
         slice_offset(e, DX, op->a);
     }

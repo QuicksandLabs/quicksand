@@ -539,7 +539,7 @@ typedef struct {
     bool narrow : 1, packed : 1, vector : 1, inherited_layout : 1, memory_operand : 1, zero_offset : 1, text_wide : 1, fixed_array : 1;
     union {
         uint64_t immediate;
-        int32_t slice_stride;
+        struct { int32_t slice_stride; uint32_t fixed_count; };
         Instruction *literal, *fixed_origin;
         struct {
             int base;
@@ -628,13 +628,13 @@ struct Instance {
     bool directives, thread_entry, tail_loop, compact_call, typed_arguments, typed_text_borrowed, typed_list_result, compact_raw_known, compact_raw_safe;
     uint16_t tail_slots;
     uint8_t reads_cpu, profile, suspension, compact_visit, typed_text_result;
-    uint64_t typed_text_arguments, typed_list_arguments, typed_text_spans;
+    uint64_t typed_text_arguments, typed_list_arguments, typed_text_spans, typed_fixed_arguments;
     int32_t *typed_list_strides;
     Dispatch *entry_dispatch;
     Resource *resources;
     Storage *storage;
     uint16_t *pin_slots;
-    unsigned full_slots, whole_slots, static_text_slots, borrowed_span_slots, packed_slots, dynamic_slice_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
+    unsigned full_slots, whole_slots, static_text_slots, borrowed_span_words, packed_slots, dynamic_slice_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
     Graph *graph;
     ResultUse *result_uses;
     struct StackUse *stack_args;
@@ -657,12 +657,20 @@ static inline bool typed_text_span_argument(Instance *i, int index) {
 }
 
 static inline uint64_t typed_pair_arguments(Instance *i) {
-    return i->typed_list_arguments | i->typed_text_spans;
+    return typed_argument_pair_mask(i->typed_list_arguments, i->typed_fixed_arguments, i->typed_text_spans);
 }
 
 static inline bool typed_list_argument(Instance *i, int index) {
     return i->typed_arguments && (unsigned)index < 64 &&
            (i->typed_list_arguments & (UINT64_C(1) << index));
+}
+
+static inline bool typed_fixed_argument(Instance *i, int index) {
+    return typed_list_argument(i, index) && (i->typed_fixed_arguments & (UINT64_C(1) << index));
+}
+
+static inline uint32_t borrowed_fixed_count(Storage slot) {
+    return slot.borrowed_list ? slot.fixed_count : 0;
 }
 
 unsigned typed_list_width(Instance *i, int index);

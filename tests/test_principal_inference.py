@@ -1609,6 +1609,31 @@ print(call(6))
         self.assertEqual(self.command("run","--check-principal","call").stdout,expected)
         self.assertIn(b"->",self.report(source,"adder").stdout)
 
+    def test_principal_returned_fixed_array_capture_cache(self):
+        source = """
+factory(int n) {
+    let int xs[4] = [n,n+1,n+2,n+3]
+    let last = xs[-1]
+    return () { return last }
+}
+first = factory(2)
+second = factory(9)
+print(first(),second(),first())
+"""
+        expected = b"5 12 5\n"
+        self.source(source)
+        self.assertEqual(self.command("run","--check-principal","factory").stdout,expected)
+        self.command("build")
+        scalar_image = (self.work/"main").read_bytes()
+        self.source(source.replace("    let last = xs[-1]\n","").replace("return last","return xs[-1]"))
+        self.assertEqual(self.command("run").stdout,expected)
+        self.command("build")
+        captured_image=(self.work/"main").read_bytes()
+        self.assertNotEqual(scalar_image,captured_image)
+        self.command("build","--no-cache")
+        self.assertEqual((self.work/"main").read_bytes(),captured_image)
+        self.assertEqual(self.command("run","--no-cache","--check-principal","factory").stdout,expected)
+
     def test_principal_known_lambda_default_arguments_and_fresh_uses(self):
         source = """
 make(int offset) { return (int x, y=offset+x) { return x+y } }

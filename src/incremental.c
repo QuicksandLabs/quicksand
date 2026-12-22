@@ -1071,6 +1071,10 @@ static void instance_shape(Program *p, Instance *i) {
     hash_bytes(&h, &i->typed_text_arguments, sizeof(i->typed_text_arguments));
     hash_bytes(&h, &i->typed_text_spans, sizeof(i->typed_text_spans));
     hash_bytes(&h, &i->typed_list_arguments, sizeof(i->typed_list_arguments));
+    if (i->typed_fixed_arguments) {
+        hash_string(&h, "fixed-pointer-arguments");
+        hash_bytes(&h, &i->typed_fixed_arguments, sizeof(i->typed_fixed_arguments));
+    }
     if (i->typed_list_strides) hash_bytes(&h, i->typed_list_strides, (size_t)i->arguments * sizeof(*i->typed_list_strides));
     hash_bytes(&h, &i->typed_list_result, sizeof(i->typed_list_result));
     hash_bytes(&h, &i->compact_frame, sizeof(i->compact_frame));

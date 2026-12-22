@@ -77,6 +77,10 @@ static inline size_t typed_argument_bytes(size_t slots) {
     return scalar_outgoing_size(typed_argument_offset(slots));
 }
 
+static inline uint64_t typed_argument_pair_mask(uint64_t lists, uint64_t fixed, uint64_t text_spans) {
+    return (lists & ~fixed) | text_spans;
+}
+
 static inline size_t typed_argument_packet_word(uint64_t pairs, size_t slot) {
     uint64_t prefix = slot >= 64 ? pairs : pairs & ((UINT64_C(1) << slot) - 1);
     return slot + (size_t)__builtin_popcountll(prefix);

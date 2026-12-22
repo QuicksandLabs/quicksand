@@ -350,33 +350,48 @@ static void text_span_words(Encoder *e, int slot, unsigned pointer, unsigned len
     }
 }
 
-static void borrowed_span_words(Encoder *e, int slot, int32_t stride, unsigned width) {
+static void borrowed_span_pointer(Encoder *e, int slot) {
     Storage source = e->function->storage[slot];
     if (source.fixed_array) {
-        const Instruction *origin = source.fixed_origin;
-        size_t count = origin->imm >> 32;
-        unsigned actual_width = element_bytes(element(instruction_type(origin->imm)));
-        if (width != actual_width || (stride != DYNAMIC_BYTE_STRIDE && stride != (int32_t)width))
-            fatal("incompatible direct fixed-array argument span");
-        frame_access(e, 0x8d, AX, origin->scratch);
-        load_constant(e, DX, stride == DYNAMIC_BYTE_STRIDE ? ((uint64_t)width << 32) | count : count);
+        frame_access(e, 0x8d, AX, source.fixed_origin->scratch);
         return;
     }
     unsigned base = displacement(e, slot);
     frame_access(e, 0x8b, AX, base);
     if ((source.list_home || source.slice_home) && !source.borrowed_list)
         encode(e, 0x48, 0x83, 0xc0, ALLOCATION_HEADER);
-    if (source.borrowed_list && source.dynamic_slice && stride == DYNAMIC_BYTE_STRIDE) {
-        frame_access(e, 0x8b, DX, base + 8);
-        return;
-    }
     if (source.slice_home) {
         byte(e, 0x8b);
         frame_bytes(e, DX, base + 12);
         encode(e, 0x48, 0x01, 0xd0);
-        byte(e, 0x8b);
-        frame_bytes(e, DX, base + 8);
-    } else if (source.borrowed_list && source.dynamic_slice) {
+    }
+}
+
+static void borrowed_span_words(Encoder *e, int slot, int32_t stride, unsigned width) {
+    Storage source = e->function->storage[slot];
+    borrowed_span_pointer(e, slot);
+    if (source.fixed_array) {
+        const Instruction *origin = source.fixed_origin;
+        size_t count = origin->imm >> 32;
+        unsigned actual_width = element_bytes(element(instruction_type(origin->imm)));
+        if (width != actual_width || (stride != DYNAMIC_BYTE_STRIDE && stride != (int32_t)width))
+            fatal("incompatible direct fixed-array argument span");
+        load_constant(e, DX, stride == DYNAMIC_BYTE_STRIDE ? ((uint64_t)width << 32) | count : count);
+        return;
+    }
+    if (borrowed_fixed_count(source)) {
+        if (stride != DYNAMIC_BYTE_STRIDE && stride != source.slice_stride)
+            fatal("incompatible fixed borrowed-array argument span");
+        load_constant(e, DX, stride == DYNAMIC_BYTE_STRIDE ?
+                      ((uint64_t)(uint32_t)source.slice_stride << 32) | source.fixed_count : source.fixed_count);
+        return;
+    }
+    unsigned base = displacement(e, slot);
+    if (source.borrowed_list && source.dynamic_slice && stride == DYNAMIC_BYTE_STRIDE) {
+        frame_access(e, 0x8b, DX, base + 8);
+        return;
+    }
+    if (source.slice_home || (source.borrowed_list && source.dynamic_slice)) {
         byte(e, 0x8b);
         frame_bytes(e, DX, base + 8);
     } else frame_access(e, 0x8b, DX, base + (source.list_home ? 8 : 16));
@@ -403,7 +418,9 @@ static void packed_span(Encoder *e, int slot) {
     unsigned base = displacement(e, slot);
     frame_access(e, 0x8b, SI, base);
     if (!e->function->storage[slot].borrowed_list) encode(e, 0x48, 0x83, 0xc6, ALLOCATION_HEADER);
-    if (e->function->storage[slot].slice_home) {
+    if (borrowed_fixed_count(e->function->storage[slot])) {
+        load_constant(e, DX, e->function->storage[slot].fixed_count);
+    } else if (e->function->storage[slot].slice_home) {
         byte(e, 0x8b);
         frame_bytes(e, AX, base + 12);
         encode(e, 0x48, 0x01, 0xc6);
@@ -840,6 +857,11 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         unsigned dst = displacement(e, op->dst);
         if (e->function->storage[op->a].borrowed_list && displacement(e, op->a) == dst && !destination.length_reg)
             return;
+        if (borrowed_fixed_count(destination)) {
+            borrowed_span_pointer(e, op->a);
+            frame_access(e, 0x89, AX, dst);
+            return;
+        }
         borrowed_span_words(e, op->a, destination.slice_stride, element_bytes(element(op->imm)));
         frame_access(e, 0x89, AX, dst);
         frame_access(e, 0x89, DX, dst + sizeof(uint64_t));
@@ -1594,7 +1616,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     if (op->op == VIEW && e->function->storage[op->dst].borrowed_list) {
         Storage source = e->function->storage[op->a], destination = e->function->storage[op->dst];
-        if (!source.borrowed_list || e->coverage) fatal("invalid borrowed scalar subview");
+        if (!source.borrowed_list || borrowed_fixed_count(source) || e->coverage) fatal("invalid borrowed scalar subview");
         bool unit_step = !source.dynamic_slice && !destination.dynamic_slice &&
                          source.slice_stride == destination.slice_stride;
         if (unit_step && (op->imm & (OMIT_START | OMIT_END)) == (OMIT_START | OMIT_END)) {
@@ -2085,12 +2107,16 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                     int slot = op->a + j;
                     unsigned offset = (unsigned)typed_argument_packet_offset(typed_pair_arguments(op->callee), (size_t)j);
                     if (typed_list_argument(op->callee, j)) {
-                        borrowed_span_words(e, slot, op->callee->typed_list_strides[j],
-                                            typed_list_width(op->callee, j));
+                        bool fixed = typed_fixed_argument(op->callee, j);
+                        if (fixed) borrowed_span_pointer(e, slot);
+                        else borrowed_span_words(e, slot, op->callee->typed_list_strides[j],
+                                                 typed_list_width(op->callee, j));
                         encode(e, 0x48, 0x89);
                         address_bytes(e, SP, AX, offset);
-                        encode(e, 0x48, 0x89);
-                        address_bytes(e, SP, DX, offset + sizeof(uint64_t));
+                        if (!fixed) {
+                            encode(e, 0x48, 0x89);
+                            address_bytes(e, SP, DX, offset + sizeof(uint64_t));
+                        }
                         continue;
                     }
                     if (typed_text_span_argument(op->callee, j)) {
@@ -2410,7 +2436,7 @@ static void function(Encoder *e, Instance *i) {
     if (!borrow && i->arguments) encode(e, 0x48, 0x89, 0xde);
     if (frame && e->frame_base == BX) encode(e, 0x48, 0x89, 0xe3);
     _Static_assert(SLOT_SIZE == 32, "two 16-byte stores per frame slot");
-    unsigned text_slots = i->whole_slots + i->static_text_slots + 2 * (i->packed_slots + i->borrowed_span_slots) +
+    unsigned text_slots = i->whole_slots + i->static_text_slots + 2 * i->packed_slots + i->borrowed_span_words +
                           3 * i->dynamic_slice_slots;
     if (leaf) {
         if (!borrow && i->arguments && !i->typed_arguments) {
@@ -2464,6 +2490,7 @@ static void function(Encoder *e, Instance *i) {
                 encode(e, 0x48, 0x8b);
                 address_bytes(e, base, AX, offset);
                 frame_access(e, 0x89, AX, displacement(e, j));
+                if (typed_fixed_argument(i, j - 1)) continue;
                 encode(e, 0x48, 0x8b);
                 address_bytes(e, base, AX, offset + sizeof(uint64_t));
                 frame_access(e, 0x89, AX, displacement(e, j) + sizeof(uint64_t));
