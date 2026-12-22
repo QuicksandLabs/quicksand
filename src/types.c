@@ -238,6 +238,11 @@ Ref convert(Check *s, Token *t, Ref v, Type target, bool cast) {
     if (cast) target |= v.type & TAINT;
     if ((v.type & TAINT) && !(target & TAINT))
         error(t, "tainted input cannot be used as %s, parse it or accept a tainted value", type_string(target));
+    if (record(v.type) && record(v.type)->refinement && unqualified(v.type) != unqualified(target)) {
+        v = refined_value(v);
+        if (unqualified(v.type) == unqualified(target)) return v;
+    }
+    if (record(target) && record(target)->refinement) return refine_value(s, t, v, target, cast);
     if (quantity(v.type) || quantity(target)) return quantity_convert(s, t, v, target, cast);
     if (unqualified(v.type) == unqualified(target) ||
         (record(v.type) && record(target) && type_concrete_subtype(v.type, target)) ||
@@ -282,6 +287,8 @@ static void exact_division(Token *t, Ref operand) {
 }
 
 Ref math_op(Check *s, Token *t, Operator op, Ref a, Ref b) {
+    a = refined_value(a);
+    b = refined_value(b);
     if (quantity(a.type) || quantity(b.type)) return quantity_operation(s, t, op, a, b);
     if (table_type(a.type) || table_type(b.type)) error(t, "invalid arithmetic on a dictionary or set");
     if ((a.type >= 256 && !(a.type & LIST)) || (b.type >= 256 && !(b.type & LIST))) {
@@ -328,6 +335,8 @@ Ref math_op(Check *s, Token *t, Operator op, Ref a, Ref b) {
 }
 
 Ref compare(Check *s, Token *t, Operator op, Ref a, Ref b) {
+    a = refined_value(a);
+    b = refined_value(b);
     Record *left = record(list_leaf(a.type)), *right = record(list_leaf(b.type));
     if ((left && left->callable) || (right && right->callable)) error(t, "function values cannot be compared");
     if (op != CONTAINS && (quantity(a.type) || quantity(b.type))) return quantity_operation(s, t, op, a, b);

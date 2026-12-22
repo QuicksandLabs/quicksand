@@ -154,13 +154,13 @@ Instruction *row_instruction(Check *s, Token *t, Record *r, Opcode op, int dst, 
 
 void exact_row(Token *site, Type type, Type source) {
     Record *row = record(type);
-    if (row && !row->tuple && row != record(source))
+    if (row && !row->tuple && !row->refinement && row != record(source))
         error(site, "collection element must be exactly %s, use a dynamic view for subclasses", record_name(row));
 }
 
 Ref row_value(Check *s, Node *n, Type expected) {
     Record *r = record(expected);
-    Ref result = value(s, n, r && !r->tuple && !r->quantity ? UNKNOWN : expected);
+    Ref result = value(s, n, r && !r->tuple && !r->quantity && !r->refinement ? UNKNOWN : expected);
     exact_row(n->token, expected, result.type);
     return convert(s, n->token, result, expected, false);
 }

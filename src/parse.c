@@ -161,6 +161,31 @@ static void type_choices(Parser *p, TypeRule *rule, bool group) {
     rule->end = p->at;
 }
 
+static void refinement_alias(Parser *p, TypeRule *rule) {
+    Token *at = p->at++;
+    if (rule->count != 1) error(at, "a refinement type needs a single base type");
+    Type base = rule->types[0];
+    if ((!integer(base) && !floating(base)) || (base & (WRAP | TAINT)))
+        unsupported(at, format("refinement types over %s", type_string(base)));
+    Node *condition = node(CLAUSE, at);
+    condition->a = expression(p, 1);
+    Record *r = new_record(rule->module, rule->name);
+    r->defined = r->constrained = true;
+    r->fields = allocate(sizeof(Field));
+    r->count = 1;
+    Token *self = allocate(sizeof(Token));
+    *self = *at;
+    self->kind = NAME;
+    self->text = "self";
+    self->length = 4;
+    r->fields[0] = (Field){.name = self, .type = base};
+    r->self = self;
+    r->refinement = condition;
+    value_slots(r->type);
+    rule->types[0] = r->type;
+    rule->end = p->at;
+}
+
 static void resolve_alias(Parser *p, TypeRule *rule) {
     if (rule->end || rule->kind != TYPE_LIST) return;
     if (rule->resolving) error(rule->name, "cyclic type alias '%s'", rule->name->text);
@@ -171,7 +196,7 @@ static void resolve_alias(Parser *p, TypeRule *rule) {
     alias.function = NULL;
     expect(&alias, "=");
     type_choices(&alias, rule, type_list_group(&alias));
-    if (is(alias.at, "where")) unsupported(alias.at, "refinement types");
+    if (is(alias.at, "where")) refinement_alias(&alias, rule);
     if (!boundary(&alias)) error(alias.at, "expected a type list or a type alias");
     --p->depth;
     rule->resolving = false;
@@ -3344,6 +3369,8 @@ Module *parse(Program *program, char *path, Token *site) {
             *cell = (AtomicCell){.name = subject, .value = n->a, .type = n->type, .next = m->atomics};
             m->atomics = cell;
             terminate(p);
+        } else if (is(p->at, "distinct") && is(ahead(p, 1), "type")) {
+            unsupported(p->at, "distinct types");
         } else if (is(p->at, "type") && ahead(p, 1)->kind == NAME) {
             ++p->at;
             Token *site_name = name(p, false);

@@ -1,0 +1,49 @@
+#include "check.h"
+#include "number_text.h"
+#include "numeric.h"
+
+Ref refined_value(Ref v) {
+    Record *r = record(v.type);
+    if (r && r->refinement) v.type = r->fields[0].type | (v.type & TAINT);
+    return v;
+}
+
+static const char *violation(Ref value, Record *r) {
+    char *data = allocate(48);
+    Type type = unqualified(value.type);
+    size_t n;
+    if (floating(type)) n = real_text(data, real_bits(value.bits), type == F32);
+    else {
+        bool sign = negative(type, value.bits);
+        n = decimal(data, sign ? -value.bits : value.bits, sign);
+    }
+    data[n] = 0;
+    return format("%s does not meet the condition of %s", data, r->name->text);
+}
+
+Ref refine_value(Check *s, Token *site, Ref v, Type target, bool cast) {
+    Record *r = record(target);
+    Type base = r->fields[0].type | (target & TAINT);
+    Ref value = refined_value(v);
+    uint64_t bits;
+    if (value.known && !cast && integer(value.type) && integer(base) &&
+        convert_bits(value.type, base, value.bits, &bits) == VALID)
+        value = constant(s, site, base, bits);
+    else value = convert(s, site, value, base, cast);
+    if (!cast && !value.known)
+        error(site, "converting %s to %s requires a checked cast, such as (%s) value", type_string(v.type),
+              r->name->text, r->name->text);
+    Check scope = *s;
+    scope.module = r->module;
+    scope.bindings = (TypeBindings){0};
+    scope.chain = NULL;
+    scope.growing = scope.temporary = NULL;
+    scope.receiver = NULL;
+    scope.virtual_self = 0;
+    Variable self = {.name = r->self, .ref = value, .immutable = true, .parameter = true};
+    self.ref.type = target;
+    scope.vars = scope.parameters = &self;
+    check_refinement(&scope, r->refinement, site, value.known, value.known ? violation(value, r) : NULL);
+    value.type = target;
+    return value;
+}
