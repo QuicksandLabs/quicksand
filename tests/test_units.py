@@ -213,6 +213,16 @@ for i in [1500,-1500,2500,-2500] {
         self.assertIn(b"<rt_unit_scale_integer>",asm)
         self.assertIn(b"<rt_unit_scale_real>",asm)
         self.assertNotIn(b"<rt_unit_scale>",asm)
+        self.source("""
+noinline computed(int(ms) value) { return (value+500ms).to(s,floor) }
+noinline computed_real(double(ms) value) { return (value+500.0ms).to(s,round) }
+for n in [1750ms, -1750ms, 2500ms, -2500ms] {
+    print(computed(n),computed_real(n))
+}
+""")
+        expected=b"2s 2.0s\n-2s -1.0s\n3s 3.0s\n-2s -2.0s\n"
+        for _ in range(3):
+            self.assertEqual(self.command("run","--no-cache").stdout,expected)
 
     def test_native_quantity_parsing_whole_and_borrowed_strings(self):
         self.source("""

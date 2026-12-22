@@ -1957,11 +1957,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     if (typed_unit_scale(op)) {
         bool real = floating(op->imm & 255);
-        if (!real) location(e, op->token);
-        runtime_context(e, op);
         load_scalar(e, SI, op->a);
-        load_scalar(e, DX, op->b);
-        load_scalar(e, CX, op->c);
+        runtime_scalar_context(e, op, op->b, op->c);
+        if (!real) location(e, op->token);
         load_constant(e, 8, (unsigned)op->imm);
         invoke_helper(e, op, real ? rt_unit_scale_real : rt_unit_scale_integer);
         if (!real) {
