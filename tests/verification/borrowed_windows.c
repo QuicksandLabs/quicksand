@@ -1,4 +1,4 @@
-#include "slice_layout.h"
+#include "borrowed_layout.h"
 #include <assert.h>
 
 #ifndef WINDOW_LIMIT
