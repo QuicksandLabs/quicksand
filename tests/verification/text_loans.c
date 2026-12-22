@@ -17,9 +17,8 @@ int main(void) {
     text_loan_rewinds(closed, LOAN_OPS);
     for (int j = 0; j <= LOAN_OPS; ++j) {
         int end = j;
-        for (int step = 0; step <= LOAN_OPS; ++step)
-            for (int k = 0; k <= LOAN_OPS; ++k)
-                if (k <= end && edge[k] > end) end = edge[k];
+        for (int k = 0; k <= LOAN_OPS; ++k)
+            if (k <= end && edge[k] > end) end = edge[k];
         assert(closed[j] <= LOAN_OPS);
         assert((closed[j] > j ? closed[j] : j) == end);
     }
