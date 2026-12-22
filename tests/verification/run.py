@@ -1,5 +1,5 @@
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import inspect
 from pathlib import Path
 import re
@@ -176,6 +176,23 @@ def run_command(work, cache=None):
     return True, log
 
 
+def claim_cache_command(command, directory, audit=False):
+    """ESBMC's native per-claim cache is supported only in multi-property mode."""
+    if command[0] != "esbmc" or "--multi-property" not in command:
+        return command
+    options = [*command, "--proof-cache", str(directory)]
+    return [*options, "--proof-cache-verify"] if audit else options
+
+
+def native_claim_cache_available(audit=False):
+    try:
+        help_text = subprocess.check_output(["esbmc", "--help"], text=True, stderr=subprocess.STDOUT,
+                                            timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "--proof-cache <dir>" in help_text and (not audit or "--proof-cache-verify" in help_text)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--tool", action="append", choices=TOOLS)
@@ -183,19 +200,40 @@ def main():
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--inventory", action="store_true", help="list verification coverage and open obligations")
     parser.add_argument("--cache-dir", type=Path, help="reuse completed ESBMC checks by tool, source and GOTO-model fingerprint")
+    parser.add_argument("--claim-cache-dir", type=Path, help="ESBMC native sliced-claim cache for multi-property checks")
+    parser.add_argument("--audit-claim-cache", action="store_true", help="re-solve cached claims and verify their verdicts")
+    parser.add_argument("--progress", action="store_true", help="report each finished task while other proofs continue")
     args = parser.parse_args()
     if args.inventory:
-        if args.tool or args.large or args.cache_dir:
+        if args.tool or args.large or args.cache_dir or args.claim_cache_dir or args.audit_claim_cache or args.progress:
             parser.error("--inventory cannot be combined with proof execution options")
         print_inventory()
         return 0
     if args.jobs < 1:
         parser.error("--jobs must be positive")
+    if args.audit_claim_cache and (not args.claim_cache_dir or args.cache_dir):
+        parser.error("--audit-claim-cache requires --claim-cache-dir without whole-result --cache-dir")
     selected = tuple(dict.fromkeys(args.tool or TOOLS))
+    if args.claim_cache_dir and ("esbmc" not in selected or not native_claim_cache_available(args.audit_claim_cache)):
+        parser.error("this ESBMC does not support the requested native claim-cache mode")
     work = [(tool, command, args.large) for tool in selected for command in commands(tool, args.large)]
+    if args.claim_cache_dir:
+        directory = args.claim_cache_dir.resolve()
+        directory.mkdir(parents=True, exist_ok=True)
+        work = [(tool, claim_cache_command(command, directory, args.audit_claim_cache), large)
+                for tool, command, large in work]
     cache = ProofCache(ROOT, args.cache_dir, inspect.getsource(run_command)) if args.cache_dir and "esbmc" in selected else None
     with ThreadPoolExecutor(max_workers=min(args.jobs, len(work))) as pool:
-        results = list(pool.map(lambda item: run_command(item, cache), work))
+        if args.progress:
+            results = [None] * len(work)
+            pending = {pool.submit(run_command, item, cache): index for index, item in enumerate(work)}
+            for future in as_completed(pending):
+                index = pending[future]
+                ok, log = results[index] = future.result()
+                print(f"proof {index + 1}/{len(work)} {'PASS' if ok else 'FAIL'}: {log[0]}",
+                      file=sys.stderr, flush=True)
+        else:
+            results = list(pool.map(lambda item: run_command(item, cache), work))
     for ok, log in results:
         print("\n".join(log), file=sys.stdout if ok else sys.stderr, flush=True)
     return int(not all(ok for ok, _ in results))

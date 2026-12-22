@@ -5,12 +5,26 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from verification.run import commands, main, run_command, verified
+from verification.run import claim_cache_command, native_claim_cache_available, commands, main, run_command, verified
 from verification.proof_cache import ProofCache, local_sources
 from verification.final_bytes import source_literal, source_arithmetic, fixture, changed, model_environment, proof_batches, prove_batch, MODEL, LEAN_COMMIT
 
 
 class Verification(unittest.TestCase):
+    def test_native_claim_cache_only_changes_multi_property_commands(self):
+        path=Path("/scratch/proof-claims")
+        single=["esbmc","tests/verification/heap.c"]
+        multiple=["esbmc","--multi-property","tests/verification/argument_packets.c"]
+        lean=["lean","tests/verification/Arithmetic.lean"]
+        self.assertEqual(claim_cache_command(single,path),single)
+        self.assertEqual(claim_cache_command(lean,path,True),lean)
+        self.assertEqual(claim_cache_command(multiple,path),multiple+["--proof-cache",str(path)])
+        self.assertEqual(claim_cache_command(multiple,path,True),
+                         multiple+["--proof-cache",str(path),"--proof-cache-verify"])
+        with patch("verification.run.subprocess.check_output",return_value="--proof-cache <dir>"):
+            self.assertTrue(native_claim_cache_available())
+            self.assertFalse(native_claim_cache_available(True))
+
     def test_final_check_only_canonical_literal_main(self):
         for n in (-2147483648, -1, 0, 127, 128, 255, 2147483647):
             source = f"main() {{ return {n} }}\n".encode()

@@ -117,14 +117,18 @@ def main():
     parser.add_argument("--verify", action="store_true")
     parser.add_argument("--verify-large", action="store_true")
     parser.add_argument("--verify-cache", action="store_true", help="reuse checked ESBMC results in the release output cache")
+    parser.add_argument("--verify-claims", action="store_true", help="reuse native ESBMC claims in the release output cache")
+    parser.add_argument("--audit-verify-claims", action="store_true", help="re-solve native ESBMC cached claims")
     parser.add_argument("--build-only", action="store_true", help="prepare cached objects; do not run tests")
     parser.add_argument("--smoke", action="store_true", help="only 256 mutations; not a release pass")
     parser.add_argument("--fuzz-mode", choices=("fork", "exec"), default="fork", help="fresh child per case; exec also repeats process startup")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("jobs must be positive")
-    if args.verify_cache and not (args.verify or args.verify_large):
-        parser.error("--verify-cache requires --verify or --verify-large")
+    if (args.verify_cache or args.verify_claims) and not (args.verify or args.verify_large):
+        parser.error("proof caches require --verify or --verify-large")
+    if args.audit_verify_claims and (not args.verify_claims or args.verify_cache):
+        parser.error("--audit-verify-claims requires --verify-claims without --verify-cache")
     cache = shutil.which(args.ccache) if args.ccache else None
     if args.ccache and not cache:
         parser.error("compiler cache executable not found")
@@ -187,9 +191,13 @@ def main():
             ("gcc-test", gcc, [*make, "-j1", gcc_cc, "test", f"TEST_JOBS={split['gcc-test']}"]),
         ]
         if args.verify or args.verify_large:
-            options = "--jobs " + str(split["proof"])
+            options = "--progress --jobs " + str(split["proof"])
             if args.verify_cache:
                 options += " --cache-dir " + shlex.quote(str(work / "verification-cache"))
+            if args.verify_claims:
+                options += " --claim-cache-dir " + shlex.quote(str(work / "verification-claims"))
+            if args.audit_verify_claims:
+                options += " --audit-claim-cache"
             checks.append(("proof", gcc, [*make, "-j1", gcc_cc, "verify", "VERIFY_ARGS=" + options]))
             if args.verify_large:
                 checks.append(("proof-large", gcc, [*make, "-j1", gcc_cc, "verify", "VERIFY_ARGS=" + options + " --large"]))
