@@ -1137,6 +1137,34 @@ static bool deferred_named_spread(const PrincipalScope *scope, const Function *f
     return spread;
 }
 
+static TypeTermId principal_bare_result(Inference *s, const PrincipalScope *scope, Token *site) {
+    uint64_t missing = named_output_missing(scope->assigned_outputs, scope->all_outputs);
+    if (missing) {
+        unsigned j = (unsigned)__builtin_ctzll(missing);
+        Function *f = scope->function;
+        Record *tuple = record(f->result);
+        Token *name = f->result_names ? f->result_names[j] : tuple->fields[j].name;
+        error(site, "named result '%s' may be uninitialized", name->text);
+    }
+    return scope->all_outputs ? scope->output_result : type_atom(s->solver, VOID, site);
+}
+
+static TypeTermId principal_return_value(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
+    if (!n->a) return principal_bare_result(s, scope, n->token);
+    TypeTermId actual = expression_type(s, scope, n->a, depth);
+    if (!scope->all_outputs || type_single_atom(s->solver, actual) == NEVER) return actual;
+    Record *tuple = record(scope->function->result);
+    TypeTermId fields[MAX_ARGS];
+    Token *names[MAX_ARGS];
+    for (int j = 0; j < tuple->count; ++j) {
+        fields[j] = concrete_shape(s, tuple->fields[j].type, scope->function->module, n->token, depth + 1);
+        names[j] = tuple->fields[j].name;
+    }
+    TypeTermId target = type_output_tuple_shape(s->solver, fields, names, (unsigned)tuple->count, n->token);
+    type_require_subtype(s->solver, actual, target, n->token);
+    return scope->output_result;
+}
+
 static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
     if (depth >= PRINCIPAL_DEPTH) error(n->token, "principal inference nesting limit reached");
     switch (n->kind) {
@@ -1542,8 +1570,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             PrincipalExit *destination = scope->early_return;
             PrincipalScope returning = *scope;
             returning.effects = destination->effects;
-            TypeTermId returned = fallback->a ? expression_type(s, &returning, fallback->a, depth + 1) :
-                                               type_atom(s->solver, VOID, fallback->token);
+            TypeTermId returned = principal_return_value(s, &returning, fallback, depth + 1);
             if (!destination->used) {
                 destination->result = type_variable(s->solver, fallback->token);
                 destination->used = true;
@@ -2405,32 +2432,14 @@ static void symbolic_set_outputs(void *state, uint64_t mask) {
 
 static unsigned symbolic_bare_result(void *state, Token *site) {
     const SymbolicDriver *s = state;
-    uint64_t missing = named_output_missing(s->scope.assigned_outputs, s->scope.all_outputs);
-    if (missing) {
-        unsigned j = (unsigned)__builtin_ctzll(missing);
-        Function *f = s->scope.function;
-        Record *tuple = record(f->result);
-        Token *name = f->result_names ? f->result_names[j] : tuple->fields[j].name;
-        error(site, "named result '%s' may be uninitialized", name->text);
-    }
-    return s->scope.all_outputs ? s->scope.output_result : type_atom(s->inference->solver, VOID, site);
+    return principal_bare_result(s->inference, &s->scope, site);
 }
 
 static unsigned symbolic_return_result(void *state, const FlowBinding *locals, Node *n, unsigned depth) {
     SymbolicDriver *driver = state;
-    Inference *s = driver->inference;
-    TypeTermId actual = symbolic_expression(state, locals, n->a, depth, false);
-    if (!driver->scope.all_outputs || type_single_atom(s->solver, actual) == NEVER) return actual;
-    Record *tuple = record(driver->scope.function->result);
-    TypeTermId fields[MAX_ARGS];
-    Token *names[MAX_ARGS];
-    for (int j = 0; j < tuple->count; ++j) {
-        fields[j] = concrete_shape(s, tuple->fields[j].type, driver->scope.function->module, n->token, depth + 1);
-        names[j] = tuple->fields[j].name;
-    }
-    TypeTermId target = type_output_tuple_shape(s->solver, fields, names, (unsigned)tuple->count, n->token);
-    type_require_subtype(s->solver, actual, target, n->token);
-    return driver->scope.output_result;
+    PrincipalScope scope = driver->scope;
+    scope.locals = locals;
+    return principal_return_value(driver->inference, &scope, n, depth + 1);
 }
 
 static ResultFlow symbolic_match_statement(void *, const FlowBinding *, Node *, unsigned, unsigned);

@@ -2123,6 +2123,29 @@ int? maybe(bool flag) { return 4 if flag else none }
         bad="(int lo, int hi) wrong() { return (hi=1,lo=2) }"
         self.assertIn(b"tuple field names differ",self.report(bad,"wrong",1).stderr)
 
+    def test_named_results_coalescing_early_return(self):
+        self.source("""
+int? maybe(bool flag) { return 4 if flag else none }
+(int lo, int hi) bounds(bool flag) {
+    lo=0
+    hi=1
+    let got=maybe(flag) ?? return
+    hi=got
+}
+(int x,int y) other(bool flag) {
+    let value=maybe(flag) ?? return 2,3
+    x=value
+    y=0
+}
+print(bounds(true),bounds(false),other(true),other(false))
+""")
+        expected=b"(lo=0, hi=4) (lo=0, hi=1) (x=4, y=0) (x=2, y=3)\n"
+        for name in ("bounds","other"):
+            self.assertEqual(self.command("run","--check-principal",name).stdout,expected)
+        bad=self.report("int? maybe(bool flag) { return 4 if flag else none }\n"
+                        "(int lo,int hi) bad(bool flag) { lo=0; let got=maybe(flag) ?? return; hi=got }", "bad",1)
+        self.assertIn(b"named result 'hi' may be uninitialized",bad.stderr)
+
     def test_named_result_match_assignment(self):
         self.source("""
 int? maybe(bool flag) { return 4 if flag else none }
