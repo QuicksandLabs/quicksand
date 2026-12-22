@@ -62,11 +62,21 @@ typedef struct PrincipalMethod {
     struct PrincipalMethod *next;
 } PrincipalMethod;
 
+typedef struct PrincipalCallable {
+    TypeTermId arrow;
+    Function *function;
+    const TypeTermId *captures;
+    const bool *writable;
+    bool called;
+    struct PrincipalCallable *next;
+} PrincipalCallable;
+
 typedef struct {
     TypeSolver *solver;
     Program *program;
     OperatorSpecialization *operators;
     PrincipalMethod *methods;
+    PrincipalCallable *callables;
     bool cyclic;
 } Inference;
 
@@ -152,6 +162,31 @@ static TypeTermId concrete_shape(Inference *s, Type type, Module *scope, Token *
 static TypeTermId callable_shape(Inference *s, const TypeRule *view, Module *scope, Token *site, unsigned depth);
 static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *parent,
                                unsigned depth, const TypeTermId *captures, const bool *capture_writable);
+
+static PrincipalCallable *known_callable(const Inference *s, TypeTermId arrow) {
+    for (PrincipalCallable *entry = s->callables; entry; entry = entry->next)
+        if (entry->arrow == arrow) return entry;
+    return NULL;
+}
+
+static TypeTermId remember_callable(Inference *s, TypeTermId arrow, Function *f,
+                                    const TypeTermId *captures, const bool *writable) {
+    if (known_callable(s, arrow) || (f->captures && !captures)) return arrow;
+    PrincipalCallable *entry = allocate(sizeof(*entry));
+    *entry = (PrincipalCallable){.arrow = arrow, .function = f, .next = s->callables};
+    if (f->captures) {
+        TypeTermId *terms = allocate((size_t)f->captures * sizeof(*terms));
+        memcpy(terms, captures, (size_t)f->captures * sizeof(*terms));
+        entry->captures = terms;
+        if (writable) {
+            bool *rights = allocate((size_t)f->captures * sizeof(*rights));
+            memcpy(rights, writable, (size_t)f->captures * sizeof(*rights));
+            entry->writable = rights;
+        }
+    }
+    s->callables = entry;
+    return arrow;
+}
 
 static TypeTermId named_type(Inference *s, const PrincipalScope *scope, Function *f, Token *site,
                              unsigned depth) {
@@ -345,7 +380,7 @@ static bool put_tuple_spread(Inference *s, Function *f, TypeTermId callee, Princ
 static bool supported_principal_scheme(const Function *f, uint64_t *dimensions);
 
 static unsigned named_arguments(Inference *s, const PrincipalScope *scope, Function *f, TypeTermId callee,
-                                Node *call, TypeTermId *args, unsigned depth) {
+                                Node *call, TypeTermId *args, unsigned depth, const PrincipalCallable *closure) {
     if (f->keywords || (f->rest && f->params[f->rest - 1].rest != TYPED_REST))
         unsupported(call->token, "this kind of rest arguments in principal inference");
     PrincipalArguments actual = {.effects = scope->effects};
@@ -411,6 +446,8 @@ static unsigned named_arguments(Inference *s, const PrincipalScope *scope, Funct
     PrincipalScope defaults = {.function = f, .parent = scope, .in_default = true, .effects = scope->effects};
     bool default_dimensions = false;
     int visible = f->count - f->captures;
+    if (closure)
+        for (int j = 0; j < f->captures; ++j) defaults.parameters[visible + j] = closure->captures[j];
     for (int j = 0; j < visible; ++j) {
         if (f->params[j].rest == TYPED_REST) {
             actual.filled[j] = true;
@@ -965,11 +1002,13 @@ static unsigned principal_lambda(Inference *s, const PrincipalScope *scope, Node
             }
             captures[j] = value;
         }
-        return infer_function(s, original, scope, depth + 1, captures, NULL);
+        return remember_callable(s, infer_function(s, original, scope, depth + 1, captures, NULL),
+                                 original, captures, NULL);
     }
     Token *names[MAX_ARGS];
     int count = lambda_capture_names(original, principal_capture_visible, (void *)scope, names);
-    if (!count) return infer_function(s, original, scope, depth + 1, NULL, NULL);
+    if (!count) return remember_callable(s, infer_function(s, original, scope, depth + 1, NULL, NULL),
+                                        original, NULL, NULL);
     Function *f = allocate(sizeof(*f));
     *f = *original;
     int visible = f->count;
@@ -997,7 +1036,7 @@ static unsigned principal_lambda(Inference *s, const PrincipalScope *scope, Node
     f->count += count;
     f->captures = count;
     f->captures_resolved = true;
-    return infer_function(s, f, scope, depth + 1, captures, writable);
+    return remember_callable(s, infer_function(s, f, scope, depth + 1, captures, writable), f, captures, writable);
 }
 
 static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
@@ -1021,8 +1060,15 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         }
         int at = scope_parameter(scope->function, n->token);
         if (at >= 0) {
-            if (scope->in_default && at >= scope->default_before)
+            int visible = scope->function->count - scope->function->captures;
+            if (scope->in_default && at >= scope->default_before && at < visible)
                 error(n->token, "a default cannot use a later parameter");
+            if (scope->in_default && at >= visible && scope->function->params[at].reference) {
+                TypeTermId value = type_variable(s->solver, n->token);
+                TypeTermId access = type_deref_shape(s->solver, value, false, n->token);
+                type_require_subtype(s->solver, scope->parameters[at], access, n->token);
+                return value;
+            }
             if (scope->function->params[at].atomic)
                 error(n->token, "use an atomic operation to access this binding");
             return scope->parameters[at];
@@ -1045,7 +1091,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             error(n->token, "unknown parameter or local-module function in principal inference");
         for (int j = 0; j < f->count; ++j)
             if (f->params[j].atomic) unsupported(n->token, "an atomic borrower as a first-class callable");
-        return named_type(s, scope, f, n->token, depth);
+        return remember_callable(s, named_type(s, scope, f, n->token, depth), f, NULL, NULL);
     }
     case LITERAL:
         if (is(n->token, "true") || is(n->token, "false")) return type_boolean();
@@ -1294,11 +1340,22 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             unsupported(n->token, "this named application in principal inference");
         unsigned callee = named ? named_type(s, scope, named, n->token, depth) :
                                   expression_type(s, scope, n->a, depth + 1);
-        unsigned result = n->kind == METHOD && !named ? 0 : type_variable(s->solver, n->token);
+        PrincipalCallable *closure = !named && n->kind == CALL ? known_callable(s, callee) : NULL;
+        if (closure) {
+            named = closure->function;
+            if (closure->called)
+                callee = named->owner ? infer_function(s, named, scope, depth + 1, closure->captures, closure->writable) :
+                                       named_type(s, scope, named, n->token, depth);
+            closure->called = true;
+        }
+        const TypeTerm *callee_signature = type_term(s->solver, callee);
+        unsigned result = n->kind == METHOD && !named ? 0 :
+            callee_signature->kind == FUNCTION_SHAPE && known_callable(s, callee_signature->result) ?
+            callee_signature->result : type_variable(s->solver, n->token);
         TypeTermId args[MAX_ARGS];
         unsigned count = 0;
         if (named) {
-            count = named_arguments(s, scope, named, callee, n, args, depth);
+            count = named_arguments(s, scope, named, callee, n, args, depth, closure);
         } else {
             for (Node *arg = n->b; arg; arg = arg->next) {
                 if (arg->name || arg->mode || arg->a->kind == SPREAD || count == MAX_ARGS)
@@ -2669,7 +2726,8 @@ static TypeTermId concrete_shape(Inference *s, Type type, Module *scope, Token *
         TypeTermId captures[MAX_ARGS];
         for (int j = 0; j < r->count; ++j)
             captures[j] = concrete_shape(s, r->fields[j].type, scope, site, depth + 1);
-        return infer_function(s, r->callable, NULL, depth + 1, captures, NULL);
+        return remember_callable(s, infer_function(s, r->callable, NULL, depth + 1, captures, NULL),
+                                 r->callable, captures, NULL);
     }
     if (!r || r->type != type || !r->module || r->count > MAX_ARGS || r->tuple ||
         r->properties || r->inherited || r->base || r->dynamic ||

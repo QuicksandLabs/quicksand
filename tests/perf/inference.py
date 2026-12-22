@@ -29,6 +29,10 @@ def workloads(scale):
         "generic N\nlength(int xs[N], n=N) { return n }\n"
         "call(int n) { return first([n,n+1,n+2]),length([n,n+1,n+2]) }\n" +
         "\n".join(f"print(call({n}))" for n in range(180 * scale)),
+        "lexical lambda defaults": "make(int offset) { return (int x,y=offset+x) { return x+y } }\n"
+        "inspect(int offset) { let next=(int x,step=offset) { return x+step }; let id=(x) { return x }; "
+        "return next(3),next(3,step=7),id(1),id(true),make(offset)(2) }\n" +
+        "\n".join(f"print(inspect({n}))" for n in range(180 * scale)),
         "dependent fixed locals": "generic N\npad(str[N] text) { char bytes[N+1]=text; return bytes,N }\n"
         "generic N\nscratch(int xs[N]) { int values[floordiv(N*2,2)]=xs; return values[0],sizeof values }\n" +
         '\n'.join(f'print(pad("item{n}"),scratch([{n}, {n+1}, {n+2}]))' for n in range(180 * scale)),

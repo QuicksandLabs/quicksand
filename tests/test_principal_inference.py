@@ -1609,6 +1609,33 @@ print(call(6))
         self.assertEqual(self.command("run","--check-principal","call").stdout,expected)
         self.assertIn(b"->",self.report(source,"adder").stdout)
 
+    def test_principal_known_lambda_default_arguments_and_fresh_uses(self):
+        source = """
+make(int offset) { return (int x, y=offset+x) { return x+y } }
+inspect(int offset) {
+    let next = (int x, step=offset) { return x+step }
+    let identity = (x) { return x }
+    return next(3),next(3,step=7),identity(1),identity(true),make(offset)(2)
+}
+print(inspect(4))
+"""
+        self.source(source)
+        expected = b"(7, 10, 1, true, 8)\n"
+        self.assertEqual(self.command("run").stdout,expected)
+        self.assertEqual(self.command("run","--check-principal","inspect").stdout,expected)
+        self.assertIn(b"inspect(",self.report(source,"inspect").stdout)
+
+    def test_principal_named_function_value_can_use_default(self):
+        source = """
+inc(int x, step=2) { return x+step }
+caller(int n) { let f=inc; return f(n),f(n,step=5) }
+print(caller(3))
+"""
+        self.source(source)
+        expected = b"(5, 8)\n"
+        self.assertEqual(self.command("run").stdout,expected)
+        self.assertEqual(self.command("run","--check-principal","caller").stdout,expected)
+
     def test_principal_scalar_capture_update_and_managed_rejection(self):
         source = """
 counter(int start) {

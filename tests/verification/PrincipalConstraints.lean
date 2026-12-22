@@ -167,4 +167,18 @@ theorem computedDimensionAgreement (n computed actual : Nat)
     (evaluation : computed = n * 2) (witness : actual = computed) :
     actual = n * 2 := by omega
 
+/-- A callable instantiation shares the lexical capture suffix, while
+its formal type variables occupy separately allocated ranges. This is
+the abstract environment obligation for the concrete instantiator. -/
+def callableEnvironment (formals captures : List Nat) : List Nat :=
+  formals ++ captures
+
+theorem callableCaptureSuffix (formals captures : List Nat) :
+    (callableEnvironment formals captures).drop formals.length = captures := by
+  simp [callableEnvironment]
+
+theorem callableFormalDisjoint (base count next i j : Nat)
+    (inside : i < count) (fresh : base + count ≤ next) :
+    base + i < next + j := by omega
+
 end Quicksand.PrincipalConstraints
