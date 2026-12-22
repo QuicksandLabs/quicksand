@@ -21,7 +21,7 @@ typedef struct {
     Node *literal;
     Module *scope;
     const struct TypeRule *rule;
-    bool writable, fresh, dictionary, flat, member, indexed, integer_index;
+    bool writable, fresh, dictionary, flat, member, indexed, integer_index, write_value;
 } TypeTerm;
 
 static inline const TypeTermId *type_arguments_of(const TypeTerm *term) {
@@ -59,7 +59,7 @@ typedef struct TypeOperation {
     const Function *requirement;
     const TypeTermId *arguments;
     unsigned count;
-    bool binary, formatting, range, address, read_only, predicate_join, generator_sum, index_read, solved;
+    bool binary, formatting, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved;
     struct TypeOperation *next;
 } TypeOperation;
 
@@ -89,6 +89,9 @@ TypeTermId type_deref_shape(TypeSolver *s, TypeTermId result, bool write, Token 
 TypeTermId type_index_shape_many(TypeSolver *s, const TypeTermId *indices, unsigned count,
                                  TypeTermId result, bool write, bool membership, EffectRowId effects,
                                  Module *module, Token *site);
+TypeTermId type_index_write_shape(TypeSolver *s, const TypeTermId *indices, unsigned count,
+                                  TypeTermId value, TypeTermId result, EffectRowId effects,
+                                  Module *module, Token *site);
 TypeTermId type_index_shape(TypeSolver *s, TypeTermId index, TypeTermId result, bool write, bool membership,
                             EffectRowId effects, Token *site);
 TypeTermId type_table_items(TypeSolver *s, TypeTermId result, Token *site);

@@ -424,7 +424,9 @@ const TypeOperation *type_operations(const TypeSolver *s) {
 
 void type_check_operators(TypeSolver *s) {
     for (const TypeOperation *operation = s->operations; operation; operation = operation->next)
-        if (!operation->solved) unsupported(operation->site, operation->method ?
+        if (!operation->solved) unsupported(operation->site, operation->index_read ?
+            "this unresolved get operator [] in principal inference" : operation->index_write ?
+            "this unresolved set operator [] in principal inference" : operation->method ?
             "this unresolved method in principal inference" : operation->cast_target ?
             "this unresolved cast in principal inference" : operation->formatting ?
             "this unresolved text interpolation in principal inference" : "this unresolved operator in principal inference");
@@ -662,7 +664,7 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
 }
 
 static Function *body_operator_candidate(const TypeSolver *s, const TypeOperation *op, Type *arguments) {
-    if (op->method || op->index_read || op->cast_target || op->formatting || op->range || op->address || op->predicate_join || op->generator_sum) return NULL;
+    if (op->method || op->index_read || op->index_write || op->cast_target || op->formatting || op->range || op->address || op->predicate_join || op->generator_sum) return NULL;
     Type left = type_single_atom(s, op->left);
     Type right = op->binary ? type_single_atom(s, op->right) : UNKNOWN;
     left = refined_value((Ref){.type = left}).type;
@@ -682,7 +684,7 @@ static Function *body_operator_candidate(const TypeSolver *s, const TypeOperatio
 
 static Function *body_operation_candidate(const TypeSolver *s, const TypeOperation *op, Type *args,
                                           unsigned *count) {
-    if (op->index_read) {
+    if (op->index_read || op->index_write) {
         Type receiver = type_single_atom(s, op->left), indices[MAX_ARGS];
         Node *literals[MAX_ARGS] = {0};
         if (!receiver || !record(receiver) || op->count >= MAX_ARGS) return NULL;
@@ -692,7 +694,7 @@ static Function *body_operation_candidate(const TypeSolver *s, const TypeOperati
             if (arg->kind == LITERAL_SHAPE) literals[j] = arg->literal;
             else if (!indices[j]) return NULL;
         }
-        Function *f = typed_index_candidate(op->module, op->site, receiver, indices, literals, op->count, args);
+        Function *f = typed_index_candidate(op->module, op->site, receiver, indices, literals, op->count, op->index_write, args);
         *count = op->count + 1;
         return f && !f->scheme && !f->result_names && !f->targets && !f->implicit && !f->owner ? f : NULL;
     }
@@ -745,7 +747,7 @@ static bool solve_operations(TypeSolver *s, bool provisional) {
         if (++s->work > SOLVER_WORK) error(op->site, "type solver work limit reached");
         if (!provisional && (waits_for_operator(s, op->left) ||
             (op->binary && waits_for_operator(s, op->right)))) continue;
-        if (op->index_read) {
+        if (op->index_read || op->index_write) {
             if (solve_operator_body(s, op)) return true;
             continue;
         }
@@ -876,34 +878,39 @@ static void solve_table(TypeSolver *s, const TypeTerm *lower, const TypeTerm *up
 static bool solve_index(TypeSolver *s, const TypeTerm *receiver, TypeTermId id, Token *site) {
     TypeTerm *index = &s->nodes[id].term;
     TypeTermId key = type_arguments_of(index)[0], result = index->result;
-    bool member = index->member;
-    if (index->scope && !member && !index->writable && receiver->atom && record(receiver->atom)) {
+    bool member = index->member, writable = index->writable, write_value = index->write_value;
+    EffectRowId effects = index->effects;
+    if (index->scope && !member && (!writable || write_value) && receiver->atom && record(receiver->atom)) {
         TypeTerm request = *index;
         TypeTermId base = type_atom(s, receiver->atom, site);
         TypeTermId value = type_method_operation(s, base, type_arguments_of(&request), request.count,
                                                  request.scope, NULL, site);
-        s->last_operation->index_read = true;
+        s->last_operation->index_read = !request.write_value;
+        s->last_operation->index_write = request.write_value;
         s->last_operation->has_evaluation = true;
         s->last_operation->evaluation = request.effects;
         s->nodes[id].term.indexed = true;
         type_require_subtype(s, value, result, site);
         return true;
     }
-    if (index->count != 1) error(site, "built-in indexing requires exactly one index");
+    unsigned keys = index->count - write_value;
+    if (keys != 1) error(site, "built-in indexing requires exactly one index");
+    TypeTermId input = write_value ? type_arguments_of(index)[keys] : 0;
     if (table_term(receiver)) {
         index->indexed = true;
         TableBounds table = table_bounds(s, receiver, site);
         if (!table.dictionary && !member) error(site, "sets have no indexed values; use membership");
         type_require_store(s, key, table.key, site);
-        if (!member && !index->writable) type_reason_add(s, index->effects, ABSENT_MASK);
+        if (!member && !writable) type_reason_add(s, effects, ABSENT_MASK);
         TypeTermId item = member ? type_boolean() : table.item;
+        if (write_value) type_require_store(s, input, item, site);
         type_require_subtype(s, item, result, site);
         return true;
     }
-    if (!member && !index->writable &&
-        (receiver->kind == ATOM_SHAPE || receiver->kind == LITERAL_SHAPE) && string(receiver->atom)) {
+    if (!member && (receiver->kind == ATOM_SHAPE || receiver->kind == LITERAL_SHAPE) && string(receiver->atom)) {
         index->indexed = index->integer_index = true;
         TypeTermId item = type_atom(s, element(receiver->atom), site);
+        if (write_value) type_require_store(s, input, item, site);
         type_require_subtype(s, item, result, site);
         return true;
     }
@@ -916,6 +923,7 @@ static bool solve_index(TypeSolver *s, const TypeTerm *receiver, TypeTermId id, 
             type_require_store(s, key, item, site);
             type_require_subtype(s, type_boolean(), result, site);
         } else {
+            if (write_value) type_require_store(s, input, item, site);
             type_require_subtype(s, item, result, site);
         }
         return true;
@@ -1341,6 +1349,18 @@ TypeTermId type_index_shape_many(TypeSolver *s, const TypeTermId *indices, unsig
     return id;
 }
 
+TypeTermId type_index_write_shape(TypeSolver *s, const TypeTermId *indices, unsigned count,
+                                  TypeTermId value, TypeTermId result, EffectRowId effects,
+                                  Module *module, Token *site) {
+    if (!count || count >= MAX_ARGS - 1) error(site, "too many indices");
+    TypeTermId arguments[MAX_ARGS];
+    memcpy(arguments, indices, count * sizeof(*arguments));
+    arguments[count] = value;
+    TypeTermId id = type_index_shape_many(s, arguments, count + 1, result, true, false, effects, module, site);
+    s->nodes[id].term.write_value = true;
+    return id;
+}
+
 TypeTermId type_index_shape(TypeSolver *s, TypeTermId index, TypeTermId result, bool write, bool membership,
                             EffectRowId effects, Token *site) {
     return type_index_shape_many(s, &index, 1, result, write, membership, effects, NULL, site);
@@ -1396,7 +1416,7 @@ void type_check_indexes(TypeSolver *s, bool concrete) {
             continue;
         }
         if (access->kind != INDEX_SHAPE) continue;
-        for (unsigned j = 0; j < access->count; ++j) {
+        for (unsigned j = 0; j < access->count - access->write_value; ++j) {
             Type index = type_single_atom(s, type_arguments_of(access)[j]);
             if (concrete && (!index || !access->indexed)) unsupported(access->field, "an unresolved index type in principal inference");
             if (access->integer_index && index && (!integer(index) || (index & WRAP)))

@@ -788,8 +788,7 @@ replace(xs, i, value) {
 }
 """
         report = self.report(source, "replace").stdout
-        self.assertIn(b"t0 <: writable[t1] -> t3", report)
-        self.assertIn(b"store t2 into t3", report)
+        self.assertIn(b"t0 <: writable[t1] = t2 -> t3", report)
         self.source(source + "print(replace([(int8) 1, (int8) 2], 1, (int8) 9))")
         self.assertEqual(self.command("run", "--check-principal", "replace").stdout, b"9\n")
         self.source(source + "print(replace([(int8) 1, (int8) 2], 1, (int64) 512))")
@@ -2466,6 +2465,86 @@ parts(xs) { return xs[1,2] }
 print(parts(Grid(7)))
 """)
         self.assertEqual(self.command("run", "--check-principal", "parts").stdout, b"7\n")
+
+    def test_principal_index_setter_and_compound_update(self):
+        source = """
+class Grid {
+    list(int) cells
+    int width
+    get operator [](int row, int col) { return cells[row * width + col] }
+    set operator [](int row, int col, value) { cells[row * width + col] = value }
+}
+change(int n) {
+    mut g = Grid([0,1,2,3],2)
+    g[1,1] = n
+    g[1,1] += 1
+    return g[1,1]
+}
+print(change(7))
+"""
+        self.source(source)
+        self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"8\n")
+        self.source("""
+struct Sink {
+    int value
+    set operator [](int position, bool flag) { value = 1 if flag else 0 }
+}
+change(bool flag) {
+    mut sink = Sink(0)
+    sink[0] = flag
+    return sink.value
+}
+print(change(true),change(false))
+""")
+        self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"1 0\n")
+        self.source("""
+struct Sink {
+    int value
+    set operator [](int position, bool flag) { value = 1 if flag else 0 }
+}
+change(int n) {
+    mut sink = Sink(0)
+    sink[0] = n
+    return sink.value
+}
+print(change(1))
+""")
+        self.assertIn(b"unresolved set operator []",
+                      self.command("check", "--check-principal", "change", status=1).stderr)
+        self.source("bad(list(int) xs) { mut data = xs; data[0] = true; return data[0] }\nprint(bad([1]))")
+        self.assertIn(b"incompatible store type",
+                      self.command("check", "--check-principal", "bad", status=1).stderr)
+
+    def test_principal_string_index_writes_use_the_native_unit_type(self):
+        self.source("""
+edit(str text, uint8 unit) {
+    mut value = text
+    value[1] = unit
+    return value
+}
+print(edit("abc",(uint8)88))
+""")
+        self.assertEqual(self.command("run", "--check-principal", "edit").stdout, b"aXc\n")
+        self.source("""
+edit(utf16 text, uint16 unit) {
+    mut value = text
+    value[1] = unit
+    return value
+}
+utf16 text = "abc"
+print(edit(text,(uint16)88))
+""")
+        self.assertEqual(self.command("run", "--check-principal", "edit").stdout, b"aXc\n")
+        self.source("""
+edit(str text, uint16 unit) {
+    mut value = text
+    value[1] = unit
+    return value
+}
+print(edit("abc",(uint16)256))
+""")
+        self.assertIn(b"incompatible store type",
+                      self.command("check", "--check-principal", "edit", status=1).stderr)
 
     def test_principal_single_index_operator_and_wrong_builtin_arity(self):
         self.source("""

@@ -1147,11 +1147,16 @@ static void print_shape(const Inference *s, unsigned id) {
     }
     case INDEX_SHAPE:
         printf("%s[", t->member ? "member" : t->writable ? "writable" : "readable");
-        for (unsigned j = 0; j < t->count; ++j) {
+        for (unsigned j = 0; j < t->count - t->write_value; ++j) {
             if (j) printf(", ");
             print_shape(s, type_arguments_of(t)[j]);
         }
-        printf("] -> ");
+        printf("]");
+        if (t->write_value) {
+            printf(" = ");
+            print_shape(s, type_arguments_of(t)[t->count - 1]);
+        }
+        printf(" -> ");
         print_shape(s, t->result);
         break;
     case FIELD_SHAPE:
@@ -1523,6 +1528,31 @@ static bool symbolic_write_place(void *state, const FlowBinding *locals, Node *n
         unsupported(root->token, "this writable place in principal inference");
     }
     TypeSolver *solver = s->inference->solver;
+    if (n->a->kind == INDEX) {
+        Node *place = n->a;
+        unsigned receiver = expression_type(s->inference, &scope, place->a, depth + 1);
+        TypeTermId indices[MAX_ARGS];
+        unsigned count = 0;
+        for (Node *index = place->b; index; index = index->next) {
+            if (count == MAX_ARGS - 2) error(index->token, "too many indices");
+            indices[count++] = expression_type(s->inference, &scope, index, depth + 1);
+        }
+        unsigned value;
+        if (n->kind == UPDATE) {
+            unsigned old = type_variable(solver, place->token);
+            unsigned access = type_index_shape_many(solver, indices, count, old, false, false,
+                                                    scope.effects, scope.function->module, place->token);
+            type_require_subtype(solver, receiver, access, place->token);
+            unsigned right = n->b ? expression_type(s->inference, &scope, n->b, depth + 1) : old;
+            value = symbolic_operation(s->inference, &scope, n->mode, old, right, true, n->token);
+        } else value = expression_type(s->inference, &scope, n->b, depth + 1);
+        unsigned result = type_variable(solver, place->token);
+        unsigned access = type_index_write_shape(solver, indices, count, value, result, scope.effects,
+                                                  scope.function->module, place->token);
+        type_require_subtype(solver, receiver, access, place->token);
+        type_effect_add(solver, scope.effects, 0, true);
+        return true;
+    }
     unsigned storage = symbolic_place(s->inference, &scope, n->a, depth + 1);
     unsigned value = n->b ? expression_type(s->inference, &scope, n->b, depth + 1) : storage;
     if (n->kind == UPDATE)
@@ -1939,12 +1969,29 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
         else if (a->type) scope.parameters[j] = concrete_shape(s, a->type, f->module, a->name, depth + 1);
         else scope.parameters[j] = type_variable(s->solver, a->name);
     }
+    const FlowBinding *receiver_fields = NULL;
+    if (instance_method(f) && updates_receiver(f) && f->count) {
+        for (int j = 0; j < f->receiver->count; ++j) {
+            Field *field = &f->receiver->fields[j];
+            if (scope_parameter(f, field->name) >= 0 || field->shape || !principal_atom(field->type) ||
+                (private_name(field->name) && field->scope != f->module)) continue;
+            bool writable = !constant_name(field->name);
+            unsigned storage = type_variable(s->solver, field->name);
+            unsigned access = type_field(s->solver, field->name, f->module, storage, writable);
+            type_require_subtype(s->solver, scope.parameters[0], access, field->name);
+            FlowBinding *binding = allocate(sizeof(*binding));
+            *binding = (FlowBinding){.name = field->name, .type = storage, .previous = receiver_fields,
+                                     .writable = writable};
+            receiver_fields = binding;
+        }
+    }
+    scope.locals = receiver_fields;
     PrincipalExit early_return = {.effects = scope.effects};
     scope.early_return = &early_return;
     SymbolicDriver driver = {s, scope};
     for (Node *clause = f->contracts; clause; clause = clause->next)
-        if (is(clause->token, "requires")) symbolic_predicate_clause(&driver, NULL, clause, P_PRE, depth);
-    ResultFlow flow = collect_flow(&symbolic_driver, &driver, f, NULL, body, depth, 0);
+        if (is(clause->token, "requires")) symbolic_predicate_clause(&driver, receiver_fields, clause, P_PRE, depth);
+    ResultFlow flow = collect_flow(&symbolic_driver, &driver, f, receiver_fields, body, depth, 0);
     if (!flow.valid) unsupported(f->name, "this return flow in principal inference");
     if (!flow.complete) {
         if (flow.returned || (f->result && f->result != VOID) || (f->scheme && f->scheme->result))
