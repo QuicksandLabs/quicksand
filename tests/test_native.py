@@ -768,6 +768,74 @@ scan(0, 2)
         self.assertIn(b"<rt_extreme_strided_i32>", asm)
         self.assertNotIn(b"<rt_extreme>", asm)
 
+    def test_scalar_list_insert_remove_reverse_pop_typed_homes(self):
+        self.source("""
+scan(int n, int step) {
+    saved = [i for i in 1..n]
+    xs = copy(saved)
+    xs.insert(1, 99)
+    x = xs.remove(-2)
+    y = xs.pop()
+    xs.reverse()
+    unit = saved[1:5]
+    unit.insert(-1, 77)
+    u = unit.remove(0)
+    v = unit.pop()
+    unit.reverse()
+    spaced = saved[::step]
+    spaced.insert(0, 88)
+    w = spaced.remove(-1)
+    z = spaced.pop()
+    spaced.reverse()
+    print(saved, xs, x, y)
+    print(unit, u, v)
+    print(spaced, w, z)
+}
+scan(6, 2)
+scan(6, 3)
+""")
+        expected = []
+        for step in (2, 3):
+            saved = list(range(1, 7))
+            xs = saved.copy()
+            xs.insert(1, 99)
+            x, y = xs.pop(-2), xs.pop()
+            xs.reverse()
+            unit = saved[1:5]
+            unit.insert(-1, 77)
+            u, v = unit.pop(0), unit.pop()
+            unit.reverse()
+            spaced = saved[::step]
+            spaced.insert(0, 88)
+            w, z = spaced.pop(-1), spaced.pop()
+            spaced.reverse()
+            expected.extend((f"{saved} {xs} {x} {y}", f"{unit} {u} {v}", f"{spaced} {w} {z}"))
+        output = ("\n".join(expected) + "\n").encode()
+        for level in (1, 2, 3, 4):
+            target = f"--target=v{level}"
+            asm = self.command("build", "--asm", "--no-cache", target).stdout
+            for kind in ("packed", "slice", "dynamic_slice"):
+                for op in ("insert", "remove", "pop", "reverse"):
+                    self.assertIn(f"<rt_{op}_{kind}>".encode(), asm)
+            if level < 4:
+                self.assertEqual(self.command("run", target).stdout, output)
+
+    def test_scalar_list_mutation_errors_preserve_source(self):
+        self.output("""
+scan(int step) {
+    saved = [1, 2, 3, 4, 5]
+    a = saved[::step]
+    match a.insert(-10, 7) { panic(p) => print(p) }
+    match a.remove(10) { panic(p) => print(p) }
+    print(saved, a)
+    list(int) empty = []
+    match empty.pop() { panic(p) => print(p) }
+    empty.reverse()
+    print(empty)
+}
+scan(2)
+""", "OutOfBounds\nOutOfBounds\n[1, 2, 3, 4, 5] [1, 3, 5]\nOutOfBounds\n[]\n")
+
     def test_scalar_list_search_generic_argument_fallback(self):
         self.output("""
 scan(list(int) xs, int needle) {

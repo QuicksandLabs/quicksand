@@ -17,7 +17,7 @@ typedef struct {
     union { int available, text_group; };
     int group;
     uint8_t second, third, vector, list_width;
-    bool pinned : 1, constant : 1, narrow : 1, scalar : 1, loaded : 1, shared : 1, text_use : 1, text_owned : 1, text_literal : 1, compact_word : 1, list_create : 1, list_blocked : 1, slice_create : 1, contiguous_only : 1;
+    bool pinned : 1, constant : 1, narrow : 1, scalar : 1, loaded : 1, shared : 1, text_use : 1, text_owned : 1, text_literal : 1, compact_word : 1, list_create : 1, list_blocked : 1, slice_create : 1, contiguous_only : 1, length_mutated : 1;
 } Range;
 
 typedef struct {
@@ -332,6 +332,8 @@ static bool narrow_result(Instruction *i) {
 }
 
 static void list_layout(Range *ranges, Instruction *op, uint64_t weight) {
+    int mutated = packed_mutation_list(op);
+    if (mutated && op->op != REVERSE) ranges[mutated].length_mutated = true;
     if (op->op == POP || op->op == REMOVE || op->op == TABLE_REMOVE || op->op == ROW_REMOVE)
         ranges[op->a].origin = UNKNOWN_LAYOUT;
     if (path_indices(op)) {
@@ -537,6 +539,15 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
         if (op->op == DROP) continue;
         if (op->op == PRINT && numeric_list && !(op->imm & END_PRINT)) {
             mark_list_width(&ranges[op->a], width);
+            continue;
+        }
+        int mutated = packed_mutation_list(op);
+        if (mutated) {
+            ranges[mutated].contiguous_only = true;
+            mark_list_width(&ranges[mutated], width);
+            if (op->op == POP || op->op == REMOVE) pin_layout(ranges, op->dst, 1, true);
+            if (op->op == REMOVE || op->op == INSERT) pin_layout(ranges, op->b, 1, true);
+            if (op->op == INSERT) pin_layout(ranges, op->a, 1, true);
             continue;
         }
         int searched = packed_search_list(op);
@@ -822,6 +833,11 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 }
                 if (op->b) ranges[op->b].pinned = true;
                 touch(&ranges[op->dst], pc, block + 1, weight, true);
+            } else if (whole_owner && packed_lists && packed_mutation_list(op)) {
+                ranges[packed_mutation_list(op)].pinned = true;
+                if (op->op == REMOVE || op->op == INSERT) touch(&ranges[op->b], pc, block, weight, false);
+                if (op->op == INSERT) touch(&ranges[op->a], pc, block, weight, false);
+                if (op->op == POP || op->op == REMOVE) touch(&ranges[op->dst], pc, block + 1, weight, true);
             } else if (whole_owner && packed_lists && packed_search_list(op)) {
                 ranges[packed_search_list(op)].pinned = true;
                 touch(&ranges[packed_search_needle(op)], pc, block, weight, false);
@@ -996,6 +1012,12 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         packed_list_homes(fn, ranges);
         for (Instruction *op = fn->first; op; op = op->next) {
             if (packed_reduction(op) && !compact_list_storage(&fn->storage[op->a])) ranges[op->dst].pinned = true;
+            int mutated = packed_mutation_list(op);
+            if (mutated && !compact_list_storage(&fn->storage[mutated])) {
+                if (op->op == POP || op->op == REMOVE) ranges[op->dst].pinned = true;
+                if (op->op == REMOVE || op->op == INSERT) ranges[op->b].pinned = true;
+                if (op->op == INSERT) ranges[op->a].pinned = true;
+            }
             int searched = packed_search_list(op);
             if (searched && !compact_list_storage(&fn->storage[searched])) {
                 ranges[op->dst].pinned = true;
@@ -1271,7 +1293,8 @@ static void persistent_registers(Instance *fn, Range *ranges, LoopWindow *loops,
         Range *r = &ranges[j];
         Storage slot = fn->storage[j];
         if (slot.reg >= LEAF_FIRST && slot.reg <= LOCAL_LAST) used |= 1u << slot.reg;
-        if (slot.slice_home || r->group || (r->pinned && !slot.packed) || slot.reg || slot.memory_operand ||
+        if (slot.slice_home || (slot.packed && r->length_mutated) || r->group || (r->pinned && !slot.packed) ||
+            slot.reg || slot.memory_operand ||
             (r->weight < 3 && (!leaf || j > fn->arguments)) || !r->first) continue;
         if (count == sizeof(small) / sizeof(*small)) {
             items = allocate(sizeof(*items) * (size_t)fn->slots);
@@ -1463,6 +1486,9 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             break;
         case APPEND: case SET:
             if (!compact_list_storage(&fn->storage[op->dst])) return false;
+            break;
+        case POP: case REMOVE: case INSERT: case REVERSE:
+            if (!packed_mutation_list(op) || !compact_list_storage(&fn->storage[packed_mutation_list(op)])) return false;
             break;
         case VIEW:
             if (!op->scratch || !fn->storage[op->dst].slice_home || !compact_list_storage(&fn->storage[op->a])) return false;

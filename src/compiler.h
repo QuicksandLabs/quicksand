@@ -449,6 +449,14 @@ static inline bool valid_list_path(const Instruction *op, int slots) {
     return (op->op != POP && op->op != REMOVE) || op->a;
 }
 
+static inline int packed_mutation_list(Instruction *op) {
+    Type type = instruction_type(op->imm);
+    if (!(type & LIST) || element_bytes(element(type)) == SLOT_SIZE || op->c || op->contract) return 0;
+    if (op->op == POP || op->op == REMOVE) return op->a;
+    if (op->op == INSERT || op->op == REVERSE) return op->dst;
+    return 0;
+}
+
 static inline int packed_search_list(Instruction *op) {
     Type type = instruction_type(op->imm);
     if (!(type & LIST) || element_bytes(element(type)) == SLOT_SIZE || !op->a || !op->b || op->c) return 0;

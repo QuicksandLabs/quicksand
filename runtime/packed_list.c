@@ -459,3 +459,87 @@ PACKED_EXTREME(i64, I64)
 PACKED_EXTREME(u64, U64)
 PACKED_EXTREME(f32, F32)
 PACKED_EXTREME(f64, F64)
+
+static int packed_mutation_room(State *s, PackedList *list, size_t extra, size_t width) {
+    return packed_room(s, &list->allocation, list->length, 0, extra, width);
+}
+
+static int slice_mutation_room(State *s, PackedSlice *slice, size_t extra, size_t width) {
+    if (packed_room(s, &slice->allocation, slice->length, slice->offset, extra, width)) return ERROR;
+    slice->offset = 0;
+    return OK;
+}
+
+#define REVERSE_CELLS(Lane) do { \
+    for (size_t i = 0; i < length / 2; ++i) { \
+        unsigned char *first = data + i * sizeof(Lane), *last = data + (length - 1 - i) * sizeof(Lane); \
+        Lane a, b; \
+        __builtin_memcpy(&a, first, sizeof(a)); \
+        __builtin_memcpy(&b, last, sizeof(b)); \
+        __builtin_memcpy(first, &b, sizeof(b)); \
+        __builtin_memcpy(last, &a, sizeof(a)); \
+    } \
+} while (0)
+
+static void reverse_scalar_cells(unsigned char *data, size_t length, size_t width) {
+    switch (width) {
+    case 1: REVERSE_CELLS(uint8_t); break;
+    case 2: REVERSE_CELLS(uint16_t); break;
+    case 4: REVERSE_CELLS(uint32_t); break;
+    case 8: REVERSE_CELLS(uint64_t); break;
+    default: __builtin_unreachable();
+    }
+}
+
+#undef REVERSE_CELLS
+
+static ScalarNumber scalar_mutation_failure(State *s, Reason reason) {
+    failure(s, reason);
+    return (ScalarNumber){.reason = reason};
+}
+
+#define PACKED_MUTATIONS(name, Home, room) \
+int rt_insert_##name(State *s, Home *home, uint64_t index, uint64_t bits, unsigned flags) { \
+    uint32_t pos; \
+    if (!scalar_mutation_index((uint32_t)home->length, index, flags & RELATIVE, true, &pos)) return failure(s, P_INDEX); \
+    Type item = element(instruction_type(flags)); \
+    size_t width = element_bytes(item); \
+    if (room(s, home, 1, width)) return ERROR; \
+    unsigned char *start = home->allocation->data + (size_t)pos * width; \
+    __builtin_memmove(start + width, start, ((size_t)home->length - (size_t)pos) * width); \
+    store_scalar_cell(start, bits, item); \
+    ++home->length; \
+    return OK; \
+} \
+ScalarNumber rt_remove_##name(State *s, Home *home, uint64_t index, unsigned flags) { \
+    uint32_t pos; \
+    if (!scalar_mutation_index((uint32_t)home->length, index, flags & RELATIVE, false, &pos)) \
+        return scalar_mutation_failure(s, P_INDEX); \
+    Type item = element(instruction_type(flags)); \
+    size_t width = element_bytes(item); \
+    if (room(s, home, 0, width)) return (ScalarNumber){.reason = E_MEMORY}; \
+    unsigned char *start = home->allocation->data + (size_t)pos * width; \
+    uint64_t bits = scalar_cell_bits(start, item); \
+    --home->length; \
+    __builtin_memmove(start, start + width, ((size_t)home->length - (size_t)pos) * width); \
+    return (ScalarNumber){.bits = bits}; \
+} \
+ScalarNumber rt_pop_##name(State *s, Home *home, Type type) { \
+    if (!home->length) return scalar_mutation_failure(s, P_INDEX); \
+    Type item = element(type); \
+    size_t width = element_bytes(item); \
+    if (room(s, home, 0, width)) return (ScalarNumber){.reason = E_MEMORY}; \
+    --home->length; \
+    return (ScalarNumber){.bits = scalar_cell_bits(home->allocation->data + (size_t)home->length * width, item)}; \
+} \
+int rt_reverse_##name(State *s, Home *home, Type type) { \
+    if (home->length < 2) return OK; \
+    size_t width = element_bytes(element(type)); \
+    if (room(s, home, 0, width)) return ERROR; \
+    reverse_scalar_cells(home->allocation->data, home->length, width); \
+    return OK; \
+}
+
+PACKED_MUTATIONS(packed, PackedList, packed_mutation_room)
+PACKED_MUTATIONS(slice, PackedSlice, slice_mutation_room)
+PACKED_MUTATIONS(dynamic_slice, DynamicSlice, dynamic_room)

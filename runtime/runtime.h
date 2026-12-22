@@ -515,6 +515,15 @@ DECLARE_PACKED_EXTREME(u64)
 DECLARE_PACKED_EXTREME(f32)
 DECLARE_PACKED_EXTREME(f64)
 #undef DECLARE_PACKED_EXTREME
+#define DECLARE_PACKED_MUTATIONS(name, Home) \
+int rt_insert_##name(State *, Home *, uint64_t, uint64_t, unsigned); \
+ScalarNumber rt_remove_##name(State *, Home *, uint64_t, unsigned); \
+ScalarNumber rt_pop_##name(State *, Home *, Type); \
+int rt_reverse_##name(State *, Home *, Type);
+DECLARE_PACKED_MUTATIONS(packed, PackedList)
+DECLARE_PACKED_MUTATIONS(slice, PackedSlice)
+DECLARE_PACKED_MUTATIONS(dynamic_slice, DynamicSlice)
+#undef DECLARE_PACKED_MUTATIONS
 int rt_new_dynamic_slice(State *s, DynamicSlice *dst, unsigned info);
 int rt_clone_dynamic_slice(State *s, DynamicSlice *dst, const DynamicSlice *src, Type type);
 int rt_push_dynamic_slice(State *s, DynamicSlice *slice, uint64_t bits, Type type);

@@ -318,4 +318,18 @@ theorem searchEmptyPatternCount (length maximum : Nat) (bounded : length ≤ max
     length + 1 ≤ maximum + 1 := by
   omega
 
+theorem scalarInsertionTail (length index width : Nat) (bound : index ≤ length) :
+    index * width + width + (length - index) * width = (length + 1) * width := by
+  have h : index + (length - index) = length := by omega
+  calc
+    index * width + width + (length - index) * width =
+        (index + (length - index)) * width + width := by rw [Nat.add_mul]; omega
+    _ = length * width + width := by rw [h]
+    _ = (length + 1) * width := by simp [Nat.add_mul]
+
+theorem scalarRemovalTail (length index width : Nat) (bound : index < length) :
+    index * width + (length - index - 1) * width = (length - 1) * width := by
+  have h : index + (length - index - 1) = length - 1 := by omega
+  rw [← Nat.add_mul, h]
+
 end Quicksand

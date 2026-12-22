@@ -879,6 +879,43 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         store_scalar(e, op->dst, AX);
         return;
     }
+    int mutated = packed_mutation_list(op);
+    if (mutated && (e->function->storage[mutated].list_home || e->function->storage[mutated].slice_home)) {
+        Storage home = e->function->storage[mutated];
+        unsigned layout = home.dynamic_slice ? 2 : home.slice_home ? 1 : 0;
+        if (home.slice_home && !home.dynamic_slice && !home.packed) fatal("invalid static slice mutation");
+        static const size_t inserts[] = {rt_insert_packed, rt_insert_slice, rt_insert_dynamic_slice};
+        static const size_t removes[] = {rt_remove_packed, rt_remove_slice, rt_remove_dynamic_slice};
+        static const size_t pops[] = {rt_pop_packed, rt_pop_slice, rt_pop_dynamic_slice};
+        static const size_t reverses[] = {rt_reverse_packed, rt_reverse_slice, rt_reverse_dynamic_slice};
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, mutated);
+        if (op->op == INSERT) {
+            load_scalar(e, DX, op->a);
+            load_scalar(e, CX, op->b);
+            load_constant(e, 8, (unsigned)op->imm);
+            invoke_helper(e, op, inserts[layout]);
+            check(e, op->target);
+        } else if (op->op == REVERSE) {
+            load_constant(e, DX, (unsigned)op->imm);
+            invoke_helper(e, op, reverses[layout]);
+            check(e, op->target);
+        } else {
+            if (op->op == REMOVE) {
+                load_scalar(e, DX, op->b);
+                load_constant(e, CX, (unsigned)op->imm);
+                invoke_helper(e, op, removes[layout]);
+            } else {
+                load_constant(e, DX, (unsigned)op->imm);
+                invoke_helper(e, op, pops[layout]);
+            }
+            encode(e, 0x85, 0xd2);
+            branch(e, 0x85, op->target);
+            store_scalar(e, op->dst, AX);
+        }
+        return;
+    }
     int searched = packed_search_list(op);
     if (searched && (e->function->storage[searched].list_home || e->function->storage[searched].slice_home)) {
         Storage source = e->function->storage[searched];

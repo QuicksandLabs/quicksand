@@ -68,4 +68,16 @@ static inline __attribute__((always_inline)) uint64_t scalar_extreme(const unsig
     return result;
 }
 
+static inline bool scalar_mutation_index(uint32_t length, uint64_t bits, bool relative,
+                                         bool insertion, uint32_t *out) {
+    int64_t position = signed_bits(bits);
+    if (relative) {
+        if (position < -(int64_t)length || position > 0) return false;
+        position += length;
+    }
+    if (position < 0 || (uint64_t)position > length || (!insertion && (uint64_t)position == length)) return false;
+    *out = (uint32_t)position;
+    return true;
+}
+
 #endif
