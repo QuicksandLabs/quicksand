@@ -2696,13 +2696,31 @@ match score(1) { ok(x) => print(x), err(e) => print(e) }
         self.assertNotIn(b"none", out)
         self.assertEqual(self.command("run", "--check-principal", "score").stdout, b"99 7\noriginal\n")
 
-    def test_nested_outcome_handlers_reject_an_unmodelled_early_return(self):
+    def test_nested_outcome_handlers_separate_successful_returns_and_handled_failures(self):
         source = """
 bool? find(bool present) { return true if present else none }
 bool? select(bool present) { return (find(present) ?? return none) ?? false }
+int? number(bool present) { return 7 if present else none }
+int successful(bool present) { return (number(present) ?? return 42) ?? 99 }
+int err(str) fail(bool present) { return (number(present) ?? return err("bad")) ?? 99 }
+int recovered(bool present) {
+    return match (number(present) ?? return err("bad")) { ok(x) => x, err(_) => 9 }
+}
+int leave(bool present) {
+    return match (number(present) ?? return 42) { ok(x) => x }
+}
+print(select(false),select(true),successful(false),successful(true))
+match fail(false) { err(e) => print(e) }
+print(fail(true),recovered(false),recovered(true),leave(false),leave(true))
 """
-        result = self.report(source, "select", 1)
-        self.assertIn(b"this early return in principal inference", result.stderr)
+        self.source(source)
+        expected=b"false true 42 7\nbad\n7 9 7 42 7\n"
+        self.assertEqual(self.command("run").stdout,expected)
+        for name in ("select","successful","fail","recovered","leave"):
+            self.assertEqual(self.command("run","--check-principal",name).stdout,expected)
+        self.assertNotIn(b"reasons none",self.command("lower","--principal","select").stdout)
+        self.assertIn(b"reasons err(str)",self.command("lower","--principal","fail").stdout)
+        self.assertNotIn(b"reasons err(str)",self.command("lower","--principal","recovered").stdout)
 
     def test_early_coalescing_return_constrains_the_function_result(self):
         bad = self.report("""

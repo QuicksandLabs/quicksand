@@ -90,7 +90,6 @@ typedef struct {
 } Inference;
 
 typedef struct {
-    EffectRowId effects;
     TypeTermId result;
     bool used;
 } PrincipalExit;
@@ -853,6 +852,7 @@ static unsigned principal_generator(Inference *s, const PrincipalScope *scope, N
                                     bool sum) {
     PrincipalScope body = *scope;
     body.effects = type_effect_row(s->solver, n->token);
+    body.early_return = NULL;
     Node *clause = n;
     for (;;) {
         if (depth >= PRINCIPAL_DEPTH) error(clause->token, "principal inference nesting limit reached");
@@ -1564,13 +1564,10 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         type_handle_reasons(s->solver, subject.effects, scope->effects, ABSENT_MASK, n->token);
         if (loop_exit) return left;
         if (fallback->kind == RETURN) {
-            if (!scope->early_return || scope->in_default || scope->contract ||
-                scope->effects != scope->early_return->effects)
+            if (!scope->early_return || scope->in_default || scope->contract)
                 unsupported(fallback->token, "this early return in principal inference");
             PrincipalExit *destination = scope->early_return;
-            PrincipalScope returning = *scope;
-            returning.effects = destination->effects;
-            TypeTermId returned = principal_return_value(s, &returning, fallback, depth + 1);
+            TypeTermId returned = principal_return_value(s, scope, fallback, depth + 1);
             if (!destination->used) {
                 destination->result = type_variable(s->solver, fallback->token);
                 destination->used = true;
@@ -2490,6 +2487,7 @@ static ResultFlow symbolic_precheck(void *state, const FlowBinding *bindings, No
                 error(part->name, "precheck binding cannot shadow a local or parameter");
             PrincipalScope source = scope;
             source.effects = type_effect_row(s->solver, part->token);
+            source.early_return = NULL;
             TypeTermId value = expression_type(s, &source, part->a, depth + 1);
             type_replace_reasons(s->solver, source.effects, scope.effects, ABSENT_MASK, 1u << P_PRECHECK, part->token);
             FlowBinding *binding = allocate(sizeof(*binding));
@@ -2889,7 +2887,7 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
         }
     }
     scope.locals = receiver_fields;
-    PrincipalExit early_return = {.effects = scope.effects};
+    PrincipalExit early_return = {0};
     scope.early_return = &early_return;
     SymbolicDriver driver = {s, scope};
     for (Node *clause = f->contracts; clause; clause = clause->next)
