@@ -1288,17 +1288,89 @@ print(make())
         bad = "generic T\nstruct Box { T item }\nBox(uint8) bad() { return Box(256) }"
         self.assertIn(b"literal does not fit uint8", self.report(bad, "bad", 1).stderr)
 
-    def test_principal_generic_record_applications_do_not_accept_size_parameters(self):
+    def test_principal_generic_record_size_parameters(self):
         source = """
 generic T, N
 struct Packet { T items[N] }
 generic T, N
 length(Packet(T,N) packet) { return N }
-print(length(Packet([1, 2, 3])))
+generic T, N
+first(Packet(T,N) packet) { return packet.items[0] }
+make() { return Packet([1,2,3]) }
+relay() { return length(make()), first(make()) }
+print(relay(), length(Packet([true,false])))
+"""
+        self.source(source)
+        expected = b"(3, 1) 2\n"
+        self.assertEqual(self.command("run").stdout, expected)
+        self.assertIn(b"-> int", self.report(source, "length").stdout)
+        for name in ("make", "relay", "length", "first"):
+            self.assertEqual(self.command("run", "--check-principal", name).stdout, expected)
+
+    def test_principal_same_size_bounds_and_fixed_field_projection(self):
+        source = """
+generic T,N
+struct Packet { T items[N] }
+generic T,N
+same(Packet(T,N) a, Packet(T,N) b) { return N }
+generic T,N
+repack(Packet(T,N) p) { return Packet(p.items) }
+make() { return same(repack(Packet([1,2,3])), Packet([4,5,6])) }
+print(make())
 """
         self.source(source)
         self.assertEqual(self.command("run").stdout, b"3\n")
-        self.assertIn(b"unsupported feature", self.report(source, "length", 1).stderr)
+        self.assertEqual(self.command("run", "--check-principal", "make").stdout, b"3\n")
+        bad = """
+generic T,N
+struct Packet { T items[N] }
+generic T,N
+same(Packet(T,N) a, Packet(T,N) b) { return N }
+bad() { return same(Packet([1,2]), Packet([3,4,5])) }
+"""
+        self.assertIn(b"incompatible generic sizes", self.report(bad, "bad", 1).stderr)
+        bad = "generic T,N\nstruct Packet { T items[N] }\nbad(list(int) xs) { return Packet(xs) }"
+        self.assertIn(b"generic size requires a fixed array", self.report(bad, "bad", 1).stderr)
+
+    def test_principal_shared_and_nested_fixed_sizes(self):
+        source = """
+generic T,N
+struct Packet { T items[N] }
+generic T,N
+struct Pair { T a[N]; T b[N] }
+generic T,N
+struct Envelope { Packet(T,N) content; T key }
+generic T,N
+length(Envelope(T,N) frame) { return N }
+make() { return length(Envelope(Packet([1,2,3]),4)) }
+pair() { return Pair([1,2],[3,4]) }
+Packet(uint8,3) err narrowed() { return Packet([1,2,3]) }
+print(make(),pair().a[1],narrowed().items[2])
+"""
+        self.source(source)
+        expected = b"3 2 3\n"
+        self.assertEqual(self.command("run").stdout, expected)
+        for name in ("make", "pair", "narrowed"):
+            self.assertEqual(self.command("run", "--check-principal", name).stdout, expected)
+        bad = "generic T,N\nstruct Pair { T a[N]; T b[N] }\nbad() { return Pair([1],[2,3]) }"
+        self.assertIn(b"incompatible generic sizes", self.report(bad, "bad", 1).stderr)
+        bad = "generic T,N\nstruct Packet { T items[N] }\nPacket(uint8,3) err bad() { return Packet([1,2]) }"
+        self.assertIn(b"incompatible generic sizes", self.report(bad, "bad", 1).stderr)
+        bad = "generic T,N\nstruct Packet { T items[N] }\nPacket(uint8,3) err bad() { return Packet([1,2,256]) }"
+        self.assertIn(b"literal does not fit uint8", self.report(bad, "bad", 1).stderr)
+
+    def test_principal_concrete_fixed_record_fields(self):
+        source = """
+struct Fixed { int values[3] }
+get(Fixed p) { return p.values[1] }
+make() { return Fixed([1,2,3]) }
+print(get(make()))
+"""
+        self.source(source)
+        self.assertEqual(self.command("run", "--check-principal", "get").stdout, b"2\n")
+        self.assertEqual(self.command("run", "--check-principal", "make").stdout, b"2\n")
+        bad = "struct Fixed { int values[3] }\nbad() { return Fixed([1,2]) }"
+        self.assertIn(b"incompatible generic sizes", self.report(bad, "bad", 1).stderr)
 
     def test_nominal_generic_values_keep_the_same_layout(self):
         self.source("""

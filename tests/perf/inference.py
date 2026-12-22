@@ -25,6 +25,11 @@ def workloads(scale):
         "pair(x) { return Pair(1,x) }\n" +
         "\n".join(f"print(make(Box({n}), {n}).content.item, pair({n}).first)"
                   for n in range(180 * scale)),
+        "size-generic records": "generic T,N\nstruct Packet { T items[N] }\n"
+        "generic T,N\nlength(Packet(T,N) p) { return N }\n"
+        "generic T,N\nfirst(Packet(T,N) p) { return p.items[0] }\n"
+        "make(int n) { return Packet([n,n+1,n+2]) }\n" +
+        "\n".join(f"print(length(make({n})), first(make({n})))" for n in range(160 * scale)),
         "typed rest and tuple spreads": "rest(int ...xs) { return xs.sum() }\n"
         "combine(int a, int b, int c) { return a+b+c }\n"
         "relay(list(int) xs) { return rest(3,...xs,7) }\n"

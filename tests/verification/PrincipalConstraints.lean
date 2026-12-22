@@ -101,4 +101,25 @@ theorem positionalSpreadDisjoint (visible before after index : Nat)
     (fits : before + after ≤ visible) (inside : index < visible - before - after) :
     before ≤ before + index ∧ before + index < visible - after := by omega
 
+/-- Exact dimension equality is conserved by the same variable-edge
+propagation relation used for representation constraints. -/
+theorem derivedDimensionAgreement {value : Nat → Nat} {isVariable : Nat → Prop}
+    {original : List Edge} {edge : Edge}
+    (initial : Satisfies Eq value original)
+    (derivation : Derived isVariable original edge) :
+    value edge.lower = value edge.upper :=
+  derivedSound (fun _ _ _ h k => h.trans k) initial derivation
+
+def dimensionEncoding (value : Nat) : Nat := 2147483648 + value
+
+theorem dimensionEncodingInjective (a b : Nat)
+    (same : dimensionEncoding a = dimensionEncoding b) : a = b := by
+  unfold dimensionEncoding at same
+  omega
+
+theorem dimensionEncodingRange (n : Nat) (positive : 0 < n) (bounded : n ≤ 2147483647) :
+    2147483648 < dimensionEncoding n ∧ dimensionEncoding n < 4294967296 := by
+  unfold dimensionEncoding
+  omega
+
 end Quicksand.PrincipalConstraints

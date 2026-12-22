@@ -1051,9 +1051,10 @@ static bool solve_nominal_field(TypeSolver *s, const TypeTerm *from, const TypeT
     const Field *field = &r->fields[index];
     if (field->name && field->scope != request->scope && private_name(field->name))
         error(site, "cannot access a private field in principal inference");
-    if (field->shape || field->merged) return false;
+    if (field->merged || (field->shape && !type_plain_list(field->type))) return false;
     unsigned upper = request->result;
     unsigned lower = type_atom(s, field->type, site);
+    if (field->shape) lower = type_fixed_list(s, lower, type_size(s, field->shape, site), site);
     type_require_subtype(s, lower, upper, site);
     return true;
 }
@@ -1078,9 +1079,8 @@ static void solve_application(TypeSolver *s, const TypeTerm *lower, const TypeTe
         actual->model->type != application->atom || actual->count != application->count)
         error(site, "incompatible generic record applications in principal inference");
     for (unsigned j = 0; j < application->count; ++j) {
-        if (actual->arguments[j] & SIZE_ARGUMENT)
-            unsupported(site, "a size-dependent argument in principal inference");
-        TypeTermId term = type_atom(s, actual->arguments[j], site);
+        Type arg = actual->arguments[j];
+        TypeTermId term = arg & SIZE_ARGUMENT ? type_size(s, arg & ~SIZE_ARGUMENT, site) : type_atom(s, arg, site);
         type_require_subtype(s, term, args[j], site);
         type_require_subtype(s, args[j], term, site);
     }
@@ -1125,6 +1125,11 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
         }
         if (a->term.kind == VARIABLE_SHAPE || b->term.kind == VARIABLE_SHAPE ||
             b->term.kind == TYPE_LIST_SHAPE || (a->term.kind == ATOM_SHAPE && a->term.atom == NEVER)) continue;
+        if (a->term.kind == SIZE_SHAPE || b->term.kind == SIZE_SHAPE) {
+            if (a->term.kind != SIZE_SHAPE || b->term.kind != SIZE_SHAPE || a->term.atom != b->term.atom)
+                error(bound.site, "incompatible generic sizes in principal inference");
+            continue;
+        }
         if (b->term.kind == REST_SPREAD_SHAPE) {
             solve_rest_spread(s, bound.lower, &b->term, bound.site);
             continue;
@@ -1195,6 +1200,12 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
             if (!solve_index(s, &a->term, bound.upper, bound.site))
                 unsupported(bound.site, "this indexed storage in principal inference");
         } else if (a->term.kind == LIST_SHAPE && b->term.kind == LIST_SHAPE) {
+            if (b->term.count) {
+                if (!a->term.count) error(bound.site, "generic size requires a fixed array in principal inference");
+                TypeTermId actual = type_arguments_of(&a->term)[0], expected = type_arguments_of(&b->term)[0];
+                type_require_subtype(s, actual, expected, bound.site);
+                type_require_subtype(s, expected, actual, bound.site);
+            }
             type_require_subtype(s, a->term.result, b->term.result, bound.site);
             if (!a->term.fresh) type_require_subtype(s, b->term.result, a->term.result, bound.site);
         } else if (a->term.kind == LIST_SHAPE && b->term.kind == ATOM_SHAPE && type_plain_list(b->term.atom)) {
@@ -1204,6 +1215,7 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
             type_require_subtype(s, item, target, bound.site);
             if (!fresh) type_require_subtype(s, target, item, bound.site);
         } else if (a->term.kind == ATOM_SHAPE && type_plain_list(a->term.atom) && b->term.kind == LIST_SHAPE) {
+            if (b->term.count) error(bound.site, "generic size requires a fixed array in principal inference");
             TypeTermId item = b->term.result;
             TypeTermId source = type_atom(s, element(a->term.atom), bound.site);
             type_require_subtype(s, source, item, bound.site);
@@ -1419,6 +1431,33 @@ TypeTermId type_list_shape(TypeSolver *s, TypeTermId element, Token *site) {
     return id;
 }
 
+TypeTermId type_size(TypeSolver *s, uint32_t length, Token *site) {
+    if (!length || length > MAX_LENGTH) error(site, "a fixed size requires a positive constant integer");
+    TypeTermId id = shape(s, SIZE_SHAPE, site);
+    s->nodes[id].term.atom = SIZE_ARGUMENT | length;
+    return id;
+}
+
+TypeTermId type_fixed_list(TypeSolver *s, TypeTermId list, TypeTermId dimension, Token *site) {
+    const TypeTerm *term = type_term(s, list);
+    TypeTermId item;
+    bool fresh = term->kind == LIST_SHAPE && term->fresh;
+    if (term->kind == LIST_SHAPE) {
+        item = term->result;
+        if (term->count) {
+            TypeTermId old = type_arguments_of(term)[0];
+            type_require_subtype(s, old, dimension, site);
+            type_require_subtype(s, dimension, old, site);
+        }
+    } else if (term->kind == ATOM_SHAPE && type_plain_list(term->atom))
+        item = type_atom(s, element(term->atom), site);
+    else unsupported(site, "this fixed array layout in principal inference");
+    TypeTermId id = type_list_shape(s, item, site);
+    s->nodes[id].term.fresh = fresh;
+    shape_arguments(&s->nodes[id].term, &dimension, 1);
+    return id;
+}
+
 static void freeze_children(TypeSolver *s, TypeTermId field, Token *site) {
     for (unsigned edge = s->nodes[field].incoming; edge; ) {
         Bound bound = s->edges[edge];
@@ -1524,9 +1563,38 @@ static void check_slice_bounds(TypeSolver *s, const TypeTerm *access, bool concr
         unsupported(access->field, "an unresolved sliced sequence in principal inference");
 }
 
+/* A fixed array initializer can have several contextual literal lower
+   bounds but one concrete storage bound (for example uint8). Their
+   default literal types are not the array representation. The worklist
+   has already checked each lower bound against this upper bound. */
+static Type fixed_item_representation(const TypeSolver *s, TypeTermId id) {
+    Type exact = type_single_atom(s, id);
+    if (exact || s->nodes[id].term.kind != VARIABLE_SHAPE) return exact;
+    Type storage = UNKNOWN;
+    for (unsigned edge = s->nodes[id].outgoing; edge; edge = s->edges[edge].next_out) {
+        const TypeTerm *upper = type_term(s, s->edges[edge].upper);
+        if (upper->kind != ATOM_SHAPE) continue;
+        Type candidate = upper->atom;
+        if (!integer(candidate) && !floating(candidate) && unqualified(candidate) != BOOL) return UNKNOWN;
+        if (storage && storage != candidate) return UNKNOWN;
+        storage = candidate;
+    }
+    return storage;
+}
+
 void type_check_indexes(TypeSolver *s, bool concrete) {
     for (TypeTermId id = 0; id < s->node_count; ++id) {
         const TypeTerm *access = &s->nodes[id].term;
+        if (access->kind == LIST_SHAPE && access->count) {
+            Type dimension = type_single_atom(s, type_arguments_of(access)[0]);
+            Type item = fixed_item_representation(s, access->result);
+            if (dimension && !(dimension & SIZE_ARGUMENT)) error(access->field, "expected a generic size");
+            if (item && !integer(item) && !floating(item) && unqualified(item) != BOOL)
+                error(access->field, "fixed array requires a scalar element");
+            if (concrete && (!dimension || !item))
+                unsupported(access->field, "an unresolved fixed array layout in principal inference");
+            continue;
+        }
         if (access->kind == DEREF_SHAPE) {
             if (concrete && !access->indexed)
                 unsupported(access->field, "an unresolved borrowed pointer in principal inference");
@@ -1585,7 +1653,8 @@ Type type_atom_singleton(TypeAtomSet atoms) {
 static Type concrete_lower_bound(const TypeSolver *s, TypeTermId id, unsigned depth) {
     if (depth == 64) return UNKNOWN;
     const TypeSlot *slot = &s->nodes[id];
-    if (slot->term.kind == ATOM_SHAPE || slot->term.kind == LITERAL_SHAPE || slot->term.kind == RECORD_SHAPE)
+    if (slot->term.kind == ATOM_SHAPE || slot->term.kind == LITERAL_SHAPE ||
+        slot->term.kind == RECORD_SHAPE || slot->term.kind == SIZE_SHAPE)
         return slot->term.atom;
     if (slot->term.kind == LIST_SHAPE) {
         Type item = concrete_lower_bound(s, slot->term.result, depth + 1);

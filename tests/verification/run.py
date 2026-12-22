@@ -18,7 +18,7 @@ RELOCATION = "tests/verification/relocation.c"
 
 INVENTORY = (
     ("Lexing and parsing", "C/Python and fuzz regression tests", "Formal syntax model and parser refinement"),
-    ("Type, effect and ownership checking", "Conformance and negative tests; Lean soundness model for variable-edge propagation and idempotent admission; bounded C production relation-row mark/read and nonaliasing, positional spread arity bounds", "Refine the complete C solver, shape decomposition, defaulting, effects, ownership and source soundness against the model"),
+    ("Type, effect and ownership checking", "Conformance and negative tests; Lean soundness model for variable-edge propagation, exact dimension equality and idempotent admission; bounded C production relation-row mark/read and nonaliasing, positional spread arity bounds", "Refine the complete C solver, shape decomposition, defaulting, effects, ownership and source soundness against the model"),
     ("Numeric semantics and range analysis", "Lean arithmetic models, replay, bounded C division harness",
      "Relate all IR transfers and emitted arithmetic to the source model"),
     ("Native instruction selection and code layout", "Bounded C encoding and relocation harnesses; EVA and WP relocation checks",
