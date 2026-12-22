@@ -69,6 +69,14 @@ static inline size_t scalar_outgoing_size(size_t bytes) {
     return (bytes + 15) & ~(size_t)15;
 }
 
+static inline size_t typed_argument_offset(size_t slot) {
+    return slot * sizeof(uint64_t);
+}
+
+static inline size_t typed_argument_bytes(size_t slots) {
+    return scalar_outgoing_size(typed_argument_offset(slots));
+}
+
 /*@ requires used <= MAX_STACK;
     requires odd <= 1;
     assigns \nothing;

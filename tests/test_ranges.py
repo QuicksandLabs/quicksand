@@ -17,8 +17,9 @@ entry(int n) {
 entry(int.parse(read_line(stdin)))
 """)
         listing = self.command("lower").stdout
-        self.assertEqual(listing.count(b"proved OutOfBounds"), 2)
-        self.assertEqual(listing.count(b"check OutOfBounds"), 1)
+        indexed = b"\n".join(line for line in listing.splitlines() if b"indexed load" in line)
+        self.assertEqual(indexed.count(b"proved OutOfBounds"), 2)
+        self.assertEqual(indexed.count(b"check OutOfBounds"), 1)
         self.assertEqual(listing.count(b"proved IntegerOverflow"), 2)
         self.assertEqual(self.command("run", stdin=b"2\n").stdout, b"1\n2\n3\n4\n5\n3\n1\n2\n3\n4\n5\n")
         self.assertIn(b"OutOfBounds", self.command("run", stdin=b"5\n", status=1).stderr)

@@ -147,6 +147,18 @@ static void memory_result_bounds(void) {
     }
 }
 
+static void typed_argument_packet(void) {
+    size_t count = nondet_size_t(), i = nondet_size_t(), j = nondet_size_t();
+    if (count > 64) return;
+    size_t bytes = typed_argument_bytes(count);
+    assert(bytes >= typed_argument_offset(count) && bytes % 16 == 0 && bytes <= 512);
+    if (i < count) {
+        size_t at = typed_argument_offset(i);
+        assert(at + 8 <= bytes && at % 8 == 0);
+        if (i < j && j < count) assert(at + 8 <= typed_argument_offset(j));
+    }
+}
+
 static void compact_call_bound(void) {
     size_t words = nondet_size_t(), index = nondet_size_t();
     if (words <= MAX_STACK / 8) {
@@ -210,6 +222,7 @@ int main(void) {
     scalar_argument_spans();
     aggregate_result_fields();
     memory_result_bounds();
+    typed_argument_packet();
     compact_call_bound();
     packed_bound();
     dynamic_slice_bound();

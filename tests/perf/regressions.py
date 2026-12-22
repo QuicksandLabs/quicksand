@@ -415,6 +415,19 @@ scan() heap(0, static) {{
 }}
 scan()
 """, f"{collection} -1\n".encode()),
+        "typed-argument-frames": Case(f"""
+noinline measure(wrap int n) {{
+    values = [n,n+1]
+    return values.sum()
+}}
+consume() {{
+    marker = read_line(stdin)
+    wrap int total = 0
+    for i in 1..{loops} {{ total += measure((wrap int)i) }}
+    print(total & 2147483647, marker)
+}}
+consume()
+""", f"{(loops * (loops + 2)) & 0x7fffffff} ok\n".encode(), b"ok\n"),
         "aggregate-memory-forward": Case(f"""
 struct Triple {{ wrap int64 a; wrap int64 b; wrap int64 c }}
 noinline combine(wrap int64 n) {{ return Triple(n*31, n, n*2) }}

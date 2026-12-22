@@ -606,7 +606,7 @@ struct Instance {
     int slots, arguments, results;
     bool active, recursive, reachable, retained, used, exported, external_variant;
     bool needs_cleanup, preserve_ymm, has_cold, has_handlers, has_precheck, packed_result;
-    bool directives, thread_entry, tail_loop, compact_call, compact_raw_known, compact_raw_safe;
+    bool directives, thread_entry, tail_loop, compact_call, typed_arguments, compact_raw_known, compact_raw_safe;
     uint16_t tail_slots;
     uint8_t reads_cpu, profile, suspension, compact_visit;
     Dispatch *entry_dispatch;
@@ -879,6 +879,7 @@ void solve_graph(Program *program);
 void assign_storage(Instance *instance, Program *program);
 bool compact_calls_allowed(Program *program);
 void select_compact_calls(Program *program);
+void select_typed_arguments(Program *program);
 void verify_compact_call(Instance *instance);
 void prepare_compact_body(Instance *instance);
 void bound_compact_calls(Program *program);

@@ -7,6 +7,7 @@
 #include "numeric.h"
 #include "heap_layout.h"
 #include "rows.h"
+#include "unit.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -194,6 +195,75 @@ void select_compact_calls(Program *p) {
         if (i->compact_call) i->compact_call = close_compact_calls(i, 0);
 }
 
+static bool argument_frame(Instance *i) {
+    Function *f = i->function;
+    if (!i->arguments || i->compact_call || i->scalar_locals || i->exported || i->external_variant || i->entry_dispatch ||
+        i->thread_entry || i->profile || i->pointers || i->recursive || i->tail_loop || i->tail_slots ||
+        i->receiver_result || f->receiver || f->inlining == INLINE_CALL || f->test || !compact_arguments(i)) return false;
+    if (i->resources || i->needs_cleanup || i->arrays || i->has_handlers || f->stack || f->heap || f->recursion) return true;
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (op->op == LABEL || op->op == JUMP || op->op == CHECK_SCOPE || op->op == FINISH ||
+            (op->op == COPY && plain_result(op->imm))) continue;
+        if (!direct(op)) return true;
+    }
+    return false;
+}
+
+static bool mixed_argument_program(Program *p) {
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (!i->retained) continue;
+        Type result = unit_storage(i->result);
+        if (result != VOID && result != NEVER && result != ATOMIC_REF && !abi_scalar(result)) return true;
+        for (int j = 0; j < i->function->count; ++j) {
+            Type type = unit_storage(i->args[j]);
+            if (type != ATOMIC_REF && !abi_scalar(type)) return true;
+        }
+        for (Instruction *op = i->first; op; op = op->next) {
+            if (op->op >= KEEP_ALIVE) continue;
+            switch (op->op) {
+            case INPUT_INT: case LABEL: case JUMP: case IF_COMPARE: case IF_TRUE: case IF_FALSE: case CHECK_SCOPE:
+            case TEXT: case DROP: case PRINT: case FAIL: case ATOMIC_ADDRESS: case ATOMIC_OP:
+            case CONSTANT: case COPY: case MATH: case COMPARE: case CONVERT: case INTRINSIC: case FINISH: case INVOKE:
+                break;
+            default: return true;
+            }
+        }
+    }
+    return false;
+}
+
+void select_typed_arguments(Program *p) {
+    if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library || p->has_tasks ||
+        p->contexts || p->cpu_regions || !mixed_argument_program(p)) return;
+    bool any = false;
+    for (Instance *i = p->instances; i; i = i->next) {
+        i->compact_visit = 0;
+        i->typed_arguments = i != p->main && argument_frame(i);
+        any |= i->typed_arguments;
+    }
+    if (!any) return;
+    for (Instance *i = p->instances; i; i = i->next) {
+        for (Resource *r = i->resources; r; r = r->next)
+            if (r->cleanup) r->cleanup->typed_arguments = false;
+        for (Instruction *op = i->first; op; op = op->next) {
+            if (op->op == INVOKE && !op->dispatch && !op->tail && !op->receiver) {
+                op->callee->compact_visit = 3;
+                continue;
+            }
+            for (size_t j = 0; j < target_count(op); ++j) target_at(op, j)->typed_arguments = false;
+        }
+    }
+    for (Instance *i = p->instances; i; i = i->next) {
+        i->typed_arguments &= i->compact_visit == 3;
+        if (i->typed_arguments && i->storage) {
+            i->storage = NULL;
+            i->saved = i->frame_bytes = i->full_slots = i->whole_slots = i->static_text_slots =
+            i->packed_slots = i->dynamic_slice_slots = i->call_stack_bytes = 0;
+            i->reads_cpu = 0;
+        }
+    }
+}
+
 void verify_compact_call(Instance *i) {
     if (i->compact_call && (!compact_signature(i) || !compact_body(i, false)))
         fatal("scalar register ABI changed during flow checking");
@@ -247,7 +317,7 @@ FrameMode native_frame(Instance *i) {
         if (op->dst && op->dst <= i->arguments && (!i->storage[op->dst].reg || vector_op(op)))
             borrow = false;
     }
-    if (!borrow) return LEAF_SPILLS;
+    if (!borrow || i->typed_arguments) return LEAF_SPILLS;
     if (i->pin_slots) return BORROWED_SPILLS;
     for (int j = i->arguments + 1; j < i->slots; ++j)
         if ((i->storage[j].offset || i->storage[j].zero_offset) && !i->storage[j].reg) return BORROWED_SPILLS;
@@ -869,6 +939,12 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 if (op->dst && (abi_scalar(op->callee->result) || scalar_aggregate_result(op->callee)))
                     for (int j = 0; j < op->callee->results; ++j)
                         touch(&ranges[op->dst + j], pc, block + 1, weight, true);
+            } else if (op->op == INVOKE && op->callee->typed_arguments) {
+                unsigned outgoing = (unsigned)typed_argument_bytes((size_t)op->callee->arguments);
+                if (fn->call_stack_bytes < outgoing) fn->call_stack_bytes = outgoing;
+                for (int j = 0; j < op->callee->arguments; ++j)
+                    touch(&ranges[op->a + j], pc, block, weight, false);
+                if (op->dst) pin(ranges, op->dst, call_outputs(op));
             } else if (whole_text && op->op == VIEW) {
                 ranges[op->dst].pinned = true;
                 ranges[op->a].pinned = true;
@@ -1230,7 +1306,7 @@ static bool scalar_register(unsigned reg, bool argument, bool narrow) {
 void save_leaf_layout(Instance *fn, Buffer *out) {
     unsigned char plan[PLAN_SLOTS];
     unsigned homes = (unsigned)fn->arguments + 1;
-    bool compact = fn->full_slots == homes && fn->frame_bytes == homes * SLOT_SIZE && !fn->saved &&
+    bool compact = !fn->typed_arguments && fn->full_slots == homes && fn->frame_bytes == homes * SLOT_SIZE && !fn->saved &&
                    !fn->preserve_ymm && scalar_plan(fn);
     for (int j = 1; compact && j < fn->slots; ++j) {
         Storage slot = fn->storage[j];
@@ -1519,7 +1595,7 @@ static bool whole_storage(Instance *fn, int slot) {
 }
 
 static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
-    if (fn->arguments || fn->tail_slots || fn->tail_loop || fn->resources || fn->needs_cleanup ||
+    if ((fn->arguments && !fn->typed_arguments) || fn->tail_slots || fn->tail_loop || fn->resources || fn->needs_cleanup ||
         fn->pin_slots || fn->arrays || fn->directives || fn->receiver_result != UNKNOWN) return false;
     for (int j = 1; j < fn->slots; ++j)
         if (ranges[j].pinned && !ranges[j].compact_word && !compact_list_storage(&fn->storage[j])) return false;
@@ -1611,6 +1687,31 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
     return true;
 }
 
+bool typed_argument_direct(Instance *i, Instruction *op) {
+    if (!op->callee->typed_arguments || !op->a) return false;
+    Storage *first = i->storage + op->a;
+    for (int j = 0; j < op->callee->arguments; ++j) {
+        Storage slot = first[j];
+        if (slot.reg || slot.memory_operand || (!slot.offset && !slot.zero_offset) ||
+            slot.offset != first->offset + typed_argument_offset((size_t)j)) return false;
+    }
+    return true;
+}
+
+static void outgoing_frames(Instance *fn) {
+    if (!fn->call_stack_bytes) return;
+    unsigned maximum = 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->op != INVOKE) continue;
+        unsigned bytes = 0;
+        if (op->callee->compact_call) bytes = scalar_call_stack(op->callee);
+        else if (op->callee->typed_arguments && !typed_argument_direct(fn, op))
+            bytes = (unsigned)typed_argument_bytes((size_t)op->callee->arguments);
+        if (maximum < bytes) maximum = bytes;
+    }
+    fn->call_stack_bytes = maximum;
+}
+
 void assign_storage(Instance *fn, Program *program) {
     size_t size = (size_t)fn->slots;
     Range local[16], *ranges;
@@ -1633,7 +1734,8 @@ void assign_storage(Instance *fn, Program *program) {
     bool compact = !leaf && program->arch == ARCH_AMD64 && !program->coverage && !program->testing &&
                    descriptor_free_frame(fn, ranges);
     for (int j = compact ? 1 : 0; j < fn->slots; ++j) {
-        if (j <= fn->arguments || (ranges[j].pinned && !ranges[j].compact_word && !compact_list_storage(&fn->storage[j])))
+        if (!j || (j <= fn->arguments && !fn->typed_arguments) ||
+            (ranges[j].pinned && !ranges[j].compact_word && !compact_list_storage(&fn->storage[j])))
             fn->storage[j].offset = fn->full_slots++ * SLOT_SIZE;
         if (fn->storage[j].reg && fn->storage[j].reg != IMMEDIATE)
             fn->storage[j].narrow = ranges[j].narrow;
@@ -1661,7 +1763,7 @@ void assign_storage(Instance *fn, Program *program) {
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
     unsigned size_bytes = (unsigned)whole_slot_offset(fn->full_slots, typed_words + fn->static_text_slots);
-    for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+    for (int j = fn->typed_arguments ? 1 : fn->arguments + 1; j < fn->slots; ++j) {
         if (fn->storage[j].text_home || compact_list_storage(&fn->storage[j])) continue;
         if (ranges[j].compact_word) {
             if (fn->storage[j].reg) fatal("register allocated for packed slice bounds");
@@ -1693,4 +1795,5 @@ void assign_storage(Instance *fn, Program *program) {
             error(fn->function->name, "register bindings exceed the stack limit");
         fn->frame_bytes += 16;
     }
+    outgoing_frames(fn);
 }

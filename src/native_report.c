@@ -207,6 +207,9 @@ static const char *instruction(Program *p, Instruction *op) {
             return format("%s%s, %s register ABI", op->callee->function->inlining == NOINLINE_CALL ? "noinline " : "call ",
                           op->callee->function->name->text, aggregate ? "aggregate" : "scalar");
         }
+        if (op->callee->typed_arguments)
+            return format("%s%s, typed argument frame ABI", op->callee->function->inlining == NOINLINE_CALL ? "noinline " : "call ",
+                          op->callee->function->name->text);
         if (op->callee->function->inlining == NOINLINE_CALL)
             return format("noinline %s", op->callee->function->name->text);
         return NULL;

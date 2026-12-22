@@ -377,4 +377,10 @@ theorem memoryResultDisjoint (outgoing start bytes reserved offset width : Nat)
   omega
 
 
+theorem typedArgumentPacketDisjoint (count i j reserved : Nat)
+    (bound : count * 8 ≤ reserved) (ordered : i < j) (inside : j < count) :
+    8 * i + 8 ≤ 8 * j ∧ 8 * j + 8 ≤ reserved := by
+  omega
+
+
 end Quicksand

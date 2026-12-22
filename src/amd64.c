@@ -1445,6 +1445,31 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             tail_call(e, op);
             return;
         }
+        if (op->callee->typed_arguments) {
+            bool direct = typed_argument_direct(e->function, op);
+            unsigned reserve = direct ? 0 : (unsigned)typed_argument_bytes((size_t)op->callee->arguments);
+            if (reserve > e->function->call_stack_bytes || e->temporary_stack || op->dispatch)
+                fatal("invalid typed argument frame");
+            adjust_frame(e, reserve, true);
+            e->temporary_stack = reserve;
+            if (!direct) {
+                for (int j = 0; j < op->callee->arguments; ++j) {
+                    load_scalar(e, AX, op->a + j);
+                    encode(e, 0x48, 0x89);
+                    address_bytes(e, SP, AX, (unsigned)typed_argument_offset((size_t)j));
+                }
+            }
+            runtime_context(e, op);
+            address(e, SI, op->dst);
+            if (direct) address(e, DX, op->a);
+            else encode(e, 0x48, 0x89, 0xe2);
+            call_instance(e, op->callee);
+            adjust_frame(e, reserve, false);
+            e->temporary_stack = 0;
+            if (op->pins) preserve_pins(e, op->pins, true);
+            check(e, op->target);
+            return;
+        }
         runtime_context(e, op);
         address(e, 6, op->dst);
         address(e, 2, op->a);
@@ -1721,7 +1746,7 @@ static void function(Encoder *e, Instance *i) {
     _Static_assert(SLOT_SIZE == 32, "two 16-byte stores per frame slot");
     unsigned text_slots = i->whole_slots + i->static_text_slots + 2 * i->packed_slots + 3 * i->dynamic_slice_slots;
     if (leaf) {
-        if (!borrow && i->arguments) {
+        if (!borrow && i->arguments && !i->typed_arguments) {
             frame_access(e, 0x8d, DI, SLOT_SIZE);
             load_constant(e, CX, i->arguments * (SLOT_SIZE / 8));
             encode(e, 0xf3, 0x48, 0xa5);
@@ -1733,7 +1758,7 @@ static void function(Encoder *e, Instance *i) {
         frame_bytes(e, 0, 16);
     } else if (i->full_slots || text_slots) {
         encode(e, 0x48, 0x89, 0xe7);
-        if (i->arguments) {
+        if (i->arguments && !i->typed_arguments) {
             load_constant(e, DX, i->arguments);
             load_constant(e, CX, i->full_slots);
             if (i->tail_slots) {
@@ -1762,9 +1787,21 @@ static void function(Encoder *e, Instance *i) {
     if (uses_pin(i, PIN_STATE)) frame_access(e, 0x89, 12, frame - 16);
     if (uses_pin(i, PIN_RESULT)) frame_access(e, 0x89, 13, frame - 8);
     for (int j = 1; j <= i->arguments; ++j) {
-        unsigned reg = i->storage[j].reg;
-        if (!reg) continue;
-        frame_access(e, 0x8b, reg, displacement(e, j));
+        Storage slot = i->storage[j];
+        unsigned reg = slot.reg;
+        if (i->typed_arguments) {
+            bool memory = slot.offset || slot.zero_offset;
+            if (!reg && !memory) continue;
+            if (reg == IMMEDIATE) fatal("invalid typed argument register");
+            unsigned target = memory ? AX : reg;
+            encode(e, target >= 8 ? 0x4c : 0x48, 0x8b);
+            address_bytes(e, SI, target, (unsigned)typed_argument_offset((size_t)j - 1));
+            if (memory) frame_access(e, 0x89, AX, displacement(e, j));
+            if (reg && memory) move_scalar(e, reg, AX, false);
+        } else {
+            if (!reg) continue;
+            frame_access(e, 0x8b, reg, displacement(e, j));
+        }
     }
     if (e->coverage) cover_entry(e);
     operations(e, i);
@@ -1776,7 +1813,7 @@ static void function(Encoder *e, Instance *i) {
         if (i->dynamic_slice_slots) {
             encode(e, 0x48, 0x89, e->frame_base == SP ? 0xe6 : 0xde);
             if (!i->full_slots) {
-                if (e->cleanup || i->arguments) fatal("invalid descriptor-free dynamic slice frame");
+                if (e->cleanup || (i->arguments && !i->typed_arguments)) fatal("invalid descriptor-free dynamic slice frame");
                 load_constant(e, DX, i->whole_slots);
                 load_constant(e, CX, i->packed_slots);
                 load_constant(e, 8, i->dynamic_slice_slots);
@@ -1791,7 +1828,7 @@ static void function(Encoder *e, Instance *i) {
         } else if (i->packed_slots) {
             encode(e, 0x48, 0x89, e->frame_base == SP ? 0xe6 : 0xde);
             if (!i->full_slots) {
-                if (e->cleanup || i->arguments) fatal("invalid descriptor-free list frame");
+                if (e->cleanup || (i->arguments && !i->typed_arguments)) fatal("invalid descriptor-free list frame");
                 load_constant(e, DX, i->whole_slots);
                 load_constant(e, CX, i->packed_slots);
                 helper(e, rt_leave_packed_only);
@@ -1802,7 +1839,7 @@ static void function(Encoder *e, Instance *i) {
                 helper(e, e->cleanup ? rt_leave_packed : rt_leave_packed_plain);
             }
         } else if (!i->full_slots) {
-            if (e->cleanup || i->arguments) fatal("invalid descriptor-free frame");
+            if (e->cleanup || (i->arguments && !i->typed_arguments)) fatal("invalid descriptor-free frame");
             if (i->whole_slots) {
                 encode(e, 0x48, 0x89, e->frame_base == SP ? 0xe6 : 0xde);
                 load_constant(e, DX, i->whole_slots);

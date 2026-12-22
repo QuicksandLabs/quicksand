@@ -1065,6 +1065,7 @@ static void instance_shape(Program *p, Instance *i) {
     hash_bytes(&h, &i->reason_mask, sizeof(i->reason_mask));
     hash_bytes(&h, &i->packed_result, sizeof(i->packed_result));
     hash_bytes(&h, &i->compact_call, sizeof(i->compact_call));
+    hash_bytes(&h, &i->typed_arguments, sizeof(i->typed_arguments));
     hash_bytes(&h, &i->compact_frame, sizeof(i->compact_frame));
     hash_bytes(&h, &i->call_stack_bytes, sizeof(i->call_stack_bytes));
     bool writes_receiver = i->receiver_result != UNKNOWN;

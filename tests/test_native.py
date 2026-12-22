@@ -291,7 +291,7 @@ show()
         self.assertEqual(self.command("run", stdin=b"2\n").stdout, b"6\n2080\n")
 
     def test_register_scalar_call_respects_stack_budget(self):
-        for budget, expected in ((407, b"StackOverflow\n"), (408, b"42\n")):
+        for budget, expected in ((359, b"StackOverflow\n"), (360, b"42\n")):
             with self.subTest(budget=budget):
                 self.source(f"""
 leaf(wrap int x) {{ return x + 1 }}
@@ -302,7 +302,7 @@ match tight(41) {{ ok(v) => print(v) panic(p) => print(p) }}
                 self.assertEqual(self.command("run").stdout, expected)
 
     def test_nested_scalar_frame_stack_accounting(self):
-        for budget, expected in ((575, b"StackOverflow\n"), (576, b"42\n")):
+        for budget, expected in ((527, b"StackOverflow\n"), (528, b"42\n")):
             with self.subTest(budget=budget):
                 self.source(f"""
 leaf(wrap int x) {{ return x + 1 }}
@@ -550,6 +550,62 @@ show()
                     self.assertEqual(self.command("run", target, stdin=b"2147483647\n").stdout,
                                      b"IntegerOverflow 23\n")
 
+    def test_typed_argument_frames_for_runtime_using_functions(self):
+        self.source("""
+struct Pair { int a; int b }
+noinline show(Pair p, double x) {
+    values = [p.a,p.b]
+    print(values, x)
+    return values.sum()
+}
+noinline message(int n) { return "value=" + str(n) }
+noinline divide(int n) {
+    values = [n, 2]
+    return 10 / values[0]
+}
+run() {
+    n = read_int(stdin)
+    ebx int keep = 23
+    p = Pair(n, 7)
+    print(show(p,1.25), p.a, message(n), keep)
+    match divide(n) { ok(v) => print(v) panic(e) => print(e) }
+}
+run()
+""")
+        for level in (1,2,3,4):
+            with self.subTest(level=level):
+                target = f"--target=v{level}"
+                lowering = self.command("lower", target).stdout
+                for name in (b"show", b"message", b"divide"):
+                    self.assertIn(b"noinline " + name + b", typed argument frame ABI", lowering)
+                listing = self.command("build", "--asm", "--no-cache", "-j1", target).stdout
+                body = listing.split(b"show:\n", 1)[1].split(b"\n_start:", 1)[0]
+                self.assertNotIn(b"<rt_enter>", body.split(b"\nmessage:", 1)[0])
+                direct = (self.work / "main").read_bytes()
+                self.command("build", "-j4", target)
+                self.assertEqual((self.work / "main").read_bytes(), direct)
+                if level < 4:
+                    self.assertEqual(self.command("run", target, stdin=b"5\n").stdout,
+                                     b"[5, 7] 1.25\n12 5 value=5 23\n2.0\n")
+                    self.assertEqual(self.command("run", target, stdin=b"0\n").stdout,
+                                     b"[0, 7] 1.25\n7 0 value=0 23\nDivisionByZero\n")
+
+    def test_typed_argument_frame_tail_edge_cache_transition(self):
+        declarations = """
+noinline show(int n) { print(n); return n+1 }
+relay(int n) { become show(n) }
+"""
+        self.source(declarations + "print(show(21), [1])\n")
+        self.assertNotIn(b"noinline show, typed argument frame ABI", self.command("lower").stdout)
+        self.command("build", "-j4")
+        self.source(declarations.replace("relay(int n) { become show(n) }\n", "") + "print(show(21), [1])\n")
+        self.assertIn(b"noinline show, typed argument frame ABI", self.command("lower").stdout)
+        self.command("build", "-j4")
+        warm = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache", "-j1")
+        self.assertEqual((self.work / "main").read_bytes(), warm)
+        self.assertEqual(self.command("run").stdout, b"21\n22 [1]\n")
+
     def test_owned_scalar_list_layout_and_copy_on_write(self):
         self.source("""
 scan(int n) {
@@ -567,7 +623,7 @@ scan(5)
             with self.subTest(level=level):
                 target = f"--target=v{level}"
                 listing = self.command("build", "--asm", "--no-cache", target).stdout
-                for helper in (b"rt_new_packed", b"rt_push_packed", b"rt_clone_packed", b"rt_set_packed", b"rt_leave_packed_plain"):
+                for helper in (b"rt_new_packed", b"rt_push_packed", b"rt_clone_packed", b"rt_set_packed", b"rt_leave_packed_only"):
                     self.assertIn(b"<" + helper + b">", listing)
                 self.assertNotRegex(listing, rb"<rt_(?:list|push_bits|set_bits)>")
                 if level < 4:
@@ -727,7 +783,7 @@ scan(int n) {
 scan(8)
 """, "20\n")
         asm = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_leave_packed_plain>", asm)
+        self.assertIn(b"<rt_leave_packed_only>", asm)
         self.assertNotIn(b"\ncleanup_entry:", asm)
 
     def test_stride_conflict_and_mutation_use_dynamic_layout(self):
@@ -1119,7 +1175,7 @@ scan(9, 2)
         self.assertIn(b"<rt_move_view_strided_packed>", asm)
         self.assertIn(b"<rt_move_view_dynamic_static>", asm)
         self.assertIn(b"<rt_move_view_dynamic_slice>", asm)
-        self.assertIn(b"<rt_leave_dynamic_plain>", asm)
+        self.assertIn(b"<rt_leave_dynamic_only>", asm)
         self.assertNotIn(b"<rt_view_words>", asm)
 
     def test_contiguous_slice_transfers_last_use(self):

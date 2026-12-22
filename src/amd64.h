@@ -67,6 +67,7 @@ FrameMode native_frame(Instance *i);
 void scalar_function(Encoder *e, Instance *i);
 void scalar_direct_invoke(Encoder *e, Instruction *op);
 unsigned scalar_call_stack(Instance *i);
+bool typed_argument_direct(Instance *i, Instruction *op);
 bool scalar_aggregate_result(Instance *i);
 unsigned scalar_memory_result(Instance *i);
 void compact_scalar_guard(Encoder *e, unsigned budget);

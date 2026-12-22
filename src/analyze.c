@@ -70,7 +70,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->stack_args = NULL;
     instance->arrays = instance->repeated_arrays = instance->format_bounds = false;
     instance->tail_slots = 0;
-    instance->tail_loop = instance->compact_call = instance->compact_raw_known = instance->compact_raw_safe = false;
+    instance->tail_loop = instance->compact_call = instance->typed_arguments = instance->compact_raw_known = instance->compact_raw_safe = false;
     instance->escapes = NULL;
     instance->uses = NULL;
     instance->tasks = NULL;
@@ -572,6 +572,7 @@ void analyze(Program *program) {
     if (program->has_tasks) resolve_tasks(program);
     resolve_stack_arguments(program);
     if (compact_calls_allowed(program)) select_compact_calls(program);
+    select_typed_arguments(program);
     parallel(program, check_instance);
     if (program->has_tasks) connect_tasks(program);
     index_callers(program);
