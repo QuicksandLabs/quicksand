@@ -32,7 +32,7 @@ class Verification(unittest.TestCase):
 
     def test_esbmc_covers_the_whole_window(self):
         for large in (False, True):
-            relocation, risc, heap, rows, frames, origins, dependencies, join, cells, *views, search, scalar_search, comparison, mutation, divide = commands("esbmc", large)
+            relocation, risc, heap, rows, frames, origins, dependencies, join, result, cells, *views, search, scalar_search, comparison, mutation, divide = commands("esbmc", large)
             size = int(relocation[relocation.index("-D") + 1].split("=")[1])
             self.assertEqual(size, 32 if large else 8)
             self.assertGreater(int(relocation[relocation.index("--unwind") + 1]), size)
@@ -45,6 +45,7 @@ class Verification(unittest.TestCase):
             self.assertIn(f"ARGUMENT_NODES={4 if large else 3}", dependencies)
             self.assertEqual(join[-1], "tests/verification/text_join.c")
             self.assertIn(f"JOIN_PARTS={4 if large else 3}", join)
+            self.assertEqual(result[-1], "tests/verification/text_result.c")
             self.assertEqual(cells[-1], "tests/verification/scalar_cells.c")
             slices, strided, offsets, dynamic = views[:5], views[5:13], views[13:21], views[21:]
             self.assertEqual(len(slices), 5)
@@ -71,9 +72,9 @@ class Verification(unittest.TestCase):
             for width, cmd in zip((0, 1, 2, 4, 8), slices):
                 self.assertEqual(cmd[-1], "tests/verification/slices.c")
                 self.assertIn(f"SLICE_WIDTH={width}", cmd)
-            for cmd in (relocation, risc, heap, rows, frames, origins, dependencies, join, cells, *views, search, scalar_search, comparison, mutation):
+            for cmd in (relocation, risc, heap, rows, frames, origins, dependencies, join, result, cells, *views, search, scalar_search, comparison, mutation):
                 self.assertIn("--unsigned-overflow-check", cmd)
-            for cmd in (relocation, risc, heap, rows, frames, origins, dependencies, join, cells, *views, search, scalar_search, comparison, mutation, divide):
+            for cmd in (relocation, risc, heap, rows, frames, origins, dependencies, join, result, cells, *views, search, scalar_search, comparison, mutation, divide):
                 self.assertIn("--overflow-check", cmd)
                 self.assertNotIn("--no-unwinding-assertions", cmd)
 

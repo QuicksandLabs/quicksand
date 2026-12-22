@@ -210,7 +210,8 @@ static const char *instruction(Program *p, Instruction *op) {
         if (op->callee->typed_arguments)
             return format("%s%s, typed argument frame ABI%s%s", op->callee->function->inlining == NOINLINE_CALL ? "noinline " : "call ",
                           op->callee->function->name->text, op->callee->typed_text_borrowed ? ", borrowed text leaf" : "",
-                          op->callee->typed_text_result ? ", whole-text result" : "");
+                          op->callee->typed_text_result == TEXT_HOME_STATIC ? ", whole-text result (static)" :
+                          op->callee->typed_text_result == TEXT_HOME_OWNED ? ", whole-text result" : "");
         if (op->callee->function->inlining == NOINLINE_CALL)
             return format("noinline %s", op->callee->function->name->text);
         return NULL;

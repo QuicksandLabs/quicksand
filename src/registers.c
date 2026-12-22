@@ -10,6 +10,7 @@
 #include "unit.h"
 #include "text_origin.h"
 #include "argument_layout.h"
+#include "text_result.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -260,11 +261,64 @@ static bool text_result_call(Instruction *op) {
 }
 
 static bool text_result_signature(Instance *i) {
-    if (!byte_string(i->result) || i->results != 1 || i->receiver_result || i->resources || i->needs_cleanup) return false;
-    for (Instruction *op = i->first; op; op = op->next)
-        if (op->op == INPUT || op->op == CONCAT || op->op == TEXT_JOIN ||
-            (direct_argument_edge(op) && byte_string(op->callee->result))) return true;
-    return false;
+    return byte_string(i->result) && i->results == 1 && !i->receiver_result && !i->resources &&
+           !i->needs_cleanup && !i->pointers && !i->recursive && !i->tail_loop && !i->tail_slots;
+}
+
+static unsigned text_result_kind(Instance *i, unsigned depth) {
+    if (i->compact_visit == 2) return i->typed_text_result;
+    if (i->compact_visit == 1 || depth > MAX_DEPTH || !text_result_signature(i)) return TEXT_HOME_VALUE;
+    i->compact_visit = 1;
+    TextOrigin *origins = allocate((size_t)i->slots * sizeof(*origins));
+    unsigned char *kinds = allocate((size_t)i->slots);
+    for (int j = 0; j < i->slots; ++j) origins[j].parent = j;
+    for (int j = 1; j <= i->arguments; ++j) origins[j].blocked = true;
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (!op->dst || op->op == DROP || op->op >= KEEP_ALIVE) continue;
+        TextOrigin *dst = origins + op->dst;
+        if (op->op == COPY && byte_string((Type)op->imm) && op->a && !op->b && !op->c &&
+            !op->target && !op->reasons) {
+            dst->defined = true;
+            text_origin_link(origins, op->a, op->dst);
+            continue;
+        }
+        unsigned kind = 0;
+        if (op->op == TEXT) kind = RESULT_STATIC;
+        else if ((op->op == INPUT && !op->a && !op->b && !op->c) ||
+                 (op->op == CONCAT && !op->imm && !op->c) ||
+                 (op->op == TEXT_JOIN && !(op->imm & (WIDE_TEXT | GROW_TEXT)))) kind = RESULT_OWNED;
+        else if ((op->op == TEXT_EXTEND && op->a == op->dst && !op->imm && !op->c) ||
+                 (op->op == TEXT_JOIN && (op->imm & GROW_TEXT) && !(op->imm & WIDE_TEXT))) {
+            kinds[op->dst] |= RESULT_GROW;
+            continue;
+        } else if (direct_argument_edge(op) && argument_outputs(op) == 1) {
+            unsigned result = text_result_kind(op->callee, depth + 1);
+            kind = result == TEXT_HOME_OWNED ? RESULT_OWNED : result == TEXT_HOME_STATIC ? RESULT_STATIC : 0;
+        }
+        if (kind) {
+            dst->defined = true;
+            kinds[op->dst] |= kind;
+        } else {
+            int count = argument_outputs(op);
+            for (int j = 0; j < count; ++j) dst[j].blocked = true;
+        }
+    }
+    for (int j = 1; j < i->slots; ++j) {
+        int root = text_origin_root(origins, j);
+        origins[root].blocked |= origins[j].blocked || !origins[j].defined;
+        kinds[root] |= kinds[j];
+    }
+    unsigned result = 0;
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (op->op != FINISH || !op->a) continue;
+        int root = text_origin_root(origins, op->a);
+        result = merge_result_kind(result, result_storage_kind(kinds[root], origins[root].blocked));
+        if (!result) break;
+    }
+    i->typed_text_result = result == RESULT_OWNED ? TEXT_HOME_OWNED :
+                           result == RESULT_STATIC ? TEXT_HOME_STATIC : TEXT_HOME_VALUE;
+    i->compact_visit = 2;
+    return i->typed_text_result;
 }
 
 static bool text_predicate_shape(Instance *i, Instruction *op) {
@@ -369,8 +423,10 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results) {
                 if (kinds[root] != 2) return false;
             } else if (!whole_owner || !candidate_whole_copy(i, op)) {
                 unsigned char kind = op->op == TEXT && !op->target && !op->reasons ? 1 :
+                                     whole_owner && text_result_call(op) ?
+                                         (op->callee->typed_text_result == TEXT_HOME_STATIC ? 1 : 2) :
                                      whole_owner && ((op->op == INPUT && !op->a && !op->b && !op->c) ||
-                                                     parts || (binary && op->op == CONCAT) || text_result_call(op)) ? 2 : 0;
+                                                     parts || (binary && op->op == CONCAT)) ? 2 : 0;
                 if (!kind || (kinds[root] && kinds[root] != kind)) return false;
                 kinds[root] = kind;
             }
@@ -408,7 +464,9 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results) {
         bool returned = false;
         for (Instruction *op = i->first; op; op = op->next) {
             if (op->op != FINISH || !op->a) continue;
-            if (op->a <= i->arguments || kinds[text_origin_root(aliases, op->a)] != 2) return false;
+            int root = text_origin_root(aliases, op->a);
+            if (root <= i->arguments ||
+                kinds[root] != (i->typed_text_result == TEXT_HOME_STATIC ? 1 : 2)) return false;
             returned = true;
         }
         if (!returned) return false;
@@ -513,7 +571,7 @@ static void choose_typed_layouts(Program *p, bool results) {
     for (Instance *i = p->instances; i; i = i->next) {
         i->compact_visit = 0;
         i->typed_text_arguments = 0;
-        i->typed_text_result = results && i != p->main && text_result_signature(i);
+        if (!results) i->typed_text_result = TEXT_HOME_VALUE;
         i->typed_arguments = i != p->main && argument_frame(i);
         if (!i->typed_arguments) {
             i->typed_text_arguments = 0;
@@ -615,16 +673,29 @@ void select_typed_arguments(Program *p) {
     if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library || p->has_tasks ||
         p->contexts || p->cpu_regions || !mixed_argument_program(p)) return;
     bool any_result = false;
+    for (Instance *i = p->instances; i; i = i->next) {
+        i->compact_visit = 0;
+        i->typed_text_result = TEXT_HOME_VALUE;
+    }
     for (Instance *i = p->instances; i; i = i->next)
-        if (i != p->main && text_result_signature(i)) { any_result = true; break; }
-    choose_typed_layouts(p, false);
+        if (i != p->main) any_result |= text_result_kind(i, 0) != TEXT_HOME_VALUE;
+    typedef struct { uint64_t text; bool enabled; uint8_t result; } ArgumentChoice;
+    ArgumentChoice *choices = NULL;
     if (any_result) {
-        typedef struct { uint64_t text; bool enabled; } ArgumentChoice;
-        ArgumentChoice *choices = allocate((size_t)p->instance_count * sizeof(*choices));
+        choices = allocate((size_t)p->instance_count * sizeof(*choices));
         size_t j = 0;
         for (Instance *i = p->instances; i; i = i->next) {
             if (j >= (size_t)p->instance_count) fatal("invalid typed argument choices");
-            choices[j++] = (ArgumentChoice){i->typed_text_arguments, i->typed_arguments};
+            choices[j++].result = i->typed_text_result;
+        }
+    }
+    choose_typed_layouts(p, false);
+    if (choices) {
+        size_t j = 0;
+        for (Instance *i = p->instances; i; i = i->next, ++j) {
+            choices[j].text = i->typed_text_arguments;
+            choices[j].enabled = i->typed_arguments;
+            i->typed_text_result = choices[j].result;
         }
         choose_typed_layouts(p, true);
         j = 0;
@@ -669,7 +740,17 @@ void bound_compact_calls(Program *p) {
     }
 }
 
-static bool frame_independent(Instruction *op) {
+static bool static_text_home(Instance *i, int slot) {
+    unsigned home = slot ? i->storage[slot].text_home : TEXT_HOME_VALUE;
+    return home == TEXT_HOME_STATIC || home == TEXT_HOME_LITERAL;
+}
+
+static bool frame_independent(Instance *i, Instruction *op) {
+    if (!op->target && !op->reasons) {
+        if ((op->op == TEXT || op->op == DROP) && static_text_home(i, op->dst)) return true;
+        if (op->op == COPY && static_text_home(i, op->dst) && static_text_home(i, op->a)) return true;
+        if (op->op == FINISH && i->typed_text_result == TEXT_HOME_STATIC && static_text_home(i, op->a)) return true;
+    }
     if (op->op == JUMP || op->op == LABEL || op->op == CHECK_SCOPE || op->op == IF_CPU) return true;
     if (op->op == FAIL && !op->a && !op->target && op->imm && op->imm < R_COUNT &&
         op->imm != P_CUSTOM && op->imm != E_CUSTOM)
@@ -696,7 +777,7 @@ static bool typed_text_leaf(Instance *i) {
         i->tail_slots || i->recursive || i->needs_cleanup || i->resources || i->has_handlers ||
         f->stack || f->heap || f->recursion) return false;
     for (Instruction *op = i->first; op; op = op->next)
-        if (!drops_argument(i, op) && !frame_independent(op)) return false;
+        if (!drops_argument(i, op) && !frame_independent(i, op)) return false;
     return true;
 }
 
@@ -707,7 +788,7 @@ FrameMode native_frame(Instance *i) {
     bool borrow = !uses_pin(i, PIN_BX);
     for (Instruction *op = i->first; op; op = op->next) {
         if (drops_argument(i, op)) continue;
-        if (!frame_independent(op)) return FULL_FRAME;
+        if (!frame_independent(i, op)) return FULL_FRAME;
         if (op->dst && op->dst <= i->arguments && (!i->storage[op->dst].reg || vector_op(op)))
             borrow = false;
     }
@@ -1344,9 +1425,12 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 }
                 if (op->dst && op->callee->typed_text_result) {
                     Range *r = &ranges[op->dst];
-                    r->text_use = r->text_owned = true;
-                    if (r->text_literal || r->scalar || r->pinned) r->pinned = true;
-                    else fn->storage[op->dst].text_home = TEXT_HOME_OWNED;
+                    r->text_use = true;
+                    bool owned = op->callee->typed_text_result == TEXT_HOME_OWNED;
+                    if (owned) r->text_owned = true;
+                    else r->text_literal = true;
+                    if ((r->text_owned && r->text_literal) || r->scalar || r->pinned) r->pinned = true;
+                    else fn->storage[op->dst].text_home = op->callee->typed_text_result;
                 } else if (op->dst) pin(ranges, op->dst, call_outputs(op));
             } else if (whole_owner && op->op == FINISH && fn->typed_text_result && op->a) {
                 ranges[op->a].text_use = true;
@@ -2110,7 +2194,7 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (!op->native || tag_arm(op)) return false;
             break;
         case FINISH:
-            if (op->a && fn->typed_text_result && fn->storage[op->a].text_home == TEXT_HOME_OWNED) break;
+            if (op->a && fn->typed_text_result && whole_storage(fn, op->a)) break;
             if (op->a && (!op->native || op->split_result || !scalar(instruction_type(op->imm)))) return false;
             break;
         default:
@@ -2208,8 +2292,13 @@ void assign_storage(Instance *fn, Program *program) {
         if (typed_text_argument(fn, j - 1) && fn->storage[j].text_home != TEXT_HOME_STATIC)
             fatal("whole text argument escaped its typed home");
     for (Instruction *op = fn->first; op; op = op->next) {
-        int slot = fn->typed_text_result && op->op == FINISH ? op->a : text_result_call(op) ? op->dst : 0;
-        if (slot && fn->storage[slot].text_home != TEXT_HOME_OWNED) fatal("whole text result escaped its typed home");
+        bool returning = fn->typed_text_result && op->op == FINISH;
+        int slot = returning ? op->a : text_result_call(op) ? op->dst : 0;
+        if (!slot) continue;
+        unsigned kind = returning ? fn->typed_text_result : op->callee->typed_text_result;
+        unsigned home = fn->storage[slot].text_home;
+        if (home != kind && !(returning && kind == TEXT_HOME_STATIC && home == TEXT_HOME_LITERAL))
+            fatal("whole text result escaped its typed home");
     }
     if (leaf && drops) leaf = !program->testing && !program->coverage && native_frame(fn) != FULL_FRAME;
     if (vectors) vector_registers(fn, ranges, leaf && !drops, program->cpu);

@@ -21,7 +21,7 @@ INVENTORY = (
      "Prove slot classification, pointer lifetime and cleanup against actual emitted code"),
     ("Whole-text join layout", "Lean cumulative length and copy bounds; bounded C arithmetic for checked accumulation; native tests of growth, aliases and failure",
      "Prove pointer ownership and actual byte copies end to end"),
-    ("Whole-text result layout", "Lean disjoint ABI and local layout graph indices; bounded origin/result dependency closure; native ownership-transfer and absence tests",
+    ("Whole-text result layout", "Lean disjoint ABI and local layout graph indices; bounded origin/result dependency closure and static/owned classification; native ownership-transfer and absence tests",
      "Prove selected result source lifetime and caller storage transfer end to end"),
     ("Whole-text argument provenance", "Bounded C checks of production origin, layout-group and call-dependency closure against independent graph reachability; native tests of whole and view callers",
      "Prove IR producer classification, call-edge completeness and borrowed lifetime end to end"),
@@ -67,6 +67,7 @@ def commands(tool, large):
                str(7 if large else 6), "--quiet", "-D", f"ARGUMENT_NODES={4 if large else 3}", "tests/verification/argument_layout.c"]
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind", "6",
                "--quiet", "--multi-property", "-D", f"JOIN_PARTS={4 if large else 3}", "tests/verification/text_join.c"]
+        yield [*checked, "tests/verification/text_result.c"]
         yield [*checked, "tests/verification/scalar_cells.c"]
         for width in (0, 1, 2, 4, 8):
             yield [*checked, "--multi-property", "-D", f"SLICE_WIDTH={width}", "tests/verification/slices.c"]

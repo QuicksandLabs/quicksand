@@ -436,6 +436,16 @@ consume() {{
 }}
 consume()
 """, f"{size}\n".encode(), b"42\n"),
+        "whole-text-static-result-frames": Case(f"""
+noinline choose(bool first) {{ if first {{ return "alpha" }} return "beta" }}
+noinline relay(bool first) {{ return choose(first) }}
+consume() {{
+    wrap int total = 0
+    for i in 1..{size} {{ total += (wrap int)relay(i % 2 == 0).len() }}
+    print(total)
+}}
+consume()
+""", f"{(5 * (size // 2) + 4 * (size - size // 2)) & 0x7fffffff}\n".encode()),
         "whole-text-result-frames": Case(f"""
 noinline line() {{ return read_line(stdin) }}
 noinline relay() {{ return line() }}

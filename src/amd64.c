@@ -1329,15 +1329,21 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         return;
     case FINISH:
         if (op->a && e->function->typed_text_result) {
-            if (e->function->storage[op->a].text_home != TEXT_HOME_OWNED) fatal("invalid whole text result");
+            unsigned kind = e->function->typed_text_result, home = e->function->storage[op->a].text_home;
+            if (home != kind && !(kind == TEXT_HOME_STATIC && home == TEXT_HOME_LITERAL)) fatal("invalid whole text result");
             if (op->pins) preserve_pins(e, op->pins, false);
             result_address(e);
             encode(e, 0x48, 0x85, 0xf6);
             Label *discard = allocate(sizeof(Label));
             branch(e, 0x84, discard);
-            encode(e, 0x48, 0x89, 0xf7);
-            address(e, SI, op->a);
-            helper(e, rt_move_whole_text);
+            if (kind == TEXT_HOME_OWNED) {
+                encode(e, 0x48, 0x89, 0xf7);
+                address(e, SI, op->a);
+                helper(e, rt_move_whole_text);
+            } else {
+                whole_text_pointer(e, AX, op->a);
+                encode(e, 0x48, 0x89, 0x06);
+            }
             mark(e, discard);
             if (op->pins) preserve_pins(e, op->pins, true);
         } else if (op->a) {

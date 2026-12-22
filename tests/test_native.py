@@ -1004,6 +1004,38 @@ print(make("x", "y"))
         self.assertNotIn(b", whole-text result", report)
         self.assertEqual(self.command("run").stdout, b"AB:CD\nx:y\n")
 
+    def test_whole_text_static_result_forwarding(self):
+        self.source("""
+noinline choose(bool first) {
+    if first { return "alpha" }
+    return "beta"
+}
+noinline relay(bool first) { return choose(first) }
+run() {
+    text = relay(true)
+    saved = text
+    text = relay(false)
+    print(saved, text, text.len(), sep="|")
+}
+run()
+""")
+        report = self.command("lower").stdout
+        for name in (b"choose", b"relay"):
+            self.assertIn(b"noinline " + name + b", typed argument frame ABI, whole-text result (static)", report)
+        self.assertEqual(self.command("run").stdout, b"alpha|beta|4\n")
+
+    def test_whole_text_static_result_consumed_by_owned_result(self):
+        self.source("""
+noinline label() { return "tag" }
+noinline make(str suffix) { return label() + ":" + suffix }
+text = make("x")
+print(text, text.len())
+""")
+        report = self.command("lower").stdout
+        self.assertIn(b"noinline label, typed argument frame ABI, whole-text result (static)", report)
+        self.assertIn(b"noinline make, typed argument frame ABI, whole-text result", report)
+        self.assertEqual(self.command("run").stdout, b"tag:x 5\n")
+
     def test_whole_text_result_mixed_owned_and_static_fallback(self):
         self.source("""
 noinline choose(bool known, str text) {
