@@ -11,12 +11,7 @@ int rt_repeat_native(State *s, unsigned char **dst, const unsigned char *text,
     }
     if (times == 1) {
         if (grow) return OK;
-        if (!(info & REPEAT_OWNED_SOURCE)) return failure(s, E_MEMORY);
-        unsigned char *header = (unsigned char *)(uintptr_t)(text - TEXT_PREFIX);
-        retain_reference(whole_text_owner(header));
-        release_whole_text(*dst);
-        *dst = header;
-        return OK;
+        return failure(s, E_MEMORY);
     }
     size_t length;
     if (!checked_repeated_length(units, times, &length)) return failure(s, E_MEMORY);
@@ -46,5 +41,15 @@ int rt_repeat_native(State *s, unsigned char **dst, const unsigned char *text,
         release_whole_text(*dst);
         *dst = header;
     }
+    return OK;
+}
+
+int rt_repeat_owned_native(State *s, unsigned char **dst, const unsigned char *text,
+                           size_t units, uint64_t times, unsigned info) {
+    if (times != 1 || !units) return rt_repeat_native(s, dst, text, units, times, info);
+    unsigned char *header = (unsigned char *)(uintptr_t)(text - TEXT_PREFIX);
+    retain_reference(whole_text_owner(header));
+    release_whole_text(*dst);
+    *dst = header;
     return OK;
 }

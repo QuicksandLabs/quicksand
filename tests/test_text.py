@@ -243,6 +243,7 @@ repeat_mixed("xy",1,true)
         lower=self.command("lower").stdout
         self.assertGreaterEqual(lower.count(b"repeat into native whole-text header"),3)
         asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_repeat_owned_native>",asm)
         self.assertIn(b"<rt_repeat_native>",asm)
         self.assertIn(b"<rt_text_repeat>",asm)
 

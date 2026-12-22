@@ -1321,7 +1321,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         address(e, SI, op->dst);
         text_span_words(e, op->a, DX, CX);
         load_constant(e, 9, (unsigned)op->imm | (grow ? GROW_TEXT : 0));
-        invoke_helper(e, op, rt_repeat_native);
+        invoke_helper(e, op, op->imm & REPEAT_OWNED_SOURCE ? rt_repeat_owned_native : rt_repeat_native);
         check(e, op->target);
         return;
     }

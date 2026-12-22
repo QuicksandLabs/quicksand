@@ -1381,11 +1381,11 @@ static void native_repetitions(State *s) {
     assert(rt_repeat_native(s, &out, whole_text_chars(out), 18, 1, I32 | GROW_TEXT) == OK);
     assert(out == held && s->heap == used);
     unsigned char *unit = NULL;
-    assert(rt_repeat_native(s, &unit, whole_text_chars(out), 18, 1, I32 | REPEAT_OWNED_SOURCE) == OK);
+    assert(rt_repeat_owned_native(s, &unit, whole_text_chars(out), 18, 1, I32) == OK);
     assert(unit == out && s->heap == used && reference_count(whole_text_owner(out)) == 2);
-    assert(rt_repeat_native(s, &unit, whole_text_chars(out), 18, 1, I32 | REPEAT_OWNED_SOURCE) == OK);
+    assert(rt_repeat_owned_native(s, &unit, whole_text_chars(out), 18, 1, I32) == OK);
     assert(unit == out && s->heap == used && reference_count(whole_text_owner(out)) == 2);
-    assert(rt_repeat_native(s, &unit, whole_text_chars(out), 18, 2, I32 | REPEAT_OWNED_SOURCE) == ERROR);
+    assert(rt_repeat_owned_native(s, &unit, whole_text_chars(out), 18, 2, I32) == ERROR);
     assert(unit == out && s->heap == used && reference_count(whole_text_owner(out)) == 2);
     rt_catch(s, NULL);
     rt_drop_whole_text(&unit);
@@ -1406,6 +1406,10 @@ static void native_repetitions(State *s) {
     assert(whole_text_length(out) == 6 && !memcmp(whole_text_chars(out), wide, sizeof(wide)));
     assert(!memcmp(whole_text_chars(out) + sizeof(wide), wide, sizeof(wide)));
     assert(!whole_text_chars(out)[12] && !whole_text_chars(out)[13]);
+    assert(rt_repeat_owned_native(s, &unit, whole_text_chars(out), 6, 1, I32 | WIDE_TEXT) == OK);
+    assert(unit == out && reference_count(whole_text_owner(out)) == 2);
+    assert(rt_repeat_owned_native(s, &unit, NULL, 0, 1, I32 | WIDE_TEXT) == OK);
+    assert(!unit && reference_count(whole_text_owner(out)) == 1);
     assert(rt_repeat_native(s, &out, whole_text_chars(out), 6, 0, I32 | WIDE_TEXT | GROW_TEXT) == OK);
     assert(!out && !s->heap);
 }
