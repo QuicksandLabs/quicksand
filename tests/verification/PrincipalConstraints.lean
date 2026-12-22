@@ -291,4 +291,19 @@ theorem assignedOutputParallelStore (before : Nat → Prop) (destinations : List
   | cons destination rest ih =>
       simp [assignedOutputsAfter, ih, or_assoc, or_left_comm, or_comm, eq_comm]
 
+def assignedOutputOutcome (before target : Nat → Prop) (ok panic : Bool) (output : Nat) : Prop :=
+  if panic then before output ∧ ¬ target output else if ok then before output ∨ target output else before output
+
+theorem assignedOutputSuccessfulWrite (before target : Nat → Prop) (output : Nat) :
+    assignedOutputOutcome before target true false output ↔ before output ∨ target output := by
+  simp [assignedOutputOutcome]
+
+theorem assignedOutputPanicConsumes (before target : Nat → Prop) (output : Nat) :
+    assignedOutputOutcome before target false true output ↔ before output ∧ ¬ target output := by
+  simp [assignedOutputOutcome]
+
+theorem assignedOutputRecoverableFailure (before target : Nat → Prop) (output : Nat) :
+    assignedOutputOutcome before target false false output ↔ before output := by
+  simp [assignedOutputOutcome]
+
 end Quicksand.PrincipalConstraints

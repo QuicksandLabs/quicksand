@@ -16,6 +16,10 @@ static inline uint64_t named_output_missing(uint64_t assigned, uint64_t all) {
     return all & ~assigned;
 }
 
+static inline uint64_t named_output_outcome(uint64_t before, uint64_t target, bool success, bool panic) {
+    return panic ? before & ~target : success ? before | target : before;
+}
+
 static inline uint64_t named_output_join(uint64_t yes, uint64_t no, bool yes_complete, bool no_complete) {
     return yes_complete ? no : no_complete ? yes : yes & no;
 }

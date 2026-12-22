@@ -2123,6 +2123,39 @@ int? maybe(bool flag) { return 4 if flag else none }
         bad="(int lo, int hi) wrong() { return (hi=1,lo=2) }"
         self.assertIn(b"tuple field names differ",self.report(bad,"wrong",1).stderr)
 
+    def test_named_result_match_assignment(self):
+        self.source("""
+int? maybe(bool flag) { return 4 if flag else none }
+int panic broken(bool flag) { if flag { panic("bad") }; return 5 }
+(int lo, int hi) bounds(bool flag) {
+    match lo = maybe(flag) { none => lo=0 }
+    hi=lo
+}
+(int lo, int hi) recovered(bool flag) {
+    lo=3
+    match lo = broken(flag) {
+        ok(_) => hi=lo
+        panic(_) => { lo=0; hi=lo }
+    }
+}
+print(bounds(true),bounds(false),recovered(true),recovered(false))
+""")
+        result=b"(lo=4, hi=4) (lo=0, hi=0) (lo=0, hi=0) (lo=5, hi=5)\n"
+        for name in ("bounds","recovered"):
+            self.assertEqual(self.command("run","--check-principal",name).stdout,result)
+        rejects=(
+            ('int? maybe(bool flag) { return 4 if flag else none }',
+             "match lo=maybe(flag) { none => {} }; hi=lo"),
+            ('int panic broken(bool flag) { if flag { panic("bad") }; return 5 }',
+             "lo=3; match lo=broken(flag) { panic(_) => {} }; hi=lo"),
+            ('int err fail(bool flag) { if flag { err("bad") }; return 5 }',
+             "match lo=fail(flag) { _ => hi=lo }"),
+        )
+        for prefix,body in rejects:
+            with self.subTest(body=body):
+                self.assertIn(b"named result 'lo' may be uninitialized",self.report(
+                    prefix+f"\n(int lo,int hi) wrong(bool flag) {{ {body} }}","wrong",1).stderr)
+
     def test_tuple_binding_requires_exact_arity(self):
         for body in ("let x,y=(1,2,3); return x", "let x,y,z=(1,2); return x"):
             self.assertIn(b"tuple shapes have different arities",

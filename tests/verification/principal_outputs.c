@@ -23,5 +23,10 @@ int main(void) {
     else if (!no_complete) assert(((joined & bit) != 0) == on_no);
     uint64_t missing = named_output_missing(joined,mask);
     assert(((missing & bit) != 0) == ((mask & bit) != 0 && (joined & bit) == 0));
+    uint64_t before = nondet_uint64_t(), target = nondet_uint64_t();
+    bool ok = nondet_bool(), panic = nondet_bool();
+    uint64_t after = named_output_outcome(before,target,ok,panic);
+    bool was = (before & bit) != 0, hit = (target & bit) != 0;
+    assert(((after & bit) != 0) == (panic ? was && !hit : ok ? was || hit : was));
     return 0;
 }

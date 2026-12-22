@@ -2508,11 +2508,13 @@ static ResultFlow symbolic_match_statement(void *state, const FlowBinding *bindi
     if (pattern_match && n->name) unsupported(n->name, "this pattern assignment in principal inference");
     unsigned success = pattern_match ? expression_type(s, &scope, n->a, depth + 1) :
                                        outcome_subject(s, &scope, n, depth);
+    uint64_t target_bit = 0;
     if (n->name) {
         const FlowBinding *target = local_binding(bindings, n->name);
-        if (!target || !target->writable || target->output)
+        if (!target || !target->writable)
             unsupported(n->name, "this outcome assignment target in principal inference");
         type_require_store(s->solver, success, target->type, n->name);
+        target_bit = output_bit(target);
     }
     bool has_success = false, arms_exit = true;
     const TypeTerm *shape = type_term(s->solver, success);
@@ -2521,7 +2523,8 @@ static ResultFlow symbolic_match_statement(void *state, const FlowBinding *bindi
     ResultFlow result = {.valid = true, .assigned = incoming};
     bool continuing = false;
     for (Node *arm = n->b; arm; arm = arm->next) {
-        driver->scope.assigned_outputs = incoming;
+        driver->scope.assigned_outputs = named_output_outcome(incoming, target_bit,
+                                    !pattern_match && arm->mode == OK, !pattern_match && arm->mode == PANIC);
         PatternScope pattern = {0};
         const FlowBinding *locals;
         if (pattern_match) {
@@ -2541,7 +2544,10 @@ static ResultFlow symbolic_match_statement(void *state, const FlowBinding *bindi
         if (arm_flow.returned)
             merge_result(&symbolic_driver, driver, &result, arm_flow.result, arm->token);
     }
-    if (!pattern_match && !has_success && !never_returns) result.assigned &= incoming;
+    if (!pattern_match && !has_success && !never_returns) {
+        uint64_t accepted = named_output_outcome(incoming, target_bit, true, false);
+        result.assigned = continuing ? result.assigned & accepted : accepted;
+    }
     result.complete = (pattern_match || has_success || never_returns) && arms_exit;
     driver->scope.assigned_outputs = result.assigned;
     return result;
