@@ -420,6 +420,49 @@ static void leaf_guard(Encoder *e, unsigned budget) {
     mark(e, ready);
 }
 
+void compact_scalar_guard(Encoder *e, unsigned budget) {
+    unsigned extra = e->threaded ? THREAD_STATE_BYTES : 0;
+    Label *framed = allocate(sizeof(Label)), *selected = allocate(sizeof(Label));
+    Label *denied = allocate(sizeof(Label)), *ready = allocate(sizeof(Label));
+    encode(e, 0x49, 0x8b, 0x42, FRAME_OFFSET + extra, 0x48, 0x85, 0xc0);
+    branch(e, 0x85, framed);
+    encode(e, 0x49, 0x8b, 0x42, STACK_LIMIT_OFFSET + extra, 0x48, 0x85, 0xc0);
+    branch(e, 0x85, selected);
+    load_constant(e, AX, MAX_STACK);
+    branch(e, 0, selected);
+    mark(e, framed);
+    encode(e, 0x48, 0x8b, 0x40, FRAME_LIMIT_OFFSET);
+    mark(e, selected);
+    encode(e, 0x49, 0x2b, 0x42, STACK_OFFSET + extra);
+    branch(e, 0x82, denied);
+    encode(e, 0x48, 0x3d);
+    word(e, budget);
+    branch(e, 0x83, ready);
+    mark(e, denied);
+    encode(e, 0x4c, 0x89, 0xd7);
+    load_constant(e, SI, budget);
+    byte(e, 0xe9);
+    runtime_reference(e, rt_stack_probe_scalar);
+    mark(e, ready);
+}
+
+void compact_scalar_failure_args(Encoder *e, Token *site, Reason reason) {
+    location(e, site);
+    context(e);
+    load_constant(e, SI, reason);
+}
+
+void compact_scalar_tail_failure(Encoder *e) {
+    byte(e, 0xe9);
+    runtime_reference(e, rt_fail_code_scalar);
+}
+
+void compact_scalar_failure(Encoder *e, Token *site, Reason reason) {
+    compact_scalar_failure_args(e, site, reason);
+    helper(e, rt_fail_code);
+    branch(e, 0, e->leave);
+}
+
 static void tail_call(Encoder *e, Instruction *op) {
     Instance *i = e->function;
     unsigned count = (unsigned)op->callee->arguments;
@@ -1137,6 +1180,11 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         return;
     case INVOKE:
         location(e, op->token);
+        if (op->callee->compact_call) {
+            if (op->tail || op->dispatch) fatal("invalid compact call edge");
+            scalar_direct_invoke(e, op);
+            return;
+        }
         if (op->tail) {
             tail_call(e, op);
             return;
@@ -1509,7 +1557,7 @@ enum { PATCH_DATA, PATCH_HELPER, PATCH_CALL };
 static bool restore_fragment(Encoder *part, Instance *i) {
     if (!i->reuse || !i->reuse->code.size) return false;
     Reader r = reader(i->reuse->code);
-    if (read_number(&r, 3) != (unsigned)(part->scalar | (part->tagged << 1))) return false;
+    if (read_number(&r, 7) != (unsigned)(part->scalar | (part->tagged << 1) | (part->compact_call << 2))) return false;
     unsigned alignment = (unsigned)read_number(&r, 64);
     if (alignment && alignment != 16 && alignment != 32 && alignment != 64) return false;
     Buffer code = read_blob(&r);
@@ -1563,7 +1611,7 @@ static bool restore_fragment(Encoder *part, Instance *i) {
 static void save_fragment(Encoder *part, Instance *i) {
     if (!i->reuse || part->tables || part->data.size + part->code.size > (16u << 20)) return;
     Buffer b = {0};
-    put_number(&b, part->scalar | (part->tagged << 1));
+    put_number(&b, part->scalar | (part->tagged << 1) | (part->compact_call << 2));
     put_number(&b, part->alignment);
     put_blob(&b, part->code.data, part->code.size);
     put_blob(&b, part->data.data, part->data.size);
@@ -1583,7 +1631,8 @@ static void encode_instance(Program *p, Instance *i) {
     Encoder *part = allocate(sizeof(Encoder));
     i->fragment = part;
     part->cpu = p->library ? 1 : p->cpu;
-    part->scalar = p->scalar_image || (p->exports && p->exports[i->ordinal].scalar);
+    part->compact_call = !p->scalar_image && i->compact_call;
+    part->scalar = p->scalar_image || part->compact_call || (p->exports && p->exports[i->ordinal].scalar);
     part->tagged = part->scalar && i->exported && export_outcomes(i->function);
     part->scalar_input_offset = p->scalar_input_offset;
     if (p->coverage) part->coverage = cover_plan(p->coverage, i);

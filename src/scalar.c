@@ -2,8 +2,10 @@
 #include "foreign.h"
 #include "unit.h"
 #include "native_encoding.h"
+#include "native_machine.h"
 #include "native_pins.h"
 #include "scalar_input.h"
+#include "scalar_abi.h"
 
 static bool scalar_type(Type type) {
     type = unit_storage(type);
@@ -99,7 +101,8 @@ static bool calls_helper(Instance *i) {
     return false;
 }
 
-enum { SYSV_GPRS = FOREIGN_GP, SYSV_SSE = FOREIGN_FP, ARG_SSE = 16, ARG_STACK = ARG_SSE + SYSV_SSE };
+_Static_assert((unsigned)SYSV_GPRS == (unsigned)FOREIGN_GP && (unsigned)SYSV_SSE == (unsigned)FOREIGN_FP, "System V register counts");
+_Static_assert(DI == 7 && SI == 6 && DX == 2 && CX == 1, "System V register numbers");
 
 typedef struct {
     uint8_t dst, src;
@@ -172,18 +175,17 @@ static void real_registers(Instance *i, ScalarSlot *slots) {
 }
 
 static unsigned convention(Instance *i, uint8_t *places) {
-    static const uint8_t gpr[] = {DI, SI, DX, CX, 8, 9};
-    _Static_assert(sizeof(gpr) == SYSV_GPRS && ARG_STACK + MAX_ARGS <= UINT8_MAX, "System V arguments");
-    unsigned gp = 0, fp = 0, stack = 0;
+    _Static_assert(ARG_STACK + MAX_ARGS <= UINT8_MAX, "System V arguments");
+    ScalarCallLayout layout = {0};
     for (int j = 0; j < i->arguments; ++j) {
-        bool real = floating(unit_storage(i->args[j]));
-        uint8_t reg;
-        if (real && fp < SYSV_SSE) reg = ARG_SSE + fp++;
-        else if (!real && gp < SYSV_GPRS) reg = gpr[gp++];
-        else reg = ARG_STACK + stack++;
-        if (places) places[j] = reg;
+        unsigned reg = scalar_arg_place(&layout, floating(unit_storage(i->args[j])));
+        if (places) places[j] = (uint8_t)reg;
     }
-    return stack * 8;
+    return layout.stack * 8;
+}
+
+unsigned scalar_call_stack(Instance *i) {
+    return (unsigned)scalar_outgoing_size(convention(i, NULL));
 }
 
 bool scalar_export(Instance *i) {
@@ -258,6 +260,58 @@ static void transfer(Encoder *e, Transfer *pending, unsigned count) {
         pending[at] = pending[--count];
         if (m.src == IMMEDIATE) load_scalar(e, m.dst, m.slot);
         else move_scalar(e, m.dst, m.src, m.narrow);
+    }
+}
+
+void scalar_direct_invoke(Encoder *e, Instruction *op) {
+    Instance *callee = op->callee;
+    uint8_t places[MAX_ARGS];
+    unsigned reserve = (unsigned)scalar_outgoing_size(convention(callee, places));
+    if (reserve > e->function->call_stack_bytes || e->temporary_stack) fatal("invalid compact call stack");
+    if (op->pins) preserve_pins(e, op->pins, false);
+    adjust_frame(e, reserve, true);
+    e->temporary_stack = reserve;
+    Transfer pending[SYSV_GPRS];
+    unsigned count = 0;
+    for (int j = 0; j < callee->arguments; ++j) {
+        int slot = op->a + j;
+        unsigned reg = places[j];
+        bool single = unqualified(unit_storage(callee->args[j])) == F32;
+        if (reg < ARG_SSE) {
+            Storage src = e->function->storage[slot];
+            if (reg != src.reg || src.narrow)
+                pending[count++] = (Transfer){reg, src.reg ? src.reg : IMMEDIATE, src.narrow, slot};
+        } else if (reg < ARG_STACK) load_real(e, reg - ARG_SSE, slot, single);
+        else {
+            unsigned offset = (reg - ARG_STACK) * 8;
+            if (single) {
+                load_real(e, 8, slot, true);
+                unsigned base = e->frame_base;
+                e->frame_base = SP;
+                e->temporary_stack = 0;
+                vector_frame(e, false, 2, 0x11, 8, offset);
+                e->frame_base = (uint8_t)base;
+                e->temporary_stack = reserve;
+            } else {
+                load_scalar(e, AX, slot);
+                encode(e, 0x48, 0x89);
+                address_bytes(e, SP, AX, offset);
+            }
+        }
+    }
+    transfer(e, pending, count);
+    if (uses_pin(e->function, PIN_STATE)) frame_access(e, 0x8b, 10, e->function->frame_bytes - 16);
+    else encode(e, 0x4d, 0x89, 0xe2);
+    call_instance(e, callee);
+    adjust_frame(e, reserve, false);
+    e->temporary_stack = 0;
+    if (op->pins) preserve_pins(e, op->pins, true);
+    encode(e, 0x85, 0xd2);
+    branch(e, 0x85, op->target);
+    if (op->dst && callee->result != VOID && callee->result != NEVER) {
+        Type result = unit_storage(callee->result);
+        if (floating(result)) store_real(e, op->dst, 0, unqualified(result) == F32);
+        else store_scalar(e, op->dst, AX);
     }
 }
 
@@ -351,13 +405,20 @@ static void invoke(Encoder *e, Instruction *op, ScalarSlot *slots, ScalarFrame l
         jump_instance(e, callee);
         return;
     }
+    if (e->compact_call) {
+        if (!callee->compact_call) fatal("invalid scalar call graph");
+        encode(e, 0x4d, 0x89, 0xe2);
+    }
     call_instance(e, callee);
     if (op->pins) preserve_pins(e, op->pins, true);
+    if (e->compact_call) {
+        encode(e, 0x85, 0xd2);
+        branch(e, 0x85, e->leave);
+    }
     if (slots[op->dst].forward) return;
     Type result = unit_storage(callee->result);
     if (floating(result)) store_real(e, op->dst, 0, unqualified(result) == F32);
-    else if (op->imm != VOID && op->imm != NEVER)
-        frame_access(e, 0x89, AX, displacement(e, op->dst));
+    else if (op->imm != VOID && op->imm != NEVER) store_scalar(e, op->dst, AX);
 }
 
 static void access_value(ScalarSlot *slot) {
@@ -433,7 +494,15 @@ static void success(Encoder *e) {
     encode(e, 0x48, 0xc1, 0xe0, shift);
 }
 
-static void failed(Encoder *e, Token *site, Reason reason) {
+static void failed(Encoder *e, Token *site, Reason reason, ScalarFrame layout) {
+    if (e->compact_call) {
+        if (e->function->no_calls) {
+            compact_scalar_failure_args(e, site, reason);
+            restore(e, layout);
+            compact_scalar_tail_failure(e);
+        } else compact_scalar_failure(e, site, reason);
+        return;
+    }
     if (!e->tagged) {
         scalar_failure(e, site, reason);
         return;
@@ -508,7 +577,7 @@ static void body(Encoder *e, Instruction *first, ScalarSlot *slots, ScalarFrame 
             if (e->tagged) success(e);
             if (op->next) branch(e, 0, e->leave);
             break;
-        case FAIL: failed(e, op->token, (Reason)op->imm); break;
+        case FAIL: failed(e, op->token, (Reason)op->imm, layout); break;
         case LABEL: mark(e, op->target); break;
         case JUMP: branch(e, 0, op->target); break;
         default: machine_op(e, op); break;
@@ -536,15 +605,16 @@ void scalar_function(Encoder *e, Instance *i) {
         slots[j].index = ++words;
     }
     unsigned used = words * 8;
-    bool state = uses_pin(i, PIN_STATE), result = uses_pin(i, PIN_RESULT);
+    bool state = e->compact_call || uses_pin(i, PIN_STATE), result = uses_pin(i, PIN_RESULT);
     unsigned odd = (i->saved + state + result) & 1;
     bool save_base = used || e->frame_base == SP || (!odd && !e->tagged && calls_helper(i));
-    unsigned alignment = save_base ? odd * 8 : 0;
-    unsigned frame = ((used + alignment + 15) & ~15u) - alignment;
+    unsigned frame = (unsigned)scalar_aligned_frame(used, save_base, odd);
     unsigned stack = frame + 8 * (1 + save_base + state + result + i->saved);
     if (stack > frame_size(i)) fatal("invalid scalar frame size");
+    if (e->compact_call) compact_scalar_guard(e, frame_size(i));
     if (save_base) byte(e, 0x53);
     if (state) encode(e, 0x41, 0x54);
+    if (e->compact_call) encode(e, 0x4d, 0x89, 0xd4);
     if (result) encode(e, 0x41, 0x55);
     if (i->saved >= 1) byte(e, 0x55);
     if (i->saved >= 2) encode(e, 0x41, 0x56);
@@ -553,14 +623,24 @@ void scalar_function(Encoder *e, Instance *i) {
     if (!used) e->frame_base = SP;
     if (e->frame_base == BX) encode(e, 0x48, 0x89, 0xe3);
     if (i->arguments) arguments(e, i, stack);
+    bool charge = e->compact_call && !i->no_calls;
+    if (charge) {
+        encode(e, 0x49, 0x81, 0x44, 0x24, STACK_OFFSET + (e->threaded ? THREAD_STATE_BYTES : 0));
+        word(e, frame_size(i));
+    }
     ScalarFrame layout = {stack, frame, state, result, save_base};
     body(e, first, slots, layout);
     mark(e, e->leave);
+    if (charge) {
+        encode(e, 0x49, 0x81, 0x6c, 0x24, STACK_OFFSET + (e->threaded ? THREAD_STATE_BYTES : 0));
+        word(e, frame_size(i));
+    }
+    if (e->compact_call) encode(e, 0x41, 0x8b, 0x14, 0x24);
     restore(e, layout);
     byte(e, 0xc3);
     for (Cold *c = e->cold; c; c = c->next) {
         mark(e, &c->start);
-        failed(e, c->op->token, c->reason);
+        failed(e, c->op->token, c->reason, layout);
     }
     e->cold = NULL;
 }

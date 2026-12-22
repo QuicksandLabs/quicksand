@@ -412,7 +412,15 @@ Allocation *grow_direct(State *s, Allocation *p, size_t size);
 size_t block_bytes(size_t size);
 void reclaim(Allocation *p);
 void shutdown_heap(State *s);
+typedef struct {
+    uint64_t bits;
+    unsigned status;
+} ScalarCallResult;
+
+_Static_assert(sizeof(ScalarCallResult) == 16 && offsetof(ScalarCallResult, status) == 8, "scalar call status registers");
+
 int rt_stack_probe(State *s, size_t size);
+ScalarCallResult rt_stack_probe_scalar(State *s, size_t size);
 int rt_scheduler_open(State *s, Value *handle, Value *count, Value *node, unsigned stack);
 int rt_scheduler_close(State *s, Value *handle, Value *node);
 int rt_task_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned layout);
@@ -438,6 +446,7 @@ void release(Value v);
 void release_rows(Allocation *p, const RowLayout *layout);
 void replace(Value *slot, Value v);
 int rt_fail_code(State *s, Reason problem);
+ScalarCallResult rt_fail_code_scalar(State *s, Reason problem);
 void rt_catch_discard(State *s);
 
 static inline __attribute__((always_inline)) int failure(State *s, Reason problem) {

@@ -88,6 +88,10 @@ int rt_fail_code(State *s, Reason problem) {
     return (int)s->tag;
 }
 
+ScalarCallResult rt_fail_code_scalar(State *s, Reason problem) {
+    return (ScalarCallResult){.status = (unsigned)rt_fail_code(s, problem)};
+}
+
 int allocate_value(State *s, Value *dst, size_t length, Type type) {
     if (length > MAX_LENGTH) return failure(s, E_MEMORY);
     bool list = type & LIST;
@@ -190,6 +194,10 @@ int rt_stack_probe(State *s, size_t size) {
     size_t ceiling = stack_ceiling(s);
     if (s->stack > ceiling || size > ceiling - s->stack) return failure(s, P_STACK);
     return OK;
+}
+
+ScalarCallResult rt_stack_probe_scalar(State *s, size_t size) {
+    return (ScalarCallResult){.status = (unsigned)rt_stack_probe(s, size)};
 }
 
 int rt_reserve_default(State *s, size_t size, Frame *frame) {

@@ -200,6 +200,9 @@ static const char *instruction(Program *p, Instruction *op) {
         if (op->tail == TAIL_CALL) return format("tail jump %s", op->callee->function->name->text);
         if (op->callee->function->parallel) return "parallel counted loop, single chunk on caller";
         if (inline_call(op)) return format("inline %s", op->callee->function->name->text);
+        if (op->callee->compact_call)
+            return format("%s%s, scalar register ABI", op->callee->function->inlining == NOINLINE_CALL ? "noinline " : "call ",
+                          op->callee->function->name->text);
         if (op->callee->function->inlining == NOINLINE_CALL)
             return format("noinline %s", op->callee->function->name->text);
         return NULL;

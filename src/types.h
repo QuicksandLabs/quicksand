@@ -49,6 +49,34 @@ static inline size_t packed_slot_offset(size_t slots, size_t whole, size_t packe
     return whole_slot_offset(slots, whole + 2 * packed);
 }
 
+/*@ requires bytes <= MAX_STACK && bytes % 8 == 0;
+    assigns \nothing;
+    ensures \result >= bytes && \result <= bytes + 8;
+    ensures \result % 16 == 0;
+*/
+static inline size_t scalar_outgoing_size(size_t bytes) {
+    return (bytes + 15) & ~(size_t)15;
+}
+
+/*@ requires used <= MAX_STACK;
+    requires odd <= 1;
+    assigns \nothing;
+    ensures \result >= used && \result < used + 16;
+*/
+static inline size_t scalar_aligned_frame(size_t used, bool save_base, unsigned odd) {
+    unsigned alignment = save_base ? odd * 8 : 0;
+    return ((used + alignment + 15) & ~(size_t)15) - alignment;
+}
+
+/*@ requires spills <= MAX_STACK / 8;
+    requires saved <= 3;
+    assigns \nothing;
+    ensures \result >= spills * 8 + FRAME_RESERVE;
+*/
+static inline size_t compact_call_frame(size_t spills, unsigned saved) {
+    return ((spills * 8 + 23) & ~(size_t)15) + 8 * (3 + saved) + FRAME_RESERVE;
+}
+
 static inline size_t tail_bytes(unsigned slots) {
     return (size_t)slots * SLOT_SIZE + 2 * FRAME_RESERVE;
 }

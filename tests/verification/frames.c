@@ -1,5 +1,6 @@
 #include "types.h"
 #include "heap_layout.h"
+#include "scalar_abi.h"
 #include <assert.h>
 
 extern size_t nondet_size_t(void);
@@ -51,6 +52,49 @@ static void packed_bound(void) {
     }
 }
 
+static void scalar_argument_layout(void) {
+    size_t gp = nondet_size_t(), fp = nondet_size_t(), stack = nondet_size_t();
+    if (gp <= SYSV_GPRS && fp <= SYSV_SSE && stack <= 62) {
+        ScalarCallLayout layout = {(unsigned)gp, (unsigned)fp, (unsigned)stack};
+        bool real = nondet_size_t() != 0;
+        unsigned place = scalar_arg_place(&layout, real);
+        if (real && fp < SYSV_SSE) {
+            assert(place == ARG_SSE + fp && layout.fp == fp + 1);
+            assert(layout.gp == gp && layout.stack == stack);
+        } else if (!real && gp < SYSV_GPRS) {
+            const unsigned expected[] = {7, 6, 2, 1, 8, 9};
+            assert(place == expected[gp] && layout.gp == gp + 1);
+            assert(layout.fp == fp && layout.stack == stack);
+        } else {
+            assert(place == ARG_STACK + stack && layout.stack == stack + 1);
+            assert(layout.gp == gp && layout.fp == fp);
+        }
+        unsigned next = scalar_arg_place(&layout, nondet_size_t() != 0);
+        assert(next != place && next < ARG_STACK + 64);
+        assert(layout.gp <= SYSV_GPRS && layout.fp <= SYSV_SSE);
+    }
+}
+
+static void compact_call_bound(void) {
+    size_t words = nondet_size_t(), index = nondet_size_t();
+    if (words <= MAX_STACK / 8) {
+        size_t reserve = scalar_outgoing_size(words * 8);
+        assert(reserve >= words * 8 && reserve <= words * 8 + 8 && reserve % 16 == 0);
+        if (index < words) assert(index * 8 + 8 <= reserve);
+    }
+    size_t spills = nondet_size_t(), actual = nondet_size_t();
+    size_t saved = nondet_size_t(), state = nondet_size_t();
+    bool base = nondet_size_t() != 0;
+    if (spills <= MAX_STACK / 8 && actual <= spills && saved <= 3 && state <= 1 && (base || !actual)) {
+        unsigned odd = (unsigned)((saved + state) & 1);
+        size_t frame = scalar_aligned_frame(actual * 8, base, odd);
+        size_t stack = frame + 8 * (1 + (size_t)base + state + saved);
+        size_t budget = compact_call_frame(spills, (unsigned)saved);
+        assert(frame >= actual * 8 && frame < actual * 8 + 16);
+        assert(stack + FRAME_RESERVE <= budget);
+    }
+}
+
 int main(void) {
     size_t generic = nondet_size_t(), owned = nondet_size_t(), static_text = nondet_size_t();
     size_t limit = MAX_STACK / SLOT_SIZE;
@@ -76,6 +120,8 @@ int main(void) {
             assert(whole_slot_offset(generic, i) + WHOLE_SLOT_SIZE <= whole_slot_offset(generic, j));
         if (!generic) assert(first_owner == 0);
     }
+    scalar_argument_layout();
+    compact_call_bound();
     packed_bound();
     text_bound();
     affix_bound();

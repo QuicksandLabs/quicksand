@@ -215,6 +215,16 @@ scan() heap(0, static) {{
 }}
 scan()
 """, f"{collection} -1\n".encode()),
+        "mixed-scalar-calls": Case(f"""
+noinline combine(wrap int a, wrap int b) {{ return a * 31 + b }}
+consume() {{
+    marker = read_line(stdin)
+    wrap int total = 0
+    for i in 1..{size} {{ total += combine((wrap int)i, (wrap int)i) }}
+    print(total & 2147483647, marker)
+}}
+consume()
+""", f"{(16 * size * (size + 1)) & 0x7fffffff} ok\n".encode(), b"ok\n"),
         "callback-defaults": Case(f"""
 run(int offset) {{
     call = (int v, fn(int) -> int panic f = (x) {{ return x + offset }}) {{ return f(v) }}

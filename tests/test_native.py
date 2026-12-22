@@ -190,6 +190,175 @@ f(wrap int seed, int count) {
 print(f(12345, 60000))
 """, self.lcg(12345, 60000))
 
+    def test_register_scalar_calls_in_mixed_native_image(self):
+        self.source("""
+quotient(int a, int b) { return a / b }
+blend(float a, double b) { return (double)a + b }
+checksum(wrap int a, wrap int b, wrap int c, wrap int d, wrap int e, wrap int f) {
+    return a+b+c+d+e+f
+}
+show() {
+    n = int.parse(read_line(stdin))
+    ebx int keep = 23
+    print(checksum(1,2,3,4,5,6), blend(1.25, 2.5), keep)
+    match quotient(42, n) { ok(v) => print(v) panic(p) => print(p) }
+}
+show()
+""")
+        for level in (1, 2, 3, 4):
+            with self.subTest(level=level):
+                target = f"--target=v{level}"
+                lowering = self.command("lower", target).stdout
+                self.assertIn(b"call checksum, scalar register ABI", lowering)
+                self.assertIn(b"call blend, scalar register ABI", lowering)
+                self.assertIn(b"call quotient, scalar register ABI", lowering)
+                listing = self.command("build", "--asm", "--no-cache", target).stdout
+                self.assertRegex(listing, rb"call [^\n]+ <checksum>\n(?:[^\n]*\n){0,4}[^\n]*test edx, edx")
+                first = (self.work / "main").read_bytes()
+                self.command("build", target, "-j4")
+                self.assertEqual((self.work / "main").read_bytes(), first)
+                if level < 4:
+                    self.assertEqual(self.command("run", target, stdin=b"2\n").stdout, b"21 3.75 23\n21.0\n")
+                    self.assertEqual(self.command("run", target, stdin=b"0\n").stdout, b"21 3.75 23\nDivisionByZero\n")
+
+    def test_register_scalar_call_mixed_integer_and_real_registers(self):
+        self.source("""
+mix(wrap int a, wrap int b, wrap int c, wrap int d, wrap int e, wrap int f,
+    float g, double h, float i, double j, float k, double l, float m, double n) {
+    return (double)(a+b+c+d+e+f) + g+h+i+j+k+l+m+n
+}
+show(tainted str ignored) { print(ignored, mix(1,2,3,4,5,6,0.5,1.5,2.5,3.5,4.5,5.5,6.5,7.5)) }
+show(read_line(stdin))
+""")
+        self.assertIn(b"call mix, scalar register ABI", self.command("lower").stdout)
+        self.assertEqual(self.command("run", stdin=b"label\n").stdout, b"label 53.0\n")
+
+    def test_register_scalar_call_spills_with_pinned_frame_base(self):
+        self.source("""
+mix(wrap int a, wrap int b, wrap int c, wrap int d, wrap int e, wrap int f, wrap int g, wrap int h,
+    float i, float j, float k, float l, float m, float n, float o, float p, float q, float r) {
+    return (double)(a+b+c+d+e+f+g+h) + i+j+k+l+m+n+o+p+q+r
+}
+show() {
+    value = int.parse(read_line(stdin))
+    wrap int x = (wrap int)value
+    float y = (float)value
+    ebx int keep = 23
+    print(mix(x,x+1,x+2,x+3,x+4,x+5,x+6,x+7,y+0.5,y+1.5,y+2.5,y+3.5,
+              y+4.5,y+5.5,y+6.5,y+7.5,y+8.5,y+9.5), keep)
+}
+show()
+""")
+        self.assertIn(b"call mix, scalar register ABI", self.command("lower").stdout)
+        self.assertEqual(self.command("run", stdin=b"1\n").stdout, b"96.0 23\n")
+
+    def test_nested_register_scalar_calls_propagate_failure(self):
+        self.source("""
+add1(int n) { return n+1 }
+twice(int n) { return add1(add1(n)) }
+outer(int n) { return twice(n)+1 }
+show() {
+    n = int.parse(read_line(stdin))
+    match outer(n) { ok(v) => print(v) panic(p) => print(p) }
+}
+show()
+""")
+        report = self.command("lower").stdout
+        for name in (b"add1", b"twice", b"outer"):
+            self.assertIn(b"call " + name + b", scalar register ABI", report)
+        self.assertEqual(self.command("run", stdin=b"39\n").stdout, b"42\n")
+        self.assertEqual(self.command("run", stdin=b"2147483647\n").stdout, b"IntegerOverflow\n")
+
+    def test_register_scalar_calls_max_argument_count_and_result_preservation(self):
+        names = [f"a{i}" for i in range(64)]
+        parameters = ", ".join(f"wrap int {name}" for name in names)
+        arguments = ", ".join(str(i + 1) for i in range(64))
+        self.source(f"""
+many({parameters}) {{ return {"+".join(names)} }}
+maybe(int n) {{ if n == 0 {{ return none }}; return n*3 }}
+show() {{
+    target = 41
+    n = int.parse(read_line(stdin))
+    match target = maybe(n) {{ ok(_) => print(target) none => print(target) }}
+    print(many({arguments}))
+}}
+show()
+""")
+        report = self.command("lower").stdout
+        self.assertIn(b"call many, scalar register ABI", report)
+        self.assertIn(b"call maybe, scalar register ABI", report)
+        self.assertEqual(self.command("run", stdin=b"0\n").stdout, b"41\n2080\n")
+        self.assertEqual(self.command("run", stdin=b"2\n").stdout, b"6\n2080\n")
+
+    def test_register_scalar_call_respects_stack_budget(self):
+        for budget, expected in ((407, b"StackOverflow\n"), (408, b"42\n")):
+            with self.subTest(budget=budget):
+                self.source(f"""
+leaf(wrap int x) {{ return x + 1 }}
+tight(wrap int x) stack({budget}) {{ return leaf(x) }}
+match tight(41) {{ ok(v) => print(v) panic(p) => print(p) }}
+""")
+                self.assertIn(b"call leaf, scalar register ABI", self.command("lower").stdout)
+                self.assertEqual(self.command("run").stdout, expected)
+
+    def test_nested_scalar_frame_stack_accounting(self):
+        for budget, expected in ((575, b"StackOverflow\n"), (576, b"42\n")):
+            with self.subTest(budget=budget):
+                self.source(f"""
+leaf(wrap int x) {{ return x + 1 }}
+mid(wrap int x) {{ return leaf(x) }}
+tight(wrap int x) stack({budget}) {{ return mid(x) }}
+match tight(41) {{ ok(v) => print(v) panic(p) => print(p) }}
+""")
+                report = self.command("lower").stdout
+                self.assertIn(b"call leaf, scalar register ABI", report)
+                self.assertIn(b"call mid, scalar register ABI", report)
+                self.assertEqual(self.command("run").stdout, expected)
+
+    def test_register_scalar_call_fallback_and_incremental_abi_change(self):
+        source = """
+sum7(wrap int a, wrap int b, wrap int c, wrap int d, wrap int e, wrap int f, wrap int g) {
+    return a+b+c+d+e+f+g
+}
+leaf(wrap int v) { return v+1 }
+tail(wrap int v) { become leaf(v) }
+show(list(int) items) { print(items, sum7(1,2,3,4,5,6,7), leaf(41)) }
+show([1,2])
+"""
+        self.source(source)
+        self.assertEqual(self.command("run").stdout, b"[1, 2] 28 42\n")
+        report = self.command("lower").stdout
+        self.assertIn(b"call sum7, scalar register ABI", report)
+        self.assertNotIn(b"call leaf, scalar register ABI", report)
+        self.source(source.replace("tail(wrap int v) { become leaf(v) }\n", ""))
+        self.assertIn(b"call leaf, scalar register ABI", self.command("lower").stdout)
+        self.command("build")
+        warm = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache", "-j1")
+        self.assertEqual((self.work / "main").read_bytes(), warm)
+        self.assertEqual(self.command("run").stdout, b"[1, 2] 28 42\n")
+
+    def test_register_scalar_abi_cache_pre_flow_eligibility(self):
+        declarations = """
+dataclass Pair { int a; int b }
+with_pair(int n) {
+    p = Pair(n, 2)
+    return p.a+p.b
+}
+leaf(wrap int n) { return n+1 }
+"""
+        self.source(declarations + "print([1,2])\n")
+        self.command("build", "-j4")
+        self.source(declarations + "print([1,2], with_pair(4), leaf(41))\n")
+        self.command("build", "-j4")
+        warm = (self.work / "main").read_bytes()
+        report = self.command("lower").stdout
+        self.assertIn(b"call leaf, scalar register ABI", report)
+        self.assertNotIn(b"call with_pair, scalar register ABI", report)
+        self.command("build", "--no-cache", "-j1")
+        self.assertEqual((self.work / "main").read_bytes(), warm)
+        self.assertEqual(self.command("run").stdout, b"[1, 2] 6 42\n")
+
     def test_owned_scalar_list_layout_and_copy_on_write(self):
         self.source("""
 scan(int n) {

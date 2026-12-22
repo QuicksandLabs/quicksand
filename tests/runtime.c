@@ -161,6 +161,19 @@ static void tail_limits(void) {
     shutdown_heap(&s);
 }
 
+static void scalar_call_status(void) {
+    State s = {.limit = MAX_HEAP, .stack_limit = 128};
+    ScalarCallResult result = rt_stack_probe_scalar(&s, 128);
+    assert(!result.bits && result.status == OK && !s.tag && !s.stack);
+    result = rt_stack_probe_scalar(&s, 129);
+    assert(!result.bits && result.status == PANIC && s.problem == P_STACK);
+    rt_catch(&s, NULL);
+    result = rt_fail_code_scalar(&s, P_OVERFLOW);
+    assert(!result.bits && result.status == PANIC && s.problem == P_OVERFLOW);
+    rt_catch(&s, NULL);
+    assert(!s.tag && !s.heap);
+}
+
 static void frame_limits(void) {
     for (unsigned regional = 0; regional < 2; ++regional) {
         Region region = {.used = 30, .limit = 500};
@@ -2119,6 +2132,7 @@ int main(void) {
     scalar_output();
     foreign_tests();
     frame_limits();
+    scalar_call_status();
     receiver_arguments();
     tail_limits();
     State s = {.limit = MAX_HEAP};

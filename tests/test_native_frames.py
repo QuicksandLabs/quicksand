@@ -13,7 +13,7 @@ class LeafFrames(CompilerCase):
 
     def leaf(self, name):
         text = self.code(name)
-        self.assertIn("<rt_stack_probe>", text)
+        self.assertRegex(text, r"<rt_stack_probe(?:_scalar)?>")
         self.assertNotRegex(text, r"\bcall\b")
         self.assertNotRegex(text, r"<rt_(?:enter|leave|reserve|drop|copy)")
         return text
@@ -205,7 +205,8 @@ x = [1]
 print(work({args}), work({args}), x)
 """
         self.output(source, "240 240 [1]\n")
-        self.assertIn("rep movsq", self.leaf("work"))
+        self.assertNotIn("rep movsq", self.leaf("work"))
+        self.assertIn(b"call work, scalar register ABI", self.command("lower").stdout)
 
     def test_custom_limits_allocating_and_modifying_bodies_keep_frames(self):
         self.output("""bounded(list(int) xs) heap(0) { return xs[0] }

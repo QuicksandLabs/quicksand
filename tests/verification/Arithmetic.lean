@@ -103,6 +103,31 @@ theorem wholeFrameNoLarger (generic count : Nat) :
   unfold wholeSlotOffset
   omega
 
+def alignedScalarFrame (used alignment : Nat) : Nat :=
+  ((used + alignment + 15) / 16) * 16 - alignment
+
+theorem scalarAbiClassesDisjoint (gp fp stack : Nat) (gpBound : gp < 16) (fpBound : fp < 8) :
+    gp < 16 + fp ∧ 16 + fp < 24 + stack := by
+  omega
+
+theorem scalarStackArgumentsDisjoint (i j : Nat) (order : i < j) :
+    i * 8 + 8 ≤ j * 8 := by
+  omega
+
+theorem scalarOutgoingBounds (words index : Nat) (bound : index < words) :
+    index * 8 + 8 ≤ ((words * 8 + 15) / 16) * 16 := by
+  omega
+
+def compactCallFrame (spills saved : Nat) : Nat :=
+  ((spills * 8 + 23) / 16) * 16 + 8 * (3 + saved) + 128
+
+theorem compactCallBounds (actual spills saved alignment pushes : Nat)
+    (spillBound : actual ≤ spills) (alignmentBound : alignment ≤ 8)
+    (pushBound : pushes ≤ 3 + saved) :
+    alignedScalarFrame (actual * 8) alignment + 8 * pushes + 128 ≤ compactCallFrame spills saved := by
+  unfold alignedScalarFrame compactCallFrame
+  omega
+
 def packedSlotOffset (generic whole packed : Nat) : Nat :=
   wholeSlotOffset generic (whole + 2 * packed)
 

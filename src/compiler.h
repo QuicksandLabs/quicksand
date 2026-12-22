@@ -573,14 +573,14 @@ struct Instance {
     int slots, arguments, results;
     bool active, recursive, reachable, retained, used, exported, external_variant;
     bool needs_cleanup, preserve_ymm, has_cold, has_handlers, has_precheck, packed_result;
-    bool directives, thread_entry, tail_loop;
+    bool directives, thread_entry, tail_loop, compact_call, compact_raw_known, compact_raw_safe;
     uint16_t tail_slots;
-    uint8_t reads_cpu, profile, suspension;
+    uint8_t reads_cpu, profile, suspension, compact_visit;
     Dispatch *entry_dispatch;
     Resource *resources;
     Storage *storage;
     uint16_t *pin_slots;
-    unsigned full_slots, whole_slots, static_text_slots, packed_slots, frame_bytes, saved;
+    unsigned full_slots, whole_slots, static_text_slots, packed_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
     Graph *graph;
     ResultUse *result_uses;
     struct StackUse *stack_args;
@@ -618,7 +618,9 @@ static inline bool inline_call(Instruction *op) {
 }
 
 static inline unsigned frame_size(Instance *i) {
-    return native_body(i)->frame_bytes + FRAME_HEADER + FRAME_RESERVE + (i->tail_slots ? 16 : 0);
+    Instance *body = native_body(i);
+    if (body->compact_frame) return body->compact_frame;
+    return body->frame_bytes + body->call_stack_bytes + FRAME_HEADER + FRAME_RESERVE + (i->tail_slots ? 16 : 0);
 }
 
 typedef struct {
@@ -842,6 +844,11 @@ bool has_pending_tasks(Instance *i);
 void index_callers(Program *program);
 void solve_graph(Program *program);
 void assign_storage(Instance *instance, Program *program);
+bool compact_calls_allowed(Program *program);
+void select_compact_calls(Program *program);
+void verify_compact_call(Instance *instance);
+void prepare_compact_body(Instance *instance);
+void bound_compact_calls(Program *program);
 void argument_storage(Instance *instance);
 void resolve_stack_arguments(Program *program);
 void refresh_cpu_reads(Instance *instance);

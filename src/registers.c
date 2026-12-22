@@ -67,6 +67,132 @@ static bool direct(Instruction *i) {
     }
 }
 
+static bool abi_scalar(Type type) {
+    return integer(type) || floating(type) || unqualified(type) == BOOL;
+}
+
+static bool compact_signature(Instance *i) {
+    Function *f = i->function;
+    if (i->exported || i->external_variant || i->entry_dispatch || i->thread_entry || i->profile ||
+        i->resources || i->pointers || i->recursive || i->tail_loop || i->tail_slots ||
+        i->needs_cleanup || i->arrays || i->receiver_result || f->receiver || f->stack || f->heap || f->recursion ||
+        f->inlining == INLINE_CALL || f->test || i->arguments != f->count || i->results != 1)
+        return false;
+    if (i->result != VOID && i->result != NEVER && !abi_scalar(i->result)) return false;
+    for (int j = 0; j < i->arguments; ++j)
+        if (!abi_scalar(i->args[j])) return false;
+    return true;
+}
+
+static bool compact_body(Instance *i, bool before_flow) {
+    if (i->scalar_locals) return false;
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (before_flow && op->op >= KEEP_ALIVE) continue;
+        if (op->handled || (op->reasons && op->target) || op->resource || op->dispatch || op->profile ||
+            op->pins || op->split_result || vector_op(op) || tag_arm(op)) return false;
+        switch (op->op) {
+        case LABEL: case JUMP: case IF_COMPARE: case IF_TRUE: case IF_FALSE: case CHECK_SCOPE:
+            break;
+        case INVOKE:
+            if (op->tail || op->receiver || op->target || !op->callee) return false;
+            break;
+        case FAIL:
+            if (op->a || !op->imm || op->imm >= R_COUNT || op->imm == P_CUSTOM || op->imm == E_CUSTOM)
+                return false;
+            break;
+        case FINISH:
+            if (op->a && (!direct(op) || !abi_scalar(op->imm))) return false;
+            break;
+        case CONSTANT: case COPY: case MATH: case COMPARE: case CONVERT: case INTRINSIC:
+            if (!direct(op)) return false;
+            break;
+        default: return false;
+        }
+    }
+    return true;
+}
+
+void prepare_compact_body(Instance *i) {
+    if (i->compact_raw_known) return;
+    i->compact_raw_known = true;
+    if (i->arguments != i->function->count || i->results != 1 ||
+        (i->result != VOID && i->result != NEVER && !abi_scalar(i->result))) return;
+    for (int j = 0; j < i->arguments; ++j) if (!abi_scalar(i->args[j])) return;
+    i->compact_raw_safe = compact_body(i, true);
+}
+
+static bool close_compact_calls(Instance *i, unsigned depth) {
+    if (!i->compact_call || i->compact_visit == 1 || depth > MAX_DEPTH) return false;
+    if (i->compact_visit == 2) return true;
+    i->compact_visit = 1;
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (op->op == INVOKE && !close_compact_calls(op->callee, depth + 1)) {
+            i->compact_call = false;
+            return false;
+        }
+    }
+    i->compact_visit = 2;
+    return true;
+}
+
+bool compact_calls_allowed(Program *p) {
+    if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library || p->has_tasks ||
+        p->contexts || p->cpu_regions) return false;
+    for (Instance *i = p->instances; i; i = i->next)
+        for (Instruction *op = i->first; op; op = op->next)
+            if (op->op == INVOKE && !op->dispatch && !op->tail && !op->receiver &&
+                (abi_scalar(op->callee->result) || op->callee->result == VOID || op->callee->result == NEVER))
+                return true;
+    return false;
+}
+
+void select_compact_calls(Program *p) {
+    for (Instance *i = p->instances; i; i = i->next) {
+        i->compact_visit = 0;
+        prepare_compact_body(i);
+        i->compact_call = i != p->main && compact_signature(i) && i->compact_raw_safe &&
+                          (!i->restored || compact_body(i, false));
+    }
+    for (Instance *i = p->instances; i; i = i->next) {
+        for (Resource *r = i->resources; r; r = r->next)
+            if (r->cleanup) r->cleanup->compact_call = false;
+        for (Instruction *op = i->first; op; op = op->next) {
+            if (op->op == INVOKE && !op->dispatch && !op->tail && !op->receiver) {
+                op->callee->compact_visit = 3;
+                continue;
+            }
+            for (size_t j = 0; j < target_count(op); ++j) target_at(op, j)->compact_call = false;
+        }
+    }
+    for (Instance *i = p->instances; i; i = i->next) {
+        i->compact_call &= i->compact_visit == 3;
+        i->compact_visit = 0;
+    }
+    for (Instance *i = p->instances; i; i = i->next)
+        if (i->compact_call) i->compact_call = close_compact_calls(i, 0);
+}
+
+void verify_compact_call(Instance *i) {
+    if (i->compact_call && (!compact_signature(i) || !compact_body(i, false)))
+        fatal("scalar register ABI changed during flow checking");
+}
+
+void bound_compact_calls(Program *p) {
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (!i->compact_call) continue;
+        Instance *body = native_body(i);
+        unsigned spill = 0;
+        for (int j = 1; j < body->slots; ++j) {
+            Storage slot = body->storage[j];
+            if (!slot.reg && (slot.offset || slot.zero_offset)) ++spill;
+        }
+        size_t frame = compact_call_frame(spill + body->call_stack_bytes / 8, body->saved);
+        if (frame > MAX_STACK) error(i->function->name, "frame exceeds native stack budget");
+        body->compact_frame = (unsigned)frame;
+        i->compact_frame = body->compact_frame;
+    }
+}
+
 static bool frame_independent(Instruction *op) {
     if (op->op == JUMP || op->op == LABEL || op->op == CHECK_SCOPE || op->op == IF_CPU) return true;
     if (op->op == FAIL && !op->a && !op->target && op->imm && op->imm < R_COUNT &&
@@ -464,7 +590,13 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         if (!op->native) {
             if (op->op == LABEL && !branch_label(op->target)) continue;
             if (typed_scalar_print(op)) touch(&ranges[op->a], pc, block, weight, false);
-            else if (whole_text && op->op == VIEW) {
+            else if (op->op == INVOKE && op->callee->compact_call) {
+                unsigned outgoing = scalar_call_stack(op->callee);
+                if (fn->call_stack_bytes < outgoing) fn->call_stack_bytes = outgoing;
+                for (int j = 0; j < op->callee->arguments; ++j)
+                    touch(&ranges[op->a + j], pc, block, weight, false);
+                if (op->dst && abi_scalar(op->callee->result)) touch(&ranges[op->dst], pc, block + 1, weight, true);
+            } else if (whole_text && op->op == VIEW) {
                 ranges[op->dst].pinned = true;
                 ranges[op->a].pinned = true;
                 for (int j = 0; j < 3; ++j) {
@@ -1087,9 +1219,12 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
     for (int j = 1; j < fn->slots; ++j)
         if (ranges[j].pinned && !fn->storage[j].list_home) return false;
     for (Instruction *op = fn->first; op; op = op->next) {
-        if (op->pins || op->resource || op->callee || op->dispatch || op->tail || path_indices(op)) return false;
+        if (op->pins || op->resource || (op->callee && !op->callee->compact_call) || op->dispatch || op->tail || path_indices(op)) return false;
         switch (op->op) {
         case LABEL: case JUMP: case PROPAGATE: case CHECK_SCOPE: case IF_CPU: case IF_TAG: case IF_REASON:
+            break;
+        case INVOKE:
+            if (!op->callee->compact_call) return false;
             break;
         case FAIL:
             if (op->a || !op->imm || op->imm >= R_COUNT || op->imm == P_CUSTOM || op->imm == E_CUSTOM) return false;
