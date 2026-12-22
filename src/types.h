@@ -18,10 +18,22 @@ enum {
     TASK_RESERVE = 2048, TASK_STATE = 1 << 30
 };
 
+/*@ requires slots <= MAX_STACK / SLOT_SIZE;
+    requires whole <= MAX_STACK / SLOT_SIZE - slots;
+    assigns \nothing;
+    ensures \result == slots * SLOT_SIZE + whole * WHOLE_SLOT_SIZE;
+    ensures \result <= MAX_STACK;
+*/
 static inline size_t whole_slot_offset(size_t slots, size_t whole) {
     return slots * SLOT_SIZE + whole * WHOLE_SLOT_SIZE;
 }
 
+/*@ requires slots <= MAX_STACK / SLOT_SIZE;
+    requires whole <= MAX_STACK / SLOT_SIZE - slots;
+    assigns \nothing;
+    ensures \result * 8 == slots * SLOT_SIZE + whole * WHOLE_SLOT_SIZE;
+    ensures \result * 8 <= MAX_STACK;
+*/
 static inline size_t frame_zero_words(size_t slots, size_t whole) {
     return whole_slot_offset(slots, whole) / sizeof(uint64_t);
 }

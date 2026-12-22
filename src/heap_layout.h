@@ -1,6 +1,7 @@
 #ifndef QS_HEAP_LAYOUT_H
 #define QS_HEAP_LAYOUT_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -19,6 +20,24 @@ enum {
 #endif
     POOL_MIN_ORDER = 5, POOL_MAX_ORDER = 28, REGION_HEADER = 88, RADIX_LIMIT = 1024
 };
+
+/*@ requires \valid(length);
+    assigns *length;
+    behavior fits:
+      assumes first <= MAX_LENGTH && second <= MAX_LENGTH - first;
+      ensures \result;
+      ensures *length == first + second && *length <= MAX_LENGTH;
+    behavior exceeds:
+      assumes first > MAX_LENGTH || second > MAX_LENGTH - first;
+      ensures !\result && *length == \old(*length);
+    complete behaviors;
+    disjoint behaviors;
+*/
+static inline bool checked_text_length(size_t first, size_t second, size_t *length) {
+    if (first > MAX_LENGTH || second > MAX_LENGTH - first) return false;
+    *length = first + second;
+    return true;
+}
 
 static inline unsigned class_index(size_t bytes) {
     if (bytes <= 64) return (unsigned)((bytes - 1) >> 4);

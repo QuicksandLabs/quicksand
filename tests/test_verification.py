@@ -32,15 +32,16 @@ class Verification(unittest.TestCase):
 
     def test_esbmc_covers_the_whole_window(self):
         for large in (False, True):
-            relocation, risc, heap, rows, divide = commands("esbmc", large)
+            relocation, risc, heap, rows, frames, divide = commands("esbmc", large)
             size = int(relocation[relocation.index("-D") + 1].split("=")[1])
             self.assertEqual(size, 32 if large else 8)
             self.assertGreater(int(relocation[relocation.index("--unwind") + 1]), size)
             self.assertEqual(risc[-1], "tests/verification/risc.c")
             self.assertEqual(rows[-1], "tests/verification/rows.c")
-            for cmd in (relocation, risc, heap, rows):
+            self.assertEqual(frames[-1], "tests/verification/frames.c")
+            for cmd in (relocation, risc, heap, rows, frames):
                 self.assertIn("--unsigned-overflow-check", cmd)
-            for cmd in (relocation, risc, heap, rows, divide):
+            for cmd in (relocation, risc, heap, rows, frames, divide):
                 self.assertIn("--overflow-check", cmd)
                 self.assertNotIn("--no-unwinding-assertions", cmd)
 

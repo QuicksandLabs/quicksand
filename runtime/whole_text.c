@@ -2,8 +2,8 @@
 
 int rt_concat_whole(State *s, unsigned char **dst, unsigned char *a, unsigned char *b) {
     size_t first = whole_text_length(a), second = whole_text_length(b);
-    if (first > MAX_LENGTH || second > MAX_LENGTH - first) return failure(s, E_MEMORY);
-    size_t length = first + second;
+    size_t length;
+    if (!checked_text_length(first, second, &length)) return failure(s, E_MEMORY);
     Allocation *fresh = acquire(s, TEXT_PREFIX + length + 1);
     if (!fresh) return failure(s, E_MEMORY);
     unsigned char *header = fresh->data;
@@ -19,8 +19,8 @@ int rt_concat_whole(State *s, unsigned char **dst, unsigned char *a, unsigned ch
 int rt_extend_whole(State *s, unsigned char **dst, unsigned char *suffix) {
     size_t added = whole_text_length(suffix), previous = whole_text_length(*dst);
     if (!added) return OK;
-    if (previous > MAX_LENGTH || added > MAX_LENGTH - previous) return failure(s, E_MEMORY);
-    size_t length = previous + added;
+    size_t length;
+    if (!checked_text_length(previous, added, &length)) return failure(s, E_MEMORY);
     bool alias = suffix == *dst;
     if (!reserve_whole_text(s, dst, length, MAX_LENGTH)) return failure(s, E_MEMORY);
     if (alias) suffix = *dst;
