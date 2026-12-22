@@ -35,6 +35,27 @@ doubled(int x) { return (Even) (x * 2) }
 print(half * 3.0, e + 1, b, doubled(21))
 """, "1.5 11 199 42\n")
 
+    def test_string_bases(self):
+        name = "type Name = str where self.len() > 0 && self.len() <= 8\n"
+        self.output(name + """
+greet(Name n) { return f"<{n.upper()}> {n.len()} " + n + "!" }
+read(str s) { return (Name) s }
+let raw = "benjamin"
+let list(Name) names = ["dee", (Name) raw, read("cy")]
+print(greet("ana"), names, names[0] == "dee")
+match read("") {
+    ok(n) => print(n)
+    panic(InvariantFailed _) => print("empty refused")
+}
+""", "<ANA> 3 ana! [dee, benjamin, cy] true\nempty refused\n")
+        for source, message in [
+            (name + 'let Name n = "toolongname"', '"toolongname" does not meet the condition of Name'),
+            (name + "f(str s) {\n    let Name n = s\n    return n\n}\nprint(f(\"x\"))",
+             "converting str to Name requires a checked cast, such as (Name) value"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
+
     def test_failed_cast_panics_at_the_cast(self):
         self.fails(PORT + "to_port(int n) {\n    return (Port) n\n}\nprint(to_port(70000))", "InvariantFailed")
 
@@ -46,7 +67,7 @@ print(half * 3.0, e + 1, b, doubled(21))
              "converting int to Port requires a checked cast, such as (Port) value"),
             (PORT + "mut Port p = 80\np += 1", "converting int to Port requires a checked cast"),
             ("type X = int where self + 1\nlet X v = 3", "condition requires bool"),
-            ("type X = str where self.len() > 0\n", "refinement types over str"),
+            ("type X = bool where self\n", "refinement types over bool"),
             ("type X = int | double where self > 0\n", "a refinement type needs a single base type"),
         ]:
             with self.subTest(source=source):
@@ -81,7 +102,7 @@ print(refund(orders[0]), refund(orders[1]), twice(user), user == 7, m * 2.0, ord
             (IDS + refund + "refund(5)", "int becomes OrderId only by a cast"),
             (IDS + "let list(OrderId) orders = [1]", "int becomes OrderId only by a cast"),
             (IDS + "let o = (OrderId) 0", "0 does not meet the condition of OrderId"),
-            ("distinct type Name = str\n", "refinement types over str"),
+            ("distinct type Flags = list(int)\n", "refinement types over list(int)"),
         ]:
             with self.subTest(source=source):
                 self.reject(source, message)

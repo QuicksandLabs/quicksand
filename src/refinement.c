@@ -9,8 +9,14 @@ Ref refined_value(Ref v) {
 }
 
 static const char *violation(Ref value, Record *r) {
-    char *data = allocate(48);
     Type type = unqualified(value.type);
+    if (string(type)) {
+        Instruction *text = value.text;
+        if (!text || text->op != TEXT || !text->text || text->imm > 80)
+            return format("this text does not meet the condition of %s", r->name->text);
+        return format("\"%.*s\" does not meet the condition of %s", (int)text->imm, text->text, r->name->text);
+    }
+    char *data = allocate(48);
     size_t n;
     if (floating(type)) n = real_text(data, real_bits(value.bits), type == F32);
     else {
