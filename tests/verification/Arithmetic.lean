@@ -6,6 +6,15 @@ theorem writeWindow (offset size : Nat) :
     4 ≤ size ∧ offset ≤ size - 4 ↔ offset + 4 ≤ size := by
   omega
 
+theorem bufferedOutput (capacity used incoming : Nat) :
+    used ≤ capacity ∧ incoming ≤ capacity - used ↔ used + incoming ≤ capacity := by
+  omega
+
+theorem bufferedOutputByte (capacity used incoming byte : Nat)
+    (fits : used + incoming ≤ capacity) (index : byte < incoming) :
+    used + byte < capacity := by
+  omega
+
 theorem displacementRange (origin target : Nat) :
     (if target ≥ origin then target - origin ≤ 2147483647 else origin - target ≤ 2147483648) ↔
       -2147483648 ≤ (target : Int) - origin ∧ (target : Int) - origin ≤ 2147483647 := by

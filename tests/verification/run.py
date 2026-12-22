@@ -23,7 +23,7 @@ INVENTORY = (
      "Sound invalidation and validated reuse relative to clean compilation"),
     ("Allocator and row representation", "Lean layout models, bounded ESBMC C layout harnesses and direct C tests",
      "Relate full allocator, ownership, lifetimes and row operations to the models"),
-    ("Runtime text, collections and I/O", "C and executable conformance tests",
+    ("Runtime text, collections and I/O", "C and executable conformance tests; Lean output-buffer arithmetic and bounded C span-fit and scalar cell decoding checks",
      "Specify and verify runtime state, bounds, failure paths and host contracts"),
     ("Concurrency and task runtime", "Deterministic, sanitizer and race regression tests",
      "Memory model, scheduler assumptions and concurrent ownership"),
@@ -55,6 +55,7 @@ def commands(tool, large):
         yield [*checked, "tests/verification/heap.c"]
         yield [*checked, "tests/verification/rows.c"]
         yield [*checked, "tests/verification/frames.c"]
+        yield [*checked, "tests/verification/scalar_cells.c"]
         yield [*common, "tests/verification/floordiv.c"]
     elif tool == "eva":
         yield [*FRAMAC, "-eva", "-eva-precision", "4", "-eva-slevel", "65536", RELOCATION]
@@ -84,22 +85,21 @@ def verified(tool, output):
     return False
 
 
-def run_tool(tool, large):
-    log = []
-    for command in commands(tool, large):
-        log.append(" ".join(command))
-        try:
-            result = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    timeout=1800 if large else 600, text=True)
-        except (OSError, subprocess.TimeoutExpired) as error:
-            log.append(str(error))
-            return False, log
-        if result.returncode or not verified(tool, result.stdout):
-            log.extend([result.stdout, f"Verification incomplete for {tool}"])
-            return False, log
-        for line in result.stdout.splitlines():
-            if "properties failed" in line or "Proved goals:" in line or "alarms generated" in line:
-                log.append(line.strip())
+def run_command(work):
+    tool, command, large = work
+    log = [" ".join(command)]
+    try:
+        result = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                timeout=1800 if large else 600, text=True)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        log.append(str(error))
+        return False, log
+    if result.returncode or not verified(tool, result.stdout):
+        log.extend([result.stdout, f"Verification incomplete for {tool}"])
+        return False, log
+    for line in result.stdout.splitlines():
+        if "properties failed" in line or "Proved goals:" in line or "alarms generated" in line:
+            log.append(line.strip())
     return True, log
 
 
@@ -118,8 +118,9 @@ def main():
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     selected = tuple(dict.fromkeys(args.tool or TOOLS))
-    with ThreadPoolExecutor(max_workers=min(args.jobs, len(selected))) as pool:
-        results = list(pool.map(lambda tool: run_tool(tool, args.large), selected))
+    work = [(tool, command, args.large) for tool in selected for command in commands(tool, args.large)]
+    with ThreadPoolExecutor(max_workers=min(args.jobs, len(work))) as pool:
+        results = list(pool.map(run_command, work))
     for ok, log in results:
         print("\n".join(log), file=sys.stdout if ok else sys.stderr, flush=True)
     return int(not all(ok for ok, _ in results))

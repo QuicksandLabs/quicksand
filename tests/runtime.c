@@ -1097,6 +1097,8 @@ static void packed_list_layout(State *s) {
             assert(xs.length == (size_t)generic.length && s->heap == reference.heap);
         }
         assert(!memcmp(packed_data(&xs), data(generic), xs.length * width));
+        for (size_t j = 0; j < xs.length; ++j)
+            assert(scalar_cell_bits(packed_data(&xs) + j * width, t) == list_value(generic, j, t).bits);
         if (t != BOOL) {
             static PackedSum *const packed_sums[] = {rt_sum_packed_i8, rt_sum_packed_u8, rt_sum_packed_i16,
                 rt_sum_packed_u16, rt_sum_packed_i32, rt_sum_packed_u32, rt_sum_packed_i64, rt_sum_packed_u64,
@@ -2091,7 +2093,7 @@ static void scalar_output(void) {
     assert(saved >= 0 && !pipe(ends));
     fflush(stdout);
     assert(dup2(ends[1], STDOUT_FILENO) == STDOUT_FILENO && !close(ends[1]));
-    State s = {0};
+    State s = {.limit = MAX_HEAP};
     assert(rt_print_word(&s, (uint64_t)INT64_MIN, 1) == OK);
     assert(rt_print_word(&s, UINT64_MAX, 0) == OK);
     assert(rt_print_flag(&s, 1) == OK);
@@ -2101,6 +2103,17 @@ static void scalar_output(void) {
     struct { size_t length; unsigned char data[4]; } whole = {3, {'a', 0, 'b', 0}}, empty = {0};
     assert(rt_print_whole(&s, (const unsigned char *)&whole) == OK);
     assert(rt_print_whole(&s, (const unsigned char *)&empty) == OK);
+    PackedList xs = {0}, ys = {0}, flags = {0};
+    assert(!rt_push_packed(&s, &xs, (uint64_t)-128, LIST | I8));
+    assert(!rt_push_packed(&s, &xs, 127, LIST | I8));
+    assert(!rt_push_packed(&s, &ys, bits_real(-3.5), LIST | F32));
+    assert(!rt_push_packed(&s, &ys, bits_real(1.25), LIST | F32));
+    assert(!rt_push_packed(&s, &flags, 0, LIST | BOOL));
+    assert(!rt_push_packed(&s, &flags, 1, LIST | BOOL));
+    assert(!rt_print_packed_i8(&s, &xs));
+    assert(!rt_print_packed_f32(&s, &ys));
+    assert(!rt_print_packed_bool(&s, &flags));
+    assert(!rt_print_packed_i16(&s, &(PackedList){0}));
 #ifdef QS_THREADS
     assert(rt_thread_print_whole_end(&s, (const unsigned char *)&empty) == OK && !s.writing && !s.output_lock);
 #endif
@@ -2112,12 +2125,17 @@ static void scalar_output(void) {
     assert(rt_print_flag(&s, 0) == ERROR && s.problem == E_WRITE);
     assert(rt_print_float(&s, bits_real(2.5), 0) == ERROR && s.problem == E_WRITE);
     assert(rt_print_whole(&s, (const unsigned char *)&whole) == ERROR && s.problem == E_WRITE);
+    assert(rt_print_packed_i8(&s, &xs) == ERROR && s.problem == E_WRITE);
+    assert(rt_print_packed_f32(&s, &ys) == ERROR && s.problem == E_WRITE);
+    rt_drop_packed(&xs);
+    rt_drop_packed(&ys);
+    rt_drop_packed(&flags);
 #ifdef QS_THREADS
     assert(!s.writing && !s.output_lock);
 #endif
     assert(dup2(saved, STDOUT_FILENO) == STDOUT_FILENO && !close(saved));
     char buffer[128];
-    const char expected[] = "-922337203685477580818446744073709551615truefalse-3.51.25a\0b";
+    const char expected[] = "-922337203685477580818446744073709551615truefalse-3.51.25a\0b[-128, 127][-3.5, 1.25][false, true][]";
     size_t length = 0;
     ssize_t count;
     while ((count = read(ends[0], buffer + length, sizeof(buffer) - length)) > 0)
@@ -2125,6 +2143,7 @@ static void scalar_output(void) {
     assert(!count && !close(ends[0]));
     assert(length == sizeof(expected) - 1 && !memcmp(buffer, expected, length));
     assert(!s.heap);
+    shutdown_heap(&s);
 }
 
 int main(void) {

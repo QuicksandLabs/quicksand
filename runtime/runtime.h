@@ -7,6 +7,7 @@
 #include "search.h"
 #include "number_text.h"
 #include "scalar_input.h"
+#include "scalar_cell.h"
 
 typedef struct Allocation Allocation;
 typedef struct Segment Segment;
@@ -330,41 +331,10 @@ static inline void move_bytes(void *dest, const void *src, size_t n) {
 }
 
 static inline Value load_cell(const unsigned char *p, Type type) {
-    switch (unqualified(type) & ~WRAP) {
-    case BOOL: case U8: return number(*p);
-    case I8: return number((uint64_t)(int8_t)*p);
-    case I16: {
-        int16_t n;
-        __builtin_memcpy(&n, p, sizeof(n));
-        return number((uint64_t)n);
-    }
-    case U16: {
-        uint16_t n;
-        __builtin_memcpy(&n, p, sizeof(n));
-        return number(n);
-    }
-    case I32: {
-        int32_t n;
-        __builtin_memcpy(&n, p, sizeof(n));
-        return number((uint64_t)n);
-    }
-    case U32: {
-        uint32_t n;
-        __builtin_memcpy(&n, p, sizeof(n));
-        return number(n);
-    }
-    case I64: case U64: case F64: {
-        uint64_t n;
-        __builtin_memcpy(&n, p, sizeof(n));
-        return number(n);
-    }
-    case F32: {
-        float n;
-        __builtin_memcpy(&n, p, sizeof(n));
-        return number(bits_real(n));
-    }
-    default: return *(const Value *)(const void *)p;
-    }
+    Type scalar_type = unqualified(type) & ~WRAP;
+    if (scalar_type >= BOOL && scalar_type <= F64)
+        return number(scalar_cell_bits(p, scalar_type));
+    return *(const Value *)(const void *)p;
 }
 
 static inline Value list_value(Value v, int64_t i, Type type) {
@@ -550,6 +520,10 @@ ScalarNumber rt_unit_parse(State *s, const Value *source, const Value *suffix, T
 int rt_print_flag(State *s, uint64_t bits);
 int rt_print_word(State *s, uint64_t bits, unsigned is_signed);
 int rt_print_float(State *s, uint64_t bits, unsigned single);
+typedef int PackedPrint(State *, const PackedList *);
+PackedPrint rt_print_packed_bool, rt_print_packed_i8, rt_print_packed_u8, rt_print_packed_i16,
+            rt_print_packed_u16, rt_print_packed_i32, rt_print_packed_u32, rt_print_packed_i64,
+            rt_print_packed_u64, rt_print_packed_f32, rt_print_packed_f64;
 int rt_append(State *s, Value *dst, Value *v, Value *unused, unsigned type);
 int rt_extend(State *s, Value *dst, Value *src, Value *unused, unsigned type);
 int rt_stack_args(State *s, Value *dst, Value *inputs, unsigned char *data, uint64_t info, uint64_t spreads);

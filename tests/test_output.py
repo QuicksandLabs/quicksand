@@ -8,7 +8,7 @@ from support import CompilerCase
 class Output(CompilerCase):
     def test_basic_print_does_not_link_unused_handlers(self):
         for source, expected, output in [
-            ('n = [1, 2]\nprint(n)', b"[1, 2]\n", b"rt_print_list"),
+            ('n = [1, 2]\nprint(n)', b"[1, 2]\n", b"rt_print_packed_i32"),
             ('n = [1, 2]\nprint(n.sum())', b"3\n", b"rt_print_word"),
             ('x = [true, false]\nprint(x[1])', b"false\n", b"rt_print_flag"),
             ('x = ["alpha", "beta"]\nprint(x[1])', b"beta\n", b"rt_print_text"),
@@ -21,6 +21,60 @@ class Output(CompilerCase):
                 self.assertIn(b"\n" + output + b":", assembly)
                 for helper in (b"real_text", b"format_real", b"print_wide", b"cleanup_entry", b"rt_leave"):
                     self.assertNotIn(b"\n" + helper + b":", assembly)
+
+    def test_scalar_lists_print_without_value_descriptors(self):
+        self.source("""
+show(int n) {
+    list(int8) a = [-128, 127]
+    list(uint8) b = [0, 255]
+    list(int16) c = [-32768, 32767]
+    list(uint16) d = [65535]
+    list(int32) e = [-2147483648, 2147483647]
+    list(uint32) f = [4294967295]
+    list(int64) g = [-9223372036854775808, 9223372036854775807]
+    list(uint64) h = [18446744073709551615]
+    list(float) i = [-3.5, 1.25]
+    list(double) j = [2.5]
+    list(bool) k = [x % 2 == 0 for x in 1..n]
+    list(int) empty = []
+    print(a,b,c,d,e,f,g,h,i,j,empty,sep="|")
+    print(k,sep="|")
+}
+show(300)
+""")
+        expected = (
+            b"[-128, 127]|[0, 255]|[-32768, 32767]|[65535]|"
+            b"[-2147483648, 2147483647]|[4294967295]|"
+            b"[-9223372036854775808, 9223372036854775807]|[18446744073709551615]|"
+            b"[-3.5, 1.25]|[2.5]|[]\n["
+            + b", ".join([b"false", b"true"] * 150) + b"]\n"
+        )
+        for level in (1, 2, 3, 4):
+            target = f"--target=v{level}"
+            asm = self.command("build", "--asm", "--no-cache", target).stdout
+            for kind in (b"bool", b"i8", b"u8", b"i16", b"u16", b"i32", b"u32", b"i64", b"u64", b"f32", b"f64"):
+                self.assertIn(b"<rt_print_packed_" + kind + b">", asm)
+            self.assertNotIn(b"<rt_print_list>", asm)
+            self.assertNotIn(b"<rt_print_reals>", asm)
+            if level <= 3:
+                self.assertEqual(self.command("run", target).stdout, expected)
+            image = (self.work / "main").read_bytes()
+            self.command("build", target, "-j4")
+            self.assertEqual((self.work / "main").read_bytes(), image)
+
+    def test_print_packed_failure_preserves_line_and_write_reason(self):
+        self.source("""
+show(int n) {
+    xs = [x for x in 1..n]
+    print(xs)
+}
+show(300)
+""")
+        listing = self.command("build", "--asm").stdout
+        self.assertIn(b"<rt_print_packed_i32>", listing)
+        with open("/dev/full", "wb") as sink:
+            result = subprocess.run([self.work / "main"], stdout=sink, stderr=subprocess.PIPE, timeout=10)
+        self.assertEqual((result.returncode, result.stderr), (1, b"err at line 4: WriteFailed\n"))
 
     def test_scalar_print_arguments_do_not_require_full_value_slots(self):
         self.source("""

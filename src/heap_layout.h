@@ -58,6 +58,13 @@ static inline bool checked_affix_offset(size_t length, size_t count, bool starts
     return true;
 }
 
+/*@ assigns \nothing;
+    ensures \result <==> used <= capacity && used + incoming <= capacity;
+*/
+static inline bool span_fits(size_t capacity, size_t used, size_t incoming) {
+    return used <= capacity && incoming <= capacity - used;
+}
+
 static inline unsigned class_index(size_t bytes) {
     if (bytes <= 64) return (unsigned)((bytes - 1) >> 4);
     unsigned exponent = 63u - (unsigned)__builtin_clzll(bytes - 1);

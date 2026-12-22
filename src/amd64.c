@@ -903,6 +903,22 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         check(e, op->target);
         return;
     }
+    if (op->op == PRINT && e->function->storage[op->a].list_home) {
+        if (op->imm & END_PRINT) fatal("invalid packed print");
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->a);
+        static const size_t printers[] = {
+            rt_print_packed_bool, rt_print_packed_i8, rt_print_packed_u8, rt_print_packed_i16,
+            rt_print_packed_u16, rt_print_packed_i32, rt_print_packed_u32, rt_print_packed_i64,
+            rt_print_packed_u64, rt_print_packed_f32, rt_print_packed_f64
+        };
+        Type item = unqualified(element(instruction_type(op->imm))) & ~WRAP;
+        if (item < BOOL || item > F64) fatal("invalid packed print type");
+        invoke_helper(e, op, printers[item - BOOL]);
+        check(e, op->target);
+        return;
+    }
     if (typed_scalar_print(op)) {
         if (op->pins) preserve_pins(e, op->pins, false);
         load_scalar(e, SI, op->a);

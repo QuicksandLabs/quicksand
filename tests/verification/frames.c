@@ -95,6 +95,20 @@ static void compact_call_bound(void) {
     }
 }
 
+static void print_buffer_bound(void) {
+    size_t capacity = nondet_size_t(), used = nondet_size_t(), incoming = nondet_size_t();
+    bool fits = span_fits(capacity, used, incoming);
+    if (fits) {
+        assert(used <= capacity && incoming <= capacity - used);
+        assert(used + incoming <= capacity);
+        size_t byte = nondet_size_t();
+        if (byte < incoming) assert(used + byte < capacity);
+    } else if (used <= capacity) {
+        assert(incoming > capacity - used);
+        assert(span_fits(capacity, 0, incoming) == (incoming <= capacity));
+    }
+}
+
 int main(void) {
     size_t generic = nondet_size_t(), owned = nondet_size_t(), static_text = nondet_size_t();
     size_t limit = MAX_STACK / SLOT_SIZE;
@@ -125,5 +139,6 @@ int main(void) {
     packed_bound();
     text_bound();
     affix_bound();
+    print_buffer_bound();
     return 0;
 }

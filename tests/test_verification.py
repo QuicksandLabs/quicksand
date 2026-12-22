@@ -32,16 +32,17 @@ class Verification(unittest.TestCase):
 
     def test_esbmc_covers_the_whole_window(self):
         for large in (False, True):
-            relocation, risc, heap, rows, frames, divide = commands("esbmc", large)
+            relocation, risc, heap, rows, frames, cells, divide = commands("esbmc", large)
             size = int(relocation[relocation.index("-D") + 1].split("=")[1])
             self.assertEqual(size, 32 if large else 8)
             self.assertGreater(int(relocation[relocation.index("--unwind") + 1]), size)
             self.assertEqual(risc[-1], "tests/verification/risc.c")
             self.assertEqual(rows[-1], "tests/verification/rows.c")
             self.assertEqual(frames[-1], "tests/verification/frames.c")
-            for cmd in (relocation, risc, heap, rows, frames):
+            self.assertEqual(cells[-1], "tests/verification/scalar_cells.c")
+            for cmd in (relocation, risc, heap, rows, frames, cells):
                 self.assertIn("--unsigned-overflow-check", cmd)
-            for cmd in (relocation, risc, heap, rows, frames, divide):
+            for cmd in (relocation, risc, heap, rows, frames, cells, divide):
                 self.assertIn("--overflow-check", cmd)
                 self.assertNotIn("--no-unwinding-assertions", cmd)
 
@@ -52,3 +53,18 @@ class Verification(unittest.TestCase):
                  patch("subprocess.run", return_value=SimpleNamespace(returncode=status, stdout=text)), \
                  patch("builtins.print"):
                 self.assertEqual(main(), 1)
+
+    def test_parallel_runner_checks_each_independent_harness(self):
+        expected = [tuple(cmd) for cmd in commands("esbmc", False)]
+        calls = []
+
+        def run(cmd, **kwargs):
+            calls.append(tuple(cmd))
+            if cmd[-1].endswith("heap.c"):
+                return SimpleNamespace(returncode=1, stdout="VERIFICATION FAILED")
+            return SimpleNamespace(returncode=0, stdout="** 0 of 1 properties failed, 1 passed\nVERIFICATION SUCCESSFUL\n")
+
+        with patch("sys.argv", ["run", "--tool", "esbmc", "--jobs", "4"]), \
+             patch("subprocess.run", side_effect=run), patch("builtins.print"):
+            self.assertEqual(main(), 1)
+        self.assertCountEqual(calls, expected)

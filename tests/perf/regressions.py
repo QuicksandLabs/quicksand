@@ -245,6 +245,31 @@ show([3,-7,11])
 """, "".join(
             f"{(3, -7, 11)[i % 3] + i} {'true' if i % 3 == 1 else 'false'} {(3, -7, 11)[i % 3] / 2.0}\n"
             for i in range(1, loops + 1)).encode()),
+        "packed-list-output": Case(f"""
+show(int n) {{
+    values = [i % 1234 - 617 for i in 1..n]
+    print(values)
+}}
+show({loops})
+""", ("[" + ", ".join(str(i % 1234 - 617) for i in range(1, loops + 1)) + "]\n").encode()),
+        "mixed-list-output": Case(f"""
+show(int n) {{
+    list(int8) low = []
+    list(uint16) high = []
+    list(bool) flags = []
+    for i in 1..n {{
+        low.append((int8)(i % 101 - 50))
+        high.append((uint16)(i % 1009))
+        flags.append(i % 2 == 0)
+    }}
+    list(float) readings = [1.25, -0.5, 2.75]
+    print(low, high, flags, readings, sep="|")
+}}
+show({loops})
+""", ("[" + ", ".join(str(i % 101 - 50) for i in range(1, loops + 1)) + "]|["
+      + ", ".join(str(i % 1009) for i in range(1, loops + 1)) + "]|["
+      + ", ".join("true" if i % 2 == 0 else "false" for i in range(1, loops + 1))
+      + "]|[1.25, -0.5, 2.75]\n").encode()),
         "unicode-methods": Case(f"""
 int count = 0
 for i in 1..{loops} {{

@@ -458,7 +458,7 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
             link_layout(ranges, op->a, op->dst);
             continue;
         }
-        if (op->op == DROP) continue;
+        if (op->op == DROP || (op->op == PRINT && numeric_list && !(op->imm & END_PRINT))) continue;
         if (packed_sum(op)) {
             pin_layout(ranges, op->dst, 1, true);
             continue;
@@ -1260,7 +1260,7 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
                 !whole_storage(fn, op->a) || !whole_storage(fn, op->b)) return false;
             break;
         case PRINT:
-            if (!typed_scalar_print(op) && !whole_storage(fn, op->a)) return false;
+            if (!typed_scalar_print(op) && !whole_storage(fn, op->a) && !fn->storage[op->a].list_home) return false;
             break;
         case LENGTH:
             if (!whole_storage(fn, op->a) && !fn->storage[op->a].list_home) return false;
