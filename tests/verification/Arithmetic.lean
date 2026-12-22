@@ -570,4 +570,13 @@ theorem staticStackGuardRedundant (used frame peak ceiling : Nat)
     (path : used + frame ≤ peak) (fits : peak ≤ ceiling) :
     used ≤ ceiling ∧ frame ≤ ceiling - used := by omega
 
+/-- Redundant native charges can be erased under the same static ceiling
+proof: a smaller accounted prefix still satisfies every remaining dynamic
+guard, and the retained frame's balanced charge restores its entry amount.
+This models arithmetic, not a proof of completeness of the effect audit. -/
+theorem omitStaticNativeCharge (accounted omitted frame peak ceiling : Nat)
+    (path : accounted + omitted + frame ≤ peak) (fits : peak ≤ ceiling) :
+    accounted ≤ ceiling ∧ frame ≤ ceiling - accounted ∧
+    accounted + frame - frame = accounted := by omega
+
 end Quicksand

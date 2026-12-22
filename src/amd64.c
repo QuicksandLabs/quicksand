@@ -2543,7 +2543,7 @@ static void function(Encoder *e, Instance *i) {
     e->encoding = i->function->optimize_size ? ENCODE_SHORT : 0;
     e->frame_mode = e->coverage ? FULL_FRAME : native_frame(i);
     bool leaf = e->frame_mode != FULL_FRAME;
-    bool accounted = e->frame_mode == ACCOUNTED_SPILLS;
+    bool accounted = e->frame_mode == ACCOUNTED_SPILLS && !i->static_stack;
     bool borrow = e->frame_mode >= BORROWED_ARGUMENTS;
     e->frame_base = borrow || uses_pin(i, PIN_BX) ? SP : BX;
     unsigned frame = e->frame_mode == BORROWED_ARGUMENTS ? 0 : i->frame_bytes;

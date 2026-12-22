@@ -385,12 +385,20 @@ print(sample(4))
         self.source(source)
         self.assertEqual(self.command("run").stdout,b"7\n")
         self.assertIn(b"statically bounded stack guard",self.command("stack").stdout)
-        self.assertNotIn(b"<rt_stack_probe>",self.command("build","--asm","--no-cache").stdout)
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertNotIn(b"<rt_stack_probe>",asm)
+        import re
+        body=re.split(rb"(?m)^\w+:\n",asm.split(b"sample:\n",1)[1],maxsplit=1)[0]
+        self.assertNotRegex(body,rb"(?:add|sub) qword \[r12\+0x20\]")
         self.source(source.replace("print(sample(4))",
                                   "outer(int n) stack(1) { return sample(n) }\nmatch outer(4) { panic(e) => print(e) ok(v) => print(v) }"))
         self.assertEqual(self.command("run").stdout,b"StackOverflow\n")
         self.assertNotIn(b"statically bounded stack guard",self.command("stack").stdout)
-        self.assertIn(b"<rt_stack_probe>",self.command("build","--asm","--no-cache").stdout)
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_stack_probe>",asm)
+        body=re.split(rb"(?m)^\w+:\n",asm.split(b"sample:\n",1)[1],maxsplit=1)[0]
+        self.assertRegex(body,rb"add qword \[r12\+0x20\]")
+        self.assertRegex(body,rb"sub qword \[r12\+0x20\]")
 
     def test_direct_fixed_leaf_with_no_arguments_still_reserves_its_payload(self):
         self.source("""

@@ -1008,7 +1008,7 @@ void scalar_function(Encoder *e, Instance *i) {
     if (!used) e->frame_base = SP;
     if (e->frame_base == BX) encode(e, 0x48, 0x89, 0xe3);
     if (i->arguments) arguments(e, i, stack);
-    bool charge = e->compact_call && !i->no_calls;
+    bool charge = e->compact_call && !i->no_calls && !i->static_stack;
     if (charge) {
         encode(e, 0x49, 0x81, 0x44, 0x24, STACK_OFFSET + (e->threaded ? THREAD_STATE_BYTES : 0));
         word(e, frame_size(i));

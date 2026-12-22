@@ -1626,8 +1626,10 @@ void select_accounted_frames(Program *p) {
 // The standalone entry maps the statically measured peak (rounded up) plus
 // its recovery reserve. In an acyclic closed program with no alternative
 // entries, dynamic stack ceilings or resource scopes, the default ceiling
-// cannot be exceeded by any measured frame path. Keep accounting and all
-// other resource checks; omit only the redundant guard in native leaf frames.
+// cannot be exceeded by any measured frame path. In this closed setting
+// dynamic stack accounting cannot affect a guard's verdict: native frame
+// charges may be elided as well. Full runtime frames still link and restore
+// their own accounting, and all other resource checks remain intact.
 void select_static_stack_guards(Program *p) {
     if (p->arch != ARCH_AMD64 || !p->main || !p->main->stack_bound || p->main->stack_bound > MAX_STACK ||
         p->library || p->testing || p->coverage || p->has_tasks || p->threaded || p->spawns || p->contexts ||
