@@ -481,9 +481,12 @@ void native_report(Program *p, Instance *i) {
                               "contiguous" : "strided", op->op == COUNT ? "count" : op->op == FIND ? "index" : "membership");
             if (op->op == REDUCE && i->storage[op->a].fixed_array)
                 name = format("%s, direct fixed-array span", name);
-            if (packed_comparison(op) && (i->storage[op->a].list_home || i->storage[op->a].slice_home) &&
+            if (packed_comparison(op) && (i->storage[op->a].fixed_array || i->storage[op->b].fixed_array))
+                name = "direct fixed-array comparison";
+            else if (packed_comparison(op) && (i->storage[op->a].list_home || i->storage[op->a].slice_home) &&
                 (i->storage[op->b].list_home || i->storage[op->b].slice_home))
-                name = "typed scalar list comparison";
+                name = i->storage[op->a].borrowed_list || i->storage[op->b].borrowed_list ?
+                       "typed borrowed scalar span comparison" : "typed scalar list comparison";
             if (packed_extension(op) && (i->storage[op->a].list_home || i->storage[op->a].slice_home) &&
                 (i->storage[op->dst].list_home || i->storage[op->dst].slice_home))
                 name = "typed scalar list extension, copy on write";

@@ -198,6 +198,55 @@ print(sample(1),sample(2))
         self.assertEqual(self.command("run","--no-cache").stdout,expected)
         self.assertIn(b"pointer-only fixed array arguments",self.command("lower").stdout)
 
+    def test_fixed_array_raw_span_comparisons_and_escape_fallback(self):
+        self.source("""
+local(int n) {
+    int a[3]=[n,2,3]
+    int b[3]=[1,2,3]
+    return a==b,a!=b,b==a
+}
+fallback(int n) {
+    mut int a[3]=[n,2,3]
+    let held=a[:]
+    mut int b[3]=[1,2,3]
+    let result=a==b
+    a[0]=9
+    return result,held[0],a[0]
+}
+print(local(1),local(2),fallback(1))
+""")
+        expected=b"(true, false, true) (false, true, false) (true, 1, 9)\n"
+        for version in ("v1","v2","v3"):
+            self.assertEqual(self.command("run","--target="+version).stdout,expected)
+        self.assertEqual(self.command("run","--no-cache").stdout,expected)
+        report=self.command("lower").stdout
+        self.assertIn(b"direct fixed-array comparison",report)
+        self.assertEqual(report.count(b"descriptor-free frame"),2)
+        self.assertIn(b"<rt_compare_cc_i32>",self.command("build","--asm","--no-cache").stdout)
+
+    def test_fixed_and_dynamic_borrowed_span_pair_comparisons(self):
+        self.source("""
+noinline fixed(int a[3],int b[3]) { return a==b,a!=b }
+noinline dynamic(list(int) a,list(int) b) { return a==b,a!=b,b==a }
+work(int n) {
+    int a[3]=[n,2,3]
+    int b[3]=[1,2,3]
+    return fixed(a,b),dynamic(a,b)
+}
+strided(list(int) a,list(int) b) { return dynamic(a[::-2],b[1::2]) }
+print(work(1),strided([1,2,3,4,5],[0,5,0,3,0,1]))
+""")
+        expected=b"((true, false), (true, false, true)) (true, false, true)\n"
+        self.assertEqual(self.command("run").stdout,expected)
+        self.assertEqual(self.command("run","--no-cache").stdout,expected)
+        report=self.command("lower").stdout
+        self.assertIn(b"noinline fixed, typed argument frame ABI, packed list arguments, pointer-only fixed array arguments",report)
+        self.assertIn(b"typed borrowed scalar span comparison",report)
+        self.assertIn(b"packed dynamic length/stride",report)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_compare_cc_i32>",listing)
+        self.assertIn(b"<rt_compare_ss_i32>",listing)
+
     def test_native_initialization_of_scalars_and_zeroes(self):
         cases = [
             ("bool", "true, false, true"),

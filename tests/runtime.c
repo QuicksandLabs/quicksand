@@ -2077,6 +2077,11 @@ static void scalar_list_compare(void) {
         assert(rt_compare_vv_##name(&s, &left, &right, width, right.stride, op) == relation(op, compare_value(type, u, v))); \
         assert(rt_compare_pv_##name(&s, &empty, &blank, width, op) == relation(op, 0)); \
         assert(rt_compare_vp_##name(&s, &right, &empty, right.stride, op) == relation(op, 1)); \
+        assert(rt_compare_cc_##name(first.allocation->data, first.length, second.allocation->data, second.length, op) == relation(op, compare_value(type, a, b))); \
+        assert(rt_compare_ss_##name(left.allocation->data + left.offset, packet_span_word(left.length, width), \
+                                   right.allocation->data + right.offset, packet_span_word(right.length, right.stride), op) == relation(op, compare_value(type, u, v))); \
+        assert(rt_compare_cc_##name(NULL, 0, NULL, 0, op) == relation(op, 0)); \
+        assert(rt_compare_ss_##name(right.allocation->data + right.offset, packet_span_word(right.length, right.stride), NULL, packet_span_word(0, width), op) == relation(op, 1)); \
     } \
 } while (0)
         switch (item) {

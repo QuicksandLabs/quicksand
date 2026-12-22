@@ -1441,6 +1441,36 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     if (packed_comparison(op)) {
         Storage left = e->function->storage[op->a], right = e->function->storage[op->b];
+        bool raw = (left.fixed_array || left.borrowed_list || right.fixed_array || right.borrowed_list) &&
+                   (left.fixed_array || left.list_home || left.slice_home) &&
+                   (right.fixed_array || right.list_home || right.slice_home);
+        if (raw) {
+            Type item = unqualified(element(instruction_type(op->imm))) & ~WRAP;
+            if (item < BOOL || item > F64) fatal("non-scalar raw span comparison");
+            unsigned width = element_bytes(item);
+            bool strided = ((left.borrowed_list || left.slice_home) && !left.packed) ||
+                           ((right.borrowed_list || right.slice_home) && !right.packed);
+            int32_t stride = strided ? DYNAMIC_BYTE_STRIDE : (int32_t)width;
+#define SPAN_COMPARE_ENTRIES(name) {rt_compare_cc_##name, rt_compare_ss_##name}
+            static const size_t routines[][2] = {
+                SPAN_COMPARE_ENTRIES(bool), SPAN_COMPARE_ENTRIES(i8), SPAN_COMPARE_ENTRIES(u8),
+                SPAN_COMPARE_ENTRIES(i16), SPAN_COMPARE_ENTRIES(u16), SPAN_COMPARE_ENTRIES(i32),
+                SPAN_COMPARE_ENTRIES(u32), SPAN_COMPARE_ENTRIES(i64), SPAN_COMPARE_ENTRIES(u64),
+                SPAN_COMPARE_ENTRIES(f32), SPAN_COMPARE_ENTRIES(f64)
+            };
+#undef SPAN_COMPARE_ENTRIES
+            if (op->pins) preserve_pins(e, op->pins, false);
+            borrowed_span_words(e, op->a, stride, width);
+            move_scalar(e, DI, AX, false);
+            move_scalar(e, SI, DX, false);
+            borrowed_span_words(e, op->b, stride, width);
+            move_scalar(e, CX, DX, false);
+            move_scalar(e, DX, AX, false);
+            load_constant(e, 8, (op->imm >> 8) & 255);
+            invoke_helper(e, op, routines[item - BOOL][strided]);
+            store_scalar(e, op->dst, AX);
+            return;
+        }
         if ((left.list_home || left.slice_home) && (right.list_home || right.slice_home)) {
             Type item = unqualified(element(instruction_type(op->imm))) & ~WRAP;
             if (item < BOOL || item > F64) fatal("non-scalar packed comparison");

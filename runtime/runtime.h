@@ -581,6 +581,22 @@ DECLARE_PACKED_COMPARE(u64)
 DECLARE_PACKED_COMPARE(f32)
 DECLARE_PACKED_COMPARE(f64)
 #undef DECLARE_PACKED_COMPARE
+#define DECLARE_SPAN_COMPARE(name) \
+uint64_t rt_compare_cc_##name(const unsigned char *, size_t, const unsigned char *, size_t, unsigned); \
+uint64_t rt_compare_ss_##name(const unsigned char *, uint64_t, const unsigned char *, uint64_t, unsigned);
+DECLARE_SPAN_COMPARE(bool)
+DECLARE_SPAN_COMPARE(i8)
+DECLARE_SPAN_COMPARE(u8)
+DECLARE_SPAN_COMPARE(i16)
+DECLARE_SPAN_COMPARE(u16)
+DECLARE_SPAN_COMPARE(i32)
+DECLARE_SPAN_COMPARE(u32)
+DECLARE_SPAN_COMPARE(i64)
+DECLARE_SPAN_COMPARE(u64)
+DECLARE_SPAN_COMPARE(f32)
+DECLARE_SPAN_COMPARE(f64)
+#undef DECLARE_SPAN_COMPARE
+
 int rt_new_dynamic_slice(State *s, DynamicSlice *dst, unsigned info);
 int rt_clone_dynamic_slice(State *s, DynamicSlice *dst, const DynamicSlice *src, Type type);
 int rt_push_dynamic_slice(State *s, DynamicSlice *slice, uint64_t bits, Type type);

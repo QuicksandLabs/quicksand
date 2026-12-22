@@ -85,6 +85,17 @@ int64 total=0
 for i in 1..{loops} {{ total += work(i) }}
 print(total)
 """, f"{6 * loops * (loops + 1) // 2 + 11 * loops}\n".encode()),
+        "fixed-array-compare-frames": Case(f"""
+noinline before(int a[5], int b[5]) {{ return a != b }}
+work(int x) {{
+    int a[5] = [x,x+1,x+2,x+3,x+4]
+    int b[5] = [x,x+1,x+2,x+3,x+5]
+    return before(a,b)
+}}
+int total=0
+for i in 1..{loops} {{ if work(i) {{ total++ }} }}
+print(total)
+""", f"{loops}\n".encode()),
         "filter-fixed": Case(f"""
 n = {size}
 wrap int total = sum((wrap int)i * 1664525 + 1013904223 for i in 1..n if (i & 7) < 3)

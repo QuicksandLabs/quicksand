@@ -752,6 +752,7 @@ static bool read_packed_arguments(Instance *i, ArgumentGraph *graph) {
             layout_dependency(graph, argument_node(op->callee), layout_node(i));
             continue;
         }
+        if (a && b && argument_inputs(op) == 1 && other == 1 && packed_comparison(op)) continue;
         if ((a && b) || (a && argument_inputs(op) != 1) || (b && other != 1) ||
             !list_read_operation(op, a ? op->a : op->b)) return false;
     }
@@ -2062,7 +2063,8 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
             mark_list_width(&ranges[op->a], width);
             continue;
         }
-        if (packed_comparison(op) && op->a > fn->arguments && op->b > fn->arguments) {
+        if (packed_comparison(op) && (op->a > fn->arguments || typed_list_argument(fn, op->a - 1)) &&
+            (op->b > fn->arguments || typed_list_argument(fn, op->b - 1))) {
             mark_list_width(&ranges[op->a], width);
             mark_list_width(&ranges[op->b], width);
             pin_layout(ranges, op->dst, 1, true);
@@ -2151,7 +2153,8 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
         SliceEdge *edges = allocate(((size_t)view_count + 1) * sizeof(*edges));
         unsigned edge_count = 0, begin = 0, end = 0;
         for (Instruction *op = fn->first; op; op = op->next) {
-            if (packed_comparison(op) && op->a > fn->arguments && op->b > fn->arguments) {
+            if (packed_comparison(op) && (op->a > fn->arguments || typed_list_argument(fn, op->a - 1)) &&
+            (op->b > fn->arguments || typed_list_argument(fn, op->b - 1))) {
                 link_dependency(parents, layout_root(ranges, op->a), layout_root(ranges, op->b));
                 continue;
             }
@@ -3426,6 +3429,7 @@ static void select_fixed_arrays(Instance *fn, Range *ranges, Program *program) {
         if (origin[root] || rewind[pc] >= pc) groups[root].blocked = true;
         else origin[root] = op;
     }
+    int *comparisons = NULL;
     for (Instruction *op = fn->first; op; op = op->next) {
         if (op->op >= KEEP_ALIVE || op->op == IF_TAG || op->op == IF_REASON || fixed_array_transfer(fn, op)) continue;
         int output = argument_outputs(op), input = argument_inputs(op);
@@ -3439,17 +3443,28 @@ static void select_fixed_arrays(Instance *fn, Range *ranges, Program *program) {
         int searched = packed_search_list(op);
         bool packet_borrow = op->op == COPY && ranges[op->dst].list_projection &&
                              fn->storage[op->dst].borrowed_list;
+        bool compare = false;
+        if (packed_comparison(op) && input == 1 && other == 1 &&
+            op->a > 0 && op->a < fn->slots && op->b > 0 && op->b < fn->slots) {
+            int left = text_origin_root(groups, op->a), right = text_origin_root(groups, op->b);
+            compare = (origin[left] || compact_list_storage(&fn->storage[op->a])) &&
+                      (origin[right] || compact_list_storage(&fn->storage[op->b]));
+            if (compare && origin[left] && origin[right]) {
+                if (!comparisons) comparisons = allocate((size_t)fn->slots * sizeof(*comparisons));
+                link_dependency(comparisons, left, right);
+            }
+        }
         bool read = (op->native && !op->c && (op->op == GET || op->op == CHECK_INDEX ||
                      op->op == PREFETCH || op->op == LENGTH || op->op == ITER_BEGIN ||
                      op->op == ITER_END || op->op == ITER_LOAD || op->op == ITER_NEXT)) ||
-                    packed_reduction(op) || (searched && searched == op->a) || packet_borrow;
+                    packed_reduction(op) || (searched && searched == op->a) || packet_borrow || compare;
         if (!origin_definition && !drop && !write) fixed_block_range(groups, fn->slots, op->dst, output);
         if (direct_argument_edge(op) && op->callee->typed_arguments && op->callee->typed_list_arguments &&
             op->a > 0 && op->a < fn->slots && input <= fn->slots - op->a) {
             for (int j = 0; j < input; ++j)
                 if (!typed_list_argument(op->callee, j)) fixed_block_range(groups, fn->slots, op->a + j, 1);
         } else if (!read) fixed_block_range(groups, fn->slots, op->a, input);
-        if (!searched || searched != op->b) fixed_block_range(groups, fn->slots, op->b, other);
+        if (!compare && (!searched || searched != op->b)) fixed_block_range(groups, fn->slots, op->b, other);
         fixed_block_range(groups, fn->slots, op->c, third);
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
@@ -3459,6 +3474,13 @@ static void select_fixed_arrays(Instance *fn, Range *ranges, Program *program) {
         if (slot->text_home || slot->list_home || slot->slice_home || slot->reg || ranges[j].group ||
             ranges[j].scalar || ranges[j].compact_word || ranges[j].packet_home)
             groups[root].blocked = true;
+    }
+    if (comparisons) {
+        bool *blocked = allocate((size_t)fn->slots * sizeof(*blocked));
+        for (int j = fn->arguments + 1; j < fn->slots; ++j)
+            if (origin[j] && groups[j].blocked) blocked[dependency_root(comparisons, j)] = true;
+        for (int j = fn->arguments + 1; j < fn->slots; ++j)
+            if (origin[j] && blocked[dependency_root(comparisons, j)]) groups[j].blocked = true;
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
         int root = text_origin_root(groups, j);
@@ -3575,8 +3597,8 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (native_validation(op) && whole_storage(fn, op->a) && whole_storage(fn, op->dst)) break;
             if (native_case_shape(op) && native_text_transform(fn, op) &&
                 fn->storage[op->dst].text_home == TEXT_HOME_OWNED && whole_storage(fn, op->a)) break;
-            if (packed_comparison(op) && compact_list_storage(&fn->storage[op->a]) &&
-                compact_list_storage(&fn->storage[op->b])) break;
+            if (packed_comparison(op) && (compact_list_storage(&fn->storage[op->a]) || fn->storage[op->a].fixed_array) &&
+                (compact_list_storage(&fn->storage[op->b]) || fn->storage[op->b].fixed_array)) break;
             if (packed_search_list(op) && (compact_list_storage(&fn->storage[packed_search_list(op)]) ||
                 fn->storage[packed_search_list(op)].fixed_array)) break;
             if (whole_text_predicate(fn, op) && whole_storage(fn, op->a) && whole_storage(fn, op->b)) break;
