@@ -1,5 +1,6 @@
 import os
 import random
+import re
 import subprocess
 
 from support import CompilerCase
@@ -13,6 +14,33 @@ print(integer(), read_line(stdin), uint64.read_int(stdin))
 """)
         result = self.command("run", stdin=b"-128\r\nlabel\n18446744073709551615")
         self.assertEqual(result.stdout, b"-128 label 18446744073709551615\n")
+
+    def test_general_runtime_returns_typed_integer_results(self):
+        self.source("""
+show(list(int) xs) {
+    n = int8.read_int(stdin, max=4)
+    text = read_line(stdin)
+    r = int.parse(text[::-1])
+    print(xs[0] + n, r, n < 0)
+}
+show([7])
+""")
+        data = b"-12\r\n321\n"
+        for level in (1, 2, 3, 4):
+            with self.subTest(level=level):
+                target = f"--target=v{level}"
+                report = self.command("stack", target).stdout
+                frame = re.search(rb"show: frame (\d+) bytes", report)
+                self.assertIsNotNone(frame)
+                self.assertLessEqual(int(frame[1]), 480)
+                listing = self.command("build", "--asm", "--no-cache", target).stdout
+                self.assertIn(b"<rt_input_int>", listing)
+                self.assertIn(b"<rt_parse_int>", listing)
+                if level <= 3:
+                    self.assertEqual(self.command("run", target, stdin=data).stdout, b"-5 123 true\n")
+                first = (self.work / "main").read_bytes()
+                self.command("build", "--no-cache", "-j4", target)
+                self.assertEqual((self.work / "main").read_bytes(), first)
 
     def test_boundaries_and_recovery(self):
         self.source("""

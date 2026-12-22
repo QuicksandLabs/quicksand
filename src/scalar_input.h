@@ -14,4 +14,6 @@ typedef struct {
     Reason reason;
 } ScalarNumber;
 
+_Static_assert(sizeof(ScalarNumber) == 16 && offsetof(ScalarNumber, reason) == 8, "typed scalar result registers");
+
 #endif

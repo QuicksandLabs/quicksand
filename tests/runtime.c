@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#undef R_OK
 
 int rt_get(State *, Value *, Value *, Value *, unsigned);
 Value *rt_list_path(State *, Value *, Value *, unsigned, Type);
@@ -14,7 +15,6 @@ int rt_format(State *, Value *, Value *, Value *, unsigned);
 int rt_extend(State *, Value *, Value *, Value *, unsigned);
 int rt_pop(State *, Value *, Value *, Value *, unsigned);
 int rt_input(State *, Value *, Value *, Value *, unsigned);
-int rt_input_int(State *, Value *, Value *, Value *, unsigned);
 void rt_catch(State *, Value *);
 int rt_fail(State *, Value *, Value *, Value *, unsigned);
 int rt_reverse(State *, Value *, Value *, Value *, unsigned);
@@ -588,34 +588,48 @@ static void integer_input(State *s) {
     s->input = storage;
     s->begin = 0;
     s->end = strlen((char *)storage);
-    Value result = number(53);
     Request request = {0};
     s->request = &request;
-    assert(rt_input_int(s, &result, NULL, NULL, (4u << 8) | I8) == ERROR && s->problem == E_DENIED);
-    assert(result.bits == 53 && !s->begin && !s->heap);
+    ScalarNumber result = rt_input_int(s, (4u << 8) | I8);
+    assert(result.reason == E_DENIED && s->problem == E_DENIED);
+    assert(!result.bits && !s->begin && !s->heap);
     rt_catch(s, NULL);
     request.revoked = true;
-    assert(rt_input_int(s, &result, NULL, NULL, (4u << 8) | I8) == ERROR && s->problem == E_REVOKED);
-    assert(result.bits == 53 && !s->begin && !s->heap);
+    result = rt_input_int(s, (4u << 8) | I8);
+    assert(result.reason == E_REVOKED && s->problem == E_REVOKED);
+    assert(!result.bits && !s->begin && !s->heap);
     rt_catch(s, NULL);
     s->request = NULL;
-    assert(rt_input_int(s, &result, NULL, NULL, (4u << 8) | I8) == OK);
-    assert(result.bits == (uint64_t)-128 && !s->heap);
-    assert(rt_input_int(s, &result, NULL, NULL, (4u << 8) | I8) == ERROR && s->problem == E_LONG);
-    assert(result.bits == (uint64_t)-128 && !s->heap);
+    result = rt_input_int(s, (4u << 8) | I8);
+    assert(result.reason == R_OK && result.bits == (uint64_t)-128 && !s->heap);
+    result = rt_input_int(s, (4u << 8) | I8);
+    assert(result.reason == E_LONG && s->problem == E_LONG && !result.bits && !s->heap);
     rt_catch(s, NULL);
-    assert(rt_input_int(s, &result, NULL, NULL, (2u << 8) | U8) == OK);
-    assert(result.bits == 7 && !s->heap);
-    assert(rt_input(s, &result, NULL, NULL, 4) == OK);
-    assert(result.length == 4 && !memcmp(data(result), "next", 4));
-    release(result);
-    result = number(53);
-    assert(rt_input_int(s, &result, NULL, NULL, I32) == ERROR && s->problem == E_INTEGER);
-    assert(result.bits == 53 && !s->heap);
+    result = rt_input_int(s, (2u << 8) | U8);
+    assert(result.reason == R_OK && result.bits == 7 && !s->heap);
+    Value text = {0};
+    assert(rt_input(s, &text, NULL, NULL, 4) == OK);
+    assert(text.length == 4 && !memcmp(data(text), "next", 4));
+    release(text);
+    result = rt_input_int(s, I32);
+    assert(result.reason == E_INTEGER && s->problem == E_INTEGER && !result.bits && !s->heap);
     rt_catch(s, NULL);
     s->input = NULL;
-    assert(rt_input_int(s, &result, NULL, NULL, I32) == ERROR && s->problem == E_READ);
-    assert(result.bits == 53 && !s->heap);
+    result = rt_input_int(s, I32);
+    assert(result.reason == E_READ && s->problem == E_READ && !result.bits && !s->heap);
+    rt_catch(s, NULL);
+    const unsigned char digits[] = "7x2";
+    result = rt_parse_int(s, digits + 2, 2, -2, I32);
+    assert(result.reason == R_OK && result.bits == 27 && !s->heap);
+    result = rt_parse_int(s, digits, 3, 1, I32);
+    assert(result.reason == E_INTEGER && s->problem == E_INTEGER && !s->heap);
+    rt_catch(s, NULL);
+    Value quantity = literal("9kg"), suffix = literal("kg");
+    result = rt_unit_parse(s, &quantity, &suffix, I32);
+    assert(result.reason == R_OK && result.bits == 9 && !s->heap);
+    suffix = literal("ms");
+    result = rt_unit_parse(s, &quantity, &suffix, I32);
+    assert(result.reason == E_INTEGER && s->problem == E_INTEGER && !s->heap);
     rt_catch(s, NULL);
 }
 

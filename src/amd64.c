@@ -642,6 +642,27 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (length && op->op == COPY) frame_access(e, 0x8b, length, displacement(e, op->dst) + 16);
         return;
     }
+    if (typed_integer_input(op)) {
+        location(e, op->token);
+        runtime_context(e, op);
+        if (op->op == INPUT_INT) load_constant(e, SI, (unsigned)op->imm);
+        else if (op->b) {
+            address(e, SI, op->a);
+            address(e, DX, op->b);
+            load_constant(e, CX, (unsigned)op->imm);
+        } else {
+            unsigned src = displacement(e, op->a);
+            frame_access(e, 0x8b, SI, src);
+            frame_access(e, 0x8b, DX, src + 16);
+            frame_access(e, 0x8b, CX, src + 24);
+            load_constant(e, 8, (unsigned)op->imm);
+        }
+        invoke_helper(e, op, op->op == INPUT_INT ? rt_input_int : op->b ? rt_unit_parse : rt_parse_int);
+        encode(e, 0x85, 0xd2);
+        branch(e, 0x85, op->target);
+        store_scalar(e, op->dst, AX);
+        return;
+    }
     if (op->op == PRINT && e->function->storage[op->a].literal_text) {
         location(e, op->token);
         runtime_context(e, op);
@@ -683,8 +704,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         [POINTER_GET] = rt_project_get, [POINTER_SET] = rt_project_set,
         [FAIL] = rt_fail, [CATCH] = rt_catch,
         [EXTEND] = rt_extend, [INSERT] = rt_insert, [REMOVE] = rt_remove,
-        [INPUT] = rt_input, [INPUT_INT] = rt_input_int,
-        [PARSE_INT] = rt_parse_int, [OPEN_VIEW] = rt_open_view, [RANDOM_VALUE] = rt_random, [TIME_SLOT] = rt_time_slot,
+        [INPUT] = rt_input, [OPEN_VIEW] = rt_open_view, [RANDOM_VALUE] = rt_random, [TIME_SLOT] = rt_time_slot,
         [VIEW_LIST] = rt_view_list, [VIEW_AT] = rt_view_at,
         [ROW_NEW] = rt_rows_new, [ROW_CLEAR] = rt_rows_clear, [ROW_CLONE] = rt_rows_clone,
         [ROW_GET] = rt_rows_get, [ROW_SET] = rt_rows_set, [ROW_APPEND] = rt_rows_append,
@@ -953,7 +973,6 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (op->op == SCHED_CLOSE && sim_threads(e->function)) selected = rt_sim_close;
     if (op->op == TASK_AWAIT && sim_threads(e->function)) selected = rt_sim_await;
     if (op->op == STACK_ARGS && op->contract) selected = rt_stack_rows;
-    if (op->op == PARSE_INT && op->b) selected = rt_unit_parse;
     if (op->op == SET && (op->imm & STREAM_STORE)) selected = rt_stream;
     if (!selected) fatal("no native lowering");
     if (op->op == STRING_OP || op->op == REDUCE || op->op == COUNT || op->op == TABLE_GET || row_operation(op))

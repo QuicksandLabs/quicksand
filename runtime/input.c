@@ -1,6 +1,5 @@
 #include "runtime.h"
 #include "decimal_integer.h"
-#include "scalar_input.h"
 
 static Reason refill_input(unsigned char *data, unsigned *begin, unsigned *end) {
     if (!data) return E_READ;
@@ -80,13 +79,13 @@ int rt_input(State *s, Value *dst, Value *unused, Value *other, unsigned max) {
     return OK;
 }
 
-int rt_parse_int(State *s, Value *dst, Value *text, Value *unused, unsigned type) {
-    (void)unused;
-    uint64_t bits;
-    if (!parse_decimal_integer(data(*text), text->length, text->stride, type, &bits))
-        return failure(s, E_INTEGER);
-    replace(dst, number(bits));
-    return OK;
+ScalarNumber rt_parse_int(State *s, const unsigned char *text, int64_t length, int64_t stride, Type type) {
+    ScalarNumber result = {0};
+    if (!parse_decimal_integer(text, length, stride, type, &result.bits)) {
+        result.reason = E_INTEGER;
+        failure(s, result.reason);
+    }
+    return result;
 }
 
 typedef struct {
@@ -155,22 +154,23 @@ ScalarNumber rt_scalar_read_integer(ScalarInput *input, Type type, unsigned max)
     return number;
 }
 
-int rt_input_int(State *s, Value *dst, Value *unused, Value *other, unsigned info) {
-    (void)unused;
-    (void)other;
-    if (s->request) return failure(s, s->request->revoked ? E_REVOKED : E_DENIED);
+ScalarNumber rt_input_int(State *s, unsigned info) {
+    ScalarNumber result = {0};
+    if (s->request) {
+        result.reason = s->request->revoked ? E_REVOKED : E_DENIED;
+        failure(s, result.reason);
+        return result;
+    }
     State *input = s;
 #ifdef QS_THREADS
     input = heap_root(s);
     stream_lock(&input->input_lock);
 #endif
-    uint64_t bits;
-    Reason problem = read_integer(input->input, &input->begin, &input->end, &input->discard_input,
-                                  info & 255, info >> 8, &bits);
+    result.reason = read_integer(input->input, &input->begin, &input->end, &input->discard_input,
+                                 info & 255, info >> 8, &result.bits);
 #ifdef QS_THREADS
     stream_unlock(&input->input_lock);
 #endif
-    if (problem != R_OK) return failure(s, problem);
-    replace(dst, number(bits));
-    return OK;
+    if (result.reason != R_OK) failure(s, result.reason);
+    return result;
 }

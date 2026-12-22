@@ -47,6 +47,11 @@ n = int.parse(read_line(stdin))
 values = list((wrap int)i * 1664525 + 1013904223 for i in 1..n if (i & 7) < 3)
 print(values.sum() & 2147483647)
 """, f"{checksum}\n".encode(), f"{size}\n".encode()),
+        "typed-read-materialize": Case("""
+n = read_int(stdin)
+values = list((wrap int)i * 1664525 + 1013904223 for i in 1..n if (i & 7) < 3)
+print(values.sum() & 2147483647)
+""", f"{checksum}\n".encode(), f"{size}\n".encode()),
         "filtered-sum": Case(f"""
 scan() heap(0, static) {{
     wrap int total = sum((wrap int)n * 3 for n in 1..{size} if n % 2 == 0)

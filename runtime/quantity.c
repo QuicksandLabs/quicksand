@@ -1,16 +1,16 @@
 #include "runtime.h"
 #include "unit_scale.h"
 
-int rt_parse_int(State *s, Value *dst, Value *text, Value *unused, unsigned type);
-
-int rt_unit_parse(State *s, Value *dst, Value *source, Value *suffix, unsigned scalar) {
-    if (source->length <= suffix->length) return failure(s, E_INTEGER);
-    Value text = *source;
-    text.length -= suffix->length;
-    for (int64_t i = 0; i < suffix->length; ++i) {
-        if (unit(*suffix, i) != unit(*source, text.length + i)) return failure(s, E_INTEGER);
+ScalarNumber rt_unit_parse(State *s, const Value *source, const Value *suffix, Type scalar) {
+    if (source->length > suffix->length) {
+        int64_t length = source->length - suffix->length;
+        int64_t i = 0;
+        for (; i < suffix->length; ++i)
+            if (unit(*suffix, i) != unit(*source, length + i)) break;
+        if (i == suffix->length) return rt_parse_int(s, data(*source), length, source->stride, scalar);
     }
-    return rt_parse_int(s, dst, &text, NULL, scalar);
+    failure(s, E_INTEGER);
+    return (ScalarNumber){.reason = E_INTEGER};
 }
 
 int rt_unit_scale(State *s, Value *dst, Value *source, Value *numerator, unsigned info, Value *denominator) {

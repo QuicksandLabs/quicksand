@@ -6,6 +6,7 @@
 #include "row_layout.h"
 #include "search.h"
 #include "number_text.h"
+#include "scalar_input.h"
 
 typedef struct Allocation Allocation;
 typedef struct Segment Segment;
@@ -471,6 +472,9 @@ int rt_print_whole(State *s, const unsigned char *header);
 #ifdef QS_THREADS
 int rt_thread_print_whole_end(State *s, const unsigned char *header);
 #endif
+ScalarNumber rt_input_int(State *s, unsigned info);
+ScalarNumber rt_parse_int(State *s, const unsigned char *text, int64_t length, int64_t stride, Type type);
+ScalarNumber rt_unit_parse(State *s, const Value *source, const Value *suffix, Type scalar);
 int rt_print_flag(State *s, uint64_t bits);
 int rt_print_word(State *s, uint64_t bits, unsigned is_signed);
 int rt_print_float(State *s, uint64_t bits, unsigned single);

@@ -353,7 +353,11 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         if (!op->native) {
             if (op->op == LABEL && !branch_label(op->target)) continue;
             if (typed_scalar_print(op)) touch(&ranges[op->a], pc, block, weight, false);
-            else if (whole_text && op->op == TEXT && op->dst > fn->arguments && !op->target && !op->reasons) {
+            else if (typed_integer_input(op)) {
+                if (op->a) ranges[op->a].pinned = true;
+                if (op->b) ranges[op->b].pinned = true;
+                touch(&ranges[op->dst], pc, block + 1, weight, true);
+            } else if (whole_text && op->op == TEXT && op->dst > fn->arguments && !op->target && !op->reasons) {
                 Range *r = &ranges[op->dst];
                 Storage *slot = &fn->storage[op->dst];
                 r->text_use = true;
