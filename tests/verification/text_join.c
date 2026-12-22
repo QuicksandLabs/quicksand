@@ -34,5 +34,15 @@ int main(void) {
         }
         assert(cursor == length);
     }
+    uintptr_t base = nondet_size_t(), address = nondet_size_t();
+    size_t copied = nondet_size_t() & MAX_LENGTH, offset = SIZE_MAX;
+    if (base && base <= UINTPTR_MAX - start) {
+        bool alias = address >= base && address <= base + start && copied <= base + start - address;
+        assert(checked_text_alias_offset(base, start, address, copied, &offset) == alias);
+        if (alias) {
+            assert(base + offset == address);
+            assert(offset <= start && copied <= start - offset);
+        } else assert(offset == SIZE_MAX);
+    }
     return 0;
 }

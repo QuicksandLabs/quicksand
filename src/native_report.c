@@ -215,14 +215,15 @@ static const char *instruction(Program *p, Instruction *op) {
                 dynamic |= stride == DYNAMIC_BYTE_STRIDE;
                 strided |= stride != DYNAMIC_BYTE_STRIDE && stride != (int32_t)typed_list_width(op->callee, j);
             }
-            return format("%s%s, typed argument frame ABI%s%s%s%s%s%s", op->callee->function->inlining == NOINLINE_CALL ? "noinline " : "call ",
+            return format("%s%s, typed argument frame ABI%s%s%s%s%s%s%s", op->callee->function->inlining == NOINLINE_CALL ? "noinline " : "call ",
                           op->callee->function->name->text, op->callee->typed_text_borrowed ? ", borrowed text leaf" : "",
                           op->callee->typed_list_arguments ? ", packed list arguments" : "",
                           op->callee->typed_text_result == TEXT_HOME_STATIC ? ", whole-text result (static)" :
                           op->callee->typed_text_result == TEXT_HOME_OWNED ? ", whole-text result" : "",
                           op->callee->typed_list_result ? ", packed list result" : "",
                           strided ? ", static borrowed byte stride" : "",
-                          dynamic ? ", 16-byte borrowed span, packed dynamic length/stride" : "");
+                          dynamic ? ", 16-byte borrowed span, packed dynamic length/stride" : "",
+                          op->callee->typed_text_spans ? ", 16-byte borrowed text span" : "");
         }
         if (op->callee->function->inlining == NOINLINE_CALL)
             return format("noinline %s", op->callee->function->name->text);
@@ -451,7 +452,8 @@ void native_report(Program *p, Instance *i) {
             TextKernel kernel = text_kernel(op);
             if (name && (kernel == TEXT_FIND || kernel == TEXT_COUNT || kernel == TEXT_CONTAINS) &&
                 i->storage[op->a].text_home && (!op->b || i->storage[op->b].text_home))
-                name = format("%s, whole-text header", name);
+                name = format("%s, %s", name, i->storage[op->a].text_home == TEXT_HOME_SPAN ||
+                    (op->b && i->storage[op->b].text_home == TEXT_HOME_SPAN) ? "borrowed text span" : "whole-text header");
         }
         if (!name) continue;
         printf("  line %u  %s", op->token->line, name);

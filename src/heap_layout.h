@@ -41,6 +41,20 @@ static inline bool checked_text_length(size_t first, size_t second, size_t *leng
 
 /*@ requires \valid(at);
     assigns *at;
+    ensures \result ==> base != 0 && address >= base && *at == address - base &&
+                         *at <= length && count <= length - *at;
+    ensures !\result ==> *at == \old(*at);
+*/
+static inline bool checked_text_alias_offset(uintptr_t base, size_t length, uintptr_t address, size_t count, size_t *at) {
+    if (!base || address < base) return false;
+    uintptr_t offset = address - base;
+    if (offset > length || count > length - offset) return false;
+    *at = (size_t)offset;
+    return true;
+}
+
+/*@ requires \valid(at);
+    assigns *at;
     behavior fits:
       assumes count <= length;
       ensures \result && *at + count <= length;

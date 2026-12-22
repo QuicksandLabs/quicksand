@@ -104,7 +104,7 @@ static void load(Encoder *e, unsigned reg, int slot, bool wide) {
     if (e->frame_mode == TYPED_BORROWED_SPILLS && typed_text_argument(e->function, slot - 1)) {
         if (!wide) fatal("narrow load of borrowed whole text");
         encode(e, reg >= 8 ? 0x4c : 0x48, 0x8b);
-        address_bytes(e, BX, reg, (unsigned)typed_argument_packet_offset(e->function->typed_list_arguments, (size_t)slot - 1));
+        address_bytes(e, BX, reg, (unsigned)typed_argument_packet_offset(typed_pair_arguments(e->function), (size_t)slot - 1));
         return;
     }
     Storage v = e->function->storage[slot];
@@ -1508,7 +1508,8 @@ static void count_bytes(Encoder *e, Instruction *op) {
         load_constant(e, AX, count);
         return;
     }
-    bool whole = source.text_home != TEXT_HOME_VALUE;
+    bool whole = source.text_home != TEXT_HOME_VALUE && source.text_home != TEXT_HOME_SPAN;
+    bool contiguous = whole || source.text_home == TEXT_HOME_SPAN;
     unsigned base = whole ? 0 : displacement(e, op->a);
     unsigned features = profile_features(e->profile ? e->profile : e->cpu);
     Label *scalar = allocate(sizeof(Label)), *done = allocate(sizeof(Label));
@@ -1519,7 +1520,7 @@ static void count_bytes(Encoder *e, Instruction *op) {
         encode(e, 0x8b, 0x0e, 0x48, 0x83, 0xc6, TEXT_PREFIX);
     } else {
         memory(e, 0x8b, SI, base);
-        memory(e, 0x8b, CX, base + 16);
+        memory(e, 0x8b, CX, base + (source.text_home == TEXT_HOME_SPAN ? 8 : 16));
         encode(e, 0x31, 0xc0);
     }
     encode(e, 0x85, 0xc9);
@@ -1529,7 +1530,7 @@ static void count_bytes(Encoder *e, Instruction *op) {
         bool dirty = e->upper_dirty;
         encode(e, 0x83, 0xf9, WIDE_FIND_BYTES);
         branch(e, 0x82, scalar);
-        if (!whole) {
+        if (!contiguous) {
             memory(e, 0x83, 7, base + 24);
             byte(e, 1);
             branch(e, 0x85, scalar);
@@ -1570,7 +1571,7 @@ static void count_bytes(Encoder *e, Instruction *op) {
     }
     mark(e, scalar);
     encode(e, 0x31, 0xd2, 0x80, 0x3e, needle, 0x0f, 0x94, 0xc2, 0x01, 0xd0);
-    if (whole) encode(e, 0x48, 0xff, 0xc6);
+    if (contiguous) encode(e, 0x48, 0xff, 0xc6);
     else memory(e, 0x03, SI, base + 24);
     encode(e, 0xff, 0xc9);
     branch(e, 0x85, scalar);
@@ -1669,7 +1670,9 @@ static void emit_machine_op(Encoder *e, Instruction *op) {
         break;
     }
     case LENGTH:
-        if (e->function->storage[op->a].text_home == TEXT_HOME_LITERAL)
+        if (e->function->storage[op->a].text_home == TEXT_HOME_SPAN)
+            memory(e, 0x8b, AX, displacement(e, op->a) + 8);
+        else if (e->function->storage[op->a].text_home == TEXT_HOME_LITERAL)
             load_constant(e, AX, e->function->storage[op->a].literal->imm);
         else if (e->function->storage[op->a].text_home) {
             Label *empty = allocate(sizeof(Label));

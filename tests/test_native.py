@@ -642,6 +642,83 @@ run()
         self.assertNotIn(b"noinline length, typed argument frame ABI", self.command("lower").stdout)
         self.assertEqual(self.command("run", stdin=b"abcdef\n").stdout, b"6 3\n")
 
+    def test_borrowed_text_span_predicates_and_whole_argument_parity(self):
+        self.source("""
+noinline inspect(tainted str text, str query) {
+    print(text,text.len(),text.count("b"),text.count(query),text == query,text.startswith(query),query in text,text.index("z") ?? -1)
+}
+noinline whole_len(tainted str text) { return text.len() }
+consume() {
+    text = read_line(stdin)
+    inspect(text[1:4],"bc")
+    inspect(text,"bc")
+    inspect(text[2:2],"")
+    print(whole_len(text))
+}
+consume()
+""")
+        report = self.command("lower").stdout
+        self.assertIn(b"noinline inspect, typed argument frame ABI, 16-byte borrowed text span", report)
+        self.assertIn(b"noinline whole_len, typed argument frame ABI, borrowed text leaf", report)
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        for name in (b"compare", b"affix", b"count", b"contains", b"find"):
+            self.assertIn(b"<rt_" + name + b"_text_span", listing)
+        self.assertIn(b"<rt_print_text_span>", listing)
+        self.assertEqual(self.command("run", stdin=b"abcabc\n").stdout,
+                         b"bca 3 1 1 false true true -1\nabcabc 6 2 2 false false true -1\n 0 0 1 true true true -1\n6\n")
+
+    def test_borrowed_utf8_span_keeps_encoding_checks(self):
+        self.source("""
+noinline show(tainted utf8 text) { print(text,text.len(),text.count("é"),text.startswith("h")) }
+consume() {
+    utf8 text = "héllo"
+    n = read_int(stdin)
+    show(text[:n])
+}
+consume()
+""")
+        self.assertIn(b"noinline show, typed argument frame ABI, 16-byte borrowed text span", self.command("lower").stdout)
+        self.assertEqual(self.command("run", stdin=b"3\n").stdout, "hé 3 1 true\n".encode())
+        self.assertIn(b"err at line 6: InvalidEncoding", self.command("run", stdin=b"2\n", status=1).stderr)
+
+    def test_borrowed_text_span_alias_forwarding_and_parse(self):
+        self.source("""
+noinline parse_number(tainted str text) { return int.parse(text) }
+noinline relay(tainted str text, bool other) {
+    saved = text
+    if other { saved = "7" }
+    return parse_number(saved)
+}
+noinline first(tainted str text) { return relay(text,false) }
+consume() {
+    text = read_line(stdin)
+    print(first(text),relay(text[1:3],false),relay(text[1:3],true))
+}
+consume()
+""")
+        report = self.command("lower").stdout
+        self.assertIn(b"noinline first, typed argument frame ABI", report)
+        self.assertIn(b"noinline relay, typed argument frame ABI, 16-byte borrowed text span", report)
+        self.assertIn(b"noinline parse_number, typed argument frame ABI, 16-byte borrowed text span", report)
+        self.assertEqual(self.command("run", stdin=b"1234\n").stdout, b"1234 23 7\n")
+
+    def test_borrowed_text_span_join_owned_result_and_growth(self):
+        self.source("""
+noinline decorate(tainted str text) {
+    saved = "[" + text + "]"
+    saved += text
+    return saved
+}
+consume() {
+    text = read_line(stdin)
+    print(decorate(text[1:4]), decorate(text))
+}
+consume()
+""")
+        self.assertIn(b"noinline decorate, typed argument frame ABI, whole-text result, 16-byte borrowed text span", self.command("lower").stdout)
+        self.assertIn(b"<rt_join_text_spans>", self.command("build", "--asm", "--no-cache").stdout)
+        self.assertEqual(self.command("run", stdin=b"abcabc\n").stdout, b"[bca]bca [abcabc]abcabc\n")
+
     def test_whole_text_leaf_borrows_native_argument_packet(self):
         self.source("""
 noinline measure(str text, int n) { return text.len() + n }

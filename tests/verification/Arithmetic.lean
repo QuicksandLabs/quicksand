@@ -468,4 +468,8 @@ theorem borrowedSubviewByteAccess (base first stride step index : Int) :
   simp only [Int.add_mul]
   rw [Int.add_assoc, Int.mul_assoc, Int.mul_comm stride step]
 
+theorem textSpanJoinRebasedAliasWithin (base before after offset count index : Nat)
+    (preserved : before ≤ after) (sourceWithin : offset + count ≤ before) (inside : index < count) :
+    base + offset + index < base + after := by omega
+
 end Quicksand

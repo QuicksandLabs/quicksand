@@ -509,16 +509,15 @@ static inline TextKernel text_kernel(Instruction *op) {
     return NO_TEXT_KERNEL;
 }
 
-enum { TEXT_HOME_VALUE, TEXT_HOME_LITERAL, TEXT_HOME_OWNED, TEXT_HOME_STATIC };
+enum { TEXT_HOME_VALUE, TEXT_HOME_LITERAL, TEXT_HOME_OWNED, TEXT_HOME_STATIC, TEXT_HOME_SPAN };
 enum { DYNAMIC_BYTE_STRIDE = INT32_MIN };
 
 typedef struct {
     unsigned offset;
     uint8_t reg;
     uint8_t length_reg : 5, list_home : 1, slice_home : 1, dynamic_slice : 1;
-    uint8_t vector_reg : 5, borrowed_list : 1;
+    uint8_t vector_reg : 4, borrowed_list : 1, text_home : 3;
     bool narrow : 1, packed : 1, vector : 1, inherited_layout : 1, memory_operand : 1, zero_offset : 1;
-    uint8_t text_home : 2;
     union {
         uint64_t immediate;
         int32_t slice_stride;
@@ -610,13 +609,13 @@ struct Instance {
     bool directives, thread_entry, tail_loop, compact_call, typed_arguments, typed_text_borrowed, typed_list_result, compact_raw_known, compact_raw_safe;
     uint16_t tail_slots;
     uint8_t reads_cpu, profile, suspension, compact_visit, typed_text_result;
-    uint64_t typed_text_arguments, typed_list_arguments;
+    uint64_t typed_text_arguments, typed_list_arguments, typed_text_spans;
     int32_t *typed_list_strides;
     Dispatch *entry_dispatch;
     Resource *resources;
     Storage *storage;
     uint16_t *pin_slots;
-    unsigned full_slots, whole_slots, static_text_slots, borrowed_list_slots, packed_slots, dynamic_slice_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
+    unsigned full_slots, whole_slots, static_text_slots, borrowed_span_slots, packed_slots, dynamic_slice_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
     Graph *graph;
     ResultUse *result_uses;
     struct StackUse *stack_args;
@@ -634,12 +633,21 @@ static inline bool typed_text_argument(Instance *i, int index) {
     return i->typed_arguments && (unsigned)index < 64 && (i->typed_text_arguments & (UINT64_C(1) << index));
 }
 
+static inline bool typed_text_span_argument(Instance *i, int index) {
+    return typed_text_argument(i, index) && (i->typed_text_spans & (UINT64_C(1) << index));
+}
+
+static inline uint64_t typed_pair_arguments(Instance *i) {
+    return i->typed_list_arguments | i->typed_text_spans;
+}
+
 static inline bool typed_list_argument(Instance *i, int index) {
     return i->typed_arguments && (unsigned)index < 64 &&
            (i->typed_list_arguments & (UINT64_C(1) << index));
 }
 
 unsigned typed_list_width(Instance *i, int index);
+unsigned text_span_parts(Instance *i, Instruction *op);
 
 static inline Type transfer_type(Instance *i) {
     return i->receiver_result ? i->receiver_result : i->result;

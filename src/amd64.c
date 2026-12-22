@@ -300,8 +300,33 @@ static void whole_text_address(Encoder *e, unsigned reg, int slot) {
 }
 
 static void whole_text_pointer(Encoder *e, unsigned reg, int slot) {
+    if (e->function->storage[slot].text_home == TEXT_HOME_SPAN) fatal("text span used as a whole header");
     if (e->function->storage[slot].text_home == TEXT_HOME_LITERAL) whole_text_address(e, reg, slot);
     else load_scalar(e, reg, slot);
+}
+
+static void text_span_words(Encoder *e, int slot, unsigned pointer, unsigned length) {
+    Storage source = e->function->storage[slot];
+    if (source.text_home == TEXT_HOME_LITERAL) {
+        literal_units(e, pointer, source.literal->text, source.literal->imm, 1);
+        load_constant(e, length, source.literal->imm);
+    } else if (source.text_home == TEXT_HOME_SPAN || source.text_home == TEXT_HOME_VALUE) {
+        unsigned base = displacement(e, slot);
+        frame_access(e, 0x8b, pointer, base);
+        frame_access(e, 0x8b, length, base + (source.text_home == TEXT_HOME_SPAN ? 8 : 16));
+    } else {
+        if (pointer >= 8 || pointer == length || pointer == SP || pointer == BP)
+            fatal("invalid whole text span registers");
+        whole_text_pointer(e, pointer, slot);
+        load_constant(e, length, 0);
+        Label *empty = allocate(sizeof(Label));
+        encode(e, 0x48, 0x85, 0xc0 | (pointer << 3) | pointer);
+        branch(e, 0x84, empty);
+        encode(e, length >= 8 ? 0x4c : 0x48, 0x8b);
+        address_bytes(e, pointer, length, 0);
+        encode(e, 0x48, 0x83, 0xc0 | pointer, TEXT_PREFIX);
+        mark(e, empty);
+    }
 }
 
 static void borrowed_span_words(Encoder *e, int slot, int32_t stride, unsigned width) {
@@ -739,7 +764,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                           op->op == CONCAT || op->op == TEXT_EXTEND || op->op == TEXT_JOIN) ?
                          e->function->storage[op->dst].text_home : TEXT_HOME_VALUE;
     if ((op->op == TEXT && text_home == TEXT_HOME_LITERAL) ||
-        (op->op == DROP && (text_home == TEXT_HOME_LITERAL || text_home == TEXT_HOME_STATIC))) return;
+        (op->op == DROP && (text_home == TEXT_HOME_LITERAL || text_home == TEXT_HOME_STATIC || text_home == TEXT_HOME_SPAN))) return;
     e->encoding = op->encoding;
     bool boundary = (!op->native && (op->op != LABEL || branch_label(op->target))) ||
                     op->op == APPEND || op->op == SET || op->op == ROW_SET || op->op == IF_TRUE ||
@@ -846,6 +871,21 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         invoke_helper(e, op, rt_drop_whole_text);
         return;
     }
+    if (op->op == TEXT && text_home == TEXT_HOME_SPAN) {
+        unsigned base = displacement(e, op->dst);
+        literal_units(e, AX, op->text, op->imm, 1);
+        load_constant(e, DX, op->imm);
+        frame_access(e, 0x89, AX, base);
+        frame_access(e, 0x89, DX, base + 8);
+        return;
+    }
+    if (op->op == COPY && text_home == TEXT_HOME_SPAN) {
+        unsigned base = displacement(e, op->dst);
+        text_span_words(e, op->a, AX, DX);
+        frame_access(e, 0x89, AX, base);
+        frame_access(e, 0x89, DX, base + 8);
+        return;
+    }
     if (op->op == TEXT && text_home == TEXT_HOME_STATIC) {
         text_reference(e, AX, text_data(e, op->text, op->imm, 1) - sizeof(uint64_t));
         store_scalar(e, op->dst, AX);
@@ -881,6 +921,32 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         address(e, SI, op->dst);
         load_constant(e, DX, (unsigned)op->imm);
         invoke_helper(e, op, rt_input_whole);
+        check(e, op->target);
+        return;
+    }
+    unsigned span_parts = text_span_parts(e->function, op);
+    if (span_parts) {
+        unsigned reserve = (unsigned)typed_argument_bytes(2 * span_parts);
+        if (reserve > e->function->call_stack_bytes || e->temporary_stack) fatal("invalid byte span join packet");
+        location(e, op->token);
+        adjust_frame(e, reserve, true);
+        e->temporary_stack = reserve;
+        for (unsigned j = 0; j < span_parts; ++j) {
+            int slot = op->op == TEXT_JOIN ? op->a + (int)j : ((op->op == TEXT_EXTEND || j) ? op->b : op->a);
+            text_span_words(e, slot, AX, DX);
+            encode(e, 0x48, 0x89);
+            address_bytes(e, SP, AX, j * 16);
+            encode(e, 0x48, 0x89);
+            address_bytes(e, SP, DX, j * 16 + 8);
+        }
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        encode(e, 0x48, 0x89, 0xe2);
+        load_constant(e, CX, op->op == TEXT_JOIN ? (unsigned)op->imm :
+                                      span_parts | (op->op == TEXT_EXTEND ? GROW_TEXT : 0));
+        invoke_helper(e, op, rt_join_text_spans);
+        adjust_frame(e, reserve, false);
+        e->temporary_stack = 0;
         check(e, op->target);
         return;
     }
@@ -940,6 +1006,32 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         return;
     }
     TextKernel kernel = text_kernel(op);
+    if ((kernel == TEXT_COMPARE || kernel == TEXT_AFFIX || kernel == TEXT_FIND ||
+         kernel == TEXT_COUNT || kernel == TEXT_CONTAINS) &&
+        (e->function->storage[op->a].text_home == TEXT_HOME_SPAN ||
+         e->function->storage[op->b].text_home == TEXT_HOME_SPAN)) {
+#define SPAN_ROUTINES(name) {name, name##_target, name##_auto}
+        static const size_t routines[][3] = {
+            [TEXT_COMPARE] = SPAN_ROUTINES(rt_compare_text_span),
+            [TEXT_AFFIX] = SPAN_ROUTINES(rt_affix_text_span),
+            [TEXT_FIND] = SPAN_ROUTINES(rt_find_text_span),
+            [TEXT_COUNT] = SPAN_ROUTINES(rt_count_text_span),
+            [TEXT_CONTAINS] = SPAN_ROUTINES(rt_contains_text_span)
+        };
+#undef SPAN_ROUTINES
+        if (kernel == TEXT_FIND) location(e, op->token);
+        runtime_context(e, op);
+        text_span_words(e, op->a, SI, DX);
+        text_span_words(e, op->b, CX, 8);
+        if (kernel != TEXT_FIND && kernel != TEXT_COUNT) load_constant(e, 9, (unsigned)op->imm);
+        invoke_helper(e, op, routines[kernel][text_variant(e, narrow_helper(e, op))]);
+        if (kernel == TEXT_FIND) {
+            encode(e, 0x85, 0xd2);
+            branch(e, 0x85, op->target);
+        }
+        store_scalar(e, op->dst, AX);
+        return;
+    }
     if ((kernel == TEXT_COMPARE || kernel == TEXT_AFFIX || kernel == TEXT_FIND ||
          kernel == TEXT_COUNT || kernel == TEXT_CONTAINS) &&
         e->function->storage[op->a].text_home && e->function->storage[op->b].text_home) {
@@ -1238,6 +1330,11 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             address(e, SI, op->a);
             address(e, DX, op->b);
             load_constant(e, CX, (unsigned)op->imm);
+        } else if (e->function->storage[op->a].text_home == TEXT_HOME_SPAN) {
+            routine = rt_parse_int;
+            text_span_words(e, op->a, SI, DX);
+            load_constant(e, CX, 1);
+            load_constant(e, 8, (unsigned)op->imm);
         } else if (e->function->storage[op->a].text_home) {
             routine = rt_parse_whole_int;
             whole_text_pointer(e, SI, op->a);
@@ -1254,6 +1351,14 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         encode(e, 0x85, 0xd2);
         branch(e, 0x85, op->target);
         store_scalar(e, op->dst, AX);
+        return;
+    }
+    if (op->op == PRINT && e->function->storage[op->a].text_home == TEXT_HOME_SPAN) {
+        location(e, op->token);
+        runtime_context(e, op);
+        text_span_words(e, op->a, SI, DX);
+        invoke_helper(e, op, e->threaded && (op->imm & END_PRINT) ? rt_thread_print_span_end : rt_print_text_span);
+        check(e, op->target);
         return;
     }
     if (op->op == PRINT && (e->function->storage[op->a].text_home)) {
@@ -1608,7 +1713,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         }
         if (op->callee->typed_arguments) {
             bool direct = typed_argument_direct(e->function, op);
-            unsigned reserve = direct ? 0 : (unsigned)typed_argument_packet_bytes(op->callee->typed_list_arguments,
+            unsigned reserve = direct ? 0 : (unsigned)typed_argument_packet_bytes(typed_pair_arguments(op->callee),
                                                                                   (size_t)op->callee->arguments);
             if (reserve > e->function->call_stack_bytes || e->temporary_stack || op->dispatch)
                 fatal("invalid typed argument frame");
@@ -1617,10 +1722,18 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             if (!direct) {
                 for (int j = 0; j < op->callee->arguments; ++j) {
                     int slot = op->a + j;
-                    unsigned offset = (unsigned)typed_argument_packet_offset(op->callee->typed_list_arguments, (size_t)j);
+                    unsigned offset = (unsigned)typed_argument_packet_offset(typed_pair_arguments(op->callee), (size_t)j);
                     if (typed_list_argument(op->callee, j)) {
                         borrowed_span_words(e, slot, op->callee->typed_list_strides[j],
                                             typed_list_width(op->callee, j));
+                        encode(e, 0x48, 0x89);
+                        address_bytes(e, SP, AX, offset);
+                        encode(e, 0x48, 0x89);
+                        address_bytes(e, SP, DX, offset + sizeof(uint64_t));
+                        continue;
+                    }
+                    if (typed_text_span_argument(op->callee, j)) {
+                        text_span_words(e, slot, AX, DX);
                         encode(e, 0x48, 0x89);
                         address_bytes(e, SP, AX, offset);
                         encode(e, 0x48, 0x89);
@@ -1764,6 +1877,8 @@ static bool last_copy(Encoder *e, Instruction *op) {
     return op->op == COPY && !op->native && drop && drop->op == DROP &&
            op->a && op->a == drop->dst && op->a != op->dst && owned_type(op->imm) &&
            (!e->function->storage[op->dst].borrowed_list || e->function->storage[op->a].borrowed_list) &&
+           (e->function->storage[op->dst].text_home != TEXT_HOME_SPAN ||
+            e->function->storage[op->a].text_home != TEXT_HOME_OWNED) &&
            e->frame_mode == FULL_FRAME && !e->reporting && op->profile == drop->profile &&
            !op->target && !drop->target && !op->reasons && !drop->reasons &&
            !op->inactive && !drop->inactive && !op->pins && !drop->pins;
@@ -1930,7 +2045,7 @@ static void function(Encoder *e, Instance *i) {
     if (!borrow && i->arguments) encode(e, 0x48, 0x89, 0xde);
     if (frame && e->frame_base == BX) encode(e, 0x48, 0x89, 0xe3);
     _Static_assert(SLOT_SIZE == 32, "two 16-byte stores per frame slot");
-    unsigned text_slots = i->whole_slots + i->static_text_slots + 2 * (i->packed_slots + i->borrowed_list_slots) +
+    unsigned text_slots = i->whole_slots + i->static_text_slots + 2 * (i->packed_slots + i->borrowed_span_slots) +
                           3 * i->dynamic_slice_slots;
     if (leaf) {
         if (!borrow && i->arguments && !i->typed_arguments) {
@@ -1979,8 +2094,8 @@ static void function(Encoder *e, Instance *i) {
         if (i->typed_arguments) {
             if (e->frame_mode == TYPED_BORROWED_SPILLS && typed_text_argument(i, j - 1)) continue;
             unsigned base = e->frame_mode == TYPED_BORROWED_SPILLS ? BX : SI;
-            unsigned offset = (unsigned)typed_argument_packet_offset(i->typed_list_arguments, (size_t)j - 1);
-            if (typed_list_argument(i, j - 1)) {
+            unsigned offset = (unsigned)typed_argument_packet_offset(typed_pair_arguments(i), (size_t)j - 1);
+            if (typed_list_argument(i, j - 1) || typed_text_span_argument(i, j - 1)) {
                 encode(e, 0x48, 0x8b);
                 address_bytes(e, base, AX, offset);
                 frame_access(e, 0x89, AX, displacement(e, j));

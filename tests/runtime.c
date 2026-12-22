@@ -796,6 +796,56 @@ static void whole_text_comparisons(State *s) {
     assert(!s->heap && !s->tag);
 }
 
+static void borrowed_text_spans(State *s) {
+    static const unsigned char first[] = {'a', 0, 'b', 'a', 0, 'b'};
+    static const unsigned char query[] = {'a', 0, 'b'};
+    assert(rt_compare_text_span(s, NULL, 0, NULL, 0, EQ << 8));
+    assert(rt_compare_text_span(s, first, 6, query, 3, GT << 8));
+    assert(rt_compare_text_span_auto(s, first, 3, query, 3, EQ << 8));
+    assert(rt_affix_text_span(s, first, 6, query, 3, STARTS));
+    assert(rt_affix_text_span_auto(s, first, 6, query, 3, ENDS));
+    assert(rt_count_text_span(s, first, 6, query, 3) == 2);
+    assert(rt_count_text_span_auto(s, first, 6, query, 1) == 2);
+    assert(rt_contains_text_span(s, query, 3, first, 6, 0));
+    assert(!rt_contains_text_span_auto(s, query, 3, first, 6, 1));
+    ScalarNumber found = rt_find_text_span(s, first + 1, 5, query, 3);
+    assert(!found.reason && found.bits == 2);
+    found = rt_find_text_span_auto(s, first, 2, query, 3);
+    assert(found.reason == R_ABSENT && s->problem == R_ABSENT);
+    rt_catch(s, NULL);
+    unsigned char *out = NULL, *alias = NULL;
+    TextBytes parts[] = {{(uintptr_t)first, 3}, {(uintptr_t)(first + 3), 3}};
+    assert(rt_join_text_spans(s, &out, parts, 2) == OK);
+    assert(whole_text_length(out) == 6 && !memcmp(whole_text_chars(out), first, 6));
+    rt_copy_whole_text(&alias, &out);
+    TextBytes suffix[] = {{(uintptr_t)(whole_text_chars(out) + 1), 2}, {(uintptr_t)query, 3}};
+    assert(rt_join_text_spans(s, &out, suffix, GROW_TEXT | 2) == OK);
+    assert(whole_text_length(out) == 11 && !memcmp(whole_text_chars(out), "a\0ba\0b\0ba\0b", 11));
+    assert(whole_text_length(alias) == 6 && !memcmp(whole_text_chars(alias), first, 6));
+    size_t limit = *heap_limit(s), used = s->heap;
+    unsigned char *held = out;
+    static const unsigned char large[4096] = {0};
+    TextBytes too_large = {(uintptr_t)large, sizeof(large)};
+    *heap_limit(s) = used;
+    assert(rt_join_text_spans(s, &out, &too_large, GROW_TEXT | 1) == ERROR && s->problem == E_MEMORY);
+    assert(out == held && s->heap == used && whole_text_length(out) == 11);
+    rt_catch(s, NULL);
+    *heap_limit(s) = limit;
+    rt_drop_whole_text(&alias);
+    rt_drop_whole_text(&out);
+    assert(!s->heap);
+    size_t length = DIRECT_THRESHOLD + 200;
+    assert(reserve_whole_text(s, &out, length, length));
+    memcpy(out, &length, TEXT_PREFIX);
+    memset(whole_text_chars(out), 42, length);
+    TextBytes same = {(uintptr_t)(whole_text_chars(out) + 1), length - 1};
+    assert(rt_join_text_spans(s, &out, &same, GROW_TEXT | 1) == OK);
+    assert(whole_text_length(out) == 2 * length - 1);
+    for (size_t j = 0; j < 2 * length - 1; ++j) assert(whole_text_chars(out)[j] == 42);
+    rt_drop_whole_text(&out);
+    assert(!s->heap);
+}
+
 static void whole_text_operations(State *s) {
     struct { size_t length; unsigned char bytes[3]; } one = {3, {'a', 0, 'b'}};
     struct { size_t length; unsigned char bytes[2]; } two = {2, {'c', 'd'}};
@@ -2926,6 +2976,7 @@ static void scalar_output(void) {
     assert(rt_print_flag(&s, 0) == ERROR && s.problem == E_WRITE);
     assert(rt_print_float(&s, bits_real(2.5), 0) == ERROR && s.problem == E_WRITE);
     assert(rt_print_whole(&s, (const unsigned char *)&whole) == ERROR && s.problem == E_WRITE);
+    assert(rt_print_text_span(&s, (const unsigned char *)"x", 1) == ERROR && s.problem == E_WRITE);
     assert(rt_print_packed_i8(&s, packed_data(&xs), xs.length) == ERROR && s.problem == E_WRITE);
     assert(rt_print_packed_f32(&s, packed_data(&ys), ys.length) == ERROR && s.problem == E_WRITE);
     rt_drop_packed(&xs);
@@ -2965,6 +3016,7 @@ int main(void) {
     whole_input(&s);
     whole_text_operations(&s);
     whole_text_comparisons(&s);
+    borrowed_text_spans(&s);
     diagnostic_payload(&s);
     page_churn(&s);
     direct_growth(&s);

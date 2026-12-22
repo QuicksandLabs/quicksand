@@ -53,6 +53,13 @@ typedef struct {
     uint64_t length_stride;
 } BorrowedSpan;
 
+typedef struct {
+    uintptr_t address;
+    size_t length;
+} TextBytes;
+
+_Static_assert(sizeof(TextBytes) == 16 && offsetof(TextBytes, length) == 8, "borrowed byte text span layout");
+
 _Static_assert(sizeof(BorrowedSpan) == 16 && offsetof(BorrowedSpan, length_stride) == 8,
                "borrowed scalar span packet layout");
 
@@ -618,6 +625,16 @@ void rt_copy_whole_text(unsigned char **dst, unsigned char **src);
 void rt_move_whole_text(unsigned char **dst, unsigned char **src);
 int rt_input_whole(State *s, unsigned char **dst, unsigned max);
 ScalarNumber rt_parse_whole_int(State *s, unsigned char *header, Type type);
+#define DECLARE_TEXT_SPAN_KERNELS(suffix) \
+uint64_t rt_compare_text_span##suffix(State *, const unsigned char *, size_t, const unsigned char *, size_t, unsigned); \
+uint64_t rt_affix_text_span##suffix(State *, const unsigned char *, size_t, const unsigned char *, size_t, unsigned); \
+ScalarNumber rt_find_text_span##suffix(State *, const unsigned char *, size_t, const unsigned char *, size_t); \
+uint64_t rt_count_text_span##suffix(State *, const unsigned char *, size_t, const unsigned char *, size_t); \
+uint64_t rt_contains_text_span##suffix(State *, const unsigned char *, size_t, const unsigned char *, size_t, unsigned);
+DECLARE_TEXT_SPAN_KERNELS()
+DECLARE_TEXT_SPAN_KERNELS(_target)
+DECLARE_TEXT_SPAN_KERNELS(_auto)
+#undef DECLARE_TEXT_SPAN_KERNELS
 uint64_t rt_compare_whole(State *s, unsigned char *a, unsigned char *b, unsigned info);
 uint64_t rt_compare_whole_target(State *s, unsigned char *a, unsigned char *b, unsigned info);
 uint64_t rt_compare_whole_auto(State *s, unsigned char *a, unsigned char *b, unsigned info);
@@ -634,6 +651,7 @@ ScalarNumber rt_find_whole_auto(State *s, unsigned char *text, unsigned char *ne
 uint64_t rt_count_whole_auto(State *s, unsigned char *text, unsigned char *needle);
 uint64_t rt_contains_whole_auto(State *s, unsigned char *needle, unsigned char *text, unsigned invert);
 int rt_join_whole(State *s, unsigned char **dst, unsigned char *const *parts, unsigned info);
+int rt_join_text_spans(State *s, unsigned char **dst, const TextBytes *parts, unsigned info);
 int rt_concat_whole(State *s, unsigned char **dst, unsigned char *a, unsigned char *b);
 int rt_extend_whole(State *s, unsigned char **dst, unsigned char *suffix);
 int rt_text_extend(State *s, Value *dst, Value *source, Value *suffix);
@@ -667,8 +685,10 @@ Reason format_wide(unsigned char *out, size_t *pos, Value v, Type type);
 bool write_all(int fd, Value text);
 int rt_output_zf(int fd, const unsigned char *data, size_t length);
 int rt_print_whole(State *s, const unsigned char *header);
+int rt_print_text_span(State *s, const unsigned char *text, size_t length);
 #ifdef QS_THREADS
 int rt_thread_print_whole_end(State *s, const unsigned char *header);
+int rt_thread_print_span_end(State *s, const unsigned char *text, size_t length);
 #endif
 ScalarNumber rt_input_int(State *s, unsigned info);
 ScalarNumber rt_parse_int(State *s, const unsigned char *text, int64_t length, int64_t stride, Type type);
