@@ -46,6 +46,24 @@ SUM_PROTOTYPES(f32);
 SUM_PROTOTYPES(f64);
 #undef SUM_PROTOTYPES
 
+typedef ScalarNumber PackedSum(State *, const PackedList *);
+typedef int GenericSum(State *, Value *, Value *);
+typedef uint64_t PackedWrap(State *, const PackedList *, unsigned);
+#define PACKED_SUM_PROTOTYPES(name) PackedSum rt_sum_packed_##name; GenericSum rt_sum_##name
+PACKED_SUM_PROTOTYPES(i8);
+PACKED_SUM_PROTOTYPES(u8);
+PACKED_SUM_PROTOTYPES(i16);
+PACKED_SUM_PROTOTYPES(u16);
+PACKED_SUM_PROTOTYPES(i32);
+PACKED_SUM_PROTOTYPES(u32);
+PACKED_SUM_PROTOTYPES(i64);
+PACKED_SUM_PROTOTYPES(u64);
+PACKED_SUM_PROTOTYPES(f32);
+PACKED_SUM_PROTOTYPES(f64);
+#undef PACKED_SUM_PROTOTYPES
+PackedWrap rt_wrap_packed8, rt_wrap_packed16, rt_wrap_packed32, rt_wrap_packed64;
+
+
 static uint64_t seed = 0x91ec17210967ull;
 
 static int switch_frames(State *s, Value *dst, Value *args, Value *exchange) {
@@ -1046,6 +1064,96 @@ static void packed_lists(State *s) {
     }
 }
 
+static void packed_list_layout(State *s) {
+    State reference = {.limit = MAX_HEAP};
+    for (Type t = BOOL; t <= F64; ++t) {
+        Type type = LIST | t;
+        size_t width = element_bytes(t);
+        PackedList xs = {0}, saved = {0}, moved = {0};
+        Value generic = {0};
+        assert(!rt_new_packed(s, &xs, type));
+        assert(!allocate_value(&reference, &generic, 0, type));
+        assert(!xs.allocation && !xs.length && !s->heap);
+        for (size_t i = 0; i < 8193; ++i) {
+            uint64_t bits = random_bits();
+            if (t == BOOL) bits &= 1;
+            else if (integer(t)) bits = normalize(t, bits);
+            else bits = bits_real((double)(float)((int)i - 3000) * 0.25);
+            assert(!rt_push_packed(s, &xs, bits, type));
+            assert(!rt_append(&reference, &generic, &(Value){.bits = bits}, NULL, type));
+            assert(xs.length == (size_t)generic.length && s->heap == reference.heap);
+        }
+        assert(!memcmp(packed_data(&xs), data(generic), xs.length * width));
+        if (t != BOOL) {
+            static PackedSum *const packed_sums[] = {rt_sum_packed_i8, rt_sum_packed_u8, rt_sum_packed_i16,
+                rt_sum_packed_u16, rt_sum_packed_i32, rt_sum_packed_u32, rt_sum_packed_i64, rt_sum_packed_u64,
+                rt_sum_packed_f32, rt_sum_packed_f64};
+            static GenericSum *const generic_sums[] = {rt_sum_i8, rt_sum_u8, rt_sum_i16, rt_sum_u16,
+                rt_sum_i32, rt_sum_u32, rt_sum_i64, rt_sum_u64, rt_sum_f32, rt_sum_f64};
+            Value sum = {0};
+            ScalarNumber p = packed_sums[t - I8](s, &xs);
+            int status = generic_sums[t - I8](&reference, &sum, &generic);
+            assert((p.reason == R_OK) == (status == OK));
+            if (status) {
+                assert(p.reason == reference.problem && s->problem == reference.problem);
+                rt_catch(s, NULL);
+                rt_catch(&reference, NULL);
+            } else assert(p.bits == sum.bits);
+            if (integer(t)) {
+                static PackedWrap *const wraps[] = {rt_wrap_packed8, rt_wrap_packed16, rt_wrap_packed32, rt_wrap_packed64};
+                static Operation *const old[] = {rt_wrap8, rt_wrap16, rt_wrap32, rt_wrap64};
+                unsigned lane = (t - I8) / 2;
+                assert(!old[lane](&reference, &sum, &generic, NULL, type | WRAP));
+                assert(wraps[lane](s, &xs, type | WRAP) == sum.bits);
+            }
+        }
+        rt_copy_packed(&saved, &xs);
+        rt_copy_packed(&saved, &saved);
+        Allocation *old = xs.allocation;
+        size_t limit = *heap_limit(s);
+        *heap_limit(s) = s->heap;
+        assert(rt_push_packed(s, &xs, 0, type) == ERROR && s->problem == E_MEMORY);
+        assert(xs.allocation == old && saved.allocation == old && xs.length == 8193);
+        rt_catch(s, NULL);
+        *heap_limit(s) = limit;
+        assert(!rt_set_packed(s, &xs, 0, UINT64_MAX, type | RELATIVE));
+        assert(xs.allocation != old && saved.allocation == old);
+        assert(!memcmp(packed_data(&saved), data(generic), saved.length * width));
+        assert(!memcmp(packed_data(&xs), packed_data(&saved), (xs.length - 1) * width));
+        assert(!rt_clone_packed(s, &moved, &saved, type));
+        assert(moved.allocation != saved.allocation && moved.length == saved.length);
+        assert(!memcmp(packed_data(&moved), packed_data(&saved), saved.length * width));
+        assert(rt_set_packed(s, &xs, 0, UINT64_MAX, type) == PANIC && s->problem == P_INDEX);
+        rt_catch(s, NULL);
+        rt_move_packed(&moved, &xs);
+        assert(!xs.allocation && !xs.length && moved.length == 8193);
+        rt_drop_packed(&moved);
+        rt_drop_packed(&saved);
+        release(generic);
+        assert(!s->heap && !reference.heap);
+    }
+    shutdown_heap(&reference);
+    Frame frame;
+    struct { unsigned char *text[1]; PackedList lists[2]; } only = {0};
+    assert((size_t)((unsigned char *)&only.lists[0] - (unsigned char *)&only) == packed_slot_offset(0, 1, 0));
+    assert(sizeof(only) == packed_slot_offset(0, 1, 2));
+    assert(rt_reserve_default(s, sizeof(only) + sizeof(frame), &frame) == OK);
+    assert(reserve_whole_text(s, &only.text[0], 17, 17));
+    assert(!rt_new_packed(s, &only.lists[0], LIST | I32 | (8 << 8)));
+    assert(!rt_push_packed(s, &only.lists[0], 42, LIST | I32));
+    rt_copy_packed(&only.lists[1], &only.lists[0]);
+    assert(failure(s, E_BAD_VALUE) == ERROR);
+    assert(rt_leave_packed_only(s, only.text, 1, 2) == ERROR && !s->heap && !s->stack);
+    rt_catch(s, NULL);
+    struct { Value generic[1]; unsigned char *text[1]; PackedList list[1]; } mixed = {0};
+    assert((size_t)((unsigned char *)&mixed.list[0] - (unsigned char *)&mixed) == packed_slot_offset(1, 1, 0));
+    assert(rt_reserve_default(s, sizeof(mixed) + sizeof(frame), &frame) == OK);
+    assert(!allocate_value(s, &mixed.generic[0], 8, STR));
+    assert(reserve_whole_text(s, &mixed.text[0], 17, 17));
+    assert(!rt_new_packed(s, &mixed.list[0], LIST | F64 | (8 << 8)));
+    assert(rt_leave_packed(s, mixed.generic, 1, 1, 1) == OK && !s->heap && !s->stack);
+}
+
 static void nested_lists(State *s) {
     Type row = LIST | I32, matrix = row + LIST_LEVEL;
     Value cells = {0}, rows = {0};
@@ -2029,6 +2137,7 @@ int main(void) {
     stack_packs(&s);
     fixed_arrays(&s);
     packed_lists(&s);
+    packed_list_layout(&s);
     nested_lists(&s);
     table_tests(&s);
     sample_tests();

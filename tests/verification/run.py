@@ -17,7 +17,7 @@ INVENTORY = (
      "Relate all IR transfers and emitted arithmetic to the source model"),
     ("Native instruction selection and code layout", "Bounded C encoding and relocation harnesses; EVA and WP relocation checks",
      "Prove register assignment, complete lowering, ELF assembly and cross-target execution"),
-    ("Typed native frame storage", "Lean slot-boundary, zero-fill, descriptor-free frame and copy/move reference-count, static-pointer region, text-growth and affix arithmetic, discarded-outcome models; bounded C frame, text-length and affix arithmetic, direct C and emitted ABI tests",
+    ("Typed native frame storage", "Lean slot-boundary, packed-list slot disjointness, zero-fill, descriptor-free frame and copy/move reference-count, static-pointer region, text-growth and affix arithmetic, discarded-outcome models; bounded C frame, packed-list slot, text-length and affix arithmetic, direct C and emitted ABI tests",
      "Prove slot classification, pointer lifetime and cleanup against actual emitted code"),
     ("Cache and incremental builds", "Cold/warm equivalence tests and artifact validation",
      "Sound invalidation and validated reuse relative to clean compilation"),

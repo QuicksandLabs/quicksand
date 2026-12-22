@@ -42,6 +42,13 @@ typedef struct {
     int64_t stride;
 } Value;
 
+typedef struct {
+    Allocation *allocation;
+    size_t length;
+} PackedList;
+
+_Static_assert(sizeof(PackedList) == 2 * sizeof(uintptr_t), "packed scalar list layout");
+
 static inline bool borrowed_rows(Value v) {
     return !v.owner && v.stride > UINT32_MAX;
 }
@@ -217,6 +224,10 @@ static inline const RowLayout *managed_layout(const Allocation *p) {
 static inline void set_managed_layout(Allocation *p, const RowLayout *layout) {
     _Static_assert(MANAGED_PREFIX >= sizeof(size_t) + sizeof(layout), "managed collection layout");
     __builtin_memcpy(p->data + sizeof(size_t), &layout, sizeof(layout));
+}
+
+static inline unsigned char *packed_data(const PackedList *list) {
+    return list->allocation ? list->allocation->data : NULL;
 }
 
 static inline unsigned char *data(Value v) {
@@ -441,6 +452,8 @@ int rt_leave_empty(State *s);
 int rt_leave_owned(State *s, unsigned char **owned, size_t whole);
 int rt_leave_whole_plain(State *s, Value *frame, size_t slots, size_t whole);
 int rt_leave_whole(State *s, Value *frame, size_t slots, size_t whole);
+int rt_leave_packed(State *s, Value *frame, size_t slots, size_t whole, size_t packed);
+int rt_leave_packed_only(State *s, unsigned char **frame, size_t whole, size_t packed);
 int rt_tail_begin(State *s, Value *dst, Value *args, TailEntry fn, unsigned slots);
 int rt_tail_leave(State *s, Value *frame, size_t slots, Value *exchange, Value *args, unsigned count);
 void cleanup_entry(State *s, Entry run, Value *value);
@@ -463,6 +476,14 @@ int rt_db_open(State *s, Value *dst, Value *handle, Value *unused, unsigned coun
 int rt_db_read(State *s, Value *dst, Value *receiver, Value *key, unsigned count);
 int rt_db_write(State *s, Value *key, Value *receiver, Value *values, unsigned count);
 int allocate_value(State *s, Value *dst, size_t length, Type type);
+void release_packed(PackedList list);
+void rt_drop_packed(PackedList *list);
+void rt_copy_packed(PackedList *dst, const PackedList *src);
+void rt_move_packed(PackedList *dst, PackedList *src);
+int rt_new_packed(State *s, PackedList *dst, unsigned info);
+int rt_clone_packed(State *s, PackedList *dst, const PackedList *src, Type type);
+int rt_push_packed(State *s, PackedList *list, uint64_t bits, Type type);
+int rt_set_packed(State *s, PackedList *list, uint64_t bits, uint64_t index, unsigned flags);
 bool reserve_units(State *s, Value *text, size_t needed, size_t max, size_t width);
 bool reserve_text(State *s, Value *text, size_t needed, size_t max);
 bool reserve_whole_text(State *s, unsigned char **header, size_t needed, size_t max);

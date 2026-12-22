@@ -620,14 +620,15 @@ static void zero_upper(Encoder *e, Instruction *op, const char *where) {
     e->upper_dirty = false;
 }
 
-static bool tight_native_loop(const Instruction *head) {
-    if (!head->target->counted || head->target->alignment) return false;
-    unsigned remaining = 32;
+static unsigned native_loop_alignment(const Instruction *head) {
+    if (!head->target->counted || head->target->alignment) return 0;
+    unsigned remaining = 32, alignment = 32;
     for (const Instruction *op = head->next; op && remaining; op = op->next, --remaining) {
-        if ((op->op == JUMP || op->op == IF_COMPARE) && op->target == head->target) return true;
-        if (!op->native && op->op != LABEL && op->op != JUMP && op->op != CHECK_SCOPE) return false;
+        if ((op->op == JUMP || op->op == IF_COMPARE) && op->target == head->target) return alignment;
+        if (!op->native && op->op != LABEL && op->op != JUMP && op->op != CHECK_SCOPE) return 0;
+        if (op->op == APPEND || op->op == SET || op->op == ROW_SET) alignment = 64;
     }
-    return false;
+    return 0;
 }
 
 static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
@@ -660,6 +661,47 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         frame_access(e, 0x8b, AX, src);
         frame_access(e, 0x8b, CX, src + 16);
         store_view(e, op->dst);
+        return;
+    }
+    if (op->op == DROP && e->function->storage[op->dst].list_home) {
+        if (op->pins) preserve_pins(e, op->pins, false);
+        address(e, DI, op->dst);
+        invoke_helper(e, op, rt_drop_packed);
+        return;
+    }
+    if (op->op == COPY && (e->function->storage[op->dst].list_home || e->function->storage[op->a].list_home)) {
+        if (!e->function->storage[op->dst].list_home || !e->function->storage[op->a].list_home)
+            fatal("invalid packed list copy");
+        if (op->pins) preserve_pins(e, op->pins, false);
+        address(e, DI, op->dst);
+        address(e, SI, op->a);
+        invoke_helper(e, op, transfer ? rt_move_packed : rt_copy_packed);
+        unsigned length = e->function->storage[op->dst].length_reg;
+        if (length) frame_access(e, 0x8b, length, displacement(e, op->dst) + 8);
+        return;
+    }
+    if (op->op == CLONE && e->function->storage[op->dst].list_home) {
+        if (!e->function->storage[op->a].list_home) fatal("invalid packed list clone");
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        address(e, DX, op->a);
+        load_constant(e, CX, (unsigned)op->imm);
+        invoke_helper(e, op, rt_clone_packed);
+        check(e, op->target);
+        unsigned length = e->function->storage[op->dst].length_reg;
+        if (length) frame_access(e, 0x8b, length, displacement(e, op->dst) + 8);
+        return;
+    }
+    if (op->op == NEW_LIST && e->function->storage[op->dst].list_home) {
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        load_constant(e, DX, (unsigned)op->imm);
+        invoke_helper(e, op, rt_new_packed);
+        check(e, op->target);
+        unsigned length = e->function->storage[op->dst].length_reg;
+        if (length) frame_access(e, 0x8b, length, displacement(e, op->dst) + 8);
         return;
     }
     if (op->op == DROP && text_home == TEXT_HOME_OWNED) {
@@ -734,6 +776,35 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         whole_text_pointer(e, DX, op->b);
         load_constant(e, CX, (unsigned)op->imm);
         invoke_helper(e, op, routines[text_variant(e, narrow_helper(e, op))]);
+        store_scalar(e, op->dst, AX);
+        return;
+    }
+    if (op->op == REDUCE && e->function->storage[op->a].list_home) {
+        if ((op->imm >> 8) != SUM || op->b || op->c) fatal("invalid packed list reduction");
+        Type item = element(instruction_type(op->imm));
+        runtime_context(e, op);
+        address(e, SI, op->a);
+        if (item & WRAP) {
+            static const size_t wide[] = {rt_wrap_packed8, rt_wrap_packed16, rt_wrap_packed32, rt_wrap_packed64};
+            static const size_t small[] = {rt_narrow_packed8, rt_narrow_packed16, rt_narrow_packed32, rt_narrow_packed64};
+            unsigned lane = ((unqualified(item) & ~WRAP) - I8) / 2;
+            if (lane >= 4) fatal("invalid packed wrapping reduction");
+            load_constant(e, DX, (unsigned)op->imm);
+            invoke_helper(e, op, narrow_helper(e, op) ? small[lane] : wide[lane]);
+        } else {
+            static const size_t sums[] = {
+                rt_sum_packed_i8, rt_sum_packed_u8, rt_sum_packed_i16, rt_sum_packed_u16,
+                rt_sum_packed_i32, rt_sum_packed_u32, rt_sum_packed_i64, rt_sum_packed_u64,
+                rt_sum_packed_f32, rt_sum_packed_f64
+            };
+            if (!integer(item) && !floating(item)) fatal("invalid packed sum");
+            if (op->reasons) location(e, op->token);
+            invoke_helper(e, op, sums[unqualified(item) - I8]);
+            if (op->reasons) {
+                encode(e, 0x85, 0xd2);
+                branch(e, 0x85, op->target);
+            }
+        }
         store_scalar(e, op->dst, AX);
         return;
     }
@@ -881,11 +952,13 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         cover_sample(e, op);
         invoke_helper(e, op, rt_cover_sample);
         return;
-    case LABEL:
-        if (e->frame_mode == FULL_FRAME && !e->function->function->optimize_size && tight_native_loop(op))
-            align_loop(e, 32);
+    case LABEL: {
+        unsigned alignment = e->frame_mode == FULL_FRAME && !e->function->function->optimize_size ?
+                             native_loop_alignment(op) : 0;
+        if (alignment) align_loop(e, alignment);
         mark(e, op->target);
         return;
+    }
     case JUMP: case PROPAGATE:
         branch(e, 0, op->target);
         return;
@@ -1208,12 +1281,13 @@ static void cold_paths(Encoder *e) {
                 load_scalar(e, CX, op->b);
                 runtime_context(e, op);
                 load_constant(e, 8, (unsigned)op->imm);
-                invoke_helper(e, op, op->op == ROW_SET ? rt_rows_set_bits :
+                invoke_helper(e, op, e->function->storage[op->dst].list_home ? rt_set_packed :
+                                     op->op == ROW_SET ? rt_rows_set_bits :
                                      op->imm & STREAM_STORE ? rt_stream_bits : rt_set_bits);
             } else {
                 runtime_context(e, op);
                 load_constant(e, CX, (unsigned)op->imm);
-                invoke_helper(e, op, rt_push_bits);
+                invoke_helper(e, op, e->function->storage[op->dst].list_home ? rt_push_packed : rt_push_bits);
             }
             check(e, op->target);
             branch(e, 0, &c->resume);
@@ -1328,7 +1402,7 @@ static void function(Encoder *e, Instance *i) {
     if (!borrow && i->arguments) encode(e, 0x48, 0x89, 0xde);
     if (frame && e->frame_base == BX) encode(e, 0x48, 0x89, 0xe3);
     _Static_assert(SLOT_SIZE == 32, "two 16-byte stores per frame slot");
-    unsigned text_slots = i->whole_slots + i->static_text_slots;
+    unsigned text_slots = i->whole_slots + i->static_text_slots + 2 * i->packed_slots;
     if (leaf) {
         if (!borrow && i->arguments) {
             frame_access(e, 0x8d, DI, SLOT_SIZE);
@@ -1382,7 +1456,20 @@ static void function(Encoder *e, Instance *i) {
     else {
         context(e);
         e->encoding = f->optimize_size ? ENCODE_SHORT : 0;
-        if (!i->full_slots) {
+        if (i->packed_slots) {
+            encode(e, 0x48, 0x89, e->frame_base == SP ? 0xe6 : 0xde);
+            if (!i->full_slots) {
+                if (e->cleanup || i->arguments) fatal("invalid descriptor-free list frame");
+                load_constant(e, DX, i->whole_slots);
+                load_constant(e, CX, i->packed_slots);
+                helper(e, rt_leave_packed_only);
+            } else {
+                load_constant(e, DX, i->full_slots);
+                load_constant(e, CX, i->whole_slots);
+                load_constant(e, 8, i->packed_slots);
+                helper(e, rt_leave_packed);
+            }
+        } else if (!i->full_slots) {
             if (e->cleanup || i->arguments) fatal("invalid descriptor-free frame");
             if (i->whole_slots) {
                 encode(e, 0x48, 0x89, e->frame_base == SP ? 0xe6 : 0xde);

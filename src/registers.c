@@ -15,7 +15,7 @@ typedef struct {
     union { int available, text_group; };
     int group;
     uint8_t second, third, vector;
-    bool pinned : 1, constant : 1, narrow : 1, scalar : 1, loaded : 1, shared : 1, text_use : 1, text_owned : 1, text_literal : 1, compact_word : 1;
+    bool pinned : 1, constant : 1, narrow : 1, scalar : 1, loaded : 1, shared : 1, text_use : 1, text_owned : 1, text_literal : 1, compact_word : 1, list_create : 1, list_blocked : 1;
 } Range;
 
 typedef struct {
@@ -110,7 +110,12 @@ static void pin(Range *ranges, int start, int count) {
     for (int j = 0; j < count; ++j) ranges[start + j].pinned = true;
 }
 
-static void fixed(Range *ranges, Instruction *op) {
+static void pin_layout(Range *ranges, int start, int count, bool layout) {
+    if (!layout) pin(ranges, start, count);
+    else if (start) for (int j = 0; j < count; ++j) ranges[start + j].list_blocked = true;
+}
+
+static void fixed(Range *ranges, Instruction *op, bool layout) {
     if (op->op == IF_TAG || op->op == IF_REASON) return;
     int src = 1, dst = 1;
     if (op->op == INVOKE || thread_edge(op)) {
@@ -132,10 +137,10 @@ static void fixed(Range *ranges, Instruction *op) {
     else if (op->op == TEXT_JOIN || op->op == TEXT_FORMAT) src = (int)(op->imm & TEXT_PARTS);
     else if (op->op == BORROW_VIEW || op->op == ACQUIRE || (op->op == FINISH && op->a))
         src = value_slots(op->imm);
-    pin(ranges, op->dst, dst);
-    pin(ranges, op->a, src);
-    pin(ranges, op->b, op->op == DB_WRITE ? (int)op->imm : (op->op == VIEW || (op->op == THREAD_START && op->b)) ? 3 : 1);
-    pin(ranges, op->c, path_indices(op) ? (int)path_indices(op) : 1);
+    pin_layout(ranges, op->dst, dst, layout);
+    pin_layout(ranges, op->a, src, layout);
+    pin_layout(ranges, op->b, op->op == DB_WRITE ? (int)op->imm : (op->op == VIEW || (op->op == THREAD_START && op->b)) ? 3 : 1, layout);
+    pin_layout(ranges, op->c, path_indices(op) ? (int)path_indices(op) : 1, layout);
 }
 
 static void extend_range(Range *r, int pc, int block, uint64_t weight, bool write) {
@@ -268,7 +273,7 @@ void refresh_cpu_reads(Instance *fn) {
     for (Instruction *op = fn->first; op; op = op->next) fn->reads_cpu |= operation_cpu(op);
 }
 
-static int text_root(Range *ranges, int slot) {
+static int layout_root(Range *ranges, int slot) {
     int root = slot;
     if (!ranges[root].text_group) ranges[root].text_group = root;
     while (ranges[root].text_group != root)
@@ -281,8 +286,8 @@ static int text_root(Range *ranges, int slot) {
     return root;
 }
 
-static void link_text(Range *ranges, int dst, int src) {
-    int a = text_root(ranges, dst), b = text_root(ranges, src);
+static void link_layout(Range *ranges, int dst, int src) {
+    int a = layout_root(ranges, dst), b = layout_root(ranges, src);
     if (a < b) ranges[b].text_group = a;
     else ranges[a].text_group = b;
 }
@@ -303,10 +308,75 @@ static bool whole_text_predicate(Instance *fn, Instruction *op) {
            op->dst > fn->arguments && op->a > fn->arguments && op->b > fn->arguments;
 }
 
+static bool scalar_list(Type type) {
+    return (type & LIST) && element_bytes(element(type)) < SLOT_SIZE;
+}
+
+static bool packed_sum(Instruction *op) {
+    if (op->op != REDUCE || (op->imm >> 8) != SUM || op->b || op->c) return false;
+    Type type = instruction_type(op->imm);
+    return (type & LIST) && (integer(element(type)) || floating(element(type)));
+}
+
+static void packed_list_homes(Instance *fn, Range *ranges) {
+    for (int j = 1; j < fn->slots; ++j) ranges[j].available = 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        bool numeric_list = scalar_list(instruction_type(op->imm));
+        if (op->op == NEW_LIST && numeric_list && op->dst > fn->arguments) {
+            ranges[op->dst].list_create = true;
+            layout_root(ranges, op->dst);
+            continue;
+        }
+        if (((op->op == COPY && !op->target && !op->reasons) || op->op == CLONE) && numeric_list &&
+            op->a > fn->arguments && op->dst > fn->arguments && !op->b && !op->c) {
+            link_layout(ranges, op->a, op->dst);
+            continue;
+        }
+        if (op->op == DROP) continue;
+        if (packed_sum(op)) {
+            pin_layout(ranges, op->dst, 1, true);
+            continue;
+        }
+        if (op->native && !path_indices(op)) {
+            if ((op->op == APPEND || (op->op == SET && !(op->imm & STREAM_STORE))) && numeric_list && !op->contract) {
+                pin_layout(ranges, op->a, 1, true);
+                pin_layout(ranges, op->b, 1, true);
+                pin_layout(ranges, op->c, 1, true);
+                continue;
+            }
+            if (op->op == LENGTH || op->op == CHECK_INDEX || op->op == PREFETCH || op->op == ITER_BEGIN ||
+                ((op->op == GET || op->op == ITER_END ||
+                  op->op == ITER_LOAD || op->op == ITER_NEXT) && numeric_list)) {
+                pin_layout(ranges, op->dst, 1, true);
+                pin_layout(ranges, op->b, 1, true);
+                pin_layout(ranges, op->c, 1, true);
+                continue;
+            }
+        }
+        fixed(ranges, op, true);
+    }
+    for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+        Range *r = &ranges[j];
+        if (!r->text_group) continue;
+        Range *root = &ranges[layout_root(ranges, j)];
+        root->list_create |= r->list_create;
+        root->list_blocked |= r->list_blocked || r->group || r->scalar || r->compact_word || fn->storage[j].text_home;
+    }
+    for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+        Range *r = &ranges[j];
+        if (!r->text_group) continue;
+        Range *root = &ranges[layout_root(ranges, j)];
+        if (root->list_create && !root->list_blocked) {
+            fn->storage[j].list_home = true;
+            r->pinned = true;
+        }
+    }
+}
+
 static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf, bool *drops, bool whole_text) {
     bool vectors = false;
     int n = 0;
-    bool rows = false, copied_text = false, combined_text = false;
+    bool rows = false, copied_text = false, combined_text = false, packed_lists = false;
     bool whole_owner = whole_text && !fn->tail_slots && !fn->tail_loop && !fn->resources;
     for (Instruction *op = fn->first; op; op = op->next) {
         ++n;
@@ -315,6 +385,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             whole_owner = false;
         if (op->callee || op->dispatch || target_group(op) || op->op == ACQUIRE) fn->no_calls = false;
         if (op->op == ROW_GET || op->op == ROW_SET) rows = true;
+        if (op->op == NEW_LIST && scalar_list(instruction_type(op->imm))) packed_lists = true;
         if (op->op == LABEL) {
             op->target->position = (size_t)n;
             if (op->target->detached) fn->has_cold = true;
@@ -366,7 +437,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             *leaf = false;
         fn->reads_cpu |= operation_cpu(op);
         if (op->native && op->op == FINISH && !op->split_result && record(op->imm)) {
-            fixed(ranges, op);
+            fixed(ranges, op, false);
             ++block;
             continue;
         }
@@ -408,6 +479,9 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 }
                 if (op->b) ranges[op->b].pinned = true;
                 touch(&ranges[op->dst], pc, block + 1, weight, true);
+            } else if (whole_owner && packed_lists && packed_sum(op)) {
+                ranges[op->a].pinned = true;
+                touch(&ranges[op->dst], pc, block + 1, weight, true);
             } else if (whole_owner && whole_text_predicate(fn, op)) {
                 ranges[op->a].text_use = ranges[op->b].text_use = true;
                 touch(&ranges[op->dst], pc, block + 1, weight, true);
@@ -428,7 +502,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 r->text_use = ranges[op->a].text_use = true;
                 if (r->scalar || r->pinned) r->pinned = true;
                 else if (slot->text_home != TEXT_HOME_OWNED) slot->text_home = TEXT_HOME_STATIC;
-                link_text(ranges, op->dst, op->a);
+                link_layout(ranges, op->dst, op->a);
                 copied_text = true;
             } else if (whole_text && op->dst > fn->arguments &&
                        ((op->op == TEXT && !op->target && !op->reasons) ||
@@ -452,7 +526,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             } else if (whole_text && op->op == PRINT && byte_string((Type)op->imm))
                 ranges[op->a].text_use = true;
             else if (whole_text && op->op == DROP) ranges[op->dst].text_use = true;
-            else fixed(ranges, op);
+            else fixed(ranges, op, false);
             ++block;
             continue;
         }
@@ -504,7 +578,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
     for (int j = fn->arguments + 1; copied_text && j < fn->slots; ++j) {
         Range *r = &ranges[j];
         if (!r->text_group) continue;
-        Range *root = &ranges[text_root(ranges, j)];
+        Range *root = &ranges[layout_root(ranges, j)];
         if (r->text_owned) root->text_owned = true;
         if (r->text_literal) root->text_literal = true;
         if (r->pinned || !fn->storage[j].text_home) root->pinned = true;
@@ -512,7 +586,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
     for (int j = fn->arguments + 1; copied_text && j < fn->slots; ++j) {
         Range *r = &ranges[j];
         if (!r->text_group) continue;
-        Range *root = &ranges[text_root(ranges, j)];
+        Range *root = &ranges[layout_root(ranges, j)];
         if (root->pinned || root->text_owned == root->text_literal) {
             r->pinned = true;
             fn->storage[j].text_home = TEXT_HOME_VALUE;
@@ -521,22 +595,22 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
     if (combined_text) {
         for (Instruction *op = fn->first; op; op = op->next) {
             if (whole_text_predicate(fn, op)) {
-                link_text(ranges, op->a, op->b);
+                link_layout(ranges, op->a, op->b);
                 continue;
             }
             if (!whole_text_operation(fn, op)) continue;
-            link_text(ranges, op->dst, op->a);
-            link_text(ranges, op->dst, op->b);
+            link_layout(ranges, op->dst, op->a);
+            link_layout(ranges, op->dst, op->b);
             if (fn->storage[op->dst].text_home != TEXT_HOME_OWNED) ranges[op->dst].pinned = true;
         }
         for (int j = fn->arguments + 1; j < fn->slots; ++j) {
             Range *r = &ranges[j];
             if (r->text_group && (r->pinned || !fn->storage[j].text_home))
-                ranges[text_root(ranges, j)].pinned = true;
+                ranges[layout_root(ranges, j)].pinned = true;
         }
         for (int j = fn->arguments + 1; j < fn->slots; ++j) {
             Range *r = &ranges[j];
-            if (r->text_group && ranges[text_root(ranges, j)].pinned) {
+            if (r->text_group && ranges[layout_root(ranges, j)].pinned) {
                 r->pinned = true;
                 fn->storage[j].text_home = TEXT_HOME_VALUE;
             }
@@ -570,12 +644,17 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             op->scratch = compact;
         }
     }
+    if (whole_owner && packed_lists) {
+        packed_list_homes(fn, ranges);
+        for (Instruction *op = fn->first; op; op = op->next)
+            if (packed_sum(op) && !fn->storage[op->a].list_home) ranges[op->dst].pinned = true;
+    }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
         Range *r = &ranges[j];
         r->available = 0;
         int origin = r->origin;
         bool local = origin > fn->arguments && origin < j;
-        fn->storage[j].packed = origin == CREATED_LIST || (local && fn->storage[origin].packed);
+        fn->storage[j].packed = fn->storage[j].list_home || origin == CREATED_LIST || (local && fn->storage[origin].packed);
         fn->storage[j].inherited_layout = origin == RETURNED_LIST ||
                                          (local && fn->storage[origin].inherited_layout);
     }
@@ -1006,7 +1085,7 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
     if (fn->arguments || fn->tail_slots || fn->tail_loop || fn->resources || fn->needs_cleanup ||
         fn->pin_slots || fn->arrays || fn->directives || fn->receiver_result != UNKNOWN) return false;
     for (int j = 1; j < fn->slots; ++j)
-        if (ranges[j].pinned) return false;
+        if (ranges[j].pinned && !fn->storage[j].list_home) return false;
     for (Instruction *op = fn->first; op; op = op->next) {
         if (op->pins || op->resource || op->callee || op->dispatch || op->tail || path_indices(op)) return false;
         switch (op->op) {
@@ -1019,7 +1098,19 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (op->dst) return false;
             break;
         case TEXT: case DROP:
-            if (!whole_storage(fn, op->dst)) return false;
+            if (!whole_storage(fn, op->dst) && !(op->op == DROP && fn->storage[op->dst].list_home)) return false;
+            break;
+        case NEW_LIST: case APPEND: case SET:
+            if (!fn->storage[op->dst].list_home) return false;
+            break;
+        case CLONE:
+            if (!fn->storage[op->dst].list_home || !fn->storage[op->a].list_home) return false;
+            break;
+        case REDUCE:
+            if (!packed_sum(op) || !fn->storage[op->a].list_home) return false;
+            break;
+        case GET: case CHECK_INDEX: case PREFETCH: case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT:
+            if (!fn->storage[op->a].list_home || !op->native) return false;
             break;
         case INPUT:
             if (!op->dst || fn->storage[op->dst].text_home != TEXT_HOME_OWNED) return false;
@@ -1037,10 +1128,11 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (!typed_scalar_print(op) && !whole_storage(fn, op->a)) return false;
             break;
         case LENGTH:
-            if (!whole_storage(fn, op->a)) return false;
+            if (!whole_storage(fn, op->a) && !fn->storage[op->a].list_home) return false;
             break;
         case COPY:
             if (whole_storage(fn, op->a) && whole_storage(fn, op->dst)) break;
+            if (fn->storage[op->a].list_home && fn->storage[op->dst].list_home) break;
             if (!op->native || vector_op(op)) return false;
             break;
         case COMPARE: case STRING_OP:
@@ -1085,7 +1177,7 @@ void assign_storage(Instance *fn, Program *program) {
     bool compact = !leaf && program->arch == ARCH_AMD64 && !program->coverage && !program->testing &&
                    descriptor_free_frame(fn, ranges);
     for (int j = compact ? 1 : 0; j < fn->slots; ++j) {
-        if (j <= fn->arguments || (ranges[j].pinned && !ranges[j].compact_word))
+        if (j <= fn->arguments || (ranges[j].pinned && !ranges[j].compact_word && !fn->storage[j].list_home))
             fn->storage[j].offset = fn->full_slots++ * SLOT_SIZE;
         if (fn->storage[j].reg && fn->storage[j].reg != IMMEDIATE)
             fn->storage[j].narrow = ranges[j].narrow;
@@ -1096,13 +1188,18 @@ void assign_storage(Instance *fn, Program *program) {
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
-        if (fn->storage[j].text_home != TEXT_HOME_STATIC) continue;
-        fn->storage[j].offset = (unsigned)whole_slot_offset(fn->full_slots, fn->whole_slots + fn->static_text_slots++);
+        if (!fn->storage[j].list_home) continue;
+        fn->storage[j].offset = (unsigned)packed_slot_offset(fn->full_slots, fn->whole_slots, fn->packed_slots++);
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
-    unsigned size_bytes = (unsigned)whole_slot_offset(fn->full_slots, fn->whole_slots + fn->static_text_slots);
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
-        if (fn->storage[j].text_home) continue;
+        if (fn->storage[j].text_home != TEXT_HOME_STATIC) continue;
+        fn->storage[j].offset = (unsigned)whole_slot_offset(fn->full_slots, fn->whole_slots + 2 * fn->packed_slots + fn->static_text_slots++);
+        fn->storage[j].zero_offset = !fn->storage[j].offset;
+    }
+    unsigned size_bytes = (unsigned)whole_slot_offset(fn->full_slots, fn->whole_slots + 2 * fn->packed_slots + fn->static_text_slots);
+    for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+        if (fn->storage[j].text_home || fn->storage[j].list_home) continue;
         if (ranges[j].compact_word) {
             if (fn->storage[j].reg) fatal("register allocated for packed slice bounds");
             fn->storage[j].offset = size_bytes;

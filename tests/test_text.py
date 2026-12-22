@@ -509,6 +509,18 @@ print(part, text)
         ]:
             self.reject(text, message)
 
+    def test_packed_slice_bounds_preserve_encoded_failure(self):
+        self.source("""
+cut(int n) {
+    utf8 text = "héllo"
+    match text[:n] { err(e) => print(e) ok(value) => print(value) }
+}
+cut(2)
+cut(3)
+""")
+        self.assertEqual(self.command("run").stdout, "InvalidEncoding\nhé\n".encode())
+        self.assertIn(b"<rt_view_words>", self.command("build", "--asm", "--no-cache").stdout)
+
     def test_utf8_negative_slice_lint(self):
         self.source('utf8 s = "héllo"\nprint(s[-3:])')
         result = self.command("lint")

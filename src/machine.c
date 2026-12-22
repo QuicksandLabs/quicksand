@@ -821,11 +821,17 @@ static void convert_scalar(Encoder *e, Instruction *op) {
     }
 }
 
+static unsigned sequence_length_offset(Encoder *e, int slot) {
+    return displacement(e, slot) + (e->function->storage[slot].list_home ? 8 : 16);
+}
+
 static void position(Encoder *e, Instruction *op, unsigned base) {
+    int slot = op->op == SET || op->op == ROW_SET || op->op == PAR_STORE ? op->dst : op->a;
+    unsigned length = base + (e->function->storage[slot].list_home ? 8 : 16);
     load_scalar(e, CX, op->b);
-    if (op->imm & RELATIVE) memory(e, 0x03, CX, base + 16);
+    if (op->imm & RELATIVE) memory(e, 0x03, CX, length);
     if (op->reasons & (1u << P_INDEX)) {
-        memory(e, 0x3b, CX, base + 16);
+        memory(e, 0x3b, CX, length);
         branch(e, 0x83, &slow_path(e, op, P_INDEX)->start);
     }
 }
@@ -853,13 +859,13 @@ static void prefetch_data(Encoder *e, Instruction *op) {
     else {
         done = allocate(sizeof(Label));
         unsigned base = displacement(e, op->a);
-        frame_access(e, 0x83, 7, base + 16);
+        frame_access(e, 0x83, 7, sequence_length_offset(e, op->a));
         byte(e, 0);
         branch(e, 0x84, done);
         memory(e, 0x8b, DX, base);
     }
     encode(e, 0x0f, 0x18);
-    element_address(e, hint, DX, scale, 0);
+    element_address(e, hint, DX, scale, e->function->storage[op->a].list_home ? ALLOCATION_HEADER : 0);
     if (done) mark(e, done);
 }
 
@@ -869,7 +875,10 @@ static unsigned get(Encoder *e, Instruction *op) {
     unsigned pointer = DX;
     int scale = -1;
     unsigned offset = op->op == ITER_LOAD ? op->cursor_bytes : 0;
-    if (op->op == GET) scale = indexed_address(e, op);
+    if (op->op == GET) {
+        scale = indexed_address(e, op);
+        if (e->function->storage[op->a].list_home) offset = ALLOCATION_HEADER;
+    }
     else if (op->op == NODE_LOAD) {
         pointer = operand(e, CX, op->a, true);
         offset = (unsigned)(op->imm >> 8);
@@ -909,9 +918,11 @@ static unsigned cursor(Encoder *e, Instruction *op) {
     unsigned base = displacement(e, op->a);
     bool packed = e->function->storage[op->a].packed;
     unsigned stride = element_bytes(element(instruction_type(op->imm)));
-    if (op->op == ITER_BEGIN) memory(e, 0x8b, reg, base);
-    else if (op->op == ITER_END) {
-        memory(e, 0x8b, reg, base + 16);
+    if (op->op == ITER_BEGIN) {
+        memory(e, 0x8b, reg, base);
+        if (e->function->storage[op->a].list_home) binary_immediate(e, reg, 0, ALLOCATION_HEADER, true);
+    } else if (op->op == ITER_END) {
+        memory(e, 0x8b, reg, sequence_length_offset(e, op->a));
         if (packed) {
             rex(e, true, reg, reg);
             encode(e, 0x6b, operands(reg, reg), stride);
@@ -921,6 +932,7 @@ static unsigned cursor(Encoder *e, Instruction *op) {
             frame_bytes(e, reg, base + 24);
         }
         memory(e, 0x03, reg, base);
+        if (e->function->storage[op->a].list_home) binary_immediate(e, reg, 0, ALLOCATION_HEADER, true);
     } else {
         load_scalar(e, reg, op->b);
         if (op->cursor_bytes) binary_immediate(e, reg, 0, op->cursor_bytes, true);
@@ -1067,7 +1079,7 @@ static void write_element(Encoder *e, Instruction *op) {
     unsigned scale = (unsigned)__builtin_ctz(size);
     Storage list = e->function->storage[op->dst];
     if (op->op == SET) position(e, op, base);
-    memory(e, 0x8b, DX, base + 8);
+    memory(e, 0x8b, DX, base + (list.list_home ? 0 : 8));
     encode(e, 0x48, 0x85, 0xd2);
     branch(e, 0x84, &c->start);
     encode(e, 0x83, 0x3a, 1);
@@ -1082,7 +1094,7 @@ static void write_element(Encoder *e, Instruction *op) {
     }
     if (op->op == APPEND) {
         if (list.length_reg) copy_register(e, CX, list.length_reg, true);
-        else memory(e, 0x8b, CX, base + 16);
+        else memory(e, 0x8b, CX, sequence_length_offset(e, op->dst));
         encode(e, 0x8b, 0x72, 4);
         encode(e, 0x81, 0xe6);
         word(e, ALLOCATION_PAYLOAD);
@@ -1091,11 +1103,11 @@ static void write_element(Encoder *e, Instruction *op) {
         branch(e, 0x83, &c->start);
     }
     write_numeric(e, op->a, type, (int)scale, 8, op->op == SET && (op->imm & STREAM_STORE));
-    if (op->op == APPEND && !list.length_reg) frame_access(e, 0xff, 0, base + 16);
+    if (op->op == APPEND && !list.length_reg) frame_access(e, 0xff, 0, sequence_length_offset(e, op->dst));
     mark(e, &c->resume);
     if (op->op == APPEND && list.length_reg) {
         binary_immediate(e, list.length_reg, 0, 1, true);
-        memory(e, 0x89, list.length_reg, base + 16);
+        memory(e, 0x89, list.length_reg, sequence_length_offset(e, op->dst));
     }
 }
 
@@ -1536,7 +1548,7 @@ static void emit_machine_op(Encoder *e, Instruction *op) {
             branch(e, 0x84, empty);
             encode(e, 0x48, 0x8b, 0x00);
             mark(e, empty);
-        } else memory(e, 0x8b, AX, displacement(e, op->a) + 16);
+        } else memory(e, 0x8b, AX, sequence_length_offset(e, op->a));
         break;
     case COUNT: count_bytes(e, op); break;
     case CPU_VALUE:

@@ -103,6 +103,19 @@ theorem wholeFrameNoLarger (generic count : Nat) :
   unfold wholeSlotOffset
   omega
 
+def packedSlotOffset (generic whole packed : Nat) : Nat :=
+  wholeSlotOffset generic (whole + 2 * packed)
+
+theorem packedSlotDisjoint (generic whole i j : Nat) (order : i < j) :
+    packedSlotOffset generic whole i + 16 ≤ packedSlotOffset generic whole j := by
+  unfold packedSlotOffset wholeSlotOffset
+  omega
+
+theorem packedSlotAfterWhole (generic whole i : Nat) :
+    wholeSlotOffset generic whole ≤ packedSlotOffset generic whole i := by
+  unfold packedSlotOffset wholeSlotOffset
+  omega
+
 theorem descriptorFreeWholeStartsAtZero (count : Nat) :
     wholeSlotOffset 0 count = count * 8 := by
   simp [wholeSlotOffset]

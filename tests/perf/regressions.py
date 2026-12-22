@@ -133,6 +133,15 @@ consume() {{
 }}
 consume()
 """, f"{43 * loops}\n".encode(), b"42\ninvalid\n" * loops),
+        "owned-scalar-list": Case(f"""
+scan(int n) {{
+    xs = [i for i in 1..n]
+    int64 total = 0
+    for x in xs {{ total += x }}
+    print(total, xs.len())
+}}
+scan({loops})
+""", f"{loops * (loops + 1) // 2} {loops}\n".encode()),
         "slice-loop": Case(f"""
 scan(list(int) values) {{
     int64 total = 0

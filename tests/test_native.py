@@ -190,6 +190,69 @@ f(wrap int seed, int count) {
 print(f(12345, 60000))
 """, self.lcg(12345, 60000))
 
+    def test_owned_scalar_list_layout_and_copy_on_write(self):
+        self.source("""
+scan(int n) {
+    xs = [i for i in 1..n]
+    saved = copy(xs)
+    xs[0] = 99
+    xs.append(7)
+    total = 0
+    for x in saved { total += x }
+    print(xs[0], saved[0], xs.len(), saved.len(), total, xs[-1])
+}
+scan(5)
+""")
+        for level in (1, 2, 3, 4):
+            with self.subTest(level=level):
+                target = f"--target=v{level}"
+                listing = self.command("build", "--asm", "--no-cache", target).stdout
+                for helper in (b"rt_new_packed", b"rt_push_packed", b"rt_clone_packed", b"rt_set_packed", b"rt_leave_packed"):
+                    self.assertIn(b"<" + helper + b">", listing)
+                self.assertNotRegex(listing, rb"<rt_(?:list|push_bits|set_bits)>")
+                if level < 4:
+                    self.assertEqual(self.command("run", target).stdout, b"99 1 6 5 15 7\n")
+                image = (self.work / "main").read_bytes()
+                self.command("build", target, "-j4")
+                self.assertEqual((self.work / "main").read_bytes(), image)
+        self.source("""
+scan(int n) {
+    xs = [i for i in 1..n]
+    saved = xs[::-1]
+    xs[0] = 99
+    print(xs[0], saved[-1])
+}
+scan(5)
+""")
+        self.assertEqual(self.command("run").stdout, b"99 1\n")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_list>", listing)
+        self.assertIn(b"<rt_view_words>", listing)
+        self.assertNotIn(b"<rt_new_packed>", listing)
+
+    def test_packed_sum_wrap_float_and_checked_failure(self):
+        self.source("""
+collect(int n) {
+    list(int8) checked = []
+    list(wrap int8) modular = []
+    list(float) decimals = [1.25, -0.5, 2.0]
+    for i in 1..n {
+        checked.append((int8)i)
+        modular.append((wrap int8)i)
+    }
+    match checked.sum() { ok(v) => print(v) panic(p) => print(p) }
+    print(modular.sum(), decimals.sum())
+}
+collect(3)
+collect(16)
+collect(0)
+""")
+        self.assertEqual(self.command("run").stdout, b"6\n6 2.75\nIntegerOverflow\n-120 2.75\n0\n0 2.75\n")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_sum_packed_i8>", listing)
+        self.assertIn(b"<rt_sum_packed_f32>", listing)
+        self.assertRegex(listing, rb"<rt_(?:wrap|narrow)_packed8>")
+
     def test_scalar_slice_bounds_and_pin_preservation(self):
         self.source("""
 window(list(int) values, int lo, int hi, int stride) {

@@ -103,6 +103,28 @@ show()
         self.assertEqual(self.command("run", stdin=b"a\nb\n").stdout, b"true\n")
         self.assertRegex(self.command("build", "--asm").stdout, rb"<rt_compare_whole(?:_target|_auto)?>")
 
+    def test_mixed_whole_and_stepped_view_comparisons_after_detachment(self):
+        self.source("""
+show() {
+    source = read_line(stdin)
+    view = source[::-2]
+    wanted = read_line(stdin)
+    print(view == wanted)
+    source += "!"
+    print(view == wanted, source)
+    a = read_line(stdin)
+    b = read_line(stdin)
+    print(a < b)
+}
+show()
+""")
+        self.assertEqual(self.command("run", stdin=b"abcdef\nfdb\na\nb\n").stdout,
+                         b"true\ntrue abcdef!\ntrue\n")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_view_words>", listing)
+        self.assertRegex(listing, rb"<rt_compare_text(?:_target|_auto)?>")
+        self.assertRegex(listing, rb"<rt_compare_whole(?:_target|_auto)?>")
+
     def test_whole_text_concatenation_and_growth(self):
         self.source("""
 show() {

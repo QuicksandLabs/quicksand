@@ -19,7 +19,7 @@ enum {
 };
 
 /*@ requires slots <= MAX_STACK / SLOT_SIZE;
-    requires whole <= MAX_STACK / SLOT_SIZE - slots;
+    requires whole <= (MAX_STACK - slots * SLOT_SIZE) / WHOLE_SLOT_SIZE;
     assigns \nothing;
     ensures \result == slots * SLOT_SIZE + whole * WHOLE_SLOT_SIZE;
     ensures \result <= MAX_STACK;
@@ -29,13 +29,24 @@ static inline size_t whole_slot_offset(size_t slots, size_t whole) {
 }
 
 /*@ requires slots <= MAX_STACK / SLOT_SIZE;
-    requires whole <= MAX_STACK / SLOT_SIZE - slots;
+    requires whole <= (MAX_STACK - slots * SLOT_SIZE) / WHOLE_SLOT_SIZE;
     assigns \nothing;
     ensures \result * 8 == slots * SLOT_SIZE + whole * WHOLE_SLOT_SIZE;
     ensures \result * 8 <= MAX_STACK;
 */
 static inline size_t frame_zero_words(size_t slots, size_t whole) {
     return whole_slot_offset(slots, whole) / sizeof(uint64_t);
+}
+
+/*@ requires slots <= MAX_STACK / SLOT_SIZE;
+    requires whole <= (MAX_STACK - slots * SLOT_SIZE) / WHOLE_SLOT_SIZE;
+    requires packed <= ((MAX_STACK - slots * SLOT_SIZE) / WHOLE_SLOT_SIZE - whole) / 2;
+    assigns \nothing;
+    ensures \result == slots * SLOT_SIZE + (whole + packed * 2) * WHOLE_SLOT_SIZE;
+    ensures \result <= MAX_STACK;
+*/
+static inline size_t packed_slot_offset(size_t slots, size_t whole, size_t packed) {
+    return whole_slot_offset(slots, whole + 2 * packed);
 }
 
 static inline size_t tail_bytes(unsigned slots) {

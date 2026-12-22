@@ -32,6 +32,25 @@ static void text_bound(void) {
     } else assert(length == initial);
 }
 
+static void packed_bound(void) {
+    size_t generic = nondet_size_t(), whole = nondet_size_t(), packed = nondet_size_t();
+    size_t limit = MAX_STACK / SLOT_SIZE;
+    if (generic <= limit && whole <= limit - generic && packed <= limit - generic - whole) {
+        size_t first = packed_slot_offset(generic, whole, 0);
+        size_t end = packed_slot_offset(generic, whole, packed);
+        assert(first == whole_slot_offset(generic, whole));
+        assert(end == first + 16 * packed && end <= MAX_STACK);
+        assert(frame_zero_words(generic, whole + 2 * packed) * sizeof(uint64_t) == end);
+        size_t i = nondet_size_t(), j = nondet_size_t();
+        if (i < packed) {
+            size_t slot = packed_slot_offset(generic, whole, i);
+            assert(slot >= first && slot + 16 <= end);
+            assert(slot % sizeof(uint64_t) == 0);
+            if (i < j && j < packed) assert(slot + 16 <= packed_slot_offset(generic, whole, j));
+        }
+    }
+}
+
 int main(void) {
     size_t generic = nondet_size_t(), owned = nondet_size_t(), static_text = nondet_size_t();
     size_t limit = MAX_STACK / SLOT_SIZE;
@@ -57,6 +76,7 @@ int main(void) {
             assert(whole_slot_offset(generic, i) + WHOLE_SLOT_SIZE <= whole_slot_offset(generic, j));
         if (!generic) assert(first_owner == 0);
     }
+    packed_bound();
     text_bound();
     affix_bound();
     return 0;

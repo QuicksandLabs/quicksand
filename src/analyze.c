@@ -61,7 +61,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->restored = false;
     instance->reuse = NULL;
     instance->storage = NULL;
-    instance->full_slots = instance->whole_slots = instance->static_text_slots = instance->frame_bytes = instance->saved = 0;
+    instance->full_slots = instance->whole_slots = instance->static_text_slots = instance->packed_slots = instance->frame_bytes = instance->saved = 0;
     instance->no_calls = false;
     instance->query_facts = NULL;
     instance->projections = NULL;
@@ -408,12 +408,12 @@ static void check_instance(Program *program, Instance *i) {
     else {
         Instance expected = *i;
         expected.storage = NULL;
-        expected.saved = expected.frame_bytes = expected.full_slots = expected.whole_slots = expected.static_text_slots = 0;
+        expected.saved = expected.frame_bytes = expected.full_slots = expected.whole_slots = expected.static_text_slots = expected.packed_slots = 0;
         expected.reads_cpu = 0;
         assign_storage(&expected, program);
         if (expected.saved != i->saved || expected.frame_bytes != i->frame_bytes ||
             expected.full_slots != i->full_slots || expected.whole_slots != i->whole_slots ||
-            expected.static_text_slots != i->static_text_slots || expected.reads_cpu != i->reads_cpu ||
+            expected.static_text_slots != i->static_text_slots || expected.packed_slots != i->packed_slots || expected.reads_cpu != i->reads_cpu ||
             memcmp(expected.storage, i->storage, (size_t)i->slots * sizeof(Storage)))
             fatal("restored register layout differs from fresh allocation");
     }
