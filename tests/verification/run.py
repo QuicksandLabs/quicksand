@@ -18,7 +18,7 @@ RELOCATION = "tests/verification/relocation.c"
 
 INVENTORY = (
     ("Lexing and parsing", "C/Python and fuzz regression tests", "Formal syntax model and parser refinement"),
-    ("Type, effect and ownership checking", "Conformance and negative tests", "Soundness of checked programs and lowering assumptions"),
+    ("Type, effect and ownership checking", "Conformance and negative tests; Lean soundness model for variable-edge propagation and idempotent admission; bounded C production relation-row mark/read and nonaliasing", "Refine the complete C solver, shape decomposition, defaulting, effects, ownership and source soundness against the model"),
     ("Numeric semantics and range analysis", "Lean arithmetic models, replay, bounded C division harness",
      "Relate all IR transfers and emitted arithmetic to the source model"),
     ("Native instruction selection and code layout", "Bounded C encoding and relocation harnesses; EVA and WP relocation checks",
@@ -61,6 +61,7 @@ def print_inventory():
 def commands(tool, large):
     if tool == "lean":
         yield ["lean", "-DwarningAsError=true", "tests/verification/Arithmetic.lean"]
+        yield ["lean", "-DwarningAsError=true", "tests/verification/PrincipalConstraints.lean"]
         yield [sys.executable, "-B", "tests/verification/replay.py"]
     elif tool == "esbmc":
         size = 32 if large else 8
@@ -109,6 +110,7 @@ def commands(tool, large):
                "tests/verification/scalar_compare.c"]
         yield [*checked, "tests/verification/scalar_mutation.c"]
         yield [*common, "tests/verification/floordiv.c"]
+        yield [*checked, "tests/verification/type_relation.c"]
     elif tool == "eva":
         yield [*FRAMAC, "-eva", "-eva-precision", "4", "-eva-slevel", "65536", RELOCATION]
     elif tool == "wp":

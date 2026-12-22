@@ -1,16 +1,17 @@
 #include "type_solver.h"
+#include "type_relation_bits.h"
 #include "check.h"
 #include "effects.h"
 #include "links.h"
 #include <string.h>
 #include <stdlib.h>
 
-enum { SOLVER_TYPES = 512, SOLVER_EDGES = 8192, SOLVER_WORK = 1 << 20 };
+enum { SOLVER_TYPES = TYPE_RELATION_TERMS, SOLVER_EDGES = 8192, SOLVER_WORK = 1 << 20 };
 
 typedef struct {
     TypeTerm term;
     unsigned incoming, outgoing;
-    uint64_t seen[SOLVER_TYPES / 64];
+    uint64_t seen[TYPE_RELATION_WORDS];
 } TypeSlot;
 
 typedef struct {
@@ -133,8 +134,7 @@ static TypeTermId shape(TypeSolver *s, TypeTermKind kind, Token *site) {
 void type_require_subtype(TypeSolver *s, TypeTermId lower, TypeTermId upper, Token *site) {
     if (++s->work > SOLVER_WORK) error(site, "type solver work limit reached");
     TypeSlot *a = &s->nodes[lower], *b = &s->nodes[upper];
-    uint64_t mask = UINT64_C(1) << (upper % 64);
-    if (lower == upper || (a->seen[upper / 64] & mask)) return;
+    if (lower == upper || type_relation_seen(a->seen, upper)) return;
     if (s->edge_count == SOLVER_EDGES) error(site, "type solver constraint limit reached");
     if (s->edge_count == s->edge_capacity) {
         unsigned capacity = s->edge_capacity * 2;
@@ -144,7 +144,7 @@ void type_require_subtype(TypeSolver *s, TypeTermId lower, TypeTermId upper, Tok
         s->edges = edges;
         s->edge_capacity = capacity;
     }
-    a->seen[upper / 64] |= mask;
+    type_relation_mark(a->seen, upper);
     unsigned edge = s->edge_count++;
     s->edges[edge] = (Bound){lower, upper, b->incoming, a->outgoing, site};
     a->outgoing = b->incoming = edge;
@@ -1621,7 +1621,7 @@ bool type_result_seeded(const TypeSolver *s, TypeTermId result, const TypeTermId
         return slot->term.kind != ATOM_SHAPE || slot->term.atom != NEVER;
     for (unsigned j = 0; j < count; ++j) {
         if (inputs[j] == result ||
-            (s->nodes[inputs[j]].seen[result / 64] & (UINT64_C(1) << (result % 64)))) return true;
+            type_relation_seen(s->nodes[inputs[j]].seen, result)) return true;
     }
     for (unsigned edge = slot->incoming; edge; edge = s->edges[edge].next_in)
         if (s->nodes[s->edges[edge].lower].term.kind != VARIABLE_SHAPE &&

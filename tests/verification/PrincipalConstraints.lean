@@ -1,0 +1,94 @@
+import Std
+
+namespace Quicksand.PrincipalConstraints
+
+/-- An abstract representation constraint. This part of the model needs
+only transitivity of subtyping, not the particular scalar/record language. -/
+structure Edge where
+  lower : Nat
+  upper : Nat
+  deriving DecidableEq
+
+def Satisfies {α : Type} (sub : α → α → Prop) (value : Nat → α)
+    (edges : List Edge) : Prop :=
+  ∀ e, e ∈ edges → sub (value e.lower) (value e.upper)
+
+/-- The two worklist propagation directions in solve_type_edges compose
+an incoming and outgoing edge only through a variable. -/
+inductive Derived (isVariable : Nat → Prop) (original : List Edge) : Edge → Prop
+  | input {edge} : edge ∈ original → Derived isVariable original edge
+  | through {a m b} : isVariable m →
+      Derived isVariable original ⟨a, m⟩ →
+      Derived isVariable original ⟨m, b⟩ →
+      Derived isVariable original ⟨a, b⟩
+
+/-- Every constraint admitted by these propagation rules holds in every
+solution of the original constraints. This is not a proof of solver
+termination, shape decomposition, type completeness or C refinement. -/
+theorem derivedSound {α : Type} {sub : α → α → Prop} {value : Nat → α}
+    {original : List Edge} {isVariable : Nat → Prop} {edge : Edge}
+    (transitive : ∀ a b c, sub a b → sub b c → sub a c)
+    (initial : Satisfies sub value original)
+    (derivation : Derived isVariable original edge) :
+    sub (value edge.lower) (value edge.upper) := by
+  induction derivation with
+  | input found => exact initial _ found
+  | through _ _ _ left right => exact transitive _ _ _ left right
+
+/-- The worklist's intended fixed point: a graph closed under composition
+through an intermediate variable contains every derivable edge. The
+actual C worklist must still be proved to establish this predicate before
+one can claim compiler-solver completeness. -/
+def Closed (isVariable : Nat → Prop) (edges : List Edge) : Prop :=
+  ∀ a m b, isVariable m → Edge.mk a m ∈ edges → Edge.mk m b ∈ edges →
+    Edge.mk a b ∈ edges
+
+theorem closedContainsDerived {isVariable : Nat → Prop} {original edges : List Edge}
+    {edge : Edge} (includes : ∀ e, e ∈ original → e ∈ edges)
+    (closed : Closed isVariable edges) (derivation : Derived isVariable original edge) :
+    edge ∈ edges := by
+  induction derivation with
+  | input found => exact includes _ found
+  | through middle _ _ left right => exact closed _ _ _ middle left right
+
+def admit (edges : List Edge) (edge : Edge) : List Edge :=
+  if edge ∈ edges then edges else edge :: edges
+
+theorem admitMembership (edges : List Edge) (edge query : Edge) :
+    query ∈ admit edges edge ↔ query = edge ∨ query ∈ edges := by
+  unfold admit
+  split
+  · rename_i present
+    constructor
+    · exact Or.inr
+    · intro h
+      rcases h with rfl | old
+      · exact present
+      · exact old
+  · simp
+
+theorem duplicateIdempotence (edges : List Edge) (edge : Edge) :
+    admit (admit edges edge) edge = admit edges edge := by
+  unfold admit
+  split <;> simp_all
+
+theorem admitDerivedPreserves {α : Type} {sub : α → α → Prop} {value : Nat → α}
+    {original edges : List Edge} {isVariable : Nat → Prop} {edge : Edge}
+    (transitive : ∀ a b c, sub a b → sub b c → sub a c)
+    (initial : Satisfies sub value original)
+    (already : Satisfies sub value edges) (derivation : Derived isVariable original edge) :
+    Satisfies sub value (admit edges edge) := by
+  intro query found
+  rcases (admitMembership edges edge query).mp found with rfl | old
+  · exact derivedSound transitive initial derivation
+  · exact already _ old
+
+/-- Each legal term ID selects one of eight words and one bit. The C
+harness separately checks the actual production mark/check operations. -/
+theorem seenIndex (upper : Nat) (bound : upper < 512) :
+    upper / 64 < 8 ∧ upper % 64 < 64 ∧ upper / 64 * 64 + upper % 64 = upper := by omega
+
+theorem seenNoAlias (a b : Nat) (word : a / 64 = b / 64) (bit : a % 64 = b % 64) :
+    a = b := by omega
+
+end Quicksand.PrincipalConstraints
