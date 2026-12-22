@@ -1,41 +1,5 @@
 #include "runtime.h"
 
-int rt_join_text_spans(State *s, unsigned char **dst, const TextBytes *parts, unsigned info) {
-    bool grow = info & GROW_TEXT;
-    unsigned count = info & TEXT_PARTS;
-    size_t start = grow ? whole_text_length(*dst) : 0, length = start;
-    for (unsigned j = 0; j < count; ++j)
-        if (!checked_text_length(length, parts[j].length, &length)) return failure(s, E_MEMORY);
-    uintptr_t old = grow ? (uintptr_t)whole_text_chars(*dst) : 0;
-    unsigned char *header;
-    if (grow) {
-        if (length == start) return OK;
-        if (!reserve_whole_text(s, dst, length, MAX_LENGTH)) return failure(s, E_MEMORY);
-        header = *dst;
-    } else {
-        Allocation *fresh = acquire(s, TEXT_PREFIX + length + 1);
-        if (!fresh) return failure(s, E_MEMORY);
-        header = fresh->data;
-    }
-    unsigned char *out = header + TEXT_PREFIX + start;
-    for (unsigned j = 0; j < count; ++j) {
-        uintptr_t address = parts[j].address;
-        size_t n = parts[j].length;
-        size_t offset;
-        if (checked_text_alias_offset(old, start, address, n, &offset))
-            address = (uintptr_t)(header + TEXT_PREFIX + offset);
-        if (n) move_bytes(out, (const unsigned char *)address, n);
-        out += n;
-    }
-    __builtin_memcpy(header, &length, TEXT_PREFIX);
-    header[TEXT_PREFIX + length] = 0;
-    if (!grow) {
-        release_whole_text(*dst);
-        *dst = header;
-    }
-    return OK;
-}
-
 int rt_join_whole(State *s, unsigned char **dst, unsigned char *const *parts, unsigned info) {
     bool grow = info & GROW_TEXT;
     unsigned count = info & TEXT_PARTS;
@@ -141,32 +105,3 @@ uint64_t rt_affix_whole_target(State *s, unsigned char *text, unsigned char *pat
 uint64_t rt_affix_whole_auto(State *s, unsigned char *text, unsigned char *pattern, unsigned info) {
     return affix_whole(text, pattern, info, select_compare(s));
 }
-
-static uint64_t compare_text_span(const unsigned char *a, size_t first, const unsigned char *b,
-                                  size_t second, unsigned info, CompareBytes compare) {
-    size_t common = first < second ? first : second;
-    int order = common ? compare(a, b, common) : 0;
-    if (!order) order = (first > second) - (first < second);
-    return relation((info >> 8) & 255, order);
-}
-
-static uint64_t affix_text_span(const unsigned char *text, size_t length, const unsigned char *pattern,
-                                size_t count, unsigned info, CompareBytes compare) {
-    size_t at;
-    if (!checked_affix_offset(length, count, (info & 255) == STARTS, &at)) return false;
-    return !count || compare(text + at, pattern, count) == 0;
-}
-
-#define TEXT_SPAN_PREDICATES(suffix, compare) \
-uint64_t rt_compare_text_span##suffix(State *s, const unsigned char *a, size_t first, const unsigned char *b, size_t second, unsigned info) { \
-    (void)s; \
-    return compare_text_span(a, first, b, second, info, compare); \
-} \
-uint64_t rt_affix_text_span##suffix(State *s, const unsigned char *a, size_t first, const unsigned char *b, size_t second, unsigned info) { \
-    (void)s; \
-    return affix_text_span(a, first, b, second, info, compare); \
-}
-
-TEXT_SPAN_PREDICATES(, compare_bytes)
-TEXT_SPAN_PREDICATES(_target, compare_bytes_target)
-TEXT_SPAN_PREDICATES(_auto, select_compare(s))

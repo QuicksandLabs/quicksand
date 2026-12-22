@@ -542,41 +542,6 @@ WHOLE_SEARCH(, find_byte_baseline, count_byte_baseline)
 WHOLE_SEARCH(_target, find_byte_target, count_byte_target)
 WHOLE_SEARCH(_auto, select_find(s), select_count(s))
 
-static inline TextSpan byte_span(const unsigned char *data, size_t length) {
-    return (TextSpan){data, (int64_t)length, 1};
-}
-
-static ScalarNumber find_text_span(State *s, TextSpan text, TextSpan needle, FindByte find) {
-    Pattern pattern = prepare_pattern(needle, find, false);
-    int64_t found = find_span(&pattern, text, 0, false);
-    if (found < 0) {
-        failure(s, R_ABSENT);
-        return (ScalarNumber){.reason = R_ABSENT};
-    }
-    return (ScalarNumber){.bits = (uint64_t)found};
-}
-
-#define TEXT_SPAN_SEARCH(suffix, find, count) \
-ScalarNumber rt_find_text_span##suffix(State *s, const unsigned char *text, size_t length, const unsigned char *needle, size_t width) { \
-    return find_text_span(s, byte_span(text, length), byte_span(needle, width), find); \
-} \
-uint64_t rt_count_text_span##suffix(State *s, const unsigned char *text, size_t length, const unsigned char *needle, size_t width) { \
-    (void)s; \
-    if (width == 1) return length ? (count)(text, length, *needle) : 0; \
-    Pattern pattern = prepare_pattern(byte_span(needle, width), find, false); \
-    return (uint64_t)span_occurrences(byte_span(text, length), &pattern); \
-} \
-uint64_t rt_contains_text_span##suffix(State *s, const unsigned char *needle, size_t width, const unsigned char *text, size_t length, unsigned invert) { \
-    (void)s; \
-    Pattern pattern = prepare_pattern(byte_span(needle, width), find, false); \
-    return (find_span(&pattern, byte_span(text, length), 0, false) >= 0) != ((invert & 1) != 0); \
-}
-
-TEXT_SPAN_SEARCH(, find_byte_baseline, count_byte_baseline)
-TEXT_SPAN_SEARCH(_target, find_byte_target, count_byte_target)
-TEXT_SPAN_SEARCH(_auto, select_find(s), select_count(s))
-
-
 
 static bool in_ranges(const uint32_t *ranges, size_t count, uint32_t scalar) {
     size_t lo = 0, hi = count;

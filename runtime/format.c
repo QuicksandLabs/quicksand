@@ -200,13 +200,6 @@ int rt_thread_print_whole_end(State *s, const unsigned char *header) {
     finish_output(s);
     return ok ? OK : failure(s, E_WRITE);
 }
-
-int rt_thread_print_span_end(State *s, const unsigned char *text, size_t length) {
-    start_output(s);
-    bool ok = !length || rt_output_zf(1, text, length) > 0;
-    finish_output(s);
-    return ok ? OK : failure(s, E_WRITE);
-}
 #else
 static void start_output(State *s) {
     (void)s;
@@ -220,11 +213,6 @@ static int print_result(State *s, bool ok) {
 int rt_print_whole(State *s, const unsigned char *header) {
     start_output(s);
     return print_result(s, write_whole_text(header));
-}
-
-int rt_print_text_span(State *s, const unsigned char *text, size_t length) {
-    start_output(s);
-    return print_result(s, !length || rt_output_zf(1, text, length) > 0);
 }
 
 int rt_print_text(State *s, Value *dst, Value *v) {
