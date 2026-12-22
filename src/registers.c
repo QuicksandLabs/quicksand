@@ -287,8 +287,7 @@ static bool list_result_signature(Instance *i) {
 static bool owned_list_producer(Instruction *op) {
     Type type = instruction_type(op->imm);
     return scalar_list_type(type) && !op->contract &&
-           (op->op == NEW_LIST || op->op == CLONE ||
-            (op->op == ARRAY_STORAGE && (op->imm & PACK_OWNED)));
+           (op->op == NEW_LIST || op->op == CLONE);
 }
 
 static bool list_preserving_mutation(Instruction *op) {
@@ -709,7 +708,7 @@ static TextOrigin *packed_argument_origins(Instance *i) {
         } else if (list_result_call(op)) {
             dst->defined = dst->whole = dst->result = true;
         } else if (list && !op->contract &&
-                   (op->op == NEW_LIST || op->op == CLONE || op->op == ARRAY_STORAGE)) {
+                   (op->op == NEW_LIST || op->op == CLONE)) {
             dst->defined = dst->whole = true;
         } else if (list_preserving_mutation(op)) {
             continue;
