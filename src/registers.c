@@ -20,7 +20,7 @@ typedef struct {
     union { int available, text_group; };
     int group;
     uint8_t second, third, vector, list_width;
-    bool pinned : 1, constant : 1, narrow : 1, scalar : 1, loaded : 1, shared : 1, text_use : 1, text_owned : 1, text_literal : 1, compact_word : 1, list_create : 1, list_blocked : 1, slice_create : 1, contiguous_only : 1, length_mutated : 1;
+    bool pinned : 1, constant : 1, narrow : 1, scalar : 1, loaded : 1, shared : 1, text_use : 1, text_owned : 1, text_literal : 1, compact_word : 1, list_create : 1, list_blocked : 1, slice_create : 1, contiguous_only : 1, length_mutated : 1, packet_home : 1;
 } Range;
 
 typedef struct {
@@ -589,6 +589,16 @@ static bool drops_argument(Instance *i, Instruction *op) {
     return op->op == DROP && op->dst && op->dst <= i->arguments;
 }
 
+static bool typed_text_leaf(Instance *i) {
+    Function *f = i->function;
+    if (!i->typed_text_arguments || uses_pin(i, PIN_BX) ||
+        i->tail_slots || i->recursive || i->needs_cleanup || i->resources || i->has_handlers ||
+        f->stack || f->heap || f->recursion) return false;
+    for (Instruction *op = i->first; op; op = op->next)
+        if (!drops_argument(i, op) && !frame_independent(op)) return false;
+    return true;
+}
+
 FrameMode native_frame(Instance *i) {
     Function *f = i->function;
     if (i->tail_slots || i->recursive || i->needs_cleanup || i->resources || i->has_handlers ||
@@ -599,6 +609,10 @@ FrameMode native_frame(Instance *i) {
         if (!frame_independent(op)) return FULL_FRAME;
         if (op->dst && op->dst <= i->arguments && (!i->storage[op->dst].reg || vector_op(op)))
             borrow = false;
+    }
+    if (i->typed_text_borrowed) {
+        if (!typed_text_leaf(i)) fatal("invalid borrowed whole text leaf");
+        return TYPED_BORROWED_SPILLS;
     }
     if (!borrow || i->typed_arguments) return LEAF_SPILLS;
     if (i->pin_slots) return BORROWED_SPILLS;
@@ -2039,7 +2053,35 @@ static void outgoing_frames(Instance *fn) {
     fn->call_stack_bytes = maximum;
 }
 
+static bool packet_word(Instance *fn, Range *ranges, Instruction *op, int index) {
+    int j = op->a + index;
+    Storage slot = fn->storage[j];
+    Range *r = ranges + j;
+    if (r->packet_home || r->pinned || r->group || r->compact_word || slot.reg ||
+        slot.memory_operand || slot.vector || compact_list_storage(&slot)) return false;
+    if (typed_text_argument(op->callee, index)) return slot.text_home == TEXT_HOME_STATIC;
+    return r->scalar && !slot.text_home;
+}
+
+static void place_argument_packets(Instance *fn, Range *ranges) {
+    if (!fn->call_stack_bytes) return;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->op != INVOKE || !op->callee->typed_arguments || op->a <= fn->arguments || op->a >= fn->slots) continue;
+        int count = op->callee->arguments;
+        if (count < 2 || count > fn->slots - op->a) continue;
+        int j = 0;
+        while (j < count && packet_word(fn, ranges, op, j)) ++j;
+        if (j != count) continue;
+        for (j = 0; j < count; ++j) {
+            ranges[op->a + j].packet_home = true;
+            ranges[op->a + j].available = 0;
+        }
+        ranges[op->a].available = count;
+    }
+}
+
 void assign_storage(Instance *fn, Program *program) {
+    fn->typed_text_borrowed = false;
     size_t size = (size_t)fn->slots;
     Range local[16], *ranges;
     if (size <= sizeof(local) / sizeof(*local)) {
@@ -2063,8 +2105,9 @@ void assign_storage(Instance *fn, Program *program) {
     persistent_registers(fn, ranges, loops, leaf, blocked);
     coalesce_copies(fn, ranges);
     coalesce_tail(fn, ranges);
-    bool compact = !leaf && program->arch == ARCH_AMD64 && !program->coverage && !program->testing &&
-                   descriptor_free_frame(fn, ranges);
+    place_argument_packets(fn, ranges);
+    bool compact = (!leaf || typed_text_leaf(fn)) && program->arch == ARCH_AMD64 && !program->coverage &&
+                   !program->testing && descriptor_free_frame(fn, ranges);
     for (int j = compact ? 1 : 0; j < fn->slots; ++j) {
         if (!j || (j <= fn->arguments && !fn->typed_arguments) ||
             (ranges[j].pinned && !ranges[j].compact_word && !compact_list_storage(&fn->storage[j])))
@@ -2089,14 +2132,27 @@ void assign_storage(Instance *fn, Program *program) {
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
     unsigned typed_words = fn->whole_slots + 2 * fn->packed_slots + 3 * fn->dynamic_slice_slots;
+    fn->typed_text_borrowed = typed_text_leaf(fn);
     for (int j = fn->typed_arguments ? 1 : fn->arguments + 1; j < fn->slots; ++j) {
-        if (fn->storage[j].text_home != TEXT_HOME_STATIC) continue;
+        if (fn->storage[j].text_home != TEXT_HOME_STATIC || ranges[j].packet_home ||
+            (fn->typed_text_borrowed && j <= fn->arguments && typed_text_argument(fn, j - 1))) continue;
         fn->storage[j].offset = (unsigned)whole_slot_offset(fn->full_slots, typed_words + fn->static_text_slots++);
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
     unsigned size_bytes = (unsigned)whole_slot_offset(fn->full_slots, typed_words + fn->static_text_slots);
+    for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+        if (!ranges[j].packet_home || !ranges[j].available) continue;
+        int count = ranges[j].available;
+        for (int k = 0; k < count; ++k) {
+            Storage *slot = fn->storage + j + k;
+            slot->offset = size_bytes;
+            slot->zero_offset = !size_bytes;
+            size_bytes += sizeof(uint64_t);
+        }
+        j += count - 1;
+    }
     for (int j = fn->typed_arguments ? 1 : fn->arguments + 1; j < fn->slots; ++j) {
-        if (fn->storage[j].text_home || compact_list_storage(&fn->storage[j])) continue;
+        if (ranges[j].packet_home || fn->storage[j].text_home || compact_list_storage(&fn->storage[j])) continue;
         if (ranges[j].compact_word) {
             if (fn->storage[j].reg) fatal("register allocated for packed slice bounds");
             fn->storage[j].offset = size_bytes;

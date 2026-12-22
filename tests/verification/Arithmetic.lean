@@ -413,4 +413,8 @@ theorem wholeTextJoinCopyWithin (start part rest total index : Nat)
     (length : start + part + rest = total) (inside : index < part) :
     start + index < total := by omega
 
+theorem localArgumentPacketRegionsDisjoint (base firstCount index nextIndex : Nat)
+    (inFirst : index < firstCount) :
+    base + index * 8 + 8 ≤ base + firstCount * 8 + nextIndex * 8 := by omega
+
 end Quicksand

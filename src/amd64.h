@@ -28,7 +28,7 @@ typedef struct JumpTable {
     Label *targets[];
 } JumpTable;
 
-typedef enum { FULL_FRAME, LEAF_SPILLS, BORROWED_ARGUMENTS, BORROWED_SPILLS } FrameMode;
+typedef enum { FULL_FRAME, LEAF_SPILLS, BORROWED_ARGUMENTS, BORROWED_SPILLS, TYPED_BORROWED_SPILLS } FrameMode;
 
 enum {
     ISA_POPCNT = 1, ISA_LZCNT = 2, ISA_TZCNT = 4, ISA_FMA = 8, ISA_AVX2 = 16, ISA_AVX = 32,
@@ -112,7 +112,8 @@ static inline void address_bytes(Encoder *e, unsigned base, unsigned reg, unsign
 }
 
 static inline void frame_bytes(Encoder *e, unsigned reg, unsigned offset) {
-    if (e->frame_mode >= BORROWED_ARGUMENTS && offset < (unsigned)(e->function->arguments + 1) * SLOT_SIZE) {
+    if ((e->frame_mode == BORROWED_ARGUMENTS || e->frame_mode == BORROWED_SPILLS) &&
+        offset < (unsigned)(e->function->arguments + 1) * SLOT_SIZE) {
         if (offset < SLOT_SIZE) fatal("invalid borrowed argument");
         address_bytes(e, BX, reg, offset - SLOT_SIZE);
     } else address_bytes(e, e->frame_base, reg, offset + (e->frame_base == SP ? e->temporary_stack : 0));

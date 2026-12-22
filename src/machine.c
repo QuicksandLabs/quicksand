@@ -101,6 +101,12 @@ void preserve_pins(Encoder *e, unsigned pins, bool restore) {
 }
 
 static void load(Encoder *e, unsigned reg, int slot, bool wide) {
+    if (e->frame_mode == TYPED_BORROWED_SPILLS && typed_text_argument(e->function, slot - 1)) {
+        if (!wide) fatal("narrow load of borrowed whole text");
+        encode(e, reg >= 8 ? 0x4c : 0x48, 0x8b);
+        address_bytes(e, BX, reg, (unsigned)typed_argument_offset((size_t)slot - 1));
+        return;
+    }
     Storage v = e->function->storage[slot];
     if (v.reg == IMMEDIATE) load_constant(e, reg, wide ? v.immediate : (uint32_t)v.immediate);
     else if (v.narrow && wide) extend(e, reg, v.reg);
@@ -1493,7 +1499,7 @@ static void count_bytes(Encoder *e, Instruction *op) {
         return;
     }
     bool whole = source.text_home != TEXT_HOME_VALUE;
-    unsigned base = displacement(e, op->a);
+    unsigned base = whole ? 0 : displacement(e, op->a);
     unsigned features = profile_features(e->profile ? e->profile : e->cpu);
     Label *scalar = allocate(sizeof(Label)), *done = allocate(sizeof(Label));
     if (whole) {

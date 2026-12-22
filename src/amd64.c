@@ -1840,12 +1840,14 @@ static void function(Encoder *e, Instance *i) {
         Storage slot = i->storage[j];
         unsigned reg = slot.reg;
         if (i->typed_arguments) {
+            if (e->frame_mode == TYPED_BORROWED_SPILLS && typed_text_argument(i, j - 1)) continue;
             bool memory = slot.offset || slot.zero_offset;
             if (!reg && !memory) continue;
             if (reg == IMMEDIATE) fatal("invalid typed argument register");
             unsigned target = memory ? AX : reg;
             encode(e, target >= 8 ? 0x4c : 0x48, 0x8b);
-            address_bytes(e, SI, target, (unsigned)typed_argument_offset((size_t)j - 1));
+            address_bytes(e, e->frame_mode == TYPED_BORROWED_SPILLS ? BX : SI, target,
+                          (unsigned)typed_argument_offset((size_t)j - 1));
             if (memory) frame_access(e, 0x89, AX, displacement(e, j));
             if (reg && memory) move_scalar(e, reg, AX, false);
         } else {

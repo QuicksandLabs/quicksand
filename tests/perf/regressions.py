@@ -426,6 +426,16 @@ consume() {{
 }}
 consume()
 """, f"{(size * 42) & 0x7fffffff} 2\n".encode(), b"42\n"),
+        "whole-text-leaf-frames": Case(f"""
+noinline measure(tainted str text, int expected) {{ return text.len() == expected }}
+consume() {{
+    text = read_line(stdin)
+    wrap int total = 0
+    for i in 1..{size} {{ if measure(text, 2) {{ total += 1 }} }}
+    print(total)
+}}
+consume()
+""", f"{size}\n".encode(), b"42\n"),
         "whole-text-join-frames": Case(f"""
 noinline measure(tainted str first, str middle, str last) {{
     text = first + middle + last

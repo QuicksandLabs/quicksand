@@ -642,6 +642,42 @@ run()
         self.assertNotIn(b"noinline length, typed argument frame ABI", self.command("lower").stdout)
         self.assertEqual(self.command("run", stdin=b"abcdef\n").stdout, b"6 3\n")
 
+    def test_whole_text_leaf_borrows_native_argument_packet(self):
+        self.source("""
+noinline measure(str text, int n) { return text.len() + n }
+noinline count_a(str text) { return text.count("a") }
+print(measure("abc", 7), measure("", 11), count_a("banana"), count_a(""))
+""")
+        report = self.command("lower").stdout
+        for name in (b"measure", b"count_a"):
+            self.assertIn(b"noinline " + name + b", typed argument frame ABI, borrowed text leaf", report)
+        self.assertEqual(self.command("run").stdout, b"10 11 3 0\n")
+        self.source("""
+noinline measure(tainted str text, int n) { return text.len() + n }
+run() {
+    text = read_line(stdin)
+    print(measure(text, 3), measure(text[::2], 3))
+}
+run()
+""")
+        self.assertNotIn(b"noinline measure, typed argument frame ABI, borrowed text leaf", self.command("lower").stdout)
+        self.assertEqual(self.command("run", stdin=b"abcdef\n").stdout, b"9 6\n")
+
+    def test_typed_mixed_argument_packet_contiguous_homes(self):
+        calls = "\n".join("    n = measure(n, text)" for _ in range(20))
+        self.source(f"""
+noinline measure(int n, str text) {{ return n + text.len() }}
+noinline relay(int n, str text) {{
+{calls}
+    return n
+}}
+print(relay(5,"abc"), relay(12,""))
+""")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        body = listing.split(b"relay:\n", 1)[1].split(b"\nmeasure:", 1)[0]
+        self.assertGreaterEqual(body.count(b"lea rdx, [rbx+"), 18)
+        self.assertEqual(self.command("run").stdout, b"65 12\n")
+
     def test_whole_text_argument_header_when_other_use_requires_descriptor(self):
         self.source("""
 noinline size(tainted str text) { return text.len() }
