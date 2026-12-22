@@ -266,13 +266,33 @@ void mark(Encoder *e, Label *l) {
     l->position = e->code.size;
 }
 
-static void literal_units(Encoder *e, unsigned reg, const char *text, size_t n, size_t width) {
+static size_t text_data(Encoder *e, const char *text, size_t n, size_t width) {
     padding(&e->data, 8);
     append(&e->data, &n, 8);
-    encode(e, reg >= 8 ? 0x4c : 0x48, 0x8d, 0x05 | ((reg & 7) << 3));
-    patch(e)->data = e->data.size;
+    size_t offset = e->data.size;
     append(&e->data, text, n * width);
     append(&e->data, "\0", width);
+    return offset;
+}
+
+static void text_reference(Encoder *e, unsigned reg, size_t offset) {
+    encode(e, reg >= 8 ? 0x4c : 0x48, 0x8d, 0x05 | ((reg & 7) << 3));
+    patch(e)->data = offset;
+}
+
+static void literal_units(Encoder *e, unsigned reg, const char *text, size_t n, size_t width) {
+    text_reference(e, reg, text_data(e, text, n, width));
+}
+
+static void whole_text_address(Encoder *e, unsigned reg, int slot) {
+    if (!e->literal_offsets)
+        e->literal_offsets = allocate((size_t)e->function->slots * sizeof(*e->literal_offsets));
+    size_t *offset = e->literal_offsets + slot;
+    if (!*offset) {
+        Instruction *literal = e->function->storage[slot].literal;
+        *offset = text_data(e, literal->text, literal->imm, 1);
+    }
+    text_reference(e, reg, *offset - sizeof(uint64_t));
 }
 
 static void literal_address(Encoder *e, unsigned reg, const char *text, size_t n) {
@@ -584,6 +604,7 @@ static void zero_upper(Encoder *e, Instruction *op, const char *where) {
 static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (omitted_check(op)) return;
     if (op->op == DROP && e->frame_mode != FULL_FRAME) return;
+    if ((op->op == TEXT || op->op == DROP) && e->function->storage[op->dst].literal_text) return;
     e->encoding = op->encoding;
     bool boundary = (!op->native && (op->op != LABEL || branch_label(op->target))) ||
                     op->op == APPEND || op->op == SET || op->op == ROW_SET || op->op == IF_TRUE ||
@@ -615,6 +636,14 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         invoke_helper(e, op, op->op == DROP ? rt_drop : transfer ? rt_move : rt_copy);
         unsigned length = e->function->storage[op->dst].length_reg;
         if (length && op->op == COPY) frame_access(e, 0x8b, length, displacement(e, op->dst) + 16);
+        return;
+    }
+    if (op->op == PRINT && e->function->storage[op->a].literal_text) {
+        location(e, op->token);
+        runtime_context(e, op);
+        whole_text_address(e, SI, op->a);
+        invoke_helper(e, op, e->threaded && (op->imm & END_PRINT) ? rt_thread_print_whole_end : rt_print_whole);
+        check(e, op->target);
         return;
     }
     if (typed_scalar_print(op)) {

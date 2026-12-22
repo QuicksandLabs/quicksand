@@ -14,7 +14,7 @@ typedef struct {
     int affinity, origin, available;
     int group;
     uint8_t second, third, vector;
-    bool pinned : 1, constant : 1, narrow : 1, scalar : 1, loaded : 1, shared : 1;
+    bool pinned : 1, constant : 1, narrow : 1, scalar : 1, loaded : 1, shared : 1, text_use : 1;
 } Range;
 
 typedef struct {
@@ -267,7 +267,7 @@ void refresh_cpu_reads(Instance *fn) {
     for (Instruction *op = fn->first; op; op = op->next) fn->reads_cpu |= operation_cpu(op);
 }
 
-static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf, bool *drops) {
+static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf, bool *drops, bool whole_text) {
     bool vectors = false;
     int n = 0;
     bool rows = false;
@@ -353,6 +353,18 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         if (!op->native) {
             if (op->op == LABEL && !branch_label(op->target)) continue;
             if (typed_scalar_print(op)) touch(&ranges[op->a], pc, block, weight, false);
+            else if (whole_text && op->op == TEXT && op->dst > fn->arguments && !op->target && !op->reasons) {
+                Range *r = &ranges[op->dst];
+                Storage *slot = &fn->storage[op->dst];
+                r->text_use = true;
+                if (slot->literal_text || r->scalar || r->pinned) r->pinned = true;
+                else {
+                    slot->literal_text = true;
+                    slot->literal = op;
+                }
+            } else if (whole_text && op->op == PRINT && byte_string((Type)op->imm))
+                ranges[op->a].text_use = true;
+            else if (whole_text && op->op == DROP) ranges[op->dst].text_use = true;
             else fixed(ranges, op);
             ++block;
             continue;
@@ -391,6 +403,15 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
     if (loops) {
         for (int j = n; j > 0; --j)
             loops[j].last = loops[loops[j].last].last;
+    }
+    for (int j = 1; whole_text && j < fn->slots; ++j) {
+        Range *r = &ranges[j];
+        Storage *slot = &fn->storage[j];
+        if (!r->text_use) continue;
+        if (!slot->literal_text || r->pinned || r->scalar || r->group || j <= fn->arguments) {
+            r->pinned = true;
+            slot->literal_text = false;
+        }
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
         int origin = ranges[j].origin;
@@ -829,7 +850,7 @@ void assign_storage(Instance *fn, Program *program) {
     fn->no_calls = !fn->resources && !program->has_tasks;
     LoopWindow *loops;
     bool leaf = true, drops = false;
-    bool vectors = usage(fn, ranges, &loops, &leaf, &drops);
+    bool vectors = usage(fn, ranges, &loops, &leaf, &drops, program->arch == ARCH_AMD64 && !program->coverage);
     if (leaf && drops) leaf = !program->testing && !program->coverage && native_frame(fn) != FULL_FRAME;
     if (vectors) vector_registers(fn, ranges, leaf && !drops, program->cpu);
     unsigned blocked = fixed_registers(fn, ranges);

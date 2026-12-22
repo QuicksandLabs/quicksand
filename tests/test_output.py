@@ -36,7 +36,7 @@ show([3,-7,11],1)
                 report = self.command("stack", target).stdout
                 frame = re.search(rb"show: frame (\d+) bytes", report)
                 self.assertIsNotNone(frame)
-                self.assertLessEqual(int(frame[1]), 368)
+                self.assertLessEqual(int(frame[1]), 304)
                 asm = self.command("build", "--asm", "--no-cache", target).stdout
                 for helper in (b"rt_print_word", b"rt_print_flag", b"rt_print_float"):
                     self.assertIn(b"<" + helper + b">", asm)
@@ -45,6 +45,41 @@ show([3,-7,11],1)
                 first = (self.work / "main").read_bytes()
                 self.command("build", "--no-cache", "-j4", target)
                 self.assertEqual((self.work / "main").read_bytes(), first)
+
+    def test_whole_literal_print_uses_only_the_existing_length_header(self):
+        self.source(r"""
+show(list(int) xs, int i) {
+    print("pre\x00fix", xs[i], "", sep="|", end="")
+}
+show([7],0)
+""")
+        for level in (1, 2, 3, 4):
+            with self.subTest(level=level):
+                target = f"--target=v{level}"
+                asm = self.command("build", "--asm", "--no-cache", target).stdout
+                self.assertIn(b"<rt_print_whole>", asm)
+                self.assertNotIn(b"\nrt_text:", asm)
+                self.assertNotIn(b"\nrt_print_text:", asm)
+                if level <= 3:
+                    self.assertEqual(self.command("run", target).stdout, b"pre\x00fix|7|")
+                first = (self.work / "main").read_bytes()
+                self.command("build", "--no-cache", "-j4", target)
+                self.assertEqual((self.work / "main").read_bytes(), first)
+
+    def test_literal_used_by_other_operations_keeps_its_view(self):
+        self.source("""
+show(list(int) xs, bool reverse) {
+    mut label = "ab"
+    if reverse { label = "xyz" }
+    print(xs[0], label, label[::-1], label[1:], sep="/", end="!")
+}
+show([7],false)
+show([8],true)
+""")
+        self.assertEqual(self.command("run").stdout, b"7/ab/ba/b!8/xyz/zyx/yz!")
+        asm = self.command("build", "--asm").stdout
+        self.assertIn(b"\nrt_print_text:", asm)
+        self.assertIn(b"\nrt_print_whole:", asm)
 
     def test_scalar_output_failure_retains_source_location(self):
         self.source("""

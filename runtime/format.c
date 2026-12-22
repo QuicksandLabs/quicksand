@@ -162,6 +162,12 @@ int rt_format_parts_plain(State *s, Value *dst, Value *parts, Value *unused,
     return allocated_parts(s, dst, parts, info, types, NULL);
 }
 
+static bool write_whole_text(const unsigned char *header) {
+    size_t length;
+    __builtin_memcpy(&length, header, TEXT_PREFIX);
+    return !length || rt_output_zf(1, header + TEXT_PREFIX, length) > 0;
+}
+
 #ifdef QS_THREADS
 void start_output(State *s) {
     if (!s->writing) {
@@ -188,6 +194,13 @@ int rt_thread_print_end(State *s, Value *dst, Value *v) {
     finish_output(s);
     return ok ? OK : failure(s, E_WRITE);
 }
+
+int rt_thread_print_whole_end(State *s, const unsigned char *header) {
+    start_output(s);
+    bool ok = write_whole_text(header);
+    finish_output(s);
+    return ok ? OK : failure(s, E_WRITE);
+}
 #else
 static void start_output(State *s) {
     (void)s;
@@ -197,6 +210,11 @@ static int print_result(State *s, bool ok) {
     return ok ? OK : failure(s, E_WRITE);
 }
 #endif
+
+int rt_print_whole(State *s, const unsigned char *header) {
+    start_output(s);
+    return print_result(s, write_whole_text(header));
+}
 
 int rt_print_text(State *s, Value *dst, Value *v) {
     (void)dst;

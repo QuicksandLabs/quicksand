@@ -480,9 +480,10 @@ static inline TextKernel text_kernel(Instruction *op) {
 typedef struct {
     unsigned offset;
     uint8_t reg, length_reg, vector_reg;
-    bool narrow : 1, packed : 1, vector : 1, inherited_layout : 1, memory_operand : 1;
+    bool narrow : 1, packed : 1, vector : 1, inherited_layout : 1, memory_operand : 1, literal_text : 1;
     union {
         uint64_t immediate;
+        Instruction *literal;
         struct {
             int base;
             unsigned displacement;

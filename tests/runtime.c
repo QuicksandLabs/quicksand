@@ -1784,6 +1784,12 @@ static void scalar_output(void) {
     assert(rt_print_flag(&s, 0) == OK);
     assert(rt_print_float(&s, bits_real(-3.5), 0) == OK);
     assert(rt_print_float(&s, bits_real(1.25), 1) == OK);
+    struct { size_t length; unsigned char data[4]; } whole = {3, {'a', 0, 'b', 0}}, empty = {0};
+    assert(rt_print_whole(&s, (const unsigned char *)&whole) == OK);
+    assert(rt_print_whole(&s, (const unsigned char *)&empty) == OK);
+#ifdef QS_THREADS
+    assert(rt_thread_print_whole_end(&s, (const unsigned char *)&empty) == OK && !s.writing && !s.output_lock);
+#endif
     assert(!close(STDOUT_FILENO));
     assert(rt_print_word(&s, 1, 1) == ERROR && s.problem == E_WRITE);
 #ifdef QS_THREADS
@@ -1791,18 +1797,19 @@ static void scalar_output(void) {
 #endif
     assert(rt_print_flag(&s, 0) == ERROR && s.problem == E_WRITE);
     assert(rt_print_float(&s, bits_real(2.5), 0) == ERROR && s.problem == E_WRITE);
+    assert(rt_print_whole(&s, (const unsigned char *)&whole) == ERROR && s.problem == E_WRITE);
 #ifdef QS_THREADS
     assert(!s.writing && !s.output_lock);
 #endif
     assert(dup2(saved, STDOUT_FILENO) == STDOUT_FILENO && !close(saved));
     char buffer[128];
-    const char *expected = "-922337203685477580818446744073709551615truefalse-3.51.25";
+    const char expected[] = "-922337203685477580818446744073709551615truefalse-3.51.25a\0b";
     size_t length = 0;
     ssize_t count;
     while ((count = read(ends[0], buffer + length, sizeof(buffer) - length)) > 0)
         length += (size_t)count;
     assert(!count && !close(ends[0]));
-    assert(length == strlen(expected) && !memcmp(buffer, expected, length));
+    assert(length == sizeof(expected) - 1 && !memcmp(buffer, expected, length));
     assert(!s.heap);
 }
 

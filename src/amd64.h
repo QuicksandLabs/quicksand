@@ -54,6 +54,7 @@ struct Encoder {
     Label *leave, *leaf_failure;
     Instance *function;
     struct ScalarSlot *scalar_slots;
+    size_t *literal_offsets;
     unsigned outgoing;
     Cold *cold;
     struct CoverPlan *coverage;

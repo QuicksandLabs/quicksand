@@ -458,6 +458,21 @@ print("done")
             self.assertEqual(len(result), len(expected))
             self.assertEqual(set(result), expected)
 
+    def test_literal_empty_end_releases_output_lock(self):
+        self.source("""
+worker(int id) {
+    print("", end="")
+    print(id, end="")
+    print("", end="")
+}
+thread.scope { for n in 0..7 { thread.start(worker, n) } }
+""")
+        for _ in range(3):
+            result = self.command("run")
+            self.assertEqual(sorted(result.stdout), list(b"01234567"))
+        asm = self.command("build", "--asm").stdout
+        self.assertIn(b"\nrt_thread_print_whole_end:", asm)
+
     def test_parallel_read_preserves_buffered_lines(self):
         self.source("""
 worker() {

@@ -1,5 +1,5 @@
 // TARGETS: x86-64
-// EXPECT: show: frame <= 368
+// EXPECT: show: frame <= 304
 
 show(list(int) values, int n) {
     x = values[n]

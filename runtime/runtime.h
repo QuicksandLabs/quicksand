@@ -467,6 +467,10 @@ bool print_wide(Value v, Type type);
 Reason format_wide(unsigned char *out, size_t *pos, Value v, Type type);
 bool write_all(int fd, Value text);
 int rt_output_zf(int fd, const unsigned char *data, size_t length);
+int rt_print_whole(State *s, const unsigned char *header);
+#ifdef QS_THREADS
+int rt_thread_print_whole_end(State *s, const unsigned char *header);
+#endif
 int rt_print_flag(State *s, uint64_t bits);
 int rt_print_word(State *s, uint64_t bits, unsigned is_signed);
 int rt_print_float(State *s, uint64_t bits, unsigned single);
