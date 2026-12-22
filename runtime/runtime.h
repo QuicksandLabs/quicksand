@@ -49,6 +49,14 @@ typedef struct {
 } PackedList;
 
 typedef struct {
+    const unsigned char *data;
+    uint64_t length_stride;
+} BorrowedSpan;
+
+_Static_assert(sizeof(BorrowedSpan) == 16 && offsetof(BorrowedSpan, length_stride) == 8,
+               "borrowed scalar span packet layout");
+
+typedef struct {
     Allocation *allocation;
     uint32_t length, offset;
 } PackedSlice;
@@ -570,6 +578,9 @@ int rt_new_dynamic_slice(State *s, DynamicSlice *dst, unsigned info);
 int rt_clone_dynamic_slice(State *s, DynamicSlice *dst, const DynamicSlice *src, Type type);
 int rt_push_dynamic_slice(State *s, DynamicSlice *slice, uint64_t bits, Type type);
 int rt_set_dynamic_slice(State *s, DynamicSlice *slice, uint64_t bits, uint64_t index, unsigned flags);
+int rt_view_borrowed_unit_step(State *s, BorrowedSpan *dst, const BorrowedSpan *src, const int64_t *bounds, unsigned flags, int32_t stride);
+int rt_view_borrowed(State *s, BorrowedSpan *dst, const BorrowedSpan *src, const int64_t *bounds, unsigned flags, int32_t stride);
+int rt_view_borrowed_dynamic(State *s, BorrowedSpan *dst, const BorrowedSpan *src, const int64_t *bounds, unsigned flags, int32_t stride);
 int rt_view_dynamic_packed(State *s, DynamicSlice *dst, const PackedList *src, const int64_t *bounds, unsigned flags);
 int rt_move_view_dynamic_packed(State *s, DynamicSlice *dst, PackedList *src, const int64_t *bounds, unsigned flags);
 int rt_view_dynamic_static(State *s, DynamicSlice *dst, const PackedSlice *src, const int64_t *bounds, unsigned flags, int32_t stride);

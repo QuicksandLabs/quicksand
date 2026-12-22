@@ -462,4 +462,10 @@ theorem borrowedStrideWordStride (length strideBits : Nat)
   unfold borrowedStrideWord
   omega
 
+theorem borrowedSubviewByteAccess (base first stride step index : Int) :
+    (base + first * stride) + index * (stride * step) =
+      base + (first + index * step) * stride := by
+  simp only [Int.add_mul]
+  rw [Int.add_assoc, Int.mul_assoc, Int.mul_comm stride step]
+
 end Quicksand

@@ -21,7 +21,7 @@ INVENTORY = (
      "Prove slot classification, pointer lifetime and cleanup against actual emitted code"),
     ("Whole-text join layout", "Lean cumulative length and copy bounds; bounded C arithmetic for checked accumulation; native tests of growth, aliases and failure",
      "Prove pointer ownership and actual byte copies end to end"),
-    ("Typed variable-width argument packets", "Bounded C packet-offset, alignment, stride join and packed stride-word checks; native mixed list, text and scalar calls; Lean and bounded C contiguous borrowed-span byte access; owned result transfer and absence tests",
+    ("Typed variable-width argument packets", "Bounded C packet-offset, alignment, stride join and packed stride-word checks; native mixed list, text and scalar calls; Lean and bounded C contiguous borrowed-span byte access and borrowed subview projection; owned result transfer and absence tests",
      "Prove caller/callee native packet ownership and byte correspondence"),
     ("Whole-text result layout", "Lean disjoint ABI and local layout graph indices; bounded origin/result dependency closure and static/owned classification; native ownership-transfer and absence tests",
      "Prove selected result source lifetime and caller storage transfer end to end"),
@@ -74,6 +74,7 @@ def commands(tool, large):
                str(18 if large else 10), "--quiet", "--multi-property", "-D",
                f"PACKET_SLOTS={16 if large else 8}", "tests/verification/argument_packets.c"]
         yield [*checked, "tests/verification/scalar_cells.c"]
+        yield [*checked, "--multi-property", "-D", f"WINDOW_LIMIT={16 if large else 8}", "tests/verification/borrowed_windows.c"]
         for width in (0, 1, 2, 4, 8):
             yield [*checked, "--multi-property", "-D", f"SLICE_WIDTH={width}", "tests/verification/slices.c"]
         for step in (-8, -3, -2, -1, 1, 2, 3, 8):

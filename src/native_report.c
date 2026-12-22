@@ -427,7 +427,10 @@ void native_report(Program *p, Instance *i) {
     if (i->lowered) printf("  expanded to %u operations\n", i->lowered->count);
     for (Instruction *op = i->first; op; op = op->next) {
         const char *name = native_decision(p, op);
-        if (op->op == VIEW && i->storage && i->storage[op->dst].slice_home)
+        if (op->op == VIEW && i->storage && i->storage[op->dst].borrowed_list)
+            name = i->storage[op->dst].dynamic_slice ? "16-byte borrowed subview, packed dynamic length/stride" :
+                   format("16-byte borrowed subview, static byte stride %d", i->storage[op->dst].slice_stride);
+        else if (op->op == VIEW && i->storage && i->storage[op->dst].slice_home)
             name = i->storage[op->dst].dynamic_slice ? "24-byte scalar slice, dynamic byte stride" :
                    i->storage[op->dst].packed ? "16-byte contiguous scalar slice, static stride" :
                    format("16-byte scalar slice, static byte stride %d", i->storage[op->dst].slice_stride);

@@ -1222,6 +1222,104 @@ run(5,1)
         self.assertIn(b"noinline scan, typed argument frame ABI, packed list arguments, 16-byte borrowed span, packed dynamic length/stride", self.command("lower").stdout)
         self.assertEqual(self.command("run").stdout, b"9\n15\n")
 
+    def test_borrowed_subviews_forward_static_and_dynamic(self):
+        self.source("""
+noinline inspect(list(int) values) { print(values,values.sum()) }
+noinline reverse(list(int) values) {
+    window = values[::-2]
+    inspect(window)
+}
+noinline relay(list(int) values, int step) {
+    window = values[1:]
+    inspect(window[::step])
+    inspect(values[::-2])
+}
+run(int n) {
+    values = [i for i in 1..n]
+    reverse(values)
+    relay(values,2)
+    relay(values[::-1],2)
+    print(values)
+}
+run(5)
+""")
+        report = self.command("lower").stdout
+        self.assertIn(b"16-byte borrowed subview, static byte stride -8", report)
+        self.assertIn(b"16-byte borrowed subview, packed dynamic length/stride", report)
+        for name in (b"inspect", b"reverse", b"relay"):
+            self.assertIn(b"noinline " + name + b", typed argument frame ABI, packed list arguments", report)
+        asm = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_view_borrowed>", asm)
+        self.assertIn(b"<rt_view_borrowed_dynamic>", asm)
+        self.assertEqual(self.command("run").stdout,
+                         b"[5, 3, 1] 9\n[2, 4] 6\n[5, 3, 1] 9\n[4, 2] 6\n[1, 3, 5] 9\n[1, 2, 3, 4, 5]\n")
+
+    def test_borrowed_unit_step_subviews_avoid_general_runtime(self):
+        source = """
+noinline inspect(list(int) values) {
+    window = values[:]
+    return window.sum()
+}
+run(int n) {
+    values = [i for i in 1..n]
+    print(inspect(values),values)
+}
+run(5)
+"""
+        self.source(source)
+        report = self.command("lower").stdout
+        self.assertIn(b"16-byte borrowed subview, static byte stride 4", report)
+        asm = self.command("build", "--asm", "--no-cache").stdout
+        self.assertNotIn(b"<rt_view_borrowed", asm)
+        self.assertEqual(self.command("run").stdout, b"15 [1, 2, 3, 4, 5]\n")
+        self.source(source.replace("values[:]", "values[1:4]"))
+        asm = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_view_borrowed_unit_step>", asm)
+        self.assertNotIn(b"<rt_view_borrowed>", asm)
+        self.assertEqual(self.command("run").stdout, b"9 [1, 2, 3, 4, 5]\n")
+
+    def test_borrowed_subview_reassigned_alias_and_failure(self):
+        self.source("""
+noinline adjust(list(int) values, int step, bool other) {
+    saved = values
+    if other { saved = saved[::step] }
+    return saved.sum()
+}
+run(int n) {
+    values = [i for i in 1..n]
+    print(adjust(values,2,true),adjust(values,2,false))
+    match adjust(values,0,true) { ok(v) => print(v) panic(e) => print(e) }
+    print(values)
+}
+run(5)
+""")
+        report = self.command("lower").stdout
+        self.assertIn(b"noinline adjust, typed argument frame ABI, packed list arguments, 16-byte borrowed span, packed dynamic length/stride", report)
+        self.assertIn(b"16-byte borrowed subview, packed dynamic length/stride", report)
+        self.assertEqual(self.command("run").stdout, b"9 15\nInvalidStride\n[1, 2, 3, 4, 5]\n")
+
+    def test_borrowed_subview_escape_and_mutation_preserve_ownership(self):
+        self.source("""
+noinline escape(list(int) values) { return values[1:] }
+noinline edit(list(int) values) {
+    window = values[1:]
+    window[0] = 99
+    print(window)
+    return values[1]
+}
+run(int n) {
+    values = [i for i in 1..n]
+    saved = escape(values)
+    values[1] = 20
+    print(saved,edit(values),values)
+}
+run(5)
+""")
+        report = self.command("lower").stdout
+        for name in (b"escape", b"edit"):
+            self.assertNotIn(b"noinline " + name + b", typed argument frame ABI, packed list arguments", report)
+        self.assertEqual(self.command("run").stdout, b"[99, 3, 4, 5]\n[2, 3, 4, 5] 20 [1, 20, 3, 4, 5]\n")
+
     def test_borrowed_span_stride_invalidation(self):
         source = """
 noinline inspect(list(int) values, int index) { return values[index] }
@@ -2061,7 +2159,9 @@ window([2,3,4,5,6], 1, 5, 2)
             with self.subTest(level=level):
                 target = f"--target=v{level}"
                 listing = self.command("build", "--asm", "--no-cache", target).stdout
-                self.assertIn(b"<rt_view_words>", listing)
+                self.assertIn(b"<rt_view_borrowed_dynamic>", listing)
+                self.assertIn(b"<rt_view_borrowed>", listing)
+                self.assertNotIn(b"<rt_view_words>", listing)
                 self.assertNotIn(b"<rt_view>", listing)
                 if level < 4:
                     self.assertEqual(self.command("run", target).stdout, b"[3, 5] [6, 5, 4, 3, 2] 6\n")
@@ -2070,6 +2170,7 @@ window(str text, int lo, int hi, int step) { print(text[lo:hi:step]) }
 window("abcdefgh", 1, 7, 3)
 """)
         self.assertEqual(self.command("run").stdout, b"be\n")
+        self.assertIn(b"<rt_view_words>", self.command("build", "--asm", "--no-cache").stdout)
         self.source("""
 window(str text, int lo, int hi, int step) { print(text[lo:hi:step]) }
 window("abcdefgh", 1, 7, 0)

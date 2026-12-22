@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "argument_layout.h"
 #include "cpu.h"
 #include <assert.h>
 #include <math.h>
@@ -1166,6 +1167,47 @@ static void compact_slices(void) {
     }
     shutdown_heap(&s);
     shutdown_heap(&ref);
+}
+
+static void borrowed_subviews(void) {
+    int32_t cells[] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+    static const int64_t steps[] = {-5, -2, -1, 0, 1, 2, 3, 8, INT64_MIN, INT64_MAX};
+    for (unsigned reverse = 0; reverse < 2; ++reverse) {
+        int32_t stride = reverse ? -8 : 8;
+        const unsigned char *first = (const unsigned char *)&cells[reverse ? 8 : 0];
+        BorrowedSpan root = {first, packet_span_word(5, stride)};
+        Value generic = {.bits = (uintptr_t)first, .length = 5, .stride = stride};
+        for (size_t k = 0; k < sizeof(steps) / sizeof(*steps); ++k) {
+            int64_t step = steps[k];
+            unsigned flags = LIST | I32 | OMIT_START | OMIT_END | (step < 0 ? REL_STEP : 0);
+            const int64_t bounds[] = {0, 0, step};
+            State state = {0}, ref = {0}, fixed = {0};
+            BorrowedSpan dynamic = root, plain = root;
+            Value old = {0};
+            int status = rt_view_words(&ref, &old, &generic, bounds, flags);
+            assert(rt_view_borrowed_dynamic(&state, &dynamic, &dynamic, bounds, flags, stride) == status);
+            assert(rt_view_borrowed(&fixed, &plain, &root, bounds, flags, stride) == status);
+            if (step == 1) {
+                State unit_state = {0};
+                BorrowedSpan unit = root;
+                assert(rt_view_borrowed_unit_step(&unit_state, &unit, &root, bounds, flags, stride) == status);
+                assert(unit.data == plain.data && unit.length_stride == plain.length_stride);
+            }
+            if (status) {
+                assert(state.problem == ref.problem && fixed.problem == ref.problem);
+                assert(dynamic.data == root.data && dynamic.length_stride == root.length_stride);
+                assert(plain.data == root.data && plain.length_stride == root.length_stride);
+            } else {
+                assert(dynamic.data == data(old) && plain.data == data(old));
+                assert((uint32_t)dynamic.length_stride == (uint32_t)old.length && plain.length_stride == (uint64_t)old.length);
+                int32_t next = (int32_t)(uint32_t)(dynamic.length_stride >> 32);
+                assert(next == old.stride);
+                for (uint32_t j = 0; j < (uint32_t)dynamic.length_stride; ++j)
+                    assert(scalar_cell_bits(dynamic.data + (int64_t)j * next, I32) == list_value(old, j, I32).bits);
+            }
+            assert(!state.heap && !ref.heap && !fixed.heap && cells[0] == 1 && cells[8] == 9);
+        }
+    }
 }
 
 static void dynamic_slices(void) {
@@ -2939,6 +2981,7 @@ int main(void) {
     compact_slice_last_use();
     compact_strided_slices();
     dynamic_slices();
+    borrowed_subviews();
     nested_lists(&s);
     table_tests(&s);
     sample_tests();
