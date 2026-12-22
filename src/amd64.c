@@ -2524,11 +2524,20 @@ void upper_report(Program *program, Instance *instance) {
     }
 }
 
+static void account_stack(Encoder *e, unsigned budget, bool enter) {
+    if (e->threaded || uses_pin(e->function, PIN_STATE)) fatal("invalid accounted stack frame");
+    // R12 points to State. The entry leaf guard established nonoverflow;
+    // every exit restores exactly this charge before returning to the caller.
+    encode(e, 0x49, 0x81, enter ? 0x44 : 0x6c, 0x24, STACK_OFFSET);
+    word(e, budget);
+}
+
 static void function(Encoder *e, Instance *i) {
     e->function = i;
     e->encoding = i->function->optimize_size ? ENCODE_SHORT : 0;
     e->frame_mode = e->coverage ? FULL_FRAME : native_frame(i);
     bool leaf = e->frame_mode != FULL_FRAME;
+    bool accounted = e->frame_mode == ACCOUNTED_SPILLS;
     bool borrow = e->frame_mode >= BORROWED_ARGUMENTS;
     e->frame_base = borrow || uses_pin(i, PIN_BX) ? SP : BX;
     unsigned frame = e->frame_mode == BORROWED_ARGUMENTS ? 0 : i->frame_bytes;
@@ -2559,6 +2568,7 @@ static void function(Encoder *e, Instance *i) {
     unsigned header = e->frame_mode == BORROWED_ARGUMENTS ? 0 : frame_header(i, leaf);
     encode(e, 0x49, 0x89, 0xfc, 0x49, 0x89, 0xf5);
     if (i->arguments) encode(e, 0x48, 0x89, 0xd3);
+    if (accounted) account_stack(e, budget, true);
     if (!leaf) {
         load_constant(e, SI, budget);
         adjust_frame(e, header, true);
@@ -2653,6 +2663,7 @@ static void function(Encoder *e, Instance *i) {
     if (e->coverage) cover_entry(e);
     operations(e, i);
     mark(e, e->leave);
+    if (accounted) account_stack(e, budget, false);
     if (leaf) state_operand(e, 0x8b, AX, 0);
     else {
         context(e);
@@ -2711,6 +2722,7 @@ static void function(Encoder *e, Instance *i) {
     cold_paths(e);
     if (e->leaf_failure) {
         mark(e, e->leaf_failure);
+        if (accounted) account_stack(e, budget, false);
         context(e);
         adjust_frame(e, frame + header, false);
         restore_registers(e, i);

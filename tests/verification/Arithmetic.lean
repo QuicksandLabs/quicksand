@@ -548,4 +548,19 @@ theorem fixedFrameElement (count width index : Nat) (inside : index < count) :
   have next : index + 1 ≤ count := by omega
   simpa [Nat.add_mul] using Nat.mul_le_mul_right width next
 
+/-- The direct stack charge has exactly the same guard and restoration
+as an ordinary default frame. The bound is checked before addition, and
+nested charges restore their caller's amount in reverse order. This models
+the accounting arithmetic; the generated instructions still need refinement. -/
+theorem directStackCharge (used limit budget : Nat)
+    (under : used ≤ limit) (fits : budget ≤ limit - used) :
+    used + budget ≤ limit ∧ used + budget - budget = used := by omega
+
+theorem nestedStackCharge (used first second limit : Nat)
+    (under : used ≤ limit) (outer : first ≤ limit - used)
+    (inner : second ≤ limit - (used + first)) :
+    used + first + second ≤ limit ∧
+    used + first + second - second = used + first ∧
+    used + first + second - second - first = used := by omega
+
 end Quicksand

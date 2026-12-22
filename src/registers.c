@@ -1588,7 +1588,43 @@ static bool typed_text_leaf(Instance *i) {
     return true;
 }
 
+// A non-owning caller can charge the same stack budget directly instead of
+// linking an empty default Frame. Restrict calls to scalar/native return
+// transfers: their destinations need not be prepared as generic Values.
+static bool accounted_native_call(Instruction *op) {
+    Instance *callee = op->callee;
+    if (!direct_argument_edge(op) || op->target || op->resource || op->pins ||
+        !callee || callee->directives || callee->receiver_result || !compact_result(callee) ||
+        (!callee->typed_arguments && !callee->compact_call)) return false;
+    for (Instruction *it = callee->first; it; it = it->next)
+        if (it->op == FINISH && it->a && !it->native && !callee->compact_call) return false;
+    return true;
+}
+
+void select_accounted_frames(Program *p) {
+    if (p->arch != ARCH_AMD64 || p->contexts || p->has_context || p->has_tasks || p->coverage ||
+        p->testing || p->library || p->cpu_regions) return;
+    for (Instance *i = p->instances; i; i = i->next) {
+        Function *f = i->function;
+        if (!i->storage || i->compact_call || i->directives || i->pin_slots || i->recursive || i->has_handlers ||
+            i->needs_cleanup || i->resources || i->pointers || i->tail_slots || i->tail_loop || i->receiver_result ||
+            f->stack || f->heap || f->recursion || f->test || i->exported || i->thread_entry || i->external_variant ||
+            i->entry_dispatch || !compact_result(i) || (i->arguments && !i->typed_arguments && !compact_arguments(i)))
+            continue;
+        bool call = false, eligible = true;
+        for (Instruction *op = i->first; op && eligible; op = op->next) {
+            if (op->op == INVOKE) {
+                call = true;
+                eligible = accounted_native_call(op);
+            } else if (drops_argument(i, op)) continue;
+            else eligible = frame_independent(i, op);
+        }
+        i->accounted_calls = call && eligible;
+    }
+}
+
 FrameMode native_frame(Instance *i) {
+    if (i->accounted_calls) return ACCOUNTED_SPILLS;
     Function *f = i->function;
     if (i->tail_slots || i->recursive || i->needs_cleanup || i->resources || i->has_handlers ||
         f->stack || f->heap || f->recursion) return FULL_FRAME;

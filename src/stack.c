@@ -316,6 +316,7 @@ void stack_report(Program *program) {
         printf("%s: frame %u bytes, peak ", f->name->text, frame_size(i));
         if (i->stack_bound == SIZE_MAX) printf("unknown");
         else printf("%zu bytes", i->stack_bound);
+        if (i->accounted_calls) printf(", directly accounted native frame");
         if (f->stack) printf(", runtime ceiling %u bytes", f->stack_limit);
         if (f->recursion) printf(", depth limit %u", f->depth_limit);
         Peak peak = peaks[i->ordinal];

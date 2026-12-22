@@ -303,6 +303,53 @@ print(work(2))
         self.assertNotIn(b"<rt_count_packed_i32>",body)
         self.assertIn(b"<rt_stack_probe>",body)
 
+    def test_directly_accounted_fixed_call_frames_respect_nested_stack_ceiling(self):
+        source="""
+noinline inspect(int xs[5]) { return xs.sum()+xs.count(xs[2]) }
+noinline sample(int n) {
+    int xs[5]=[n,n+1,n+2,n+3,n+4]
+    return inspect(xs)
+}
+noinline relay(int n) { return sample(n)+1 }
+outer(int n) stack(LIMIT) { return relay(n) }
+match outer(2) { ok(v) => print(v) panic(e) => print(e) }
+print(relay(3))
+"""
+        self.source(source.replace("LIMIT","4096"))
+        import re
+        report=self.command("stack").stdout.decode()
+        sizes={name:int(n) for name,n in re.findall(r"(?m)^(\w+): frame (\d+) bytes",report)}
+        self.assertIn("directly accounted native frame",report)
+        boundary=sum(sizes[name] for name in ("inspect","sample","relay","outer"))
+        for extra in (0,-1,1):
+            with self.subTest(extra=extra):
+                self.source(source.replace("LIMIT",str(boundary+extra)))
+                expected=b"22\n27\n" if extra>=0 else b"StackOverflow\n27\n"
+                self.assertEqual(self.command("run").stdout,expected)
+                self.assertEqual(self.command("run","--no-cache").stdout,expected)
+        asm=self.command("build","--asm","--no-cache").stdout
+        for name in (b"sample",b"relay"):
+            body=re.split(rb"(?m)^\w+:\n",asm.split(name+b":\n",1)[1],maxsplit=1)[0]
+            self.assertNotIn(b"<rt_reserve_default>",body)
+            self.assertIn(b"<rt_stack_probe>",body)
+
+    def test_directly_accounted_frame_restores_stack_after_propagated_failure(self):
+        self.source("""
+noinline sum(int xs[3]) { return xs.sum() }
+noinline sample(int n) {
+    int xs[3] = [n,1,0]
+    return sum(xs)
+}
+noinline relay(int n) { return sample(n)+1 }
+match relay(2147483647) { panic(e) => print(e) ok(v) => print(v) }
+match relay(2147483646) { panic(e) => print(e) ok(v) => print(v) }
+print(relay(4))
+""")
+        expected=b"IntegerOverflow\nIntegerOverflow\n6\n"
+        self.assertEqual(self.command("run").stdout,expected)
+        self.assertEqual(self.command("run","--no-cache").stdout,expected)
+        self.assertIn(b"directly accounted native frame",self.command("stack").stdout)
+
     def test_native_initialization_of_scalars_and_zeroes(self):
         cases = [
             ("bool", "true, false, true"),

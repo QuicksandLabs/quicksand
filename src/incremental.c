@@ -1066,6 +1066,7 @@ static void instance_shape(Program *p, Instance *i) {
     hash_bytes(&h, &i->packed_result, sizeof(i->packed_result));
     hash_bytes(&h, &i->compact_call, sizeof(i->compact_call));
     hash_bytes(&h, &i->typed_arguments, sizeof(i->typed_arguments));
+    if (i->accounted_calls) hash_string(&h, "accounted-native-calls");
     hash_bytes(&h, &i->typed_text_borrowed, sizeof(i->typed_text_borrowed));
     hash_bytes(&h, &i->typed_text_result, sizeof(i->typed_text_result));
     hash_bytes(&h, &i->typed_text_arguments, sizeof(i->typed_text_arguments));
