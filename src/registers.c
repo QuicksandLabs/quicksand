@@ -1092,19 +1092,12 @@ static bool *text_span_shapes(Instance *i, bool include_views, Range *ranges) {
 }
 
 static void select_text_spans(Program *p) {
-    bool any = false, views = false;
+    bool any = false;
     for (Instance *i = p->instances; i; i = i->next) {
         i->typed_text_spans = 0;
         any |= i->typed_text_arguments != 0;
     }
     if (!any) return;
-    for (Instance *i = p->instances; i && !views; i = i->next)
-        for (Instruction *op = i->first; op; op = op->next)
-            if (op->op == VIEW && byte_string(instruction_type(op->imm))) {
-                views = true;
-                break;
-            }
-    if (!views) return;
     size_t capacity = (size_t)p->instance_count, count = 0;
     unsigned *ordinals = allocate(capacity * sizeof(*ordinals));
     size_t *incoming = allocate(capacity * sizeof(*incoming));
@@ -1188,14 +1181,14 @@ static void choose_typed_layouts(Program *p, bool results, bool text_views) {
     bool any = false, any_text = false;
     for (Instance *i = p->instances; i; i = i->next) {
         i->compact_visit = 0;
-        i->typed_text_arguments = i->typed_list_arguments = 0;
+        i->typed_text_arguments = i->typed_list_arguments = i->typed_text_spans = 0;
         if (!results) {
             i->typed_text_result = TEXT_HOME_VALUE;
             i->typed_list_result = false;
         }
         i->typed_arguments = i != p->main && argument_frame(i);
         if (!i->typed_arguments) {
-            i->typed_text_arguments = i->typed_list_arguments = 0;
+            i->typed_text_arguments = i->typed_list_arguments = i->typed_text_spans = 0;
             i->typed_text_result = TEXT_HOME_VALUE;
             i->typed_list_result = false;
         }
@@ -1308,7 +1301,7 @@ static void choose_typed_layouts(Program *p, bool results, bool text_views) {
             i->ordinal = ordinals[i->ordinal];
         } else i->typed_arguments &= i->compact_visit == 3;
         if (!i->typed_arguments) {
-            i->typed_text_arguments = i->typed_list_arguments = 0;
+            i->typed_text_arguments = i->typed_list_arguments = i->typed_text_spans = 0;
             i->typed_text_result = TEXT_HOME_VALUE;
             i->typed_list_result = false;
         }
@@ -1318,13 +1311,19 @@ static void choose_typed_layouts(Program *p, bool results, bool text_views) {
 void select_typed_arguments(Program *p) {
     if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library || p->has_tasks ||
         p->contexts || p->cpu_regions || !mixed_argument_program(p)) return;
-    bool any_result = false, text_views = false;
-    for (Instance *i = p->instances; i && !text_views; i = i->next)
-        for (Instruction *op = i->first; op; op = op->next)
-            if (op->op == VIEW && byte_string(instruction_type(op->imm))) {
-                text_views = true;
-                break;
-            }
+    bool any_result = false, text_views = false, text_signatures = false;
+    for (Instance *i = p->instances; i && !text_signatures; i = i->next) {
+        text_signatures = byte_string(i->result);
+        for (int j = 0; j < i->function->count && !text_signatures; ++j)
+            text_signatures = byte_string(i->args[j]);
+    }
+    if (text_signatures)
+        for (Instance *i = p->instances; i && !text_views; i = i->next)
+            for (Instruction *op = i->first; op; op = op->next)
+                if (op->op == VIEW && byte_string(instruction_type(op->imm))) {
+                    text_views = true;
+                    break;
+                }
     for (Instance *i = p->instances; i; i = i->next) {
         i->compact_visit = 0;
         i->typed_text_result = TEXT_HOME_VALUE;
