@@ -1,7 +1,9 @@
 """Kernel-check concrete final ELF bytes against a narrow Rattle model predicate.
 
-This is not the C16 program theorem. It checks the loaded image shape and
-decoding, not every execution, stack validity, syscall or host refinement.
+This is not full C16 evidence. It kernel-checks a conditional model program
+theorem for literal-main exits with a valid loaded state, one mapped private
+stack slot, passed syscalls and a passive world. Compiler correctness and
+other executions/source constructs remain open.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -67,6 +69,13 @@ def fixture(bytes_, literal, accepted, name, source=None):
     term = f"def {name} : List X86.Byte := [{values}]\n"
     if source is not None:
         source_values = ", ".join(f"{b}#8" for b in source)
+        if accepted:
+            term += (f"theorem {name}_checked : checkSource [{source_values}] "
+                     f"{name} ({literal}) = true := by decide +kernel\n"
+                     f"theorem {name}_execution : LiteralProgramTheorem [{source_values}] "
+                     f"{name} ({literal}) := checkedLiteralProgram {name}_checked\n"
+                     f"#print axioms {name}_execution\n")
+            return term
         term += f"example : checkSource [{source_values}] {name} ({literal}) = "
     else:
         term += f"example : check {name} {literal % 256}#8 = "
@@ -133,7 +142,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="qs-rattle-final-") as directory:
         work = Path(directory)
         env = model_environment(model, lean, work)
-        for name in ("RattleFinal", "RattleExecution"):
+        for name in ("RattleFinal", "RattleExecution", "RattleExitPlan"):
             module = work / f"{name}.lean"
             module.write_bytes((ROOT / "tests/verification" / module.name).read_bytes())
             run([lean, "-DwarningAsError=true", "-o", work / f"{name}.olean",
@@ -150,10 +159,14 @@ def main():
         def prove(trial):
             data, literal, accepted, name, source = trial
             path = work / f"{name}.lean"
-            path.write_text("import RattleFinal\nopen Quicksand.FinalImage\n"
+            path.write_text("import RattleExitPlan\nopen Quicksand.FinalImage\n"
                             "set_option maxRecDepth 4096\nset_option maxHeartbeats 4000000\n"
                             + fixture(data, literal, accepted, name, source))
-            run([lean, "-DwarningAsError=true", path], cwd=work, env=env)
+            report = run([lean, "-DwarningAsError=true", path], cwd=work, env=env)
+            if accepted and source is not None:
+                expected = f"'{name}_execution' depends on axioms: [propext, Classical.choice, Quot.sound]"
+                if report != expected:
+                    raise RuntimeError(f"unexpected theorem assumptions for {name}: {report}")
             if args.certificate:
                 with args.certificate.open("xb") as output:
                     output.write(path.read_bytes())
@@ -162,7 +175,7 @@ def main():
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
             for report in pool.map(prove, trials):
                 print(report, flush=True)
-        print(f"{len(trials)} exact-byte model checks; no C16 execution theorem claimed")
+        print(f"{len(trials)} exact-byte model checks; literal exits have conditional model theorems; C16 remains open")
 
 
 if __name__ == "__main__":

@@ -27,6 +27,7 @@ class Verification(unittest.TestCase):
         term = fixture(data, 42, True, "image", source)
         self.assertIn("[0#8, 255#8, 42#8]", term)
         self.assertIn("checkSource [109#8, 97#8", term)
+        self.assertIn("checkedLiteralProgram image_checked", term)
         self.assertIn("image (42) = true := by decide +kernel", term)
         self.assertIn("check image 43#8 = false", fixture(data, 43, False, "image"))
         self.assertEqual(changed(data, 1, 9), bytes((0, 9, 42)))

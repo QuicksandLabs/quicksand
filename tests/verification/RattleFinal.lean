@@ -90,8 +90,8 @@ theorem portableAt_anyCpu {f : File} {offset : Nat} {code : List (Nat × Instr)}
 
 /-- A successful check establishes exact model parsing, mapping and decoding
 on all dialects extending the x86-64 baseline. No execution/termination theorem is
-asserted here: composition with the loaded-state, stack, syscall and host
-refinements remains open. -/
+asserted in this predicate: RattleExitPlan gives the separate conditional
+program theorem for the literal fragment. -/
 def Valid (bytes : List Byte) (status : Byte) : Prop :=
   let f := File.ofList bytes
   match Elf.parse f with

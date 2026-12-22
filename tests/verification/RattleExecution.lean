@@ -2,7 +2,7 @@
 -- Model rules adapted from Rattle (Copyright 2026 Anthropic PBC).
 -- See Rattle-LICENSE. Project compiler code remains under its own license.
 -- These rules prove individual model instruction and syscall effects under
--- explicit premises. They are not yet composed into a loaded-program theorem.
+-- explicit premises. RattleExitPlan composes them for the literal-exit fragment.
 import X86Demo.Proofs.Instructions
 import X86Demo.ProofInfra.Proofs.Calls
 import X86Demo.ProofInfra.Proofs.Program
