@@ -2067,6 +2067,48 @@ print(total([0, 3, -2, 2]), attempts.load())
             with self.subTest(source=source):
                 self.assertIn(diagnostic, self.report(source, "bad", 1).stderr)
 
+    def test_text_methods_preserve_encoding_and_allocation_outcomes(self):
+        source = """
+matches(utf16 text, utf16 begin, utf16 end) {
+    return text.startswith(begin) && text.endswith(end)
+}
+normalize(utf16 text, utf16 trim) {
+    return text.strip(trim).upper().lower()
+}
+denied(utf16 text, utf16 trim) heap(0) { return normalize(text, trim) }
+let utf16 value = "éß𐐨é"
+let utf16 decoration = "é"
+let utf16 suffix = "𐐨é"
+print(matches(value, decoration, suffix), normalize(value, decoration), value)
+match denied(value, decoration) {
+    ok(v) => print(v)
+    err(OutOfMemory _) => print("no memory", value)
+}
+"""
+        predicates = self.report(source, "matches").stdout
+        self.assertNotIn(b"alloc", predicates)
+        self.assertNotIn(b"outcomes err", predicates)
+        transforms = self.report(source, "normalize").stdout
+        self.assertIn(b"utf16 <: ", transforms)
+        self.assertIn(b"reasons err(OutOfMemory)", transforms)
+        expected = "true ss𐐨 éß𐐨é\nno memory éß𐐨é\n".encode()
+        for name in ("matches", "normalize"):
+            with self.subTest(name=name):
+                self.assertEqual(self.command("run", "--check-principal", name).stdout, expected)
+
+    def test_text_methods_preserve_taint_and_validate_arguments(self):
+        source = 'tainted bool starts(tainted str text) { return text.lstrip().startswith("x") }'
+        self.assertIn(b"-> tainted bool", self.report(source, "starts").stdout)
+        for source, diagnostic in (
+            ('bool bad(tainted str text) { return text.endswith("x") }', b"incompatible types"),
+            ('bad(utf16 text, str pattern) { return text.startswith(pattern) }', b"incompatible types"),
+            ('bad(str text) { return text.endswith() }', b"expected one positional argument"),
+            ('bad(str text) { return text.strip("x", "y") }', b"expected at most one positional argument"),
+            ('bad(str text) { return text.lower("x") }', b"expected no arguments"),
+        ):
+            with self.subTest(source=source):
+                self.assertIn(diagnostic, self.report(source, "bad", 1).stderr)
+
     def test_reports_outside_subset_are_not_silently_inferred(self):
         failure = self.report("parts(xs) { return xs[1, 2] }", "parts", 1)
         self.assertIn(b"multi-index access", failure.stderr)

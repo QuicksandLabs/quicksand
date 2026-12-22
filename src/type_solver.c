@@ -465,6 +465,25 @@ static Function *method_signature(const TypeOperation *op, Type receiver, unsign
     return f;
 }
 
+static Type text_method_representation(TypeSolver *s, const TypeOperation *op, Type receiver, bool constrain) {
+    bool edge = is(op->method, "startswith") || is(op->method, "endswith");
+    bool trim = is(op->method, "strip") || is(op->method, "lstrip") || is(op->method, "rstrip");
+    bool case_mapping = is(op->method, "upper") || is(op->method, "lower");
+    if (!edge && !trim && !case_mapping) return UNKNOWN;
+    if (edge && op->count != 1) error(op->site, "expected one positional argument");
+    if (trim && op->count > 1) error(op->site, "expected at most one positional argument");
+    if (case_mapping && op->count) error(op->site, "expected no arguments");
+    if (constrain && op->count) {
+        TypeTermId expected = type_atom(s, receiver, op->site);
+        type_require_subtype(s, op->arguments[0], expected, op->site);
+    }
+    if (case_mapping && constrain && op->has_evaluation) {
+        type_reason_add(s, op->evaluation, 1u << E_MEMORY);
+        type_effect_add(s, op->evaluation, 1u << EFFECT_ALLOC, false);
+    }
+    return edge ? BOOL | (receiver & TAINT) : receiver;
+}
+
 static Type method_representation(TypeSolver *s, const TypeOperation *op, bool constrain) {
     Type receiver = type_single_atom(s, op->left);
     if (receiver && is(op->method, "len") && !op->count) {
@@ -472,6 +491,10 @@ static Type method_representation(TypeSolver *s, const TypeOperation *op, bool c
         if (sequence(receiver)) return I32 | (receiver & TAINT);
         Record *r = record(receiver);
         if (r && r->tuple) return I32;
+    }
+    if (!op->requirement && string(receiver)) {
+        Type text = text_method_representation(s, op, receiver, constrain);
+        if (text) return text;
     }
     bool index = is(op->method, "index");
     if (!op->requirement && (index || is(op->method, "count")) &&
