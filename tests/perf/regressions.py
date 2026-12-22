@@ -426,6 +426,33 @@ consume() {{
 }}
 consume()
 """, f"{(size * 42) & 0x7fffffff} 2\n".encode(), b"42\n"),
+        "borrowed-static-stride-frames": Case(f"""
+noinline measure(list(int) values, int k) {{ return values[k] + values.len() }}
+noinline relay(list(int) values, int k) {{ return measure(values,k) }}
+consume() {{
+    n = read_int(stdin)
+    xs = [n,n+1,n+2,n+3,n+4,n+5,n+6,n+7]
+    window = xs[::-2]
+    wrap int total = 0
+    for i in 1..{size} {{ total += (wrap int)relay(window, i & 3) }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(72 * (size // 4) + sum((19, 17, 15, 21)[:size % 4])) & 0x7fffffff}\n".encode(), b"10\n"),
+        "borrowed-dynamic-stride-frames": Case(f"""
+noinline measure(list(int) values, int k) {{ return values[k] + values.len() }}
+noinline relay(list(int) values, int k) {{ return measure(values,k) }}
+consume() {{
+    n = read_int(stdin)
+    step = read_int(stdin)
+    xs = [n,n+1,n+2,n+3,n+4,n+5,n+6,n+7]
+    window = xs[::step]
+    wrap int total = 0
+    for i in 1..{size} {{ total += (wrap int)relay(window, i & 3) }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(68 * (size // 4) + sum((16, 18, 20, 14)[:size % 4])) & 0x7fffffff}\n".encode(), b"10\n2\n"),
         "borrowed-contiguous-span-frames": Case(f"""
 noinline measure(list(int) values, int k) {{ return values[k] + values.len() }}
 noinline relay(list(int) values, int k) {{ return measure(values,k) }}

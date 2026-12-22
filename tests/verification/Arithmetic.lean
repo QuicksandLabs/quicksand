@@ -447,4 +447,19 @@ theorem borrowedPacketOwnerOutsideWrite (first count owner : Nat) :
 theorem readOnlyBorrowedCopiesPreserveReferenceBalance (live copies : Nat) :
     live + copies - copies = live := by omega
 
+def borrowedStrideWord (length strideBits : Nat) : Nat :=
+    length + strideBits * 4294967296
+
+theorem borrowedStrideWordLength (length strideBits : Nat)
+    (bound : length < 4294967296) :
+    borrowedStrideWord length strideBits % 4294967296 = length := by
+  unfold borrowedStrideWord
+  omega
+
+theorem borrowedStrideWordStride (length strideBits : Nat)
+    (bound : length < 4294967296) :
+    borrowedStrideWord length strideBits / 4294967296 = strideBits := by
+  unfold borrowedStrideWord
+  omega
+
 end Quicksand

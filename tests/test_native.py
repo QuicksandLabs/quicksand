@@ -1081,7 +1081,7 @@ run(2)
         self.assertIn(b"noinline inspect, typed argument frame ABI, packed list arguments", self.command("lower").stdout)
         self.assertEqual(self.command("run").stdout, b"0 0 0 2 empty\n1 2 1 2 one\n")
 
-    def test_borrowed_packed_list_argument_iteration_and_view_fallback(self):
+    def test_borrowed_packed_list_argument_iteration_and_view_strides(self):
         source = """
 noinline scan(list(int) values) {
     int64 total = 0
@@ -1101,7 +1101,12 @@ run(5)
         self.assertIn(b"noinline scan, typed argument frame ABI, packed list arguments", self.command("lower").stdout)
         self.assertEqual(self.command("run").stdout, b"9 5\n")
         self.source(source.replace("scan(values)", "scan(values[::2])"))
-        self.assertNotIn(b"noinline scan, typed argument frame ABI", self.command("lower").stdout)
+        report = self.command("lower").stdout
+        self.assertIn(b"noinline scan, typed argument frame ABI, packed list arguments, static borrowed byte stride", report)
+        self.assertNotIn(b"packed dynamic length/stride", report)
+        self.assertEqual(self.command("run").stdout, b"9 5\n")
+        self.source(source.replace("scan(values)", "scan(values[::-2])"))
+        self.assertIn(b"noinline scan, typed argument frame ABI, packed list arguments, static borrowed byte stride", self.command("lower").stdout)
         self.assertEqual(self.command("run").stdout, b"9 5\n")
 
     def test_borrowed_packed_list_forwarding_across_mixed_calls(self):
@@ -1128,7 +1133,7 @@ run(2)
         self.source(source.replace('relay(values,"ok")', 'relay(values[::2],"ok")'))
         report = self.command("lower").stdout
         for name in (b"scan", b"relay"):
-            self.assertNotIn(b"noinline " + name + b", typed argument frame ABI", report)
+            self.assertIn(b"noinline " + name + b", typed argument frame ABI, packed list arguments", report)
         self.assertEqual(self.command("run").stdout, b"ok:7 3\n")
 
     def test_borrowed_contiguous_span_mixed_whole_and_slices(self):
@@ -1174,6 +1179,22 @@ run(4)
         self.assertNotIn(b"<rt_copy_packed>", self.command("build", "--asm", "--no-cache").stdout)
         self.assertEqual(self.command("run").stdout, b"OutOfBounds\n24 [4, 5, 6]\n")
 
+    def test_outgoing_list_packet_borrows_nearest_live_owner(self):
+        self.source("""
+noinline measure(list(int) values, int k) { return values[k] + values.len() }
+consume() {
+    n = read_int(stdin)
+    values = [n,n+1,n+2,n+3]
+    wrap int total = 0
+    for i in 1..16 { total += (wrap int)measure(values,i & 3) }
+    print(total)
+}
+consume()
+""")
+        self.assertIn(b"noinline measure, typed argument frame ABI, packed list arguments", self.command("lower").stdout)
+        self.assertNotIn(b"<rt_copy_packed>", self.command("build", "--asm", "--no-cache").stdout)
+        self.assertEqual(self.command("run", stdin=b"10\n").stdout, b"248\n")
+
     def test_outgoing_list_packet_preserves_earlier_argument_snapshot(self):
         self.source("""
 noinline measure(list(int) values, int n) { print(values, n) }
@@ -1188,7 +1209,7 @@ run(4)
         self.assertIn(b"<rt_copy_packed>", self.command("build", "--asm", "--no-cache").stdout)
         self.assertEqual(self.command("run").stdout, b"[4, 5, 6] 6\n[4, 5]\n")
 
-    def test_borrowed_span_runtime_stride_fallback(self):
+    def test_borrowed_span_runtime_stride(self):
         self.source("""
 noinline scan(list(int) values) { return values.sum() }
 run(int n, int step) {
@@ -1198,8 +1219,97 @@ run(int n, int step) {
 run(5,2)
 run(5,1)
 """)
-        self.assertNotIn(b"noinline scan, typed argument frame ABI", self.command("lower").stdout)
+        self.assertIn(b"noinline scan, typed argument frame ABI, packed list arguments, 16-byte borrowed span, packed dynamic length/stride", self.command("lower").stdout)
         self.assertEqual(self.command("run").stdout, b"9\n15\n")
+
+    def test_borrowed_span_stride_invalidation(self):
+        source = """
+noinline inspect(list(int) values, int index) { return values[index] }
+run(int n) {
+    values = [i for i in 1..n]
+    print(inspect(values[::-2],1))
+}
+run(5)
+"""
+        self.source(source)
+        self.assertIn(b"static borrowed byte stride", self.command("lower").stdout)
+        self.command("build", "-j4")
+        before = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache", "-j1")
+        self.assertEqual((self.work / "main").read_bytes(), before)
+        self.source(source.replace("print(inspect(values[::-2],1))",
+                                   "print(inspect(values[::-2],1),inspect(values,1))"))
+        self.assertIn(b"packed dynamic length/stride", self.command("lower").stdout)
+        self.command("build", "-j4")
+        after = (self.work / "main").read_bytes()
+        self.assertNotEqual(before, after)
+        self.command("build", "--no-cache", "-j1")
+        self.assertEqual((self.work / "main").read_bytes(), after)
+        self.assertEqual(self.command("run").stdout, b"3 2\n")
+
+    def test_borrowed_strided_spans_from_generic_owner(self):
+        self.source("""
+noinline opaque(list(int) values) {
+    values.append(99)
+    print(values.len())
+}
+noinline scan(list(int) values) { print(values, values.sum()) }
+run(int n, int step) {
+    values = [i for i in 1..n]
+    opaque(values)
+    scan(values[::step])
+    scan(values[::-2])
+}
+run(5,2)
+""")
+        report = self.command("lower").stdout
+        self.assertNotIn(b"noinline opaque, typed argument frame ABI", report)
+        self.assertIn(b"noinline scan, typed argument frame ABI, packed list arguments, 16-byte borrowed span, packed dynamic length/stride", report)
+        self.assertIn(b"<rt_view_words>", self.command("build", "--asm", "--no-cache").stdout)
+        self.assertEqual(self.command("run").stdout, b"6\n[1, 3, 5] 9\n[5, 3, 1] 9\n")
+
+    def test_borrowed_mixed_lane_strided_packet(self):
+        self.source("""
+noinline inspect(list(int) values, list(double) weights, int k) {
+    print(values[k], weights[k], values.len(), weights.len(), values.sum(), weights.sum())
+}
+run(int n) {
+    values = [n,n+1,n+2,n+3]
+    weights = [1.5,2.5,3.5,4.5]
+    inspect(values[::2],weights[::-1],1)
+    inspect(values,weights[::2],0)
+}
+run(1)
+""")
+        self.assertIn(b"noinline inspect, typed argument frame ABI, packed list arguments, 16-byte borrowed span, packed dynamic length/stride",
+                      self.command("lower").stdout)
+        self.assertEqual(self.command("run").stdout, b"3 3.5 2 4 4 12.0\n1 1.5 4 2 10 5.0\n")
+
+    def test_borrowed_span_mixed_strides_and_aliases(self):
+        self.source("""
+noinline inspect(list(int) values) {
+    print(values, values.len(), values.count(3), values.sum())
+    match values[-1] { ok(v) => print(v) panic(e) => print(e) }
+}
+noinline choose(list(int) left, list(int) right, bool other) {
+    saved = left
+    if other { saved = right }
+    inspect(saved)
+}
+run(int n, int step) {
+    values = [i for i in 1..n]
+    choose(values,values[::-2],true)
+    choose(values,values[::-2],false)
+    choose(values[1:4],values[::step],true)
+    choose(values[2:2],values[2:2],false)
+}
+run(5,2)
+""")
+        report = self.command("lower").stdout
+        for name in (b"inspect", b"choose"):
+            self.assertIn(b"noinline " + name + b", typed argument frame ABI, packed list arguments, 16-byte borrowed span, packed dynamic length/stride", report)
+        self.assertEqual(self.command("run").stdout,
+                         b"[5, 3, 1] 3 1 9\n1\n[1, 2, 3, 4, 5] 5 1 15\n5\n[1, 3, 5] 3 1 9\n5\n[] 0 0 0\nOutOfBounds\n")
 
     def test_borrowed_packed_list_forwarding_branch_aliases(self):
         self.source("""
@@ -1837,8 +1947,8 @@ scan(int step) {
 scan(2)
 """, "OutOfBounds\nOutOfBounds\n[1, 2, 3, 4, 5] [1, 3, 5]\nOutOfBounds\n[]\n")
 
-    def test_scalar_list_search_generic_argument_fallback(self):
-        self.output("""
+    def test_scalar_list_search_dynamic_span_and_generic_mutation_fallback(self):
+        source = """
 scan(list(int) xs, int needle) {
     print(xs.index(needle) ?? -1, xs.count(needle), needle in xs, needle not in xs)
 }
@@ -1848,7 +1958,14 @@ run(int n) {
     scan(values[::n], 4)
 }
 run(2)
-""", "1 2 true false\n-1 0 false true\n")
+"""
+        self.output(source, "1 2 true false\n-1 0 false true\n")
+        asm = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_index_strided_i32>", asm)
+        self.assertIn(b"<rt_count_strided_i32>", asm)
+        self.assertNotIn(b"<rt_find_number>", asm)
+        self.output(source.replace("needle not in xs)", "needle not in xs)\n    xs.append(0)"),
+                    "1 2 true false\n-1 0 false true\n")
         asm = self.command("build", "--asm", "--no-cache").stdout
         self.assertIn(b"<rt_find_number>", asm)
         self.assertIn(b"<rt_count_number>", asm)

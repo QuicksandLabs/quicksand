@@ -207,13 +207,23 @@ static const char *instruction(Program *p, Instruction *op) {
             return format("%s%s, %s register ABI", op->callee->function->inlining == NOINLINE_CALL ? "noinline " : "call ",
                           op->callee->function->name->text, aggregate ? "aggregate" : "scalar");
         }
-        if (op->callee->typed_arguments)
-            return format("%s%s, typed argument frame ABI%s%s%s%s", op->callee->function->inlining == NOINLINE_CALL ? "noinline " : "call ",
+        if (op->callee->typed_arguments) {
+            bool dynamic = false, strided = false;
+            for (int j = 0; j < op->callee->arguments; ++j) {
+                if (!typed_list_argument(op->callee, j)) continue;
+                int32_t stride = op->callee->typed_list_strides[j];
+                dynamic |= stride == DYNAMIC_BYTE_STRIDE;
+                strided |= stride != DYNAMIC_BYTE_STRIDE && stride != (int32_t)typed_list_width(op->callee, j);
+            }
+            return format("%s%s, typed argument frame ABI%s%s%s%s%s%s", op->callee->function->inlining == NOINLINE_CALL ? "noinline " : "call ",
                           op->callee->function->name->text, op->callee->typed_text_borrowed ? ", borrowed text leaf" : "",
                           op->callee->typed_list_arguments ? ", packed list arguments" : "",
                           op->callee->typed_text_result == TEXT_HOME_STATIC ? ", whole-text result (static)" :
                           op->callee->typed_text_result == TEXT_HOME_OWNED ? ", whole-text result" : "",
-                          op->callee->typed_list_result ? ", packed list result" : "");
+                          op->callee->typed_list_result ? ", packed list result" : "",
+                          strided ? ", static borrowed byte stride" : "",
+                          dynamic ? ", 16-byte borrowed span, packed dynamic length/stride" : "");
+        }
         if (op->callee->function->inlining == NOINLINE_CALL)
             return format("noinline %s", op->callee->function->name->text);
         return NULL;

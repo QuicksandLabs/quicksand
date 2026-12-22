@@ -3,6 +3,22 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
+
+static inline int32_t packet_stride_join(int32_t left, int32_t right) {
+    if (!right) return left;
+    return !left || left == right ? right : INT32_MIN;
+}
+
+static inline int32_t packet_stride_compose(int32_t source, int32_t step, int32_t limit) {
+    if (!source || source == INT32_MIN || !step) return INT32_MIN;
+    int64_t product = (int64_t)source * step;
+    return product >= -(int64_t)limit && product <= limit ? (int32_t)product : INT32_MIN;
+}
+
+static inline uint64_t packet_span_word(uint32_t length, int32_t stride) {
+    return (uint64_t)length | ((uint64_t)(uint32_t)stride << 32);
+}
 
 static inline bool packet_writes_slot(int first, int count, int slot) {
     return first > 0 && count > 0 && slot >= first && slot - first < count;

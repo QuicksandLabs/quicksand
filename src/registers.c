@@ -779,14 +779,10 @@ typedef struct {
     int32_t step;
 } PacketView;
 
-static int32_t merge_packet_stride(int32_t prior, int32_t next) {
-    return !prior || prior == next ? next : DYNAMIC_BYTE_STRIDE;
-}
-
 static bool update_packet_shape(PacketShape *shape, int32_t stride) {
     if (!stride) return false;
     if (shape->mutates && stride != shape->width) stride = DYNAMIC_BYTE_STRIDE;
-    int32_t next = merge_packet_stride(shape->stride, stride);
+    int32_t next = packet_stride_join(shape->stride, stride);
     if (next == shape->stride) return false;
     shape->stride = next;
     return true;
@@ -852,12 +848,8 @@ static int32_t *packet_list_shapes(Instance *i) {
         int32_t known = shapes[source].stride;
         for (int n = shapes[source].head; n; n = edges[n].next) {
             PacketView e = edges[n];
-            int64_t stride = DYNAMIC_BYTE_STRIDE;
-            if (known != DYNAMIC_BYTE_STRIDE && e.step) {
-                int64_t product = (int64_t)known * e.step;
-                if (product >= -(int64_t)MAX_HEAP && product <= MAX_HEAP) stride = product;
-            }
-            if (update_packet_shape(&shapes[e.destination], (int32_t)stride)) queue[end++] = e.destination;
+            int32_t stride = packet_stride_compose(known, e.step, MAX_HEAP);
+            if (update_packet_shape(&shapes[e.destination], stride)) queue[end++] = e.destination;
         }
     }
     for (int j = 1; j < i->slots; ++j) result[j] = shapes[text_origin_root(groups, j)].stride;
@@ -868,6 +860,22 @@ static void select_list_strides(Program *p) {
     bool any = false;
     for (Instance *i = p->instances; i; i = i->next) any |= i->typed_list_arguments != 0;
     if (!any) return;
+    bool views = false;
+    for (Instance *i = p->instances; i && !views; i = i->next)
+        for (Instruction *op = i->first; op; op = op->next)
+            if (op->op == VIEW && scalar_list_type(instruction_type(op->imm))) {
+                views = true;
+                break;
+            }
+    if (!views) {
+        for (Instance *i = p->instances; i; i = i->next) {
+            if (!i->typed_list_arguments) continue;
+            i->typed_list_strides = allocate((size_t)i->arguments * sizeof(*i->typed_list_strides));
+            for (int j = 0; j < i->arguments; ++j)
+                if (typed_list_argument(i, j)) i->typed_list_strides[j] = (int32_t)typed_list_width(i, j);
+        }
+        return;
+    }
     size_t capacity = (size_t)p->instance_count, count = 0;
     unsigned *ordinals = allocate(capacity * sizeof(*ordinals));
     size_t *incoming = allocate(capacity * sizeof(*incoming));
@@ -897,7 +905,7 @@ static void select_list_strides(Program *p) {
                 unsigned j = (unsigned)__builtin_ctzll(mask);
                 mask &= mask - 1;
                 int32_t shape = shapes[op->a + j];
-                callee->typed_list_strides[j] = merge_packet_stride(callee->typed_list_strides[j],
+                callee->typed_list_strides[j] = packet_stride_join(callee->typed_list_strides[j],
                                                                     shape ? shape : DYNAMIC_BYTE_STRIDE);
             }
             if (!--incoming[callee->ordinal]) queue[end++] = callee;
@@ -1622,7 +1630,8 @@ static void project_list_packets(Instance *fn, Range *ranges) {
                 chain[count++] = reader = copy;
                 slot = copy->a;
             }
-            if (!count || !packet_owner_live(chain, count, call, slot)) continue;
+            while (count && !packet_owner_live(chain, count, call, chain[count - 1]->a)) --count;
+            if (!count) continue;
             for (int k = 0; k < count; ++k) {
                 Range *r = &ranges[chain[k]->dst];
                 r->list_projection = true;
@@ -1836,15 +1845,10 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
             if (blocked[component]) continue;
             for (int edge = heads[source]; edge; edge = edges[edge].next) {
                 SliceEdge e = edges[edge];
-                int64_t stride = DYNAMIC_BYTE_STRIDE;
-                if (strides[source] != DYNAMIC_BYTE_STRIDE && e.step) {
-                    int64_t product = (int64_t)strides[source] * e.step;
-                    if (product >= -(int64_t)MAX_HEAP && product <= MAX_HEAP) stride = product;
-                }
                 int32_t prior = strides[e.destination];
-                if (prior && prior != stride) stride = DYNAMIC_BYTE_STRIDE;
-                if (prior != stride && prior != DYNAMIC_BYTE_STRIDE) {
-                    strides[e.destination] = (int32_t)stride;
+                int32_t stride = packet_stride_join(prior, packet_stride_compose(strides[source], e.step, MAX_HEAP));
+                if (prior != stride) {
+                    strides[e.destination] = stride;
                     queue[end++] = e.destination;
                 }
             }

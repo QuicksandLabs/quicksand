@@ -100,6 +100,44 @@ int main(void) {
                                cwd=self.work, check=True, timeout=15)
                 subprocess.run([self.work / "guards"], check=True, timeout=5)
 
+    def test_native_borrowed_span_static_and_dynamic_stride_words(self):
+        if not shutil.which("cc"):
+            self.skipTest("a C compiler is unavailable")
+        for dynamic in (False, True):
+            with self.subTest(dynamic=dynamic):
+                self.source("""noinline access_at(list(int) values, int index) { return values[index] }
+values = [3,10,19]
+print(access_at(values[::-1],0))
+""" + ("print(access_at(values,0))\n" if dynamic else ""))
+                report = self.command("lower").stdout
+                self.assertIn(b"packed dynamic length/stride" if dynamic else b"static borrowed byte stride", report)
+                self.native_entries({"access_at": int(self.leaf("access_at").split()[0], 16)})
+                (self.work / "span.c").write_text("""
+#include "runtime.h"
+#include "argument_layout.h"
+#include <assert.h>
+extern int access_at(State *, Value *, Value *);
+int main(void) {
+    int32_t values[] = {3,10,19};
+    for (unsigned j = 0; j <= 3; ++j) {
+        State state = {.stack_limit = MAX_STACK};
+        Value out = {0};
+        uint64_t words[] = {(uintptr_t)&values[2], """ +
+                    ("packet_span_word(3,-4)" if dynamic else "3") +
+                    """, j};
+        int status = access_at(&state,&out,(Value *)(void *)words);
+        if (j == 3) assert(status == PANIC && state.problem == P_INDEX && !out.bits);
+        else assert(status == OK && !state.problem && out.bits == (uint64_t)values[2-j]);
+        assert(!state.stack && !state.heap && values[0] == 3 && values[1] == 10 && values[2] == 19);
+    }
+    return 0;
+}
+""")
+                subprocess.run(["cc", "-std=c17", "-O2", "-Wall", "-Wextra", "-Werror",
+                                "-I", ROOT / "src", "-I", ROOT / "runtime", "code.S", "span.c", "-o", "span"],
+                               cwd=self.work, check=True, timeout=15)
+                subprocess.run([self.work / "span"], check=True, timeout=5)
+
     def test_borrowed_storage_and_view_strides(self):
         self.output("""first(list(int) xs, int k) { return xs[k] }
 walk(list(int) xs) {
