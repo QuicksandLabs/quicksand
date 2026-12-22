@@ -858,6 +858,38 @@ static void borrowed_text_spans(State *s) {
     assert(!s->heap);
 }
 
+static void owned_text_slices(State *s) {
+    static const unsigned char utf8[] = {'h', 195, 169, 'l', 'l', 'o'};
+    TextBytes part = {(uintptr_t)utf8, sizeof(utf8)};
+    unsigned char *whole = NULL;
+    PackedSlice first = {0}, second = {0};
+    const int64_t valid[] = {0, 3, 1}, nested[] = {1, 3, 1}, split[] = {2, 3, 1};
+    assert(rt_join_text_spans(s, &whole, &part, 1) == OK);
+    const size_t used = s->heap;
+    Allocation *owner = whole_text_owner(whole);
+    assert(rt_view_text_owned_whole(s, &first, whole, valid, UTF8) == OK);
+    assert(first.allocation == owner && first.offset == TEXT_PREFIX && first.length == 3);
+    assert(rt_view_text_owned_slice(s, &second, &first, nested, UTF8) == OK);
+    assert(second.allocation == owner && second.offset == TEXT_PREFIX + 1 && second.length == 2);
+    assert(s->heap == used);
+    assert(rt_move_view_text_owned_whole(s, &second, &whole, split, UTF8) == ERROR);
+    assert(s->problem == E_ENCODING && whole_text_owner(whole) == owner && second.length == 2);
+    rt_catch(s, NULL);
+    assert(rt_move_view_text_owned_whole(s, &second, &whole, valid, UTF8) == OK);
+    assert(!whole && second.allocation == owner && second.offset == TEXT_PREFIX && second.length == 3);
+    assert(rt_move_view_text_owned_slice(s, &second, &second, nested, UTF8) == OK);
+    assert(second.offset == TEXT_PREFIX + 1 && second.length == 2);
+    assert(rt_move_view_text_owned_slice(s, &second, &first, nested, UTF8) == OK);
+    assert(!first.allocation && second.allocation == owner && second.length == 2);
+    assert(!memcmp(owner->data + second.offset, utf8 + 1, second.length) && s->heap == used);
+    rt_drop_slice(&second);
+    assert(!s->heap);
+    const int64_t empty[] = {0, 0, 1};
+    assert(rt_view_text_owned_whole(s, &first, NULL, empty, UTF8) == OK);
+    assert(!first.allocation && !first.length);
+    rt_drop_slice(&first);
+}
+
 static void whole_text_operations(State *s) {
     struct { size_t length; unsigned char bytes[3]; } one = {3, {'a', 0, 'b'}};
     struct { size_t length; unsigned char bytes[2]; } two = {2, {'c', 'd'}};
@@ -3029,6 +3061,7 @@ int main(void) {
     whole_text_operations(&s);
     whole_text_comparisons(&s);
     borrowed_text_spans(&s);
+    owned_text_slices(&s);
     diagnostic_payload(&s);
     page_churn(&s);
     direct_growth(&s);

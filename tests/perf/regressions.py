@@ -415,6 +415,19 @@ scan() heap(0, static) {{
 }}
 scan()
 """, f"{collection} -1\n".encode()),
+        "owned-text-slice-frames": Case(f"""
+consume() {{
+    text = read_line(stdin)
+    wrap int total = 0
+    for i in 1..{size} {{
+        first = text[1:4]
+        second = first[1:3]
+        total += (wrap int)(second.count("c") + second.len())
+    }}
+    print(total & 2147483647, text)
+}}
+consume()
+""", f"{(3 * size) & 0x7fffffff} abcabc\n".encode(), b"abcabc\n"),
         "borrowed-text-subview-frames": Case(f"""
 noinline parse_number(tainted str text) {{ return int.parse(text) }}
 noinline relay(tainted str text) {{ return parse_number(text[1:3]) }}

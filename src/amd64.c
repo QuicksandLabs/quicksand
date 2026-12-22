@@ -299,8 +299,12 @@ static void whole_text_address(Encoder *e, unsigned reg, int slot) {
     text_reference(e, reg, *offset - sizeof(uint64_t));
 }
 
+static bool text_range_home(Storage slot) {
+    return slot.text_home == TEXT_HOME_SPAN || slot.text_home == TEXT_HOME_SLICE;
+}
+
 static void whole_text_pointer(Encoder *e, unsigned reg, int slot) {
-    if (e->function->storage[slot].text_home == TEXT_HOME_SPAN) fatal("text span used as a whole header");
+    if (text_range_home(e->function->storage[slot])) fatal("text span used as a whole header");
     if (e->function->storage[slot].text_home == TEXT_HOME_LITERAL) whole_text_address(e, reg, slot);
     else load_scalar(e, reg, slot);
 }
@@ -310,6 +314,23 @@ static void text_span_words(Encoder *e, int slot, unsigned pointer, unsigned len
     if (source.text_home == TEXT_HOME_LITERAL) {
         literal_units(e, pointer, source.literal->text, source.literal->imm, 1);
         load_constant(e, length, source.literal->imm);
+    } else if (source.text_home == TEXT_HOME_SLICE) {
+        unsigned base = displacement(e, slot);
+        if (pointer >= 8 || pointer == length || pointer == SP || pointer == BP)
+            fatal("invalid owned text slice registers");
+        frame_access(e, 0x8b, pointer, base);
+        Label *empty = allocate(sizeof(Label));
+        encode(e, 0x48, 0x85, 0xc0 | (pointer << 3) | pointer);
+        branch(e, 0x84, empty);
+        if (length >= 8) byte(e, 0x44);
+        byte(e, 0x8b);
+        frame_bytes(e, length, base + 12);
+        encode(e, length >= 8 ? 0x4c : 0x48, 0x01, 0xc0 | ((length & 7) << 3) | pointer);
+        encode(e, 0x48, 0x83, 0xc0 | pointer, ALLOCATION_HEADER);
+        mark(e, empty);
+        if (length >= 8) byte(e, 0x44);
+        byte(e, 0x8b);
+        frame_bytes(e, length, base + 8);
     } else if (source.text_home == TEXT_HOME_SPAN || source.text_home == TEXT_HOME_VALUE) {
         unsigned base = displacement(e, slot);
         frame_access(e, 0x8b, pointer, base);
@@ -806,6 +827,14 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (destination.length_reg) move_scalar(e, destination.length_reg, DX, false);
         return;
     }
+    if (op->op == COPY && text_home == TEXT_HOME_SPAN) {
+        unsigned base = displacement(e, op->dst);
+        if (e->function->storage[op->a].text_home == TEXT_HOME_SPAN && displacement(e, op->a) == base) return;
+        text_span_words(e, op->a, AX, DX);
+        frame_access(e, 0x89, AX, base);
+        frame_access(e, 0x89, DX, base + 8);
+        return;
+    }
     if (op->op == COPY && (e->function->storage[op->dst].slice_home || e->function->storage[op->a].slice_home)) {
         Storage destination = e->function->storage[op->dst], source = e->function->storage[op->a];
         if (!destination.slice_home || !source.slice_home || destination.dynamic_slice != source.dynamic_slice)
@@ -875,14 +904,6 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         unsigned base = displacement(e, op->dst);
         literal_units(e, AX, op->text, op->imm, 1);
         load_constant(e, DX, op->imm);
-        frame_access(e, 0x89, AX, base);
-        frame_access(e, 0x89, DX, base + 8);
-        return;
-    }
-    if (op->op == COPY && text_home == TEXT_HOME_SPAN) {
-        unsigned base = displacement(e, op->dst);
-        if (e->function->storage[op->a].text_home == TEXT_HOME_SPAN && displacement(e, op->a) == base) return;
-        text_span_words(e, op->a, AX, DX);
         frame_access(e, 0x89, AX, base);
         frame_access(e, 0x89, DX, base + 8);
         return;
@@ -1009,8 +1030,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     TextKernel kernel = text_kernel(op);
     if ((kernel == TEXT_COMPARE || kernel == TEXT_AFFIX || kernel == TEXT_FIND ||
          kernel == TEXT_COUNT || kernel == TEXT_CONTAINS) &&
-        (e->function->storage[op->a].text_home == TEXT_HOME_SPAN ||
-         e->function->storage[op->b].text_home == TEXT_HOME_SPAN)) {
+        (text_range_home(e->function->storage[op->a]) ||
+         text_range_home(e->function->storage[op->b]))) {
 #define SPAN_ROUTINES(name) {name, name##_target, name##_auto}
         static const size_t routines[][3] = {
             [TEXT_COMPARE] = SPAN_ROUTINES(rt_compare_text_span),
@@ -1241,6 +1262,41 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         store_scalar(e, op->dst, AX);
         return;
     }
+    if (op->op == VIEW && e->function->storage[op->dst].text_home == TEXT_HOME_SLICE) {
+        Storage source = e->function->storage[op->a];
+        if ((source.text_home != TEXT_HOME_OWNED && source.text_home != TEXT_HOME_SLICE) || e->coverage)
+            fatal("invalid owned text slice");
+        unsigned reserve = op->scratch ? 0 : 32;
+        if (reserve > e->function->call_stack_bytes || e->temporary_stack) fatal("invalid owned text slice bounds");
+        adjust_frame(e, reserve, true);
+        e->temporary_stack = reserve;
+        if (reserve)
+            for (int j = 0; j < 3; ++j) {
+                load_scalar(e, AX, op->b + j);
+                encode(e, 0x48, 0x89);
+                address_bytes(e, SP, AX, (unsigned)j * 8);
+            }
+        else {
+            unsigned first = displacement(e, op->b);
+            if (displacement(e, op->b + 1) != first + 8 || displacement(e, op->b + 2) != first + 16)
+                fatal("noncontiguous owned text bounds");
+        }
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        if (source.text_home == TEXT_HOME_SLICE || transfer) address(e, DX, op->a);
+        else whole_text_pointer(e, DX, op->a);
+        if (reserve) encode(e, 0x48, 0x89, 0xe1);
+        else address(e, CX, op->b);
+        load_constant(e, 8, (unsigned)op->imm);
+        invoke_helper(e, op, source.text_home == TEXT_HOME_SLICE ?
+                      (transfer ? rt_move_view_text_owned_slice : rt_view_text_owned_slice) :
+                      (transfer ? rt_move_view_text_owned_whole : rt_view_text_owned_whole));
+        adjust_frame(e, reserve, false);
+        e->temporary_stack = 0;
+        check(e, op->target);
+        return;
+    }
     if (op->op == VIEW && e->function->storage[op->dst].text_home == TEXT_HOME_SPAN) {
         Storage source = e->function->storage[op->a];
         if (source.text_home == TEXT_HOME_VALUE || source.text_home == TEXT_HOME_OWNED || e->coverage)
@@ -1370,7 +1426,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             address(e, SI, op->a);
             address(e, DX, op->b);
             load_constant(e, CX, (unsigned)op->imm);
-        } else if (e->function->storage[op->a].text_home == TEXT_HOME_SPAN) {
+        } else if (text_range_home(e->function->storage[op->a])) {
             routine = rt_parse_int;
             text_span_words(e, op->a, SI, DX);
             load_constant(e, CX, 1);
@@ -1393,7 +1449,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         store_scalar(e, op->dst, AX);
         return;
     }
-    if (op->op == PRINT && e->function->storage[op->a].text_home == TEXT_HOME_SPAN) {
+    if (op->op == PRINT && text_range_home(e->function->storage[op->a])) {
         location(e, op->token);
         runtime_context(e, op);
         text_span_words(e, op->a, SI, DX);
@@ -1919,7 +1975,8 @@ static bool last_copy(Encoder *e, Instruction *op) {
            (!e->function->storage[op->dst].borrowed_list || e->function->storage[op->a].borrowed_list) &&
            (e->function->storage[op->dst].text_home != TEXT_HOME_SPAN ||
             (e->function->storage[op->a].text_home != TEXT_HOME_OWNED &&
-             e->function->storage[op->a].text_home != TEXT_HOME_VALUE)) &&
+             e->function->storage[op->a].text_home != TEXT_HOME_VALUE &&
+             e->function->storage[op->a].text_home != TEXT_HOME_SLICE)) &&
            e->frame_mode == FULL_FRAME && !e->reporting && op->profile == drop->profile &&
            !op->target && !drop->target && !op->reasons && !drop->reasons &&
            !op->inactive && !drop->inactive && !op->pins && !drop->pins;
@@ -1929,7 +1986,9 @@ static bool last_slice(Encoder *e, Instruction *op) {
     Instruction *drop = op->next;
     return op->op == VIEW && op->scratch && e->function->storage[op->dst].slice_home &&
            drop && drop->op == DROP && op->a && op->a == drop->dst && op->a != op->dst &&
-           (e->function->storage[op->a].list_home || e->function->storage[op->a].slice_home) &&
+           (e->function->storage[op->a].list_home || e->function->storage[op->a].slice_home ||
+            (e->function->storage[op->dst].text_home == TEXT_HOME_SLICE &&
+             e->function->storage[op->a].text_home == TEXT_HOME_OWNED)) &&
            e->frame_mode == FULL_FRAME && !e->reporting && op->profile == drop->profile &&
            !drop->target && !drop->reasons && !op->inactive && !drop->inactive && !op->pins && !drop->pins;
 }

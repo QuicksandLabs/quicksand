@@ -519,7 +519,7 @@ cut(2)
 cut(3)
 """)
         self.assertEqual(self.command("run").stdout, "InvalidEncoding\nhé\n".encode())
-        self.assertIn(b"<rt_view_words>", self.command("build", "--asm", "--no-cache").stdout)
+        self.assertIn(b"<rt_view_text_span>", self.command("build", "--asm", "--no-cache").stdout)
 
     def test_utf8_negative_slice_lint(self):
         self.source('utf8 s = "héllo"\nprint(s[-3:])')

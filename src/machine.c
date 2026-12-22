@@ -1508,8 +1508,8 @@ static void count_bytes(Encoder *e, Instruction *op) {
         load_constant(e, AX, count);
         return;
     }
-    bool whole = source.text_home != TEXT_HOME_VALUE && source.text_home != TEXT_HOME_SPAN;
-    bool contiguous = whole || source.text_home == TEXT_HOME_SPAN;
+    bool whole = source.text_home != TEXT_HOME_VALUE && source.text_home != TEXT_HOME_SPAN && source.text_home != TEXT_HOME_SLICE;
+    bool contiguous = whole || source.text_home == TEXT_HOME_SPAN || source.text_home == TEXT_HOME_SLICE;
     unsigned base = whole ? 0 : displacement(e, op->a);
     unsigned features = profile_features(e->profile ? e->profile : e->cpu);
     Label *scalar = allocate(sizeof(Label)), *done = allocate(sizeof(Label));
@@ -1518,6 +1518,12 @@ static void count_bytes(Encoder *e, Instruction *op) {
         encode(e, 0x31, 0xc0, 0x48, 0x85, 0xf6);
         branch(e, 0x84, done);
         encode(e, 0x8b, 0x0e, 0x48, 0x83, 0xc6, TEXT_PREFIX);
+    } else if (source.text_home == TEXT_HOME_SLICE) {
+        memory(e, 0x8b, SI, base);
+        stack_operand(e, 0x8b, CX, base + 12, false);
+        encode(e, 0x48, 0x01, 0xce, 0x48, 0x83, 0xc6, ALLOCATION_HEADER);
+        stack_operand(e, 0x8b, CX, base + 8, false);
+        encode(e, 0x31, 0xc0);
     } else {
         memory(e, 0x8b, SI, base);
         memory(e, 0x8b, CX, base + (source.text_home == TEXT_HOME_SPAN ? 8 : 16));
@@ -1672,6 +1678,8 @@ static void emit_machine_op(Encoder *e, Instruction *op) {
     case LENGTH:
         if (e->function->storage[op->a].text_home == TEXT_HOME_SPAN)
             memory(e, 0x8b, AX, displacement(e, op->a) + 8);
+        else if (e->function->storage[op->a].text_home == TEXT_HOME_SLICE)
+            stack_operand(e, 0x8b, AX, displacement(e, op->a) + 8, false);
         else if (e->function->storage[op->a].text_home == TEXT_HOME_LITERAL)
             load_constant(e, AX, e->function->storage[op->a].literal->imm);
         else if (e->function->storage[op->a].text_home) {

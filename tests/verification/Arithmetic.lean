@@ -440,6 +440,16 @@ theorem borrowedContiguousSpanAccess (owner header offset first index count leng
     simp only [Nat.add_mul, Nat.one_mul] at scaled
     omega
 
+theorem ownedTextNestedSliceBounds (capacity offset length first count next result : Nat)
+    (base : offset + length ≤ capacity) (outer : first + count ≤ length)
+    (inner : next + result ≤ count) :
+    offset + first + next + result ≤ capacity := by
+  omega
+
+theorem ownedTextEmptySliceOffset (capacity offset length : Nat)
+    (base : offset + length ≤ capacity) : offset + 0 ≤ capacity := by
+  omega
+
 theorem borrowedPacketOwnerOutsideWrite (first count owner : Nat) :
     (0 < first ∧ first ≤ owner ∧ owner - first < count) ↔
     (0 < first ∧ first ≤ owner ∧ owner < first + count) := by omega

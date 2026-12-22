@@ -430,6 +430,8 @@ void native_report(Program *p, Instance *i) {
         const char *name = native_decision(p, op);
         if (op->op == VIEW && i->storage && i->storage[op->dst].text_home == TEXT_HOME_SPAN)
             name = "16-byte borrowed text subview";
+        else if (op->op == VIEW && i->storage && i->storage[op->dst].text_home == TEXT_HOME_SLICE)
+            name = "16-byte owned text slice, static byte stride";
         else if (op->op == VIEW && i->storage && i->storage[op->dst].borrowed_list)
             name = i->storage[op->dst].dynamic_slice ? "16-byte borrowed subview, packed dynamic length/stride" :
                    format("16-byte borrowed subview, static byte stride %d", i->storage[op->dst].slice_stride);
@@ -454,7 +456,9 @@ void native_report(Program *p, Instance *i) {
             TextKernel kernel = text_kernel(op);
             if (name && (kernel == TEXT_FIND || kernel == TEXT_COUNT || kernel == TEXT_CONTAINS) &&
                 i->storage[op->a].text_home && (!op->b || i->storage[op->b].text_home))
-                name = format("%s, %s", name, i->storage[op->a].text_home == TEXT_HOME_SPAN ||
+                name = format("%s, %s", name, i->storage[op->a].text_home == TEXT_HOME_SLICE ||
+                    (op->b && i->storage[op->b].text_home == TEXT_HOME_SLICE) ? "owned text slice" :
+                    i->storage[op->a].text_home == TEXT_HOME_SPAN ||
                     (op->b && i->storage[op->b].text_home == TEXT_HOME_SPAN) ? "borrowed text span" : "whole-text header");
         }
         if (!name) continue;

@@ -767,6 +767,78 @@ run(42)
         self.assertNotIn(b"noinline other, typed argument frame ABI", report)
         self.assertEqual(self.command("run").stdout, b"42\nfalse\n")
 
+    def test_owned_text_slice_keeps_snapshot_across_growth(self):
+        self.source("""
+noinline inspect(tainted str text) { print(text,text.len(),text.count("b")) }
+consume() {
+    text = read_line(stdin)
+    first = text[1:4]
+    second = first[1:]
+    text += "!"
+    print(first,second,text)
+    inspect(second)
+}
+consume()
+""")
+        report = self.command("lower").stdout
+        self.assertIn(b"16-byte owned text slice, static byte stride", report)
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_view_text_owned_whole>", listing)
+        self.assertIn(b"<rt_view_text_owned_slice>", listing)
+        self.assertNotIn(b"<rt_view_words>", listing)
+        self.assertEqual(self.command("run", stdin=b"abcabc\n").stdout, b"bca ca abcabc!\nca 2 0\n")
+
+    def test_owned_text_slice_moves_last_use_and_checks_utf8(self):
+        self.source("""
+noinline join(str a, str b) { return a+b }
+cut(str a, str b, int n) { print(join(a,b)[:n][1:]) }
+cut("abc","def",5)
+""")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_move_view_text_owned_whole>", listing)
+        self.assertIn(b"<rt_move_view_text_owned_slice>", listing)
+        self.assertEqual(self.command("run").stdout, b"bcde\n")
+        self.source("""
+noinline join(utf8 a, utf8 b) { return a+b }
+cut(utf8 a, utf8 b, int n) {
+    text = join(a,b)
+    match text[:n] { err(e) => print(e) ok(value) => print(value) }
+    print(text)
+}
+cut("hé","llo",2)
+cut("hé","llo",3)
+""")
+        self.assertIn(b"16-byte owned text slice", self.command("lower").stdout)
+        self.assertEqual(self.command("run").stdout, "InvalidEncoding\nhéllo\nhé\nhéllo\n".encode())
+
+    def test_owned_text_nested_windows_against_byte_slices(self):
+        self.source("""
+consume() {
+    text = read_line(stdin)
+    for lo in 0..7 {
+        for hi in 0..7 {
+            first = text[lo:hi]
+            for next in 0..7 {
+                second = first[next:]
+                print(first.len(),second.len(),second.count("b"))
+            }
+        }
+    }
+}
+consume()
+""")
+        self.assertEqual(self.command("lower").stdout.count(b"16-byte owned text slice"), 2)
+        text = b"abcabc"
+        expected = []
+        for lo in range(8):
+            for hi in range(8):
+                first = text[lo:hi]
+                for offset in range(8):
+                    second = first[offset:]
+                    expected.append(f"{len(first)} {len(second)} {second.count(b'b')}\n".encode())
+        for target in ("--target=x86-64-v1", "--target=x86-64-v3"):
+            self.assertEqual(self.command("run", target, stdin=text + b"\n").stdout, b"".join(expected))
+
     def test_borrowed_utf8_span_keeps_encoding_checks(self):
         self.source("""
 noinline show(tainted utf8 text) { print(text,text.len(),text.count("é"),text.startswith("h")) }
