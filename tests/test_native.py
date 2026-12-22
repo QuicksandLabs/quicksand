@@ -748,7 +748,7 @@ print(measure("héllo",3,3))
         self.assertIn(b"16-byte borrowed text subview", self.command("lower").stdout)
         self.assertEqual(self.command("run").stdout, b"3\nInvalidEncoding\nInvalidEncoding\n0\n")
 
-    def test_borrowed_text_subview_escaping_and_owned_source_fallback(self):
+    def test_borrowed_text_subview_escape_and_owned_source_layout(self):
         self.source("""
 noinline escape(str text) { return text[1:] }
 noinline other(str prefix, int n) {
@@ -764,7 +764,8 @@ run(42)
 """)
         report = self.command("lower").stdout
         self.assertNotIn(b"noinline escape, typed argument frame ABI", report)
-        self.assertNotIn(b"noinline other, typed argument frame ABI", report)
+        self.assertIn(b"noinline other, typed argument frame ABI", report)
+        self.assertIn(b"16-byte owned text slice", report)
         self.assertEqual(self.command("run").stdout, b"42\nfalse\n")
 
     def test_owned_text_slice_keeps_snapshot_across_growth(self):
