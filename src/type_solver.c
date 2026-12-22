@@ -1054,7 +1054,7 @@ static bool solve_nominal_field(TypeSolver *s, const TypeTerm *from, const TypeT
     if (field->merged || (field->shape && !type_plain_list(field->type))) return false;
     unsigned upper = request->result;
     unsigned lower = type_atom(s, field->type, site);
-    if (field->shape) lower = type_fixed_list(s, lower, type_size(s, field->shape, site), site);
+    if (field->shape) lower = type_fixed_record_list(s, lower, type_size(s, field->shape, site), site);
     type_require_subtype(s, lower, upper, site);
     return true;
 }
@@ -1466,6 +1466,7 @@ TypeTermId type_fixed_list(TypeSolver *s, TypeTermId list, TypeTermId dimension,
     const TypeTerm *term = type_term(s, list);
     TypeTermId item;
     bool fresh = term->kind == LIST_SHAPE && term->fresh;
+    bool scalar = term->kind == LIST_SHAPE && term->fixed_scalar;
     if (term->kind == LIST_SHAPE) {
         item = term->result;
         if (term->count) {
@@ -1478,7 +1479,14 @@ TypeTermId type_fixed_list(TypeSolver *s, TypeTermId list, TypeTermId dimension,
     else unsupported(site, "this fixed array layout in principal inference");
     TypeTermId id = type_list_shape(s, item, site);
     s->nodes[id].term.fresh = fresh;
+    s->nodes[id].term.fixed_scalar = scalar;
     shape_arguments(&s->nodes[id].term, &dimension, 1);
+    return id;
+}
+
+TypeTermId type_fixed_record_list(TypeSolver *s, TypeTermId list, TypeTermId dimension, Token *site) {
+    TypeTermId id = type_fixed_list(s, list, dimension, site);
+    s->nodes[id].term.fixed_scalar = true;
     return id;
 }
 
@@ -1606,7 +1614,8 @@ static Type fixed_item_representation(const TypeSolver *s, TypeTermId id) {
         const TypeTerm *upper = type_term(s, s->edges[edge].upper);
         if (upper->kind != ATOM_SHAPE) continue;
         Type candidate = upper->atom;
-        if (!integer(candidate) && !floating(candidate) && unqualified(candidate) != BOOL) return UNKNOWN;
+        if (!integer(candidate) && !floating(candidate) && unqualified(candidate) != BOOL &&
+            !string(candidate) && !type_plain_list(candidate)) return UNKNOWN;
         if (storage && storage != candidate) return UNKNOWN;
         storage = candidate;
     }
@@ -1620,8 +1629,8 @@ void type_check_indexes(TypeSolver *s, bool concrete) {
             Type dimension = type_single_atom(s, type_arguments_of(access)[0]);
             Type item = fixed_item_representation(s, access->result);
             if (dimension && !(dimension & SIZE_ARGUMENT)) error(access->field, "expected a generic size");
-            if (item && !integer(item) && !floating(item) && unqualified(item) != BOOL)
-                error(access->field, "fixed array requires a scalar element");
+            if (access->fixed_scalar && item && !integer(item) && !floating(item) && unqualified(item) != BOOL)
+                error(access->field, "fixed record array requires a scalar element");
             if (concrete && (!dimension || !item))
                 unsupported(access->field, "an unresolved fixed array layout in principal inference");
             continue;

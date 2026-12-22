@@ -1381,10 +1381,10 @@ length(int values[N]) { return N }
 generic T,N
 same(T a[N], T b[N]) { return N }
 call() { return first([true,false]),length([1,2,3]),same([1,2],[3,4]) }
-print(call(),length([1,2]))
+print(call(),length([1,2]),first(["a","b"]))
 """
         self.source(source)
-        expected = b"(true, 3, 2) 2\n"
+        expected = b"(true, 3, 2) 2 a\n"
         self.assertEqual(self.command("run").stdout, expected)
         for name in ("call", "first", "length", "same"):
             self.assertEqual(self.command("run", "--check-principal", name).stdout, expected)

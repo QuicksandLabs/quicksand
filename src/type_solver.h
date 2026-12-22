@@ -21,7 +21,7 @@ typedef struct {
     Node *literal;
     Module *scope;
     const struct TypeRule *rule;
-    bool writable, fresh, dictionary, flat, member, indexed, integer_index, write_value;
+    bool writable, fresh, dictionary, flat, member, indexed, integer_index, write_value, fixed_scalar;
 } TypeTerm;
 
 static inline const TypeTermId *type_arguments_of(const TypeTerm *term) {
@@ -102,6 +102,7 @@ bool type_plain_list(Type type);
 TypeTermId type_list_shape(TypeSolver *s, TypeTermId element, Token *site);
 TypeTermId type_size(TypeSolver *s, uint32_t length, Token *site);
 TypeTermId type_fixed_list(TypeSolver *s, TypeTermId list, TypeTermId dimension, Token *site);
+TypeTermId type_fixed_record_list(TypeSolver *s, TypeTermId list, TypeTermId dimension, Token *site);
 TypeTermId type_fixed_guard(TypeSolver *s, TypeTermId formal, EffectRowId effects, Token *site);
 TypeTermId type_iterable_shape(TypeSolver *s, TypeTermId element, EffectRowId effects, bool generator, Token *site);
 TypeTermId type_predicate_join(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site);

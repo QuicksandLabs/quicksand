@@ -648,9 +648,9 @@ static unsigned principal_aggregate(Inference *s, const PrincipalScope *scope, N
             if (arg->a->kind == ARRAY && arg->a->a) {
                 uint32_t length = 0;
                 for (Node *item = arg->a->a; item; item = item->next) ++length;
-                actual = type_fixed_list(s->solver, actual, type_size(s->solver, length, arg->token), arg->token);
-                expected = type_fixed_list(s->solver, expected, dimension, arg->token);
-            } else if (variable) expected = type_fixed_list(s->solver, expected, dimension, arg->token);
+                actual = type_fixed_record_list(s->solver, actual, type_size(s->solver, length, arg->token), arg->token);
+                expected = type_fixed_record_list(s->solver, expected, dimension, arg->token);
+            } else if (variable) expected = type_fixed_record_list(s->solver, expected, dimension, arg->token);
             else type_effect_add(s->solver, scope->effects, 0, true);
             type_require_subtype(s->solver, actual, expected, arg->token);
             continue;
@@ -2217,7 +2217,7 @@ static TypeTermId generic_projection(Inference *s, Record *model, const TypeTerm
         if (field->shape) {
             TypeTermId dimension = field->shape & SHAPE_VARIABLE ? args[field->shape & ~SHAPE_VARIABLE] :
                 type_size(s->solver, field->shape, site);
-            value = type_fixed_list(s->solver, value, dimension, site);
+            value = type_fixed_record_list(s->solver, value, dimension, site);
         }
         fields[count++] = type_field(s->solver, field->name, field->scope, value, writable);
     }
@@ -2435,7 +2435,7 @@ static TypeTermId concrete_shape(Inference *s, Type type, Module *scope, Token *
         if (field->merged || (field->shape && !type_plain_list(field->type)))
             unsupported(site, "this concrete record field in principal inference");
         TypeTermId value = concrete_shape(s, field->type, scope, site, depth + 1);
-        if (field->shape) value = type_fixed_list(s->solver, value, type_size(s->solver, field->shape, site), site);
+        if (field->shape) value = type_fixed_record_list(s->solver, value, type_size(s->solver, field->shape, site), site);
         fields[count++] = type_field(s->solver, field->name, field->scope, value, true);
     }
     return type_record(s->solver, fields, count, type, site);
