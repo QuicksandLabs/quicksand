@@ -20,6 +20,9 @@ MODEL = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
 VERSION = "4.33.1"
 LEAN_COMMIT = "819816b2e0a3bf405af45ae5c7af2491d8f5bee6"
 TARGETS = ("x86-64-v1", "x86-64-v2", "x86-64-v3", "x86-64-v4")
+PROOF_MODULES = ("RattleFinal", "RattleExecution", "RattleExitPlan", "RattleArithmetic",
+                 "RattleCallRules", "RattleCallPlan", "RattleIdentity", "RattleUnaryPlan",
+                 "RattleIncrementRules", "RattleIncrement", "RattleBinarySum")
 SOURCE = re.compile(rb"main\(\) \{ return (-?(?:0|[1-9][0-9]*)) \}\n?")
 
 
@@ -389,9 +392,25 @@ def proof_batches(trials, size):
     return [trials[i:i + size] for i in range(0, len(trials), size)]
 
 
-def prove_batch(trials, lean, work, env, certificate=None):
-    if not trials or (certificate is not None and len(trials) != 1):
+def profile_header(profile):
+    if profile not in TARGETS:
+        raise ValueError("unsupported certificate profile")
+    hashes = [digest((ROOT / "tests/verification" / (name + ".lean")).read_bytes())
+              for name in PROOF_MODULES]
+    hashes.append(digest(Path(__file__).read_bytes()))
+    checker = digest("".join(hashes).encode("ascii"))
+    return (f"-- Requested profile: {profile}\n"
+            f"-- Rattle: {MODEL}; Lean: {LEAN_COMMIT}; checker: {checker}\n"
+            "-- Conditional common-instruction program theorem; not full profile certification.\n")
+
+
+def prove_batch(trials, lean, work, env, certificate=None, profile=None, replay=None):
+    if not trials or ((certificate is not None or replay is not None or profile is not None) and len(trials) != 1):
         raise ValueError("a certificate requires exactly one image")
+    if (certificate is not None or replay is not None) and profile is None:
+        raise ValueError("a certificate requires an explicit requested profile")
+    if certificate is not None and replay is not None:
+        raise ValueError("choose certificate creation or replay")
     names, expected, terms, reports = set(), [], [], []
     for data, literal, accepted, name, source, *expression in trials:
         if name in names:
@@ -402,8 +421,12 @@ def prove_batch(trials, lean, work, env, certificate=None):
             expected.append(f"'{name}_execution' depends on axioms: [propext, Classical.choice, Quot.sound]")
         reports.append(f"PASS {name}: {'valid' if accepted else 'rejected'} sha256={digest(data)}")
     path = work / f"{trials[0][3]}.lean"
-    path.write_text("import RattleArithmetic\nimport RattleIdentity\nimport RattleIncrement\nimport RattleBinarySum\nopen Quicksand.FinalImage\n"
-                    "set_option maxRecDepth 4096\nset_option maxHeartbeats 4000000\n" + "".join(terms))
+    contents = ((profile_header(profile) if profile is not None else "") +
+                "import RattleArithmetic\nimport RattleIdentity\nimport RattleIncrement\nimport RattleBinarySum\nopen Quicksand.FinalImage\n"
+                "set_option maxRecDepth 4096\nset_option maxHeartbeats 4000000\n" + "".join(terms)).encode("utf-8")
+    if replay is not None and replay.read_bytes() != contents:
+        raise ValueError("stale or mismatched certificate: exact source, image, profile and checker must match")
+    path.write_bytes(contents)
     report = run([lean, "-DwarningAsError=true", path], cwd=work, env=env)
     if report.splitlines() != expected:
         raise RuntimeError(f"unexpected theorem assumptions for {path.name}: {report}")
@@ -411,6 +434,26 @@ def prove_batch(trials, lean, work, env, certificate=None):
         with certificate.open("xb") as output:
             output.write(path.read_bytes())
     return reports
+
+
+def check_profile_replay(trials, lean, work, env):
+    first = next(t for t in trials if t[3] == "identity_v1_42")
+    image, value, accepted, _, source, *expression = first
+    pair = [(image, value, accepted, "profile_identity", source, *expression)]
+    old = work / "profile-v1-certificate.lean"
+    fresh = work / "profile-v2-certificate.lean"
+    prove_batch(pair, lean, work, env, old, "x86-64-v1")
+    prove_batch(pair, lean, work, env, profile="x86-64-v1", replay=old)
+    try:
+        prove_batch(pair, lean, work, env, profile="x86-64-v2", replay=old)
+    except ValueError as error:
+        if "stale or mismatched certificate" not in str(error):
+            raise
+    else:
+        raise AssertionError("profile-only change accepted stale certificate")
+    prove_batch(pair, lean, work, env, fresh, "x86-64-v2")
+    prove_batch(pair, lean, work, env, profile="x86-64-v2", replay=fresh)
+    print(f"PASS profile replay: same source/image {digest(image)}, stale v1 rejected under v2, fresh v2 kernel-checked", flush=True)
 
 
 def main():
@@ -422,7 +465,9 @@ def main():
     parser.add_argument("--batch-size", type=int, default=8, help="kernel-checked fixtures per proof file (1-16)")
     parser.add_argument("--source", type=Path)
     parser.add_argument("--binary", type=Path)
-    parser.add_argument("--certificate", type=Path, help="save the checked Lean source for a supplied pair")
+    parser.add_argument("--profile", choices=TARGETS, help="required requested x86-64 profile for a supplied pair")
+    parser.add_argument("--certificate", type=Path, help="save exact profile-bound checked Lean source for a supplied pair")
+    parser.add_argument("--replay-certificate", type=Path, help="reject stale evidence, then independently kernel-check a matching supplied pair")
     args = parser.parse_args()
     if args.jobs < 1 or args.jobs > 16:
         parser.error("--jobs must be between 1 and 16")
@@ -430,15 +475,17 @@ def main():
         parser.error("--batch-size must be between 1 and 16")
     if bool(args.source) != bool(args.binary):
         parser.error("--source and --binary must be supplied together")
-    if args.certificate and not args.source:
-        parser.error("--certificate requires --source and --binary")
+    if bool(args.profile) != bool(args.source):
+        parser.error("--profile is required with a supplied source and binary, and only with a supplied pair")
+    if (args.certificate or args.replay_certificate) and not args.source:
+        parser.error("certificate creation or replay requires --source, --binary and --profile")
+    if args.certificate and args.replay_certificate:
+        parser.error("choose certificate creation or replay")
     model, lean = args.model.resolve(), args.lean.resolve()
     with tempfile.TemporaryDirectory(prefix="qs-rattle-final-") as directory:
         work = Path(directory)
         env = model_environment(model, lean, work)
-        for name in ("RattleFinal", "RattleExecution", "RattleExitPlan", "RattleArithmetic",
-                     "RattleCallRules", "RattleCallPlan", "RattleIdentity",
-                     "RattleUnaryPlan", "RattleIncrementRules", "RattleIncrement", "RattleBinarySum"):
+        for name in PROOF_MODULES:
             module = work / f"{name}.lean"
             module.write_bytes((ROOT / "tests/verification" / module.name).read_bytes())
             run([lean, "-DwarningAsError=true", "-o", work / f"{name}.olean",
@@ -460,14 +507,17 @@ def main():
                         except ValueError:
                             expr, result = source_arithmetic(source)
                             trials = [(image, result, True, "supplied_image", source, expr)]
-            print(f"source SHA256 {digest(source)}; image SHA256 {digest(image)}", flush=True)
+            print(f"source SHA256 {digest(source)}; image SHA256 {digest(image)}; requested profile {args.profile}", flush=True)
         else:
             trials = cases(args.compiler.resolve(), work)
         batches = proof_batches(trials, args.batch_size)
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-            for reports in pool.map(lambda batch: prove_batch(batch, lean, work, env, args.certificate), batches):
+            for reports in pool.map(lambda batch: prove_batch(batch, lean, work, env, args.certificate,
+                                                               args.profile, args.replay_certificate), batches):
                 for report in reports:
                     print(report, flush=True)
+        if not args.source:
+            check_profile_replay(trials, lean, work, env)
         print(f"{len(trials)} exact-byte model checks; literal, closed checked arithmetic, and canonical noinline identity/increment/binary sum calls have conditional model theorems; C16 remains open")
 
 

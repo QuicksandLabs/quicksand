@@ -153,8 +153,39 @@ class Verification(unittest.TestCase):
                 prove_batch([trials[0], trials[0]], "lean", work, {})
             with patch("verification.final_bytes.run", return_value=expected[0]):
                 cert = work / "certificate.lean"
-                prove_batch(trials[:1], "lean", work, {}, cert)
+                prove_batch(trials[:1], "lean", work, {}, cert, "x86-64-v1")
                 self.assertEqual(cert.read_bytes(), (work / "one.lean").read_bytes())
+
+    def test_rattle_certificate_replay_binds_exact_profile_source_binary_and_checker(self):
+        pair = [(b"abc", 42, True, "pair", b"main() { return 42 }\n")]
+        axioms = "'pair_execution' depends on axioms: [propext, Classical.choice, Quot.sound]"
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            cert = work / "v1.lean"
+            with patch("verification.final_bytes.run", return_value=axioms) as runner:
+                with self.assertRaisesRegex(ValueError, "explicit requested profile"):
+                    prove_batch(pair, "lean", work, {}, cert)
+                prove_batch(pair, "lean", work, {}, cert, "x86-64-v1")
+                self.assertEqual(runner.call_count, 1)
+                self.assertIn(b"Requested profile: x86-64-v1", cert.read_bytes())
+                for proposal, profile in (
+                    (pair, "x86-64-v2"),
+                    ([(b"abd", *pair[0][1:])], "x86-64-v1"),
+                    ([(*pair[0][:4], b"main() { return 42 }")], "x86-64-v1"),
+                ):
+                    with self.subTest(profile=profile, proposal=proposal), self.assertRaisesRegex(ValueError, "stale or mismatched"):
+                        prove_batch(proposal, "lean", work, {}, profile=profile, replay=cert)
+                with patch("verification.final_bytes.MODEL", "changed"):
+                    with self.assertRaisesRegex(ValueError, "stale or mismatched"):
+                        prove_batch(pair, "lean", work, {}, profile="x86-64-v1", replay=cert)
+                self.assertEqual(runner.call_count, 1)
+                prove_batch(pair, "lean", work, {}, profile="x86-64-v1", replay=cert)
+                self.assertEqual(runner.call_count, 2)
+                fresh = work / "v2.lean"
+                prove_batch(pair, "lean", work, {}, fresh, "x86-64-v2")
+                self.assertNotEqual(fresh.read_bytes(), cert.read_bytes())
+                prove_batch(pair, "lean", work, {}, profile="x86-64-v2", replay=fresh)
+                self.assertEqual(runner.call_count, 4)
 
     def test_wp_requires_all_functions_and_all_goals(self):
         functions = ("write_encoded32", "put_displacement32", "put_relative32")
