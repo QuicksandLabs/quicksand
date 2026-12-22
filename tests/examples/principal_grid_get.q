@@ -1,3 +1,4 @@
+// TARGETS: x86-64
 struct Grid {
     list(int) cells
     int width
