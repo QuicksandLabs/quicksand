@@ -439,11 +439,14 @@ void native_report(Program *p, Instance *i) {
             name = "scalar formatting into native whole-text header";
         else if (wide_text_kernel(op) && i->storage && op->a && op->b &&
                  i->storage[op->a].text_home && i->storage[op->b].text_home)
-            name = "UTF-16 predicate using native whole-text headers";
+            name = i->storage[op->a].text_home == TEXT_HOME_SPAN || i->storage[op->a].text_home == TEXT_HOME_SLICE ||
+                   i->storage[op->b].text_home == TEXT_HOME_SPAN || i->storage[op->b].text_home == TEXT_HOME_SLICE ?
+                "UTF-16 predicate using native spans" : "UTF-16 predicate using native whole-text headers";
         else if (op->op == VIEW && i->storage && i->storage[op->dst].text_home == TEXT_HOME_SPAN)
-            name = "16-byte borrowed text subview";
+            name = i->storage[op->dst].text_wide ? "16-byte borrowed UTF-16 subview" : "16-byte borrowed text subview";
         else if (op->op == VIEW && i->storage && i->storage[op->dst].text_home == TEXT_HOME_SLICE)
-            name = "16-byte owned text slice, static byte stride";
+            name = i->storage[op->dst].text_wide ? "16-byte owned UTF-16 slice, static two-byte stride" :
+                   "16-byte owned text slice, static byte stride";
         else if (op->op == VIEW && i->storage && i->storage[op->dst].borrowed_list)
             name = i->storage[op->dst].dynamic_slice ? "16-byte borrowed subview, packed dynamic length/stride" :
                    format("16-byte borrowed subview, static byte stride %d", i->storage[op->dst].slice_stride);

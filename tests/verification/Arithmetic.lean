@@ -500,4 +500,8 @@ theorem nativeTextTerminator (length width byte : Nat)
 theorem wideAffixByteBounds (length count offset : Nat)
     (inside : offset + count ≤ length) : 2 * offset + 2 * count ≤ 2 * length := by omega
 
+theorem wideTextViewOffset (offset first count length : Nat)
+    (inside : first + count ≤ length) :
+    offset + 2 * first + 2 * count ≤ offset + 2 * length := by omega
+
 end Quicksand

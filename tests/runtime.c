@@ -944,6 +944,42 @@ static void native_transcoding(State *s) {
     assert(!s->heap);
 }
 
+static void native_wide_views(State *s) {
+    unsigned char *header = NULL;
+    static const unsigned char input[] = {'a', 0xf0, 0x90, 0x90, 0xa8, 'b'};
+    assert(rt_transcode_native(s, &header, input, sizeof(input), UTF16) == OK);
+    assert(whole_text_length(header) == 4);
+    const int64_t good[] = {1, 3, 1}, split[] = {2, 3, 1}, nested[] = {0, 2, 1};
+    TextBytes span = {0};
+    assert(rt_view_text_span16(s, &span, whole_text_chars(header), 4, good, UTF16) == OK);
+    assert(span.length == 2 && span.address == (uintptr_t)(whole_text_chars(header) + 2));
+    assert(rt_view_text_span16(s, &span, whole_text_chars(header), 4, split, UTF16) == ERROR);
+    assert(s->problem == E_ENCODING && span.length == 2);
+    rt_catch(s, NULL);
+    PackedSlice first = {0}, second = {0};
+    assert(rt_view_text_owned_whole16(s, &first, header, good, UTF16) == OK);
+    assert(first.length == 2 && first.offset == TEXT_PREFIX + 2);
+    assert(rt_view_text_owned_slice16(s, &second, &first, nested, UTF16) == OK);
+    assert(second.length == 2 && second.offset == first.offset && second.allocation == first.allocation);
+    assert(rt_view_text_owned_whole16(s, &second, header, split, UTF16) == ERROR);
+    assert(s->problem == E_ENCODING && second.length == 2 && second.offset == first.offset);
+    rt_catch(s, NULL);
+    rt_drop_whole_text(&header);
+    assert(read_unit16(first.allocation->data + first.offset) == 0xd801);
+    assert(read_unit16(second.allocation->data + second.offset + 2) == 0xdc28);
+    rt_drop_slice(&first);
+    rt_drop_slice(&second);
+    assert(!s->heap);
+    assert(rt_transcode_native(s, &header, input, sizeof(input), UTF16) == OK);
+    assert(rt_view_text_span16(s, &span, whole_text_chars(header), 4, good, UTF16) == OK);
+    assert(rt_extend_wide_spans(s, &header, &span, 1) == OK && whole_text_length(header) == 6);
+    assert(read_unit16(whole_text_chars(header) + 8) == 0xd801);
+    assert(read_unit16(whole_text_chars(header) + 10) == 0xdc28);
+    assert(!read_unit16(whole_text_chars(header) + 12));
+    rt_drop_whole_text(&header);
+    assert(!s->heap);
+}
+
 static void native_wide_predicates(State *s) {
     struct { size_t length; uint16_t units[7]; } text = {7, {233, 0xd801, 0xdc28, 233, 0xd801, 0xdc28, 233}};
     struct { size_t length; uint16_t units[3]; } pat = {3, {233, 0xd801, 0xdc28}};
@@ -3305,6 +3341,7 @@ int main(void) {
     native_transcoding(&s);
     native_wide_joins(&s);
     native_wide_predicates(&s);
+    native_wide_views(&s);
     whole_text_comparisons(&s);
     borrowed_text_spans(&s);
     owned_text_slices(&s);

@@ -368,7 +368,7 @@ static unsigned text_result_kind(Instance *i, unsigned depth) {
         }
         unsigned kind = 0;
         if (op->op == TEXT || op->op == TEXT16) kind = RESULT_STATIC;
-        else if (op->op == VIEW && byte_string(instruction_type(op->imm)) && !op->c) kind = RESULT_SLICE;
+        else if (op->op == VIEW && string(instruction_type(op->imm)) && !op->c) kind = RESULT_SLICE;
         else if (op->op == TRANSCODE || (op->op == INPUT && !op->a && !op->b && !op->c) || typed_scalar_format(op) ||
                  (native_format_shape_words(op) && !(op->imm >> 16)) ||
                  (op->op == CONCAT && !op->imm && !op->c) ||
@@ -479,12 +479,12 @@ static Instruction **view_word_definitions(Instance *i);
 
 static Instruction **text_view_definitions(Instance *i) {
     for (Instruction *op = i->first; op; op = op->next)
-        if (op->op == VIEW && byte_string(instruction_type(op->imm))) return view_word_definitions(i);
+        if (op->op == VIEW && string(instruction_type(op->imm))) return view_word_definitions(i);
     return NULL;
 }
 
 static bool candidate_text_view(Instance *i, Instruction *op, Instruction **definitions) {
-    return op->op == VIEW && byte_string(instruction_type(op->imm)) &&
+    return op->op == VIEW && string(instruction_type(op->imm)) &&
            (op->a > i->arguments || candidate_text_slot(i, op->a)) && op->a < i->slots &&
            op->dst > i->arguments && op->dst < i->slots && op->b > i->arguments && op->b < i->slots - 2 &&
            !op->c && packet_view_step(i, op, definitions) == 1;
@@ -801,7 +801,7 @@ static int32_t packet_view_step(Instance *i, Instruction *op, Instruction **defi
 static Instruction **view_word_definitions(Instance *i) {
     bool views = false;
     for (Instruction *op = i->first; op; op = op->next)
-        if (op->op == VIEW && (scalar_list_type(instruction_type(op->imm)) || byte_string(instruction_type(op->imm)))) views = true;
+        if (op->op == VIEW && (scalar_list_type(instruction_type(op->imm)) || string(instruction_type(op->imm)))) views = true;
     if (!views) return NULL;
     Instruction **definitions = allocate((size_t)i->slots * sizeof(*definitions));
     bool *written = allocate((size_t)i->slots * sizeof(*written));
@@ -1061,7 +1061,7 @@ static TextOrigin *text_origins(Instance *i, bool text_views) {
             !op->target && !op->reasons) {
             dst->defined = true;
             text_origin_link(origins, op->a, op->dst);
-        } else if (op->op == VIEW && byte_string(instruction_type(op->imm)) &&
+        } else if (op->op == VIEW && string(instruction_type(op->imm)) &&
                    packet_view_step(i, op, definitions) == 1) {
             dst->defined = true;
             text_origin_link(origins, op->a, op->dst);
@@ -1086,7 +1086,7 @@ typedef struct {
 } TextShapeEdge;
 
 static bool text_shape_copy(Instruction *op) {
-    return op->op == COPY && byte_string(op->imm) && op->a && op->dst &&
+    return op->op == COPY && string(op->imm) && op->a && op->dst &&
            !op->b && !op->c && !op->target && !op->reasons;
 }
 
@@ -1094,7 +1094,7 @@ static bool *text_span_shapes(Instance *i, bool include_views, Range *ranges) {
     bool any = i->typed_text_spans != 0, views = false;
     unsigned copies = 0;
     for (Instruction *op = i->first; op; op = op->next) {
-        if (op->op == VIEW && byte_string(instruction_type(op->imm)) &&
+        if (op->op == VIEW && string(instruction_type(op->imm)) &&
             (include_views || (ranges && ranges[op->dst].text_view && !ranges[op->dst].text_slice))) views = any = true;
         if (include_views && text_result_call(op) && op->callee->typed_text_result == TEXT_HOME_SLICE) any = true;
         if (text_shape_copy(op)) ++copies;
@@ -1118,7 +1118,7 @@ static bool *text_span_shapes(Instance *i, bool include_views, Range *ranges) {
             edges[++edge] = (TextShapeEdge){op->dst, heads[op->a]};
             heads[op->a] = (int)edge;
         } else if (((include_views && text_result_call(op) && op->callee->typed_text_result == TEXT_HOME_SLICE) ||
-                    (views && op->op == VIEW && byte_string(instruction_type(op->imm)) &&
+                    (views && op->op == VIEW && string(instruction_type(op->imm)) &&
                      ((include_views && packet_view_step(i, op, definitions) == 1) ||
                       (ranges && ranges[op->dst].text_view && !ranges[op->dst].text_slice)))) && !spans[op->dst]) {
             spans[op->dst] = true;
@@ -1175,21 +1175,13 @@ static void select_text_spans(Program *p) {
             while (spans && mask) {
                 unsigned j = (unsigned)__builtin_ctzll(mask);
                 mask &= mask - 1;
-                if (byte_string(packet_argument_type(callee, (int)j)) && spans[op->a + j])
-                    callee->typed_text_spans |= UINT64_C(1) << j;
+                if (spans[op->a + j]) callee->typed_text_spans |= UINT64_C(1) << j;
             }
             if (!--incoming[callee->ordinal]) queue[end++] = callee;
         }
     }
     for (Instance *i = p->instances; i; i = i->next) {
-        if (incoming[i->ordinal]) {
-            uint64_t mask = i->typed_text_arguments;
-            while (mask) {
-                unsigned j = (unsigned)__builtin_ctzll(mask);
-                mask &= mask - 1;
-                if (byte_string(packet_argument_type(i, (int)j))) i->typed_text_spans |= UINT64_C(1) << j;
-            }
-        }
+        if (incoming[i->ordinal]) i->typed_text_spans = i->typed_text_arguments;
         i->ordinal = ordinals[i->ordinal];
     }
 }
@@ -1375,7 +1367,7 @@ void select_typed_arguments(Program *p) {
     if (text_signatures)
         for (Instance *i = p->instances; i && !text_views; i = i->next)
             for (Instruction *op = i->first; op; op = op->next)
-                if (op->op == VIEW && byte_string(instruction_type(op->imm))) {
+                if (op->op == VIEW && string(instruction_type(op->imm))) {
                     text_views = true;
                     break;
                 }
@@ -2195,7 +2187,6 @@ static bool text_range_home(Storage slot) {
 }
 
 unsigned text_span_parts(Instance *fn, Instruction *op) {
-    if ((op->op == TEXT_JOIN || op->op == CONCAT || op->op == TEXT_EXTEND) && (op->imm & WIDE_TEXT)) return 0;
     if (op->op == TEXT_JOIN && fn->storage[op->dst].text_home == TEXT_HOME_OWNED) {
         unsigned count = whole_join_parts(fn, op);
         for (unsigned j = 0; j < count; ++j)
@@ -2353,7 +2344,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             whole_owner = false;
         if (op->callee || op->dispatch || target_group(op) || op->op == ACQUIRE) fn->no_calls = false;
         if (op->op == ROW_GET || op->op == ROW_SET) rows = true;
-        if (op->op == VIEW && byte_string(instruction_type(op->imm))) text_views = true;
+        if (op->op == VIEW && string(instruction_type(op->imm))) text_views = true;
         if (text_result_call(op) && op->callee->typed_text_result == TEXT_HOME_SLICE) slice_results = true;
         if ((op->op == NEW_LIST && scalar_list(instruction_type(op->imm))) ||
             (op->op == INVOKE && (op->callee->typed_list_arguments || op->callee->typed_list_result))) packed_lists = true;
@@ -2411,6 +2402,10 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 text_slot_width(fn, ranges, op->dst, op->op == TEXT16 ? 2 : 1);
             else if (op->op == COPY && string((Type)op->imm) && !op->b && !op->c) {
                 unsigned width = (unsigned)text_width((Type)op->imm);
+                text_slot_width(fn, ranges, op->dst, width);
+                text_slot_width(fn, ranges, op->a, width);
+            } else if (op->op == VIEW && string(instruction_type(op->imm))) {
+                unsigned width = (unsigned)text_width(instruction_type(op->imm));
                 text_slot_width(fn, ranges, op->dst, width);
                 text_slot_width(fn, ranges, op->a, width);
             } else if (op->op == TRANSCODE && string((Type)op->imm)) {

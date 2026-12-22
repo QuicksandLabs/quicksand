@@ -473,6 +473,25 @@ consume() {{
 }}
 consume()
 """, f"{(5 * loops) & 0x7fffffff}\n".encode(), "é𐐨é𐐨é\n".encode()),
+        "native-wide-slice-frames": Case(f"""
+noinline cut(tainted str line) {{
+    return utf16(line)[1:4]
+}}
+noinline measure(tainted utf16 text) {{
+    return text.len() + text.count(utf16("𐐨"))
+}}
+consume() {{
+    line = read_line(stdin)
+    source = utf16(line)
+    tainted wrap int total = 0
+    for i in 1..{loops} {{
+        saved = cut(line)
+        total += (tainted wrap int)(measure(saved) + measure(source[1:4]))
+    }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(8 * loops) & 0x7fffffff}\n".encode(), "aé𐐨b\n".encode()),
         "native-wide-call-frames": Case(f"""
 noinline widen(tainted str text) {{ return utf16(text) }}
 noinline narrow(tainted utf16 text) {{ return str(text) }}

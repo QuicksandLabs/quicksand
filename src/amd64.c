@@ -900,9 +900,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         invoke_helper(e, op, rt_drop_whole_text);
         return;
     }
-    if (op->op == TEXT && text_home == TEXT_HOME_SPAN) {
+    if ((op->op == TEXT || op->op == TEXT16) && text_home == TEXT_HOME_SPAN) {
         unsigned base = displacement(e, op->dst);
-        literal_units(e, AX, op->text, op->imm, 1);
+        literal_units(e, AX, op->text, op->imm, op->op == TEXT16 ? 2 : 1);
         load_constant(e, DX, op->imm);
         frame_access(e, 0x89, AX, base);
         frame_access(e, 0x89, DX, base + 8);
@@ -1040,7 +1040,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         encode(e, 0x48, 0x89, 0xe2);
         bool grow = op->op == TEXT_EXTEND || (op->op == TEXT_JOIN && (op->imm & GROW_TEXT));
         load_constant(e, CX, span_parts);
-        invoke_helper(e, op, grow ? rt_extend_text_spans : rt_concat_text_spans);
+        invoke_helper(e, op, op->imm & WIDE_TEXT ? (grow ? rt_extend_wide_spans : rt_concat_wide_spans) :
+                                                     (grow ? rt_extend_text_spans : rt_concat_text_spans));
         adjust_frame(e, reserve, false);
         e->temporary_stack = 0;
         check(e, op->target);
@@ -1115,11 +1116,26 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         };
         if (wide_kernel == TEXT_FIND) location(e, op->token);
         runtime_context(e, op);
-        whole_text_pointer(e, SI, op->a);
-        whole_text_pointer(e, DX, op->b);
-        if (wide_kernel != TEXT_FIND && wide_kernel != TEXT_COUNT)
-            load_constant(e, CX, (unsigned)op->imm);
-        invoke_helper(e, op, wide_routines[wide_kernel]);
+        if (text_range_home(e->function->storage[op->a]) || text_range_home(e->function->storage[op->b])) {
+            static const size_t wide_spans[] = {
+                [TEXT_COMPARE] = rt_compare_wide_span,
+                [TEXT_AFFIX] = rt_affix_wide_span,
+                [TEXT_FIND] = rt_find_wide_span,
+                [TEXT_COUNT] = rt_count_wide_span,
+                [TEXT_CONTAINS] = rt_contains_wide_span
+            };
+            text_span_words(e, op->a, SI, DX);
+            text_span_words(e, op->b, CX, 8);
+            if (wide_kernel != TEXT_FIND && wide_kernel != TEXT_COUNT)
+                load_constant(e, 9, (unsigned)op->imm);
+            invoke_helper(e, op, wide_spans[wide_kernel]);
+        } else {
+            whole_text_pointer(e, SI, op->a);
+            whole_text_pointer(e, DX, op->b);
+            if (wide_kernel != TEXT_FIND && wide_kernel != TEXT_COUNT)
+                load_constant(e, CX, (unsigned)op->imm);
+            invoke_helper(e, op, wide_routines[wide_kernel]);
+        }
         if (wide_kernel == TEXT_FIND) {
             encode(e, 0x85, 0xd2);
             branch(e, 0x85, op->target);
@@ -1389,9 +1405,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (reserve) encode(e, 0x48, 0x89, 0xe1);
         else address(e, CX, op->b);
         load_constant(e, 8, (unsigned)op->imm);
+        bool wide = wide_string(instruction_type(op->imm));
         invoke_helper(e, op, source.text_home == TEXT_HOME_SLICE ?
-                      (transfer ? rt_move_view_text_owned_slice : rt_view_text_owned_slice) :
-                      (transfer ? rt_move_view_text_owned_whole : rt_view_text_owned_whole));
+                      (transfer ? (wide ? rt_move_view_text_owned_slice16 : rt_move_view_text_owned_slice) :
+                                  (wide ? rt_view_text_owned_slice16 : rt_view_text_owned_slice)) :
+                      (transfer ? (wide ? rt_move_view_text_owned_whole16 : rt_move_view_text_owned_whole) :
+                                  (wide ? rt_view_text_owned_whole16 : rt_view_text_owned_whole)));
         adjust_frame(e, reserve, false);
         e->temporary_stack = 0;
         check(e, op->target);
@@ -1430,7 +1449,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (reserve) encode(e, 0x49, 0x89, 0xe0);
         else address(e, 8, op->b);
         load_constant(e, 9, (unsigned)op->imm);
-        invoke_helper(e, op, rt_view_text_span);
+        invoke_helper(e, op, wide_string(instruction_type(op->imm)) ? rt_view_text_span16 : rt_view_text_span);
         adjust_frame(e, reserve, false);
         e->temporary_stack = 0;
         check(e, op->target);

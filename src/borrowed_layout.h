@@ -3,6 +3,7 @@
 
 #include "slice_layout.h"
 #include "argument_layout.h"
+#include "unicode.h"
 
 typedef struct {
     int64_t offset;
@@ -48,6 +49,23 @@ static inline Reason borrowed_text_window(const unsigned char *data, uint32_t le
         if (!borrowed_text_boundary(data, length, window.first) || !borrowed_text_boundary(data, length, end))
             return E_ENCODING;
     }
+    *out = window;
+    return R_OK;
+}
+
+
+static inline bool borrowed_wide_boundary(const unsigned char *data, size_t length, size_t position) {
+    return !position || position == length || unit_kind(read_unit16(data + 2 * position)) != LOW_SURROGATE;
+}
+
+static inline Reason borrowed_wide_window(const unsigned char *data, uint32_t length, int64_t lo, int64_t hi,
+                                          int64_t step, unsigned flags, SliceWindow *out) {
+    SliceWindow window;
+    Reason reason = contiguous_window(length, lo, hi, step, flags, &window);
+    if (reason != R_OK) return reason;
+    uint32_t end = flags & OMIT_END ? length : contiguous_bound(hi, length, flags & REL_END);
+    if (!borrowed_wide_boundary(data, length, window.first) || !borrowed_wide_boundary(data, length, end))
+        return E_ENCODING;
     *out = window;
     return R_OK;
 }

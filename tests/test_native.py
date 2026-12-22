@@ -918,6 +918,64 @@ consume()
         self.assertIn(b"<rt_extend_text_spans>", listing)
         self.assertEqual(self.command("run", stdin=b"abcabc\n").stdout, b"[bca]bca [abcabc]abcabc\n")
 
+    def test_native_wide_views_and_retained_results(self):
+        self.source("""
+noinline inspect(tainted utf16 text) {
+    print(text, text.len(), text.count(utf16("𐐨")), sep="|")
+}
+noinline cut(tainted str line) {
+    wide = utf16(line)
+    return wide[1:3]
+}
+consume() {
+    line = read_line(stdin)
+    wide = utf16(line)
+    view = wide[1:3]
+    inspect(view)
+    saved = cut(line)
+    inspect(saved)
+    print(str(saved), wide)
+}
+consume()
+""")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_view_text_span16>", listing)
+        self.assertIn(b"<rt_move_view_text_owned_whole16>", listing)
+        self.assertIn(b"<rt_count_wide_span>", listing)
+        self.assertNotIn(b"<rt_view_words>", listing)
+        self.assertEqual(self.command("run", stdin="a𐐨b\n".encode()).stdout,
+                         "𐐨|2|1\n𐐨|2|1\n𐐨 a𐐨b\n".encode())
+
+    def test_native_wide_view_boundary_failure_and_growth(self):
+        self.source("""
+noinline cut(tainted str line) {
+    wide = utf16(line)
+    return wide[2:3]
+}
+consume() {
+    line = read_line(stdin)
+    match cut(line) { err(e) => print(e) ok(x) => print(x) }
+}
+consume()
+""")
+        self.assertEqual(self.command("run", stdin="a𐐨b\n".encode()).stdout, b"InvalidEncoding\n")
+        self.source("""
+noinline grow(bool flag) {
+    mut str input = "a𐐨b"
+    if flag { input = "x𐐨y" }
+    let initial = utf16(input)
+    mut growable(utf16) text = initial
+    let saved = text[1:3]
+    text += saved
+    print(saved, text, text.len(), sep="|")
+}
+grow(false)
+grow(true)
+""")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_extend_wide_spans>", listing)
+        self.assertEqual(self.command("run").stdout, "𐐨|a𐐨b𐐨|6\n𐐨|x𐐨y𐐨|6\n".encode())
+
     def test_native_wide_predicates_preserve_code_unit_semantics(self):
         self.source("""
 noinline inspect(tainted utf16 text, utf16 query) {
