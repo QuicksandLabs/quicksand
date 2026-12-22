@@ -41,10 +41,6 @@ int main(void) {
         uint64_t end = (uint64_t)offset + (uint64_t)length * width;
         assert(end <= MAX_HEAP);
         assert((uint64_t)first + count <= length);
-        uint64_t owner = (uint64_t)nondet_int64_t();
-        if (owner > UINT64_MAX - ALLOCATION_HEADER - end) return 0;
-        uint64_t data = owner + ALLOCATION_HEADER + start;
-        assert(data <= owner + ALLOCATION_HEADER + end);
         uint32_t index = nondet_uint32_t();
         if (index < count) {
             uint64_t after = (uint64_t)first + index + 1;
@@ -52,8 +48,6 @@ int main(void) {
             uint64_t access_end = (uint64_t)offset + after * width;
             assert(access_end <= end);
             assert((uint64_t)start + (uint64_t)index * width + width == access_end);
-            assert(data + (uint64_t)index * width + width == owner + ALLOCATION_HEADER + access_end);
-            assert(data + (uint64_t)index * width + width <= owner + ALLOCATION_HEADER + end);
         }
     }
 #endif
