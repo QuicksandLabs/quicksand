@@ -1,7 +1,7 @@
 """Kernel-check concrete final ELF bytes against a narrow Rattle model predicate.
 
 This is not full C16 evidence. It kernel-checks a conditional model program
-theorem for literal-main exits with a valid loaded state, one mapped private
+theorem for literal and closed checked arithmetic main exits with a valid loaded state, one mapped private
 stack slot, passed syscalls and a passive world. Compiler correctness and
 other executions/source constructs remain open.
 """
@@ -33,6 +33,63 @@ def source_literal(source):
     if not -(1 << 31) <= value < (1 << 31):
         raise ValueError("unsupported integer")
     return value
+
+
+EXPR_PREFIX = b"main() { return "
+EXPR_SUFFIX = b" }"
+INT_TOKEN = re.compile(rb"-?(?:0|[1-9][0-9]*)")
+OPS = {b" + ": "add", b" - ": "sub", b" * ": "mul"}
+
+
+def source_arithmetic(source):
+    """Find an untrusted witness. Lean independently recognizes exact bytes
+    and evaluates the canonical AST, checking every 32-bit operation."""
+    if len(source) > 2048:
+        raise ValueError("arithmetic source exceeds certificate limit")
+    body = source.removesuffix(b"\n")
+    if not body.startswith(EXPR_PREFIX) or not body.endswith(EXPR_SUFFIX):
+        raise ValueError("unsupported arithmetic main")
+    data = body[len(EXPR_PREFIX):-len(EXPR_SUFFIX)]
+
+    def checked(n):
+        if not -(1 << 31) <= n < (1 << 31):
+            raise ValueError("arithmetic operation outside checked int range")
+        return n
+
+    def parse(pos, depth):
+        if depth > 32 or pos >= len(data):
+            raise ValueError("arithmetic nesting or syntax")
+        if data[pos:pos + 1] != b"(":
+            match = INT_TOKEN.match(data, pos)
+            if match is None or len(match[0]) > 11:
+                raise ValueError("unsupported integer")
+            n = checked(int(match[0]))
+            if str(n).encode() != match[0]:
+                raise ValueError("noncanonical integer")
+            return n, n, match.end()
+        left, a, pos = parse(pos + 1, depth + 1)
+        op = OPS.get(data[pos:pos + 3])
+        if op is None:
+            raise ValueError("unsupported arithmetic operator")
+        right, b, pos = parse(pos + 3, depth + 1)
+        if data[pos:pos + 1] != b")":
+            raise ValueError("missing arithmetic parenthesis")
+        n = checked(a + b if op == "add" else a - b if op == "sub" else a * b)
+        return (op, left, right), n, pos + 1
+
+    expr, value, end = parse(0, 0)
+    if end != len(data) or isinstance(expr, int):
+        raise ValueError("unsupported or noncanonical arithmetic expression")
+    return expr, value
+
+
+def lean_expression(expr):
+    if isinstance(expr, int):
+        return f"(ClosedIntExpr.literal ({expr}))"
+    op, left, right = expr
+    if op not in OPS.values():
+        raise ValueError("unsupported arithmetic witness")
+    return f"(ClosedIntExpr.{op} {lean_expression(left)} {lean_expression(right)})"
 
 
 def digest(data):
@@ -71,12 +128,24 @@ def model_environment(model, lean, work):
     return dict(os.environ, LEAN_PATH=os.pathsep.join(map(str, [work, *paths])))
 
 
-def fixture(bytes_, literal, accepted, name, source=None):
+def fixture(bytes_, literal, accepted, name, source=None, expression=None):
     # Embed the entire file in the term, not compiler-produced assembly or IR.
     if len(bytes_) > 4096:
         raise ValueError("image outside this small validator's scope")
     values = ", ".join(f"{b}#8" for b in bytes_)
     term = f"def {name} : List X86.Byte := [{values}]\n"
+    if expression is not None:
+        if source is None:
+            raise ValueError("arithmetic witness requires source bytes")
+        source_values = ", ".join(f"{b}#8" for b in source)
+        expr = lean_expression(expression)
+        predicate = f"checkArithmetic [{source_values}] {name} {expr} ({literal})"
+        if accepted:
+            return term + (f"theorem {name}_checked : {predicate} = true := by decide +kernel\n"
+                           f"theorem {name}_execution : ArithmeticProgramTheorem [{source_values}] "
+                           f"{name} {expr} ({literal}) := checkedArithmeticProgram {name}_checked\n"
+                           f"#print axioms {name}_execution\n")
+        return term + f"example : {predicate} = false := by decide +kernel\n"
     if source is not None:
         source_values = ", ".join(f"{b}#8" for b in source)
         if accepted:
@@ -129,6 +198,31 @@ def cases(compiler, work):
                 result.append((data[:182], 42, False, "reject_truncated", None))
                 result.append((data, 42, False, "reject_source_changed", b"main() { return 43 }\n"))
                 result.append((data, 42, False, "reject_source_extra", source + b"print(42)\n"))
+    arithmetic = (
+        "(2 + (3 * 4))", "((7 - 9) * 64)", "((2147483647 - 2147483646) - 1)",
+        "((1 - 2) * -1)", "((127 + 1) * 2)", "(-2147483648 + 1)",
+    )
+    for target in TARGETS:
+        for j, expression in enumerate(arithmetic):
+            source = f"main() {{ return {expression} }}\n".encode()
+            expr, n = source_arithmetic(source)
+            name = f"arithmetic_{target[-2:]}_{j}"
+            q = work / f"{name}.q"
+            q.write_bytes(source)
+            image = work / name
+            run([compiler, "build", q, "-o", image, f"--target={target}"], env=env, cwd=work)
+            data = image.read_bytes()
+            result.append((data, n, True, name, source, expr))
+            if target == "x86-64-v3" and j == 0:
+                result.extend([
+                    (data, n + 256, False, "reject_arithmetic_exact_value", source, expr),
+                    (data, n, False, "reject_arithmetic_extra", source + b"print(1)\n", expr),
+                    (data, n, False, "reject_arithmetic_source", b"main() { return (2 + (3 * 5)) }\n", expr),
+                    (changed(data, 177, 15), n, False, "reject_arithmetic_image", source, expr),
+                    (data, 14, False, "reject_arithmetic_overflow",
+                     b"main() { return ((2147483647 + 1) - 2147483634) }\n",
+                     ("sub", ("add", 2147483647, 1), 2147483634)),
+                ])
     return result
 
 
@@ -152,7 +246,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="qs-rattle-final-") as directory:
         work = Path(directory)
         env = model_environment(model, lean, work)
-        for name in ("RattleFinal", "RattleExecution", "RattleExitPlan"):
+        for name in ("RattleFinal", "RattleExecution", "RattleExitPlan", "RattleArithmetic"):
             module = work / f"{name}.lean"
             module.write_bytes((ROOT / "tests/verification" / module.name).read_bytes())
             run([lean, "-DwarningAsError=true", "-o", work / f"{name}.olean",
@@ -160,18 +254,22 @@ def main():
         if args.source:
             source = args.source.read_bytes()
             image = args.binary.read_bytes()
-            trials = [(image, source_literal(source), True, "supplied_image", source)]
+            try:
+                trials = [(image, source_literal(source), True, "supplied_image", source)]
+            except ValueError:
+                expr, result = source_arithmetic(source)
+                trials = [(image, result, True, "supplied_image", source, expr)]
             print(f"source SHA256 {digest(source)}; image SHA256 {digest(image)}", flush=True)
         else:
             trials = cases(args.compiler.resolve(), work)
         # Compile small proof files independently to avoid retaining all
         # reduction terms at once. Every concrete theorem is kernel-checked.
         def prove(trial):
-            data, literal, accepted, name, source = trial
+            data, literal, accepted, name, source, *expression = trial
             path = work / f"{name}.lean"
-            path.write_text("import RattleExitPlan\nopen Quicksand.FinalImage\n"
+            path.write_text("import RattleArithmetic\nopen Quicksand.FinalImage\n"
                             "set_option maxRecDepth 4096\nset_option maxHeartbeats 4000000\n"
-                            + fixture(data, literal, accepted, name, source))
+                            + fixture(data, literal, accepted, name, source, *expression))
             report = run([lean, "-DwarningAsError=true", path], cwd=work, env=env)
             if accepted and source is not None:
                 expected = f"'{name}_execution' depends on axioms: [propext, Classical.choice, Quot.sound]"
@@ -185,7 +283,7 @@ def main():
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
             for report in pool.map(prove, trials):
                 print(report, flush=True)
-        print(f"{len(trials)} exact-byte model checks; literal exits have conditional model theorems; C16 remains open")
+        print(f"{len(trials)} exact-byte model checks; literal and closed checked arithmetic exits have conditional model theorems; C16 remains open")
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from verification.run import commands, main, run_command, verified
 from verification.proof_cache import ProofCache, local_sources
-from verification.final_bytes import source_literal, fixture, changed, model_environment, MODEL, LEAN_COMMIT
+from verification.final_bytes import source_literal, source_arithmetic, fixture, changed, model_environment, MODEL, LEAN_COMMIT
 
 
 class Verification(unittest.TestCase):
@@ -20,6 +20,21 @@ class Verification(unittest.TestCase):
                        b"main() { return 01 }", b"main() { return 4+2 }"):
             with self.assertRaises(ValueError):
                 source_literal(source)
+
+    def test_closed_arithmetic_source_and_witness(self):
+        source = b"main() { return (2 + (3 * 4)) }\n"
+        expr, value = source_arithmetic(source)
+        self.assertEqual((expr, value), (("add", 2, ("mul", 3, 4)), 14))
+        term = fixture(bytes((0, 255, 42)), value, True, "arithmetic", source, expr)
+        self.assertIn("checkArithmetic [109#8", term)
+        self.assertIn("ClosedIntExpr.mul (ClosedIntExpr.literal (3)) (ClosedIntExpr.literal (4))", term)
+        self.assertIn("checkedArithmeticProgram arithmetic_checked", term)
+        for invalid in (b"main() { return (2147483647 + 1) }",
+                        b"main() { return ((2147483647 + 1) - 1) }",
+                        b"main() { return (4 / 2) }", b"main() { return (4+2) }",
+                        b"main() { return (1 + -0) }", source + b"print(1)"):
+            with self.assertRaises(ValueError):
+                source_arithmetic(invalid)
 
     def test_final_check_requires_pinned_fresh_model(self):
         with tempfile.TemporaryDirectory() as directory:
