@@ -71,6 +71,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->arrays = instance->repeated_arrays = instance->format_bounds = false;
     instance->tail_slots = 0;
     instance->tail_loop = instance->compact_call = instance->typed_arguments = instance->compact_raw_known = instance->compact_raw_safe = false;
+    instance->typed_text_arguments = 0;
     instance->escapes = NULL;
     instance->uses = NULL;
     instance->tasks = NULL;

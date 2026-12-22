@@ -606,6 +606,76 @@ relay(int n) { become show(n) }
         self.assertEqual((self.work / "main").read_bytes(), warm)
         self.assertEqual(self.command("run").stdout, b"21\n22 [1]\n")
 
+    def test_whole_text_typed_arguments_and_view_fallback(self):
+        self.source("""
+noinline length(tainted str text) { return text.len() }
+noinline length_static(str text) { return text.len() }
+noinline parse_number(tainted str text) { return int.parse(text) }
+noinline show(tainted str text) { print(text) }
+noinline escape(tainted str text) { return text }
+run() {
+    text = read_line(stdin)
+    print(length(text), length_static("abc"))
+    match parse_number(text) { ok(n) => print(n) err(e) => print(e) }
+    show(text)
+    print(escape(text))
+}
+run()
+""")
+        report = self.command("lower").stdout
+        for name in (b"length", b"length_static", b"parse_number", b"show"):
+            self.assertIn(b"noinline " + name + b", typed argument frame ABI", report)
+        self.assertNotIn(b"noinline escape, typed argument frame ABI", report)
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_parse_whole_int>", listing)
+        self.assertEqual(self.command("run", stdin=b"123\n").stdout, b"3 3\n123\n123\n123\n")
+        self.assertEqual(self.command("run", stdin=b"x\n").stdout, b"1 3\nInvalidInteger\nx\nx\n")
+        self.source("""
+noinline length(tainted str text) { return text.len() }
+run() {
+    text = read_line(stdin)
+    view = text[::2]
+    print(length(text), length(view))
+}
+run()
+""")
+        self.assertNotIn(b"noinline length, typed argument frame ABI", self.command("lower").stdout)
+        self.assertEqual(self.command("run", stdin=b"abcdef\n").stdout, b"6 3\n")
+
+    def test_whole_text_argument_header_when_other_use_requires_descriptor(self):
+        self.source("""
+noinline size(tainted str text) { return text.len() }
+run() {
+    text = read_line(stdin)
+    upper = text.upper()
+    print(upper, size(text))
+}
+run()
+""")
+        self.assertIn(b"noinline size, typed argument frame ABI", self.command("lower").stdout)
+        self.assertEqual(self.command("run", stdin=b"hello\n").stdout, b"HELLO 5\n")
+        self.assertEqual(self.command("run", stdin=b"\n").stdout, b" 0\n")
+
+    def test_whole_text_argument_branch_provenance(self):
+        source = """
+noinline count_text(tainted str text) { return text.len() }
+run() {
+    initial = read_line(stdin)
+    text = "pre" + initial
+    if initial.len() > 3 { text = initial }
+    print(count_text(text))
+}
+run()
+"""
+        self.source(source)
+        self.assertIn(b"noinline count_text, typed argument frame ABI", self.command("lower").stdout)
+        self.assertEqual(self.command("run", stdin=b"abc\n").stdout, b"6\n")
+        self.assertEqual(self.command("run", stdin=b"abcdef\n").stdout, b"6\n")
+        self.source(source.replace("text = initial }", "text = initial[::2] }"))
+        self.assertNotIn(b"noinline count_text, typed argument frame ABI", self.command("lower").stdout)
+        self.assertEqual(self.command("run", stdin=b"abc\n").stdout, b"6\n")
+        self.assertEqual(self.command("run", stdin=b"abcdef\n").stdout, b"3\n")
+
     def test_owned_scalar_list_layout_and_copy_on_write(self):
         self.source("""
 scan(int n) {

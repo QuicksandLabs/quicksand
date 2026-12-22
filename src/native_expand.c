@@ -561,6 +561,7 @@ static void expand_instance(Program *program, Instance *instance) {
     body->tail_loop = instance->tail_loop;
     body->tail_slots = instance->tail_slots;
     body->typed_arguments = instance->typed_arguments;
+    body->typed_text_arguments = instance->typed_text_arguments;
     body->profile = instance->profile;
     Expansion e = {.output = output};
     if (program->coverage) e.coverage = cover_plan(program->coverage, instance);

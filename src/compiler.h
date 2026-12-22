@@ -609,6 +609,7 @@ struct Instance {
     bool directives, thread_entry, tail_loop, compact_call, typed_arguments, compact_raw_known, compact_raw_safe;
     uint16_t tail_slots;
     uint8_t reads_cpu, profile, suspension, compact_visit;
+    uint64_t typed_text_arguments;
     Dispatch *entry_dispatch;
     Resource *resources;
     Storage *storage;
@@ -626,6 +627,10 @@ struct Instance {
     Instance *next;
     struct Lowering *lowered;
 };
+
+static inline bool typed_text_argument(Instance *i, int index) {
+    return i->typed_arguments && (unsigned)index < 64 && (i->typed_text_arguments & (UINT64_C(1) << index));
+}
 
 static inline Type transfer_type(Instance *i) {
     return i->receiver_result ? i->receiver_result : i->result;

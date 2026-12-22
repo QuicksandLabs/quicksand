@@ -415,6 +415,17 @@ scan() heap(0, static) {{
 }}
 scan()
 """, f"{collection} -1\n".encode()),
+        "whole-text-argument-frames": Case(f"""
+noinline length(tainted str text) {{ return text.len() }}
+noinline parse_number(tainted str text) {{ return int.parse(text) }}
+consume() {{
+    text = read_line(stdin)
+    wrap int total = 0
+    for i in 1..{size} {{ total += (wrap int)parse_number(text) }}
+    print(total & 2147483647, length(text))
+}}
+consume()
+""", f"{(size * 42) & 0x7fffffff} 2\n".encode(), b"42\n"),
         "typed-argument-frames": Case(f"""
 noinline measure(wrap int n) {{
     values = [n,n+1]

@@ -19,6 +19,8 @@ INVENTORY = (
      "Prove register assignment, complete lowering, ELF assembly and cross-target execution"),
     ("Typed native frame storage", "Lean slot-boundary, packed-list and dynamic-slice slot disjointness, scalar call register and stack bounds, zero-fill, descriptor-free frame and copy/move reference-count, static-pointer region, text-growth and affix arithmetic, discarded-outcome models; bounded C frame, packed-list and dynamic-slice slots, scalar call placement/stack, text-length and affix arithmetic, direct C and emitted ABI tests",
      "Prove slot classification, pointer lifetime and cleanup against actual emitted code"),
+    ("Whole-text argument provenance", "Bounded C checks of production origin-group classification against independent graph reachability; native tests of known whole and unknown view callers",
+     "Prove IR producer classification, call-edge completeness and borrowed lifetime end to end"),
     ("Cache and incremental builds", "Cold/warm equivalence tests and artifact validation",
      "Sound invalidation and validated reuse relative to clean compilation"),
     ("Allocator and row representation", "Lean layout models, bounded ESBMC C layout harnesses and direct C tests",
@@ -55,6 +57,8 @@ def commands(tool, large):
         yield [*checked, "tests/verification/heap.c"]
         yield [*checked, "tests/verification/rows.c"]
         yield [*checked, "tests/verification/frames.c"]
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind",
+               str(6 if large else 5), "--quiet", "-D", f"ORIGIN_SLOTS={4 if large else 3}", "tests/verification/text_origins.c"]
         yield [*checked, "tests/verification/scalar_cells.c"]
         for width in (0, 1, 2, 4, 8):
             yield [*checked, "--multi-property", "-D", f"SLICE_WIDTH={width}", "tests/verification/slices.c"]

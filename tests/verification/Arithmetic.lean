@@ -383,4 +383,9 @@ theorem typedArgumentPacketDisjoint (count i j reserved : Nat)
   omega
 
 
+theorem wholeTextArgumentHeader (header headerBytes : Nat) :
+    header + headerBytes - headerBytes = header := by
+  omega
+
+
 end Quicksand

@@ -1454,7 +1454,19 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             e->temporary_stack = reserve;
             if (!direct) {
                 for (int j = 0; j < op->callee->arguments; ++j) {
-                    load_scalar(e, AX, op->a + j);
+                    int slot = op->a + j;
+                    if (typed_text_argument(op->callee, j)) {
+                        if (e->function->storage[slot].text_home) whole_text_pointer(e, AX, slot);
+                        else {
+                            frame_access(e, 0x8b, AX, displacement(e, slot) + 16);
+                            Label *empty = allocate(sizeof(Label));
+                            encode(e, 0x48, 0x85, 0xc0);
+                            branch(e, 0x84, empty);
+                            load_scalar(e, AX, slot);
+                            encode(e, 0x48, 0x83, 0xe8, sizeof(uint64_t));
+                            mark(e, empty);
+                        }
+                    } else load_scalar(e, AX, slot);
                     encode(e, 0x48, 0x89);
                     address_bytes(e, SP, AX, (unsigned)typed_argument_offset((size_t)j));
                 }
