@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 int rt_get(State *, Value *, Value *, Value *, unsigned);
 Value *rt_list_path(State *, Value *, Value *, unsigned, Type);
@@ -1771,8 +1772,43 @@ static void quotas(void) {
     }
 }
 
+static void scalar_output(void) {
+    int saved = dup(STDOUT_FILENO), ends[2];
+    assert(saved >= 0 && !pipe(ends));
+    fflush(stdout);
+    assert(dup2(ends[1], STDOUT_FILENO) == STDOUT_FILENO && !close(ends[1]));
+    State s = {0};
+    assert(rt_print_word(&s, (uint64_t)INT64_MIN, 1) == OK);
+    assert(rt_print_word(&s, UINT64_MAX, 0) == OK);
+    assert(rt_print_flag(&s, 1) == OK);
+    assert(rt_print_flag(&s, 0) == OK);
+    assert(rt_print_float(&s, bits_real(-3.5), 0) == OK);
+    assert(rt_print_float(&s, bits_real(1.25), 1) == OK);
+    assert(!close(STDOUT_FILENO));
+    assert(rt_print_word(&s, 1, 1) == ERROR && s.problem == E_WRITE);
+#ifdef QS_THREADS
+    assert(!s.writing && !s.output_lock);
+#endif
+    assert(rt_print_flag(&s, 0) == ERROR && s.problem == E_WRITE);
+    assert(rt_print_float(&s, bits_real(2.5), 0) == ERROR && s.problem == E_WRITE);
+#ifdef QS_THREADS
+    assert(!s.writing && !s.output_lock);
+#endif
+    assert(dup2(saved, STDOUT_FILENO) == STDOUT_FILENO && !close(saved));
+    char buffer[128];
+    const char *expected = "-922337203685477580818446744073709551615truefalse-3.51.25";
+    size_t length = 0;
+    ssize_t count;
+    while ((count = read(ends[0], buffer + length, sizeof(buffer) - length)) > 0)
+        length += (size_t)count;
+    assert(!count && !close(ends[0]));
+    assert(length == strlen(expected) && !memcmp(buffer, expected, length));
+    assert(!s.heap);
+}
+
 int main(void) {
     quotas();
+    scalar_output();
     foreign_tests();
     frame_limits();
     receiver_arguments();

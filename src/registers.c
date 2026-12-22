@@ -14,7 +14,7 @@ typedef struct {
     int affinity, origin, available;
     int group;
     uint8_t second, third, vector;
-    bool pinned : 1, constant : 1, home : 1, narrow : 1, scalar : 1, loaded : 1, shared : 1;
+    bool pinned : 1, constant : 1, narrow : 1, scalar : 1, loaded : 1, shared : 1;
 } Range;
 
 typedef struct {
@@ -352,10 +352,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         if (level) loop_branch(ranges, op);
         if (!op->native) {
             if (op->op == LABEL && !branch_label(op->target)) continue;
-            if (op->op == PRINT && scalar(op->imm)) {
-                ranges[op->a].home = true;
-                touch(&ranges[op->a], pc, block, weight, false);
-            } else fixed(ranges, op);
+            if (typed_scalar_print(op)) touch(&ranges[op->a], pc, block, weight, false);
+            else fixed(ranges, op);
             ++block;
             continue;
         }
@@ -840,7 +838,7 @@ void assign_storage(Instance *fn, Program *program) {
     coalesce_copies(fn, ranges);
     coalesce_tail(fn, ranges);
     for (int j = 0; j < fn->slots; ++j) {
-        if (j <= fn->arguments || ranges[j].pinned || ranges[j].home)
+        if (j <= fn->arguments || ranges[j].pinned)
             fn->storage[j].offset = fn->full_slots++ * SLOT_SIZE;
         if (fn->storage[j].reg && fn->storage[j].reg != IMMEDIATE)
             fn->storage[j].narrow = ranges[j].narrow;
@@ -850,7 +848,7 @@ void assign_storage(Instance *fn, Program *program) {
         if (fn->storage[j].vector && !fn->storage[j].vector_reg) {
             fn->storage[j].offset = size_bytes;
             size_bytes += vector_bytes(ranges[j].vector);
-        } else if (!ranges[j].pinned && !ranges[j].home && !fn->storage[j].reg && !fn->storage[j].memory_operand &&
+        } else if (!ranges[j].pinned && !fn->storage[j].reg && !fn->storage[j].memory_operand &&
                    (ranges[j].group ? !fn->storage[ranges[j].group].vector : ranges[j].first != 0)) {
             fn->storage[j].offset = size_bytes;
             size_bytes += 8;

@@ -99,6 +99,17 @@ run(int offset) {{
 }}
 print(run(7))
 """, f"{size * (size + 1) // 2 + 7 * size}\n".encode()),
+        "scalar-output": Case(f"""
+show(list(int) values) {{
+    for i in 1..{loops} {{
+        value = values[i % 3]
+        print(value + i, value < 0, value / 2.0)
+    }}
+}}
+show([3,-7,11])
+""", "".join(
+            f"{(3, -7, 11)[i % 3] + i} {'true' if i % 3 == 1 else 'false'} {(3, -7, 11)[i % 3] / 2.0}\n"
+            for i in range(1, loops + 1)).encode()),
         "unicode-methods": Case(f"""
 int count = 0
 for i in 1..{loops} {{

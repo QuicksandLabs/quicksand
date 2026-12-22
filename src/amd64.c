@@ -474,9 +474,6 @@ static size_t select_helper(Encoder *e, Instruction *op, size_t fallback) {
         if (wide_string(list_leaf(type))) return rt_print16;
         if (type & LIST) return floating(list_leaf(type)) ? rt_print_reals : rt_print_list;
         if (byte_string(type)) return rt_print_text;
-        if (unqualified(type) == BOOL) return rt_print_flag;
-        if (integer(type)) return rt_print_word;
-        if (floating(type)) return rt_print_float;
         fatal("invalid native print type");
     case TEXT_EXTEND: return op->imm & WIDE_TEXT ? rt_extend16 : fallback;
     case REDUCE: {
@@ -620,9 +617,20 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (length && op->op == COPY) frame_access(e, 0x8b, length, displacement(e, op->dst) + 16);
         return;
     }
-    if (op->op == PRINT && e->function->storage[op->a].reg) {
-        load_scalar(e, AX, op->a);
-        frame_access(e, 0x89, AX, displacement(e, op->a));
+    if (typed_scalar_print(op)) {
+        if (op->pins) preserve_pins(e, op->pins, false);
+        load_scalar(e, SI, op->a);
+        location(e, op->token);
+        context(e);
+        Type type = unqualified((Type)op->imm);
+        size_t routine = rt_print_flag;
+        if (integer(type) || floating(type)) {
+            routine = floating(type) ? rt_print_float : rt_print_word;
+            load_constant(e, DX, floating(type) ? type == F32 : !unsigned_type(type));
+        }
+        invoke_helper(e, op, routine);
+        check(e, op->target);
+        return;
     }
     static const size_t helpers[] = {
         [TEXT] = rt_text, [CONVERT] = rt_convert, [UNIT_SCALE] = rt_unit_scale,

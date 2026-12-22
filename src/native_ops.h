@@ -21,6 +21,12 @@ enum { VECTOR_SUM, VECTOR_ANY, VECTOR_ALL };
 enum { TAG_ARM = 1 << 18, TAG_FIRST = 1 << 19, INDEX_ARM = 1 << 20 };
 enum { GOTO_DIRECT = 2, GOTO_INDEXED = 3 };
 
+static inline bool typed_scalar_print(const Instruction *op) {
+    Type type = (Type)op->imm;
+    return op->op == PRINT && !(op->imm & END_PRINT) &&
+           (integer(type) || floating(type) || unqualified(type) == BOOL);
+}
+
 static inline bool tag_arm(const Instruction *op) {
     return op->op == IF_COMPARE && (op->imm & TAG_ARM);
 }

@@ -1,4 +1,5 @@
 import os
+import re
 import subprocess
 
 from support import CompilerCase
@@ -20,6 +21,51 @@ class Output(CompilerCase):
                 self.assertIn(b"\n" + output + b":", assembly)
                 for helper in (b"real_text", b"format_real", b"print_wide", b"cleanup_entry", b"rt_leave"):
                     self.assertNotIn(b"\n" + helper + b":", assembly)
+
+    def test_scalar_print_arguments_do_not_require_full_value_slots(self):
+        self.source("""
+show(list(int) values, int n) {
+    x = values[n]
+    print(x, x < 0, x / 2.0, (uint64)42)
+}
+show([3,-7,11],1)
+""")
+        for level in (1, 2, 3, 4):
+            with self.subTest(level=level):
+                target = f"--target=v{level}"
+                report = self.command("stack", target).stdout
+                frame = re.search(rb"show: frame (\d+) bytes", report)
+                self.assertIsNotNone(frame)
+                self.assertLessEqual(int(frame[1]), 368)
+                asm = self.command("build", "--asm", "--no-cache", target).stdout
+                for helper in (b"rt_print_word", b"rt_print_flag", b"rt_print_float"):
+                    self.assertIn(b"<" + helper + b">", asm)
+                if level <= 3:
+                    self.assertEqual(self.command("run", target).stdout, b"-7 true -3.5 42\n")
+                first = (self.work / "main").read_bytes()
+                self.command("build", "--no-cache", "-j4", target)
+                self.assertEqual((self.work / "main").read_bytes(), first)
+
+    def test_scalar_output_failure_retains_source_location(self):
+        self.source("""
+show(list(int) values) {
+    print(values[0])
+}
+show([42])
+""")
+        self.command("build")
+        binary = self.work / "main"
+        expected = b"err at line 3: WriteFailed\n"
+        with open("/dev/full", "wb") as sink:
+            result = subprocess.run([binary], stdout=sink, stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual((result.returncode, result.stderr), (1, expected))
+        reader, writer = os.pipe()
+        try:
+            os.close(reader)
+            result = subprocess.run([binary], stdout=writer, stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual((result.returncode, result.stderr), (1, expected))
+        finally:
+            os.close(writer)
 
     def test_formatters_follow_value_types(self):
         for source, expected, real, wide in [

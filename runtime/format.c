@@ -204,24 +204,19 @@ int rt_print_text(State *s, Value *dst, Value *v) {
     return print_result(s, write_all(1, *v));
 }
 
-int rt_print_flag(State *s, Value *dst, Value *v) {
-    (void)dst;
+int rt_print_flag(State *s, uint64_t bits) {
     start_output(s);
-    return print_result(s, rt_print_bool(v->bits) > 0);
+    return print_result(s, rt_print_bool(bits) > 0);
 }
 
-int rt_print_word(State *s, Value *dst, Value *v, Value *unused, Type type) {
-    (void)dst;
-    (void)unused;
+int rt_print_word(State *s, uint64_t bits, unsigned is_signed) {
     start_output(s);
-    return print_result(s, rt_print_integer(v->bits, !unsigned_type(type)) > 0);
+    return print_result(s, rt_print_integer(bits, is_signed) > 0);
 }
 
-int rt_print_float(State *s, Value *dst, Value *v, Value *unused, Type type) {
-    (void)dst;
-    (void)unused;
+int rt_print_float(State *s, uint64_t bits, unsigned single) {
     start_output(s);
-    return print_result(s, rt_print_real(v->bits, unqualified(type) == F32) > 0);
+    return print_result(s, rt_print_real(bits, single) > 0);
 }
 
 static int print_list(State *s, Value v, Type type, RealText real) {
