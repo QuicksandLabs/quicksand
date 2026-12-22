@@ -440,4 +440,11 @@ theorem borrowedContiguousSpanAccess (owner header offset first index count leng
     simp only [Nat.add_mul, Nat.one_mul] at scaled
     omega
 
+theorem borrowedPacketOwnerOutsideWrite (first count owner : Nat) :
+    (0 < first ∧ first ≤ owner ∧ owner - first < count) ↔
+    (0 < first ∧ first ≤ owner ∧ owner < first + count) := by omega
+
+theorem readOnlyBorrowedCopiesPreserveReferenceBalance (live copies : Nat) :
+    live + copies - copies = live := by omega
+
 end Quicksand

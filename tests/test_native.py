@@ -1158,6 +1158,36 @@ run(1)
         self.assertEqual(self.command("run").stdout,
                          b"[1, 2, 3, 4, 5] 5 1 15\n[2, 3, 4] 3 1 9\n[3] 1 1 3\n[] 0 0 0\n[2, 3, 4] 3 1 9\n")
 
+    def test_outgoing_list_packet_borrows_live_owner(self):
+        self.source("""
+noinline measure(list(int) values, int k) { return values[k] + values.len() }
+run(int n) {
+    values = [n,n+1,n+2]
+    int total = 0
+    for i in 0..2 { total += measure(values,i) }
+    match measure(values,4) { ok(v) => print(v) panic(e) => print(e) }
+    print(total, values)
+}
+run(4)
+""")
+        self.assertIn(b"noinline measure, typed argument frame ABI, packed list arguments", self.command("lower").stdout)
+        self.assertNotIn(b"<rt_copy_packed>", self.command("build", "--asm", "--no-cache").stdout)
+        self.assertEqual(self.command("run").stdout, b"OutOfBounds\n24 [4, 5, 6]\n")
+
+    def test_outgoing_list_packet_preserves_earlier_argument_snapshot(self):
+        self.source("""
+noinline measure(list(int) values, int n) { print(values, n) }
+run(int n) {
+    values = [n,n+1,n+2]
+    measure(values,values.pop())
+    print(values)
+}
+run(4)
+""")
+        self.assertIn(b"noinline measure, typed argument frame ABI, packed list arguments", self.command("lower").stdout)
+        self.assertIn(b"<rt_copy_packed>", self.command("build", "--asm", "--no-cache").stdout)
+        self.assertEqual(self.command("run").stdout, b"[4, 5, 6] 6\n[4, 5]\n")
+
     def test_borrowed_span_runtime_stride_fallback(self):
         self.source("""
 noinline scan(list(int) values) { return values.sum() }

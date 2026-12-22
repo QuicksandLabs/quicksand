@@ -1,4 +1,5 @@
 #include "types.h"
+#include "argument_layout.h"
 #include <assert.h>
 
 #ifndef PACKET_SLOTS
@@ -21,5 +22,10 @@ int main(void) {
     assert(typed_argument_packet_word(high, 63) == 63);
     assert(typed_argument_packet_word(high, 64) == 65);
     assert(typed_argument_packet_offset(high, 64) == 520);
+    int first = (int)(nondet_uint64_t() & 65535);
+    int count = (int)(nondet_uint64_t() & 65535);
+    int owner = (int)(nondet_uint64_t() & 65535);
+    assert(packet_writes_slot(first, count, owner) ==
+           (first != 0 && owner >= first && owner < first + count));
     return 0;
 }

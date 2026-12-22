@@ -304,6 +304,21 @@ static void whole_text_pointer(Encoder *e, unsigned reg, int slot) {
     else load_scalar(e, reg, slot);
 }
 
+static void borrowed_span_words(Encoder *e, int slot) {
+    Storage source = e->function->storage[slot];
+    unsigned base = displacement(e, slot);
+    frame_access(e, 0x8b, AX, base);
+    if ((source.list_home || source.slice_home) && !source.borrowed_list)
+        encode(e, 0x48, 0x83, 0xc0, ALLOCATION_HEADER);
+    if (source.slice_home) {
+        byte(e, 0x8b);
+        frame_bytes(e, DX, base + 12);
+        encode(e, 0x48, 0x01, 0xd0);
+        byte(e, 0x8b);
+        frame_bytes(e, DX, base + 8);
+    } else frame_access(e, 0x8b, DX, base + (source.list_home ? 8 : 16));
+}
+
 static void packed_span(Encoder *e, int slot) {
     unsigned base = displacement(e, slot);
     frame_access(e, 0x8b, SI, base);
@@ -734,6 +749,17 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         invoke_helper(e, op, e->function->storage[op->dst].dynamic_slice ? rt_drop_dynamic_slice : rt_drop_slice);
         return;
     }
+    if (op->op == COPY && e->function->storage[op->dst].borrowed_list) {
+        Storage destination = e->function->storage[op->dst];
+        unsigned dst = displacement(e, op->dst);
+        if (e->function->storage[op->a].borrowed_list && displacement(e, op->a) == dst && !destination.length_reg)
+            return;
+        borrowed_span_words(e, op->a);
+        frame_access(e, 0x89, AX, dst);
+        frame_access(e, 0x89, DX, dst + sizeof(uint64_t));
+        if (destination.length_reg) move_scalar(e, destination.length_reg, DX, false);
+        return;
+    }
     if (op->op == COPY && (e->function->storage[op->dst].slice_home || e->function->storage[op->a].slice_home)) {
         Storage destination = e->function->storage[op->dst], source = e->function->storage[op->a];
         if (!destination.slice_home || !source.slice_home || destination.dynamic_slice != source.dynamic_slice)
@@ -755,15 +781,6 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         Storage destination = e->function->storage[op->dst], source = e->function->storage[op->a];
         if (!destination.list_home || !source.list_home || destination.borrowed_list != source.borrowed_list)
             fatal("invalid packed list copy");
-        if (destination.borrowed_list) {
-            unsigned dst = displacement(e, op->dst), src = displacement(e, op->a);
-            frame_access(e, 0x8b, AX, src);
-            frame_access(e, 0x89, AX, dst);
-            frame_access(e, 0x8b, AX, src + sizeof(uint64_t));
-            frame_access(e, 0x89, AX, dst + sizeof(uint64_t));
-            if (destination.length_reg) move_scalar(e, destination.length_reg, AX, false);
-            return;
-        }
         if (op->pins) preserve_pins(e, op->pins, false);
         address(e, DI, op->dst);
         address(e, SI, op->a);
@@ -1537,24 +1554,11 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                     int slot = op->a + j;
                     unsigned offset = (unsigned)typed_argument_packet_offset(op->callee->typed_list_arguments, (size_t)j);
                     if (typed_list_argument(op->callee, j)) {
-                        Storage source = e->function->storage[slot];
-                        unsigned base = displacement(e, slot);
-                        frame_access(e, 0x8b, AX, base);
-                        if ((source.list_home || source.slice_home) && !source.borrowed_list)
-                            encode(e, 0x48, 0x83, 0xc0, ALLOCATION_HEADER);
-                        if (source.slice_home) {
-                            byte(e, 0x8b);
-                            frame_bytes(e, DX, base + 12);
-                            encode(e, 0x48, 0x01, 0xd0);
-                        }
+                        borrowed_span_words(e, slot);
                         encode(e, 0x48, 0x89);
                         address_bytes(e, SP, AX, offset);
-                        if (source.slice_home) {
-                            byte(e, 0x8b);
-                            frame_bytes(e, AX, base + 8);
-                        } else frame_access(e, 0x8b, AX, base + (source.list_home ? 8 : 16));
                         encode(e, 0x48, 0x89);
-                        address_bytes(e, SP, AX, offset + sizeof(uint64_t));
+                        address_bytes(e, SP, DX, offset + sizeof(uint64_t));
                         continue;
                     }
                     if (typed_text_argument(op->callee, j)) {
@@ -1693,6 +1697,7 @@ static bool last_copy(Encoder *e, Instruction *op) {
     Instruction *drop = op->next;
     return op->op == COPY && !op->native && drop && drop->op == DROP &&
            op->a && op->a == drop->dst && op->a != op->dst && owned_type(op->imm) &&
+           (!e->function->storage[op->dst].borrowed_list || e->function->storage[op->a].borrowed_list) &&
            e->frame_mode == FULL_FRAME && !e->reporting && op->profile == drop->profile &&
            !op->target && !drop->target && !op->reasons && !drop->reasons &&
            !op->inactive && !drop->inactive && !op->pins && !drop->pins;

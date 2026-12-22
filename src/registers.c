@@ -17,11 +17,12 @@
 typedef struct {
     int first, last, block, writes;
     uint64_t weight;
-    int affinity, origin;
+    union { int affinity, span_target; };
+    int origin;
     union { int available, text_group; };
     int group;
     uint8_t second, third, vector, list_width;
-    bool pinned : 1, constant : 1, narrow : 1, scalar : 1, loaded : 1, shared : 1, text_use : 1, text_owned : 1, text_literal : 1, compact_word : 1, list_create : 1, list_blocked : 1, slice_create : 1, contiguous_only : 1, length_mutated : 1, packet_home : 1, list_borrowed : 1;
+    bool pinned : 1, constant : 1, narrow : 1, scalar : 1, loaded : 1, shared : 1, text_use : 1, text_owned : 1, text_literal : 1, compact_word : 1, list_create : 1, list_blocked : 1, slice_create : 1, contiguous_only : 1, length_mutated : 1, packet_home : 1, list_borrowed : 1, list_projection : 1;
 } Range;
 
 typedef struct {
@@ -1395,8 +1396,93 @@ typedef struct {
 
 enum { DYNAMIC_BYTE_STRIDE = INT32_MIN };
 
+typedef struct {
+    Instruction *writer, *reader;
+    bool repeated_write, repeated_read;
+} PacketUse;
+
+static bool packet_use_range(PacketUse *uses, int slots, int first, int count, Instruction *op, bool write) {
+    if (!first || !count) return true;
+    if (first < 0 || first >= slots || count < 0 || count > slots - first) return false;
+    for (int j = first; j < first + count; ++j) {
+        PacketUse *use = uses + j;
+        if (write) {
+            use->repeated_write |= use->writer != NULL;
+            use->writer = op;
+        } else {
+            use->repeated_read |= use->reader != NULL;
+            use->reader = op;
+        }
+    }
+    return true;
+}
+
+static bool packet_copy(Instance *fn, PacketUse *uses, int slot, Instruction *reader) {
+    if (slot <= fn->arguments || slot >= fn->slots) return false;
+    PacketUse *use = uses + slot;
+    Instruction *op = use->writer;
+    return op && !use->repeated_write && !use->repeated_read && use->reader == reader &&
+           op->dst == slot && op->op == COPY && scalar_list_type(op->imm) &&
+           op->a > 0 && op->a < fn->slots && op->a != slot && !op->b && !op->c &&
+           !op->target && !op->reasons && !op->pins && !op->inactive;
+}
+
+static bool packet_owner_live(Instruction **chain, int count, Instruction *call, int owner) {
+    unsigned remaining = 64;
+    int next = count - 1;
+    for (Instruction *op = chain[next]; op && remaining--; op = op->next) {
+        if (op == call) return next < 0 && !packet_writes_slot(op->dst, argument_outputs(op), owner);
+        if (next >= 0 && op == chain[next]) --next;
+        if (op->target || op->reasons || op->resource || op->pins ||
+            (op->op != COPY && op->op != DROP && op->op != CONSTANT &&
+             op->op != MATH && op->op != CONVERT && op->op != COMPARE)) return false;
+        if (packet_writes_slot(op->dst, argument_outputs(op), owner)) return false;
+        if (op->op != COPY && op->op != DROP && op->op != CONSTANT && !direct(op)) return false;
+    }
+    return false;
+}
+
+static void project_list_packets(Instance *fn, Range *ranges) {
+    bool calls = false;
+    for (Instruction *op = fn->first; op; op = op->next)
+        if (direct_argument_edge(op) && op->callee->typed_arguments && op->callee->typed_list_arguments) calls = true;
+    if (!calls || fn->pointers || fn->resources) return;
+    PacketUse *uses = allocate((size_t)fn->slots * sizeof(*uses));
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->op == DROP || op->op >= KEEP_ALIVE) continue;
+        int other = op->op == DB_WRITE ? (int)op->imm :
+                    op->op == VIEW || op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+        int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+        if (!packet_use_range(uses, fn->slots, op->dst, argument_outputs(op), op, true) ||
+            !packet_use_range(uses, fn->slots, op->a, argument_inputs(op), op, false) ||
+            !packet_use_range(uses, fn->slots, op->b, other, op, false) ||
+            !packet_use_range(uses, fn->slots, op->c, third, op, false)) return;
+    }
+    for (Instruction *call = fn->first; call; call = call->next) {
+        if (!direct_argument_edge(call) || !call->callee->typed_arguments || !call->callee->typed_list_arguments) continue;
+        for (int j = 0; j < call->callee->arguments; ++j) {
+            if (!typed_list_argument(call->callee, j)) continue;
+            Instruction *chain[8];
+            int count = 0, slot = call->a + j;
+            Instruction *reader = call;
+            while (count < 8 && packet_copy(fn, uses, slot, reader)) {
+                Instruction *copy = uses[slot].writer;
+                chain[count++] = reader = copy;
+                slot = copy->a;
+            }
+            if (!count || !packet_owner_live(chain, count, call, slot)) continue;
+            for (int k = 0; k < count; ++k) {
+                Range *r = &ranges[chain[k]->dst];
+                r->list_projection = true;
+                r->span_target = k ? chain[0]->dst : 0;
+            }
+        }
+    }
+}
+
 static void packed_list_homes(Instance *fn, Range *ranges) {
     unsigned view_count = 0, pairs = 0;
+    project_list_packets(fn, ranges);
     for (int j = 1; j < fn->slots; ++j) ranges[j].available = 0;
     for (int j = 1; j <= fn->arguments; ++j) {
         if (!typed_list_argument(fn, j - 1)) continue;
@@ -1422,6 +1508,15 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
             layout_root(ranges, op->dst);
             layout_root(ranges, op->a);
             ++view_count;
+            continue;
+        }
+        if (op->op == COPY && numeric_list && ranges[op->dst].list_projection) {
+            Range *r = &ranges[op->dst];
+            r->list_create = r->list_borrowed = r->contiguous_only = true;
+            mark_list_width(r, width);
+            layout_root(ranges, op->dst);
+            mark_list_width(&ranges[op->a], width);
+            layout_root(ranges, op->a);
             continue;
         }
         if (((op->op == COPY && !op->target && !op->reasons) || op->op == CLONE) && numeric_list &&
@@ -2298,7 +2393,7 @@ static void persistent_registers(Instance *fn, Range *ranges, LoopWindow *loops,
         Range *r = &ranges[j];
         Storage slot = fn->storage[j];
         if (slot.reg >= LEAF_FIRST && slot.reg <= LOCAL_LAST) used |= 1u << slot.reg;
-        if (slot.slice_home || (slot.packed && r->length_mutated) || r->group || (r->pinned && !slot.packed) ||
+        if (r->list_projection || slot.slice_home || (slot.packed && r->length_mutated) || r->group || (r->pinned && !slot.packed) ||
             slot.reg || slot.memory_operand ||
             (r->weight < 3 && (!leaf || j > fn->arguments)) || !r->first) continue;
         if (count == sizeof(small) / sizeof(*small)) {
@@ -2718,7 +2813,8 @@ void assign_storage(Instance *fn, Program *program) {
     }
     unsigned size_bytes = (unsigned)whole_slot_offset(fn->full_slots, typed_words + fn->static_text_slots);
     for (int j = 1; j < fn->slots; ++j) {
-        if (!fn->storage[j].borrowed_list || ranges[j].packet_home) continue;
+        if (!fn->storage[j].borrowed_list || ranges[j].packet_home ||
+            (ranges[j].list_projection && ranges[j].span_target)) continue;
         fn->storage[j].offset = size_bytes;
         fn->storage[j].zero_offset = !size_bytes;
         size_bytes += 2 * sizeof(uint64_t);
@@ -2734,6 +2830,14 @@ void assign_storage(Instance *fn, Program *program) {
             size_bytes += (slot->borrowed_list ? 2 : 1) * sizeof(uint64_t);
         }
         j += count - 1;
+    }
+    for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+        if (!ranges[j].list_projection || !ranges[j].span_target) continue;
+        Storage *slot = &fn->storage[j], *target = &fn->storage[ranges[j].span_target];
+        if (!slot->borrowed_list || !target->borrowed_list || slot->length_reg || target->length_reg)
+            fatal("invalid borrowed packet projection");
+        slot->offset = target->offset;
+        slot->zero_offset = target->zero_offset;
     }
     for (int j = fn->typed_arguments ? 1 : fn->arguments + 1; j < fn->slots; ++j) {
         if (ranges[j].packet_home || fn->storage[j].text_home || compact_list_storage(&fn->storage[j])) continue;

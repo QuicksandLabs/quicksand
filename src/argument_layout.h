@@ -4,6 +4,10 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+static inline bool packet_writes_slot(int first, int count, int slot) {
+    return first > 0 && count > 0 && slot >= first && slot - first < count;
+}
+
 typedef struct {
     size_t dependent, next;
 } ArgumentDependency;
