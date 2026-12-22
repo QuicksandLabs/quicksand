@@ -1101,6 +1101,53 @@ run(5)
         self.assertNotIn(b"noinline scan, typed argument frame ABI", self.command("lower").stdout)
         self.assertEqual(self.command("run").stdout, b"9 5\n")
 
+    def test_borrowed_packed_list_forwarding_across_mixed_calls(self):
+        source = """
+noinline scan(list(int) values, str tag) {
+    print(tag, end=":")
+    return values.sum()
+}
+noinline relay(list(int) values, str tag) {
+    saved = values
+    return scan(saved,tag) + 1
+}
+run(int n) {
+    values = [n,n+1,n+2]
+    print(relay(values,"ok"),values.len())
+}
+run(2)
+"""
+        self.source(source)
+        report = self.command("lower").stdout
+        for name in (b"scan", b"relay"):
+            self.assertIn(b"noinline " + name + b", typed argument frame ABI, packed list arguments", report)
+        self.assertEqual(self.command("run").stdout, b"ok:10 3\n")
+        self.source(source.replace('relay(values,"ok")', 'relay(values[::2],"ok")'))
+        report = self.command("lower").stdout
+        for name in (b"scan", b"relay"):
+            self.assertNotIn(b"noinline " + name + b", typed argument frame ABI", report)
+        self.assertEqual(self.command("run").stdout, b"ok:7 3\n")
+
+    def test_borrowed_packed_list_forwarding_branch_aliases(self):
+        self.source("""
+noinline sum_values(list(int) values) { return values.sum() }
+noinline choose(list(int) left, list(int) right, bool other) {
+    saved = left
+    if other { saved = right }
+    return sum_values(saved)
+}
+run(int n) {
+    a = [n,n+1]
+    b = [n+2,n+3]
+    print(choose(a,b,true), choose(a,b,false), a, b)
+}
+run(2)
+""")
+        report = self.command("lower").stdout
+        for name in (b"sum_values", b"choose"):
+            self.assertIn(b"noinline " + name + b", typed argument frame ABI, packed list arguments", report)
+        self.assertEqual(self.command("run").stdout, b"9 5 [2, 3] [4, 5]\n")
+
     def test_packed_list_argument_mutation_retains_generic_fallback(self):
         self.source("""
 noinline change(list(int) values) {

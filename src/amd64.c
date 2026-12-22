@@ -698,7 +698,7 @@ static unsigned native_loop_alignment(const Instruction *head) {
 
 static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (omitted_check(op)) return;
-    if (op->op == DROP && (e->frame_mode != FULL_FRAME || typed_list_argument(e->function, op->dst - 1))) return;
+    if (op->op == DROP && (e->frame_mode != FULL_FRAME || e->function->storage[op->dst].borrowed_list)) return;
     unsigned text_home = (op->op == TEXT || op->op == DROP || op->op == COPY || op->op == INPUT ||
                           op->op == CONCAT || op->op == TEXT_EXTEND || op->op == TEXT_JOIN) ?
                          e->function->storage[op->dst].text_home : TEXT_HOME_VALUE;
@@ -752,8 +752,18 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         return;
     }
     if (op->op == COPY && (e->function->storage[op->dst].list_home || e->function->storage[op->a].list_home)) {
-        if (!e->function->storage[op->dst].list_home || !e->function->storage[op->a].list_home)
+        Storage destination = e->function->storage[op->dst], source = e->function->storage[op->a];
+        if (!destination.list_home || !source.list_home || destination.borrowed_list != source.borrowed_list)
             fatal("invalid packed list copy");
+        if (destination.borrowed_list) {
+            unsigned dst = displacement(e, op->dst), src = displacement(e, op->a);
+            frame_access(e, 0x8b, AX, src);
+            frame_access(e, 0x89, AX, dst);
+            frame_access(e, 0x8b, AX, src + sizeof(uint64_t));
+            frame_access(e, 0x89, AX, dst + sizeof(uint64_t));
+            if (destination.length_reg) move_scalar(e, destination.length_reg, AX, false);
+            return;
+        }
         if (op->pins) preserve_pins(e, op->pins, false);
         address(e, DI, op->dst);
         address(e, SI, op->a);
