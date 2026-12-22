@@ -424,7 +424,7 @@ void native_report(Program *p, Instance *i) {
         if (p->arch == ARCH_AMD64 && i->storage) {
             int searched = packed_search_list(op);
             if (searched && (i->storage[searched].list_home || i->storage[searched].slice_home))
-                name = format("typed %s scalar list %s", i->storage[searched].packed || i->storage[searched].list_home ?
+                name = format("typed %s scalar list %s", i->storage[searched].packed || (i->storage[searched].list_home && !i->storage[searched].borrowed_list) ?
                               "contiguous" : "strided", op->op == COUNT ? "count" : op->op == FIND ? "index" : "membership");
             if (packed_comparison(op) && (i->storage[op->a].list_home || i->storage[op->a].slice_home) &&
                 (i->storage[op->b].list_home || i->storage[op->b].slice_home))

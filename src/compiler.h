@@ -510,6 +510,7 @@ static inline TextKernel text_kernel(Instruction *op) {
 }
 
 enum { TEXT_HOME_VALUE, TEXT_HOME_LITERAL, TEXT_HOME_OWNED, TEXT_HOME_STATIC };
+enum { DYNAMIC_BYTE_STRIDE = INT32_MIN };
 
 typedef struct {
     unsigned offset;
@@ -610,6 +611,7 @@ struct Instance {
     uint16_t tail_slots;
     uint8_t reads_cpu, profile, suspension, compact_visit, typed_text_result;
     uint64_t typed_text_arguments, typed_list_arguments;
+    int32_t *typed_list_strides;
     Dispatch *entry_dispatch;
     Resource *resources;
     Storage *storage;
@@ -636,6 +638,8 @@ static inline bool typed_list_argument(Instance *i, int index) {
     return i->typed_arguments && (unsigned)index < 64 &&
            (i->typed_list_arguments & (UINT64_C(1) << index));
 }
+
+unsigned typed_list_width(Instance *i, int index);
 
 static inline Type transfer_type(Instance *i) {
     return i->receiver_result ? i->receiver_result : i->result;

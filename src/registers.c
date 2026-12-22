@@ -276,6 +276,10 @@ static bool direct_argument_edge(Instruction *op) {
     return op->op == INVOKE && !op->dispatch && !op->tail && !op->writes_receiver;
 }
 
+unsigned typed_list_width(Instance *i, int index) {
+    return element_bytes(element(packet_argument_type(i, index)));
+}
+
 static bool list_result_call(Instruction *op) {
     return direct_argument_edge(op) && op->callee->typed_list_result && op->dst;
 }
@@ -690,13 +694,17 @@ static bool read_packed_results(Instance *i, ArgumentGraph *graph, bool incoming
     return true;
 }
 
-static bool contiguous_view(Instance *i, Instruction *op, Instruction **definitions) {
-    if (op->op != VIEW || !scalar_list_type(instruction_type(op->imm))) return false;
+static int32_t packet_view_step(Instance *i, Instruction *op, Instruction **definitions) {
+    if (!definitions || op->op != VIEW || !scalar_list_type(instruction_type(op->imm))) return 0;
     int slot = op->b + 2;
     for (unsigned depth = 0; depth < 8 && slot > i->arguments && slot < i->slots; ++depth) {
         Instruction *definition = definitions[slot];
         if (!definition) return false;
-        if (definition->op == CONSTANT) return definition->imm == 1;
+        if (definition->op == CONSTANT) {
+            int64_t step = signed_bits(definition->imm);
+            return step < -(int64_t)MAX_HEAP || step > MAX_HEAP ||
+                   (step < 0 && !(op->imm & REL_STEP)) ? 0 : (int32_t)step;
+        }
         if (definition->op != COPY || definition->target || definition->reasons ||
             value_slots(definition->imm) != 1) return false;
         slot = definition->a;
@@ -726,7 +734,6 @@ static Instruction **list_view_definitions(Instance *i) {
 
 static TextOrigin *packed_argument_origins(Instance *i) {
     if (i->pointers || i->resources) return NULL;
-    Instruction **definitions = list_view_definitions(i);
     TextOrigin *origins = allocate((size_t)i->slots * sizeof(*origins));
     for (int j = 0; j < i->slots; ++j) origins[j].parent = j;
     for (int j = 1; j <= i->arguments; ++j) {
@@ -741,7 +748,7 @@ static TextOrigin *packed_argument_origins(Instance *i) {
         if (op->op == COPY && list && op->a && !op->b && !op->c && !op->target && !op->reasons) {
             dst->defined = true;
             text_origin_link(origins, op->a, op->dst);
-        } else if (definitions && contiguous_view(i, op, definitions)) {
+        } else if (op->op == VIEW && list) {
             dst->defined = true;
             text_origin_link(origins, op->a, op->dst);
         } else if (list_result_call(op)) {
@@ -758,6 +765,151 @@ static TextOrigin *packed_argument_origins(Instance *i) {
     }
     text_origin_finish(origins, i->slots);
     return origins;
+}
+
+typedef struct {
+    int32_t stride;
+    int head;
+    uint8_t width;
+    bool mutates;
+} PacketShape;
+
+typedef struct {
+    int destination, next;
+    int32_t step;
+} PacketView;
+
+static int32_t merge_packet_stride(int32_t prior, int32_t next) {
+    return !prior || prior == next ? next : DYNAMIC_BYTE_STRIDE;
+}
+
+static bool update_packet_shape(PacketShape *shape, int32_t stride) {
+    if (!stride) return false;
+    if (shape->mutates && stride != shape->width) stride = DYNAMIC_BYTE_STRIDE;
+    int32_t next = merge_packet_stride(shape->stride, stride);
+    if (next == shape->stride) return false;
+    shape->stride = next;
+    return true;
+}
+
+static bool packet_shape_copy(Instruction *op) {
+    return op->op == COPY && scalar_list_type(op->imm) && op->dst && op->a &&
+           !op->b && !op->c && !op->target && !op->reasons;
+}
+
+static int32_t *packet_list_shapes(Instance *i) {
+    size_t slots = (size_t)i->slots;
+    TextOrigin *groups = allocate(slots * sizeof(*groups));
+    PacketShape *shapes = allocate(slots * sizeof(*shapes));
+    int32_t *result = allocate(slots * sizeof(*result));
+    unsigned views = 0;
+    for (int j = 0; j < i->slots; ++j) groups[j].parent = j;
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (packet_shape_copy(op)) text_origin_link(groups, op->dst, op->a);
+        if (op->op == VIEW && scalar_list_type(instruction_type(op->imm))) ++views;
+    }
+    PacketView *edges = views ? allocate(((size_t)views + 1) * sizeof(*edges)) : NULL;
+    Instruction **definitions = views ? list_view_definitions(i) : NULL;
+    int edge = 0;
+    for (Instruction *op = i->first; op; op = op->next) {
+        Type type = instruction_type(op->imm);
+        if (!op->dst || !scalar_list_type(type)) continue;
+        int root = text_origin_root(groups, op->dst);
+        PacketShape *shape = &shapes[root];
+        shape->width = (uint8_t)element_bytes(element(type));
+        if (list_preserving_mutation(op)) shape->mutates = true;
+        if (op->op == VIEW && op->a) {
+            int source = text_origin_root(groups, op->a);
+            edges[++edge] = (PacketView){root, shapes[source].head, packet_view_step(i, op, definitions)};
+            shapes[source].head = edge;
+        }
+    }
+    for (int j = 1; j <= i->arguments; ++j) {
+        if (!typed_list_argument(i, j - 1)) continue;
+        int root = text_origin_root(groups, j);
+        PacketShape *shape = &shapes[root];
+        shape->width = (uint8_t)element_bytes(element(packet_argument_type(i, j - 1)));
+        update_packet_shape(shape, i->typed_list_strides[j - 1] ? i->typed_list_strides[j - 1] : DYNAMIC_BYTE_STRIDE);
+    }
+    for (int j = 1; j <= i->arguments; ++j)
+        if (typed_list_argument(i, j - 1))
+            i->typed_list_strides[j - 1] = shapes[text_origin_root(groups, j)].stride;
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (!op->dst) continue;
+        Type type = list_result_call(op) ? op->callee->result : instruction_type(op->imm);
+        if (!scalar_list_type(type) || (op->op != NEW_LIST && op->op != CLONE && !list_result_call(op))) continue;
+        int root = text_origin_root(groups, op->dst);
+        unsigned width = element_bytes(element(type));
+        shapes[root].width = (uint8_t)width;
+        update_packet_shape(&shapes[root], (int32_t)width);
+    }
+    int *queue = allocate(2 * slots * sizeof(*queue));
+    size_t begin = 0, end = 0;
+    for (int j = 1; j < i->slots; ++j)
+        if (shapes[j].stride) queue[end++] = j;
+    while (begin < end) {
+        int source = queue[begin++];
+        int32_t known = shapes[source].stride;
+        for (int n = shapes[source].head; n; n = edges[n].next) {
+            PacketView e = edges[n];
+            int64_t stride = DYNAMIC_BYTE_STRIDE;
+            if (known != DYNAMIC_BYTE_STRIDE && e.step) {
+                int64_t product = (int64_t)known * e.step;
+                if (product >= -(int64_t)MAX_HEAP && product <= MAX_HEAP) stride = product;
+            }
+            if (update_packet_shape(&shapes[e.destination], (int32_t)stride)) queue[end++] = e.destination;
+        }
+    }
+    for (int j = 1; j < i->slots; ++j) result[j] = shapes[text_origin_root(groups, j)].stride;
+    return result;
+}
+
+static void select_list_strides(Program *p) {
+    bool any = false;
+    for (Instance *i = p->instances; i; i = i->next) any |= i->typed_list_arguments != 0;
+    if (!any) return;
+    size_t capacity = (size_t)p->instance_count, count = 0;
+    unsigned *ordinals = allocate(capacity * sizeof(*ordinals));
+    size_t *incoming = allocate(capacity * sizeof(*incoming));
+    Instance **queue = allocate(capacity * sizeof(*queue));
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (count >= capacity) fatal("invalid borrowed list shape graph");
+        ordinals[count] = i->ordinal;
+        i->ordinal = (unsigned)count++;
+        if (i->typed_list_arguments)
+            i->typed_list_strides = allocate((size_t)i->arguments * sizeof(*i->typed_list_strides));
+    }
+    for (Instance *i = p->instances; i; i = i->next)
+        for (Instruction *op = i->first; op; op = op->next)
+            if (direct_argument_edge(op) && op->callee->typed_list_arguments) ++incoming[op->callee->ordinal];
+    size_t begin = 0, end = 0;
+    for (Instance *i = p->instances; i; i = i->next)
+        if (!incoming[i->ordinal]) queue[end++] = i;
+    while (begin < end) {
+        Instance *i = queue[begin++];
+        int32_t *shapes = NULL;
+        for (Instruction *op = i->first; op; op = op->next) {
+            if (!direct_argument_edge(op) || !op->callee->typed_list_arguments) continue;
+            if (!shapes) shapes = packet_list_shapes(i);
+            Instance *callee = op->callee;
+            uint64_t mask = callee->typed_list_arguments;
+            while (mask) {
+                unsigned j = (unsigned)__builtin_ctzll(mask);
+                mask &= mask - 1;
+                int32_t shape = shapes[op->a + j];
+                callee->typed_list_strides[j] = merge_packet_stride(callee->typed_list_strides[j],
+                                                                    shape ? shape : DYNAMIC_BYTE_STRIDE);
+            }
+            if (!--incoming[callee->ordinal]) queue[end++] = callee;
+        }
+        if (!shapes && i->typed_list_arguments) packet_list_shapes(i);
+    }
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (incoming[i->ordinal] && i->typed_list_strides)
+            for (int j = 0; j < i->arguments; ++j)
+                if (typed_list_argument(i, j)) i->typed_list_strides[j] = DYNAMIC_BYTE_STRIDE;
+        i->ordinal = ordinals[i->ordinal];
+    }
 }
 
 static bool frame_argument_types(Instance *i) {
@@ -1030,6 +1182,7 @@ void select_typed_arguments(Program *p) {
             }
         }
     }
+    select_list_strides(p);
     for (Instance *i = p->instances; i; i = i->next) {
         bool typed_result_used = false;
         if (any_result)
@@ -1394,7 +1547,6 @@ typedef struct {
     int32_t step;
 } SliceEdge;
 
-enum { DYNAMIC_BYTE_STRIDE = INT32_MIN };
 
 typedef struct {
     Instruction *writer, *reader;
@@ -1475,9 +1627,17 @@ static void project_list_packets(Instance *fn, Range *ranges) {
                 Range *r = &ranges[chain[k]->dst];
                 r->list_projection = true;
                 r->span_target = k ? chain[0]->dst : 0;
+                fn->storage[chain[k]->dst].slice_stride = call->callee->typed_list_strides[j];
             }
         }
     }
+}
+
+static void borrowed_list_layout(Storage *slot, int32_t stride, unsigned width) {
+    slot->list_home = slot->borrowed_list = true;
+    slot->dynamic_slice = stride == DYNAMIC_BYTE_STRIDE;
+    slot->packed = stride == (int32_t)width;
+    slot->slice_stride = stride;
 }
 
 static void packed_list_homes(Instance *fn, Range *ranges) {
@@ -1760,7 +1920,8 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
             r->pinned = true;
         } else if (root->list_create) {
             fn->storage[j].list_home = true;
-            fn->storage[j].borrowed_list = root->list_borrowed;
+            if (root->list_borrowed)
+                borrowed_list_layout(&fn->storage[j], fn->storage[home].slice_stride, root->list_width);
             r->pinned = true;
         }
     }
@@ -2130,10 +2291,10 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         r->available = 0;
         int origin = r->origin;
         bool local = origin > fn->arguments && origin < j;
-        if (!fn->storage[j].slice_home)
+        if (!fn->storage[j].slice_home && !fn->storage[j].borrowed_list)
             fn->storage[j].packed = fn->storage[j].list_home || origin == CREATED_LIST || (local && fn->storage[origin].packed);
-        fn->storage[j].inherited_layout = origin == RETURNED_LIST ||
-                                         (local && fn->storage[origin].inherited_layout);
+        fn->storage[j].inherited_layout = !fn->storage[j].borrowed_list &&
+            (origin == RETURNED_LIST || (local && fn->storage[origin].inherited_layout));
     }
     return vectors;
 }
@@ -2393,7 +2554,7 @@ static void persistent_registers(Instance *fn, Range *ranges, LoopWindow *loops,
         Range *r = &ranges[j];
         Storage slot = fn->storage[j];
         if (slot.reg >= LEAF_FIRST && slot.reg <= LOCAL_LAST) used |= 1u << slot.reg;
-        if (r->list_projection || slot.slice_home || (slot.packed && r->length_mutated) || r->group || (r->pinned && !slot.packed) ||
+        if (r->list_projection || slot.dynamic_slice || slot.slice_home || (slot.packed && r->length_mutated) || r->group || (r->pinned && !slot.packed) ||
             slot.reg || slot.memory_operand ||
             (r->weight < 3 && (!leaf || j > fn->arguments)) || !r->first) continue;
         if (count == sizeof(small) / sizeof(*small)) {
@@ -2684,7 +2845,8 @@ bool typed_argument_direct(Instance *i, Instruction *op) {
         Storage slot = first[j];
         if (!word_packet_slot(slot, first->offset + typed_argument_packet_offset(op->callee->typed_list_arguments, (size_t)j)) ||
             (typed_text_argument(op->callee, j) && !slot.text_home) ||
-            (typed_list_argument(op->callee, j) && (!slot.list_home || !slot.borrowed_list || slot.slice_home))) return false;
+            (typed_list_argument(op->callee, j) && (!slot.list_home || !slot.borrowed_list || slot.slice_home ||
+              slot.dynamic_slice != (op->callee->typed_list_strides[j] == DYNAMIC_BYTE_STRIDE)))) return false;
     }
     return true;
 }
@@ -2709,7 +2871,8 @@ static bool packet_word(Instance *fn, Range *ranges, Instruction *op, int index)
     Storage slot = fn->storage[j];
     Range *r = ranges + j;
     if (r->packet_home || r->group || r->compact_word || slot.reg || slot.memory_operand || slot.vector) return false;
-    if (typed_list_argument(op->callee, index)) return slot.list_home && slot.borrowed_list && !slot.slice_home;
+    if (typed_list_argument(op->callee, index)) return slot.list_home && slot.borrowed_list && !slot.slice_home &&
+        slot.dynamic_slice == (op->callee->typed_list_strides[index] == DYNAMIC_BYTE_STRIDE);
     if (r->pinned || compact_list_storage(&slot)) return false;
     if (typed_text_argument(op->callee, index)) return slot.text_home == TEXT_HOME_STATIC;
     return r->scalar && !slot.text_home;
@@ -2743,7 +2906,9 @@ void assign_storage(Instance *fn, Program *program) {
     fn->storage = allocate(size * sizeof(Storage));
     for (int j = 1; j <= fn->arguments; ++j) {
         if (typed_text_argument(fn, j - 1)) fn->storage[j].text_home = TEXT_HOME_STATIC;
-        if (typed_list_argument(fn, j - 1)) fn->storage[j].list_home = fn->storage[j].borrowed_list = fn->storage[j].packed = true;
+        if (typed_list_argument(fn, j - 1))
+            borrowed_list_layout(&fn->storage[j], fn->typed_list_strides[j - 1],
+                                 element_bytes(element(packet_argument_type(fn, j - 1))));
     }
     fn->no_calls = !fn->resources && !program->has_tasks;
     LoopWindow *loops;
@@ -2798,7 +2963,7 @@ void assign_storage(Instance *fn, Program *program) {
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
-        if (!fn->storage[j].dynamic_slice) continue;
+        if (!fn->storage[j].dynamic_slice || fn->storage[j].borrowed_list) continue;
         fn->storage[j].offset = (unsigned)dynamic_slice_slot_offset(fn->full_slots, fn->whole_slots, fn->packed_slots,
                                                                   fn->dynamic_slice_slots++);
         fn->storage[j].zero_offset = !fn->storage[j].offset;

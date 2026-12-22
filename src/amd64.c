@@ -304,19 +304,37 @@ static void whole_text_pointer(Encoder *e, unsigned reg, int slot) {
     else load_scalar(e, reg, slot);
 }
 
-static void borrowed_span_words(Encoder *e, int slot) {
+static void borrowed_span_words(Encoder *e, int slot, int32_t stride, unsigned width) {
     Storage source = e->function->storage[slot];
     unsigned base = displacement(e, slot);
     frame_access(e, 0x8b, AX, base);
     if ((source.list_home || source.slice_home) && !source.borrowed_list)
         encode(e, 0x48, 0x83, 0xc0, ALLOCATION_HEADER);
+    if (source.borrowed_list && source.dynamic_slice && stride == DYNAMIC_BYTE_STRIDE) {
+        frame_access(e, 0x8b, DX, base + 8);
+        return;
+    }
     if (source.slice_home) {
         byte(e, 0x8b);
         frame_bytes(e, DX, base + 12);
         encode(e, 0x48, 0x01, 0xd0);
         byte(e, 0x8b);
         frame_bytes(e, DX, base + 8);
+    } else if (source.borrowed_list && source.dynamic_slice) {
+        byte(e, 0x8b);
+        frame_bytes(e, DX, base + 8);
     } else frame_access(e, 0x8b, DX, base + (source.list_home ? 8 : 16));
+    if (stride != DYNAMIC_BYTE_STRIDE) return;
+    if (source.dynamic_slice) {
+        byte(e, 0x8b);
+        frame_bytes(e, CX, base + (source.borrowed_list ? 12 : 16));
+    } else if (source.slice_home || source.borrowed_list) load_constant(e, CX, (uint32_t)source.slice_stride);
+    else if (source.list_home) load_constant(e, CX, width);
+    else {
+        byte(e, 0x8b);
+        frame_bytes(e, CX, base + 24);
+    }
+    encode(e, 0x48, 0xc1, 0xe1, 32, 0x48, 0x09, 0xca);
 }
 
 static void packed_span(Encoder *e, int slot) {
@@ -329,6 +347,9 @@ static void packed_span(Encoder *e, int slot) {
         encode(e, 0x48, 0x01, 0xc6);
         byte(e, 0x8b);
         frame_bytes(e, DX, base + 8);
+    } else if (e->function->storage[slot].borrowed_list && e->function->storage[slot].dynamic_slice) {
+        byte(e, 0x8b);
+        frame_bytes(e, DX, base + 8);
     } else frame_access(e, 0x8b, DX, base + 8);
 }
 
@@ -337,7 +358,7 @@ static void load_slice_stride(Encoder *e, unsigned reg, int slot) {
     if (source.dynamic_slice) {
         if (reg >= 8) byte(e, 0x44);
         byte(e, 0x8b);
-        frame_bytes(e, reg, displacement(e, slot) + 16);
+        frame_bytes(e, reg, displacement(e, slot) + (source.borrowed_list ? 12 : 16));
     } else load_constant(e, reg, (uint32_t)source.slice_stride);
 }
 
@@ -754,7 +775,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         unsigned dst = displacement(e, op->dst);
         if (e->function->storage[op->a].borrowed_list && displacement(e, op->a) == dst && !destination.length_reg)
             return;
-        borrowed_span_words(e, op->a);
+        borrowed_span_words(e, op->a, destination.slice_stride, element_bytes(element(op->imm)));
         frame_access(e, 0x89, AX, dst);
         frame_access(e, 0x89, DX, dst + sizeof(uint64_t));
         if (destination.length_reg) move_scalar(e, destination.length_reg, DX, false);
@@ -1034,7 +1055,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     int searched = packed_search_list(op);
     if (searched && (e->function->storage[searched].list_home || e->function->storage[searched].slice_home)) {
         Storage source = e->function->storage[searched];
-        bool strided = source.slice_home && !source.packed;
+        bool strided = (source.slice_home || source.borrowed_list) && !source.packed;
         Type item = unqualified(element(instruction_type(op->imm))) & ~WRAP;
         if (item < BOOL || item > F64) fatal("non-scalar packed search");
 #define SEARCH_ENTRIES(name) { \
@@ -1070,7 +1091,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             fatal("invalid packed list reduction");
         Type item = element(instruction_type(op->imm));
         Storage source = e->function->storage[op->a];
-        bool strided = source.slice_home && !source.packed;
+        bool strided = (source.slice_home || source.borrowed_list) && !source.packed;
         runtime_context(e, op);
         packed_span(e, op->a);
         if (reduction != SUM) {
@@ -1212,7 +1233,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         Type item = unqualified(element(instruction_type(op->imm))) & ~WRAP;
         if (item < BOOL || item > F64) fatal("invalid packed print type");
         Storage source = e->function->storage[op->a];
-        if (source.slice_home && !source.packed) {
+        if ((source.slice_home || source.borrowed_list) && !source.packed) {
             static const size_t routines[] = {
                 rt_print_strided_bool, rt_print_strided_i8, rt_print_strided_u8, rt_print_strided_i16,
                 rt_print_strided_u16, rt_print_strided_i32, rt_print_strided_u32, rt_print_strided_i64,
@@ -1554,7 +1575,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                     int slot = op->a + j;
                     unsigned offset = (unsigned)typed_argument_packet_offset(op->callee->typed_list_arguments, (size_t)j);
                     if (typed_list_argument(op->callee, j)) {
-                        borrowed_span_words(e, slot);
+                        borrowed_span_words(e, slot, op->callee->typed_list_strides[j],
+                                            typed_list_width(op->callee, j));
                         encode(e, 0x48, 0x89);
                         address_bytes(e, SP, AX, offset);
                         encode(e, 0x48, 0x89);
