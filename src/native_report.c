@@ -2,6 +2,7 @@
 #include "parallel.h"
 #include "cpu.h"
 #include "native_ops.h"
+#include "fixed_span_inline.h"
 #include "native_pins.h"
 #include "native_placement.h"
 #include "native_target.h"
@@ -481,6 +482,8 @@ void native_report(Program *p, Instance *i) {
                               "contiguous" : "strided", op->op == COUNT ? "count" : op->op == FIND ? "index" : "membership");
             if (op->op == REDUCE && i->storage[op->a].fixed_array)
                 name = format("%s, direct fixed-array span", name);
+            if (inline_fixed_search_supported(i, op) || inline_fixed_sum_supported(i, op))
+                name = format("%s, inline fixed extent", name);
             if (packed_comparison(op) && (i->storage[op->a].fixed_array || i->storage[op->b].fixed_array))
                 name = "direct fixed-array comparison";
             else if (packed_comparison(op) && (i->storage[op->a].list_home || i->storage[op->a].slice_home) &&

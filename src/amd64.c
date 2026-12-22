@@ -9,6 +9,7 @@
 #include "listing.h"
 #include "native_machine.h"
 #include "native_ops.h"
+#include "fixed_span_inline.h"
 #include "native_pins.h"
 #include "native_placement.h"
 #include "native_target.h"
@@ -819,6 +820,90 @@ static void signal_failure(Encoder *e, Instruction *op, Reason reason) {
     branch(e, 0, op->target);
 }
 
+static void small_span_operand(Encoder *e, unsigned width, unsigned opcode, unsigned reg, unsigned offset) {
+    if (width == 2) byte(e, 0x66);
+    else if (width == 8) byte(e, 0x48);
+    byte(e, (unsigned char)opcode);
+    address_bytes(e, SI, reg, offset);
+}
+
+// Accumulate at the element's actual width, and check every intermediate
+// addition just as the checked scalar span kernel does.
+static bool inline_fixed_sum(Encoder *e, Instruction *op, Type item) {
+    uint32_t count = small_fixed_span_count(e->function, op->a);
+    if (!inline_fixed_sum_supported(e->function, op)) return false;
+    unsigned width = element_bytes(item);
+    bool checked = (op->reasons & (1u << P_OVERFLOW)) != 0;
+    bool uns = unsigned_type(unqualified(item));
+    Label *overflow = checked ? allocate(sizeof(Label)) : NULL;
+    borrowed_span_pointer(e, op->a);
+    move_scalar(e, SI, AX, false);
+    load_constant(e, AX, 0);
+    for (uint32_t j = 0; j < count; ++j) {
+        small_span_operand(e, width, width == 1 ? 0x02 : 0x03, AX, j * width);
+        if (overflow) branch(e, uns ? 0x82 : 0x80, overflow);
+    }
+    if (width < 4) {
+        if (!uns) byte(e, 0x48);
+        encode(e, 0x0f, (uns ? 0xb6 : 0xbe) + (width == 2), 0xc0);
+    } else if (width == 4 && !uns) encode(e, 0x48, 0x63, 0xc0);
+    store_scalar(e, op->dst, AX);
+    if (overflow) {
+        Label *done = allocate(sizeof(Label));
+        branch(e, 0, done);
+        mark(e, overflow);
+        signal_failure(e, op, P_OVERFLOW);
+        mark(e, done);
+    }
+    return true;
+}
+
+static bool inline_fixed_search(Encoder *e, Instruction *op, int searched) {
+    uint32_t count = small_fixed_span_count(e->function, searched);
+    Type item = unqualified(element(instruction_type(op->imm))) & ~WRAP;
+    if (!inline_fixed_search_supported(e->function, op)) return false;
+    unsigned width = element_bytes(item);
+    load_scalar(e, DX, packed_search_needle(op));
+    borrowed_span_pointer(e, searched);
+    move_scalar(e, SI, AX, false);
+    if (op->op == COUNT) {
+        load_constant(e, AX, 0);
+        for (uint32_t j = 0; j < count; ++j) {
+            small_span_operand(e, width, width == 1 ? 0x38 : 0x39, DX, j * width);
+            encode(e, 0x0f, 0x94, 0xc1, 0x00, 0xc8); // sete cl; add al, cl
+        }
+        store_scalar(e, op->dst, AX);
+        return true;
+    }
+    if (op->op == FIND) {
+        Label *found = allocate(sizeof(Label));
+        for (uint32_t j = 0; j < count; ++j) {
+            Label *next = allocate(sizeof(Label));
+            small_span_operand(e, width, width == 1 ? 0x38 : 0x39, DX, j * width);
+            branch(e, 0x85, next);
+            load_constant(e, AX, j);
+            branch(e, 0, found);
+            mark(e, next);
+        }
+        signal_failure(e, op, R_ABSENT);
+        mark(e, found);
+    } else {
+        Label *found = allocate(sizeof(Label)), *done = allocate(sizeof(Label));
+        for (uint32_t j = 0; j < count; ++j) {
+            small_span_operand(e, width, width == 1 ? 0x38 : 0x39, DX, j * width);
+            branch(e, 0x84, found);
+        }
+        bool negated = op->imm >> 16;
+        load_constant(e, AX, negated);
+        branch(e, 0, done);
+        mark(e, found);
+        load_constant(e, AX, !negated);
+        mark(e, done);
+    }
+    store_scalar(e, op->dst, AX);
+    return true;
+}
+
 static void zero_upper(Encoder *e, Instruction *op, const char *where) {
     if (e->reporting) printf("  line %u  vzeroupper %s\n", op->token->line, where);
     encode(e, 0xc5, 0xf8, 0x77);
@@ -1496,6 +1581,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     int searched = packed_search_list(op);
     if (searched && (e->function->storage[searched].list_home || e->function->storage[searched].slice_home ||
                      e->function->storage[searched].fixed_array)) {
+        if (inline_fixed_search(e, op, searched)) return;
         Storage source = e->function->storage[searched];
         bool strided = (source.slice_home || source.borrowed_list) && !source.packed;
         Type item = unqualified(element(instruction_type(op->imm))) & ~WRAP;
@@ -1532,6 +1618,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if ((reduction != SUM && reduction != MINIMUM && reduction != MAXIMUM) || op->b || op->c)
             fatal("invalid packed list reduction");
         Type item = element(instruction_type(op->imm));
+        if (reduction == SUM && inline_fixed_sum(e, op, item)) return;
         Storage source = e->function->storage[op->a];
         bool strided = (source.slice_home || source.borrowed_list) && !source.packed;
         runtime_context(e, op);

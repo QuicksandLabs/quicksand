@@ -13,6 +13,7 @@
 #include "argument_layout.h"
 #include "text_result.h"
 #include "direct_array_layout.h"
+#include "fixed_span_inline.h"
 #include "generic.h"
 #include <stdlib.h>
 #include <string.h>
@@ -1544,6 +1545,18 @@ static bool frame_independent(Instance *i, Instruction *op) {
         if ((op->op == TEXT || op->op == DROP) && static_text_home(i, op->dst)) return true;
         if (op->op == COPY && static_text_home(i, op->dst) && static_text_home(i, op->a)) return true;
         if (op->op == FINISH && i->typed_text_result == TEXT_HOME_STATIC && static_text_home(i, op->a)) return true;
+    }
+    // Fixed frame payloads and read-only borrowed pointers do not own a
+    // runtime allocation. Their inline operations can remain ordinary leaf
+    // frames, using the existing stack guard and tail failure path.
+    if (!op->target) {
+        if (op->op == DROP && !op->reasons &&
+            (i->storage[op->dst].fixed_array || i->storage[op->dst].borrowed_list)) return true;
+        if (op->op == COPY && !op->reasons &&
+            (i->storage[op->dst].fixed_array || i->storage[op->dst].borrowed_list) &&
+            (i->storage[op->a].fixed_array || i->storage[op->a].borrowed_list)) return true;
+        if (op->native && (op->op == ARRAY_STORAGE || op->op == SET) && i->storage[op->dst].fixed_array) return true;
+        if (inline_fixed_sum_supported(i, op) || inline_fixed_search_supported(i, op)) return true;
     }
     if (op->op == JUMP || op->op == LABEL || op->op == CHECK_SCOPE || op->op == IF_CPU) return true;
     if (op->op == FAIL && !op->a && !op->target && op->imm && op->imm < R_COUNT &&

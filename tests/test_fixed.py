@@ -246,6 +246,62 @@ print(work(1),strided([1,2,3,4,5],[0,5,0,3,0,1]))
         listing=self.command("build","--asm","--no-cache").stdout
         self.assertIn(b"<rt_compare_cc_i32>",listing)
         self.assertIn(b"<rt_compare_ss_i32>",listing)
+    def test_inline_fixed_integer_sums_check_every_lane_and_intermediate(self):
+        for ty, maximum in (("int8","127"),("uint8","255"),("int16","32767"),
+                            ("uint16","65535"),("int","2147483647"),
+                            ("uint32","4294967295"),("int64","9223372036854775807"),
+                            ("uint64","18446744073709551615")):
+            with self.subTest(ty=ty):
+                source=f"""
+noinline sum({ty} xs[3]) {{ return xs.sum() }}
+work({ty} n) {{
+    {ty} xs[3]=[n,1,0]
+    return sum(xs),xs.sum()
+}}
+print(work(2))
+match work({maximum}) {{ panic(e) => print(e) ok(v) => print(v) }}
+"""
+                self.source(source)
+                self.assertEqual(self.command("run").stdout,b"(3, 3)\nIntegerOverflow\n")
+                self.assertEqual(self.command("run","--no-cache").stdout,b"(3, 3)\nIntegerOverflow\n")
+                report=self.command("lower").stdout
+                self.assertGreaterEqual(report.count(b"inline fixed extent"),2)
+
+    def test_inline_fixed_signed_and_wrapping_sums_keep_original_order(self):
+        self.source("""
+noinline negative(int8 n) {
+    int8 xs[3]=[n,-1,1]
+    return xs.sum()
+}
+noinline wrap_sum(wrap int8 n) {
+    wrap int8 xs[3]=[n,100,100]
+    return xs.sum()
+}
+print(negative(-126),wrap_sum(100))
+match negative(-128) { panic(e) => print(e) ok(v) => print(v) }
+""")
+        expected=b"-126 44\nIntegerOverflow\n"
+        self.assertEqual(self.command("run").stdout,expected)
+        self.assertEqual(self.command("run","--no-cache").stdout,expected)
+        self.assertGreaterEqual(self.command("lower").stdout.count(b"inline fixed extent"),2)
+
+    def test_inline_fixed_borrowed_leaf_does_not_register_runtime_frame(self):
+        self.source("""
+noinline inspect(int xs[5]) { return xs.sum()+xs.count(xs[2]) }
+work(int n) {
+    int xs[5]=[n,n+1,n+2,n+3,n+4]
+    return inspect(xs)
+}
+print(work(2))
+""")
+        self.assertEqual(self.command("run").stdout,b"21\n")
+        asm=self.command("build","--asm","--no-cache").stdout.split(b"inspect:\n",1)[1]
+        import re
+        body=re.split(rb"(?m)^\w+:\n",asm,maxsplit=1)[0]
+        self.assertNotIn(b"<rt_reserve_default>",body)
+        self.assertNotIn(b"<rt_sum_packed_i32>",body)
+        self.assertNotIn(b"<rt_count_packed_i32>",body)
+        self.assertIn(b"<rt_stack_probe>",body)
 
     def test_native_initialization_of_scalars_and_zeroes(self):
         cases = [
