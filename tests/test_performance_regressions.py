@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from perf.regressions import checked, regressions, round_robin, summarize, workloads
+from perf.regressions import checked, paired_ratios, regressions, round_robin, summarize, workloads
 
 
 class PerformanceRegressionTests(unittest.TestCase):
@@ -25,6 +25,11 @@ class PerformanceRegressionTests(unittest.TestCase):
         order = list(round_robin([("ref", ""), ("now", "")], 3, lambda key: key))
         self.assertEqual([key for key, _ in order], ["ref", "now", "now", "ref", "ref", "now"])
         self.assertEqual(summarize([1, 2, 3, 4, 5]), {"median": 3, "iqr": 2})
+        self.assertEqual(paired_ratios([1, 10, 100], [2, 20, 100]), summarize([2, 2, 1]))
+        with self.assertRaises(ValueError):
+            paired_ratios([1, 2], [3])
+        with self.assertRaises(ValueError):
+            paired_ratios([0], [1])
 
     def test_output_mismatch_fails_measurement(self):
         with tempfile.TemporaryDirectory() as folder:

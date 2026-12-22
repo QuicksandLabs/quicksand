@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -507,6 +508,12 @@ def summarize(samples):
     return {"median": statistics.median(ordered), "iqr": quartiles[2] - quartiles[0]}
 
 
+def paired_ratios(reference, candidate):
+    if len(reference) != len(candidate) or not reference or any(value <= 0 for value in reference):
+        raise ValueError("paired trials require equal nonempty positive reference samples")
+    return summarize([actual / baseline for baseline, actual in zip(reference, candidate)])
+
+
 def round_robin(compilers, repeat, trial):
     for i in range(repeat):
         order = compilers if i % 2 == 0 else list(reversed(compilers))
@@ -535,6 +542,7 @@ def measure_case(compilers, case, root, repeat, timer, target):
             raise AssertionError(f"{label}: unchanged warm and cold binary bytes differ")
         checked(runtime[label], work, case.expected, case.stdin)
         metrics[label]["binary_bytes"] = len(expected_image)
+        metrics[label]["binary_sha256"] = hashlib.sha256(expected_image).hexdigest()
     phases = [
         ("cold_compile_ms", cold, None), ("warm_compile_ms", warm, None),
         ("runtime_ms", runtime, case.expected)
@@ -545,7 +553,9 @@ def measure_case(compilers, case, root, repeat, timer, target):
                 compilers, repeat, lambda key: checked(commands[key], directories[key], expected, case.stdin if expected is not None else None)):
             samples[label].append(value)
         for label, values in samples.items():
-            metrics[label][name] = summarize(values)
+            metrics[label][name] = {**summarize(values), "samples": values}
+        if "reference" in samples and "candidate" in samples:
+            metrics["candidate"][name]["paired_ratio"] = paired_ratios(samples["reference"], samples["candidate"])
     for label, _ in compilers:
         work = directories[label]
         metrics[label]["compile_peak_rss_kib"] = peak_rss(timer, "compile", cold[label], work)
