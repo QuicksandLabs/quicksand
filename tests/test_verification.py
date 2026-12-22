@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from verification.run import commands, main, run_command, verified
 from verification.proof_cache import ProofCache, local_sources
-from verification.final_bytes import source_literal, source_arithmetic, fixture, changed, model_environment, MODEL, LEAN_COMMIT
+from verification.final_bytes import source_literal, source_arithmetic, fixture, changed, model_environment, proof_batches, prove_batch, MODEL, LEAN_COMMIT
 
 
 class Verification(unittest.TestCase):
@@ -72,6 +72,38 @@ class Verification(unittest.TestCase):
         self.assertEqual(data, bytes((0, 255, 42)))
         with self.assertRaises(ValueError):
             fixture(bytes(4097), 0, False, "image")
+
+    def test_rattle_batches_preserve_all_exact_byte_checks(self):
+        trials = [(b"abc", 1, True, "one", b"main() { return 1 }\n"),
+                  (b"def", 2, False, "bad", None),
+                  (b"ghi", 3, True, "three", b"main() { return 3 }\n")]
+        self.assertEqual(proof_batches(trials, 2), [trials[:2], trials[2:]])
+        with self.assertRaises(ValueError):
+            proof_batches(trials, 0)
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            expected = ["'one_execution' depends on axioms: [propext, Classical.choice, Quot.sound]",
+                        "'three_execution' depends on axioms: [propext, Classical.choice, Quot.sound]"]
+            with patch("verification.final_bytes.run", return_value="\n".join(expected)) as runner:
+                reports = prove_batch(trials, "lean", work, {})
+                self.assertEqual(len(reports), 3)
+                self.assertEqual(runner.call_count, 1)
+                source = (work / "one.lean").read_text()
+                self.assertEqual(source.count("import RattleArithmetic"), 1)
+                self.assertEqual(source.count("by decide +kernel"), 3)
+                self.assertIn("[97#8, 98#8, 99#8]", source)
+                self.assertIn("[100#8, 101#8, 102#8]", source)
+                self.assertIn("[103#8, 104#8, 105#8]", source)
+            for wrong in (expected[:1], expected + ["extra axiom"], expected[::-1]):
+                with patch("verification.final_bytes.run", return_value="\n".join(wrong)):
+                    with self.assertRaisesRegex(RuntimeError, "unexpected theorem assumptions"):
+                        prove_batch(trials, "lean", work, {})
+            with self.assertRaisesRegex(ValueError, "duplicate proof name"):
+                prove_batch([trials[0], trials[0]], "lean", work, {})
+            with patch("verification.final_bytes.run", return_value=expected[0]):
+                cert = work / "certificate.lean"
+                prove_batch(trials[:1], "lean", work, {}, cert)
+                self.assertEqual(cert.read_bytes(), (work / "one.lean").read_bytes())
 
     def test_wp_requires_all_functions_and_all_goals(self):
         functions = ("write_encoded32", "put_displacement32", "put_relative32")

@@ -226,18 +226,51 @@ def cases(compiler, work):
     return result
 
 
+def proof_batches(trials, size):
+    if not 1 <= size <= 16:
+        raise ValueError("proof batch size must be between 1 and 16")
+    return [trials[i:i + size] for i in range(0, len(trials), size)]
+
+
+def prove_batch(trials, lean, work, env, certificate=None):
+    if not trials or (certificate is not None and len(trials) != 1):
+        raise ValueError("a certificate requires exactly one image")
+    names, expected, terms, reports = set(), [], [], []
+    for data, literal, accepted, name, source, *expression in trials:
+        if name in names:
+            raise ValueError(f"duplicate proof name {name}")
+        names.add(name)
+        terms.append(fixture(data, literal, accepted, name, source, *expression))
+        if accepted and source is not None:
+            expected.append(f"'{name}_execution' depends on axioms: [propext, Classical.choice, Quot.sound]")
+        reports.append(f"PASS {name}: {'valid' if accepted else 'rejected'} sha256={digest(data)}")
+    path = work / f"{trials[0][3]}.lean"
+    path.write_text("import RattleArithmetic\nopen Quicksand.FinalImage\n"
+                    "set_option maxRecDepth 4096\nset_option maxHeartbeats 4000000\n" + "".join(terms))
+    report = run([lean, "-DwarningAsError=true", path], cwd=work, env=env)
+    if report.splitlines() != expected:
+        raise RuntimeError(f"unexpected theorem assumptions for {path.name}: {report}")
+    if certificate is not None:
+        with certificate.open("xb") as output:
+            output.write(path.read_bytes())
+    return reports
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True, help="pinned Rattle x86-model directory")
     parser.add_argument("--lean", type=Path, required=True, help="Lean 4.33.1 executable")
     parser.add_argument("--compiler", type=Path, default=ROOT / "qs")
     parser.add_argument("--jobs", type=int, default=2, help="parallel independent proof files")
+    parser.add_argument("--batch-size", type=int, default=8, help="kernel-checked fixtures per proof file (1-16)")
     parser.add_argument("--source", type=Path)
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--certificate", type=Path, help="save the checked Lean source for a supplied pair")
     args = parser.parse_args()
     if args.jobs < 1 or args.jobs > 16:
         parser.error("--jobs must be between 1 and 16")
+    if not 1 <= args.batch_size <= 16:
+        parser.error("--batch-size must be between 1 and 16")
     if bool(args.source) != bool(args.binary):
         parser.error("--source and --binary must be supplied together")
     if args.certificate and not args.source:
@@ -262,27 +295,11 @@ def main():
             print(f"source SHA256 {digest(source)}; image SHA256 {digest(image)}", flush=True)
         else:
             trials = cases(args.compiler.resolve(), work)
-        # Compile small proof files independently to avoid retaining all
-        # reduction terms at once. Every concrete theorem is kernel-checked.
-        def prove(trial):
-            data, literal, accepted, name, source, *expression = trial
-            path = work / f"{name}.lean"
-            path.write_text("import RattleArithmetic\nopen Quicksand.FinalImage\n"
-                            "set_option maxRecDepth 4096\nset_option maxHeartbeats 4000000\n"
-                            + fixture(data, literal, accepted, name, source, *expression))
-            report = run([lean, "-DwarningAsError=true", path], cwd=work, env=env)
-            if accepted and source is not None:
-                expected = f"'{name}_execution' depends on axioms: [propext, Classical.choice, Quot.sound]"
-                if report != expected:
-                    raise RuntimeError(f"unexpected theorem assumptions for {name}: {report}")
-            if args.certificate:
-                with args.certificate.open("xb") as output:
-                    output.write(path.read_bytes())
-            return f"PASS {name}: {'valid' if accepted else 'rejected'} sha256={digest(data)}"
-
+        batches = proof_batches(trials, args.batch_size)
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-            for report in pool.map(prove, trials):
-                print(report, flush=True)
+            for reports in pool.map(lambda batch: prove_batch(batch, lean, work, env, args.certificate), batches):
+                for report in reports:
+                    print(report, flush=True)
         print(f"{len(trials)} exact-byte model checks; literal and closed checked arithmetic exits have conditional model theorems; C16 remains open")
 
 
