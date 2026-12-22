@@ -821,14 +821,41 @@ static void convert_scalar(Encoder *e, Instruction *op) {
     }
 }
 
+static bool compact_sequence(Encoder *e, int slot) {
+    Storage *v = &e->function->storage[slot];
+    return v->list_home || v->slice_home;
+}
+
 static unsigned sequence_length_offset(Encoder *e, int slot) {
-    return displacement(e, slot) + (e->function->storage[slot].list_home ? 8 : 16);
+    return displacement(e, slot) + (compact_sequence(e, slot) ? 8 : 16);
+}
+
+static void sequence_length(Encoder *e, unsigned reg, int slot) {
+    stack_operand(e, 0x8b, reg, sequence_length_offset(e, slot), !e->function->storage[slot].slice_home);
+}
+
+static void slice_offset(Encoder *e, unsigned pointer, int slot) {
+    if (!e->function->storage[slot].slice_home) return;
+    unsigned temporary = pointer == AX ? DX : AX;
+    stack_operand(e, 0x8b, temporary, displacement(e, slot) + 12, false);
+    rex(e, true, temporary, pointer);
+    encode(e, 0x01, operands(temporary, pointer));
 }
 
 static void position(Encoder *e, Instruction *op, unsigned base) {
     int slot = op->op == SET || op->op == ROW_SET || op->op == PAR_STORE ? op->dst : op->a;
-    unsigned length = base + (e->function->storage[slot].list_home ? 8 : 16);
+    unsigned length = base + (compact_sequence(e, slot) ? 8 : 16);
     load_scalar(e, CX, op->b);
+    if (e->function->storage[slot].slice_home) {
+        if ((op->imm & RELATIVE) || (op->reasons & (1u << P_INDEX)))
+            sequence_length(e, AX, slot);
+        if (op->imm & RELATIVE) encode(e, 0x48, 0x01, 0xc1);
+        if (op->reasons & (1u << P_INDEX)) {
+            encode(e, 0x48, 0x39, 0xc1);
+            branch(e, 0x83, &slow_path(e, op, P_INDEX)->start);
+        }
+        return;
+    }
     if (op->imm & RELATIVE) memory(e, 0x03, CX, length);
     if (op->reasons & (1u << P_INDEX)) {
         memory(e, 0x3b, CX, length);
@@ -847,6 +874,7 @@ static int indexed_address(Encoder *e, Instruction *op) {
         frame_bytes(e, CX, base + 24);
     }
     memory(e, 0x8b, DX, base);
+    slice_offset(e, DX, op->a);
     return scale;
 }
 
@@ -859,13 +887,14 @@ static void prefetch_data(Encoder *e, Instruction *op) {
     else {
         done = allocate(sizeof(Label));
         unsigned base = displacement(e, op->a);
-        frame_access(e, 0x83, 7, sequence_length_offset(e, op->a));
+        stack_operand(e, 0x83, 7, sequence_length_offset(e, op->a), !e->function->storage[op->a].slice_home);
         byte(e, 0);
         branch(e, 0x84, done);
         memory(e, 0x8b, DX, base);
+        slice_offset(e, DX, op->a);
     }
     encode(e, 0x0f, 0x18);
-    element_address(e, hint, DX, scale, e->function->storage[op->a].list_home ? ALLOCATION_HEADER : 0);
+    element_address(e, hint, DX, scale, compact_sequence(e, op->a) ? ALLOCATION_HEADER : 0);
     if (done) mark(e, done);
 }
 
@@ -877,7 +906,7 @@ static unsigned get(Encoder *e, Instruction *op) {
     unsigned offset = op->op == ITER_LOAD ? op->cursor_bytes : 0;
     if (op->op == GET) {
         scale = indexed_address(e, op);
-        if (e->function->storage[op->a].list_home) offset = ALLOCATION_HEADER;
+        if (compact_sequence(e, op->a)) offset = ALLOCATION_HEADER;
     }
     else if (op->op == NODE_LOAD) {
         pointer = operand(e, CX, op->a, true);
@@ -920,9 +949,10 @@ static unsigned cursor(Encoder *e, Instruction *op) {
     unsigned stride = element_bytes(element(instruction_type(op->imm)));
     if (op->op == ITER_BEGIN) {
         memory(e, 0x8b, reg, base);
-        if (e->function->storage[op->a].list_home) binary_immediate(e, reg, 0, ALLOCATION_HEADER, true);
+        slice_offset(e, reg, op->a);
+        if (compact_sequence(e, op->a)) binary_immediate(e, reg, 0, ALLOCATION_HEADER, true);
     } else if (op->op == ITER_END) {
-        memory(e, 0x8b, reg, sequence_length_offset(e, op->a));
+        sequence_length(e, reg, op->a);
         if (packed) {
             rex(e, true, reg, reg);
             encode(e, 0x6b, operands(reg, reg), stride);
@@ -932,7 +962,8 @@ static unsigned cursor(Encoder *e, Instruction *op) {
             frame_bytes(e, reg, base + 24);
         }
         memory(e, 0x03, reg, base);
-        if (e->function->storage[op->a].list_home) binary_immediate(e, reg, 0, ALLOCATION_HEADER, true);
+        slice_offset(e, reg, op->a);
+        if (compact_sequence(e, op->a)) binary_immediate(e, reg, 0, ALLOCATION_HEADER, true);
     } else {
         load_scalar(e, reg, op->b);
         if (op->cursor_bytes) binary_immediate(e, reg, 0, op->cursor_bytes, true);
@@ -1079,11 +1110,16 @@ static void write_element(Encoder *e, Instruction *op) {
     unsigned scale = (unsigned)__builtin_ctz(size);
     Storage list = e->function->storage[op->dst];
     if (op->op == SET) position(e, op, base);
-    memory(e, 0x8b, DX, base + (list.list_home ? 0 : 8));
+    memory(e, 0x8b, DX, base + (list.list_home || list.slice_home ? 0 : 8));
     encode(e, 0x48, 0x85, 0xd2);
     branch(e, 0x84, &c->start);
     encode(e, 0x83, 0x3a, 1);
     branch(e, 0x85, &c->start);
+    if (list.slice_home) {
+        stack_operand(e, 0x83, 7, base + 12, false);
+        byte(e, 0);
+        branch(e, 0x85, &c->start);
+    }
     if (!list.packed) {
         frame_access(e, 0x83, 7, base + 24);
         byte(e, (unsigned char)size);
@@ -1094,7 +1130,7 @@ static void write_element(Encoder *e, Instruction *op) {
     }
     if (op->op == APPEND) {
         if (list.length_reg) copy_register(e, CX, list.length_reg, true);
-        else memory(e, 0x8b, CX, sequence_length_offset(e, op->dst));
+        else sequence_length(e, CX, op->dst);
         encode(e, 0x8b, 0x72, 4);
         encode(e, 0x81, 0xe6);
         word(e, ALLOCATION_PAYLOAD);
@@ -1103,7 +1139,8 @@ static void write_element(Encoder *e, Instruction *op) {
         branch(e, 0x83, &c->start);
     }
     write_numeric(e, op->a, type, (int)scale, 8, op->op == SET && (op->imm & STREAM_STORE));
-    if (op->op == APPEND && !list.length_reg) frame_access(e, 0xff, 0, sequence_length_offset(e, op->dst));
+    if (op->op == APPEND && !list.length_reg)
+        stack_operand(e, 0xff, 0, sequence_length_offset(e, op->dst), !list.slice_home);
     mark(e, &c->resume);
     if (op->op == APPEND && list.length_reg) {
         binary_immediate(e, list.length_reg, 0, 1, true);
@@ -1548,7 +1585,7 @@ static void emit_machine_op(Encoder *e, Instruction *op) {
             branch(e, 0x84, empty);
             encode(e, 0x48, 0x8b, 0x00);
             mark(e, empty);
-        } else memory(e, 0x8b, AX, sequence_length_offset(e, op->a));
+        } else sequence_length(e, AX, op->a);
         break;
     case COUNT: count_bytes(e, op); break;
     case CPU_VALUE:

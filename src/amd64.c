@@ -304,6 +304,19 @@ static void whole_text_pointer(Encoder *e, unsigned reg, int slot) {
     else load_scalar(e, reg, slot);
 }
 
+static void packed_span(Encoder *e, int slot) {
+    unsigned base = displacement(e, slot);
+    frame_access(e, 0x8b, SI, base);
+    encode(e, 0x48, 0x83, 0xc6, ALLOCATION_HEADER);
+    if (e->function->storage[slot].slice_home) {
+        byte(e, 0x8b);
+        frame_bytes(e, AX, base + 12);
+        encode(e, 0x48, 0x01, 0xc6);
+        byte(e, 0x8b);
+        frame_bytes(e, DX, base + 8);
+    } else frame_access(e, 0x8b, DX, base + 8);
+}
+
 static void literal_address(Encoder *e, unsigned reg, const char *text, size_t n) {
     literal_units(e, reg, text, n, 1);
 }
@@ -706,6 +719,21 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         store_view(e, op->dst);
         return;
     }
+    if (op->op == DROP && e->function->storage[op->dst].slice_home) {
+        if (op->pins) preserve_pins(e, op->pins, false);
+        address(e, DI, op->dst);
+        invoke_helper(e, op, rt_drop_slice);
+        return;
+    }
+    if (op->op == COPY && (e->function->storage[op->dst].slice_home || e->function->storage[op->a].slice_home)) {
+        if (!e->function->storage[op->dst].slice_home || !e->function->storage[op->a].slice_home)
+            fatal("invalid compact slice copy");
+        if (op->pins) preserve_pins(e, op->pins, false);
+        address(e, DI, op->dst);
+        address(e, SI, op->a);
+        invoke_helper(e, op, transfer ? rt_move_slice : rt_copy_slice);
+        return;
+    }
     if (op->op == DROP && e->function->storage[op->dst].list_home) {
         if (op->pins) preserve_pins(e, op->pins, false);
         address(e, DI, op->dst);
@@ -723,14 +751,16 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (length) frame_access(e, 0x8b, length, displacement(e, op->dst) + 8);
         return;
     }
-    if (op->op == CLONE && e->function->storage[op->dst].list_home) {
-        if (!e->function->storage[op->a].list_home) fatal("invalid packed list clone");
+    if (op->op == CLONE && (e->function->storage[op->dst].list_home || e->function->storage[op->dst].slice_home)) {
+        Storage destination = e->function->storage[op->dst], source = e->function->storage[op->a];
+        if (destination.list_home != source.list_home || destination.slice_home != source.slice_home)
+            fatal("invalid compact collection clone");
         location(e, op->token);
         runtime_context(e, op);
         address(e, SI, op->dst);
         address(e, DX, op->a);
         load_constant(e, CX, (unsigned)op->imm);
-        invoke_helper(e, op, rt_clone_packed);
+        invoke_helper(e, op, destination.slice_home ? rt_clone_slice : rt_clone_packed);
         check(e, op->target);
         unsigned length = e->function->storage[op->dst].length_reg;
         if (length) frame_access(e, 0x8b, length, displacement(e, op->dst) + 8);
@@ -822,17 +852,17 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         store_scalar(e, op->dst, AX);
         return;
     }
-    if (op->op == REDUCE && e->function->storage[op->a].list_home) {
+    if (op->op == REDUCE && (e->function->storage[op->a].list_home || e->function->storage[op->a].slice_home)) {
         if ((op->imm >> 8) != SUM || op->b || op->c) fatal("invalid packed list reduction");
         Type item = element(instruction_type(op->imm));
         runtime_context(e, op);
-        address(e, SI, op->a);
+        packed_span(e, op->a);
         if (item & WRAP) {
             static const size_t wide[] = {rt_wrap_packed8, rt_wrap_packed16, rt_wrap_packed32, rt_wrap_packed64};
             static const size_t small[] = {rt_narrow_packed8, rt_narrow_packed16, rt_narrow_packed32, rt_narrow_packed64};
             unsigned lane = ((unqualified(item) & ~WRAP) - I8) / 2;
             if (lane >= 4) fatal("invalid packed wrapping reduction");
-            load_constant(e, DX, (unsigned)op->imm);
+            load_constant(e, CX, (unsigned)op->imm);
             invoke_helper(e, op, narrow_helper(e, op) ? small[lane] : wide[lane]);
         } else {
             static const size_t sums[] = {
@@ -861,7 +891,14 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         address(e, DX, op->a);
         address(e, CX, op->b);
         load_constant(e, 8, (unsigned)op->imm);
-        invoke_helper(e, op, rt_view_words);
+        size_t routine = rt_view_words;
+        if (e->function->storage[op->dst].slice_home) {
+            Storage source = e->function->storage[op->a];
+            if (!source.list_home && !source.slice_home) fatal("invalid compact slice source");
+            routine = source.slice_home ? (transfer ? rt_move_view_slice : rt_view_slice) :
+                                          (transfer ? rt_move_view_packed : rt_view_packed);
+        }
+        invoke_helper(e, op, routine);
         check(e, op->target);
         unsigned length = e->function->storage[op->dst].length_reg;
         if (length) frame_access(e, 0x8b, length, displacement(e, op->dst) + 16);
@@ -903,11 +940,11 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         check(e, op->target);
         return;
     }
-    if (op->op == PRINT && e->function->storage[op->a].list_home) {
+    if (op->op == PRINT && (e->function->storage[op->a].list_home || e->function->storage[op->a].slice_home)) {
         if (op->imm & END_PRINT) fatal("invalid packed print");
         location(e, op->token);
         runtime_context(e, op);
-        address(e, SI, op->a);
+        packed_span(e, op->a);
         static const size_t printers[] = {
             rt_print_packed_bool, rt_print_packed_i8, rt_print_packed_u8, rt_print_packed_i16,
             rt_print_packed_u16, rt_print_packed_i32, rt_print_packed_u32, rt_print_packed_i64,
@@ -1318,9 +1355,18 @@ static bool last_copy(Encoder *e, Instruction *op) {
            !op->inactive && !drop->inactive && !op->pins && !drop->pins;
 }
 
+static bool last_slice(Encoder *e, Instruction *op) {
+    Instruction *drop = op->next;
+    return op->op == VIEW && op->scratch && e->function->storage[op->dst].slice_home &&
+           drop && drop->op == DROP && op->a && op->a == drop->dst && op->a != op->dst &&
+           (e->function->storage[op->a].list_home || e->function->storage[op->a].slice_home) &&
+           e->frame_mode == FULL_FRAME && !e->reporting && op->profile == drop->profile &&
+           !drop->target && !drop->reasons && !op->inactive && !drop->inactive && !op->pins && !drop->pins;
+}
+
 static Instruction *operation(Encoder *e, Instruction *op) {
     if (!e->coverage) {
-        bool transfer = last_copy(e, op);
+        bool transfer = last_copy(e, op) || last_slice(e, op);
         emit_operation(e, op, transfer);
         return transfer ? op->next : op;
     }
@@ -1345,13 +1391,15 @@ static void cold_paths(Encoder *e) {
                 load_scalar(e, CX, op->b);
                 runtime_context(e, op);
                 load_constant(e, 8, (unsigned)op->imm);
-                invoke_helper(e, op, e->function->storage[op->dst].list_home ? rt_set_packed :
+                invoke_helper(e, op, e->function->storage[op->dst].slice_home ? rt_set_slice :
+                                      e->function->storage[op->dst].list_home ? rt_set_packed :
                                      op->op == ROW_SET ? rt_rows_set_bits :
                                      op->imm & STREAM_STORE ? rt_stream_bits : rt_set_bits);
             } else {
                 runtime_context(e, op);
                 load_constant(e, CX, (unsigned)op->imm);
-                invoke_helper(e, op, e->function->storage[op->dst].list_home ? rt_push_packed : rt_push_bits);
+                invoke_helper(e, op, e->function->storage[op->dst].slice_home ? rt_push_slice :
+                                      e->function->storage[op->dst].list_home ? rt_push_packed : rt_push_bits);
             }
             check(e, op->target);
             branch(e, 0, &c->resume);

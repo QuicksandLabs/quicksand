@@ -399,6 +399,136 @@ scan(5)
         self.assertIn(b"<rt_view_words>", listing)
         self.assertNotIn(b"<rt_new_packed>", listing)
 
+    def test_compact_contiguous_slice_layout_nested_copy_and_cow(self):
+        self.source("""
+scan(int n, int lo, int hi) {
+    xs = [i for i in 1..n]
+    saved = xs[lo:hi]
+    nested = saved[1:]
+    copied = nested
+    xs[2] = 99
+    xs.append(7)
+    prefetch(saved)
+    prefetch(copied[0])
+    total = 0
+    for item in copied { total += item }
+    print(xs[2], xs[-1], saved, nested, copied[0], copied[-1], copied.len(), total, saved.sum())
+}
+scan(8, 1, 6)
+""")
+        for level in (1, 2, 3, 4):
+            target = f"--target=v{level}"
+            asm = self.command("build", "--asm", "--no-cache", target).stdout
+            for symbol in (b"rt_view_packed", b"rt_view_slice", b"rt_print_packed_i32", b"rt_sum_packed_i32", b"rt_new_packed"):
+                self.assertIn(b"<" + symbol + b">", asm)
+            self.assertNotIn(b"<rt_view_words>", asm)
+            self.assertIn(b"16-byte contiguous scalar slice, static stride", self.command("lower", target).stdout)
+            if level <= 3:
+                self.assertEqual(self.command("run", target).stdout, b"99 7 [2, 3, 4, 5, 6] [3, 4, 5, 6] 3 6 4 18 20\n")
+            image = (self.work / "main").read_bytes()
+            self.command("build", target, "-j4")
+            self.assertEqual((self.work / "main").read_bytes(), image)
+
+    def test_compact_slice_bounds_empty_and_failure(self):
+        self.source("""
+scan(int n, int lo, int hi) {
+    xs = [i for i in 1..n]
+    match xs[lo:hi] { ok(v) => print(v, v.len()) panic(e) => print(e) }
+    print(xs[-20:-1], xs[20:], xs[2:4:1])
+}
+scan(5, 2, 20)
+scan(5, -3, 2)
+""")
+        self.assertEqual(self.command("run").stdout, b"[3, 4, 5] 3\n[1, 2, 3, 4] [] [3, 4]\nOutOfBounds\n[1, 2, 3, 4] [] [3, 4]\n")
+        self.assertRegex(self.command("build", "--asm", "--no-cache").stdout, rb"<rt_(?:move_)?view_packed>")
+
+    def test_contiguous_slice_in_stack_base_pinned_frame(self):
+        self.source("""
+scan(int n, int lo, int hi) {
+    ebx int keep = lo + hi
+    xs = [i for i in 1..n]
+    saved = xs[lo:hi]
+    print(saved[0], saved[-1], saved.len(), saved.sum(), keep)
+}
+scan(8, 1, 6)
+""")
+        self.assertEqual(self.command("run").stdout, b"2 6 5 20 7\n")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertRegex(listing, rb"<rt_(?:move_)?view_packed>")
+        self.assertIn(b"<rt_sum_packed_i32>", listing)
+
+    def test_slice_reductions_keep_typed_contiguous_span(self):
+        self.source("""
+scan(int n) {
+    list(wrap int8) values = [(wrap int8)x for x in 1..n]
+    part = values[1:n-1]
+    print(part.sum())
+    list(int8) checked = [100, 100, 1]
+    small = checked[:2]
+    match small.sum() { ok(v) => print(v) panic(p) => print(p) }
+    list(float) real = [0.5, 1.25, -0.5, 2.0]
+    print(real[1:3].sum(), real[1:3])
+}
+scan(1000)
+""")
+        modular = (sum(range(2, 1000)) + 128) % 256 - 128
+        self.assertEqual(self.command("run").stdout, f"{modular}\nIntegerOverflow\n0.75 [1.25, -0.5]\n".encode())
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertRegex(listing, rb"<rt_(?:move_)?view_packed>")
+        self.assertRegex(listing, rb"<rt_(?:wrap|narrow)_packed8>")
+        self.assertIn(b"<rt_sum_packed_i8>", listing)
+        self.assertIn(b"<rt_sum_packed_f32>", listing)
+
+    def test_slice_layout_falls_back_for_dynamic_step(self):
+        self.source("""
+scan(int n, int step) {
+    xs = [i for i in 1..n]
+    saved = xs[::step]
+    print(saved)
+}
+scan(5, 2)
+""")
+        self.assertEqual(self.command("run").stdout, b"[1, 3, 5]\n")
+        asm = self.command("build", "--asm", "--no-cache").stdout
+        self.assertNotRegex(asm, rb"<rt_(?:move_)?view_packed>")
+        self.assertIn(b"<rt_view_words>", asm)
+
+    def test_contiguous_slice_transfers_last_use(self):
+        self.source("""
+scan(int n) {
+    xs = [i for i in 1..n]
+    saved = xs[1:]
+    nested = saved[1:]
+    print(nested, nested.sum())
+}
+scan(6)
+""")
+        self.assertEqual(self.command("run").stdout, b"[3, 4, 5, 6] 18\n")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_move_view_packed>", listing)
+        self.assertIn(b"<rt_move_view_slice>", listing)
+        self.assertNotIn(b"<rt_view_words>", listing)
+
+    def test_contiguous_slice_mutation_and_clone_stay_typed(self):
+        self.source("""
+scan(int n) {
+    xs = [i for i in 1..n]
+    saved = xs[1:]
+    cloned = copy(saved)
+    saved[0] = 99
+    saved.append(8)
+    saved[1] = 77
+    saved.append(9)
+    print(xs, cloned, saved, saved[-1], saved.sum())
+}
+scan(5)
+""")
+        self.assertEqual(self.command("run").stdout, b"[1, 2, 3, 4, 5] [2, 3, 4, 5] [99, 77, 4, 5, 8, 9] 9 202\n")
+        asm = self.command("build", "--asm", "--no-cache").stdout
+        for name in (b"rt_view_packed", b"rt_clone_slice", b"rt_set_slice", b"rt_push_slice"):
+            self.assertIn(b"<" + name + b">", asm)
+        self.assertNotIn(b"<rt_view_words>", asm)
+
     def test_packed_sum_wrap_float_and_checked_failure(self):
         self.source("""
 collect(int n) {

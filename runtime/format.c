@@ -263,14 +263,13 @@ static bool add_print_bytes(Writer *w, const char *p, size_t length) {
     return true;
 }
 
-static inline __attribute__((always_inline)) int print_packed(State *s, const PackedList *list, Type item, RealText real) {
+static inline __attribute__((always_inline)) int print_packed(State *s, const unsigned char *cursor, size_t count, Type item, RealText real) {
     unsigned char buffer[PRINT_BYTES];
     Writer output = {.out = buffer, .capacity = sizeof(buffer), .print = true};
     size_t stride = element_bytes(item);
-    const unsigned char *cursor = packed_data(list);
     start_output(s);
     bool ok = add_print_bytes(&output, "[", 1);
-    for (size_t i = 0; ok && i < (size_t)list->length; ++i, cursor += stride) {
+    for (size_t i = 0; ok && i < count; ++i, cursor += stride) {
         uint64_t bits = scalar_cell_bits(cursor, item);
         if (i && !add_print_bytes(&output, ", ", 2)) { ok = false; break; }
         if (item == BOOL) ok = add_print_bytes(&output, bits ? "true" : "false", bits ? 4 : 5);
@@ -289,8 +288,8 @@ static inline __attribute__((always_inline)) int print_packed(State *s, const Pa
 }
 
 #define PACKED_PRINTER(name, type, real) \
-    int rt_print_packed_##name(State *s, const PackedList *list) { \
-        return print_packed(s, list, type, real); \
+    int rt_print_packed_##name(State *s, const unsigned char *cursor, size_t count) { \
+        return print_packed(s, cursor, count, type, real); \
     }
 PACKED_PRINTER(bool, BOOL, NULL)
 PACKED_PRINTER(i8, I8, NULL)

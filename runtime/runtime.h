@@ -48,7 +48,14 @@ typedef struct {
     size_t length;
 } PackedList;
 
+typedef struct {
+    Allocation *allocation;
+    uint32_t length, offset;
+} PackedSlice;
+
 _Static_assert(sizeof(PackedList) == 2 * sizeof(uintptr_t), "packed scalar list layout");
+_Static_assert(sizeof(PackedSlice) == sizeof(PackedList) && offsetof(PackedSlice, length) == 8 &&
+               offsetof(PackedSlice, offset) == 12, "compact contiguous scalar slice layout");
 
 static inline bool borrowed_rows(Value v) {
     return !v.owner && v.stride > UINT32_MAX;
@@ -320,7 +327,7 @@ static inline bool drop_reference(Allocation *p) {
     return count == 1;
 }
 
-static inline void move_bytes(void *dest, const void *src, size_t n) {
+static inline __attribute__((always_inline)) void move_bytes(void *dest, const void *src, size_t n) {
     if (!n) return;
 #if __STDC_HOSTED__
     __builtin_memmove(dest, src, n);
@@ -456,6 +463,17 @@ int rt_db_read(State *s, Value *dst, Value *receiver, Value *key, unsigned count
 int rt_db_write(State *s, Value *key, Value *receiver, Value *values, unsigned count);
 int allocate_value(State *s, Value *dst, size_t length, Type type);
 void release_packed(PackedList list);
+void release_packed_frame(const void *slots, size_t count);
+void rt_drop_slice(PackedSlice *slice);
+void rt_copy_slice(PackedSlice *dst, const PackedSlice *src);
+void rt_move_slice(PackedSlice *dst, PackedSlice *src);
+int rt_clone_slice(State *s, PackedSlice *dst, const PackedSlice *src, Type type);
+int rt_push_slice(State *s, PackedSlice *slice, uint64_t bits, Type type);
+int rt_set_slice(State *s, PackedSlice *slice, uint64_t bits, uint64_t index, unsigned flags);
+int rt_view_packed(State *s, PackedSlice *dst, const PackedList *src, const int64_t *bounds, unsigned flags);
+int rt_view_slice(State *s, PackedSlice *dst, const PackedSlice *src, const int64_t *bounds, unsigned flags);
+int rt_move_view_packed(State *s, PackedSlice *dst, PackedList *src, const int64_t *bounds, unsigned flags);
+int rt_move_view_slice(State *s, PackedSlice *dst, PackedSlice *src, const int64_t *bounds, unsigned flags);
 void rt_drop_packed(PackedList *list);
 void rt_copy_packed(PackedList *dst, const PackedList *src);
 void rt_move_packed(PackedList *dst, PackedList *src);
@@ -520,7 +538,7 @@ ScalarNumber rt_unit_parse(State *s, const Value *source, const Value *suffix, T
 int rt_print_flag(State *s, uint64_t bits);
 int rt_print_word(State *s, uint64_t bits, unsigned is_signed);
 int rt_print_float(State *s, uint64_t bits, unsigned single);
-typedef int PackedPrint(State *, const PackedList *);
+typedef int PackedPrint(State *, const unsigned char *, size_t);
 PackedPrint rt_print_packed_bool, rt_print_packed_i8, rt_print_packed_u8, rt_print_packed_i16,
             rt_print_packed_u16, rt_print_packed_i32, rt_print_packed_u32, rt_print_packed_i64,
             rt_print_packed_u64, rt_print_packed_f32, rt_print_packed_f64;

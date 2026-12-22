@@ -341,14 +341,14 @@ int rt_leave_whole(State *s, Value *frame, size_t slots, size_t whole) {
 
 int rt_leave_packed(State *s, Value *frame, size_t slots, size_t whole, size_t packed) {
     if (s->tag && s->frame->duties) cleanup(s, 0);
-    PackedList *lists = (PackedList *)(uintptr_t)((uintptr_t)frame + packed_slot_offset(slots, whole, 0));
-    for (size_t i = 0; i < packed; ++i) release_packed(lists[i]);
+    const void *lists = (const void *)(uintptr_t)((uintptr_t)frame + packed_slot_offset(slots, whole, 0));
+    release_packed_frame(lists, packed);
     return rt_leave_whole_plain(s, frame, slots, whole);
 }
 
 int rt_leave_packed_only(State *s, unsigned char **frame, size_t whole, size_t packed) {
-    PackedList *lists = (PackedList *)(uintptr_t)((uintptr_t)frame + packed_slot_offset(0, whole, 0));
-    for (size_t i = 0; i < packed; ++i) release_packed(lists[i]);
+    const void *lists = (const void *)(uintptr_t)((uintptr_t)frame + packed_slot_offset(0, whole, 0));
+    release_packed_frame(lists, packed);
     for (size_t i = 0; i < whole; ++i) release_whole_text(frame[i]);
     return leave_frame(s);
 }

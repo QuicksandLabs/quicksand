@@ -15,7 +15,7 @@ typedef struct {
     union { int available, text_group; };
     int group;
     uint8_t second, third, vector;
-    bool pinned : 1, constant : 1, narrow : 1, scalar : 1, loaded : 1, shared : 1, text_use : 1, text_owned : 1, text_literal : 1, compact_word : 1, list_create : 1, list_blocked : 1;
+    bool pinned : 1, constant : 1, narrow : 1, scalar : 1, loaded : 1, shared : 1, text_use : 1, text_owned : 1, text_literal : 1, compact_word : 1, list_create : 1, list_blocked : 1, slice_create : 1;
 } Range;
 
 typedef struct {
@@ -444,13 +444,56 @@ static bool packed_sum(Instruction *op) {
     return (type & LIST) && (integer(element(type)) || floating(element(type)));
 }
 
+static bool unit_slice(Instance *fn, Range *ranges, Instruction *op) {
+    if (op->op != VIEW || !op->scratch || op->a <= fn->arguments || op->dst <= fn->arguments ||
+        !scalar_list(instruction_type(op->imm))) return false;
+    int slot = op->b + 2;
+    for (unsigned depth = 0; depth < 8 && slot > fn->arguments; ++depth) {
+        Range *r = &ranges[slot];
+        if (r->writes != 1) return false;
+        if (r->constant) return fn->storage[slot].immediate == 1;
+        slot = r->affinity;
+    }
+    return false;
+}
+
+static int dependency_root(int *parents, int slot) {
+    int root = slot;
+    if (!parents[root]) parents[root] = root;
+    while (parents[root] != root) root = parents[root];
+    while (slot != root) {
+        int next = parents[slot];
+        parents[slot] = root;
+        slot = next;
+    }
+    return root;
+}
+
+static void link_dependency(int *parents, int first, int second) {
+    int a = dependency_root(parents, first), b = dependency_root(parents, second);
+    if (a < b) parents[b] = a;
+    else parents[a] = b;
+}
+
+static bool compact_list_storage(const Storage *slot) {
+    return slot->list_home || slot->slice_home;
+}
+
 static void packed_list_homes(Instance *fn, Range *ranges) {
+    bool have_slices = false;
     for (int j = 1; j < fn->slots; ++j) ranges[j].available = 0;
     for (Instruction *op = fn->first; op; op = op->next) {
         bool numeric_list = scalar_list(instruction_type(op->imm));
         if (op->op == NEW_LIST && numeric_list && op->dst > fn->arguments) {
             ranges[op->dst].list_create = true;
             layout_root(ranges, op->dst);
+            continue;
+        }
+        if (unit_slice(fn, ranges, op)) {
+            ranges[op->dst].slice_create = true;
+            layout_root(ranges, op->dst);
+            layout_root(ranges, op->a);
+            have_slices = true;
             continue;
         }
         if (((op->op == COPY && !op->target && !op->reasons) || op->op == CLONE) && numeric_list &&
@@ -486,14 +529,35 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
         if (!r->text_group) continue;
         Range *root = &ranges[layout_root(ranges, j)];
         root->list_create |= r->list_create;
+        root->slice_create |= r->slice_create;
         root->list_blocked |= r->list_blocked || r->group || r->scalar || r->compact_word || fn->storage[j].text_home;
+    }
+    int *parents = NULL;
+    bool *blocked = NULL;
+    if (have_slices) {
+        parents = allocate((size_t)fn->slots * sizeof(*parents));
+        blocked = allocate((size_t)fn->slots * sizeof(*blocked));
+        for (Instruction *op = fn->first; op; op = op->next)
+            if (unit_slice(fn, ranges, op))
+                link_dependency(parents, layout_root(ranges, op->a), layout_root(ranges, op->dst));
+        for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+            Range *r = &ranges[j];
+            if (!r->text_group || layout_root(ranges, j) != j) continue;
+            int component = dependency_root(parents, j);
+            blocked[component] |= r->list_blocked || r->list_create == r->slice_create;
+        }
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
         Range *r = &ranges[j];
         if (!r->text_group) continue;
-        Range *root = &ranges[layout_root(ranges, j)];
-        if (root->list_create && !root->list_blocked) {
+        int home = layout_root(ranges, j);
+        Range *root = &ranges[home];
+        if (root->list_blocked || (parents && blocked[dependency_root(parents, home)])) continue;
+        if (root->list_create) {
             fn->storage[j].list_home = true;
+            r->pinned = true;
+        } else if (root->slice_create) {
+            fn->storage[j].slice_home = true;
             r->pinned = true;
         }
     }
@@ -779,14 +843,14 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
     if (whole_owner && packed_lists) {
         packed_list_homes(fn, ranges);
         for (Instruction *op = fn->first; op; op = op->next)
-            if (packed_sum(op) && !fn->storage[op->a].list_home) ranges[op->dst].pinned = true;
+            if (packed_sum(op) && !compact_list_storage(&fn->storage[op->a])) ranges[op->dst].pinned = true;
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
         Range *r = &ranges[j];
         r->available = 0;
         int origin = r->origin;
         bool local = origin > fn->arguments && origin < j;
-        fn->storage[j].packed = fn->storage[j].list_home || origin == CREATED_LIST || (local && fn->storage[origin].packed);
+        fn->storage[j].packed = compact_list_storage(&fn->storage[j]) || origin == CREATED_LIST || (local && fn->storage[origin].packed);
         fn->storage[j].inherited_layout = origin == RETURNED_LIST ||
                                          (local && fn->storage[origin].inherited_layout);
     }
@@ -1048,7 +1112,7 @@ static void persistent_registers(Instance *fn, Range *ranges, LoopWindow *loops,
         Range *r = &ranges[j];
         Storage slot = fn->storage[j];
         if (slot.reg >= LEAF_FIRST && slot.reg <= LOCAL_LAST) used |= 1u << slot.reg;
-        if (r->group || (r->pinned && !slot.packed) || slot.reg || slot.memory_operand ||
+        if (slot.slice_home || r->group || (r->pinned && !slot.packed) || slot.reg || slot.memory_operand ||
             (r->weight < 3 && (!leaf || j > fn->arguments)) || !r->first) continue;
         if (count == sizeof(small) / sizeof(*small)) {
             items = allocate(sizeof(*items) * (size_t)fn->slots);
@@ -1217,7 +1281,7 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
     if (fn->arguments || fn->tail_slots || fn->tail_loop || fn->resources || fn->needs_cleanup ||
         fn->pin_slots || fn->arrays || fn->directives || fn->receiver_result != UNKNOWN) return false;
     for (int j = 1; j < fn->slots; ++j)
-        if (ranges[j].pinned && !fn->storage[j].list_home) return false;
+        if (ranges[j].pinned && !ranges[j].compact_word && !compact_list_storage(&fn->storage[j])) return false;
     for (Instruction *op = fn->first; op; op = op->next) {
         if (op->pins || op->resource || (op->callee && !op->callee->compact_call) || op->dispatch || op->tail || path_indices(op)) return false;
         switch (op->op) {
@@ -1233,19 +1297,25 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (op->dst) return false;
             break;
         case TEXT: case DROP:
-            if (!whole_storage(fn, op->dst) && !(op->op == DROP && fn->storage[op->dst].list_home)) return false;
+            if (!whole_storage(fn, op->dst) && !(op->op == DROP && compact_list_storage(&fn->storage[op->dst]))) return false;
             break;
-        case NEW_LIST: case APPEND: case SET:
+        case NEW_LIST:
             if (!fn->storage[op->dst].list_home) return false;
             break;
+        case APPEND: case SET:
+            if (!compact_list_storage(&fn->storage[op->dst])) return false;
+            break;
+        case VIEW:
+            if (!op->scratch || !fn->storage[op->dst].slice_home || !compact_list_storage(&fn->storage[op->a])) return false;
+            break;
         case CLONE:
-            if (!fn->storage[op->dst].list_home || !fn->storage[op->a].list_home) return false;
+            if (!compact_list_storage(&fn->storage[op->dst]) || !compact_list_storage(&fn->storage[op->a])) return false;
             break;
         case REDUCE:
-            if (!packed_sum(op) || !fn->storage[op->a].list_home) return false;
+            if (!packed_sum(op) || !compact_list_storage(&fn->storage[op->a])) return false;
             break;
         case GET: case CHECK_INDEX: case PREFETCH: case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT:
-            if (!fn->storage[op->a].list_home || !op->native) return false;
+            if (!compact_list_storage(&fn->storage[op->a]) || !op->native) return false;
             break;
         case INPUT:
             if (!op->dst || fn->storage[op->dst].text_home != TEXT_HOME_OWNED) return false;
@@ -1260,14 +1330,14 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
                 !whole_storage(fn, op->a) || !whole_storage(fn, op->b)) return false;
             break;
         case PRINT:
-            if (!typed_scalar_print(op) && !whole_storage(fn, op->a) && !fn->storage[op->a].list_home) return false;
+            if (!typed_scalar_print(op) && !whole_storage(fn, op->a) && !compact_list_storage(&fn->storage[op->a])) return false;
             break;
         case LENGTH:
-            if (!whole_storage(fn, op->a) && !fn->storage[op->a].list_home) return false;
+            if (!whole_storage(fn, op->a) && !compact_list_storage(&fn->storage[op->a])) return false;
             break;
         case COPY:
             if (whole_storage(fn, op->a) && whole_storage(fn, op->dst)) break;
-            if (fn->storage[op->a].list_home && fn->storage[op->dst].list_home) break;
+            if (compact_list_storage(&fn->storage[op->a]) && compact_list_storage(&fn->storage[op->dst])) break;
             if (!op->native || vector_op(op)) return false;
             break;
         case COMPARE: case STRING_OP:
@@ -1312,7 +1382,7 @@ void assign_storage(Instance *fn, Program *program) {
     bool compact = !leaf && program->arch == ARCH_AMD64 && !program->coverage && !program->testing &&
                    descriptor_free_frame(fn, ranges);
     for (int j = compact ? 1 : 0; j < fn->slots; ++j) {
-        if (j <= fn->arguments || (ranges[j].pinned && !ranges[j].compact_word && !fn->storage[j].list_home))
+        if (j <= fn->arguments || (ranges[j].pinned && !ranges[j].compact_word && !compact_list_storage(&fn->storage[j])))
             fn->storage[j].offset = fn->full_slots++ * SLOT_SIZE;
         if (fn->storage[j].reg && fn->storage[j].reg != IMMEDIATE)
             fn->storage[j].narrow = ranges[j].narrow;
@@ -1323,7 +1393,7 @@ void assign_storage(Instance *fn, Program *program) {
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
-        if (!fn->storage[j].list_home) continue;
+        if (!compact_list_storage(&fn->storage[j])) continue;
         fn->storage[j].offset = (unsigned)packed_slot_offset(fn->full_slots, fn->whole_slots, fn->packed_slots++);
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
@@ -1334,7 +1404,7 @@ void assign_storage(Instance *fn, Program *program) {
     }
     unsigned size_bytes = (unsigned)whole_slot_offset(fn->full_slots, fn->whole_slots + 2 * fn->packed_slots + fn->static_text_slots);
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
-        if (fn->storage[j].text_home || fn->storage[j].list_home) continue;
+        if (fn->storage[j].text_home || compact_list_storage(&fn->storage[j])) continue;
         if (ranges[j].compact_word) {
             if (fn->storage[j].reg) fatal("register allocated for packed slice bounds");
             fn->storage[j].offset = size_bytes;

@@ -23,7 +23,7 @@ INVENTORY = (
      "Sound invalidation and validated reuse relative to clean compilation"),
     ("Allocator and row representation", "Lean layout models, bounded ESBMC C layout harnesses and direct C tests",
      "Relate full allocator, ownership, lifetimes and row operations to the models"),
-    ("Runtime text, collections and I/O", "C and executable conformance tests; Lean output-buffer arithmetic and bounded C span-fit and scalar cell decoding checks",
+    ("Runtime text, collections and I/O", "C and executable conformance tests; Lean output-buffer arithmetic and bounded C span-fit, scalar cell decoding and contiguous slice-layout checks",
      "Specify and verify runtime state, bounds, failure paths and host contracts"),
     ("Concurrency and task runtime", "Deterministic, sanitizer and race regression tests",
      "Memory model, scheduler assumptions and concurrent ownership"),
@@ -56,6 +56,8 @@ def commands(tool, large):
         yield [*checked, "tests/verification/rows.c"]
         yield [*checked, "tests/verification/frames.c"]
         yield [*checked, "tests/verification/scalar_cells.c"]
+        for width in (0, 1, 2, 4, 8):
+            yield [*checked, "--multi-property", "-D", f"SLICE_WIDTH={width}", "tests/verification/slices.c"]
         yield [*common, "tests/verification/floordiv.c"]
     elif tool == "eva":
         yield [*FRAMAC, "-eva", "-eva-precision", "4", "-eva-slevel", "65536", RELOCATION]

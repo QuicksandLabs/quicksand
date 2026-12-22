@@ -154,6 +154,43 @@ scan(list(int) values) {{
 }}
 scan([1,2,3,4,5,6,7,8])
 """, f"{6 * loops}\n".encode()),
+        "contiguous-slices": Case(f"""
+scan(int n) {{
+    values = [i for i in 1..64]
+    int64 total = 0
+    for i in 1..n {{
+        start = i % 8
+        part = values[start:start+16]
+        total += part.sum() + part.len()
+    }}
+    print(total)
+}}
+scan({loops})
+""", f"{sum(152 + 16 * (i % 8) for i in range(1, loops + 1))}\n".encode()),
+        "slice-output": Case(f"""
+show(int n) {{
+    values = [i % 1234 - 617 for i in 1..n]
+    part = values[1:n-1]
+    print(part)
+}}
+show({loops})
+""", ("[" + ", ".join(str(i % 1234 - 617) for i in range(2, loops)) + "]\n").encode()),
+        "contiguous-slice-mutation": Case(f"""
+scan(int n) {{
+    values = [i for i in 1..64]
+    int64 total = 0
+    for i in 1..n {{
+        start = i % 8
+        part = values[start:start+16]
+        snapshot = copy(part)
+        part[0] = 0
+        part.append(5)
+        total += part.sum() + snapshot.sum() + values[start]
+    }}
+    print(total)
+}}
+scan({loops})
+""", f"{sum(2 * (136 + 16 * (i % 8)) + 5 for i in range(1, loops + 1))}\n".encode()),
         "typed-frame-input": Case(f"""
 collect() stack(4096) {{
     int64 total = 0

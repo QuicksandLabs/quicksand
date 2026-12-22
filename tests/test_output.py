@@ -75,6 +75,33 @@ show(300)
         with open("/dev/full", "wb") as sink:
             result = subprocess.run([self.work / "main"], stdout=sink, stderr=subprocess.PIPE, timeout=10)
         self.assertEqual((result.returncode, result.stderr), (1, b"err at line 4: WriteFailed\n"))
+        reader, writer = os.pipe()
+        try:
+            os.close(reader)
+            result = subprocess.run([self.work / "main"], stdout=writer, stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual((result.returncode, result.stderr), (1, b"err at line 4: WriteFailed\n"))
+        finally:
+            os.close(writer)
+
+    def test_contiguous_slice_output_failure_keeps_reason(self):
+        self.source("""
+show(int n) {
+    xs = [i for i in 1..n]
+    selected = xs[1:]
+    print(selected)
+}
+show(300)
+""")
+        listing = self.command("build", "--asm").stdout
+        self.assertRegex(listing, rb"<rt_(?:move_)?view_packed>")
+        self.assertIn(b"<rt_print_packed_i32>", listing)
+        reader, writer = os.pipe()
+        try:
+            os.close(reader)
+            result = subprocess.run([self.work / "main"], stdout=writer, stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual((result.returncode, result.stderr), (1, b"err at line 5: WriteFailed\n"))
+        finally:
+            os.close(writer)
 
     def test_scalar_print_arguments_do_not_require_full_value_slots(self):
         self.source("""

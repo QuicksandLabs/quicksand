@@ -482,7 +482,7 @@ enum { TEXT_HOME_VALUE, TEXT_HOME_LITERAL, TEXT_HOME_OWNED, TEXT_HOME_STATIC };
 typedef struct {
     unsigned offset;
     uint8_t reg;
-    uint8_t length_reg : 5, list_home : 1;
+    uint8_t length_reg : 5, list_home : 1, slice_home : 1;
     uint8_t vector_reg;
     bool narrow : 1, packed : 1, vector : 1, inherited_layout : 1, memory_operand : 1, zero_offset : 1;
     uint8_t text_home : 2;

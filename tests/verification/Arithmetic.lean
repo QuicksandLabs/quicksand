@@ -15,6 +15,17 @@ theorem bufferedOutputByte (capacity used incoming byte : Nat)
     used + byte < capacity := by
   omega
 
+theorem contiguousSliceBounds (length first stop : Nat)
+    (firstBound : first ≤ length) (stopBound : stop ≤ length) :
+    first + (stop - first) ≤ length := by
+  omega
+
+theorem typedSliceByteBounds (length first count offset width : Nat)
+    (inside : first + count ≤ length) :
+    offset + first * width + count * width ≤ offset + length * width := by
+  rw [Nat.add_assoc, ← Nat.add_mul]
+  exact Nat.add_le_add_left (Nat.mul_le_mul_right width inside) offset
+
 theorem displacementRange (origin target : Nat) :
     (if target ≥ origin then target - origin ≤ 2147483647 else origin - target ≤ 2147483648) ↔
       -2147483648 ≤ (target : Int) - origin ∧ (target : Int) - origin ≤ 2147483647 := by
@@ -177,6 +188,14 @@ theorem wholeMoveReferences (owner : Nat) (source destination : Option Nat) :
       wholeOwnerContribution owner destination =
     wholeOwnerContribution owner none + wholeOwnerContribution owner source := by
   simp [wholeOwnerContribution]
+
+theorem sliceLastUseReferenceBalance (owner : Nat) (source destination : Option Nat) :
+    wholeOwnerContribution owner source + wholeOwnerContribution owner destination +
+      wholeOwnerContribution owner source - wholeOwnerContribution owner destination -
+      wholeOwnerContribution owner source =
+    wholeOwnerContribution owner source + wholeOwnerContribution owner destination -
+      wholeOwnerContribution owner destination := by
+  omega
 
 theorem staticTextAfterOwners (generic owned index : Nat) :
     wholeSlotOffset generic owned ≤ wholeSlotOffset generic (owned + index) := by

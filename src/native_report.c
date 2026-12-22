@@ -406,6 +406,8 @@ void native_report(Program *p, Instance *i) {
     if (i->lowered) printf("  expanded to %u operations\n", i->lowered->count);
     for (Instruction *op = i->first; op; op = op->next) {
         const char *name = native_decision(p, op);
+        if (op->op == VIEW && i->storage && i->storage[op->dst].slice_home)
+            name = "16-byte contiguous scalar slice, static stride";
         if (!name) continue;
         printf("  line %u  %s", op->token->line, name);
         if (inline_call(op)) {

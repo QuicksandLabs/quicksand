@@ -83,14 +83,14 @@ int rt_narrow##bits(State *s, Value *dst, Value *v, Value *unused, unsigned info
 }
 
 #define PACKED_WRAPPING_SUM(bits, lane) \
-uint64_t rt_wrap_packed##bits(State *s, const PackedList *v, unsigned info) { \
-    uint64_t sum = WIDE(s) && v->length >= WIDE_SUM_BYTES / sizeof(lane) ? \
-                   wide##bits(packed_data(v), v->length) : sum##bits(packed_data(v), v->length); \
+uint64_t rt_wrap_packed##bits(State *s, const unsigned char *p, size_t count, unsigned info) { \
+    uint64_t sum = WIDE(s) && count >= WIDE_SUM_BYTES / sizeof(lane) ? \
+                   wide##bits(p, count) : sum##bits(p, count); \
     return normalize(element(info), sum); \
 } \
-uint64_t rt_narrow_packed##bits(State *s, const PackedList *v, unsigned info) { \
+uint64_t rt_narrow_packed##bits(State *s, const unsigned char *p, size_t count, unsigned info) { \
     (void)s; \
-    return normalize(element(info), sum##bits(packed_data(v), v->length)); \
+    return normalize(element(info), sum##bits(p, count)); \
 }
 
 PACKED_WRAPPING_SUM(8, uint8_t)
@@ -117,11 +117,11 @@ int rt_sum_##name(State *s, Value *dst, Value *v) { \
 }
 
 #define PACKED_CHECKED_SUM(name, lane) \
-ScalarNumber rt_sum_packed_##name(State *s, const PackedList *v) { \
+ScalarNumber rt_sum_packed_##name(State *s, const unsigned char *p, size_t count) { \
     lane sum = 0; \
-    for (size_t i = 0; i < v->length; ++i) { \
+    for (size_t i = 0; i < count; ++i) { \
         lane x; \
-        __builtin_memcpy(&x, v->allocation->data + i * sizeof(x), sizeof(x)); \
+        __builtin_memcpy(&x, p + i * sizeof(x), sizeof(x)); \
         if (__builtin_add_overflow(sum, x, &sum)) { \
             failure(s, P_OVERFLOW); \
             return (ScalarNumber){.reason = P_OVERFLOW}; \
@@ -163,12 +163,12 @@ int rt_sum_##name(State *s, Value *dst, Value *v) { \
 }
 
 #define PACKED_FLOAT_SUM(name, lane) \
-ScalarNumber rt_sum_packed_##name(State *s, const PackedList *v) { \
+ScalarNumber rt_sum_packed_##name(State *s, const unsigned char *p, size_t count) { \
     (void)s; \
     lane sum = 0; \
-    for (size_t i = 0; i < v->length; ++i) { \
+    for (size_t i = 0; i < count; ++i) { \
         lane x; \
-        __builtin_memcpy(&x, v->allocation->data + i * sizeof(x), sizeof(x)); \
+        __builtin_memcpy(&x, p + i * sizeof(x), sizeof(x)); \
         sum += x; \
     } \
     return (ScalarNumber){.bits = bits_real(sum)}; \

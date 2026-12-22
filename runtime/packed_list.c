@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "slice_layout.h"
 
 static inline void store_scalar_cell(unsigned char *p, uint64_t bits, Type type) {
     switch (unqualified(type) & ~WRAP) {
@@ -14,9 +15,76 @@ static inline void store_scalar_cell(unsigned char *p, uint64_t bits, Type type)
     }
 }
 
-void release_packed(PackedList list) {
-    Allocation *owner = list.allocation;
+static void release_packed_owner(Allocation *owner) {
     if (owner && drop_reference(owner)) reclaim(owner);
+}
+
+void release_packed(PackedList list) {
+    release_packed_owner(list.allocation);
+}
+
+void release_packed_frame(const void *slots, size_t count) {
+    const unsigned char *p = slots;
+    for (size_t i = 0; i < count; ++i, p += sizeof(PackedList)) {
+        Allocation *owner;
+        __builtin_memcpy(&owner, p, sizeof(owner));
+        release_packed_owner(owner);
+    }
+}
+
+void rt_drop_slice(PackedSlice *slice) {
+    release_packed_owner(slice->allocation);
+    *slice = (PackedSlice){0};
+}
+
+void rt_copy_slice(PackedSlice *dst, const PackedSlice *src) {
+    if (dst == src) return;
+    PackedSlice slice = *src;
+    retain_reference(slice.allocation);
+    release_packed_owner(dst->allocation);
+    *dst = slice;
+}
+
+void rt_move_slice(PackedSlice *dst, PackedSlice *src) {
+    if (dst == src) return;
+    PackedSlice slice = *src;
+    *src = (PackedSlice){0};
+    release_packed_owner(dst->allocation);
+    *dst = slice;
+}
+
+static int make_contiguous_slice(State *s, PackedSlice *dst, Allocation *allocation,
+                                 uint32_t offset, uint32_t length, const int64_t *bounds, unsigned flags, bool move) {
+    SliceWindow window;
+    Reason reason = contiguous_window(length, bounds[0], bounds[1], bounds[2], flags, &window);
+    if (reason != R_OK) return failure(s, reason);
+    if (window.length) offset = slice_byte_offset(offset, window.first,
+                                                  element_bytes(element(instruction_type(flags))));
+    if (!move) retain_reference(allocation);
+    release_packed_owner(dst->allocation);
+    *dst = (PackedSlice){allocation, window.length, offset};
+    return OK;
+}
+
+int rt_view_packed(State *s, PackedSlice *dst, const PackedList *src, const int64_t *bounds, unsigned flags) {
+    return make_contiguous_slice(s, dst, src->allocation, 0, (uint32_t)src->length, bounds, flags, false);
+}
+
+int rt_view_slice(State *s, PackedSlice *dst, const PackedSlice *src, const int64_t *bounds, unsigned flags) {
+    return make_contiguous_slice(s, dst, src->allocation, src->offset, src->length, bounds, flags, false);
+}
+
+int rt_move_view_packed(State *s, PackedSlice *dst, PackedList *src, const int64_t *bounds, unsigned flags) {
+    int status = make_contiguous_slice(s, dst, src->allocation, 0, (uint32_t)src->length, bounds, flags, true);
+    if (!status) *src = (PackedList){0};
+    return status;
+}
+
+int rt_move_view_slice(State *s, PackedSlice *dst, PackedSlice *src, const int64_t *bounds, unsigned flags) {
+    if (dst == src) return rt_view_slice(s, dst, src, bounds, flags);
+    int status = make_contiguous_slice(s, dst, src->allocation, src->offset, src->length, bounds, flags, true);
+    if (!status) *src = (PackedSlice){0};
+    return status;
 }
 
 void rt_drop_packed(PackedList *list) {
@@ -60,11 +128,12 @@ int rt_clone_packed(State *s, PackedList *dst, const PackedList *src, Type type)
     return OK;
 }
 
-static int packed_room(State *s, PackedList *list, size_t extra, size_t width) {
-    size_t length = list->length, needed = length + extra;
+static int packed_room(State *s, Allocation **home, size_t length, size_t offset,
+                       size_t extra, size_t width) {
+    size_t needed = length + extra;
     if (needed > MAX_LENGTH) return failure(s, E_MEMORY);
-    Allocation *owner = list->allocation;
-    bool exclusive = owner && exclusive_owner(owner);
+    Allocation *owner = *home;
+    bool exclusive = owner && !offset && exclusive_owner(owner);
     if (exclusive && needed * width <= payload_bytes(owner)) return OK;
     if (!needed) return OK;
     size_t capacity = extra && needed < 2 * length ? 2 * length : needed;
@@ -75,21 +144,52 @@ static int packed_room(State *s, PackedList *list, size_t extra, size_t width) {
     if (remap) {
         Allocation *grown = grow_direct(s, owner, capacity * width);
         if (!grown) return failure(s, E_MEMORY);
-        list->allocation = grown;
+        *home = grown;
         return OK;
     }
     Allocation *fresh = acquire(s, capacity * width);
     if (!fresh) return failure(s, E_MEMORY);
-    move_bytes(fresh->data, packed_data(list), length * width);
-    release_packed(*list);
-    list->allocation = fresh;
+    if (length) move_bytes(fresh->data, owner->data + offset, length * width);
+    release_packed_owner(owner);
+    *home = fresh;
+    return OK;
+}
+
+int rt_clone_slice(State *s, PackedSlice *dst, const PackedSlice *src, Type type) {
+    size_t length = src->length, width = element_bytes(element(type));
+    Allocation *owner = length ? acquire(s, length * width) : NULL;
+    if (length && !owner) return failure(s, E_MEMORY);
+    if (length) move_bytes(owner->data, src->allocation->data + src->offset, length * width);
+    release_packed_owner(dst->allocation);
+    *dst = (PackedSlice){.allocation = owner, .length = (uint32_t)length};
+    return OK;
+}
+
+int rt_push_slice(State *s, PackedSlice *slice, uint64_t bits, Type type) {
+    Type item = element(type);
+    size_t width = element_bytes(item);
+    if (packed_room(s, &slice->allocation, slice->length, slice->offset, 1, width)) return ERROR;
+    slice->offset = 0;
+    store_scalar_cell(slice->allocation->data + (size_t)slice->length * width, bits, item);
+    ++slice->length;
+    return OK;
+}
+
+int rt_set_slice(State *s, PackedSlice *slice, uint64_t bits, uint64_t index, unsigned flags) {
+    int64_t pos = signed_bits(index + (flags & RELATIVE ? slice->length : 0));
+    if (pos < 0 || (size_t)pos >= slice->length) return failure(s, P_INDEX);
+    Type item = element(instruction_type(flags));
+    size_t width = element_bytes(item);
+    if (packed_room(s, &slice->allocation, slice->length, slice->offset, 0, width)) return ERROR;
+    slice->offset = 0;
+    store_scalar_cell(slice->allocation->data + (size_t)pos * width, bits, item);
     return OK;
 }
 
 int rt_push_packed(State *s, PackedList *list, uint64_t bits, Type type) {
     Type item = element(type);
     size_t width = element_bytes(item);
-    if (packed_room(s, list, 1, width)) return ERROR;
+    if (packed_room(s, &list->allocation, list->length, 0, 1, width)) return ERROR;
     store_scalar_cell(list->allocation->data + list->length * width, bits, item);
     ++list->length;
     return OK;
@@ -100,7 +200,7 @@ int rt_set_packed(State *s, PackedList *list, uint64_t bits, uint64_t index, uns
     if (pos < 0 || (size_t)pos >= list->length) return failure(s, P_INDEX);
     Type item = element(instruction_type(flags));
     size_t width = element_bytes(item);
-    if (packed_room(s, list, 0, width)) return ERROR;
+    if (packed_room(s, &list->allocation, list->length, 0, 0, width)) return ERROR;
     store_scalar_cell(list->allocation->data + (size_t)pos * width, bits, item);
     return OK;
 }
