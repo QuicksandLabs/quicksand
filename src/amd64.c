@@ -352,6 +352,16 @@ static void text_span_words(Encoder *e, int slot, unsigned pointer, unsigned len
 
 static void borrowed_span_words(Encoder *e, int slot, int32_t stride, unsigned width) {
     Storage source = e->function->storage[slot];
+    if (source.fixed_array) {
+        const Instruction *origin = source.fixed_origin;
+        size_t count = origin->imm >> 32;
+        unsigned actual_width = element_bytes(element(instruction_type(origin->imm)));
+        if (width != actual_width || (stride != DYNAMIC_BYTE_STRIDE && stride != (int32_t)width))
+            fatal("incompatible direct fixed-array argument span");
+        frame_access(e, 0x8d, AX, origin->scratch);
+        load_constant(e, DX, stride == DYNAMIC_BYTE_STRIDE ? ((uint64_t)width << 32) | count : count);
+        return;
+    }
     unsigned base = displacement(e, slot);
     frame_access(e, 0x8b, AX, base);
     if ((source.list_home || source.slice_home) && !source.borrowed_list)
@@ -2436,7 +2446,7 @@ static void function(Encoder *e, Instance *i) {
     }
     if (i->arrays) {
         for (Instruction *op = i->first; op; op = op->next) {
-            if (op->op != ARRAY_STORAGE || (op->imm & PACK_OWNED)) continue;
+            if (op->op != ARRAY_STORAGE || (op->imm & PACK_OWNED) || i->storage[op->dst].fixed_array) continue;
             frame_access(e, 0xc7, 0, op->scratch + ALLOCATION_ALIGNMENT - ALLOCATION_HEADER);
             word(e, 0);
         }

@@ -890,7 +890,8 @@ static TextOrigin *packed_argument_origins(Instance *i) {
         } else if (list_result_call(op)) {
             dst->defined = dst->whole = dst->result = true;
         } else if (list && !op->contract &&
-                   (op->op == NEW_LIST || op->op == CLONE)) {
+                   (op->op == NEW_LIST || op->op == CLONE ||
+                    (op->op == ARRAY_STORAGE && !(op->imm & PACK_LAZY)))) {
             dst->defined = dst->whole = true;
         } else if (list_preserving_mutation(op)) {
             continue;
@@ -966,7 +967,8 @@ static int32_t *packet_list_shapes(Instance *i) {
     for (Instruction *op = i->first; op; op = op->next) {
         if (!op->dst) continue;
         Type type = list_result_call(op) ? op->callee->result : instruction_type(op->imm);
-        if (!scalar_list_type(type) || (op->op != NEW_LIST && op->op != CLONE && !list_result_call(op))) continue;
+        if (!scalar_list_type(type) || (op->op != NEW_LIST && op->op != CLONE && !list_result_call(op) &&
+            (op->op != ARRAY_STORAGE || (op->imm & PACK_LAZY)))) continue;
         int root = text_origin_root(groups, op->dst);
         unsigned width = element_bytes(element(type));
         shapes[root].width = (uint8_t)width;
@@ -3341,7 +3343,7 @@ static bool fixed_array_transfer(Instance *fn, Instruction *op) {
     return op->op == COPY && scalar_list_type((Type)op->imm) && !op->native &&
            op->a > fn->arguments && op->a < fn->slots && op->dst > fn->arguments &&
            op->dst < fn->slots && op->a != op->dst && !op->b && !op->c &&
-           drop && drop->op == DROP && drop->dst == op->a &&
+           !fn->storage[op->dst].borrowed_list && drop && drop->op == DROP && drop->dst == op->a &&
            !op->target && !drop->target && !op->reasons && !drop->reasons &&
            !op->inactive && !drop->inactive && !op->pins && !drop->pins && op->profile == drop->profile;
 }
@@ -3396,12 +3398,18 @@ static void select_fixed_arrays(Instance *fn, Range *ranges, Program *program) {
         bool write = op->op == SET && op->native && !op->contract && !path_indices(op) && !op->c &&
                      scalar_list_type(instruction_type(op->imm));
         int searched = packed_search_list(op);
+        bool packet_borrow = op->op == COPY && ranges[op->dst].list_projection &&
+                             fn->storage[op->dst].borrowed_list;
         bool read = (op->native && !op->c && (op->op == GET || op->op == CHECK_INDEX ||
                      op->op == PREFETCH || op->op == LENGTH || op->op == ITER_BEGIN ||
                      op->op == ITER_END || op->op == ITER_LOAD || op->op == ITER_NEXT)) ||
-                    packed_reduction(op) || (searched && searched == op->a);
+                    packed_reduction(op) || (searched && searched == op->a) || packet_borrow;
         if (!origin_definition && !drop && !write) fixed_block_range(groups, fn->slots, op->dst, output);
-        if (!read) fixed_block_range(groups, fn->slots, op->a, input);
+        if (direct_argument_edge(op) && op->callee->typed_arguments && op->callee->typed_list_arguments &&
+            op->a > 0 && op->a < fn->slots && input <= fn->slots - op->a) {
+            for (int j = 0; j < input; ++j)
+                if (!typed_list_argument(op->callee, j)) fixed_block_range(groups, fn->slots, op->a + j, 1);
+        } else if (!read) fixed_block_range(groups, fn->slots, op->a, input);
         if (!searched || searched != op->b) fixed_block_range(groups, fn->slots, op->b, other);
         fixed_block_range(groups, fn->slots, op->c, third);
     }
@@ -3514,7 +3522,8 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (!whole_storage(fn, op->a) && !compact_list_storage(&fn->storage[op->a]) && !fn->storage[op->a].fixed_array) return false;
             break;
         case COPY:
-            if (fn->storage[op->dst].fixed_array && fn->storage[op->a].fixed_array) break;
+            if ((fn->storage[op->dst].fixed_array || fn->storage[op->dst].borrowed_list) &&
+                fn->storage[op->a].fixed_array) break;
             if (whole_storage(fn, op->a) && whole_storage(fn, op->dst)) break;
             if (compact_list_storage(&fn->storage[op->a]) && compact_list_storage(&fn->storage[op->dst])) break;
             if (!op->native || vector_op(op)) return false;

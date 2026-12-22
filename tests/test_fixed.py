@@ -81,6 +81,50 @@ print(sum(8),floats(-0.0))
         self.assertEqual(self.command("run").stdout,b"IntegerOverflow\n9 (2.5, -0.0, 2)\n")
         self.assertIn(b"direct fixed-array span",self.command("lower").stdout)
 
+    def test_fixed_array_read_only_borrow_then_mutation_and_fallback(self):
+        self.source("""
+noinline inspect(int xs[4]) { return xs[0]+xs.sum() }
+noinline dynamic(list(int) xs) { return xs[0]+xs.len() }
+noinline change(int xs[4]) { xs[0]=99; return xs[0] }
+work(int n) {
+    int values[4]=[n,2,3,4]
+    result = inspect(values)+dynamic(values)
+    values[0] = n+1
+    return result,values[0]
+}
+fallback(int n) {
+    int values[4]=[n,2,3,4]
+    return change(values),values[0]
+}
+print(work(9),fallback(9))
+""")
+        expected = b"(40, 10) (99, 9)\n"
+        for version in ("v1", "v2", "v3"):
+            self.assertEqual(self.command("run","--target="+version).stdout,expected)
+        self.assertEqual(self.command("run","--no-cache").stdout,expected)
+        report = self.command("lower").stdout
+        self.assertIn(b"noinline inspect, typed argument frame ABI, packed list arguments",report)
+        self.assertIn(b"noinline dynamic, typed argument frame ABI, packed list arguments",report)
+        self.assertIn(b"direct fixed-array store, no copy on write",report)
+        self.assertEqual(report.count(b"descriptor-free frame"),1)
+
+    def test_fixed_array_borrow_with_other_strided_callers(self):
+        self.source("""
+noinline gather(list(int) xs) { return xs[0]+xs[-1],xs.len() }
+local(int n) {
+    int xs[5] = [n,2,3,4,5]
+    return gather(xs)
+}
+strided(list(int) xs) { return gather(xs[::-2]) }
+print(local(9),strided([1,2,3,4,5,6,7]))
+""")
+        expected = b"(14, 5) (8, 4)\n"
+        self.assertEqual(self.command("run").stdout,expected)
+        self.assertEqual(self.command("run","--no-cache").stdout,expected)
+        report = self.command("lower").stdout
+        self.assertIn(b"descriptor-free frame",report)
+        self.assertIn(b"16-byte borrowed span, packed dynamic length/stride",report)
+
     def test_native_initialization_of_scalars_and_zeroes(self):
         cases = [
             ("bool", "true, false, true"),

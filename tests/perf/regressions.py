@@ -65,6 +65,16 @@ int64 total=0
 for i in 1..{loops} {{ total += work(i) }}
 print(total)
 """, f"{5 * loops * (loops + 1) // 2 + 11 * loops}\n".encode()),
+        "fixed-array-borrow-frames": Case(f"""
+noinline inspect(int values[5]) {{ return values[0]+values.sum() }}
+work(int x) {{
+    int values[5] = [x,x+1,x+2,x+3,x+4]
+    return inspect(values)
+}}
+int64 total=0
+for i in 1..{loops} {{ total += work(i) }}
+print(total)
+""", f"{6 * loops * (loops + 1) // 2 + 10 * loops}\n".encode()),
         "filter-fixed": Case(f"""
 n = {size}
 wrap int total = sum((wrap int)i * 1664525 + 1013904223 for i in 1..n if (i & 7) < 3)
