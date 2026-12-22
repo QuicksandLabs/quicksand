@@ -983,6 +983,45 @@ T pick(Box(T) first, Box(T) second) { return first.item }
         self.assertIn(b"incompatible types", self.report(source + mixed, "bad", 1).stderr)
         self.assertIn(b"incompatible generic record applications", self.report(source + different, "bad", 1).stderr)
 
+    def test_nested_generic_record_arguments_and_results_preserve_the_model(self):
+        source = """
+generic U
+struct Box { U item }
+generic T
+T nested(Box(Box(T)) box) { return box.item.item }
+generic T
+Box(T) keep_box(Box(T) box) { return box }
+show(Box(Box(int)) count, Box(Box(bool)) ready) {
+    print(nested(count), nested(ready), keep_box(count).item.item)
+}
+show(Box(Box(12)), Box(Box(true)))
+"""
+        nested = self.report(source, "nested").stdout
+        self.assertIn(b"nested(box: Box(Box(t0))) -> t0", nested)
+        kept = self.report(source, "keep_box").stdout
+        self.assertIn(b"keep_box(box: Box(t0)) -> Box(t0)", kept)
+        self.assertEqual(self.command("lower", "--principal", "keep_box", "--no-cache", "-j4").stdout, kept)
+        self.assertEqual(self.command("run").stdout, b"12 true 12\n")
+        self.assertEqual(self.command("run", "--check-principal", "show").stdout, b"12 true 12\n")
+
+    def test_nested_generic_records_reject_wrong_inner_models_or_result_types(self):
+        source = """
+generic U
+struct Box { U item }
+generic U
+struct Other { U item }
+generic T
+T nested(Box(Box(T)) box) { return box.item.item }
+"""
+        cases = (
+            "bad(Box(Other(int)) box) { return nested(box) }",
+            "generic T\nBox(T) bad(Box(T) box) { return false }",
+            "generic T\nBox(Box(T)) bad(Box(T) box) { return box }\ncall_bad(Box(int) box) { return bad(box) }",
+        )
+        for body, name in zip(cases, ("bad", "bad", "call_bad")):
+            with self.subTest(body=body):
+                self.assertIn(b"incompatible generic record applications", self.report(source + body, name, 1).stderr)
+
     def test_principal_generic_record_applications_do_not_accept_size_parameters(self):
         source = """
 generic T, N

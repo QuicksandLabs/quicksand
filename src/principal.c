@@ -1726,34 +1726,38 @@ static bool generic_variable(Type type, unsigned count) {
             list_leaf(type) == variable_type(variable_index(type)) && variable_index(type) < count);
 }
 
-static const RecordApplication *principal_application(Type type, unsigned count, bool *typed) {
+static bool principal_application(Type type, unsigned count, bool *typed, unsigned *budget) {
+    if (!*budget) return false;
+    --*budget;
     Record *r = record(type);
-    if (!r || r->type != type || !r->application || !r->application->open) return NULL;
+    if (!r || r->type != type || !r->application || !r->application->open) return false;
     const RecordApplication *app = r->application;
     Record *model = app->model;
     if (model == r || model->count > MAX_ARGS || !model->module || model->tag_type || model->constructor ||
         model->properties || model->base || model->invariants || model->destroyers || model->pool ||
         model->links || model->view_of || model->capability || model->constrained || model->dynamic)
-        return NULL;
+        return false;
     const Scheme *scheme = model_scheme(model);
     if (!scheme || scheme->dimensions || scheme->count != app->count || app->count > MAX_ARGS)
-        return NULL;
+        return false;
     bool type_field_use[MAX_ARGS] = {0};
     for (int j = 0; j < model->count; ++j) {
         const Field *field = &model->fields[j];
-        if (!field->name || field->shape || field->merged) return NULL;
+        if (!field->name || field->shape || field->merged) return false;
         if (generic_variable(field->type, app->count)) type_field_use[variable_index(field->type)] = true;
-        else if (open_type(field->type) || !principal_atom(field->type)) return NULL;
+        else if (open_type(field->type) || !principal_atom(field->type)) return false;
     }
     for (unsigned j = 0; j < app->count; ++j) {
         Type arg = app->arguments[j];
         const Formal *formal = &scheme->formals[j];
         if ((!formal->by_type && !type_field_use[j]) || formal->dimension || formal->callable ||
-            formal->bound || (arg & SIZE_ARGUMENT)) return NULL;
+            formal->bound || (arg & SIZE_ARGUMENT)) return false;
         if (generic_variable(arg, count)) typed[variable_index(arg)] = true;
-        else if (open_type(arg) || !principal_atom(arg)) return NULL;
+        else if (open_type(arg)) {
+            if (!principal_application(arg, count, typed, budget)) return false;
+        } else if (!principal_atom(arg)) return false;
     }
-    return app;
+    return true;
 }
 
 static bool supported_principal_scheme(const Function *f) {
@@ -1761,10 +1765,11 @@ static bool supported_principal_scheme(const Function *f) {
     if (!scheme) return true;
     if (scheme->dimensions || scheme->count > MAX_ARGS) return false;
     bool typed[MAX_ARGS] = {0}, application = false;
+    unsigned budget = PRINCIPAL_DEPTH * 2;
     for (int j = 0; j < f->count; ++j) {
         Type app = scheme->parameters[j].application;
         if (!app) continue;
-        if (!principal_application(app, scheme->count, typed)) return false;
+        if (!principal_application(app, scheme->count, typed, &budget)) return false;
         application = true;
     }
     if (scheme->dependent && !application) return false;
@@ -1773,13 +1778,12 @@ static bool supported_principal_scheme(const Function *f) {
         if ((!formal->by_type && !typed[j]) || !supported_principal_rule(formal->bound) || formal->dimension || formal->callable || formal->anchor < 0)
             return false;
     }
-    if (scheme->result && (list_leaf(scheme->result) != variable_type(variable_index(scheme->result)) ||
-        variable_index(scheme->result) >= scheme->count)) return false;
+    if (scheme->result && !generic_variable(scheme->result, scheme->count) &&
+        !principal_application(scheme->result, scheme->count, typed, &budget)) return false;
     for (int j = 0; j < f->count; ++j) {
         const TypePattern *p = &scheme->parameters[j];
         if (!supported_principal_rule(p->rule)) return false;
-        if (p->variable && (list_leaf(p->variable) != variable_type(variable_index(p->variable)) ||
-            variable_index(p->variable) >= scheme->count)) return false;
+        if (p->variable && !generic_variable(p->variable, scheme->count)) return false;
     }
     return true;
 }
@@ -1792,24 +1796,24 @@ static TypeTermId generic_layout(TypeSolver *s, Type pattern, const TypeTermId *
 }
 
 static TypeTermId generic_application(Inference *s, Type pattern, const TypeTermId *formals,
-                                      Function *f, Token *site, unsigned depth) {
-    bool typed[MAX_ARGS] = {0};
-    const RecordApplication *app = principal_application(pattern, f->scheme->count, typed);
-    if (!app) unsupported(site, "this generic record application in principal inference");
+                                      Module *module, Token *site, unsigned depth) {
+    if (depth >= PRINCIPAL_DEPTH) error(site, "principal inference type nesting limit reached");
+    const RecordApplication *app = record(pattern)->application;
     TypeTermId args[MAX_ARGS], fields[MAX_ARGS];
     Record *model = app->model;
     for (unsigned j = 0; j < app->count; ++j) {
         Type arg = app->arguments[j];
-        args[j] = (arg & TYPE_VARIABLE) ? generic_layout(s->solver, arg, formals, site) :
-                  concrete_shape(s, arg, f->module, site, depth + 1);
+        if (arg & TYPE_VARIABLE) args[j] = generic_layout(s->solver, arg, formals, site);
+        else if (open_type(arg)) args[j] = generic_application(s, arg, formals, module, site, depth + 1);
+        else args[j] = concrete_shape(s, arg, module, site, depth + 1);
     }
     unsigned count = 0;
     for (int j = 0; j < model->count; ++j) {
         const Field *field = &model->fields[j];
-        if (private_name(field->name) && field->scope != f->module) continue;
+        if (private_name(field->name) && field->scope != module) continue;
         TypeTermId value = (field->type & TYPE_VARIABLE) ?
             generic_layout(s->solver, field->type, args, site) :
-            concrete_shape(s, field->type, f->module, site, depth + 1);
+            concrete_shape(s, field->type, module, site, depth + 1);
         fields[count++] = type_field(s->solver, field->name, field->scope, value, false);
     }
     TypeTermId projection = type_record(s->solver, fields, count, UNKNOWN, site);
@@ -1859,7 +1863,7 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
         if (j >= visible) scope.parameters[j] = captures[j - visible];
         else if (pattern.variable) scope.parameters[j] = generic_layout(s->solver, pattern.variable, formals, a->name);
         else if (pattern.application)
-            scope.parameters[j] = generic_application(s, pattern.application, formals, f, a->name, depth);
+            scope.parameters[j] = generic_application(s, pattern.application, formals, f->module, a->name, depth);
         else if (pattern.rule && pattern.rule->kind == CALLABLE)
             scope.parameters[j] = callable_shape(s, pattern.rule, f->module, a->name, depth + 1);
         else if (pattern.rule) {
@@ -1891,8 +1895,11 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
     const TypeTerm *returned = type_term(s->solver, flow.result);
     bool returns_success = returned->kind != ATOM_SHAPE || returned->atom != NEVER;
     if (f->result || (f->scheme && f->scheme->result)) {
-        TypeTermId declared = f->result ? concrete_shape(s, f->result, f->module, f->name, depth + 1) :
-                                        generic_layout(s->solver, f->scheme->result, formals, f->name);
+        TypeTermId declared;
+        if (f->result) declared = concrete_shape(s, f->result, f->module, f->name, depth + 1);
+        else if (f->scheme->result & TYPE_VARIABLE)
+            declared = generic_layout(s->solver, f->scheme->result, formals, f->name);
+        else declared = generic_application(s, f->scheme->result, formals, f->module, f->name, depth + 1);
         type_require_subtype(s->solver, flow.result, declared, f->name);
         flow.result = declared;
     }
