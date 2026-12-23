@@ -440,6 +440,11 @@ void native_report(Program *p, Instance *i) {
             else if (op->op == ROW_EXTEND) name = "extend native unique rows";
         }
 
+        if (op->native_owner_move) name = "move private row sort buffer without retain";
+        if (op->op == ROW_ORDER && i->storage && unique_row_home(i->storage[op->a]) &&
+            i->storage[op->dst].unique_owner) name = "native unique row ordering buffer";
+        if (op->op == ROW_SORT && i->storage && unique_row_home(i->storage[op->dst]))
+            name = "stable native row permutation, statically unique owner";
         if (op->op == COPY && i->storage && i->storage[op->dst].borrowed_list &&
             native_row_home(i->storage[op->dst])) name = "16-byte compile-time read-only row loan";
         if (i->storage && native_row_home(i->storage[op->a])) {

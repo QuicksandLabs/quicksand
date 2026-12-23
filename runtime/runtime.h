@@ -756,6 +756,8 @@ int rt_insert_unique_row(State *, PackedList *, const uint64_t *, uint64_t, cons
 int rt_remove_unique_row(State *, uint64_t *, PackedList *, uint64_t, const RowLayout *, unsigned);
 int rt_clone_unique_rows(State *, PackedList *, const PackedList *, const RowLayout *);
 int rt_extend_unique_rows(State *, PackedList *, const PackedList *, const RowLayout *, const RowLayout *);
+int rt_new_unique_order(State *, PackedList *, const PackedList *, unsigned);
+int rt_sort_unique_rows(State *, PackedList *, PackedList *, const RowLayout *);
 int rt_reverse_unique_rows(State *, PackedList *, const RowLayout *);
 int rt_new_header_list(State *s, PackedList *dst, unsigned capacity);
 int rt_push_header_list(State *s, PackedList *dst, unsigned char **source);

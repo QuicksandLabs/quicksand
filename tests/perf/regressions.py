@@ -118,6 +118,23 @@ int64 total=0
 for i in 1..{loops} {{ total+=(int64)inc(p) }}
 print(*p,total,xs[2])
 """, f"{loops+2} {2*loops+loops*(loops+1)//2} {loops+2}\n".encode()),
+        "native-row-print-loan": Case(f"""
+struct Row {{ int x; int y }}
+noinline show(int n) {{
+    soa xs=[Row(n,2),Row(3,4)]
+    print(xs,xs[0])
+}}
+for i in 1..{max(1,size//4096)} {{ show(i) }}
+""", "".join(f"[Row(x={i}, y=2), Row(x=3, y=4)] Row(x={i}, y=2)\n"
+              for i in range(1,max(1,size//4096)+1)).encode()),
+        "native-row-stable-sort": Case(f"""
+struct Row {{ int key; int id }}
+soa xs=[Row((i*5)%11,i) for i in 1..{max(2,size//256)}]
+xs.sort(key = (p) {{ return p.key }})
+int64 total=0
+for i in 0..{max(2,size//256)-1} {{ total+=(int64)xs[i].id*(int64)(i+1) }}
+print(total,xs.len())
+""", f"{sum(row_id*(j+1) for j,row_id in enumerate(sorted(range(1,max(2,size//256)+1),key=lambda k:(k*5)%11)))} {max(2,size//256)}\n".encode()),
         **{f"native-row-mutation-{layout}": Case(f"""
 struct Pair {{ int x; int y }}
 noinline change(int n) {{

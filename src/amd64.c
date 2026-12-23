@@ -1441,6 +1441,45 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         store_view(e, op->dst);
         return;
     }
+    if (op->native_owner_move) {
+        Storage dst = e->function->storage[op->dst], src = e->function->storage[op->a];
+        if (op->op != COPY || !dst.list_home || !src.list_home || !dst.unique_owner || !src.unique_owner ||
+            !dst.packed || !src.packed || op->dst == op->a) fatal("invalid unique order transfer");
+        // Every destination in this compiler-generated exchange is empty:
+        // the temporary starts empty and each prior move clears its source.
+        unsigned from = displacement(e, op->a), to = displacement(e, op->dst);
+        frame_access(e, 0x8b, AX, from);
+        frame_access(e, 0x8b, DX, from + 8);
+        frame_access(e, 0x89, AX, to);
+        frame_access(e, 0x89, DX, to + 8);
+        encode(e, 0x31, 0xc0);
+        frame_access(e, 0x89, AX, from);
+        frame_access(e, 0x89, AX, from + 8);
+        return;
+    }
+    if (op->op == ROW_ORDER && unique_row_home(e->function->storage[op->a]) &&
+        e->function->storage[op->dst].unique_owner) {
+        if (op->reasons) location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        address(e, DX, op->a);
+        load_constant(e, CX, (unsigned)op->imm);
+        invoke_helper(e, op, rt_new_unique_order);
+        if (op->reasons) check(e, op->target);
+        return;
+    }
+    if (op->op == ROW_SORT && unique_row_home(e->function->storage[op->dst])) {
+        if (!e->function->storage[op->a].unique_owner) fatal("native rows require native sort order");
+        if (op->reasons) location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        row_literal_data(e, e->function->storage[op->dst].row_layout);
+        move_scalar(e, CX, DX, false);
+        address(e, DX, op->a);
+        invoke_helper(e, op, rt_sort_unique_rows);
+        if (op->reasons) check(e, op->target);
+        return;
+    }
     bool row_read = (op->op == ROW_GET || op->op == ROW_REMOVE) && native_row_home(e->function->storage[op->a]);
     bool row_write = (op->op == ROW_SET || op->op == ROW_INSERT) && unique_row_home(e->function->storage[op->dst]);
     if (row_read || row_write) {

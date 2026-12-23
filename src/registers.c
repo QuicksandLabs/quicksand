@@ -3909,6 +3909,12 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
         case ROW_CLONE: case ROW_EXTEND:
             if (!unique_row_home(fn->storage[op->dst]) || !unique_row_home(fn->storage[op->a])) return false;
             break;
+        case ROW_ORDER:
+            if (!unique_row_home(fn->storage[op->a]) || !fn->storage[op->dst].unique_owner) return false;
+            break;
+        case ROW_SORT:
+            if (!unique_row_home(fn->storage[op->dst]) || !fn->storage[op->a].unique_owner) return false;
+            break;
         case NEW_LIST:
             if (!compact_list_storage(&fn->storage[op->dst]) && !fn->storage[op->dst].header_list_home) return false;
             break;
@@ -5608,6 +5614,120 @@ static bool row_read_loan(Instance *fn, TextOrigin *groups, Instruction *copy, R
     return true;
 }
 
+typedef struct {
+    bool *slots;
+    Instruction **swaps;
+    size_t count;
+} NativeOrder;
+
+static bool index_list_copy(Instruction *op) {
+    return op && op->op == COPY && op->imm == (LIST | I32) &&
+           op->dst && op->a && !op->b && !op->c && !op->target && !op->reasons &&
+           !op->pins && !op->resource && !op->inactive;
+}
+
+static Instruction *next_index_move(Instruction *op) {
+    if (!op) return NULL;
+    return packed_owner_transfer(op) && op->next && op->next->op == DROP ? op->next->next : op->next;
+}
+
+static bool index_swap(Instruction *op) {
+    Instruction *next = next_index_move(op), *last = next_index_move(next);
+    return index_list_copy(op) && index_list_copy(next) && index_list_copy(last) &&
+           op->dst != op->a && next->a != op->a && next->a != op->dst &&
+           next->dst == op->a && last->dst == next->a && last->a == op->dst &&
+           op->profile == next->profile && op->profile == last->profile;
+}
+
+/* The stable row sort emits two equal-length private index buffers and
+ * a three-copy exchange of their owners. Prove that each buffer family
+ * has only the generated scalar reads/writes and exchange; no sharing
+ * or refcount is then necessary. */
+static NativeOrder native_order_plan(Instance *fn, TextOrigin *rows) {
+    NativeOrder plan = {0};
+    bool found = false;
+    for (Instruction *op = fn->first; op; op = op->next)
+        if (op->op == ROW_ORDER && text_origin_marked(rows, op->a)) { found = true; break; }
+    if (!found) return plan;
+    TextOrigin *groups = allocate((size_t)fn->slots * sizeof(*groups));
+    int *source = allocate((size_t)fn->slots * sizeof(*source));
+    int *first_buffer = allocate((size_t)fn->slots * sizeof(*first_buffer));
+    int *second_buffer = allocate((size_t)fn->slots * sizeof(*second_buffer));
+    unsigned char *exchanges = allocate((size_t)fn->slots);
+    unsigned char *creates = allocate((size_t)fn->slots), *sorts = allocate((size_t)fn->slots);
+    for (int j = 0; j < fn->slots; ++j) groups[j].parent = j;
+    for (Instruction *op = fn->first; op; op = op->next)
+        if (index_list_copy(op)) text_origin_link(groups, op->a, op->dst);
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->op != ROW_ORDER || !text_origin_marked(rows, op->a)) continue;
+        int root = text_origin_root(groups, op->dst);
+        if (op->imm == 1) {
+            Instruction *scratch = op->next;
+            if (!scratch || scratch->op != ROW_ORDER || scratch->imm || scratch->a != op->a ||
+                text_origin_root(groups, scratch->dst) != root) return (NativeOrder){0};
+            if (creates[root]) return (NativeOrder){0};
+            creates[root] = 1;
+            first_buffer[root] = op->dst;
+            second_buffer[root] = scratch->dst;
+            source[root] = op->a;
+            groups[root].whole = true;
+        } else {
+            if (creates[root] != 1 || source[root] != op->a) return (NativeOrder){0};
+            creates[root] = 2;
+        }
+    }
+    for (int j = 1; j <= fn->arguments; ++j)
+        if (text_origin_marked(groups, j)) return (NativeOrder){0};
+    plan.slots = allocate((size_t)fn->slots * sizeof(*plan.slots));
+    plan.swaps = allocate((size_t)fn->slots * sizeof(*plan.swaps));
+    unsigned *members = allocate((size_t)fn->slots * sizeof(*members));
+    for (int j = 1; j < fn->slots; ++j) {
+        plan.slots[j] = text_origin_marked(groups, j);
+        if (plan.slots[j]) ++members[text_origin_root(groups, j)];
+    }
+    for (Instruction *op = fn->first; op; op = op->next) {
+        bool dst = cell_group_range(groups, fn->slots, op->dst, argument_outputs(op));
+        bool a = cell_group_range(groups, fn->slots, op->a, argument_inputs(op));
+        int bn = op->op == VIEW ? 2 : op->op == DB_WRITE ? (int)op->imm :
+                 op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+        bool b = cell_group_range(groups, fn->slots, op->b, bn);
+        bool c = cell_group_range(groups, fn->slots, op->c, path_indices(op) ? (int)path_indices(op) :
+                                 op->c && vector_op(op) ? vector_slots(op, 3) : 1);
+        if (!dst && !a && !b && !c) continue;
+        if (op->pins || op->resource || b || c || path_indices(op)) return (NativeOrder){0};
+        if (dst && a && index_swap(op)) {
+            int root = text_origin_root(groups, op->a);
+            Instruction *next = next_index_move(op), *last = next_index_move(next);
+            if (plan.count >= (size_t)fn->slots || exchanges[root]++ ||
+                op->a != first_buffer[root] || next->a != second_buffer[root] ||
+                members[root] != 3) return (NativeOrder){0};
+            plan.swaps[plan.count++] = op;
+            op = last;
+            continue;
+        }
+        if (dst && !a) {
+            int root = text_origin_root(groups, op->dst);
+            if (op->op == DROP) continue;
+            if (op->op == ROW_ORDER && source[root] == op->a &&
+                ((op->imm == 1 && op->dst == first_buffer[root]) ||
+                 (!op->imm && op->dst == second_buffer[root]))) continue;
+            if (op->op == SET && op->dst == second_buffer[root] &&
+                instruction_type(op->imm) == (LIST | I32)) continue;
+        }
+        if (a && !dst && op->op == GET && instruction_type(op->imm) == (LIST | I32) &&
+            op->a == first_buffer[text_origin_root(groups, op->a)]) continue;
+        if (a && !dst && op->op == ROW_SORT) {
+            int root = text_origin_root(groups, op->a);
+            if (source[root] != op->dst || op->a != first_buffer[root] || sorts[root]++) return (NativeOrder){0};
+            continue;
+        }
+        return (NativeOrder){0};
+    }
+    for (int j = 1; j < fn->slots; ++j)
+        if (groups[j].parent == j && groups[j].whole && (creates[j] != 2 || sorts[j] != 1 || exchanges[j] != 1)) return (NativeOrder){0};
+    return plan;
+}
+
 static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget) {
     if (fn->resources || fn->needs_cleanup || fn->receiver_result || fn->pin_slots ||
         fn->external_imports || fn->external_variant || fn->function->inlining == INLINE_CALL) return;
@@ -5640,6 +5760,7 @@ static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget)
     }
     for (int j = 1; j <= fn->arguments; ++j)
         if (text_origin_marked(groups, j)) return;
+    NativeOrder order = native_order_plan(fn, groups);
     for (Instruction *op = fn->first; op; op = op->next) {
         bool dst = cell_group_range(groups, fn->slots, op->dst, argument_outputs(op));
         bool a = cell_group_range(groups, fn->slots, op->a, argument_inputs(op));
@@ -5673,12 +5794,14 @@ static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget)
         if (dst && !a) {
             switch (op->op) {
             case ROW_NEW: case ROW_APPEND: case ROW_CLEAR: case ROW_REVERSE: case ROW_INSERT: case ROW_SET: case DROP: continue;
+            case ROW_SORT: if (order.slots && order.slots[op->a]) continue; break;
             default: break;
             }
         } else if (a && !dst) {
             switch (op->op) {
             case LENGTH: case CHECK_INDEX: continue;
             case ROW_GET: case ROW_REMOVE: continue;
+            case ROW_ORDER: if (order.slots && order.slots[op->dst]) continue; break;
             case POINTER_VIEW: if (op->native_cell && projected_width(op->imm) == 1) continue; break;
             default: break;
             }
@@ -5711,6 +5834,18 @@ static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget)
         fn->storage[j].borrowed_list = loans[j];
         fn->storage[j].row_layout = (const char *)layouts[text_origin_root(groups, j)];
         ranges[j].pinned = ranges[j].length_mutated = true;
+    }
+    if (order.slots) {
+        for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+            if (!order.slots[j]) continue;
+            fn->storage[j].list_home = fn->storage[j].unique_owner = fn->storage[j].packed = true;
+            ranges[j].pinned = ranges[j].length_mutated = true;
+        }
+        for (size_t j = 0; j < order.count; ++j) {
+            Instruction *op = order.swaps[j];
+            Instruction *next = next_index_move(op), *last = next_index_move(next);
+            op->native_owner_move = next->native_owner_move = last->native_owner_move = true;
+        }
     }
 }
 

@@ -542,6 +542,29 @@ print(ps == other)
             with self.subTest(layout=layout):
                 self.output(source.replace("LAYOUT", layout), "[b, d, e, a, c] [a, b, c, d, e]\ntrue\n")
 
+    def test_native_plain_row_stable_sort_uses_private_index_owners(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.source(f"""
+struct Row {{ int x; int id }}
+n=read_int(stdin)
+{layout} xs=[Row(3,0),Row(1,1),Row(3,2),Row(2,3),Row(1,4)]
+for i in 1..n {{ xs.append(Row(i%3,i+5)) }}
+xs.sort(key = (p) {{ return p.x }})
+print(xs)
+""")
+                expected=(b"[Row(x=0, id=8), Row(x=1, id=1), Row(x=1, id=4), Row(x=1, id=6), "
+                          b"Row(x=1, id=9), Row(x=2, id=3), Row(x=2, id=7), Row(x=3, id=0), Row(x=3, id=2)]\n")
+                for target in ("v1", "v3"):
+                    self.assertEqual(self.command("run", "--target="+target, stdin=b"4\n").stdout, expected)
+                    listing=self.command("build", "--asm", "--no-cache", "--target="+target).stdout
+                    for helper in (b"<rt_new_unique_rows>", b"<rt_new_unique_order>", b"<rt_sort_unique_rows>"):
+                        self.assertIn(helper, listing)
+                    for helper in (b"<rt_rows_", b"<rt_copy_packed>", b"<rt_set_packed>"):
+                        self.assertNotIn(helper, listing)
+                    report=self.command("lower", "--target="+target).stdout
+                    self.assertEqual(report.count(b"move private row sort buffer without retain"),3)
+
     def test_order_failure_keeps_original(self):
         self.output("""
 dataclass N {

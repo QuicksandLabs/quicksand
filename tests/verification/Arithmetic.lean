@@ -968,3 +968,18 @@ theorem nativeRowLoanLifetime (born directEnd loanBorn loanEnd pc : Nat)
     ((born ≤ pc ∧ pc < directEnd) ∨ (loanBorn ≤ pc ∧ pc < loanEnd)) ↔
     (born ≤ pc ∧ pc < max directEnd loanEnd) := by
   omega
+
+-- Private sort buffer exchange: each store targets an empty owner home.
+-- The final permutation has exactly the original allocations, swapped.
+def moveOrderOwner (destination source : Option Nat) : Option (Option Nat × Option Nat) :=
+  if destination.isNone then some (source, none) else none
+
+def exchangeOrderOwners (a b : Nat) : Option (Option Nat × Option Nat × Option Nat) := do
+  let (temp, first) ← moveOrderOwner none (some a)
+  let (first, second) ← moveOrderOwner first (some b)
+  let (second, temp) ← moveOrderOwner second temp
+  return (first, second, temp)
+
+theorem nativeOrderExchange (a b : Nat) :
+    exchangeOrderOwners a b = some (some b, some a, none) := by
+  rfl

@@ -3832,6 +3832,30 @@ static void unique_plain_rows(State *s, unsigned block) {
         assert(scalar_cell_bits(data + plain_row_column(layout, capacity, j, 1), F64) == bits_real((double)k + .5));
         assert(scalar_cell_bits(data + plain_row_column(layout, capacity, j, 2), U16) == k + 3);
     }
+    PackedList order = {0};
+    assert(!rt_new_unique_order(s, &order, &list, 1));
+    assert(order.length == list.length);
+    uint32_t *indices = (uint32_t *)(void *)order.allocation->data;
+    for (uint32_t j = 0; j < order.length; ++j) assert(indices[j] == j);
+    // A reverse permutation and a nontrivial cycle both exercise the
+    // stable column permutation, preserving all fields.
+    for (uint32_t j = 0; j < order.length; ++j) indices[j] = (uint32_t)order.length - 1 - j;
+    assert(!rt_sort_unique_rows(s, &list, &order, layout));
+    assert(!rt_reverse_unique_rows(s, &list, layout));
+    for (uint32_t j = 0; j < order.length; ++j) indices[j] = j;
+    indices[0] = 1; indices[1] = 2; indices[2] = 0;
+    assert(!rt_sort_unique_rows(s, &list, &order, layout));
+    assert(scalar_cell_bits(packed_data(&list) + plain_row_column(layout, capacity, 0, 0), I32) == 5998);
+    assert(scalar_cell_bits(packed_data(&list) + plain_row_column(layout, capacity, 2, 0), I32) == 5999);
+    for (uint32_t j = 0; j < order.length; ++j) indices[j] = j;
+    indices[0] = 2; indices[1] = 0; indices[2] = 1;
+    assert(!rt_sort_unique_rows(s, &list, &order, layout));
+    for (uint32_t j = 0; j < order.length; ++j) indices[j] = j;
+    indices[1] = 0;
+    assert(rt_sort_unique_rows(s, &list, &order, layout) == PANIC && s->problem == P_INDEX);
+    assert(scalar_cell_bits(packed_data(&list) + plain_row_column(layout, capacity, 0, 0), I32) == 5999);
+    rt_catch(s, NULL);
+    rt_drop_unique_packed(&order);
     uint64_t end[] = {77, bits_real(9.5), 12};
     uint64_t out[3] = {0};
     assert(!rt_read_unique_row(s, out, &list, 0, layout, 0));
