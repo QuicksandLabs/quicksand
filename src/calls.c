@@ -113,6 +113,34 @@ static bool direct_receiver(Check *s, Node *n, Function *f) {
     return count == f->count;
 }
 
+bool owned_state(Record *r, int j) {
+    Function *f = r->callable;
+    return f && f->moves_captures && f->params[f->count - f->captures + j].reference &&
+           !pointer_type(r->fields[j].type);
+}
+
+Type capture_argument_type(Record *r, int j) {
+    Type type = r->fields[j].type;
+    return owned_state(r, j) ? borrow_pointer_type(type, 0, false, false) : type;
+}
+
+static Ref owned_capture(Check *s, Node *n, Token *field) {
+    Node *callee = n->kind == CALL ? n->a : NULL;
+    if (s->virtual_self)
+        unsupported(n->token, "a function type for a move closure that changes what it captured, call it by name");
+    if (!callee || callee->kind != IDENT)
+        unsupported(n->token, "calling a move closure that changes what it captured other than through its name");
+    Variable *v = lookup(s, callee->token, false);
+    if (!v || v->immutable)
+        error(callee->token, "calling '%s' changes the values its move closure owns, so it needs a mut binding",
+              callee->token->text);
+    Node *path = allocate(sizeof(Node));
+    *path = (Node){.kind = FIELD, .token = field, .a = callee, .name = field};
+    Node *address = allocate(sizeof(Node));
+    *address = (Node){.kind = ADDRESS_OF, .token = callee->token, .a = path};
+    return value(s, address, UNKNOWN);
+}
+
 Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first, Node *thread) {
     Record *value = s->callee_value;
     Ref callee = s->callee_ref;
@@ -285,6 +313,11 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
     }
     for (int j = 0; value && j < value->count; ++j) {
         int index = f->count - f->captures + j;
+        if (owned_state(value, j)) {
+            args[index] = owned_capture(s, n, value->fields[j].name);
+            types[index] = args[index].type;
+            continue;
+        }
         args[index] = field_ref(callee, value->fields[j]);
         if (pointer_type(args[index].type)) args[index] = pointer_value(s, args[index]);
         types[index] = value->fields[j].type;
@@ -1004,7 +1037,13 @@ Ref function_value(Check *s, Token *site, Function *f) {
         if (v->generator) error(name, "a stored generator cannot be captured");
         Node *read = allocate(sizeof(Node));
         *read = (Node){.kind = IDENT, .token = name};
-        if (param->reference && !v->reference) {
+        bool owned = param->reference && f->moves_captures && !v->reference;
+        if (owned) {
+            Token *write = v->immutable ? capture_write(f, name, true) : NULL;
+            if (write) error(write, "cannot change immutable binding '%s'", name->text);
+            v->changed = true;
+        }
+        if (param->reference && !v->reference && !owned) {
             Token *write = v->immutable ? capture_write(f, name, true) : NULL;
             if (write) error(write, "cannot change immutable binding '%s'", name->text);
             Node *address = allocate(sizeof(Node));
@@ -1015,7 +1054,7 @@ Ref function_value(Check *s, Token *site, Function *f) {
             lookup(s, name, true);
             values[j] = v->ref;
         } else values[j] = value(s, read, UNKNOWN);
-        if (param->reference) continue;
+        if (param->reference && !owned) continue;
         if (!capturable(values[j].type))
             unsupported(name, format("capturing a %s variable in a lambda", type_string(values[j].type)));
         for (Loop *loop = s->loop; loop; loop = loop->outer) {

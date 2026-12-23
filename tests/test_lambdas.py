@@ -2339,3 +2339,82 @@ class CallableFields(CompilerCase):
             images.append((self.work / "main").read_bytes())
         self.assertEqual(images[0], images[1])
         self.assertEqual(images[0], images[2])
+
+
+MOVE_CLOSURES = """
+dataclass Point { int x; int y }
+
+counter(int start) {
+    mut n = start
+    return move () {
+        n += 1
+        return n
+    }
+}
+
+fn() -> int panic stepper(int start) {
+    mut n = start
+    return move () {
+        n += 10
+        return n
+    }
+}
+
+walker(int step) {
+    mut p = Point(0, 0)
+    return move (int dx) {
+        p.x += dx * step
+        p.y += 1
+        return p.x + p.y
+    }
+}
+
+apply_twice(f, x) { return f(f(x)) }
+
+use(fn(int) -> int panic f) { return f(1) }
+
+run() {
+    mut c = counter(0)
+    mut d = c
+    print(c(), c(), d(), c())
+    mut s = stepper(5)
+    print(s(), s())
+    mut w = walker(10)
+    print(w(1), w(2), w(0))
+    let k = 5
+    mut acc = 0
+    mut add = move (int v) {
+        acc += v + k
+        return acc
+    }
+    print(add(1), add(2), acc, apply_twice(add, 1), add(0))
+    print(use(move (int v) { return v + k }))
+}
+
+run()
+"""
+
+
+class MoveClosures(CompilerCase):
+    def test_move_closures_own_and_update_their_captures(self):
+        expected = "1 2 1 3\n15 25\n11 32 33\n6 13 0 43 18\n6\n"
+        self.output(MOVE_CLOSURES, expected)
+        self.command("fmt")
+        self.assertIn("return move (int dx) {", self.path.read_text())
+        self.command("fmt", "--check")
+        self.assertEqual(self.command("run").stdout, expected.encode())
+
+    def test_rejections(self):
+        make = "counter() {\n    mut n = 0\n    return move () {\n        n += 1\n        return n\n    }\n}\n"
+        for source, message in [
+            (make + "let c = counter()\nprint(c())", "calling 'c' changes the values its move closure owns"),
+            (make + "print(counter()())", "calling a move closure that changes what it captured other than through"),
+            (make + "mut fn() -> int panic f = counter()\nprint(f())",
+             "a function type for a move closure that changes what it captured"),
+            ("f() {\n    let n = 0\n    mut g = move () { n += 1; return n }\n    print(g())\n}\nf()",
+             "cannot change immutable binding 'n'"),
+            ("f() {\n    mut n = 0\n    mut g = move () { n += 1; return n }\n    n = 4\n    print(g())\n}\nf()",
+             "changing 'n' after a lambda captured it"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)

@@ -28,7 +28,7 @@ static bool space(Token *a, Token *b, bool unary) {
     if (!a || a->kind == PART || a->kind == HOLE || b->kind == HOLE) return false;
     if (is(a, "section") && is(b, ".") && a->end < b->start) return true;
     if (a->end < b->start && is(b, "(") &&
-        (is(a, "target") || is(a, "property") || is(a, "assume") || is(a, "note"))) return true;
+        (is(a, "target") || is(a, "property") || is(a, "assume") || is(a, "note") || is(a, "move"))) return true;
     if (is(b, ",") || is(b, ";") || is(b, ")") || is(b, "]") || is(b, ".") ||
         is(b, "++") || is(b, "--") || is(b, ":") || is(b, "?")) return false;
     if (is(a, "(") || is(a, "[") || is(a, ".") || is(a, ":") || is(a, "#")) return false;

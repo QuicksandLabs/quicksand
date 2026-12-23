@@ -256,6 +256,8 @@ void checked_separation(Check *s, Node *test);
 struct Pointer *pointer_call(Check *s, Node *call, Instance *target, Ref *arguments,
                              const uint16_t *origins, bool indirect);
 Ref take_address(Check *s, Node *n);
+bool owned_state(Record *r, int j);
+Type capture_argument_type(Record *r, int j);
 Ref dereference(Check *s, Node *n);
 bool indirect_field(Node *n);
 void pointer_assign(Check *s, Node *n);

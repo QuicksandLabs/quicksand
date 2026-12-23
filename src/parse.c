@@ -949,7 +949,9 @@ static bool named_allocator(Parser *p) {
 
 static bool lambda_header(Parser *p) {
     Token *open = p->at;
-    if (!is(open, "(") || open == p->module->tokens.data || !one_of(open - 1, "= ( , [ return")) return false;
+    if (!is(open, "(") || open == p->module->tokens.data || !one_of(open - 1, "= ( , [ return move")) return false;
+    if (is(open - 1, "move") && (open - 1 == p->module->tokens.data || !one_of(open - 2, "= ( , [ return")))
+        return false;
     int depth = 0, braces = 0;
     bool has_default = false;
     Token *close = open;
@@ -971,13 +973,14 @@ static bool lambda_header(Parser *p) {
            last->kind == STRING || last->kind == CHARACTER || (has_default && !braces && one_of(last, ") ] }"));
 }
 
-static Node *lambda(Parser *p) {
+static Node *lambda(Parser *p, bool moves) {
     Token *open = p->at;
     Function *owner = p->function;
     Function *f = allocate(sizeof(Function));
     f->module = p->module;
     f->start = open;
     f->owner = owner;
+    f->moves_captures = moves;
     f->name = allocate(sizeof(Token));
     *f->name = *open;
     f->name->kind = NAME;
@@ -1015,7 +1018,12 @@ static Node *lambda(Parser *p) {
 
 static Node *primary(Parser *p) {
     Token *t = p->at;
-    if (lambda_header(p)) return lambda(p);
+    if (is(t, "move") && is(ahead(p, 1), "(")) {
+        ++p->at;
+        if (lambda_header(p)) return lambda(p, true);
+        --p->at;
+    }
+    if (lambda_header(p)) return lambda(p, false);
     if (is(t, "new") && ((ahead(p, 1)->kind == NAME && is(ahead(p, 2), "{")) || named_allocator(p))) {
         ++p->at;
         Node *n = node(NEW_NODE, t);
