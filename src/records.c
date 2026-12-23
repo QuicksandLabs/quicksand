@@ -558,6 +558,11 @@ Ref aggregate(Check *s, Node *n, Record *r) {
             if (!bindings[j]) error(t, "cannot infer type argument '%s' for %s",
                                     model->scheme->formals[j].name->text, r->name->text);
         r = record(apply_type(t, r, bindings, model->scheme->count));
+        for (int j = prefix; j < count; ++j) {
+            Record *given = record(values[j].type);
+            if (given && given->callable && callable_view_rule(r->fields[j].type))
+                values[j] = convert(s, t, values[j], r->fields[j].type, false);
+        }
         if (labels) {
             for (int j = 0; j < count; ++j)
                 if (labels[j]) query_reference(s->program, s->instance, labels[j], fields[j].name, r->fields[j].type);

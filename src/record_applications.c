@@ -469,6 +469,7 @@ void bind_pattern(Check *s, Token *site, TypeBindings bindings, Type pattern, Ty
     }
     Record *r = record(list_leaf(pattern));
     Record *other = record(type);
+    if (callable_shape(r) && other && other->callable && list_depth(pattern) == 0) return;
     if (!matches(r, other) || (type & TAINT))
         error(site, "expected %s, got %s", pattern_name(bindings.scheme, pattern), type_string(actual));
     for (unsigned j = 0; j < arity(r); ++j)
