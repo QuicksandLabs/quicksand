@@ -138,7 +138,8 @@ print(cut("abc","def",5))
                       self.command("lower").stdout)
         listing = self.command("build", "--asm", "--no-cache").stdout.decode()
         entry = int(self.code("cut").split()[0], 16)
-        drop = int(re.search(r"call 0x([0-9a-f]+) <rt_drop_whole_text>", listing)[1], 16)
+        drop = int(re.search(r"call 0x([0-9a-f]+) <rt_drop_unique_whole_text>", listing)[1], 16)
+        self.assertIn("rt_move_unique_whole_text",listing)
         self.native_entries({"cut": entry, "drop_text": drop})
         (self.work / "slice.c").write_text("""
 #include "runtime.h"

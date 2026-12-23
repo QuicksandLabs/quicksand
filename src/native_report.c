@@ -439,6 +439,8 @@ void native_report(Program *p, Instance *i) {
             name = "static table alias to owner slot, no runtime copy";
         if (op->op == COPY && i->storage && static_header_list_alias(i->storage[op->dst]))
             name = "static header list alias to owner slot, no runtime copy";
+        if (op->op == COPY && i->whole_text_borrows && i->whole_text_borrows[op->dst])
+            name = "borrow whole-text header, statically bounded lifetime";
         if (i->storage && native_table_operation(i->storage, op)) {
             bool owns_keys = native_table_owned_keys(i->storage[native_table_slot(op)]);
             bool text_items = native_text_item_table_type(native_table_operation(i->storage, op));

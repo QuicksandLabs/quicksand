@@ -721,6 +721,8 @@ struct Instance {
     Dispatch *entry_dispatch;
     Resource *resources;
     Storage *storage, *row_plan;
+    int *whole_text_borrows;
+    struct WholeTextLoanPlan *whole_text_plan;
     uint16_t *pin_slots;
     unsigned full_slots, whole_slots, unique_whole_slots, static_text_slots, borrowed_span_words, packed_slots, view_list_slots, unique_packed_slots, header_list_slots, owned_text_table_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
     Graph *graph;

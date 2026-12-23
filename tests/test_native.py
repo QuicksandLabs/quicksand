@@ -785,8 +785,8 @@ _=join("a","b")
             self.assertIn(b"<rt_drop_unique_whole_text>",asm)
             for helper in (b"<rt_move_whole_text>",b"<rt_copy_whole_text>",b"<rt_drop_whole_text>"):
                 self.assertNotIn(helper,asm)
-        # A non-transfer alias must not receive a unique destruction ABI
-        # until its separate borrow lifetime has been proven.
+        # Read-only aliases have a closed static lifetime; they borrow
+        # one header pointer and do not retain or duplicate the string.
         self.source("""
 noinline join(str a,str b) {return a+b}
 noinline length(str a) {return a.len()}
@@ -794,7 +794,44 @@ x=join("alpha","beta")
 print(x,length(x))
 """)
         self.assertEqual(self.command("run").stdout,b"alphabeta 9\n")
-        self.assertNotIn(b"statically unique result owner",self.command("lower").stdout)
+        self.assertIn(b"statically unique result owner",self.command("lower").stdout)
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_move_unique_whole_text>",asm)
+        self.assertIn(b"<rt_drop_unique_whole_text>",asm)
+        for helper in (b"<rt_move_whole_text>",b"<rt_copy_whole_text>",b"<rt_drop_whole_text>"):
+            self.assertNotIn(helper,asm)
+        (self.work / "main").unlink(missing_ok=True)
+        self.reject("""
+noinline join(str a,str b) {return a+b}
+x=join("alpha","beta")
+y=x
+y += "!"
+print(x,y)
+""","use of moved value")
+
+    def test_unique_whole_text_arguments_across_read_only_call_loops(self):
+        self.source("""
+noinline widen(tainted str text) { return utf16(text) }
+noinline narrow(tainted utf16 text) { return str(text) }
+noinline length(tainted utf16 text) { return text.len() }
+consume() {
+    text = read_line(stdin)
+    tainted wrap int total = 0
+    for i in 1..16 {
+        wide = widen(text)
+        total += (tainted wrap int)(length(wide) + narrow(wide).len())
+    }
+    print(total & 2147483647, text)
+}
+consume()
+""")
+        self.assertEqual(self.command("run",stdin="hé𐐨\n".encode()).stdout,"176 hé𐐨\n".encode())
+        report=self.command("lower").stdout
+        self.assertGreaterEqual(report.count(b"statically unique result owner"),2)
+        self.assertIn(b"borrow whole-text header, statically bounded lifetime",report)
+        asm=self.command("build","--asm","--no-cache").stdout
+        for helper in (b"<rt_copy_whole_text>",b"<rt_move_whole_text>",b"<rt_drop_whole_text>"):
+            self.assertNotIn(helper,asm)
 
     def test_text_slice_last_use_before_growth(self):
         self.source("""

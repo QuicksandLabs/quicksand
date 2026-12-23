@@ -94,7 +94,7 @@ print(value)
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
         for helper in (b"<rt_reverse_native_byte>", b"<rt_reverse_native8>", b"<rt_reverse_native16>"):
-            self.assertIn(helper, listing)
+            self.assertTextHelper(helper, listing)
         self.assertNotIn(b"<rt_reversed>", listing)
         self.assertEqual(self.command("run").stdout, "𐀀é 𐀀é dcb\nOutOfMemory\néX\n".encode())
 

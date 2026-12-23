@@ -2139,7 +2139,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (op->op == COPY && (text_home || e->function->storage[op->a].text_home)) {
         unsigned source_home = e->function->storage[op->a].text_home;
         if ((text_home == TEXT_HOME_STATIC && (source_home == TEXT_HOME_STATIC || source_home == TEXT_HOME_LITERAL)) ||
-            (text_home == TEXT_HOME_BORROWED_HEADER && source_home == TEXT_HOME_BORROWED_HEADER)) {
+            (text_home == TEXT_HOME_BORROWED_HEADER &&
+             (source_home == TEXT_HOME_BORROWED_HEADER ||
+              (source_home == TEXT_HOME_OWNED && e->function->whole_text_borrows &&
+               e->function->whole_text_borrows[op->dst] && e->function->storage[op->a].unique_owner)))) {
             whole_text_pointer(e, AX, op->a);
             store_scalar(e, op->dst, AX);
             return;
