@@ -853,7 +853,7 @@ typedef struct {
     struct TrialSuite *trials;
     Instance *instances, *main, *lemmas;
     Function *principal_function;
-    bool skip_type_seed, explain_type_seed;
+    bool skip_type_seed, explain_type_seed, require_algebraic_result;
     struct InstanceChunk *instance_chunk;
     Dispatch *dispatches, *cpu_dispatches;
     struct CodeSections *sections;

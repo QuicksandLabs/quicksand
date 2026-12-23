@@ -50,6 +50,7 @@ void prepare_contexts(Program *p);
 void check_mocks(Program *p, Instance *test);
 Instance *mock_contract(Program *p, Function *f, Type *args, int depth, Context *context, unsigned profile);
 Context *function_context(Program *p, Function *f, Context *incoming);
+bool context_has_mocks(Context *context);
 bool context_matches(Program *p, Instance *i, Context *context);
 const char *context_key(Instance *i);
 const char *context_label(Instance *i, ContextPosition position, void *data);

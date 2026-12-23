@@ -93,9 +93,12 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     } else if (!f->implicit && !f->test &&
                (!program->skip_type_seed || program->explain_type_seed)) {
         bool recursive = false;
-        instance->seed_result = principal_result_seed(program, f, instance->args, type_arguments(instance), &recursive,
+        instance->seed_result = principal_result_seed(program, f, instance->args, type_arguments(instance), instance->context, &recursive,
             program->explain_type_seed ? &instance->principal_gap : NULL);
         if (instance->seed_result) instance->result = instance->seed_result;
+        else if (program->require_algebraic_result)
+            error(f->name, "unresolved algebraic result for '%s': %s", f->name->text,
+                  instance->principal_gap ? instance->principal_gap : "no principal representation");
     } else if (program->explain_type_seed) {
         instance->principal_gap = "declaration outside the current principal result inference";
     }
@@ -340,7 +343,7 @@ Instance *specialize_layout(Program *program, Function *f, Type *args, int depth
             i->recursive = true;
             if (!i->result && !program->skip_type_seed) {
                 bool recursive = false;
-                Type seed = principal_result_seed(program, f, i->args, type_arguments(i), &recursive,
+                Type seed = principal_result_seed(program, f, i->args, type_arguments(i), i->context, &recursive,
                     program->explain_type_seed ? &i->principal_gap : NULL);
                 if (recursive) i->result = i->seed_result = seed;
             }

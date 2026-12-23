@@ -9,6 +9,8 @@
 #include "listing.h"
 #include "proof.h"
 #include "principal.h"
+#include "generic.h"
+#include "context.h"
 #include "lean.h"
 #include "notebook.h"
 #include "doc.h"
@@ -184,7 +186,7 @@ static int compile(Program *program, int argc, char **argv) {
     const char *topic = NULL;
     bool layout = equal(command, "layout");
     bool lower = lean || prove || hint || layout || equal(command, "lower") || equal(command, "bounds") || equal(command, "stack");
-    bool forms = false, inference_report = false;
+    bool forms = false, inference_report = false, inference_all = false;
     bool check = equal(command, "check") || equal(command, "lint");
     program->querying = equal(command, "query");
     program->proof_report = prove || program->querying;
@@ -235,8 +237,12 @@ static int compile(Program *program, int argc, char **argv) {
             program->examples = true;
         } else if (equal(arg, "--no-type-seed")) {
             program->skip_type_seed = true;
-        } else if (equal(command, "lower") && equal(arg, "--inference")) {
+        } else if (equal(arg, "--require-algebraic-result")) {
+            program->require_algebraic_result = true;
+            program->explain_type_seed = true;
+        } else if (equal(command, "lower") && (equal(arg, "--inference") || equal(arg, "--inference-all"))) {
             inference_report = true;
+            inference_all = equal(arg, "--inference-all");
             program->explain_type_seed = true;
         } else if ((build || check || equal(command, "run")) && equal(arg, "--check-principal")) {
             if (principal_check || ++i == argc || !*argv[i] || argv[i][0] == '-')
@@ -352,7 +358,10 @@ static int compile(Program *program, int argc, char **argv) {
     }
     if (principal && forms) fatal("--principal cannot be combined with --forms");
     if (inference_report && (forms || principal)) fatal("--inference needs its own report");
-    if (principal || principal_check || program->skip_type_seed || inference_report) program->no_cache = true;
+    if (program->require_algebraic_result && program->skip_type_seed)
+        fatal("--require-algebraic-result conflicts with --no-type-seed");
+    if (principal || principal_check || program->skip_type_seed || inference_report || program->require_algebraic_result)
+        program->no_cache = true;
     if (notebook && (!path || !notebook_path(path))) fatal("expected a .q.md notebook");
     if (interleave && patch) fatal("--interleave and --patch require separate checks");
     if (program->trial_options && program->trial_options->replay && program->no_cache)
@@ -507,10 +516,20 @@ static int compile(Program *program, int argc, char **argv) {
     if (lower) {
         if (inference_report) {
             for (Instance *i = program->instances; i; i = i->next) {
-                if (!i->retained || i->function->implicit || i->function->name->source != &program->root->source)
-                    continue;
+                if (!i->retained || i->function->implicit ||
+                    (!inference_all && i->function->name->source != &program->root->source)) continue;
                 printf("%s: %s result %s\n", i->function->name->text,
                        i->seed_result ? (i->recursive ? "recursive seed" : "algebraic") : "checked", type_string(i->result));
+                if (inference_all) {
+                    Token *name = i->function->name;
+                    printf("  inference instance: %s:%u:%u\t%s(", name->source->path, name->line, name->column, name->text);
+                    for (int j = 0; j < i->function->count; ++j) {
+                        printf("%s%s", j ? ", " : "", type_string(i->args[j]));
+                        uint32_t shape = parameter_shape(i, j);
+                        if (shape) printf("[%u]", shape);
+                    }
+                    printf(")\t%s\n", context_key(i));
+                }
                 if (!i->seed_result && i->principal_gap)
                     printf("  inference gap: %s\n", i->principal_gap);
             }

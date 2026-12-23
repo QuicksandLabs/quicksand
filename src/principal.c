@@ -2208,6 +2208,7 @@ typedef struct {
     void (*set_outputs)(void *, uint64_t);
     unsigned (*return_result)(void *, const FlowBinding *, Node *, unsigned);
     bool (*redeclare)(void *, const FlowBinding *, Type, Token *);
+    ResultFlow (*apply_scope)(void *, const FlowBinding *, Node *, unsigned, unsigned);
 } FlowDriver;
 
 static void flow_set_outputs(const FlowDriver *driver, void *state, uint64_t assigned) {
@@ -2398,6 +2399,12 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             if (checked.returned) merge_result(driver, driver_state, &flow, checked.result, n->token);
             flow.complete = checked.complete;
             flow.assigned = checked.assigned;
+        } else if (n->kind == APPLY && driver->apply_scope) {
+            ResultFlow applied = driver->apply_scope(driver_state, bindings, n, depth, loops);
+            if (!applied.valid) return (ResultFlow){0};
+            if (applied.returned) merge_result(driver, driver_state, &flow, applied.result, n->token);
+            flow.complete = applied.complete;
+            flow.assigned = applied.assigned;
         } else if (n->kind == BECOME && driver->tail_result) {
             unsigned type = driver->tail_result(driver_state, bindings, n, depth);
             merge_result(driver, driver_state, &flow, type, n->token);
@@ -3002,12 +3009,14 @@ static unsigned symbolic_tail_result(void *state, const FlowBinding *locals, Nod
 }
 
 static ResultFlow symbolic_loop_body(void *, const FlowBinding *, Node *, unsigned, unsigned);
+static ResultFlow symbolic_apply_scope(void *, const FlowBinding *, Node *, unsigned, unsigned);
 
 static const FlowDriver symbolic_driver = {
     symbolic_expression, symbolic_evaluate, symbolic_tuple_binding, symbolic_iterate, symbolic_loop_bound, symbolic_test, symbolic_store, symbolic_update, symbolic_write_place, symbolic_annotation, symbolic_freeze,
     symbolic_join, symbolic_step, symbolic_reject, symbolic_match_statement, symbolic_predicate_clause, symbolic_bare_result, symbolic_bind_iteration, symbolic_atomic_declaration,
     symbolic_tail_result, symbolic_precheck, symbolic_loop_body, symbolic_fixed_binding,
-    symbolic_assigned_outputs, symbolic_set_outputs, symbolic_return_result, symbolic_redeclare
+    symbolic_assigned_outputs, symbolic_set_outputs, symbolic_return_result, symbolic_redeclare,
+    symbolic_apply_scope
 };
 
 static ResultFlow symbolic_loop_body(void *state, const FlowBinding *bindings, Node *body,
@@ -3015,6 +3024,20 @@ static ResultFlow symbolic_loop_body(void *state, const FlowBinding *bindings, N
     SymbolicDriver driver = *(SymbolicDriver *)state;
     driver.scope.in_loop = true;
     return collect_flow(&symbolic_driver, &driver, driver.scope.function, bindings, body, depth, loops);
+}
+
+static ResultFlow symbolic_apply_scope(void *state, const FlowBinding *bindings, Node *n,
+                                       unsigned depth, unsigned loops) {
+    SymbolicDriver *driver = state;
+    Inference *s = driver->inference;
+    if (!n->a || n->a->kind != BLOCK || n->a->mode)
+        unsupported(n->token, "this apply body in principal inference");
+    // Result constraints are still the ordinary lexical body constraints.
+    // The concrete context checker resolves the installed handlers and
+    // resource behavior; keep that effect row explicitly open.
+    type_effect_add(s->solver, driver->scope.effects, 0, true);
+    return collect_flow(&symbolic_driver, driver, driver->scope.function, bindings,
+                        n->a->a, depth + 1, loops);
 }
 
 static ResultFlow symbolic_precheck(void *state, const FlowBinding *bindings, Node *n,
@@ -3863,13 +3886,13 @@ static Type solve_result_seed(TypeSolver *solver, void *context) {
 }
 
 Type principal_result_seed(Program *p, Function *f, const Type *args, const Type *size_inputs,
-                           bool *recursive, const char **gap) {
+                           Context *context, bool *recursive, const char **gap) {
     *recursive = false;
     if (gap) *gap = NULL;
-    if (p->skip_type_seed || p->contexts || p->library || p->cpu_regions ||
+    if (p->skip_type_seed || context_has_mocks(context) || p->library || p->cpu_regions ||
         f->implicit || f->test || f->result || (f->scheme && f->scheme->result)) {
         if (gap) *gap = p->skip_type_seed ? "disabled by --no-type-seed" :
-            p->contexts ? "context specializations are not inferred by the principal pass" :
+            context_has_mocks(context) ? "mocked call replacement is not inferred by the principal pass" :
             p->library ? "library specialization is not inferred by the principal pass" :
             p->cpu_regions ? "CPU-region specialization is not inferred by the principal pass" :
             "declaration outside the current principal result inference";

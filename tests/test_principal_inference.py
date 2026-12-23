@@ -22,6 +22,34 @@ print(read(true), read(false), choose(true, 9), choose(false, 9))
         self.command("build", "--no-cache")
         self.assertEqual(reference, (self.work / "main").read_bytes())
 
+    def test_principal_results_with_scheduler_and_apply_contexts(self):
+        source = """
+identity(x) {return x}
+work(int n) {
+    apply (budget=Fuel(100)) {
+        mut i=0
+        while i<n {i++}
+        return i
+    }
+}
+pair(int n) {
+    first=spawn identity(n)
+    second=spawn identity(true)
+    return await first,await second
+}
+apply (sched=Scheduler(threads=2)) {print(pair(5),work(3))}
+apply (sched=Scheduler(threads=3)) {print(pair(6),work(4))}
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        for entry in (b"identity: algebraic result int", b"identity: algebraic result bool",
+                      b"pair: algebraic result (int, bool)",b"work: algebraic result int"):
+            self.assertIn(entry,report)
+        self.assertIn(b"inference instance:",report)
+        self.assertNotIn(b"inference gap:",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"(5, true) 3\n(6, true) 4\n")
+        self.command("build","--no-type-seed","--require-algebraic-result",status=1)
+
     def test_default_authoritative_generic_capture_method_and_builtin_results(self):
         self.source("""
 generic T

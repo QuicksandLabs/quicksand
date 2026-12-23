@@ -402,6 +402,10 @@ Context *function_context(Program *p, Function *f, Context *context) {
     return context;
 }
 
+bool context_has_mocks(Context *context) {
+    return context && context->mocks;
+}
+
 static Function *resolved(Context *c, Function *f) {
     if (c) {
         for (Mock *m = c->mocks; m; m = m->next)
