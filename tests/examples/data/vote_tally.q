@@ -14,3 +14,4 @@ for name, n in counts.items().sorted() {
     print(name, n)
 }
 print(counts.items())
+print(tally(["fir", "fir"]).items())

@@ -725,6 +725,10 @@ for name, age in pairs { print(name, age) }
 ages["cy"] = 41
 print(pairs.len(), ages.items().len(), ages.items().sorted(reverse = true))
 """, "[(ana, 30), (ben, 25)] [ana, ben] [30, 25]\nana 30\nben 25\n2 3 [(cy, 41), (ben, 25), (ana, 30)]\n")
+        self.output("""
+make(int n) { return {"x": n, "y": n * 2} }
+print(make(3).items(), {1: 2}.items(), make(1).items().len())
+""", "[(x, 3), (y, 6)] [(1, 2)] 2\n")
         self.reject("s = {1, 2}\nprint(s.items())", "unknown method 'items' on set(int)")
 
     def test_for_generator_bounds_count_yields_not_source_items(self):

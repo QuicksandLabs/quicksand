@@ -487,9 +487,19 @@ static Token *hidden_token(Token *site, const char *text) {
     return name;
 }
 
-static Ref table_items(Check *s, Node *n) {
+Ref table_items(Check *s, Node *n, Ref source) {
     Token *site = n->name;
     Token *key = hidden_token(site, "item key"), *item = hidden_token(site, "item value");
+    Variable *scope = s->vars;
+    if (source.type) {
+        Token *name = hidden_token(site, "item source");
+        declare(s, name, source, true);
+        Node *receiver = allocate(2 * sizeof(Node));
+        receiver[0] = (Node){.kind = IDENT, .token = name};
+        receiver[1] = *n;
+        receiver[1].a = receiver;
+        n = receiver + 1;
+    }
     Node *nodes = allocate(6 * sizeof(Node));
     Node *read_key = nodes, *read_item = nodes + 1, *first = nodes + 2, *second = nodes + 3;
     Node *pair = nodes + 4, *list = nodes + 5;
@@ -501,7 +511,9 @@ static Ref table_items(Check *s, Node *n) {
     Node *names = allocate(sizeof(Node));
     *names = (Node){.kind = IDENT, .token = item};
     *list = (Node){.kind = COMPREHENSION, .token = site, .mode = BUILD_LIST, .a = pair, .b = n, .name = key, .d = names};
-    return value(s, list, UNKNOWN);
+    Ref result = value(s, list, UNKNOWN);
+    leave(s, scope);
+    return result;
 }
 
 static void print_value(Check *s, Token *t, int display, Ref v) {
@@ -1443,7 +1455,7 @@ Ref method(Check *s, Node *n, Type expected) {
         }
     }
     if (is(t, "items") && !n->b && table_type(stored_type(s, n->a)) && table_item(stored_type(s, n->a)))
-        return table_items(s, n);
+        return table_items(s, n, (Ref){0});
     if (list_mutator(t)) {
         Node *base = n->a;
         while (base->kind == INDEX) base = base->a;
