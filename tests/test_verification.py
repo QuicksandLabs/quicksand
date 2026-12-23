@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from verification.run import claim_cache_command, native_claim_cache_available, commands, main, run_checked_command, run_command, verified
 from verification.proof_cache import ProofCache, local_sources
-from verification.value_inventory import inventory
+from verification.value_inventory import inventory, OWNERSHIP_TOKENS
 from verification.final_bytes import source_literal, source_arithmetic, source_identity, source_increment, source_binary_sum, source_binary_operation, source_choose, fixture, changed, model_environment, proof_batches, prove_batch, MODEL, LEAN_COMMIT
 
 
@@ -53,6 +53,15 @@ class Verification(unittest.TestCase):
             (root / "src" / "layout.h").write_text('#define SIZE 8\n')
             (root / "runtime" / "types.c").write_text('uint64_t x;')
             self.assertEqual(inventory(root)["totals"], {"Value": 0, "SLOT_SIZE": 0})
+
+    def test_ownership_inventory_counts_runtime_operations(self):
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "runtime").mkdir()
+            (root / "runtime" / "refs.c").write_text('/* retain_reference */ drop_reference(p); retain_reference(p); "exclusive_owner";\n')
+            report = inventory(root, OWNERSHIP_TOKENS)
+            self.assertEqual(report["totals"], {"retain_reference": 1, "drop_reference": 1, "exclusive_owner": 0, "reference_count": 0, "SHARED_REFERENCES": 0})
 
     def test_binary_sum_source_witness_and_certificate(self):
         source=b"noinline sum_two(int x, int y) { return x+y }\nmain() { return sum_two(40,2) }\n"

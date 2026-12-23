@@ -35,7 +35,7 @@ IMAGES = build/base.o build/avx2.o build/team.o build/team_avx2.o \
          build/numa.o build/numa_avx2.o build/numa_team.o build/numa_team_avx2.o
 
 .DELETE_ON_ERROR:
-.PHONY: test-c sanitize-c all clean install test sanitize race fuzz examples verify bench bench-compile bench-regressions quick quick-unit quick-fuzz quick-proof release-build release-check value-inventory value-free
+.PHONY: test-c sanitize-c all clean install test sanitize race fuzz examples verify bench bench-compile bench-regressions quick quick-unit quick-fuzz quick-proof release-build release-check value-inventory value-free ownership-inventory ownership-static
 all: qs
 
 build:
@@ -280,6 +280,12 @@ value-inventory:
 
 value-free:
 	python3 -B tests/verification/value_inventory.py --require-zero
+
+ownership-inventory:
+	python3 -B tests/verification/value_inventory.py --ownership
+
+ownership-static:
+	python3 -B tests/verification/value_inventory.py --ownership --require-zero
 
 verify: $(if $(filter --inventory,$(VERIFY_ARGS)),,qs)
 	python3 -B tests/verification/run.py $(VERIFY_ARGS)
