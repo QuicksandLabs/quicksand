@@ -268,22 +268,69 @@ print(ys[0],ys[-1],xs[1],xs.len(),ys.len())
                     self.assertNotIn(b"<rt_view>", asm)
                     self.assertIn(b"independent native row snapshot, source layout preserved", self.command("lower","--target="+target).stdout)
 
-    def test_native_aos_read_only_slice_borrows_pointer_and_count(self):
-        self.source("""
-struct Row { int x; double y }
+    def test_native_read_only_row_slice_borrows_without_copy(self):
+        source="""
+struct Row { uint8 id; double v; int x }
 n=read_int(stdin)
-aos xs=[Row(1,2.5),Row(3,4.5),Row(5,6.5)]
-ys=xs[n:]
-print(ys[0],ys[-1],ys.len(),xs[1])
+LAYOUT xs=[Row((uint8)(i&255),(double)i+0.25,i) for i in 0..1000]
+ys=xs[n:-1]
+print(ys[0],ys[-1],ys[0].id,ys[-1].x,ys.len(),xs[-1].x)
+"""
+        for layout in (*LAYOUTS, "aosoa(256)"):
+            with self.subTest(layout=layout):
+                self.source(source.replace("LAYOUT",layout))
+                for target in ("v1", "v3"):
+                    self.assertEqual(self.command("run","--target="+target,stdin=b"299\n").stdout,
+                        b"Row(id=43, v=299.25, x=299) Row(id=231, v=999.25, x=999) 43 999 701 1000\n")
+                    asm=self.command("build","--asm","--no-cache","--target="+target).stdout
+                    aos = layout in ("aos","aosoa(1)")
+                    for helper in ((b"<rt_view_unique_aos_rows>",b"<rt_read_aos_row_span>") if aos else
+                                   (b"<rt_view_anchored_rows>",b"<rt_read_anchored_row>")):
+                        self.assertIn(helper,asm)
+                    self.assertNotIn(b"<rt_snapshot_unique_rows>",asm)
+                    self.assertNotIn(b"<rt_rows_",asm)
+
+    def test_native_nested_row_slices_track_original_source_and_alias_generations(self):
+        for layout in (*LAYOUTS,"aosoa(256)"):
+            with self.subTest(layout=layout):
+                prefix=f"""
+struct Row {{ int x; double y }}
+n=read_int(stdin)
+{layout} xs=[Row(i,(double)i+0.25) for i in 0..12]
+a=xs[n:]
+b=a[1:-1]
+"""
+                self.source(prefix+"print(b[0],b[-1],b.len(),a.len(),xs[-1])")
+                self.assertEqual(self.command("run",stdin=b"4\n").stdout,
+                                 b"Row(x=5, y=5.25) Row(x=11, y=11.25) 7 9 Row(x=12, y=12.25)\n")
+                aos=layout in ("aos","aosoa(1)")
+                listing=self.command("build","--asm","--no-cache").stdout
+                self.assertIn(b"<rt_subview_aos_rows>" if aos else b"<rt_subview_anchored_rows>",listing)
+                self.assertNotIn(b"<rt_snapshot_unique_rows>",listing)
+                self.source(prefix+"""
+xs[n+1].x=99
+print(b[0],b[-1],b.len(),xs[n+1])
 """)
-        for target in ("v1", "v3"):
-            self.assertEqual(self.command("run","--target="+target,stdin=b"1\n").stdout,
-                             b"Row(x=3, y=4.5) Row(x=5, y=6.5) 2 Row(x=3, y=4.5)\n")
-            asm=self.command("build","--asm","--no-cache","--target="+target).stdout
-            self.assertIn(b"<rt_view_unique_aos_rows>",asm)
-            self.assertIn(b"<rt_read_aos_row_span>",asm)
-            self.assertNotIn(b"<rt_snapshot_unique_rows>",asm)
-            self.assertNotIn(b"<rt_rows_",asm)
+                self.assertEqual(self.command("run",stdin=b"4\n").stdout,
+                                 b"Row(x=5, y=5.25) Row(x=11, y=11.25) 7 Row(x=99, y=5.25)\n")
+                listing=self.command("build","--asm","--no-cache").stdout
+                self.assertIn(b"<rt_snapshot_aos_row_span>" if aos else b"<rt_snapshot_anchored_rows>", listing)
+                self.assertNotIn(b"<rt_rows_",listing)
+                # The first alias dies before a source mutation, but its
+                # second alias remains live and must preserve the snapshot.
+                self.source(f"""
+struct Row {{ int x; int y }}
+n=read_int(stdin)
+{layout} xs=[Row(1,2),Row(3,4),Row(5,6)]
+ys=xs[n:]
+z=ys
+print(ys[0].x)
+xs[1].x=99
+print(z[0],xs[1])
+""")
+                self.assertEqual(self.command("run",stdin=b"1\n").stdout,
+                                 b"3\nRow(x=3, y=4) Row(x=99, y=4)\n")
+                self.assertIn(b"<rt_snapshot_unique_rows>", self.command("build","--asm","--no-cache").stdout)
 
     def test_native_row_snapshot_is_charged_at_formation(self):
         source="""

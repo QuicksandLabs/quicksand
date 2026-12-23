@@ -11,13 +11,14 @@ typedef struct {
     int move_from, move_to;       // a proven sole-owner transfer
     int destroy;                  // destruction/replacement of one logical slot
     bool read, invalidates;       // a read of this group and a possible source change
+    bool shares;                  // proven read-only alias forks the generation
 } SnapshotNode;
 
 /* Explore each reachable instruction / owning binding / invalidation
  * state. State is entirely compiler data. If a source change can reach
  * a subsequent use of the current snapshot, it needs independent bytes.
- * A transfer changes the owning binding; dropping or replacing that
- * binding ends this generation. The caller supplies exactly 2*n*m
+ * A transfer changes the owning binding; a read-only alias forks the
+ * tracked binding. Dropping or replacing that binding ends its use. The caller supplies exactly 2*n*m
  * state entries, and each is enqueued at most once. Invalid graph
  * metadata conservatively requires a copy. */
 static inline bool snapshot_graph_requires_copy(const SnapshotNode *graph, size_t n, size_t m,
@@ -39,19 +40,25 @@ static inline bool snapshot_graph_requires_copy(const SnapshotNode *graph, size_
         if (node.move_to == (int)binding && node.move_from != (int)binding) continue;
         bad |= node.invalidates;
         if (bad && node.read) return true;
+        size_t fork = m;
         if (node.move_from == (int)binding) {
             if (node.move_to < 0 || (size_t)node.move_to >= m) return true;
-            binding = (size_t)node.move_to;
+            if (node.shares) fork = (size_t)node.move_to;
+            else binding = (size_t)node.move_to;
         }
         int edges[] = {node.next, node.branch};
-        for (unsigned j = 0; j < 2; ++j) {
-            if (edges[j] < 0) continue;
-            if ((size_t)edges[j] >= n) return true;
-            size_t next = (binding * n + (size_t)edges[j]) * 2 + bad;
-            if (!seen[next]) {
-                if (end >= states) return true;
-                seen[next] = 1;
-                queue[end++] = next;
+        size_t bindings[] = {binding, fork};
+        for (unsigned k = 0; k < 2; ++k) {
+            if (bindings[k] >= m) continue;
+            for (unsigned j = 0; j < 2; ++j) {
+                if (edges[j] < 0) continue;
+                if ((size_t)edges[j] >= n) return true;
+                size_t next = (bindings[k] * n + (size_t)edges[j]) * 2 + bad;
+                if (!seen[next]) {
+                    if (end >= states) return true;
+                    seen[next] = 1;
+                    queue[end++] = next;
+                }
             }
         }
     }

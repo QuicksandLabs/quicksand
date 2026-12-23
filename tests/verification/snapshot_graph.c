@@ -19,6 +19,7 @@ int main(void) {
         nodes[j].read = (bits >> j) & 1;
         nodes[j].invalidates = (bits >> (j+NODES)) & 1;
     }
+    nodes[1].shares = (bits >> (2 * NODES)) & 1;
     unsigned char seen[STATES];
     size_t queue[STATES];
     bool copy = snapshot_graph_requires_copy(nodes, NODES, OWNERS, 0, 0, seen, queue);
@@ -33,6 +34,10 @@ int main(void) {
         unsigned out = move ? (unsigned)node.move_to : owner;
         if (node.next >= 0) reach[state] |= (uint16_t)(1u << ((out * NODES + (unsigned)node.next) * 2 + bad));
         if (node.branch >= 0) reach[state] |= (uint16_t)(1u << ((out * NODES + (unsigned)node.branch) * 2 + bad));
+        if (move && node.shares) {
+            if (node.next >= 0) reach[state] |= (uint16_t)(1u << ((owner * NODES + (unsigned)node.next) * 2 + bad));
+            if (node.branch >= 0) reach[state] |= (uint16_t)(1u << ((owner * NODES + (unsigned)node.branch) * 2 + bad));
+        }
     }
     for (unsigned k = 0; k <= STATES; ++k)
         for (unsigned j = 0; j <= STATES; ++j)

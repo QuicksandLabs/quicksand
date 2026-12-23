@@ -572,6 +572,7 @@ typedef struct {
         struct { uint32_t slice_width; uint32_t fixed_count; };
         Instruction *literal, *fixed_origin;
         const char *row_layout;
+        const struct RowBorrow *row_borrow;
         struct {
             int base;
             unsigned displacement;

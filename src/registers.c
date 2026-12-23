@@ -2630,7 +2630,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             int slot = op->op == ROW_GET || op->op == POINTER_VIEW ? op->a :
                        op->op == ROW_SET ? op->dst : 0;
             if (slot && native_row_home(fn->storage[slot]))
-                op->text = (char *)fn->storage[slot].row_layout;
+                op->text = (char *)native_row_layout(fn->storage[slot]);
         }
     }
     if (whole_text && (text_views || slice_results)) mark_text_views(fn, ranges);
@@ -2872,7 +2872,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             } else if (op->op == VIEW && op->row_slice_plan) {
                 ranges[op->dst].pinned = ranges[op->a].pinned = true;
                 for (int j = 0; j < 2; ++j) touch(&ranges[op->b + j], pc, block, weight, false);
-                if (fn->call_stack_bytes < 16) fn->call_stack_bytes = 16;
+                unsigned outgoing = op->row_slice_plan == SLICE_COPY && row_anchor_home(fn->storage[op->a]) ? 32 : 16;
+                if (fn->call_stack_bytes < outgoing) fn->call_stack_bytes = outgoing;
             } else if ((op->op == ROW_APPEND || op->op == ROW_SET || op->op == ROW_INSERT) && unique_row_home(fn->storage[op->dst])) {
                 ranges[op->dst].pinned = true;
                 unsigned count = (unsigned)row_slots(op, 1);
@@ -2887,7 +2888,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 unsigned count = (unsigned)row_slots(op, 0);
                 for (unsigned j = 0; j < count; ++j)
                     touch(&ranges[op->dst + (int)j], pc, block + 1, weight, true);
-                unsigned outgoing = (unsigned)typed_argument_bytes(count);
+                unsigned outgoing = (unsigned)typed_argument_bytes(count) +
+                    (row_anchor_home(fn->storage[op->a]) ? 16 : 0);
                 if (fn->call_stack_bytes < outgoing) fn->call_stack_bytes = outgoing;
             } else if (whole_owner && op->op == APPEND && fn->storage[op->dst].header_list_home) {
                 ranges[op->dst].pinned = true;
@@ -3936,7 +3938,7 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (!packed_mutation_list(op) || !compact_list_storage(&fn->storage[packed_mutation_list(op)])) return false;
             break;
         case VIEW:
-            if (op->row_slice_plan && unique_row_home(fn->storage[op->a]) && native_row_home(fn->storage[op->dst])) break;
+            if (op->row_slice_plan && native_row_home(fn->storage[op->a]) && native_row_home(fn->storage[op->dst])) break;
             if (op->slice_plan && (compact_list_storage(&fn->storage[op->a]) ||
                 fn->storage[op->a].fixed_array) && compact_list_storage(&fn->storage[op->dst])) break;
             if (text_range_home(fn->storage[op->dst]) && whole_storage(fn, op->a)) break;
@@ -4146,7 +4148,8 @@ static void outgoing_frames(Instance *fn) {
         else if (native_format_words(op) && fn->storage[op->dst].text_home ==
                  (op->imm >> 16 ? TEXT_HOME_STATIC : TEXT_HOME_OWNED))
             bytes = (unsigned)typed_argument_bytes(native_format_words(op));
-        else if (op->op == VIEW && op->row_slice_plan) bytes = 16;
+        else if (op->op == VIEW && op->row_slice_plan)
+            bytes = op->row_slice_plan == SLICE_COPY && row_anchor_home(fn->storage[op->a]) ? 32 : 16;
         else if (op->op == VIEW && (fn->storage[op->dst].borrowed_list || op->slice_plan == SLICE_COPY ||
                                       text_range_home(fn->storage[op->dst])) && !op->scratch) bytes = 16;
         else if (op->op == TEXT_JOIN && fn->storage[op->dst].text_home == TEXT_HOME_OWNED && !whole_join_direct(fn, op))
@@ -4154,7 +4157,8 @@ static void outgoing_frames(Instance *fn) {
         else if ((op->op == ROW_APPEND || op->op == ROW_INSERT || (op->op == ROW_SET && !op->native)) && unique_row_home(fn->storage[op->dst]))
             bytes = (unsigned)typed_argument_bytes((unsigned)row_slots(op, 1));
         else if ((op->op == ROW_REMOVE || (op->op == ROW_GET && !op->native)) && native_row_home(fn->storage[op->a]))
-            bytes = (unsigned)typed_argument_bytes((unsigned)row_slots(op, 0));
+            bytes = (unsigned)typed_argument_bytes((unsigned)row_slots(op, 0)) +
+                    (row_anchor_home(fn->storage[op->a]) ? 16 : 0);
         else if (op->op == TASK_SPAWN && op->callee->task_word_packet)
             bytes = (unsigned)typed_argument_packet_bytes(0, (size_t)op->callee->arguments);
         else if (op->op == INVOKE && op->callee->compact_call) bytes = scalar_call_stack(op->callee);
@@ -4412,7 +4416,8 @@ static bool snapshot_group_access(TextOrigin *groups, int slots, int first, int 
     return false;
 }
 
-static bool snapshot_cfg_copy(Instance *fn, TextOrigin *groups, int destination, int source, size_t *remaining) {
+static bool snapshot_cfg_copy(Instance *fn, TextOrigin *groups, int destination, int source,
+                              Instruction *formation, size_t *remaining) {
     size_t n = 0, m = 0;
     for (Instruction *op = fn->first; op; op = op->next) ++n;
     int *binding = allocate((size_t)fn->slots * sizeof(*binding));
@@ -4466,9 +4471,10 @@ static bool snapshot_cfg_copy(Instance *fn, TextOrigin *groups, int destination,
                  op->c && vector_op(op) ? vector_slots(op, 3) : 1, destination)));
         if (op->op == DROP && op->dst && binding[op->dst] >= 0) node->destroy = binding[op->dst];
         else if (cell_source_copy(op) && op->dst && binding[op->dst] >= 0) {
-            if (transfer && binding[op->a] >= 0) {
+            if (binding[op->a] >= 0 && (transfer || row_record((Type)op->imm))) {
                 node->move_from = binding[op->a];
                 node->move_to = binding[op->dst];
+                node->shares = !transfer;
             } else node->destroy = binding[op->dst];
         } else if ((op->op == VIEW || op->op == NEW_LIST || op->op == ARRAY_STORAGE || op->op == CLONE || op->op == ROW_NEW || op->op == ROW_CLONE) &&
                    op->dst && binding[op->dst] >= 0) node->destroy = binding[op->dst];
@@ -4476,7 +4482,7 @@ static bool snapshot_cfg_copy(Instance *fn, TextOrigin *groups, int destination,
     pc = 0;
     for (Instruction *op = fn->first; op; op = op->next, ++pc)
         if (op->op == VIEW && snapshot_operand_root(groups, fn->slots, op->dst) == destination &&
-            snapshot_operand_root(groups, fn->slots, op->a) == source) {
+            (formation ? op == formation : snapshot_operand_root(groups, fn->slots, op->a) == source)) {
             if (states > *remaining) return true;
             *remaining -= states;
             if (snapshot_graph_requires_copy(graph, n, m, pc + 1 < n ? (int)pc + 1 : -1,
@@ -4538,7 +4544,7 @@ static CellSlice *plan_cell_slices(Instance *fn, TextOrigin *groups, bool *valid
         size_t remaining = (size_t)budget * 16;
         for (size_t k = 0; k < count; ++k) {
             int j = selected[k];
-            if (!plans[j].copy) plans[j].copy = snapshot_cfg_copy(fn, groups, j, plans[j].source, &remaining);
+            if (!plans[j].copy) plans[j].copy = snapshot_cfg_copy(fn, groups, j, plans[j].source, NULL, &remaining);
         }
         return plans;
     }
@@ -5771,30 +5777,39 @@ static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget,
     }
     Instruction **views = NULL;
     unsigned char *view_kind = NULL;
+    int *anchors = NULL;
     if (allow_views) {
         if (fn->has_handlers) return;
         views = allocate((size_t)fn->slots * sizeof(*views));
         view_kind = allocate((size_t)fn->slots);
+        anchors = allocate((size_t)fn->slots * sizeof(*anchors));
         bool any = false;
         for (Instruction *op = fn->first; op; op = op->next) {
             if (op->op != VIEW || !text_origin_marked(groups, op->a)) continue;
             int source = text_origin_root(groups, op->a), root = text_origin_root(groups, op->dst);
             // One snapshot generation per selected group, with a closed
-            // statically known source shape; no borrowed subview chain yet.
-            if (source == root || layouts[root] || !layouts[source] || views[source]) return;
+            // statically known source shape.
+            if (source == root || layouts[root] || !layouts[source]) return;
             views[root] = op;
             layouts[root] = layouts[source];
             groups[root].whole = true;
             any = true;
         }
         if (!any) return;
-        for (int j = 1; j < fn->slots; ++j) {
-            Instruction *op = views[j];
-            if (!op) continue;
+        // Process in formation order. A borrowed parent contributes its
+        // original static owner; check descendant uses against that owner,
+        // not only the lifetime of the intermediate window binding.
+        for (Instruction *op = fn->first; op; op = op->next) {
+            if (op->op != VIEW || !text_origin_marked(groups, op->dst)) continue;
+            int root = text_origin_root(groups, op->dst);
+            if (views[root] != op) return;
             int source = text_origin_root(groups, op->a);
-            bool copy = snapshot_cfg_copy(fn, groups, j, source, &remaining);
-            if (!copy && layouts[j]->block != 1) return; // noncontiguous physical row views not yet migrated
-            view_kind[j] = copy ? SLICE_COPY : SLICE_BORROW;
+            if (views[source] && !view_kind[source]) return;
+            int anchor = view_kind[source] == SLICE_BORROW ? anchors[source] : op->a;
+            int anchor_root = text_origin_root(groups, anchor);
+            bool copy = snapshot_cfg_copy(fn, groups, root, anchor_root, op, &remaining);
+            view_kind[root] = copy ? SLICE_COPY : SLICE_BORROW;
+            anchors[root] = copy ? op->dst : anchor;
         }
     }
     for (int j = 1; j <= fn->arguments; ++j)
@@ -5815,9 +5830,9 @@ static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget,
             int ar = op->a ? text_origin_root(groups, op->a) : 0;
             bool dspan = dst && view_kind[dr] == SLICE_BORROW;
             bool aspan = a && view_kind[ar] == SLICE_BORROW;
-            if (op->op == VIEW && dst && a && views[dr] == op && !aspan) continue;
+            if (op->op == VIEW && dst && a && views[dr] == op) continue;
             if (dspan || aspan) {
-                if (dspan && aspan && row_owner_copy(op) && packed_owner_transfer(op)) continue;
+                if (dspan && aspan && row_owner_copy(op)) continue;
                 if (dspan && !a && op->op == DROP) continue;
                 if (aspan && !dst && (op->op == LENGTH || op->op == CHECK_INDEX || op->op == ROW_GET)) continue;
                 return;
@@ -5879,6 +5894,7 @@ static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget,
             *link = op->next;
         } else link = &op->next;
     }
+    RowBorrow **borrows = views ? allocate((size_t)fn->slots * sizeof(*borrows)) : NULL;
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
         if (!text_origin_marked(groups, j)) continue;
         int root = text_origin_root(groups, j);
@@ -5887,7 +5903,13 @@ static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget,
         fn->storage[j].unique_owner = !loans[j] && !span;
         fn->storage[j].borrowed_list = loans[j] || span;
         fn->storage[j].slice_home = span;
-        fn->storage[j].row_layout = (const char *)layouts[root];
+        if (span) {
+            if (!borrows[root]) {
+                borrows[root] = allocate(sizeof(RowBorrow));
+                *borrows[root] = (RowBorrow){layouts[root], anchors[root]};
+            }
+            fn->storage[j].row_borrow = borrows[root];
+        } else fn->storage[j].row_layout = (const char *)layouts[root];
         ranges[j].pinned = ranges[j].length_mutated = true;
     }
     if (views)

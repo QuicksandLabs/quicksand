@@ -1443,26 +1443,43 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     if (op->op == VIEW && op->row_slice_plan) {
         Storage source = e->function->storage[op->a], destination = e->function->storage[op->dst];
-        if (!unique_row_home(source) || (op->row_slice_plan == SLICE_BORROW ? !row_span_home(destination) : !unique_row_home(destination)) ||
-            e->function->call_stack_bytes < 16 || e->temporary_stack)
+        bool copy = op->row_slice_plan == SLICE_COPY, parent_span = row_span_home(source);
+        bool anchored = row_anchor_home(source);
+        unsigned prefix = copy && anchored ? 16 : 0;
+        unsigned reserve = prefix + 16;
+        if (!native_row_home(source) || (copy ? !unique_row_home(destination) : !row_span_home(destination)) ||
+            e->function->call_stack_bytes < reserve || e->temporary_stack)
             fatal("native row slice escaped its static plan");
-        adjust_frame(e, 16, true);
-        e->temporary_stack = 16;
+        adjust_frame(e, reserve, true);
+        e->temporary_stack = reserve;
+        if (prefix) {
+            unsigned base = displacement(e, op->a);
+            for (unsigned j = 0; j < 2; ++j) {
+                frame_access(e, 0x8b, AX, base + j * sizeof(uint64_t));
+                encode(e, 0x48, 0x89);
+                address_bytes(e, SP, AX, j * sizeof(uint64_t));
+            }
+        }
         for (unsigned j = 0; j < 2; ++j) {
             load_scalar(e, AX, op->b + (int)j);
             encode(e, 0x48, 0x89);
-            address_bytes(e, SP, AX, j * sizeof(uint64_t));
+            address_bytes(e, SP, AX, prefix + j * sizeof(uint64_t));
         }
         if (op->reasons) location(e, op->token);
         runtime_context(e, op);
-        row_literal_data(e, source.row_layout);
+        row_literal_data(e, (const char *)native_row_layout(source));
         move_scalar(e, 9, DX, false);
         address(e, SI, op->dst);
-        address(e, DX, op->a);
+        address(e, DX, prefix ? source.row_borrow->owner : op->a);
         encode(e, 0x48, 0x89, 0xe1);
         load_constant(e, 8, (unsigned)op->imm);
-        invoke_helper(e, op, op->row_slice_plan == SLICE_COPY ? rt_snapshot_unique_rows : rt_view_unique_aos_rows);
-        adjust_frame(e, 16, false);
+        size_t helper;
+        if (copy) helper = parent_span ? (anchored ? rt_snapshot_anchored_rows : rt_snapshot_aos_row_span) :
+                                        rt_snapshot_unique_rows;
+        else if (parent_span) helper = anchored ? rt_subview_anchored_rows : rt_subview_aos_rows;
+        else helper = row_anchor_home(destination) ? rt_view_anchored_rows : rt_view_unique_aos_rows;
+        invoke_helper(e, op, helper);
+        adjust_frame(e, reserve, false);
         e->temporary_stack = 0;
         if (op->reasons) check(e, op->target);
         return;
@@ -1510,9 +1527,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     bool row_write = (op->op == ROW_SET || op->op == ROW_INSERT) && unique_row_home(e->function->storage[op->dst]);
     if (row_read || row_write) {
         int owner = row_read ? op->a : op->dst;
-        const char *layout = e->function->storage[owner].row_layout;
+        Storage home = e->function->storage[owner];
+        const char *layout = (const char *)native_row_layout(home);
+        bool anchored = row_read && row_anchor_home(home);
+        unsigned leading = anchored ? 16 : 0;
         unsigned count = (unsigned)row_slots(op, row_read ? 0 : 1);
-        unsigned reserve = (unsigned)typed_argument_bytes(count);
+        unsigned reserve = (unsigned)typed_argument_bytes(count) + leading;
         if (reserve > e->function->call_stack_bytes || e->temporary_stack)
             fatal("invalid native row field packet");
         adjust_frame(e, reserve, true);
@@ -1527,19 +1547,34 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (op->reasons) location(e, op->token);
         runtime_context(e, op);
         row_literal_data(e, layout);
-        move_scalar(e, 8, DX, false);
-        move_scalar(e, CX, AX, false);
-        if (row_read) {
-            encode(e, 0x48, 0x89, 0xe6);
-            address(e, DX, owner);
+        if (anchored) {
+            // Split-row slice stores only logical first/count. The owner
+            // slot is a static compiler fact, not a runtime reference.
+            move_scalar(e, 9, DX, false);
+            move_scalar(e, 8, AX, false);
+            address(e, DX, home.row_borrow->owner);
+            address(e, CX, owner);
+            encode(e, 0x48, 0x8d);
+            address_bytes(e, SP, SI, leading);
+            load_constant(e, AX, (unsigned)op->imm);
+            encode(e, 0x48, 0x89);
+            address_bytes(e, SP, AX, 0);
+            invoke_helper(e, op, rt_read_anchored_row);
         } else {
-            address(e, SI, owner);
-            encode(e, 0x48, 0x89, 0xe2);
+            move_scalar(e, 8, DX, false);
+            move_scalar(e, CX, AX, false);
+            if (row_read) {
+                encode(e, 0x48, 0x89, 0xe6);
+                address(e, DX, owner);
+            } else {
+                address(e, SI, owner);
+                encode(e, 0x48, 0x89, 0xe2);
+            }
+            load_constant(e, 9, (unsigned)op->imm);
+            invoke_helper(e, op, row_read ? (op->op == ROW_REMOVE ? rt_remove_unique_row :
+                                            row_span_home(home) ? rt_read_aos_row_span : rt_read_unique_row) :
+                                           (op->op == ROW_INSERT ? rt_insert_unique_row : rt_write_unique_row));
         }
-        load_constant(e, 9, (unsigned)op->imm);
-        invoke_helper(e, op, row_read ? (op->op == ROW_REMOVE ? rt_remove_unique_row :
-                                        row_span_home(e->function->storage[owner]) ? rt_read_aos_row_span : rt_read_unique_row) :
-                                       (op->op == ROW_INSERT ? rt_insert_unique_row : rt_write_unique_row));
         if (row_read) {
             if (op->reasons) {
                 Label *ok = allocate(sizeof(Label));
@@ -1551,7 +1586,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             }
             for (unsigned j = 0; j < count; ++j) {
                 encode(e, 0x48, 0x8b);
-                address_bytes(e, SP, AX, j * sizeof(uint64_t));
+                address_bytes(e, SP, AX, leading + j * sizeof(uint64_t));
                 store_scalar(e, op->dst + (int)j, AX);
             }
         }

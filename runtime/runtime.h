@@ -56,6 +56,13 @@ typedef struct {
     size_t length;
 } BorrowedSpan;
 
+/* A split-row view of a compiler-known local owner needs no owner
+ * pointer: only its first logical row and count cross runtime code. */
+typedef struct {
+    size_t first, length;
+} RowWindow;
+
+
 typedef struct {
     uintptr_t address;
     size_t length;
@@ -753,6 +760,12 @@ int rt_push_unique_rows(State *, PackedList *, const RowLayout *, const uint64_t
 int rt_snapshot_unique_rows(State *, PackedList *, const PackedList *, const int64_t *, unsigned, const RowLayout *);
 int rt_view_unique_aos_rows(State *, BorrowedSpan *, const PackedList *, const int64_t *, unsigned, const RowLayout *);
 int rt_read_aos_row_span(State *, uint64_t *, const BorrowedSpan *, uint64_t, const RowLayout *, unsigned);
+int rt_view_anchored_rows(State *, RowWindow *, const PackedList *, const int64_t *, unsigned, const RowLayout *);
+int rt_read_anchored_row(State *, uint64_t *, const PackedList *, const RowWindow *, uint64_t, const RowLayout *, unsigned);
+int rt_subview_aos_rows(State *, BorrowedSpan *, const BorrowedSpan *, const int64_t *, unsigned, const RowLayout *);
+int rt_subview_anchored_rows(State *, RowWindow *, const RowWindow *, const int64_t *, unsigned, const RowLayout *);
+int rt_snapshot_aos_row_span(State *, PackedList *, const BorrowedSpan *, const int64_t *, unsigned, const RowLayout *);
+int rt_snapshot_anchored_rows(State *, PackedList *, const PackedList *, const int64_t *, unsigned, const RowLayout *);
 int rt_read_unique_row(State *, uint64_t *, const PackedList *, uint64_t, const RowLayout *, unsigned);
 int rt_write_unique_row(State *, PackedList *, const uint64_t *, uint64_t, const RowLayout *, unsigned);
 int rt_insert_unique_row(State *, PackedList *, const uint64_t *, uint64_t, const RowLayout *, unsigned);

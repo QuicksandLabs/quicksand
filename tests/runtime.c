@@ -3840,11 +3840,31 @@ static void unique_plain_rows(State *s, unsigned block) {
     assert(!rt_read_unique_row(s, snapshot_item, &snapshot, 0, layout, 0) && snapshot_item[0] == 5971);
     assert(!rt_read_unique_row(s, snapshot_item, &snapshot, 2, layout, 0) && snapshot_item[0] == 5969);
     rt_drop_unique_packed(&snapshot);
+    RowWindow anchored = {0};
+    assert(!rt_view_anchored_rows(s, &anchored, &list, window, 0, layout));
+    assert(anchored.first == 28 && anchored.length == 3);
+    assert(!rt_read_anchored_row(s, snapshot_item, &list, &anchored, 2, layout, 0) && snapshot_item[0] == 5969);
+    assert(rt_read_anchored_row(s, snapshot_item, &list, &anchored, 3, layout, 0) == PANIC && s->problem == P_INDEX);
+    rt_catch(s, NULL);
+    RowWindow sub = {0};
+    int64_t inner[] = {1,3};
+    assert(!rt_subview_anchored_rows(s, &sub, &anchored, inner, 0, layout));
+    assert(sub.first == 29 && sub.length == 2);
+    int64_t combined[] = {(int64_t)sub.first,(int64_t)sub.length,0,2};
+    assert(!rt_snapshot_anchored_rows(s, &snapshot, &list, combined, 0, layout));
+    assert(!rt_read_unique_row(s, snapshot_item, &snapshot, 0, layout, 0) && snapshot_item[0] == 5970);
+    rt_drop_unique_packed(&snapshot);
     if (block == 1) {
         BorrowedSpan view = {0};
         assert(!rt_view_unique_aos_rows(s, &view, &list, window, 0, layout));
         assert(view.length == 3 && view.data == packed_data(&list) + 28 * layout->pitch);
         assert(!rt_read_aos_row_span(s, snapshot_item, &view, 2, layout, 0) && snapshot_item[0] == 5969);
+        BorrowedSpan child = {0};
+        assert(!rt_subview_aos_rows(s, &child, &view, inner, 0, layout));
+        assert(child.length == 2 && child.data == view.data + layout->pitch);
+        assert(!rt_snapshot_aos_row_span(s, &snapshot, &child, (int64_t[]){0,2}, 0, layout));
+        assert(!rt_read_unique_row(s, snapshot_item, &snapshot, 0, layout, 0) && snapshot_item[0] == 5970);
+        rt_drop_unique_packed(&snapshot);
     }
     PackedList order = {0};
     assert(!rt_new_unique_order(s, &order, &list, 1));

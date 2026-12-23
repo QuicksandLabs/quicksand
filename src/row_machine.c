@@ -127,6 +127,9 @@ int unique_row_address(Encoder *e, const RowLayout *layout, unsigned field, unsi
 int row_address(Encoder *e, Instruction *op, Label *shared, unsigned *offset) {
     int slot = op->op == ROW_GET ? op->a : op->dst;
     const RowLayout *layout = (const RowLayout *)op->text;
+    if (row_anchor_home(e->function->storage[slot]))
+        return unique_row_address(e, layout, (unsigned)row_column(op),
+                                  displacement(e, e->function->storage[slot].row_borrow->owner), offset);
     if (row_span_home(e->function->storage[slot]))
         return row_layout_address(e, layout, (unsigned)row_column(op), NULL, offset);
     if (native_row_home(e->function->storage[slot]))

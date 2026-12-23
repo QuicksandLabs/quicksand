@@ -1,7 +1,6 @@
 #define QS_INLINE_HEAP_QUERY
 #include "runtime.h"
 #include "scalar_cell.h"
-#include "slice_layout.h"
 
 /* Only statically selected plain rows use this ABI. All row leaves are
  * scalar, with layout and ownership determined by the compiler. The owner
@@ -169,7 +168,7 @@ int rt_remove_unique_row(State *s, uint64_t *output, PackedList *list, uint64_t 
 
 // Layout compatibility (same leaves and column shapes) is established by
 // the compiler. Only the physical blocking policy can differ.
-static void copy_rows(PackedList *dst, const PackedList *src, size_t start, size_t first,
+static void copy_rows(PackedList *dst, const PackedList *src, size_t start,
                       const RowLayout *out, const RowLayout *in, size_t count) {
     if (!count) return;
     size_t out_capacity = plain_row_capacity(out, payload_bytes(dst->allocation));
@@ -177,17 +176,17 @@ static void copy_rows(PackedList *dst, const PackedList *src, size_t start, size
     unsigned char *to = dst->allocation->data;
     const unsigned char *from = src->allocation->data;
     if (out->block == 1 && in->block == 1) {
-        move_bytes(to + start * out->pitch, from + first * in->pitch, count * out->pitch);
+        move_bytes(to + start * out->pitch, from, count * out->pitch);
         return;
     }
     for (unsigned j = 0; j < out->count; ++j) {
         size_t width = out->columns[j].width;
         if (!out->block && !in->block) {
             move_bytes(to + plain_row_column(out, out_capacity, start, j),
-                       from + plain_row_column(in, in_capacity, first, j), count * width);
+                       from + plain_row_column(in, in_capacity, 0, j), count * width);
         } else for (size_t k = 0; k < count; ++k) {
             move_bytes(to + plain_row_column(out, out_capacity, start + k, j),
-                       from + plain_row_column(in, in_capacity, first + k, j), width);
+                       from + plain_row_column(in, in_capacity, k, j), width);
         }
     }
 }
@@ -195,7 +194,7 @@ static void copy_rows(PackedList *dst, const PackedList *src, size_t start, size
 int rt_clone_unique_rows(State *s, PackedList *dst, const PackedList *src, const RowLayout *layout) {
     PackedList copy = {0};
     if (rt_new_unique_rows(s, &copy, layout, src->length)) return ERROR;
-    copy_rows(&copy, src, 0, 0, layout, layout, src->length);
+    copy_rows(&copy, src, 0, layout, layout, src->length);
     copy.length = src->length;
     rt_move_unique_packed(dst, &copy);
     return OK;
@@ -205,48 +204,8 @@ int rt_extend_unique_rows(State *s, PackedList *dst, const PackedList *src,
                          const RowLayout *out, const RowLayout *in) {
     size_t old = dst->length, extra = src->length;
     if (reserve_rows(s, dst, out, extra)) return ERROR;
-    copy_rows(dst, src, old, 0, out, in, extra);
+    copy_rows(dst, src, old, out, in, extra);
     dst->length = old + extra;
-    return OK;
-}
-
-int rt_snapshot_unique_rows(State *s, PackedList *dst, const PackedList *src, const int64_t *bounds,
-                            unsigned flags, const RowLayout *layout) {
-    SliceWindow w;
-    Reason reason = contiguous_window((uint32_t)src->length, bounds[0], bounds[1], flags, &w);
-    if (reason != R_OK) return failure(s, reason);
-    PackedList copy = {0};
-    if (rt_new_unique_rows(s, &copy, layout, w.length)) return ERROR;
-    copy_rows(&copy, src, 0, w.first, layout, layout, w.length);
-    copy.length = w.length;
-    rt_move_unique_packed(dst, &copy);
-    return OK;
-}
-
-int rt_view_unique_aos_rows(State *s, BorrowedSpan *dst, const PackedList *src, const int64_t *bounds,
-                           unsigned flags, const RowLayout *layout) {
-    SliceWindow w;
-    Reason reason = contiguous_window((uint32_t)src->length, bounds[0], bounds[1], flags, &w);
-    if (reason != R_OK) return failure(s, reason);
-    const unsigned char *data = src->allocation ? src->allocation->data : NULL;
-    if (w.first && data) data += (size_t)w.first * layout->pitch;
-    *dst = (BorrowedSpan){data, w.length};
-    return OK;
-}
-
-int rt_read_aos_row_span(State *s, uint64_t *dst, const BorrowedSpan *span, uint64_t raw,
-                        const RowLayout *layout, unsigned flags) {
-    int64_t pos = signed_bits(raw + (flags & RELATIVE ? span->length : 0));
-    if (pos < 0 || (uint64_t)pos >= span->length) return failure(s, P_INDEX);
-    const unsigned char *row = span->data + (size_t)pos * layout->pitch;
-    const RowLeaf *leaves = row_leaves(layout);
-    unsigned column = flags / ROW_COLUMN;
-    unsigned first = column ? layout->columns[column - 1].first : 0;
-    unsigned count = column ? layout->columns[column - 1].slots : layout->slots;
-    for (unsigned j = 0; j < count; ++j) {
-        RowLeaf leaf = leaves[first + j];
-        dst[j] = scalar_cell_bits(row + layout->columns[leaf.column].offset + leaf.offset, leaf.type);
-    }
     return OK;
 }
 

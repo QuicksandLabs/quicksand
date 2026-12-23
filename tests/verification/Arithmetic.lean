@@ -994,3 +994,10 @@ theorem nativeAoSRowSliceFits (first count row length pitch offset bytes : Nat)
     Nat.mul_le_mul_right pitch (by omega)
   rw [Nat.add_mul, Nat.one_mul] at h
   omega
+
+-- A split-row local borrow has a statically identified source; its
+-- first/count packet restores exactly the logical row of that source.
+theorem nativeAnchoredRowSliceFits (first count row length : Nat)
+    (window : first + count ≤ length) (index : row < count) :
+    first + row < length := by
+  omega

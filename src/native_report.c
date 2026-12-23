@@ -441,7 +441,8 @@ void native_report(Program *p, Instance *i) {
         }
 
         if (op->row_slice_plan == SLICE_COPY) name = "16-byte independent native row snapshot, source layout preserved";
-        else if (op->row_slice_plan == SLICE_BORROW) name = "native AoS row slice pointer and length";
+        else if (op->row_slice_plan == SLICE_BORROW) name = row_anchor_home(i->storage[op->dst]) ?
+            "16-byte source-anchored split-row slice, logical first and count" : "native AoS row slice pointer and length";
         if (op->native_owner_move) name = "move private row sort buffer without retain";
         if (op->op == ROW_ORDER && i->storage && unique_row_home(i->storage[op->a]) &&
             i->storage[op->dst].unique_owner) name = "native unique row ordering buffer";

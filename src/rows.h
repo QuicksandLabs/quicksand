@@ -91,6 +91,20 @@ static inline bool row_span_home(Storage slot) {
     return native_row_home(slot) && slot.borrowed_list && slot.slice_home;
 }
 
+typedef struct RowBorrow {
+    const RowLayout *layout;
+    int owner;
+} RowBorrow;
+
+static inline const RowLayout *native_row_layout(Storage slot) {
+    return row_span_home(slot) ? slot.row_borrow->layout : (const RowLayout *)slot.row_layout;
+}
+
+static inline bool row_anchor_home(Storage slot) {
+    return row_span_home(slot) && native_row_layout(slot)->block != 1;
+}
+
+
 
 
 void require_row(Token *site, Record *r);

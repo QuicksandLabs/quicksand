@@ -1009,7 +1009,11 @@ static unsigned get(Encoder *e, Instruction *op) {
     else if (op->op == ROW_GET) {
         unsigned base = displacement(e, op->a);
         position(e, op, base);
-        memory(e, 0x8b, DX, base);
+        Storage source = e->function->storage[op->a];
+        if (row_anchor_home(source)) {
+            memory(e, 0x03, CX, base); // add logical first row
+            memory(e, 0x8b, DX, displacement(e, source.row_borrow->owner));
+        } else memory(e, 0x8b, DX, base);
         scale = row_address(e, op, NULL, &offset);
     } else pointer = operand(e, CX, op->b, true);
     Storage out = e->function->storage[op->dst];
