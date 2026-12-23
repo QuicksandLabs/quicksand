@@ -886,6 +886,8 @@ int rt_text_set(State *s, Value *base, Value *value, Value *index, unsigned flag
 int rt_text_repeat(State *s, Value *dst, Value *text, Value *count, unsigned type);
 int rt_repeat_native(State *s, unsigned char **dst, const unsigned char *text,
                      size_t units, uint64_t times, unsigned info);
+int rt_unique_repeat_native(State *s, unsigned char **dst, const unsigned char *text,
+                            size_t units, uint64_t times, unsigned info);
 int rt_repeat_owned_native(State *s, unsigned char **dst, const unsigned char *text,
                            size_t units, uint64_t times, unsigned info);
 void copy_elements(unsigned char *dst, Value source, size_t width);

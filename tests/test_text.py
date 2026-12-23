@@ -216,7 +216,8 @@ print(wide_repeat(text))
         lower=self.command("lower").stdout
         self.assertGreaterEqual(lower.count(b"repeat into native whole-text header"),2)
         asm=self.command("build","--asm","--no-cache").stdout
-        self.assertIn(b"<rt_repeat_native>",asm)
+        self.assertIn(b"<rt_unique_repeat_native>",asm)
+        self.assertNotIn(b"<rt_repeat_owned_native>",asm)
 
     def test_runtime_repetition_of_owned_source_and_mixed_origins(self):
         self.source("""

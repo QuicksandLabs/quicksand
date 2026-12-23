@@ -1648,6 +1648,38 @@ static void native_repetitions(State *s) {
     assert(!out && !s->heap);
 }
 
+static void unique_native_repetitions(State *s) {
+    static const unsigned char source[] = {'a', 0, 'b'};
+    unsigned char *text = NULL, *wide = NULL;
+    size_t prior = *heap_limit(s), baseline = s->heap;
+    assert(rt_unique_repeat_native(s, &text, source, 3, 2, I32 | REPEAT_NONUNIT) == OK);
+    assert(whole_text_length(text) == 6 && !memcmp(whole_text_chars(text), "a\0ba\0b", 6));
+    whole_text_owner(text)->references = 23;
+    unsigned char *held = text;
+    size_t used = s->heap;
+    *heap_limit(s) = used;
+    assert(rt_unique_repeat_native(s, &text, whole_text_chars(text), 6, 1, I32 | GROW_TEXT) == OK);
+    assert(text == held && whole_text_owner(text)->references == 23 && s->heap == used);
+    assert(rt_unique_repeat_native(s, &text, whole_text_chars(text), 6, UINT64_MAX, U64 | GROW_TEXT) == ERROR);
+    assert(text == held && whole_text_length(text) == 6 && s->heap == used);
+    rt_catch(s, NULL);
+    *heap_limit(s) = prior;
+    assert(rt_unique_repeat_native(s, &text, whole_text_chars(text), 6, 2, I32 | GROW_TEXT) == OK);
+    assert(whole_text_length(text) == 12 && !memcmp(whole_text_chars(text), "a\0ba\0ba\0ba\0b", 12));
+    whole_text_owner(text)->references = 23;
+    assert(rt_unique_repeat_native(s, &text, whole_text_chars(text), 12, (uint64_t)-1, I32 | GROW_TEXT) == OK);
+    assert(!text && s->heap == baseline);
+    const unsigned char units[] = {0x41, 0, 0x3d, 0xd8, 0, 0xde};
+    assert(rt_unique_repeat_native(s, &wide, units, 3, 2, I32 | WIDE_TEXT | REPEAT_NONUNIT) == OK);
+    assert(whole_text_length(wide) == 6 && !memcmp(whole_text_chars(wide), units, 6));
+    assert(!memcmp(whole_text_chars(wide) + 6, units, 6) && !whole_text_chars(wide)[12] && !whole_text_chars(wide)[13]);
+    whole_text_owner(wide)->references = 23;
+    assert(rt_unique_repeat_native(s, &wide, whole_text_chars(wide), 6, 2, I32 | WIDE_TEXT | GROW_TEXT) == OK);
+    assert(whole_text_length(wide) == 12 && !memcmp(whole_text_chars(wide) + 18, units, 6));
+    rt_drop_unique_whole_text(&wide);
+    assert(!wide && s->heap == baseline);
+}
+
 static void typed_view_lists(State *s) {
     Value text = {0}, separator = bytes(",", 1), limit = number(UINT64_MAX);
     Value index = number(0), item = {0};
@@ -4294,6 +4326,7 @@ int main(void) {
     whole_text_operations(&s);
     typed_view_lists(&s);
     native_repetitions(&s);
+    unique_native_repetitions(&s);
     scalar_whole_formats(&s);
     native_interpolation_parts(&s);
     native_transcoding(&s);
