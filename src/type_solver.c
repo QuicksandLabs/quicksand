@@ -1736,6 +1736,39 @@ static bool solve_nominal_field(TypeSolver *s, const TypeTerm *from, const TypeT
     return true;
 }
 
+static void solve_pointer_field(TypeSolver *s, TypeTermId source, TypeTermId target, Token *site) {
+    TypeTerm request = *type_term(s, target);
+    const TypeTerm *from = type_term(s, source);
+    Type pointer = from->kind == ATOM_SHAPE ? from->atom : UNKNOWN;
+    Record *node = linked_pointer(pointer);
+    if (!node) {
+        // Ordinary borrowed pointers project the pointee directly into the
+        // existing nominal field constraint without a second intermediate
+        // dereference variable. Pool field rules are not inferred yet.
+        if (!pointer_type(pointer) || (pointer & OPTIONAL_POINTER) || pool_pointer(pointer))
+            unsupported(site, "this borrowed pointer in principal inference");
+        if (request.writable && (pointer & CONST_POINTER))
+            error(site, "cannot write through a const pointer in principal inference");
+        TypeTermId item = type_atom(s, pointee(pointer), site);
+        TypeTermId field = type_field(s, request.field, request.scope, request.result, request.writable);
+        type_require_subtype(s, item, field, site);
+    } else {
+        // A linked node is not a first-class record value. Its individual
+        // field has a static layout, and nullable access requires the
+        // concrete control-flow proof of presence and a live loan.
+        if (request.writable && (pointer & CONST_POINTER))
+            error(site, "cannot write through a const pointer in principal inference");
+        int index = lookup_field(node, request.field);
+        if (index < 0) error(site, "unknown node field '%s'", request.field->text);
+        Field field = node->fields[index];
+        Type type = field.type;
+        if (pointer_type(type) && !request.writable) type |= pointer & CONST_POINTER;
+        TypeTermId layout = projected_type(s, type, field.scope, site);
+        type_require_subtype(s, layout, request.result, site);
+    }
+    s->nodes[target].term.indexed = true;
+}
+
 static void solve_application(TypeSolver *s, const TypeTerm *lower, const TypeTerm *upper, Token *site) {
     const TypeTerm *application = upper->kind == APPLICATION_SHAPE ? upper : lower;
     const TypeTerm *other = application == upper ? lower : upper;
@@ -2223,6 +2256,15 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
             type_require_subtype(s, a->term.result, bound.upper, bound.site);
         } else if (a->term.kind == APPLICATION_SHAPE || b->term.kind == APPLICATION_SHAPE) {
             solve_application(s, &a->term, &b->term, bound.site);
+        } else if (b->term.kind == POINTER_FIELD_SHAPE) {
+            solve_pointer_field(s, bound.lower, bound.upper, bound.site);
+        } else if (b->term.kind == LINK_POINTER_SHAPE) {
+            Type type = a->term.kind == ATOM_SHAPE ? a->term.atom : UNKNOWN;
+            if (!linked_pointer(type))
+                error(bound.site, "expected a linked node pointer in principal inference");
+            if (b->term.writable && (type & CONST_POINTER))
+                error(bound.site, "cannot change a node through a const pointer in principal inference");
+            b->term.indexed = true;
         } else if (b->term.kind == DEREF_SHAPE) {
             if (!solve_pointer_access(s, &a->term, bound.upper, bound.site))
                 unsupported(bound.site, "this borrowed pointer in principal inference");
@@ -2742,6 +2784,23 @@ TypeTermId type_deref_shape(TypeSolver *s, TypeTermId result, bool write, Token 
     return id;
 }
 
+TypeTermId type_pointer_field(TypeSolver *s, Token *name, Module *scope, TypeTermId result, bool write) {
+    TypeTermId id = shape(s, POINTER_FIELD_SHAPE, name);
+    TypeTerm *t = &s->nodes[id].term;
+    t->field = name;
+    t->scope = scope;
+    t->result = result;
+    t->writable = write;
+    return id;
+}
+
+void type_require_link_pointer(TypeSolver *s, TypeTermId pointer, bool write, Token *site) {
+    TypeTermId id = shape(s, LINK_POINTER_SHAPE, site);
+    s->nodes[id].term.field = site;
+    s->nodes[id].term.writable = write;
+    type_require_subtype(s, pointer, id, site);
+}
+
 TypeTermId type_index_shape_many(TypeSolver *s, const TypeTermId *indices, unsigned count,
                                  TypeTermId result, bool write, bool membership, EffectRowId effects,
                                  Module *module, Token *site) {
@@ -2929,6 +2988,11 @@ void type_check_indexes(TypeSolver *s, bool concrete) {
                 error(access->field, "fixed array requires a scalar element");
             if (concrete && (!dimension || !item))
                 unsupported(access->field, "an unresolved fixed array layout in principal inference");
+            continue;
+        }
+        if (access->kind == POINTER_FIELD_SHAPE || access->kind == LINK_POINTER_SHAPE) {
+            if (concrete && !access->indexed)
+                unsupported(access->field, "an unresolved pointer projection in principal inference");
             continue;
         }
         if (access->kind == DEREF_SHAPE) {

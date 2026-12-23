@@ -1532,6 +1532,14 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         return symbolic_operation(s, scope, n->mode, left, right, true, n->token);
     }
     case CHAIN: {
+        Node *other = n->b->a;
+        bool left_none = n->a->kind == LITERAL && is(n->a->token, "none");
+        bool right_none = other->kind == LITERAL && is(other->token, "none");
+        if (!n->b->next && (n->b->mode == EQ || n->b->mode == NE) && left_none != right_none) {
+            unsigned pointer = expression_type(s, scope, left_none ? other : n->a, depth + 1);
+            type_require_link_pointer(s->solver, pointer, false, n->token);
+            return type_boolean();
+        }
         unsigned left = expression_type(s, scope, n->a, depth + 1);
         if (n->b->mode == CONTAINS) {
             if (n->b->a->kind == RANGE) {
@@ -1642,10 +1650,13 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         return value;
     }
     case FIELD: {
-        unsigned receiver = expression_type(s, scope, n->a, depth + 1);
+        bool indirect = n->a->kind == DEREFERENCE;
+        unsigned receiver = expression_type(s, scope, indirect ? n->a->a : n->a, depth + 1);
         unsigned result = type_variable(s->solver, n->token);
-        TypeTermId field = type_field(s->solver, n->name, scope->function->module, result, false);
+        TypeTermId field = indirect ? type_pointer_field(s->solver, n->name, scope->function->module, result, false) :
+                                      type_field(s->solver, n->name, scope->function->module, result, false);
         type_require_subtype(s->solver, receiver, field, n->name);
+        if (indirect) type_effect_add(s->solver, scope->effects, 0, true);
         return result;
     }
     case AWAIT: {
@@ -1780,6 +1791,15 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         }
         if (builtin_named(scope->function, scope->locals, n, "print"))
             return principal_output_call(s, scope, n, depth);
+        if (builtin_named(scope->function, scope->locals, n, "free")) {
+            Node *arg = n->b;
+            if (!arg || arg->next || arg->mode || arg->name)
+                error(n->token, "free expects one node pointer");
+            TypeTermId pointer = expression_type(s, scope, arg->a, depth + 1);
+            type_require_link_pointer(s->solver, pointer, true, n->token);
+            type_effect_add(s->solver, scope->effects, 0, true);
+            return type_atom(s->solver, VOID, n->token);
+        }
         if (builtin_named(scope->function, scope->locals, n, "copy")) {
             Node *arg = n->b;
             if (!arg || arg->next || arg->name || arg->mode || arg->a->kind == SPREAD)
@@ -2136,6 +2156,13 @@ static void print_shape(const Inference *s, unsigned id) {
             print_shape(s, t->result);
         }
         printf(")");
+        break;
+    case POINTER_FIELD_SHAPE:
+        printf("%s pointer field %s (presence and lifetime proof) -> ", t->writable ? "writable" : "readable", t->field->text);
+        print_shape(s, t->result);
+        break;
+    case LINK_POINTER_SHAPE:
+        printf("%s linked node pointer", t->writable ? "live mutable" : "nullable");
         break;
     case DEREF_SHAPE:
         printf("%s* -> ", t->writable ? "writable " : "readable ");
@@ -2836,6 +2863,9 @@ static TypeTermId symbolic_place(Inference *inference, const PrincipalScope *sco
     if (n->kind == DEREFERENCE) {
         receiver = expression_type(inference, scope, n->a, depth + 1);
         access = type_deref_shape(s, storage, true, n->token);
+    } else if (n->kind == FIELD && n->a->kind == DEREFERENCE) {
+        receiver = expression_type(inference, scope, n->a->a, depth + 1);
+        access = type_pointer_field(s, n->name, scope->function->module, storage, true);
     } else if (n->kind == FIELD) {
         receiver = indirect_field(n->a) ? symbolic_place(inference, scope, n->a, depth + 1) :
                                           expression_type(inference, scope, n->a, depth + 1);

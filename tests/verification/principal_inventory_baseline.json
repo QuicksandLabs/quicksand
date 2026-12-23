@@ -1,6 +1,6 @@
 {
   "cases": 210,
-  "counts": {"algebraic": 1310, "declared": 59, "fallback": 5},
+  "counts": {"algebraic": 1313, "declared": 59, "fallback": 2},
   "instances": [
     {"case":"generated/annotated scalar storage","gap":null,"identity":"<generated>/main.q:1:1\tpick(bool, int, int)\t","result":"int","status":"algebraic"},
     {"case":"generated/chains of named calls","gap":null,"identity":"<generated>/main.q:100:1\trelay49(int)\t","result":"int","status":"algebraic"},
@@ -1034,9 +1034,9 @@
     {"case":"tests/examples/linear/deferred.q","gap":null,"identity":"tests/examples/linear/deferred.q:21:12\tlambda(Lease)\t","result":"void","status":"algebraic"},
     {"case":"tests/examples/linear/deferred.q","gap":null,"identity":"tests/examples/linear/deferred.q:26:5\tlambda(Lease)\t","result":"void","status":"algebraic"},
     {"case":"tests/examples/linear/deferred.q","gap":null,"identity":"tests/examples/linear/deferred.q:7:1\tclose(Lease)\t","result":"void","status":"algebraic"},
-    {"case":"tests/examples/linked_list.q","gap":"tests/examples/linked_list.q:17: unsupported feature in this development profile: this named application in principal inference","identity":"tests/examples/linked_list.q:11:1\tremove(Node *)\t","result":"void","status":"fallback"},
-    {"case":"tests/examples/linked_list.q","gap":"tests/examples/linked_list.q:23: unsupported feature in this development profile: this borrowed pointer in principal inference","identity":"tests/examples/linked_list.q:20:1\tforward(const Node *)\t","result":"void","status":"fallback"},
-    {"case":"tests/examples/linked_list.q","gap":"tests/examples/linked_list.q:31: unsupported feature in this development profile: this borrowed pointer in principal inference","identity":"tests/examples/linked_list.q:28:1\tbackward(const Node *)\t","result":"void","status":"fallback"},
+    {"case":"tests/examples/linked_list.q","gap":null,"identity":"tests/examples/linked_list.q:11:1\tremove(Node *)\t","result":"void","status":"algebraic"},
+    {"case":"tests/examples/linked_list.q","gap":null,"identity":"tests/examples/linked_list.q:20:1\tforward(const Node *)\t","result":"void","status":"algebraic"},
+    {"case":"tests/examples/linked_list.q","gap":null,"identity":"tests/examples/linked_list.q:28:1\tbackward(const Node *)\t","result":"void","status":"algebraic"},
     {"case":"tests/examples/list_reduction_outcomes.q","gap":null,"identity":"tests/examples/list_reduction_outcomes.q:4:1\tlowest(list(int8))\t","result":"int8","status":"algebraic"},
     {"case":"tests/examples/list_reduction_outcomes.q","gap":null,"identity":"tests/examples/list_reduction_outcomes.q:5:1\thighest(list(int8))\t","result":"int8","status":"algebraic"},
     {"case":"tests/examples/list_reduction_outcomes.q","gap":null,"identity":"tests/examples/list_reduction_outcomes.q:6:1\ttotal(list(int8))\t","result":"int8","status":"algebraic"},

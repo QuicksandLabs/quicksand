@@ -2462,6 +2462,57 @@ print(bad([1,2,3]))
 """)
         self.assertIn(b"parallel write is not disjoint", self.command("check", "--require-algebraic-result", status=1).stderr)
 
+    def test_linked_pointer_projections_preserve_nullability_constness_and_liveness(self):
+        node = """
+struct Node {
+    int value
+    Node *? next
+    Node *? prev
+    links next <-> prev
+}
+"""
+        self.source(node + """
+total(const Node *? head) {
+    mut const Node *? cursor = head
+    mut int sum = 0
+    while cursor != none {
+        sum += cursor->value
+        cursor = cursor->next
+    }
+    return sum
+}
+remove(Node *node) {
+    p = node->prev
+    q = node->next
+    if p != none { p->next = q }
+    free(node)
+}
+a = new Node{5}
+b = new Node{7}
+c = new Node{11}
+a->next = b
+b->next = c
+print(total(a))
+remove(b)
+print(total(a))
+free(a)
+free(c)
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"23\n16\n")
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        for body, signature, diagnostic in (
+            ("return p->value", "Node *? p", b"must be checked against none"),
+            ("p->value = 7", "const Node *p", b"const pointer"),
+            ("q = p->next; if q != none { q->value = 7 }", "const Node *p", b"const pointer"),
+            ("free(p); return p->value", "Node *p", b"use of moved value"),
+        ):
+            with self.subTest(body=body):
+                self.source(node + f"bad({signature}) {{ {body} }}\na = new Node{{1}}\nbad(a)")
+                self.assertIn(diagnostic, self.command("check", "--require-algebraic-result", status=1).stderr)
+
     def test_principal_dynamic_methods_check_arguments_and_declared_defaults(self):
         source = """
 interface Price { int cost(int units = 7) }
