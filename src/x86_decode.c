@@ -289,8 +289,10 @@ static bool simd_operands(Decoder *d, unsigned code, Mod m) {
         [0x60] = "punpcklbw", "punpcklwd", "punpckldq", "packsswb", "pcmpgtb", "pcmpgtw", "pcmpgtd",
         "packuswb", "punpckhbw", "punpckhwd", "punpckhdq", "packssdw", "punpcklqdq", "punpckhqdq",
         [0x74] = "pcmpeqb", "pcmpeqw", "pcmpeqd",
-        [0xd1] = "psrlw", "psrld", "psrlq", "paddq", "pmullw", [0xdb] = "pand", [0xdf] = "pandn",
-        [0xe1] = "psraw", "psrad", [0xeb] = "por", [0xef] = "pxor",
+        [0xd1] = "psrlw", "psrld", "psrlq", "paddq", "pmullw",
+        [0xd8] = "psubusb", "psubusw", "pminub", "pand", "paddusb", "paddusw", "pmaxub", "pandn",
+        "pavgb", "psraw", "psrad", "pavgw", "pmulhuw", "pmulhw",
+        [0xe8] = "psubsb", "psubsw", "pminsw", "por", "paddsb", "paddsw", "pmaxsw", "pxor",
         [0xf1] = "psllw", "pslld", "psllq", "pmuludq", "pmaddwd", "psadbw",
         [0xf8] = "psubb", "psubw", "psubd", "psubq", "paddb", "paddw", "paddd"
     };
@@ -324,6 +326,9 @@ static bool simd_operands(Decoder *d, unsigned code, Mod m) {
         if (m.memory) return vector_pair(d, code == 0x12 ? pd ? "movlpd" : "movlps" : pd ? "movhpd" : "movhps",
                                          m, 64, true, false);
         return !pd && vector_pair(d, code == 0x12 ? "movhlps" : "movlhps", m, 64, true, false);
+    case 0x13: case 0x17:
+        if (scalar || !m.memory) return false;
+        return vector_pair(d, code == 0x13 ? pd ? "movlpd" : "movlps" : pd ? "movhpd" : "movhps", m, 64, true, true);
     case 0x14: case 0x15:
         return !scalar && vector_pair(d, code == 0x14 ? pd ? "unpcklpd" : "unpcklps" : pd ? "unpckhpd" : "unpckhps",
                                        m, width, true, false);
