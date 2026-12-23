@@ -144,6 +144,8 @@ print(match choose(n) { ok(x) => x; err(BadOffset e) => e.offset*2; err(RetryLat
             self.assertNotRegex(asm, r"\b(call|push|pop)\b")
             self.assertNotIn("rt_reserve", asm)
             self.assertNotIn("rt_leave", asm)
+            caller = body(self.command("build", "--asm", "--no-cache", "--target="+target).stdout.decode(), "main")
+            self.assertNotIn("rt_catch_discard", caller)
 
     def test_typed_leaf_preserves_scalar_bits_and_builtin_failures(self):
         self.source("""struct BadFloat { float f }
@@ -176,6 +178,25 @@ print(fail(n))
         failure = self.command("run", stdin=b"2147483647\n", status=1)
         self.assertIn(b"IntegerOverflow", failure.stderr)
         self.assertEqual(self.command("run", stdin=b"8\n").stdout, b"9\n")
+
+    def test_typed_catches_do_not_discard_legacy_diagnostics(self):
+        self.source("""struct BadOffset { int offset }
+noinline int err(BadOffset) typed(int n) {
+    if n<0 {return err(BadOffset(n))}
+    return n
+}
+legacy(int n) {
+    if n<0 {return err("legacy "+str(n))}
+    return n
+}
+n=read_int(stdin)
+match legacy(n) { ok(v) => { print(v) }; err(e) => { print(e); print(-1) } }
+print(match typed(n) { ok(v) => v; err(BadOffset e) => e.offset })
+""")
+        self.assertEqual(self.command("run", stdin=b"-12\n").stdout, b"legacy -12\n-1\n-12\n")
+        self.assertEqual(self.command("run", stdin=b"8\n").stdout, b"8\n8\n")
+        code = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_catch_discard>", code)
 
     def test_unique_whole_strings_use_no_reference_count_helpers(self):
         self.source("""

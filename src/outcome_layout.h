@@ -119,6 +119,22 @@ static inline bool outcome_remap(OutcomeRow source, OutcomeRow destination, uint
            outcome_row_tag(destination, alternative, result);
 }
 
+/* A register payload can pass through unchanged only when every typed
+ * alternative retains its row-local tag. Builtin reasons use the separate
+ * low-status ABI and do not enter this branch. */
+static inline unsigned outcome_register_passthrough(OutcomeRow source, OutcomeRow destination) {
+    unsigned families = 0;
+    for (size_t j = 0; j < source.count; ++j) {
+        OutcomeAlternative item = source.items[j];
+        if (!item.payload) continue;
+        uint16_t tag, mapped;
+        if (!outcome_row_tag(source, item, &tag) ||
+            !outcome_remap(source, destination, tag, &mapped) || tag != mapped) return 0;
+        families |= item.family;
+    }
+    return families;
+}
+
 /* Each scalar field packed into a native return register must occupy a
  * complete nonoverlapping byte span. The native emitter checks this same
  * predicate before generating shifts and loads/stores. */
@@ -174,6 +190,15 @@ static inline bool outcome_layout(OutcomePayload success, OutcomePayload failure
         !outcome_align(offset + bytes, alignment, &bytes)) return false;
     *result = (OutcomeLayout){bytes, alignment, offset, payload.bytes, (uint8_t)tag};
     return true;
+}
+
+/* Native function frames separately round the tag/union scratch area to
+ * a 16-byte boundary. This tests whether a full return register fits,
+ * including only padding belonging to that exact scratch interval. */
+static inline bool outcome_register_scratch(OutcomeLayout layout, uint32_t *reserved) {
+    if (layout.payload_offset > UINT32_MAX - 8) return false;
+    uint32_t minimum = layout.payload_offset + 8;
+    return outcome_align(layout.bytes > minimum ? layout.bytes : minimum, 16, reserved);
 }
 
 #endif

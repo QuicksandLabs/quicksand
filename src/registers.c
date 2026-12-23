@@ -5084,9 +5084,12 @@ void assign_storage(Instance *fn, Program *program) {
         if (!outcome_layout(success, failure, ERROR | PANIC, false, &layout) ||
             layout.bytes > MAX_STACK || fn->frame_bytes > MAX_STACK - layout.bytes)
             error(fn->function->name, "typed outcome payload exceeds the native frame limit");
+        unsigned reserved;
+        if (!outcome_register_scratch(layout, &reserved) || reserved > MAX_STACK - fn->frame_bytes)
+            error(fn->function->name, "typed outcome scratch exceeds the native frame limit");
         fn->outcome_tag_offset = fn->frame_bytes;
         fn->outcome_payload_offset = fn->frame_bytes + layout.payload_offset;
-        fn->frame_bytes += (layout.bytes + 15) & ~15u;
+        fn->frame_bytes += reserved;
     }
     for (Instruction *op = fn->first; op; op = op->next) {
         if (op->op != TEXT_FORMAT || !(op->imm >> 16)) continue;

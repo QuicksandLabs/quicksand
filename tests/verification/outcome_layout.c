@@ -37,6 +37,10 @@ int main(void) {
     OutcomeAlternative family_order[] = {panic, left, right};
     assert(outcome_row_same(source, (OutcomeRow){family_order, 3}));
     assert(!outcome_row_same(source, destination));
+    assert(outcome_register_passthrough(source, source) == ERROR);
+    assert(!outcome_register_passthrough(source, destination));
+    assert(!outcome_register_passthrough(source, omitted));
+    assert(outcome_register_passthrough(source, (OutcomeRow){family_order, 3}) == ERROR);
 
     unsigned width = 1u << (nondet_unsigned() % 4), offset = nondet_unsigned() % 9;
     if (outcome_register_cell(width, offset)) {
@@ -74,6 +78,10 @@ int main(void) {
     uint32_t largest = success.bytes >= failures.bytes ? success.bytes : failures.bytes;
     assert(layout.payload_bytes == largest);
     assert(layout.bytes - layout.payload_offset - largest < layout.alignment);
+    uint32_t reserved;
+    assert(outcome_register_scratch(layout, &reserved));
+    assert(reserved % 16 == 0 && reserved >= layout.bytes);
+    assert(layout.payload_offset + 8 <= reserved);
     assert(outcome_layout((OutcomePayload){8,8}, (OutcomePayload){0,1}, NONE, true, &layout));
     assert(!layout.tag_bytes && layout.bytes == 8 && !layout.payload_offset);
     assert(outcome_layout((OutcomePayload){1,1}, (OutcomePayload){0,1}, NONE, false, &layout));

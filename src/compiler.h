@@ -808,7 +808,7 @@ typedef struct {
     struct CodeSections *sections;
     struct ForeignExport *exports;
     unsigned cpu_tables;
-    bool cpu_regions, place_functions;
+    bool cpu_regions, place_functions, plain_typed_catches;
     Contexts *contexts;
     struct Catalog *catalogs;
     struct TypeCheck *type_checks;

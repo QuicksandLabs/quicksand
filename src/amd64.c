@@ -1228,6 +1228,31 @@ static void typed_call_tag(Encoder *e, Instance *callee) {
     encode(e, 0x3d);
     word(e, OUTCOME_ERROR_TAG);
     branch(e, 0x82, done);
+    // The callee's register already contains the exact native byte layout.
+    // When every typed alternative has the same ordinal at this edge, the
+    // complete packet can be stored once without case-by-case repacking.
+    unsigned family = callee->outcome_register ?
+        outcome_register_passthrough(row, e->function->outcome_active) : 0;
+    if (family && (!callee->outcome_leaf || family == ERROR || family == PANIC)) {
+        unsigned offset = e->function->outcome_payload_offset;
+        // The aligned scratch packet reserves its own 16-byte-rounded
+        // interval, including padding; the selected register union is <=8.
+        if (offset > e->function->frame_bytes || e->function->frame_bytes - offset < 8)
+            fatal("native register payload scratch is too small");
+        frame_access(e, 0x89, DX, offset);
+        encode(e, 0x66, 0x89);
+        frame_bytes(e, AX, e->function->outcome_tag_offset);
+        if (callee->outcome_leaf) {
+            state_operand(e, 0xc7, 0, 0);
+            word(e, family);
+            if (!e->plain_typed_catches) {
+                state_operand(e, 0xc7, 0, 8);
+                word(e, family == PANIC ? P_CUSTOM : E_CUSTOM);
+            }
+        }
+        mark(e, done);
+        return;
+    }
     for (size_t j = 0; j < row.count; ++j) {
         OutcomeAlternative item = row.items[j];
         if (!item.payload) continue;
@@ -2671,9 +2696,19 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     case CATCH:
         if (typed_outcome_payload(op)) {
             store_outcome_tag(e, 0);
-            runtime_context(e, op);
-            invoke_helper(e, op, rt_catch_discard);
-            // Publish scalar register homes after the helper's clobbers.
+            if (e->plain_typed_catches) {
+                // Closed, non-cleanup program: the dynamic diagnostic
+                // payload and secondary diagnostic have never been written.
+                // Only the ordinary legacy status bridge needs resetting.
+                state_operand(e, 0xc7, 0, 0);
+                word(e, OK);
+                state_operand(e, 0xc7, 0, 8);
+                word(e, R_OK);
+            } else {
+                runtime_context(e, op);
+                invoke_helper(e, op, rt_catch_discard);
+            }
+            // Publish scalar register homes after any helper's clobbers.
             if (op->dst) move_outcome_fields(e, typed_outcome_payload(op), op->dst, 0, PAYLOAD_TO_SLOTS);
             return;
         }
@@ -3700,6 +3735,7 @@ static void encode_instance(Program *p, Instance *i) {
     part->threaded = p->threaded;
     part->word_tasks = p->task_word_packets;
     part->numa = p->numa;
+    part->plain_typed_catches = p->plain_typed_catches;
     part->auto_text = !p->explicit_target && part->cpu >= 3;
     Instance *body = native_body(i);
     if (part->auto_text) {
@@ -3873,7 +3909,30 @@ static void link_instance(Program *p, Encoder *e, Instance **entries, size_t mas
     }
 }
 
+static bool plain_typed_catches(Program *p) {
+    if (p->library || p->coverage || p->testing || p->trials || p->contexts ||
+        p->has_context || p->has_tasks || p->threaded || p->cpu_regions) return false;
+    bool typed = false;
+    for (Instance *i = p->instances; i && !typed; i = i->next)
+        typed = i->retained && typed_outcome_body(native_body(i));
+    if (!typed) return false;
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (!i->retained) continue;
+        Instance *body = native_body(i);
+        if (i->external_imports || i->external_variant || i->exported || body->resources ||
+            body->needs_cleanup || body->legacy_custom_mask) return false;
+        for (Instruction *op = body->first; op; op = op->next)
+            if ((op->op == FAIL && !typed_outcome_payload(op) &&
+                 (op->imm == E_CUSTOM || op->imm == P_CUSTOM)) ||
+                op->op == ACQUIRE || op->op == ENTER_SCOPE || op->op == EXIT_SCOPE ||
+                op->op == SCHED_OPEN || op->op == GROUP_ENTER || op->op == UNWIND_DUTIES)
+                return false;
+    }
+    return true;
+}
+
 static Encoder emit_program(Program *p) {
+    p->plain_typed_catches = plain_typed_catches(p);
     parallel(p, encode_instance);
     Encoder e = {.dispatches = p->dispatches, .cpu = p->library ? 1 : p->cpu, .footprint = &p->footprint,
                  .threaded = p->threaded, .numa = p->numa, .global_bytes = p->global_bytes, .word_tasks = p->task_word_packets};
