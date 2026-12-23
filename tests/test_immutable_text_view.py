@@ -125,3 +125,44 @@ wide = utf16(v)
 wide += "!"
 print(v, wide)
 ''', "abc abc!\n")
+
+    def test_alias_owner_change_is_not_a_hidden_copy(self):
+        self.reject('s = "abc"\nt = s\nv = t[:]\nt += "!"\nprint(v)', "cannot be used after its source")
+        self.output('s = "abc"\nt = s\nv = t[:]\nprint(v)\nt += "!"\nprint(t)', "abc\nabc!\n")
+
+    def test_insert_pop_and_reversed_view_collections(self):
+        self.reject('s = "abc"\nlist(str_view) a = []\na.append(s[:])\ns += "!"\nprint(a)', "cannot be used after its source")
+        self.reject('s = "abc"\na = [s[:]]\nv = a.pop()\ns += "!"\nprint(v)', "cannot be used after its source")
+        self.reject('s = "abc"\na = [s[:]]\nb = a.reversed()\ns += "!"\nprint(b)', "cannot be used after its source")
+        self.output('''
+s = "abc"
+list(str_view) pieces = []
+pieces.insert(0, s[1:])
+print(pieces.pop(), pieces)
+''', "bc []\n")
+
+    def test_captured_view_retains_immutable_lifetime(self):
+        self.reject('s = "abc"\nv = s[:]\nf = () { return v }\ns += "!"\nprint(f())', "cannot be used after its source")
+        self.output('s = "abc"\nv = s[:]\nf = () { return v }\nprint(f())', "abc\n")
+
+    def test_record_list_view_fields(self):
+        self.output("""
+dataclass Item { int id; str_view part }
+s = "abc"
+items = [Item(1, s[1:])]
+print(items[0].part)
+""", "bc\n")
+        self.reject('dataclass Item { int id; str_view part }\ns = "abc"\nitems = [Item(1,s[:])]\ns += "!"\nprint(items)', "cannot be used after its source")
+
+    def test_source_mutation_after_view_last_use_needs_no_second_allocation(self):
+        self.output("""
+noinline combine(str a, str b) { return a+b }
+noinline run(str a, str b) heap(32) {
+    text = combine(a,b)
+    v = text[1:4]
+    print(v)
+    text[0] = 'X'
+    print(text)
+}
+run("abc","def")
+""", "bcd\nXbcdef\n")

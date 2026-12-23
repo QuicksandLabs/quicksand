@@ -374,8 +374,8 @@ Ref immutable_text_view(Check *s, Ref result, Ref source) {
     result.access = TEXT_READ;
     if (source.text_view) inherit_text_view_origins(&result, source);
     else {
-        result.text_owner = source.text_owner ? source.text_owner : (uint16_t)source.slot;
-        result.text_epoch = s->write_clock;
+        add_text_origin(&result, (uint16_t)source.slot, s->write_clock);
+        add_text_origin(&result, source.text_owner, s->write_clock);
     }
     return result;
 }

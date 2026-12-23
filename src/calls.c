@@ -1079,7 +1079,9 @@ Ref function_value(Check *s, Token *site, Function *f) {
         else if (s->instance->pointers)
             copy_pointers(s, site, dst + r->fields[j].offset, values[j].slot, values[j].type);
     }
-    return reference(dst, r->type);
+    Ref result = reference(dst, r->type);
+    for (int j = 0; j < f->captures; ++j) inherit_text_view_origins(&result, values[j]);
+    return result;
 }
 
 Function *named_function(Check *s, Token *name) {
@@ -1356,6 +1358,10 @@ static Ref change_list(Check *s, Node *n) {
     if (is(t, "clear")) {
         if (n->b) error(t, "clear takes no arguments");
         mutate_list(s, t, &place, NEW_LIST, 0, 0, 0, 0);
+        if (!place.count) {
+            place.root->ref.text_owner = 0;
+            place.root->ref.text_origins = NULL;
+        }
     } else if (is(t, "append") || is(t, "extend")) {
         bool extend = is(t, "extend");
         Ref item;
@@ -1392,16 +1398,23 @@ static Ref change_list(Check *s, Node *n) {
         if (insert) {
             Ref item = row_record(v.type) ? row_value(s, n->b->next->a, element(v.type)) :
                        value(s, n->b->next->a, element(v.type));
+            if (string(element(v.type)) && !text_view_type(element(v.type)) && item.text_view)
+                error(t, "string view cannot be stored in a whole string list; use copy(view)");
+            inherit_text_view_origins(&place.root->ref, item);
             mutate_list(s, t, &place, INSERT, index.slot, item.slot, flags, ERROR | PANIC);
         } else {
             int dst = slots(s, t, value_slots(element(v.type)));
             mutate_list(s, t, &place, REMOVE, dst, index.slot, flags, ERROR | PANIC);
-            return reference(dst, element(v.type));
+            Ref result = reference(dst, element(v.type));
+            if (type_contains_text_views(result.type)) inherit_text_view_origins(&result, place.root->ref);
+            return result;
         }
     } else {
         int dst = slots(s, t, value_slots(element(v.type)));
         mutate_list(s, t, &place, POP, dst, 0, 0, ERROR | PANIC);
-        return reference(dst, element(v.type));
+        Ref result = reference(dst, element(v.type));
+            if (type_contains_text_views(result.type)) inherit_text_view_origins(&result, place.root->ref);
+            return result;
     }
     return reference(0, VOID);
 }
@@ -1604,6 +1617,7 @@ Ref method(Check *s, Node *n, Type expected) {
             fallible(s, emit(s, t, CLONE, dst, v.slot, 0, v.type), ERROR);
             fallible(s, emit(s, t, REVERSE, dst, 0, 0, v.type), ERROR);
         }
+        inherit_text_view_origins(&result, v);
         return result;
     }
     if (is(t, "sorted")) {
@@ -1615,6 +1629,7 @@ Ref method(Check *s, Node *n, Type expected) {
             fallible(s, row_update(s, t, result, SORT, 0, 0, 0), ERROR);
             s->sort_key = NULL;
             s->sort_reverse = false;
+            inherit_text_view_origins(&result, v);
             return result;
         }
         if (s->sort_key) {
@@ -1627,7 +1642,9 @@ Ref method(Check *s, Node *n, Type expected) {
         fallible(s, emit(s, t, SORT, dst, 0, 0, v.type), ERROR);
         if (s->sort_reverse) fallible(s, emit(s, t, REVERSE, dst, 0, 0, v.type), ERROR);
         s->sort_reverse = false;
-        return reference(dst, v.type);
+        Ref result = reference(dst, v.type);
+        inherit_text_view_origins(&result, v);
+        return result;
     }
     if (list_mutator(t)) error(t, "mutating method requires a named list");
     error(t, "unknown list method '%s'", t->text);
