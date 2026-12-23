@@ -1,3 +1,4 @@
+import json
 import os
 import struct
 import subprocess
@@ -72,7 +73,47 @@ class CompilerCase(unittest.TestCase):
         self.assertNotIn(b"Sanitizer", result.stderr)
         self.assertNotIn(b"runtime error:", result.stderr)
         self.assertNotIn(b"storage imbalance", result.stderr)
+        if status == 0 and os.environ.get("QS_PRINCIPAL_TEST_REPORT_DIR"):
+            self._principal_test_report(args, env, result)
         return result
+
+    def _principal_test_report(self, args, env, original):
+        # Optional independent analysis replay; leave the original command
+        # and its cache, output, and execution semantics untouched.
+        commands = {"run", "build", "check", "test", "lower"}
+        if not args or args[0] not in commands:
+            return
+        options = tuple(map(str, args))
+        self._principal_report_number = getattr(self, "_principal_report_number", 0) + 1
+        def normalize(text):
+            return text.replace(str(self.work) + "/", "<test>/").replace(str(ROOT) + "/", "")
+        report = {
+            "case": f"{self.id()}#{self._principal_report_number}",
+            "args": [normalize(arg) for arg in options],
+        }
+        incompatible = ("--no-type-seed", "--principal", "--forms", "--replay", "--patch",
+                        "--interleave", "--diff")
+        if any(option == flag or option.startswith(flag + "=")
+               for option in options for flag in incompatible):
+            report["skipped"] = "comparison, replay, or alternate report mode"
+        else:
+            compiled = original if "--inference-all" in options else None
+            if compiled is None:
+                audit = [arg for arg in options if arg != "--inference"] + ["--inference-all"]
+                try:
+                    compiled = subprocess.run([QS, *audit], capture_output=True, cwd=self.work,
+                                              timeout=30, env=env)
+                except subprocess.TimeoutExpired:
+                    report["error"] = "analysis replay timed out"
+            if compiled is not None:
+                report["status"] = compiled.returncode
+                report["stdout"] = normalize(compiled.stdout.decode(errors="replace"))
+                report["stderr"] = normalize(compiled.stderr.decode(errors="replace"))
+                if compiled.returncode == 0 and "qs: no affected workspace members" in report["stderr"]:
+                    report["skipped"] = "no affected workspace members"
+        path = Path(os.environ["QS_PRINCIPAL_TEST_REPORT_DIR"]) / f"{os.getpid()}.jsonl"
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(report, ensure_ascii=False) + "\n")
 
     def output(self, text, expected):
         self.source(text)

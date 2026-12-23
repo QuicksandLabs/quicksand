@@ -11,7 +11,7 @@ enum {
 typedef bool (*WorkVisitor)(void *context, const char *path, const char *leaf, bool symlink);
 
 typedef struct {
-    const char *since;
+    const char *since, *inference;
     char *listing;
     bool affected;
 } WorkOptions;

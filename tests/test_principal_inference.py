@@ -6,6 +6,27 @@ class PrincipalInference(CompilerCase):
         self.source(source)
         return self.command("lower", "--principal", name, status=status)
 
+    def test_inference_report_reuses_command_analysis_without_execution(self):
+        self.source("""
+inc(int x) { return x + 1 }
+print(inc(4))
+""")
+        for command in ("lower", "build", "run", "check"):
+            with self.subTest(command=command):
+                report = self.command(command, "--inference-all").stdout
+                self.assertIn(b"inc: algebraic result int", report)
+                self.assertIn(b"inference report complete: 1 instances", report)
+                self.assertNotIn(b"\n5\n", report)
+                self.assertFalse((self.work / "main").exists())
+        self.source("""
+inc(int x) { return x + 1 }
+test "inc" { assert inc(4) == 5 }
+""")
+        report = self.command("test", "--inference-all").stdout
+        self.assertIn(b"inc: algebraic result int", report)
+        self.assertNotIn(b"PASS inc", report)
+        self.assertIn(b"inference report complete: 1 instances", report)
+
     def test_default_contextual_choice_preserves_native_width(self):
         self.source("""
 uint8? maybe(bool present) { return (uint8)7 if present else none }
