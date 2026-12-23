@@ -278,8 +278,13 @@ static void collection_layout(Program *p, Instance *i, bool advice) {
         if (op->op >= TABLE_NEW && op->op <= TABLE_EQUAL) tables = true;
         if (advice || op->op != NEW_LIST) continue;
         Type list = instruction_type(op->imm);
-        printf("%s   %s:%u   descriptor %u bytes   alignment 8   stride %u\n",
-               type_string(list), op->token->source->path, op->token->line, SLOT_SIZE, element_bytes(element(list)));
+        Storage home = i->storage ? i->storage[op->dst] : (Storage){0};
+        unsigned header = home.header_list_home || home.list_home || home.slice_home ? 16 : SLOT_SIZE;
+        unsigned cell = home.header_list_home ? (unsigned)sizeof(uintptr_t) : element_bytes(element(list));
+        printf("%s   %s:%u   %s %u bytes   alignment 8   stride %u%s\n",
+               type_string(list), op->token->source->path, op->token->line,
+               home.header_list_home || home.list_home || home.slice_home ? "native owner" : "legacy descriptor",
+               header, cell, home.header_list_home || home.unique_owner ? "   statically owned" : "");
     }
     if (!tables) return;
     TableUse *uses = allocate((size_t)i->slots * sizeof(*uses));

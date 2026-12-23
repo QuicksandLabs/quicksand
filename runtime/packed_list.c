@@ -194,7 +194,7 @@ static int packed_room(State *s, Allocation **home, size_t length, size_t offset
     return OK;
 }
 
-static int unique_packed_room(State *s, PackedList *list, size_t extra, size_t width) {
+int reserve_unique_packed(State *s, PackedList *list, size_t extra, size_t width) {
     if (!extra) return OK;
     size_t needed = list->length + extra;
     if (needed > MAX_LENGTH) return failure(s, E_MEMORY);
@@ -221,7 +221,7 @@ static int unique_packed_room(State *s, PackedList *list, size_t extra, size_t w
 int rt_push_unique_packed(State *s, PackedList *list, uint64_t bits, Type type) {
     Type item = element(type);
     size_t width = element_bytes(item);
-    if (unique_packed_room(s, list, 1, width)) return ERROR;
+    if (reserve_unique_packed(s, list, 1, width)) return ERROR;
     store_scalar_cell(list->allocation->data + list->length * width, bits, item);
     ++list->length;
     return OK;
@@ -423,7 +423,7 @@ int rt_reverse_##name(State *s, Home *home, Type type) { \
 
 PACKED_MUTATIONS(packed, PackedList, packed_mutation_room)
 PACKED_MUTATIONS(slice, PackedSlice, slice_mutation_room)
-PACKED_MUTATIONS(unique_packed, PackedList, unique_packed_room)
+PACKED_MUTATIONS(unique_packed, PackedList, reserve_unique_packed)
 
 #define PACKED_EXTRA(name, Home, room) \
 int rt_extend_##name##_list(State *s, Home *home, const PackedList *source, Type type) { \
@@ -459,7 +459,7 @@ int rt_extend_unique_packed_list(State *s, PackedList *home, const PackedList *s
     size_t count = source->length;
     if (!count) return OK;
     size_t width = element_bytes(element(type));
-    if (unique_packed_room(s, home, count, width)) return ERROR;
+    if (reserve_unique_packed(s, home, count, width)) return ERROR;
     move_bytes(home->allocation->data + home->length * width, source->allocation->data, count * width);
     home->length += count;
     return OK;
@@ -481,7 +481,7 @@ PACKED_SORT(name, Home, room, 64, 8)
 
 PACKED_SORT_WIDTHS(packed, PackedList, packed_mutation_room)
 PACKED_SORT_WIDTHS(slice, PackedSlice, slice_mutation_room)
-PACKED_SORT_WIDTHS(unique_packed, PackedList, unique_packed_room)
+PACKED_SORT_WIDTHS(unique_packed, PackedList, reserve_unique_packed)
 
 typedef struct {
     const unsigned char *data;

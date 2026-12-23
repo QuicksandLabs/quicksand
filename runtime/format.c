@@ -263,6 +263,21 @@ static bool add_print_bytes(Writer *w, const char *p, size_t length) {
     return true;
 }
 
+int rt_print_header_list(State *s, const PackedList *list) {
+    unsigned char buffer[PRINT_BYTES];
+    Writer output = {.out = buffer, .capacity = sizeof(buffer), .print = true};
+    start_output(s);
+    bool ok = add_print_bytes(&output, "[", 1);
+    for (size_t i = 0; ok && i < list->length; ++i) {
+        if (i && !add_print_bytes(&output, ", ", 2)) { ok = false; break; }
+        unsigned char *header;
+        __builtin_memcpy(&header, list->allocation->data + i * sizeof(header), sizeof(header));
+        size_t n = whole_text_length(header);
+        if (n) ok = add_print_bytes(&output, (const char *)whole_text_chars(header), n);
+    }
+    return print_result(s, ok && add_print_bytes(&output, "]", 1) && flush(&output));
+}
+
 static inline __attribute__((always_inline)) int print_packed(State *s, const unsigned char *cursor, size_t count, int32_t stride, Type item, RealText real) {
     unsigned char buffer[PRINT_BYTES];
     Writer output = {.out = buffer, .capacity = sizeof(buffer), .print = true};

@@ -416,7 +416,7 @@ struct Instruction {
     unsigned handled, reasons, required, discharged;
     bool native : 1, discarded : 1, loaded_branch : 1, guard : 1, writes_receiver : 1;
     uint8_t encoding : 3;
-    bool narrow;
+    bool narrow : 1, owned_text_elements : 1;
     uint8_t direction : 2, tail : 2, split_result : 1, fixed_condition : 1, test_copy : 1, trial_guard : 1;
     uint8_t form;
     union {
@@ -545,7 +545,7 @@ static inline TextKernel wide_text_kernel(Instruction *op) {
 enum { TEXT_HOME_VALUE, TEXT_HOME_LITERAL, TEXT_HOME_OWNED, TEXT_HOME_STATIC, TEXT_HOME_SPAN, TEXT_HOME_SLICE };
 
 typedef struct {
-    unsigned offset : 31, unique_owner : 1;
+    unsigned offset : 28, unique_owner : 1, header_list_home : 1, header_list_static : 1, header_list_alias : 1;
     uint8_t reg;
     uint8_t length_reg : 4, raw_task : 1, list_home : 1, slice_home : 1, view_list_home : 1;
     uint8_t vector_reg : 4, borrowed_list : 1, text_home : 3;
@@ -649,7 +649,7 @@ struct Instance {
     Resource *resources;
     Storage *storage;
     uint16_t *pin_slots;
-    unsigned full_slots, whole_slots, unique_whole_slots, static_text_slots, borrowed_span_words, packed_slots, view_list_slots, unique_packed_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
+    unsigned full_slots, whole_slots, unique_whole_slots, static_text_slots, borrowed_span_words, packed_slots, view_list_slots, unique_packed_slots, header_list_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
     Graph *graph;
     ResultUse *result_uses;
     struct StackUse *stack_args;

@@ -1139,6 +1139,61 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         store_view(e, op->dst);
         return;
     }
+    if (e->function->storage[op->dst].header_list_home) {
+        bool static_cells = e->function->storage[op->dst].header_list_static;
+        if (e->function->storage[op->dst].header_list_alias) {
+            if (op->op == DROP) return;
+            if (op->op != COPY || !e->function->storage[op->a].header_list_home)
+                fatal("invalid borrowed header list packet");
+            unsigned source = displacement(e, op->a), destination = displacement(e, op->dst);
+            frame_access(e, 0x8b, AX, source);
+            frame_access(e, 0x8b, DX, source + sizeof(uintptr_t));
+            frame_access(e, 0x89, AX, destination);
+            frame_access(e, 0x89, DX, destination + sizeof(uintptr_t));
+            return;
+        }
+        if (op->op == DROP || op->op == COPY) {
+            if (op->pins) preserve_pins(e, op->pins, false);
+            address(e, DI, op->dst);
+            if (op->op == COPY) {
+                if (!e->function->storage[op->a].header_list_home ||
+                    e->function->storage[op->a].header_list_static != static_cells ||
+                    (!transfer && op->a != op->dst && !op->inactive))
+                    fatal("native header list copy must transfer ownership");
+                address(e, SI, op->a);
+            }
+            invoke_helper(e, op, static_cells ? (op->op == COPY ? rt_move_unique_packed : rt_drop_unique_packed) :
+                             (op->op == COPY ? rt_move_header_list : rt_drop_header_list));
+            return;
+        }
+        if (op->op == NEW_LIST || op->op == APPEND) {
+            location(e, op->token);
+            runtime_context(e, op);
+            address(e, SI, op->dst);
+            if (op->op == NEW_LIST) load_constant(e, DX, list_reserve((unsigned)op->imm));
+            else if (static_cells) whole_text_pointer(e, DX, op->a);
+            else address(e, DX, op->a);
+            invoke_helper(e, op, static_cells ?
+                (op->op == NEW_LIST ? rt_new_static_header_list : rt_push_static_header_list) :
+                (op->op == NEW_LIST ? rt_new_header_list : rt_push_header_list));
+            check(e, op->target);
+            return;
+        }
+        fatal("unsupported native owning header list operation");
+    }
+    if (op->op == STRING_OP && (op->imm & 255) == JOIN && e->function->storage[op->a].header_list_home) {
+        bool wide = wide_string((op->imm >> 8) & ~LIST);
+        bool unique = e->function->storage[op->dst].unique_owner;
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        address(e, DX, op->a);
+        text_span_words(e, op->b, CX, 8);
+        invoke_helper(e, op, unique ? (wide ? rt_join_unique_header_list16 : rt_join_unique_header_list) :
+                                      (wide ? rt_join_header_list16 : rt_join_header_list));
+        check(e, op->target);
+        return;
+    }
     if (op->op == DROP && e->function->storage[op->dst].view_list_home) {
         if (e->function->storage[op->dst].view_list_alias) return;
         if (op->pins) preserve_pins(e, op->pins, false);
@@ -2182,6 +2237,14 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         check(e, op->target);
         return;
     }
+    if (op->op == PRINT && e->function->storage[op->a].header_list_home) {
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->a);
+        invoke_helper(e, op, wide_string(element(instruction_type(op->imm))) ? rt_print_header_list16 : rt_print_header_list);
+        check(e, op->target);
+        return;
+    }
     if (op->op == PRINT && (e->function->storage[op->a].list_home || e->function->storage[op->a].slice_home)) {
         if (op->imm & END_PRINT) fatal("invalid packed print");
         location(e, op->token);
@@ -3046,7 +3109,7 @@ static void function(Encoder *e, Instance *i) {
     if (!borrow && i->arguments && !i->typed_register_arguments) encode(e, 0x48, 0x89, 0xde);
     if (frame && e->frame_base == BX) encode(e, 0x48, 0x89, 0xe3);
     _Static_assert(SLOT_SIZE == 32, "two 16-byte stores per frame slot");
-    unsigned text_slots = i->whole_slots + i->unique_whole_slots + i->static_text_slots + 2 * (i->packed_slots + i->view_list_slots + i->unique_packed_slots) + i->borrowed_span_words;
+    unsigned text_slots = i->whole_slots + i->unique_whole_slots + i->static_text_slots + 2 * (i->packed_slots + i->view_list_slots + i->unique_packed_slots + i->header_list_slots) + i->borrowed_span_words;
     if (leaf) {
         if (!borrow && i->arguments && !i->typed_arguments) {
             frame_access(e, 0x8d, DI, SLOT_SIZE);
@@ -3137,10 +3200,18 @@ static void function(Encoder *e, Instance *i) {
             helper(e, rt_release_unique_packed_frame);
             context(e);
         }
+        if (i->header_list_slots) {
+            unsigned offset = (unsigned)packed_slot_offset(i->full_slots, i->whole_slots,
+                i->packed_slots + i->view_list_slots + i->unique_packed_slots);
+            frame_access(e, 0x8d, DI, offset);
+            load_constant(e, SI, i->header_list_slots);
+            helper(e, rt_release_header_list_frame);
+            context(e);
+        }
         bool unique_only = i->unique_whole_slots && !i->full_slots && !i->whole_slots &&
                            !i->packed_slots && !i->view_list_slots;
         unsigned unique_offset = (unsigned)whole_slot_offset(i->full_slots,
-            i->whole_slots + 2 * (i->packed_slots + i->view_list_slots + i->unique_packed_slots));
+            i->whole_slots + 2 * (i->packed_slots + i->view_list_slots + i->unique_packed_slots + i->header_list_slots));
         if (i->unique_whole_slots && !unique_only) {
             frame_access(e, 0x8d, DI, unique_offset);
             load_constant(e, SI, i->unique_whole_slots);

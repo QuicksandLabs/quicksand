@@ -2108,6 +2108,62 @@ static void unique_whole_strings(State *s) {
     assert(s->heap == baseline);
 }
 
+static void unique_header_lists(State *s) {
+    size_t baseline = s->heap, prior = *heap_limit(s);
+    PackedList lists[2] = {{0}};
+    unsigned char *a = NULL, *b = NULL, *joined = NULL;
+    assert(!rt_unique_clone_native_text(s, &a, (const unsigned char *)"first", 5));
+    unsigned char *first = a;
+    whole_text_owner(first)->references = 37;
+    assert(!rt_new_header_list(s, &lists[0], 1));
+    assert(!rt_push_header_list(s, &lists[0], &a) && !a && lists[0].length == 1);
+    unsigned char *cell;
+    memcpy(&cell, lists[0].allocation->data, sizeof(cell));
+    assert(cell == first && whole_text_owner(first)->references == 37);
+    assert(!rt_unique_clone_native_text(s, &b, (const unsigned char *)"last", 4));
+    size_t capacity = payload_bytes(lists[0].allocation) / sizeof(cell);
+    while (lists[0].length < capacity) assert(!rt_push_header_list(s, &lists[0], &a));
+    size_t used = s->heap;
+    Allocation *owner = lists[0].allocation;
+    *heap_limit(s) = used;
+    assert(rt_push_header_list(s, &lists[0], &b) == ERROR && s->problem == E_MEMORY);
+    assert(b && lists[0].allocation == owner && lists[0].length == capacity && s->heap == used);
+    rt_catch(s, NULL);
+    *heap_limit(s) = prior;
+    assert(!rt_push_header_list(s, &lists[0], &b) && !b);
+    rt_move_header_list(&lists[1], &lists[0]);
+    assert(!lists[0].allocation && lists[1].length == capacity + 1);
+    assert(!rt_join_unique_header_list(s, &joined, &lists[1], (const unsigned char *)",", 1));
+    assert(whole_text_length(joined) == 9 + capacity);
+    assert(!memcmp(whole_text_chars(joined), "first,", 6));
+    assert(!memcmp(whole_text_chars(joined) + whole_text_length(joined)-4, "last", 4));
+    rt_drop_unique_whole_text(&joined);
+    rt_release_header_list_frame(lists, 2);
+    assert(s->heap == baseline);
+    PackedList wide = {0};
+    const unsigned char units[] = {0x41, 0, 0x3d, 0xd8, 0x00, 0xde};
+    assert(!rt_unique_clone_native_text16(s, &a, units, 3));
+    assert(!rt_push_header_list(s, &wide, &a));
+    assert(!rt_push_header_list(s, &wide, &a));
+    const unsigned char separator[] = {0x2c, 0};
+    assert(!rt_join_unique_header_list16(s, &joined, &wide, separator, 1));
+    assert(whole_text_length(joined) == 4 && !memcmp(whole_text_chars(joined), units, 6));
+    assert(read_unit16(whole_text_chars(joined)+6) == ',');
+    rt_drop_unique_whole_text(&joined);
+    rt_drop_header_list(&wide);
+    assert(s->heap == baseline);
+    PackedList static_list = {0};
+    struct { size_t length; unsigned char text[4]; } fixed = {3, "abc"};
+    assert(!rt_new_static_header_list(s, &static_list, 0));
+    assert(!rt_push_static_header_list(s, &static_list, (unsigned char *)&fixed));
+    assert(!rt_push_static_header_list(s, &static_list, (unsigned char *)&fixed));
+    assert(!rt_join_unique_header_list(s, &joined, &static_list, (const unsigned char *)"|", 1));
+    assert(whole_text_length(joined) == 7 && !memcmp(whole_text_chars(joined), "abc|abc", 7));
+    rt_drop_unique_whole_text(&joined);
+    rt_drop_unique_packed(&static_list);
+    assert(s->heap == baseline);
+}
+
 static void unique_scalar_lists(State *s) {
     size_t baseline = s->heap, prior = *heap_limit(s);
     Type type = LIST | I32;
@@ -4109,6 +4165,7 @@ int main(void) {
     packed_lists(&s);
     unique_whole_strings(&s);
     unique_scalar_lists(&s);
+    unique_header_lists(&s);
     packed_list_layout(&s);
     scalar_list_search();
     scalar_list_mutations();

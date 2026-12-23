@@ -93,6 +93,25 @@ int rt_print_native16(State *s, const unsigned char *text, size_t length) {
 #endif
 }
 
+int rt_print_header_list16(State *s, const PackedList *list) {
+#ifdef QS_THREADS
+    start_output(s);
+#endif
+    bool ok = rt_output_zf(1, (const unsigned char *)"[", 1) > 0;
+    for (size_t j = 0; ok && j < list->length; ++j) {
+        if (j && rt_output_zf(1, (const unsigned char *)", ", 2) <= 0) { ok = false; break; }
+        unsigned char *header;
+        __builtin_memcpy(&header, list->allocation->data + j * sizeof(header), sizeof(header));
+        ok = print_text16_span(whole_text_chars(header), whole_text_length(header));
+    }
+    ok = ok && rt_output_zf(1, (const unsigned char *)"]", 1) > 0;
+#ifdef QS_THREADS
+    return print_result(s, ok);
+#else
+    return ok ? OK : failure(s, E_WRITE);
+#endif
+}
+
 bool print_wide(Value v, Type type) {
     if (!(type & LIST)) return print_text16_span(data(v), (size_t)v.length);
     if (!write_all(1, literal("["))) return false;

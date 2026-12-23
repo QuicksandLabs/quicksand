@@ -34,7 +34,20 @@ def workloads(size):
     index_total = 12 * blocks * blocks - blocks + 8 * blocks * min(tail, 2) + sum(range(1, min(tail, 2) + 1))
     checksum = (index_total * 1664525 + selected * 1013904223) & 0x7fffffff
     text_chunks = max(1, size // 4)
+    header_values = ",".join(str(j) for j in range(1, loops + 1))
     return {
+        "native-owned-header-list": Case(f"""
+list(str) xs=[]
+for i in 1..{loops} {{ xs.append(str(i)) }}
+print(xs.len())
+print(xs.join(","))
+""", f"{loops}\n{header_values}\n".encode()),
+        "native-static-header-list": Case(f"""
+list(str) xs=[]
+for i in 1..{loops} {{ xs.append("abc") }}
+print(xs.len())
+print(xs.join(","))
+""", (f"{loops}\n" + ",".join(["abc"]*loops) + "\n").encode()),
         "native-borrowed-input-split": Case(f"""
 text=read_line(stdin,max={4*text_chunks})
 parts=text.split(",")

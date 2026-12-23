@@ -52,6 +52,43 @@ print(joined,joined.len())
                            b"<rt_drop_whole_text>", b"<rt_leave_owned>", b"<acquire>"):
                 self.assertNotIn(helper, asm)
 
+    def test_homogeneous_owned_text_lists_have_native_header_cells(self):
+        fixtures = [
+            ("""n=read_int(stdin)
+list(str) xs=[]
+for i in 1..n { xs.append(str(i)) }
+print(xs)
+print(xs.len())
+print(xs.join(","))
+""", b"3\n", b"[1, 2, 3]\n3\n1,2,3\n", b"<rt_new_header_list>", b"<rt_push_header_list>"),
+            ("""xs=["alpha","beta",""]
+print(xs)
+print(xs.len())
+print(xs.join("|"))
+""", b"", b"[alpha, beta, ]\n3\nalpha|beta|\n", b"<rt_new_static_header_list>", b"<rt_push_static_header_list>"),
+        ]
+        for source, stdin, output, make, push in fixtures:
+            self.source(source)
+            for target in ("v1", "v3"):
+                self.assertEqual(self.command("run", "--target="+target, stdin=stdin).stdout, output)
+                asm = self.command("build", "--no-cache", "--asm", "--target="+target).stdout
+                for helper in (make, push, b"<rt_print_header_list>", b"<rt_join_unique_header_list>", b"<acquire_unique>"):
+                    self.assertIn(helper, asm)
+                for helper in (b"<rt_append>", b"<rt_copy>", b"<rt_print_list>", b"<acquire>"):
+                    self.assertNotIn(helper, asm)
+                cold = (self.work / "main").read_bytes()
+                self.command("build", "--target="+target)
+                self.assertEqual((self.work / "main").read_bytes(), cold)
+                self.command("build", "--target="+target)
+                self.assertEqual((self.work / "main").read_bytes(), cold)
+                report = self.command("layout", "--target="+target).stdout
+                self.assertIn(b"native owner 16 bytes   alignment 8   stride 8", report)
+        self.source("""n=read_int(stdin)
+xs=["alpha",str(n)]
+print(xs,xs.len(),xs.join(","))
+""")
+        self.assertEqual(self.command("run", stdin=b"3\n").stdout, b"[alpha, 3] 2 alpha,3\n")
+
     def test_unique_scalar_list_aliases_keep_one_owner(self):
         self.source("""
 n=read_int(stdin)
