@@ -105,6 +105,8 @@ void store_value(Check *s, Variable *var, Token *name, Node *source, Ref v) {
         if (var->ref.text_view && !v.text_view && !text_view_type(v.type)) error(name, "reassignment changes a string view binding; use a separate whole string");
         if (v.text_view && var->ref.access != TEXT_READ)
             error(name, "string views are immutable; use copy(view)");
+        if (v.text_view && !text_view_type(var->ref.type))
+            error(name, "string view cannot replace a whole string binding; use copy(view)");
         if (!v.text_view) var->ref.text_owner = v.text_owner;
         if (v.text_view) {
             var->ref.text_view = true;

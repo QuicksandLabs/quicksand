@@ -327,6 +327,20 @@ print(s)
         self.reject('s = "abc"\nfor c in s { s += "!" }', "borrowed")
         self.fails('mutable(ascii) a = "a"\nfor c in a { c = 255 }', "InvalidEncoding", "err")
 
+    def test_view_cannot_replace_whole_string_storage(self):
+        source = """
+noinline demo(str a, str b) {
+    let source = a + b
+    let view = source[1:]
+    mut str other = a
+    other = view
+    print(other)
+}
+demo("a","bc")
+"""
+        self.reject(source, "string view cannot replace a whole string binding")
+        self.output(source.replace("other = view", "other = copy(view)"), "bc\n")
+
     def test_access_qualifiers(self):
         self.output("""
 edit(mutable(str) word) { word[0] = 'Z'; return word }
