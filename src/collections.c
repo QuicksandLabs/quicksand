@@ -448,7 +448,9 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     }
     bounded |= base.shape != 0;
     bool consumer_bounded = false;
-    Ref remaining = loop_limit(s, consumer ? consumer->bound : n->bound, consumer ? &consumer_bounded : &bounded);
+    Ref remaining = s->clause_remaining ? *s->clause_remaining :
+                    loop_limit(s, consumer ? consumer->bound : n->bound, consumer ? &consumer_bounded : &bounded);
+    s->clause_remaining = NULL;
     Loop loop = {.step = label(), .end = label(), .node = consumer ? consumer : output, .outer = s->loop,
                  .scope = s->vars, .path = path, .clause = s->clause_loop,
                  .entry_clock = s->write_clock};
@@ -513,13 +515,14 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
             if (output->kind == GENERATOR || output != n) taint |= filter.type & TAINT;
         }
         if (output->a && output->a->kind == FOR_CLAUSE && consumer && n == output) {
-            if (consumer->bound || consumer->invariants)
-                unsupported(output->a->token, "a bound or invariant on a loop over more than one for clause");
+            if (consumer->invariants)
+                unsupported(output->a->token, "an invariant on a loop over more than one for clause");
             Node clause = *output->a;
             clause.kind = GENERATOR;
             Node inner = *consumer;
             inner.b = &clause;
             s->clause_loop = true;
+            if (consumer->bound) s->clause_remaining = &remaining;
             iteration(s, &inner, expected, materialize);
         } else if (output->a && output->a->kind == FOR_CLAUSE) {
             if ((!collect && !sum) || n != output)
