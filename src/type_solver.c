@@ -660,6 +660,19 @@ TypeTermId type_intrinsic_operation(TypeSolver *s, unsigned kind, const TypeTerm
     return result;
 }
 
+TypeTermId type_vector_operation(TypeSolver *s, Type vector, const TypeTermId *args, unsigned count,
+                                 Module *module, Token *site) {
+    if (!vector_type(vector) || count != (unsigned)vector_lanes(vector)) fatal("invalid vector construction");
+    TypeTermId result = type_operator(s, POS, args[0], 0, false, module, site);
+    TypeTermId *operands = allocate(count * sizeof(*operands));
+    memcpy(operands, args, count * sizeof(*operands));
+    s->last_operation->arguments = operands;
+    s->last_operation->count = count;
+    s->last_operation->cast_target = vector;
+    s->last_operation->vector_build = true;
+    return result;
+}
+
 TypeTermId type_quantity_to(TypeSolver *s, TypeTermId receiver, Unit *unit, unsigned mode, Module *module, Token *site) {
     TypeTermId result = type_operator(s, POS, receiver, 0, false, module, site);
     s->last_operation->quantity_conversion = true;
@@ -985,6 +998,21 @@ static Type table_method_representation(TypeSolver *s, const TypeOperation *op, 
 
 static Type method_representation(TypeSolver *s, const TypeOperation *op, bool constrain) {
     Type receiver = type_single_atom(s, op->left);
+    if (vector_type(receiver) && !op->requirement) {
+        bool mask = mask_type(receiver);
+        if (is(op->method, "dot") && !mask) {
+            if (op->count != 1) error(op->site, "dot requires one vector");
+            Type other = type_single_atom(s, op->arguments[0]);
+            if (!other) return UNKNOWN;
+            if (!vector_type(other) || unqualified(other) != unqualified(receiver))
+                error(op->site, "dot requires compatible vector types");
+            return vector_scalar(receiver) | ((receiver | other) & TAINT);
+        }
+        if (op->count) error(op->site, "%s takes no arguments", op->method->text);
+        if (mask && (is(op->method, "any") || is(op->method, "all"))) return BOOL | (receiver & TAINT);
+        if (is(op->method, "sum")) return (mask ? I32 : vector_scalar(receiver)) | (receiver & TAINT);
+        return UNKNOWN;
+    }
     if (receiver && is(op->method, "len") && !op->count) {
         if (table_type(receiver) && !op->requirement) return I32 | table_taint(receiver);
         if (sequence(receiver)) return I32 | (receiver & TAINT);
@@ -1094,11 +1122,44 @@ static Ref quantity_operand(const TypeSolver *s, TypeTermId term, Type type, Typ
     return value;
 }
 
+static bool principal_vector_operand(const TypeSolver *s, TypeTermId id, Type expected, Token *site, Type *qualifier) {
+    Type actual = type_single_atom(s, id);
+    if (!actual) return false;
+    if (vector_type(actual)) {
+        if (unqualified(actual) != unqualified(expected))
+            error(site, "incompatible vector types");
+    } else {
+        Type lane = vector_scalar(expected) | TAINT;
+        const TypeTerm *term = type_term(s, id);
+        if (term->kind == LITERAL_SHAPE) actual = parse_literal(term->literal, vector_scalar(expected), UNKNOWN).type;
+        if (!principal_subtype(actual, lane, site)) error(site, "incompatible vector lane type");
+    }
+    *qualifier |= actual & TAINT;
+    return true;
+}
+
 static Type intrinsic_representation(const TypeSolver *s, const TypeOperation *op, Type *operand_type) {
     Intrinsic kind = (Intrinsic)op->unit_mode;
     unsigned first = kind == SELECT_VALUE;
     Type condition = first ? type_single_atom(s, op->arguments[0]) : UNKNOWN;
-    if (first && (!condition || mask_type(condition))) return UNKNOWN;
+    Type vector = UNKNOWN, qualifier = 0;
+    for (unsigned j = first; j < op->count; ++j) {
+        Type actual = type_single_atom(s, op->arguments[j]);
+        if (!actual) return UNKNOWN;
+        if (vector_type(actual)) vector = actual;
+    }
+    if (vector || mask_type(condition)) {
+        if (!vector) error(op->site, "a vector mask requires vector alternatives");
+        if (kind != SELECT_VALUE && ((kind != SQUARE_ROOT && kind != FUSED_MULTIPLY_ADD) || !floating(vector_scalar(vector))))
+            return UNKNOWN;
+        if (first && !principal_vector_operand(s, op->arguments[0], vector_mask(vector), op->site, &qualifier))
+            return UNKNOWN;
+        for (unsigned j = first; j < op->count; ++j)
+            if (!principal_vector_operand(s, op->arguments[j], vector, op->site, &qualifier)) return UNKNOWN;
+        if (operand_type) *operand_type = vector | qualifier;
+        return vector | qualifier;
+    }
+    if (first && !condition) return UNKNOWN;
     Type type = UNKNOWN;
     bool real = kind == SQUARE_ROOT || kind == FUSED_MULTIPLY_ADD;
     for (unsigned j = first; j < op->count; ++j) {
@@ -1126,6 +1187,19 @@ static Type intrinsic_representation(const TypeSolver *s, const TypeOperation *o
 
 static Type operator_representation(const TypeSolver *s, const TypeOperation *op) {
     if (op->intrinsic_call) return intrinsic_representation(s, op, NULL);
+    if (op->vector_build) {
+        Type qualifier = op->cast_target & TAINT;
+        Type lane = vector_scalar(op->cast_target) | TAINT;
+        for (unsigned j = 0; j < op->count; ++j) {
+            Type actual = type_single_atom(s, op->arguments[j]);
+            if (!actual) return UNKNOWN;
+            const TypeTerm *term = type_term(s, op->arguments[j]);
+            if (term->kind == LITERAL_SHAPE) actual = parse_literal(term->literal, vector_scalar(op->cast_target), UNKNOWN).type;
+            if (!principal_subtype(actual, lane, op->site)) error(op->site, "incompatible vector lane type");
+            qualifier |= actual & TAINT;
+        }
+        return op->cast_target | qualifier;
+    }
     if (op->contextual_join) {
         const TypeTerm *a = type_term(s, op->left), *b = type_term(s, op->right);
         bool a_literal = a->kind == LITERAL_SHAPE, b_literal = b->kind == LITERAL_SHAPE;
@@ -1194,6 +1268,25 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
             principal_subtype(left, target, op->site))
             return target;
         return UNKNOWN;
+    }
+    if (vector_type(left) || vector_type(right)) {
+        Type vector = (vector_type(left) ? left : right) | ((left | right) & TAINT);
+        TypeTermId terms[] = {op->left, op->right};
+        Type values[] = {left, right};
+        for (unsigned j = 0; j < (op->binary ? 2u : 1u); ++j) {
+            Type value = values[j];
+            if (vector_type(value)) {
+                if (unqualified(value) != unqualified(vector))
+                    error(op->site, "incompatible vector types");
+            } else {
+                const TypeTerm *term = type_term(s, terms[j]);
+                Type lane = vector_scalar(vector) | (vector & TAINT);
+                if (term->kind == LITERAL_SHAPE) value = parse_literal(term->literal, lane, UNKNOWN).type;
+                if (!principal_subtype(value, lane, op->site))
+                    error(op->site, "incompatible vector lane type");
+            }
+        }
+        return vector_operator_type(op->site, op->op, vector);
     }
     left = refined_value((Ref){.type = left}).type;
     right = refined_value((Ref){.type = right}).type;
@@ -1767,8 +1860,8 @@ static bool solve_pointer_access(TypeSolver *s, const TypeTerm *from, TypeTermId
 static bool solve_nominal_field(TypeSolver *s, const TypeTerm *from, const TypeTerm *request, Token *site) {
     if (from->kind != ATOM_SHAPE) return false;
     Record *r = record(from->atom);
-    if (!r || r->type != from->atom || r->tag_type || r->capability || r->view_of ||
-        r->links || r->pool || r->destroyers || r->constrained ||
+    if (!r || (r->type != from->atom && !(vector_type(from->atom) && r->type == unqualified(from->atom))) ||
+        r->tag_type || r->capability || r->view_of || r->links || r->pool || r->destroyers || r->constrained ||
         (r->application && (record_model(r) == r || r->application->open || r->active))) return false;
     int index = lookup_field(r, request->field);
     if (index < 0 && (r->properties || r->dynamic || r->base)) return false;
@@ -1780,7 +1873,8 @@ static bool solve_nominal_field(TypeSolver *s, const TypeTerm *from, const TypeT
         error(site, "cannot modify a constant field in principal inference");
     if (field->merged || (field->shape && !type_plain_list(field->type) && !string(field->type))) return false;
     unsigned upper = request->result;
-    unsigned lower = projected_type(s, field->type, field->scope, site);
+    Type projected = field->type | (vector_type(from->atom) ? from->atom & TAINT : 0);
+    unsigned lower = projected_type(s, projected, field->scope, site);
     if (field->shape) {
         TypeTermId dimension = type_size(s, field->shape, site);
         lower = string(field->type) ? type_fixed_text(s, field->type, dimension, site) :

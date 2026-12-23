@@ -37,7 +37,7 @@ static const FlowBinding *local_binding(const FlowBinding *binding, Token *name)
 }
 
 static bool principal_atom(Type type) {
-    if (quantity(type) || integer(type) || type_atom_set(unqualified(type)) || string(type) || type_plain_list(type) || pointer_type(type) ||
+    if (vector_type(type) || quantity(type) || integer(type) || type_atom_set(unqualified(type)) || string(type) || type_plain_list(type) || pointer_type(type) ||
         (table_type(type) && !open_type(type)))
         return true;
     Record *view = record(type);
@@ -1901,6 +1901,26 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         Type primitive = n->a->kind == IDENT ? (n->a->type ? n->a->type : type_name(n->a->token->text)) : UNKNOWN;
         bool local_binding_present = n->a->kind == IDENT && (scope_parameter(scope->function, n->a->token) >= 0 ||
                                             local_binding(scope->locals, n->a->token));
+        if (n->kind == CALL && vector_type(primitive) && !local_binding_present) {
+            unsigned count = 0, seen = 0, lanes = (unsigned)vector_lanes(primitive);
+            TypeTermId args[MAX_VECTOR_LANES];
+            for (Node *arg = n->b; arg; arg = arg->next) {
+                unsigned index = count++;
+                if (arg->name) {
+                    const char *labels = "xyzw";
+                    const char *label = strchr(labels, *arg->name->text);
+                    if (lanes > 4 || !label || arg->name->length != 1 || (unsigned)(label - labels) >= lanes)
+                        error(arg->name, "invalid vector lane name");
+                    index = (unsigned)(label - labels);
+                }
+                if (index >= lanes || (seen & (1u << index)) || arg->mode || arg->a->kind == SPREAD)
+                    error(arg->token, "extra or duplicate vector lane");
+                seen |= 1u << index;
+                args[index] = expression_type(s, scope, arg->a, depth + 1);
+            }
+            if (count != lanes) error(n->token, "vector constructor requires %u lanes", lanes);
+            return type_vector_operation(s->solver, primitive, args, lanes, scope->function->module, n->token);
+        }
         bool parse = n->kind == METHOD && is(n->name, "parse") && integer(primitive) && !local_binding_present;
         if (parse) {
             Node *arg = n->b;

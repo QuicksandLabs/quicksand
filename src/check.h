@@ -427,6 +427,7 @@ Ref vector_constructor(Check *s, Node *n, Type type);
 Ref vector_binary(Check *s, Token *t, Operator kind, Ref a, Ref b);
 Ref vector_method(Check *s, Node *n, Ref v);
 Ref vector_intrinsic(Check *s, Token *name, Ref *args);
+Type vector_operator_type(Token *site, Operator kind, Type type);
 static inline bool view_list(Type type) {
     return list_depth(type) == 1 && type >= 256 && type < TYPE_VARIABLE && record(element(type))->view_of;
 }

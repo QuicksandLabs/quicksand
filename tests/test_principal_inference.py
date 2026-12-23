@@ -6,6 +6,23 @@ class PrincipalInference(CompilerCase):
         self.source(source)
         return self.command("lower", "--principal", name, status=status)
 
+    def test_vector_lane_types_arithmetic_masks_and_intrinsics_infer(self):
+        self.source("""
+work(float4 a, float4 b) {
+    c = fma(b, float4(2, 2, 2, 2), a)
+    m = c > 5.0
+    d = select(m, c, float4(w=0, y=0, x=0, z=0))
+    return d.sum(), m.any(), m.all(), a.dot(b), a.x
+}
+quotient(int2 a) { return a / int2(2, 4) }
+print(work(float4(1,2,3,4), float4(2,2,2,2)), quotient(int2(8,12)).sum())
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"(21.0, true, false, 20.0, 1.0) 7.0\n")
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+
     def test_cpu_profile_specializations_and_internal_library_functions_infer_results(self):
         self.source("""
 bits(int n) { return popcount(n) }
