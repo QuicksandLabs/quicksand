@@ -537,6 +537,7 @@ typedef struct {
     uint8_t length_reg : 5, list_home : 1, slice_home : 1, dynamic_slice : 1;
     uint8_t vector_reg : 4, borrowed_list : 1, text_home : 3;
     bool narrow : 1, packed : 1, vector : 1, inherited_layout : 1, memory_operand : 1, zero_offset : 1, text_wide : 1, fixed_array : 1;
+    bool raw_task;
     union {
         uint64_t immediate;
         struct { int32_t slice_stride; uint32_t fixed_count; };

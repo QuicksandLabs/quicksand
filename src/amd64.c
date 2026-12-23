@@ -1054,6 +1054,21 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (e->reporting) return;
     if (op->op == ACQUIRE || op->op == GROUP_ENTER || op->op == SCHED_OPEN ||
         op->op == ENTER_SCOPE || op->op == OPEN_NODES) e->cleanup = true;
+    if (op->op == COPY && e->function->storage[op->dst].raw_task) {
+        if (!e->function->storage[op->a].raw_task) fatal("mixed task handle copy");
+        load_scalar(e, AX, op->a);
+        store_scalar(e, op->dst, AX);
+        if (transfer && op->a != op->dst) {
+            encode(e, 0x31, 0xc0);
+            store_scalar(e, op->a, AX);
+        }
+        return;
+    }
+    if (op->op == DROP && e->function->storage[op->dst].raw_task) {
+        encode(e, 0x31, 0xc0);
+        store_scalar(e, op->dst, AX);
+        return;
+    }
     if (op->op == COPY && record(op->imm) && record(op->imm)->view_of) {
         unsigned src = displacement(e, op->a);
         frame_access(e, 0x8b, AX, src);
@@ -2336,7 +2351,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         location(e, op->token);
         runtime_context(e, op);
         address(e, SI, op->a);
-        invoke_helper(e, op, e->word_tasks == TASK_RUNTIME_WORDS ? rt_task_await_words_only : rt_task_await_word);
+        invoke_helper(e, op, e->function->storage[op->a].raw_task ? rt_task_await_words_raw :
+                      e->word_tasks == TASK_RUNTIME_WORDS ? rt_task_await_words_only : rt_task_await_word);
         encode(e, 0x85, 0xd2);
         branch(e, 0x85, op->target);
         store_scalar(e, op->dst, AX);
@@ -2378,7 +2394,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (e->word_tasks == TASK_RUNTIME_WORDS && !simulated && !worker->task_word_packet)
             fatal("managed task in scalar-only scheduler");
         invoke_helper(e, op, simulated ? rt_sim_spawn : worker->task_word_packet ?
-                      (e->word_tasks == TASK_RUNTIME_WORDS ? rt_task_spawn_words_only : rt_task_spawn_word) :
+                      (e->function->storage[op->dst].raw_task ? rt_task_spawn_words_raw :
+                       e->word_tasks == TASK_RUNTIME_WORDS ? rt_task_spawn_words_only : rt_task_spawn_word) :
                       e->word_tasks ? rt_task_spawn_mixed : rt_task_spawn);
         if (worker->task_word_packet) {
             adjust_frame(e, packet_reserve, false);

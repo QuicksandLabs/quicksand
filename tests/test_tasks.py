@@ -118,15 +118,21 @@ apply (sched=Scheduler(threads=WORKERS)) {
     a=spawn sum(19,23)
     b=spawn decimal(1.5,2.25)
     c=spawn flag(false)
-    print(await b,await a,await c)
+    moved=a
+    print(await b,await moved,await c)
 }
 """
         for count in (1,3):
             self.source(program.replace("WORKERS",str(count)))
             self.assertEqual(self.command("run","--no-cache").stdout,b"3.75 42 true\n")
             asm=self.command("build","--asm","--no-cache").stdout
-            self.assertTrue(b"<rt_task_spawn_words_only>" in asm)
-            self.assertTrue(b"<rt_task_await_words_only>" in asm)
+            self.assertTrue(b"<rt_task_spawn_words_raw>" in asm)
+            self.assertTrue(b"<rt_task_await_words_raw>" in asm)
+            self.assertNotIn(b"<rt_task_spawn_words_only>",asm)
+            self.assertNotIn(b"<rt_task_await_words_only>",asm)
+            stack=self.command("stack","--no-cache").stdout.decode()
+            frame=int(next(line.split()[2] for line in stack.splitlines() if line.startswith("main: frame ")))
+            self.assertLessEqual(frame,400)
             self.assertNotIn(b"<rt_task_spawn_mixed>",asm)
             self.assertNotIn(b"<rt_task_await_mixed>",asm)
             self.assertEqual(self.command("run","--numa","--no-cache").stdout,b"3.75 42 true\n")

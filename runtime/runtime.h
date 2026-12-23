@@ -439,6 +439,8 @@ int rt_scheduler_open_words_only(State *s, Value *handle, Value *count, Value *n
 int rt_scheduler_close_words_only(State *s, Value *handle, Value *node);
 int rt_task_spawn_words_only(State *s, Value *handle, const uint64_t *args, Entry entry, unsigned layout);
 TaskWord rt_task_await_words_only(State *s, Value *handle);
+int rt_task_spawn_words_raw(State *s, uint64_t *handle, const uint64_t *args, Entry entry, unsigned layout);
+TaskWord rt_task_await_words_raw(State *s, uint64_t *handle);
 int rt_task_await_words_discard(State *s, Value *out, Value *handle);
 int rt_task_await(State *s, Value *out, Value *handle);
 #ifdef QS_THREADS

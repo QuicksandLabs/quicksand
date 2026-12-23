@@ -4054,6 +4054,70 @@ bool typed_argument_direct(Instance *i, Instruction *op) {
     return true;
 }
 
+static bool raw_task_type(Type type) {
+    Record *r = record(type);
+    return r && r->type == type && r->task;
+}
+
+static bool raw_task_range(const bool *raw, int slots, int first, int count) {
+    if (first <= 0 || first >= slots) return false;
+    for (int j = 0; j < count && j < slots - first; ++j)
+        if (raw[first + j]) return true;
+    return false;
+}
+
+static void select_raw_task_handles(Instance *fn, Range *ranges, Program *p) {
+    if (p->task_word_packets != TASK_RUNTIME_WORDS || sim_threads(fn) || fn->directives ||
+        fn->pin_slots || fn->tail_loop || fn->tail_slots) return;
+    bool *raw = NULL;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        bool spawn = op->op == TASK_SPAWN && op->callee->task_word_packet;
+        bool await = op->op == TASK_AWAIT && op->callee->task_word_packet;
+        bool copy = op->op == COPY && raw_task_type(op->imm);
+        if (!spawn && !await && !copy) continue;
+        if (!raw) raw = allocate((size_t)fn->slots * sizeof(*raw));
+        if (spawn || copy) raw[op->dst] = true;
+        if (await || copy) raw[op->a] = true;
+    }
+    if (!raw) return;
+    TextOrigin *aliases = allocate((size_t)fn->slots * sizeof(*aliases));
+    for (int j = 0; j < fn->slots; ++j) aliases[j].parent = j;
+    for (Instruction *op = fn->first; op; op = op->next)
+        if (op->op == COPY && op->a && op->dst && !op->b && !op->c && value_slots(op->imm) == 1)
+            text_origin_link(aliases, op->a, op->dst);
+    for (int j = 1; j < fn->slots; ++j) if (raw[j]) text_origin_mark(aliases, j);
+    for (int j = 1; j < fn->slots; ++j) raw[j] = text_origin_marked(aliases, j);
+    for (int j = 1; j < fn->slots; ++j) {
+        if (!raw[j]) continue;
+        Storage slot = fn->storage[j];
+        if (j <= fn->arguments || ranges[j].group || ranges[j].compact_word ||
+            slot.reg || slot.text_home || compact_list_storage(&slot) || slot.fixed_array || slot.memory_operand) return;
+    }
+    for (Instruction *op = fn->first; op; op = op->next) {
+        bool spawn = op->op == TASK_SPAWN && op->callee->task_word_packet;
+        bool await = op->op == TASK_AWAIT && op->callee->task_word_packet;
+        bool copy = op->op == COPY && raw[op->a] && raw[op->dst] && value_slots(op->imm) == 1;
+        bool drop = op->op == DROP && raw[op->dst];
+        if ((spawn || copy || drop) && argument_outputs(op) == 1 &&
+            (!spawn || !raw_task_range(raw, fn->slots, op->a, argument_inputs(op))) &&
+            !op->b && !op->c) continue;
+        if (await && argument_inputs(op) == 1 &&
+            !raw_task_range(raw, fn->slots, op->dst, argument_outputs(op)) && !op->b && !op->c) continue;
+        int other = op->op == DB_WRITE ? (int)op->imm :
+                    op->op == VIEW || op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+        int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+        if (raw_task_range(raw, fn->slots, op->dst, argument_outputs(op)) ||
+            raw_task_range(raw, fn->slots, op->a, argument_inputs(op)) ||
+            raw_task_range(raw, fn->slots, op->b, other) ||
+            raw_task_range(raw, fn->slots, op->c, third)) return;
+    }
+    for (int j = 1; j < fn->slots; ++j) {
+        if (!raw[j]) continue;
+        ranges[j].pinned = ranges[j].compact_word = true;
+        fn->storage[j].raw_task = true;
+    }
+}
+
 static void outgoing_frames(Instance *fn) {
     if (!fn->call_stack_bytes) return;
     unsigned maximum = 0;
@@ -4129,6 +4193,7 @@ void assign_storage(Instance *fn, Program *program) {
     bool leaf = true, drops = false;
     bool vectors = usage(fn, ranges, &loops, &leaf, &drops, program->arch == ARCH_AMD64 && !program->coverage);
     select_fixed_arrays(fn, ranges, program);
+    select_raw_task_handles(fn, ranges, program);
     for (int j = 1; j <= fn->arguments; ++j)
         if (typed_fixed_argument(fn, j - 1)) fn->storage[j].fixed_count = fixed_parameter_count(fn, j - 1);
     for (int j = 1; j <= fn->arguments; ++j)

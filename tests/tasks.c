@@ -245,6 +245,19 @@ void task_tests(State *s, unsigned workers) {
     assert(!frame.duties && !s->tasks && !s->heap && !s->stack);
     assert(!rt_scheduler_open_words_only(s, &handle, &count, &node, MAX_STACK));
     if (workers > 1) check_remote_word(s, true);
+    uint64_t guarded[3] = {UINT64_C(0x1122334455667788), 0, UINT64_C(0xfedcba9876543210)};
+    assert(!rt_task_spawn_words_raw(s, guarded + 1, pair, word_pair, (1u << 16) | 2));
+    assert(guarded[0] == UINT64_C(0x1122334455667788) && guarded[1] &&
+           guarded[2] == UINT64_C(0xfedcba9876543210));
+    Value raw_inner = {0}, raw_node = {0};
+    assert(!rt_scheduler_open_words_only(s, &raw_inner, &one, &raw_node, MAX_STACK));
+    TaskWord denied = rt_task_await_words_raw(s, guarded + 1);
+    assert(denied.status == ERROR && s->problem == E_DENIED && guarded[1]);
+    rt_catch(s, NULL);
+    assert(!rt_scheduler_close_words_only(s, &raw_inner, &raw_node));
+    TaskWord raw_result = rt_task_await_words_raw(s, guarded + 1);
+    assert(!raw_result.status && raw_result.bits == 16 && !guarded[1] &&
+           guarded[0] == UINT64_C(0x1122334455667788) && guarded[2] == UINT64_C(0xfedcba9876543210));
     Value scalar_handles[513] = {0};
     for (unsigned i = 0; i < 513; ++i) {
         uint64_t inputs[2] = {i, 2u*i};
