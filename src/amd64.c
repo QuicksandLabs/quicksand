@@ -189,7 +189,7 @@ static unsigned *reason_redirects(Program *program, const RuntimeImage *image, c
     for (Instance *i = program->instances; i && !outside; i = i->next)
         outside |= i->retained && (i->external_imports || i->external_variant || i->exported);
     bool generic = live[image->helpers[rt_fail]], static_header = live[image->helpers[rt_fail_static_header]],
-         owned_header = live[image->helpers[rt_fail_owned_header]];
+         owned_header = live[image->helpers[rt_fail_owned_header]] || live[image->helpers[rt_fail_move_header]];
     if (!runtime_reason_headers_only(outside, generic)) return NULL;
     bool codes = runtime_reason_codes_only(outside, generic, static_header, owned_header);
     const unsigned pairs[][2] = {
@@ -2284,9 +2284,14 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             if (home == TEXT_HOME_LITERAL || home == TEXT_HOME_STATIC || home == TEXT_HOME_OWNED) {
                 location(e, op->token);
                 runtime_context(e, op);
-                whole_text_pointer(e, SI, op->a);
+                bool move = home == TEXT_HOME_OWNED && op->a > e->function->arguments && !op->target &&
+                            !op->pins && !e->function->resources && !e->function->pointers &&
+                            !e->function->needs_cleanup;
+                if (move) address(e, SI, op->a);
+                else whole_text_pointer(e, SI, op->a);
                 load_constant(e, DX, op->imm);
-                if (home == TEXT_HOME_OWNED) invoke_helper(e, op, rt_fail_owned_header);
+                if (move) invoke_helper(e, op, rt_fail_move_header);
+                else if (home == TEXT_HOME_OWNED) invoke_helper(e, op, rt_fail_owned_header);
                 else invoke_helper(e, op, rt_fail_static_header);
                 branch(e, 0, op->target);
                 return;

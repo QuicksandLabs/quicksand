@@ -17,6 +17,15 @@ mutable_copy += "!"
 print(v, mutable_copy)
 ''', "abc Abc!\n")
 
+    def test_string_failures_require_owned_text_not_implicit_retention(self):
+        for outcome in ("err", "panic"):
+            self.reject(f'fail(int n) {{ msg="value "+str(n); {outcome}(msg[6:]) }}\nfail(7)',
+                        "a string failure requires whole text")
+            self.reject(f'fail(str s) {{ {outcome}(s[1:]) }}\nfail("abc")',
+                        "a string failure requires whole text")
+        self.output('fail(int n) { msg="value "+str(n); err(copy(msg[6:])) }\n'
+                    'match fail(7) { err(e)=>print(e) }', "7\n")
+
     def test_utf8_utf16_and_trim_views(self):
         self.reject('utf8 s = "éa"\nv = s[:]\nv[0] = 65', "string views are immutable")
         self.reject('utf16 s = "😀a"\nv = s[:]\nv += "!"', "string views are immutable")

@@ -1705,6 +1705,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             TypeTermId payload = expression_type(s, scope, arg->a, depth + 1);
             TypeTermId text = type_atom(s->solver, STR, n->token);
             type_require_subtype(s->solver, payload, text, arg->token);
+            type_require_storage(s->solver, payload, text, arg->token, STORE_REASON);
             type_reason_add(s->solver, scope->effects, 1u << (panic ? P_CUSTOM : E_CUSTOM));
             return type_atom(s->solver, NEVER, n->token);
         }

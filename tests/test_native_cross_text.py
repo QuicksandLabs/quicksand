@@ -210,7 +210,7 @@ show("abcdef", -1, -1)
 show("abcdef", 1, -2)
 show("abcdef", 0, 1)
 """, "abcd\nbcdef\nOutOfBounds\nOutOfBounds\nOutOfBounds\na\n")
-        self.source('fail(str text) { panic(text[1:-1]) }\nfail("xcodey")')
+        self.source('fail(str text) { panic(copy(text[1:-1])) }\nfail("xcodey")')
         for target in TARGETS:
             with self.subTest(target=target):
                 self.build(target)

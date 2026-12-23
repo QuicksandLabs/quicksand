@@ -632,22 +632,30 @@ static void diagnostic_payload(State *s) {
     rt_drop_whole_text(&header);
     rt_catch_discard(s);
     assert(!s->heap && !reason_payload_owner(&s->reason) && !s->tag);
-    // A real strided view needs its own count and stride, unlike a whole
-    // native string. Keep its allocation alive through the diagnostic.
+    // Legacy diagnostics must not admit a removed strided-view layout.
     assert(allocate_value(s, &text, 7, STR) == OK);
     memcpy(data(text), "abcdefg", 7);
     text.length = 4;
     text.stride = -2;
     text.bits += 6;
     assert(rt_fail(s, NULL, &text, NULL, E_CUSTOM) == ERROR);
-    owner = text.owner;
+    assert(s->problem == E_DENIED && !reason_payload_owner(&s->reason));
     release(text);
     text = (Value){0};
-    assert(reason_payload_owner(&s->reason) == owner && s->reason.stride == -2);
+    rt_catch_discard(s);
+    assert(!s->heap);
+    // Moving a whole local header is a single ownership transfer.
+    assert(reserve_whole_text(s, &header, 4, 4));
+    memcpy(header, &length, TEXT_PREFIX);
+    memcpy(whole_text_chars(header), "oops", length + 1);
+    owner = whole_text_owner(header);
+    assert(reference_count(owner) == 1);
+    assert(rt_fail_move_header(s, &header, E_CUSTOM) == ERROR);
+    assert(!header && reason_payload_owner(&s->reason) == owner && reference_count(owner) == 1);
     rt_catch(s, &text);
-    assert(text.owner == owner && text.length == 4 && text.stride == -2);
-    assert(unit(text, 0) == 'g' && unit(text, 1) == 'e' && unit(text, 2) == 'c' && unit(text, 3) == 'a');
+    assert(text.owner == owner && text.length == 4 && !memcmp(data(text), "oops", 4));
     release(text);
+    text = (Value){0};
     assert(!s->heap);
     // The code-only link variants preserve every builtin reason and never
     // allocate a diagnostic payload. Whole-program linking admits them only

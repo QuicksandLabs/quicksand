@@ -1191,7 +1191,7 @@ make(int n) {
 }
 fail(n) {
     msg = make(n).join("/")
-    return err(msg[2:])
+    return err(copy(msg[2:]))
 }
 for i in 1..1000 {
     match fail(10) {

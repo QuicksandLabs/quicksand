@@ -370,14 +370,15 @@ match dynamic(-2) { panic(e)=>print(e) }
         self.assertEqual(report.count(b"static failure reason header"),2)
         asm=self.command("build","--no-cache","--asm").stdout
         self.assertIn(b"<rt_fail_static_header>",asm)
-        self.assertIn(b"<rt_fail_owned_header>",asm)
+        self.assertIn(b"<rt_fail_move_header>",asm)
+        self.assertNotIn(b"<rt_fail_owned_header>",asm)
         self.assertNotIn(b"<rt_fail>",asm)
         stack=self.command("stack","--no-cache").stdout.decode()
         for name in ("literal:","choose:"):
             frame=int(next(line.split()[2] for line in stack.splitlines() if line.startswith(name+" frame ")))
             self.assertLessEqual(frame,224)
 
-    def test_owned_failure_reasons_retain_header_and_fallback_for_views(self):
+    def test_owned_failure_reasons_move_header_and_explicit_copy(self):
         self.output("""
 noinline make(int n) { return "value "+str(n) }
 noinline fail(int n) { msg=make(n); err(msg) }
@@ -388,10 +389,11 @@ match fail(-7) { err(e)=>print(e) }
         self.assertIn(b"whole-text result",report)
         self.assertIn(b"owned failure reason header",report)
         asm=self.command("build","--no-cache","--asm").stdout
-        self.assertIn(b"<rt_fail_owned_header>",asm)
+        self.assertIn(b"<rt_fail_move_header>",asm)
+        self.assertNotIn(b"<rt_fail_owned_header>",asm)
         self.assertNotIn(b"<rt_fail>",asm)
         self.output("""
-noinline sliced(int n) { msg="value "+str(n); panic(msg[6:]) }
+noinline sliced(int n) { msg="value "+str(n); panic(copy(msg[6:])) }
 noinline borrowed(str msg) { panic(msg) }
 match sliced(42) { panic(e)=>print(e) }
 match borrowed("literal") { panic(e)=>print(e) }
@@ -400,6 +402,7 @@ match borrowed("literal") { panic(e)=>print(e) }
         self.assertIn(b"<rt_fail>",asm)
         self.assertIn(b"<rt_report_reason>",asm)
         self.assertNotIn(b"<rt_report_header>",asm)
+        self.assertIn(b"<rt_fail_move_header>",asm)
         self.assertNotIn(b"<rt_fail_owned_header>",asm)
 
     def test_mixed_gpr_sse_overflow_and_full_arity(self):

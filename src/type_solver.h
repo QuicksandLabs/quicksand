@@ -37,7 +37,7 @@ typedef struct {
     TypeTermId lower, upper;
 } TypeEdge;
 
-typedef enum { STORE_CONVERTIBLE, STORE_ASSIGN, STORE_INITIALIZE, STORE_ELEMENT } TypeStoreKind;
+typedef enum { STORE_CONVERTIBLE, STORE_ASSIGN, STORE_INITIALIZE, STORE_ELEMENT, STORE_REASON } TypeStoreKind;
 
 typedef struct TypeStore {
     TypeEdge edge;

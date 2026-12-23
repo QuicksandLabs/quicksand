@@ -274,7 +274,8 @@ void type_check_stores(TypeSolver *s, bool concrete) {
             if (concrete) unsupported(bound->site, "unresolved mutable storage type in principal inference");
         } else if (bound->kind != STORE_CONVERTIBLE && text_view_type(value) && string(storage) &&
                    !text_view_type(storage)) {
-            const char *message = bound->kind == STORE_ASSIGN ? "string view cannot replace a whole string binding" :
+            const char *message = bound->kind == STORE_REASON ? "a string failure requires whole text" :
+                                  bound->kind == STORE_ASSIGN ? "string view cannot replace a whole string binding" :
                                   bound->kind == STORE_INITIALIZE ? "string view cannot initialize a whole string binding" :
                                   "string view cannot be stored in whole string storage";
             error(bound->site, "%s; string views are immutable; use copy(view)", message);

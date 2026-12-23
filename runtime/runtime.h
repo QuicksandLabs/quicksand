@@ -99,14 +99,14 @@ static inline int64_t row_step(Value v) {
 }
 
 /* Custom outcomes are byte text, not arbitrary values. A whole string stores
-   its native header address (stride==0); its length is already in that header.
-   Only views need their actual count, stride and allocation provenance. For a
+   its native header address (span==false); its length is already in that header.
+   The remaining legacy span adapter needs its count and allocation provenance. For a
    whole header, the length word is a one-bit owned-header discriminator. */
 typedef struct {
     const unsigned char *address;
     Allocation *view_owner;
     uint32_t count_or_owned;
-    int32_t stride;
+    bool span;
 } ReasonPayload;
 
 _Static_assert(sizeof(ReasonPayload) == 3 * WHOLE_SLOT_SIZE, "native diagnostic text layout");
@@ -524,6 +524,7 @@ void rt_release_reason_code(const ReasonPayload *reason);
 void rt_release_reason_header(const ReasonPayload *reason);
 int rt_fail_static_header(State *s, const unsigned char *header, Reason problem);
 int rt_fail_owned_header(State *s, const unsigned char *header, Reason problem);
+int rt_fail_move_header(State *s, unsigned char **slot, Reason problem);
 ScalarCallResult rt_fail_code_scalar(State *s, Reason problem);
 void rt_catch_discard(State *s);
 
