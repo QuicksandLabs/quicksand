@@ -6500,7 +6500,8 @@ static bool owning_column_loan(Instance *fn, StaticTableKeys plan, int root, boo
         instructions > *budget / 2) return false;
     *budget -= 2 * instructions;
     int source = table_owner_slot(loans, anchors, plan.read[root]->a);
-    if (source <= fn->arguments || source >= fn->slots) return false;
+    bool parameter = source > 0 && source <= fn->arguments && typed_table_argument(fn, source - 1);
+    if ((!parameter && source <= fn->arguments) || source >= fn->slots) return false;
     size_t first = 0, last = 0, pc = 0;
     for (Instruction *op = fn->first; op; op = op->next) {
         ++pc;
@@ -6533,6 +6534,7 @@ static bool owning_column_loan(Instance *fn, StaticTableKeys plan, int root, boo
             return false;
         int destination = table_owner_slot(loans, anchors, op->dst);
         int a = table_owner_slot(loans, anchors, op->a);
+        if (parameter && op->op == DROP && op->dst == source) continue;
         if (op->op == DROP && op->dst == source) {
             Instruction *next = op->next;
             while (next && (next->op == DROP || next->op >= KEEP_ALIVE)) next = next->next;
@@ -6601,6 +6603,10 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget, bool 
         fn->external_imports || fn->external_variant || fn->function->inlining == INLINE_CALL ||
         fn->has_handlers || fn->directives) return;
     bool found = fn->typed_table_arguments != 0 || fn->typed_table_result, text_keys = false;
+    for (int j = 1; j <= fn->arguments; ++j) if (typed_table_argument(fn, j - 1)) {
+        Type type = packet_argument_type(fn, j - 1);
+        text_keys |= native_text_key_table_type(type) || native_text_item_table_type(type);
+    }
     bool whole_keys = !fn->tail_slots && !fn->tail_loop && !fn->pointers;
     size_t instructions = 0;
     for (Instruction *op = fn->first; op; op = op->next) {
@@ -6681,6 +6687,17 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget, bool 
                                                  (StaticTableKeys){0};
     enum { KEY_STATIC = 1, KEY_OWNED = 2 };
     unsigned char *key_modes = text_keys ? allocate((size_t)fn->slots) : NULL;
+    // A read-only parameter may borrow either static or unique text
+    // columns. The common layout is a header-pointer column; select the
+    // nullable read kernel and prove any header loan within the callee.
+    // This compile-time mode never grants destruction rights or travels
+    // in the emitted pointer packet.
+    if (key_modes) for (int j = 1; j <= fn->arguments; ++j) {
+        if (!typed_table_argument(fn, j - 1)) continue;
+        int root = text_origin_root(groups, j);
+        if (native_text_key_table_type(types[root]) || native_text_item_table_type(types[root]))
+            key_modes[root] = KEY_OWNED;
+    }
     if (key_modes) for (Instruction *op = fn->first; op; op = op->next) {
         if (op->op != TABLE_NEW && op->op != TABLE_PUT && op->op != TABLE_REPLACE) continue;
         int root = text_origin_root(groups, op->dst);
@@ -6730,7 +6747,7 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget, bool 
                     int slot = op->a + j;
                     if (!text_origin_marked(groups, slot)) continue;
                     int root = text_origin_root(groups, slot);
-                    if (!plain_scalar_table_type(types[root]) || !native_table_read_call(op, slot) ||
+                    if (!local_native_table_type(types[root]) || !native_table_read_call(op, slot) ||
                         packet_argument_type(op->callee, j) != types[root]) read = false;
                 }
                 if (read) continue;
@@ -7019,7 +7036,7 @@ static bool scalar_table_signature(Program *p, Instance *i, uint64_t *parameters
     uint64_t mask = 0;
     for (int j = 0; j < f->count; ++j) {
         Type type = i->args[j];
-        if (plain_scalar_table_type(type)) mask |= UINT64_C(1) << j;
+        if (local_native_table_type(type)) mask |= UINT64_C(1) << j;
         else if (!abi_scalar(type)) return false;
     }
     *parameters = mask;

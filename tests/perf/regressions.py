@@ -376,6 +376,22 @@ int64 total=0
 for i in 1..{loops} {{d=duplicate(src,i);total+=(int64)(d[1]??0)}}
 print(total,src[1]??0)
 """,f"{loops*(loops+1)//2} 2\n".encode()),
+        "native-text-key-table-borrow-call": Case(f"""
+noinline lookup(dict(str,int) d) {{return d["alpha"]??0}}
+d={{"alpha":2,"beta":3}}
+int64 total=0
+for i in 1..{loops} {{total+=(int64)lookup(d)}}
+print(total,d.len())
+""",f"{2*loops} 2\n".encode()),
+        "native-text-item-table-borrow-call": Case(f"""
+noinline itemlen(dict(int,str) d,int key) {{return d[key].len()}}
+dict(int,str) d={{}}
+d[1]=str(read_int(stdin))
+d[2]=str(read_int(stdin))
+int64 total=0
+for i in 1..{loops} {{total+=(int64)(itemlen(d,(i&1)+1)??0)}}
+print(total,d.len())
+""",f"{3*(loops//2)+5*((loops+1)//2)} 2\n".encode(),b"123\n12345\n"),
         "native-table-static-alias": Case(f"""
 dict(int,int64) d={{}}
 for i in 1..{loops} {{d[i]=(int64)i*2}}

@@ -741,6 +741,61 @@ print(d,e)
 ""","{1: 9} {2: 3}\n")
         self.assertIn(b"unique native table result",self.command("lower").stdout)
 
+    def test_native_text_table_borrows_static_and_unique_columns(self):
+        for kind in ("str","utf16"):
+            with self.subTest(kind=kind):
+                number = "str(read_int(stdin))" if kind == "str" else "utf16(str(read_int(stdin)))"
+                self.source(f"""
+noinline lookup(dict({kind},int) d) {{return d["alpha"]??-1}}
+noinline count(dict({kind},int) d) {{return d.len()}}
+noinline sumkeys(dict({kind},int) d) {{
+    int64 total=0
+    for k,v in d.items() {{total+=(int64)k.len()+(int64)v}}
+    return total
+}}
+noinline itemlen(dict(int,{kind}) d,int k) {{return d[k].len()}}
+noinline sumitems(dict(int,{kind}) d) {{
+    int64 total=0
+    for k,v in d.items() {{total+=(int64)v.len()+(int64)k}}
+    return total
+}}
+dict({kind},int) a={{"alpha":2,"beta":3}}
+dict(int,{kind}) b={{1:"one",2:"two"}}
+dict({kind},int) c={{}}
+c[{number}]=7
+c[{number}]=8
+dict(int,{kind}) e={{}}
+e[1]={number}
+e[2]={number}
+print(lookup(a),lookup(c),count(a),sumkeys(a),itemlen(b,1),sumitems(b),count(c),sumkeys(c),itemlen(e,1),sumitems(e))
+""")
+                for target in ("v1","v3"):
+                    self.assertEqual(self.command("run","--target="+target,stdin=b"123\n456\n123\n4567\n").stdout,
+                                     b"2 -1 2 14 3 9 2 21 3 10\n")
+                    report=self.command("lower","--target="+target).stdout
+                    self.assertGreaterEqual(report.count(b"borrowed native table arguments (one pointer)"),10)
+                    self.assertIn(b"borrow native table item header",report)
+                    self.assertIn(b"borrow native table key header",report)
+                    asm=self.command("build","--asm","--no-cache","--target="+target).stdout
+                    for helper in (b"<rt_get_native_owned_text_table>",b"<rt_get_static_item_table>",
+                                   b"<rt_drop_native_owned_text_table>",b"<rt_drop_native_owned_item_table>"):
+                        self.assertIn(helper,asm)
+                    self.assertNotIn(b"<rt_table_",asm)
+                    self.assertNotIn(b"<rt_copy>",asm)
+
+    def test_native_text_table_borrow_empty_columns(self):
+        self.source("""
+noinline lookup(dict(str,int) d) {return d[""]??-1}
+noinline measure(dict(int,str) d) {return d[1].len()}
+dict(str,int) a={"":7}
+dict(int,str) b={1:""}
+dict(str,int) e={}
+print(lookup(a),lookup(e),measure(b))
+""")
+        self.assertEqual(self.command("run").stdout,b"7 -1 0\n")
+        self.assertEqual(self.command("lower").stdout.count(b"borrowed native table arguments (one pointer)"),3)
+        self.assertNotIn(b"<rt_table_",self.command("build","--asm","--no-cache").stdout)
+
     def test_native_flat_table_read_only_call_abi(self):
         self.source("""
 noinline double get(FlatDict(float,double) d,float k) {return d[k]??-1.0}

@@ -592,7 +592,8 @@ static inline bool static_header_list_alias(Storage slot) {
 }
 
 /* A compile-time home bit in a position unused by a normalized table
- * type. This bit is never stored in an emitted table header or owner. */
+ * type. It selects the unique text destructor for owners and nullable
+ * text read kernels for borrowed homes. It is never stored at runtime. */
 enum { NATIVE_TABLE_OWNED_TEXT = TABLE_FIXED };
 
 static inline Type native_table_home(Storage slot) {

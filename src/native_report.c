@@ -460,7 +460,10 @@ void native_report(Program *p, Instance *i) {
                                     "borrow native table key header, statically bounded lifetime";
             else if (op->op == TABLE_REMOVE && owns_items)
                 name = "move uniquely owned table item header to result slot";
-            else if (name) name = format("%s, %s", name, owns_keys ? "native uniquely owned text key cells" :
+            else if (name) name = format("%s, %s", name,
+                                        indirect_table_home(i, native_table_slot(op)) && owns_keys ? "borrowed nullable text key cells" :
+                                        indirect_table_home(i, native_table_slot(op)) && owns_items ? "borrowed nullable text item cells" :
+                                        owns_keys ? "native uniquely owned text key cells" :
                                         owns_items ? "native uniquely owned text item cells" :
                                         native_text_key_table_type(native_table_operation(i->storage, op)) ?
                                         "native static text key cells" : text_items ? "native static text item cells" : "native scalar cells");
