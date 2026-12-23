@@ -2009,6 +2009,34 @@ run() { return fallback() }
         self.source(source+"print(run())")
         self.assertEqual(self.command("run","--check-principal","run").stdout,b"42\n")
 
+    def test_principal_print_spreads_preserve_options_and_effects(self):
+        source = """
+relay(...args,..kw opts) { print(...args,...opts) }
+run() {
+    relay("hi",2,sep="-")
+    relay()
+    print(...(1,2),...(sep="-",end="!"),sep="+")
+}
+"""
+        open_report=self.report(source,"relay").stdout
+        self.assertIn(b"deferred spread print",open_report)
+        self.assertIn(b"effects io.write",open_report)
+        report=self.report(source,"run").stdout
+        self.assertNotIn(b"deferred spread",report)
+        self.assertIn(b"effects io.write",report)
+        self.source(source+"run()")
+        self.assertEqual(self.command("run","--check-principal","run").stdout,b"hi-2\n\n1+2!")
+
+    def test_principal_print_spread_checks_options_and_printable_types(self):
+        for source,diagnostic in (
+            ("bad() { print(...(unknown=1,)) }", b"unknown print option"),
+            ("relay(..kw opts) { print(...opts) }\nbad() { relay(sep=1) }", b"incompatible types"),
+            ('bad() { print(sep="x",sep="y") }', b"duplicate print option"),
+            ("bad() { print(...[1,2]) }", b"typed rest"),
+            ("relay(x) { print(x) }\nidentity(x) { return x }\nbad() { relay(identity) }", b"cannot print a function"),
+        ):
+            self.assertIn(diagnostic,self.report(source,"bad",1).stderr)
+
     def test_untyped_rest_and_keyword_call_reject_invalid_spreads(self):
         for source,diagnostic in (
             ("f(..kw opts) { return opts.x }\nwrong() { return f(y=1) }", b"tuple requires field 'x'"),

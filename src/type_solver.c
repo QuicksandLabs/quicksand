@@ -1429,6 +1429,69 @@ static void solve_copy_effect(TypeSolver *s, TypeTermId source, TypeTermId targe
     type_effect_add(s, effects, 0, true);
 }
 
+static void solve_printable(TypeSolver *s, TypeTermId source, TypeTermId target, Token *site) {
+    const TypeTerm value = *type_term(s, source);
+    Module *module = type_term(s, target)->scope;
+    if (value.kind == TUPLE_SHAPE) {
+        for (unsigned j = 0; j < value.count; ++j)
+            type_require_printable(s, type_arguments_of(&value)[j], module, site);
+        return;
+    }
+    if (value.kind == LIST_SHAPE) {
+        type_require_printable(s, value.result, module, site);
+        return;
+    }
+    if (value.kind == TABLE_SHAPE) {
+        type_require_printable(s, type_arguments_of(&value)[0], module, site);
+        if (value.dictionary) type_require_printable(s, value.result, module, site);
+        return;
+    }
+    if (value.kind == APPLICATION_SHAPE) {
+        Record *model = record(value.atom);
+        for (int j = 0; model && j < model->count; ++j) {
+            const Field *field = &model->fields[j];
+            if (field->name && field->scope != module && private_name(field->name))
+                error(site, "cannot print a private field");
+        }
+        type_require_printable(s, value.result, module, site);
+        return;
+    }
+    if (value.kind == FUNCTION_SHAPE) error(site, "cannot print a function value");
+    if (value.kind == TASK_SHAPE || value.kind == GENERATOR_SHAPE)
+        error(site, "print a field instead of a linear value");
+    if (value.kind == RECORD_SHAPE && !value.atom) {
+        for (unsigned j = 0; j < value.count; ++j) {
+            const TypeTerm *field = type_term(s, type_arguments_of(&value)[j]);
+            if (field->field && private_name(field->field) && field->scope != module)
+                error(site, "cannot print a private field");
+            type_require_printable(s, field->result, module, site);
+        }
+        return;
+    }
+    Type type = value.atom;
+    if (!type) unsupported(site, "this printable representation in principal inference");
+    if (type == VOID) error(site, "operation produces no value");
+    if (pointer_type(type)) error(site, "cannot print a safe pointer, dereference it first");
+    if (linear(type)) error(site, "print a field instead of a linear value");
+    Record *leaf = record(list_leaf(type));
+    if (leaf && leaf->callable) error(site, "cannot print a function value");
+    Record *r = record(type);
+    if (!r) return;
+    if (r->capability) error(site, "cannot print an opaque capability");
+    if (r->application && r->count != r->application->model->count)
+        unsupported(site, "this unresolved printable generic layout in principal inference");
+    for (int j = 0; j < r->count; ++j) {
+        const Field *field = &r->fields[j];
+        if (!r->tuple && field->name && field->scope != module && private_name(field->name))
+            error(site, "cannot print a private field");
+        if (r->tag_type && r->module != module &&
+            ((r->name && private_name(r->name)) || (field->name && private_name(field->name))))
+            error(site, "cannot print a private variant");
+        if (field->type != VOID)
+            type_require_printable(s, type_atom(s, field->type, site), module, site);
+    }
+}
+
 static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
     for (; i < s->edge_count; ++i) {
         Bound bound = s->edges[i];
@@ -1445,6 +1508,10 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
             b->term.kind == TYPE_LIST_SHAPE || (a->term.kind == ATOM_SHAPE && a->term.atom == NEVER)) continue;
         if (b->term.kind == COPY_EFFECT_SHAPE) {
             solve_copy_effect(s, bound.lower, bound.upper, bound.site);
+            continue;
+        }
+        if (b->term.kind == PRINTABLE_SHAPE) {
+            solve_printable(s, bound.lower, bound.upper, bound.site);
             continue;
         }
         if (b->term.kind == CAPTURE_WRITE_SHAPE) {
@@ -1689,8 +1756,10 @@ void type_solve(TypeSolver *s) {
             // (e.g. a field projection), which inherit its default.
             if (entry->resolved || slot->term.kind != VARIABLE_SHAPE || slot->incoming) continue;
             bool context = false;
-            for (unsigned edge = slot->outgoing; edge; edge = s->edges[edge].next_out)
-                context |= s->nodes[s->edges[edge].upper].term.kind != VARIABLE_SHAPE;
+            for (unsigned edge = slot->outgoing; edge; edge = s->edges[edge].next_out) {
+                TypeTermKind kind = s->nodes[s->edges[edge].upper].term.kind;
+                context |= kind != VARIABLE_SHAPE && kind != PRINTABLE_SHAPE;
+            }
             if (context) continue;
             entry->resolved = true;
             if (!slot->outgoing) {
@@ -2128,6 +2197,17 @@ static Type fixed_item_representation(const TypeSolver *s, TypeTermId id) {
         storage = candidate;
     }
     return storage;
+}
+
+void type_require_printable(TypeSolver *s, TypeTermId operand, Module *scope, Token *site) {
+    TypeTermId id;
+    for (id = 0; id < s->node_count; ++id)
+        if (s->nodes[id].term.kind == PRINTABLE_SHAPE && s->nodes[id].term.scope == scope) break;
+    if (id == s->node_count) {
+        id = shape(s, PRINTABLE_SHAPE, site);
+        s->nodes[id].term.scope = scope;
+    }
+    type_require_subtype(s, operand, id, site);
 }
 
 void type_require_copy(TypeSolver *s, TypeTermId operand, EffectRowId effects, Token *site) {

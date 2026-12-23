@@ -8,7 +8,7 @@ enum { TYPE_INLINE_ARGUMENTS = 8 };
 typedef unsigned TypeTermId;
 typedef unsigned EffectRowId;
 typedef uint32_t TypeAtomSet;
-typedef enum { VARIABLE_SHAPE, ATOM_SHAPE, LITERAL_SHAPE, FUNCTION_SHAPE, FIELD_SHAPE, RECORD_SHAPE, LIST_SHAPE, TABLE_SHAPE, INDEX_SHAPE, TABLE_ITEMS_SHAPE, SLICE_SHAPE, DEREF_SHAPE, TUPLE_SHAPE, ITERABLE_SHAPE, GENERATOR_SHAPE, VARIANT_SHAPE, PATTERN_BIND_SHAPE, TYPE_LIST_SHAPE, APPLICATION_SHAPE, REST_SPREAD_SHAPE, SIZE_SHAPE, FIXED_GUARD_SHAPE, TEXT_CAPACITY_SHAPE, LAYOUT_SHAPE, CAPTURE_WRITE_SHAPE, TASK_SHAPE, COPY_EFFECT_SHAPE, KEYWORD_FIELD_SHAPE } TypeTermKind;
+typedef enum { VARIABLE_SHAPE, ATOM_SHAPE, LITERAL_SHAPE, FUNCTION_SHAPE, FIELD_SHAPE, RECORD_SHAPE, LIST_SHAPE, TABLE_SHAPE, INDEX_SHAPE, TABLE_ITEMS_SHAPE, SLICE_SHAPE, DEREF_SHAPE, TUPLE_SHAPE, ITERABLE_SHAPE, GENERATOR_SHAPE, VARIANT_SHAPE, PATTERN_BIND_SHAPE, TYPE_LIST_SHAPE, APPLICATION_SHAPE, REST_SPREAD_SHAPE, SIZE_SHAPE, FIXED_GUARD_SHAPE, TEXT_CAPACITY_SHAPE, LAYOUT_SHAPE, CAPTURE_WRITE_SHAPE, TASK_SHAPE, COPY_EFFECT_SHAPE, KEYWORD_FIELD_SHAPE, PRINTABLE_SHAPE } TypeTermKind;
 
 typedef struct {
     Token *name, *site;
@@ -129,6 +129,7 @@ TypeTermId type_table_shape(TypeSolver *s, TypeTermId key, TypeTermId item, bool
 void type_check_indexes(TypeSolver *s, bool concrete);
 void type_require_layout(TypeSolver *s, TypeTermId operand, Token *site);
 void type_require_copy(TypeSolver *s, TypeTermId operand, EffectRowId effects, Token *site);
+void type_require_printable(TypeSolver *s, TypeTermId operand, Module *scope, Token *site);
 void type_require_capture_write(TypeSolver *s, TypeTermId operand, Token *site);
 bool type_plain_list(Type type);
 TypeTermId type_list_shape(TypeSolver *s, TypeTermId element, Token *site);

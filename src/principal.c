@@ -71,7 +71,8 @@ typedef struct PrincipalCallable {
     Function *function;
     const TypeTermId *captures;
     const bool *writable;
-    bool called;
+    Module *output_scope;
+    bool called, output;
     struct PrincipalCallable *next;
 } PrincipalCallable;
 
@@ -445,37 +446,48 @@ static void put_argument(Inference *s, const PrincipalScope *scope, Function *f,
     put_term_argument(s, f, callee, actual, position, term, name, site, spread && name);
 }
 
-static bool put_tuple_spread(Inference *s, Function *f, TypeTermId callee, PrincipalArguments *actual,
-                             TypeTermId spread, Token *site) {
+static bool project_tuple_spread(Inference *s, TypeTermId spread, Token *site, TypeTermId *fields,
+                                 Token **names, unsigned *count) {
     TypeTermId witness;
     if (type_tuple_lower(s->solver, spread, &witness)) {
         const TypeTerm *term = type_term(s->solver, witness);
-        unsigned count = term->count;
-        TypeTermId fields[MAX_ARGS];
-        Token *const *names = term->tuple_names;
-        if (count > MAX_ARGS) error(site, "too many spread arguments");
-        for (unsigned j = 0; j < count; ++j) fields[j] = type_arguments_of(term)[j];
-        if (witness != spread) {
-            for (unsigned j = 0; j < count; ++j) fields[j] = type_variable(s->solver, site);
-            TypeTermId requirement = names ? type_named_tuple_shape(s->solver, fields, names, count, site) :
-                                              type_positional_spread_shape(s->solver, fields, count, site);
-            type_require_subtype(s->solver, spread, requirement, site);
+        *count = term->count;
+        Token *const *labels = term->tuple_names;
+        if (*count > MAX_ARGS) error(site, "too many spread arguments");
+        for (unsigned j = 0; j < *count; ++j) {
+            fields[j] = type_arguments_of(term)[j];
+            names[j] = labels ? labels[j] : NULL;
         }
-        for (unsigned j = 0; j < count; ++j) {
-            Token *name = names ? names[j] : NULL;
-            int position = argument_position(f, actual, name, site);
-            put_term_argument(s, f, callee, actual, position, fields[j], name, site, name != NULL);
+        if (witness != spread) {
+            for (unsigned j = 0; j < *count; ++j) fields[j] = type_variable(s->solver, site);
+            TypeTermId requirement = labels ? type_named_tuple_shape(s->solver, fields, names, *count, site) :
+                                              type_positional_spread_shape(s->solver, fields, *count, site);
+            type_require_subtype(s->solver, spread, requirement, site);
         }
         return true;
     }
     Type atom = type_single_atom(s->solver, spread);
     Record *tuple = record(atom);
     if (!tuple || tuple->type != atom || !tuple->tuple) return false;
-    for (int j = 0; j < tuple->count; ++j) {
+    if (tuple->count > MAX_ARGS) error(site, "too many spread arguments");
+    *count = (unsigned)tuple->count;
+    for (unsigned j = 0; j < *count; ++j) {
         Field *field = &tuple->fields[j];
-        int position = argument_position(f, actual, field->name, site);
-        TypeTermId item = type_atom(s->solver, field->type, site);
-        put_term_argument(s, f, callee, actual, position, item, field->name, site, field->name != NULL);
+        fields[j] = type_atom(s->solver, field->type, site);
+        names[j] = field->name;
+    }
+    return true;
+}
+
+static bool put_tuple_spread(Inference *s, Function *f, TypeTermId callee, PrincipalArguments *actual,
+                             TypeTermId spread, Token *site) {
+    TypeTermId fields[MAX_ARGS];
+    Token *names[MAX_ARGS];
+    unsigned count;
+    if (!project_tuple_spread(s, spread, site, fields, names, &count)) return false;
+    for (unsigned j = 0; j < count; ++j) {
+        int position = argument_position(f, actual, names[j], site);
+        put_term_argument(s, f, callee, actual, position, fields[j], names[j], site, names[j] != NULL);
     }
     return true;
 }
@@ -1199,24 +1211,15 @@ static unsigned application_arguments(Inference *s, const PrincipalScope *scope,
             continue;
         }
         TypeTermId spread = expression_type(s, scope, value->a, depth + 1);
-        const TypeTerm *term = type_term(s->solver, spread);
-        if (term->kind == TUPLE_SHAPE) {
-            for (unsigned j = 0; j < term->count; ++j)
-                add_application_argument(args, metadata, &count, type_arguments_of(term)[j],
-                                         term->tuple_names ? term->tuple_names[j] : NULL, arg->token, true);
-            continue;
-        }
-        Type atom = type_single_atom(s->solver, spread);
-        Record *tuple = record(atom);
-        if (!tuple || tuple->type != atom || !tuple->tuple) {
+        TypeTermId fields[MAX_ARGS];
+        Token *names[MAX_ARGS];
+        unsigned items;
+        if (project_tuple_spread(s, spread, arg->token, fields, names, &items)) {
+            for (unsigned j = 0; j < items; ++j)
+                add_application_argument(args, metadata, &count, fields[j], names[j], arg->token, true);
+        } else {
             add_application_argument(args, metadata, &count, spread, NULL, arg->token, false);
             metadata[count - 1].spread = true;
-            continue;
-        }
-        for (int j = 0; j < tuple->count; ++j) {
-            Field *field = &tuple->fields[j];
-            add_application_argument(args, metadata, &count, type_atom(s->solver, field->type, arg->token),
-                                     field->name, arg->token, true);
         }
     }
     return count;
@@ -1884,6 +1887,7 @@ static void print_shape(const Inference *s, unsigned id) {
     case LAYOUT_SHAPE: printf("value layout"); break;
     case CAPTURE_WRITE_SHAPE: printf("mutable scalar or plain record capture"); break;
     case COPY_EFFECT_SHAPE: printf("copyable representation"); break;
+    case PRINTABLE_SHAPE: printf("printable representation"); break;
     case TEXT_CAPACITY_SHAPE:
         printf("%s[", type_string(t->atom));
         print_shape(s, type_arguments_of(t)[0]);
@@ -2351,6 +2355,54 @@ static unsigned symbolic_expression(void *state, const FlowBinding *locals, Node
     return expression_type(s->inference, &scope, n, depth + 1);
 }
 
+typedef struct {
+    unsigned count, supplied, from_spread;
+} PrincipalOutput;
+
+static void principal_output_item(Inference *s, PrincipalOutput *output, TypeTermId term, Token *name,
+                                   Token *site, Module *module, bool spread) {
+    if (!name) {
+        if (output->count == MAX_ARGS) error(site, "too many arguments after spreading");
+        ++output->count;
+        const TypeTerm *value = type_term(s->solver, term);
+        if (value->kind == ATOM_SHAPE && value->atom == NEVER)
+            error(site, "outcome has no success value");
+        type_require_printable(s->solver, term, module, site);
+        return;
+    }
+    unsigned bit = is(name, "sep") ? 1u : is(name, "end") ? 2u : 0;
+    if (!bit) error(site, "unknown print option, use sep or end");
+    if ((output->supplied & bit) && !(output->from_spread & bit)) error(site, "duplicate print option");
+    output->supplied |= bit;
+    if (spread) output->from_spread |= bit;
+    else output->from_spread &= ~bit;
+    type_require_subtype(s->solver, term, type_atom(s->solver, STR, site), site);
+}
+
+static bool principal_output_arguments(Inference *s, const TypeTermId *args, const TypeCallArgument *metadata,
+                                       unsigned count, Module *module) {
+    PrincipalOutput output = {0};
+    for (unsigned j = 0; j < count; ++j) {
+        TypeCallArgument arg = metadata[j];
+        if (!arg.spread) {
+            principal_output_item(s, &output, args[j], arg.name, arg.site, module, arg.named_spread);
+            continue;
+        }
+        TypeTermId fields[MAX_ARGS];
+        Token *names[MAX_ARGS];
+        unsigned items;
+        if (!project_tuple_spread(s, args[j], arg.site, fields, names, &items)) {
+            const TypeTerm *source = type_term(s->solver, args[j]);
+            if (s->concrete || source->kind == LIST_SHAPE || type_single_atom(s->solver, args[j]))
+                error(arg.site, "a list or slice can spread only into a typed rest parameter");
+            return false;
+        }
+        for (unsigned k = 0; k < items; ++k)
+            principal_output_item(s, &output, fields[k], names[k], arg.site, module, names[k] != NULL);
+    }
+    return true;
+}
+
 static bool symbolic_evaluate(void *state, const FlowBinding *locals, Node *n, unsigned depth) {
     SymbolicDriver *s = state;
     PrincipalScope scope = s->scope;
@@ -2359,12 +2411,24 @@ static bool symbolic_evaluate(void *state, const FlowBinding *locals, Node *n, u
         (void)expression_type(s->inference, &scope, n, depth + 1);
         return true;
     }
-    for (Node *arg = n->b; arg; arg = arg->next) {
-        if (arg->name || arg->mode || arg->a->kind == SPREAD)
-            unsupported(arg->token, "these output arguments in principal inference");
-        (void)expression_type(s->inference, &scope, arg->a, depth + 1);
+    Inference *inference = s->inference;
+    TypeTermId args[MAX_ARGS];
+    TypeCallArgument metadata[MAX_ARGS];
+    unsigned count = application_arguments(inference, &scope, n, args, metadata, depth);
+    bool deferred = false;
+    for (unsigned j = 0; j < count; ++j) deferred |= metadata[j].spread;
+    if (!deferred) {
+        (void)principal_output_arguments(inference, args, metadata, count, scope.function->module);
+    } else {
+        TypeTermId result = type_atom(inference->solver, VOID, n->token);
+        TypeTermId arrow = type_function(inference->solver, NULL, 0, result, scope.effects, n->token);
+        PrincipalCallable *entry = allocate(sizeof(*entry));
+        *entry = (PrincipalCallable){.arrow = arrow, .output = true, .output_scope = scope.function->module, .next = inference->callables};
+        inference->callables = entry;
+        TypeTermId call = type_function_application(inference->solver, args, metadata, count, result, scope.effects, n->token);
+        type_require_subtype(inference->solver, arrow, call, n->token);
     }
-    type_effect_add(s->inference->solver, scope.effects, 1u << EFFECT_WRITE, false);
+    type_effect_add(inference->solver, scope.effects, 1u << EFFECT_WRITE, false);
     return true;
 }
 
@@ -3338,6 +3402,15 @@ static bool infer_callable_application(void *context, TypeTermId arrow, TypeTerm
     Inference *s = context;
     PrincipalCallable *closure = known_callable(s, arrow);
     if (!closure) return false;
+    if (closure->output) {
+        TypeTerm call = *type_term(s->solver, application);
+        if (!principal_output_arguments(s, type_arguments_of(&call), call.call_arguments, call.count, closure->output_scope)) {
+            PrincipalOpenCall *pending = allocate(sizeof(*pending));
+            *pending = (PrincipalOpenCall){NULL, application, s->open_calls};
+            s->open_calls = pending;
+        }
+        return true;
+    }
     Function *f = closure->function;
     TypeTerm call = *type_term(s->solver, application);
     TypeTermId fresh = closure->called ? infer_function(s, f, NULL, 0, closure->captures, closure->writable) : arrow;
@@ -3822,7 +3895,7 @@ void principal_type(Program *p, const char *name) {
         printf("\n");
     }
     for (const PrincipalOpenCall *call = s->open_calls; call; call = call->next) {
-        printf("  deferred spread %s: ", call->function->name->text);
+        printf("  deferred spread %s: ", call->function ? call->function->name->text : "print");
         print_shape(s, call->application);
         printf("\n");
     }
