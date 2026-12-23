@@ -428,6 +428,13 @@ static void put_term_argument(Inference *s, Function *f, TypeTermId callee, Prin
         type_require_subtype(s->solver, term, guard, site);
         term = formal; // representation after the checked call boundary
     }
+    Record *refinement = record(f->params[position].type);
+    if (refinement && refinement->refinement && !refinement->distinct) {
+        TypeTermId formal = type_arguments_of(type_term(s->solver, callee))[position];
+        TypeTermId guard = type_refinement_guard(s->solver, formal, actual->effects, site);
+        type_require_subtype(s->solver, term, guard, site);
+        term = formal;
+    }
     actual->values[position] = term;
     actual->filled[position] = true;
     actual->from_spread[position] = named_spread;
@@ -2042,6 +2049,10 @@ static void print_shape(const Inference *s, unsigned id) {
         break;
     case FIXED_GUARD_SHAPE:
         printf("checked fixed input -> ");
+        print_shape(s, t->result);
+        break;
+    case REFINEMENT_GUARD_SHAPE:
+        printf("refinement proof -> ");
         print_shape(s, t->result);
         break;
     case SIZE_SHAPE:

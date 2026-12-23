@@ -711,6 +711,7 @@ TypeTermId type_range_operation(TypeSolver *s, TypeTermId left, TypeTermId right
 }
 
 TypeTermId type_format_operation(TypeSolver *s, TypeTermId value, Type target, Module *module, Token *site) {
+    type_require_printable(s, value, module, site);
     TypeTermId result = type_operator(s, POS, value, 0, false, module, site);
     s->last_operation->formatting = true;
     s->last_operation->cast_target = target;
@@ -1125,7 +1126,8 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
         Type formatted = UNKNOWN;
         if (string(left)) formatted = left;
         else if (integer(left) || floating(left) || unqualified(left) == BOOL || quantity(left)) formatted = ASCII | (left & TAINT);
-        else if (type_plain_list(left)) formatted = STR | (left & TAINT);
+        else if (type_plain_list(left) || table_type(left) || record(list_leaf(left)))
+            formatted = STR | (left & TAINT);
         if (!formatted || !op->cast_target) return formatted;
         Type result = op->cast_target | (left & TAINT);
         return text_view_type(left) && text_width(left) == text_width(result) ? immutable_text_type(result) : result;
@@ -1711,14 +1713,17 @@ static bool solve_pointer_access(TypeSolver *s, const TypeTerm *from, TypeTermId
 static bool solve_nominal_field(TypeSolver *s, const TypeTerm *from, const TypeTerm *request, Token *site) {
     if (from->kind != ATOM_SHAPE) return false;
     Record *r = record(from->atom);
-    if (!r || r->type != from->atom || r->tag_type || r->capability || r->view_of || r->dynamic ||
-        r->properties || r->base || r->links || r->pool || r->destroyers || r->constrained ||
+    if (!r || r->type != from->atom || r->tag_type || r->capability || r->view_of ||
+        r->links || r->pool || r->destroyers || r->constrained ||
         (r->application && (record_model(r) == r || r->application->open || r->active))) return false;
     int index = lookup_field(r, request->field);
+    if (index < 0 && (r->properties || r->dynamic || r->base)) return false;
     if (index < 0) error(site, "algebraic inference requires field '%s'", request->field->text);
     const Field *field = &r->fields[index];
     if (field->name && field->scope != request->scope && private_name(field->name))
         error(site, "cannot access a private field in principal inference");
+    if (request->writable && field->name && constant_name(field->name))
+        error(site, "cannot modify a constant field in principal inference");
     if (field->merged || (field->shape && !type_plain_list(field->type) && !string(field->type))) return false;
     unsigned upper = request->result;
     unsigned lower = projected_type(s, field->type, field->scope, site);
@@ -1875,6 +1880,25 @@ static void solve_fixed_guard(TypeSolver *s, TypeTermId source, const TypeTerm *
     type_reason_add(s, effects, 1u << P_INDEX);
 }
 
+/* Implicit conversion to a non-distinct refinement is a proof
+ * obligation at the call boundary, not an unconditional subtype edge.
+ * The ordinary range/refinement verifier discharges the predicate. */
+static void solve_refinement_guard(TypeSolver *s, TypeTermId source, const TypeTerm *guard, Token *site) {
+    Type target = type_single_atom(s, guard->result);
+    Record *r = record(target);
+    if (!r || !r->refinement || r->distinct) fatal("invalid implicit refinement guard");
+    const TypeTerm *from = type_term(s, source);
+    if (from->kind == ATOM_SHAPE && unqualified(from->atom) == unqualified(target)) {
+        type_require_subtype(s, source, guard->result, site);
+        return;
+    }
+    Type base = r->fields[0].type | (target & TAINT);
+    type_require_subtype(s, source, type_atom(s, base, site), site);
+    // The predicate's proof depends on control-flow facts outside this
+    // type constraint; do not certify a closed effect row from it.
+    type_effect_add(s, guard->effects, 0, true);
+}
+
 static bool application_has_spread(const TypeTerm *term) {
     if (!term->call_arguments) return false;
     for (unsigned j = 0; j < term->count; ++j)
@@ -1996,6 +2020,10 @@ static void solve_printable(TypeSolver *s, TypeTermId source, TypeTermId target,
     }
     Type type = value.atom;
     if (!type) unsupported(site, "this printable representation in principal inference");
+    // Unit and refinement wrappers carry scalar semantics, not public
+    // record fields to disclose in a printed value.
+    if (quantity(type)) return;
+    type = refined_value((Ref){.type = type}).type;
     if (type == VOID) error(site, "operation produces no value");
     if (pointer_type(type)) error(site, "cannot print a safe pointer, dereference it first");
     if (linear(type)) error(site, "print a field instead of a linear value");
@@ -2068,6 +2096,10 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
         }
         if (b->term.kind == FIXED_GUARD_SHAPE) {
             solve_fixed_guard(s, bound.lower, &b->term, bound.site);
+            continue;
+        }
+        if (b->term.kind == REFINEMENT_GUARD_SHAPE) {
+            solve_refinement_guard(s, bound.lower, &b->term, bound.site);
             continue;
         }
         if (b->term.kind == TEXT_CAPACITY_SHAPE) {
@@ -2652,6 +2684,13 @@ TypeTermId type_fixed_text(TypeSolver *s, Type type, TypeTermId capacity, Token 
 
 TypeTermId type_fixed_guard(TypeSolver *s, TypeTermId formal, EffectRowId effects, Token *site) {
     TypeTermId id = shape(s, FIXED_GUARD_SHAPE, site);
+    s->nodes[id].term.result = formal;
+    s->nodes[id].term.effects = effects;
+    return id;
+}
+
+TypeTermId type_refinement_guard(TypeSolver *s, TypeTermId formal, EffectRowId effects, Token *site) {
+    TypeTermId id = shape(s, REFINEMENT_GUARD_SHAPE, site);
     s->nodes[id].term.result = formal;
     s->nodes[id].term.effects = effects;
     return id;

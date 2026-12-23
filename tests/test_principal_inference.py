@@ -50,6 +50,34 @@ apply (sched=Scheduler(threads=3)) {print(pair(6),work(4))}
         self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"(5, true) 3\n(6, true) 4\n")
         self.command("build","--no-type-seed","--require-algebraic-result",status=1)
 
+    def test_principal_refinement_guards_inherited_fields_and_record_interpolation(self):
+        source = """
+type Port = int where self > 0
+listen(Port p) {return p+1}
+checked(int n) {if n>0 {return listen(n)};return 0}
+dyn class Carrier {price(int n) {return n}}
+dataclass Bike extends Carrier {int fee;price(int n) {return this.fee+n}}
+dataclass Sensor {str name;list(int) readings}
+describe(Sensor item) {return f"sensor {item}"}
+parse(str duration) {print(int(ms).parse(duration))}
+print(checked(7),checked(0),Bike(4).price(3))
+print(describe(Sensor("a",[1,2])))
+parse("25ms")
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        for entry in (b"checked: algebraic result int",b"price: algebraic result int",
+                      b"describe: algebraic result str",b"parse: algebraic result void"):
+            self.assertIn(entry,report)
+        self.assertIn(b"effects ...",self.report(source,"checked").stdout)
+        result=self.command("run","--require-algebraic-result").stdout
+        self.assertIn(b"8 0 7\n",result)
+        self.assertIn(b"sensor Sensor(name=a, readings=[1, 2])",result)
+        self.assertIn(b"25ms",result)
+        (self.work / "main").unlink(missing_ok=True)
+        self.reject('type Port = int where self>0\nlisten(Port p){return p}\n'
+                    'bad(){return listen(0)}\nprint(bad())',"does not meet the condition")
+
     def test_default_authoritative_generic_capture_method_and_builtin_results(self):
         self.source("""
 generic T
