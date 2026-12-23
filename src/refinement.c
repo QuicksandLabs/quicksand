@@ -49,9 +49,20 @@ Ref refine_value(Check *s, Token *site, Ref v, Type target, bool cast) {
     scope.growing = scope.temporary = NULL;
     scope.receiver = NULL;
     scope.virtual_self = 0;
-    Variable self = {.name = r->self, .ref = value, .immutable = true, .parameter = true};
-    self.ref.type = target;
-    scope.vars = scope.parameters = &self;
+    scope.vars = NULL;
+    RefinementScope *arguments = r->refinement_scope;
+    unsigned count = arguments ? arguments->count : 0;
+    Variable *bound = allocate((count + 1) * sizeof(Variable));
+    for (unsigned j = 0; j < count; ++j) {
+        Ref argument = comptime_value(&scope, arguments->values[j], arguments->types[j]);
+        argument = convert(&scope, arguments->values[j]->token, argument, arguments->types[j], false);
+        bound[j] = (Variable){.name = arguments->names[j], .ref = argument, .immutable = true, .parameter = true,
+                              .next = j ? bound + j - 1 : NULL};
+    }
+    bound[count] = (Variable){.name = r->self, .ref = value, .immutable = true, .parameter = true,
+                              .next = count ? bound + count - 1 : NULL};
+    bound[count].ref.type = target;
+    scope.vars = scope.parameters = bound + count;
     if (r->refinement->a)
         check_refinement(&scope, r->refinement, site, value.known, value.known ? violation(value, r) : NULL);
     value.type = target;
