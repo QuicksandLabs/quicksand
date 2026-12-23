@@ -419,7 +419,8 @@ static inline bool custom_reason(unsigned problem) {
     return problem == E_CUSTOM || problem == P_CUSTOM;
 }
 
-Value reason_view(unsigned problem, const ReasonPayload *payload);
+Value rt_reason_view(unsigned problem, const ReasonPayload *payload);
+#define reason_view rt_reason_view
 
 unsigned quota_bound(const char *quota, const char *period, unsigned limit);
 long linux_call(long id, long a, long b, long c, long d, long e, long f);
@@ -506,13 +507,19 @@ static inline State *heap_root(State *s) {
 #endif
 void release(Value v);
 void release_rows(Allocation *p, const RowLayout *layout);
-void release_reason_payload(const ReasonPayload *reason);
+void rt_release_reason_payload(const ReasonPayload *reason);
+#define release_reason_payload rt_release_reason_payload
 static inline void replace_reason_payload(ReasonPayload *slot, ReasonPayload reason) {
     release_reason_payload(slot);
     *slot = reason;
 }
 void replace(Value *slot, Value v);
 int rt_fail_code(State *s, Reason problem);
+int rt_fail_code_only(State *s, Reason problem);
+Value rt_reason_view_code(unsigned problem, const ReasonPayload *payload);
+Value rt_reason_view_header(unsigned problem, const ReasonPayload *payload);
+void rt_release_reason_code(const ReasonPayload *reason);
+void rt_release_reason_header(const ReasonPayload *reason);
 int rt_fail_static_header(State *s, const unsigned char *header, Reason problem);
 int rt_fail_owned_header(State *s, const unsigned char *header, Reason problem);
 ScalarCallResult rt_fail_code_scalar(State *s, Reason problem);

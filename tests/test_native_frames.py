@@ -336,7 +336,7 @@ for k in 0..2 {
         self.output(source, "2 2 0 0\n7\n7\nAssertionFailed\n-1\nOutOfBounds\n-1\n")
         code = self.leaf("lines")
         self.assertNotRegex(code, r"push (?:rbp|r14|r15)\b")
-        self.assertIn("<rt_fail_code>", self.leaf("guarded"))
+        self.assertRegex(self.leaf("guarded"), r"<rt_fail_code(?:_only)?>")
         self.assertIn("<rt_reserve>", self.code("limited"))
         self.assertIn("<rt_catch_discard>", self.code("protected"))
         self.command("test")

@@ -33,9 +33,16 @@ void release(Value v) {
     reclaim(p);
 }
 
-void release_reason_payload(const ReasonPayload *reason) {
+__attribute__((noinline)) void rt_release_reason_payload(const ReasonPayload *reason) {
     if (reason->view_owner) release((Value){.owner = reason->view_owner});
     else if (!reason->stride && reason->count_or_owned) release_whole_text((unsigned char *)reason->address);
+}
+
+// Linked only when the final image cannot produce a custom outcome.
+void rt_release_reason_code(const ReasonPayload *reason) { (void)reason; }
+
+void rt_release_reason_header(const ReasonPayload *reason) {
+    if (reason->count_or_owned) release_whole_text((unsigned char *)reason->address);
 }
 
 void release_whole_text(unsigned char *header) {
@@ -81,10 +88,31 @@ static __attribute__((noinline)) ReasonText reason_text(unsigned problem) {
     return (ReasonText){text, length};
 }
 
-Value reason_view(unsigned problem, const ReasonPayload *payload) {
+__attribute__((noinline)) Value rt_reason_view(unsigned problem, const ReasonPayload *payload) {
     if (custom_reason(problem)) return reason_payload_value(payload);
     ReasonText text = reason_text(problem);
     return bytes(text.bytes, (int64_t)text.length);
+}
+
+Value rt_reason_view_code(unsigned problem, const ReasonPayload *payload) {
+    (void)payload;
+    ReasonText text = reason_text(problem);
+    return bytes(text.bytes, (int64_t)text.length);
+}
+
+Value rt_reason_view_header(unsigned problem, const ReasonPayload *payload) {
+    if (!custom_reason(problem)) return rt_reason_view_code(problem, payload);
+    const unsigned char *header = payload->address;
+    if (!header) return (Value){0};
+    Value text = bytes(header + TEXT_PREFIX, (int64_t)whole_text_length(header));
+    if (payload->count_or_owned) text.owner = whole_text_owner(header);
+    return text;
+}
+
+int rt_fail_code_only(State *s, Reason problem) {
+    s->problem = problem;
+    s->tag = families(1u << problem);
+    return (int)s->tag;
 }
 
 int rt_fail_code(State *s, Reason problem) {
@@ -505,7 +533,9 @@ static inline void write_diagnostic_bytes(const void *data, size_t length) {
     rt_output_zf(2, data, length);
 }
 
-static void report(unsigned status, unsigned line, unsigned problem, const ReasonPayload *payload) {
+enum { REPORT_CODES, REPORT_HEADERS, REPORT_VIEWS };
+static inline __attribute__((always_inline)) void report_impl(unsigned status, unsigned line, unsigned problem,
+                                      const ReasonPayload *payload, unsigned mode) {
     char digits[32];
     size_t n = decimal(digits, line, false);
     if (status == PANIC) write_diagnostic_bytes("panic", 5);
@@ -513,11 +543,19 @@ static void report(unsigned status, unsigned line, unsigned problem, const Reaso
     else write_diagnostic_bytes("none", 4);
     write_diagnostic_bytes(" at line ", 9);
     write_diagnostic_bytes(digits, n);
-    if (custom_reason(problem)) {
-        Value text = reason_payload_value(payload);
-        if (text.length) {
-            write_diagnostic_bytes(": ", 2);
-            write_all(2, text);
+    if (mode != REPORT_CODES && custom_reason(problem)) {
+        if (mode == REPORT_HEADERS) {
+            size_t length = whole_text_length(payload->address);
+            if (length) {
+                write_diagnostic_bytes(": ", 2);
+                write_diagnostic_bytes(payload->address + TEXT_PREFIX, length);
+            }
+        } else {
+            Value text = reason_payload_value(payload);
+            if (text.length) {
+                write_diagnostic_bytes(": ", 2);
+                write_all(2, text);
+            }
         }
     } else {
         ReasonText text = reason_text(problem);
@@ -529,6 +567,18 @@ static void report(unsigned status, unsigned line, unsigned problem, const Reaso
     write_diagnostic_bytes("\n", 1);
 }
 
+__attribute__((noinline)) void rt_report_reason(unsigned status, unsigned line, unsigned problem, const ReasonPayload *payload) {
+    report_impl(status, line, problem, payload, REPORT_VIEWS);
+}
+
+void rt_report_code(unsigned status, unsigned line, unsigned problem, const ReasonPayload *payload) {
+    report_impl(status, line, problem, payload, REPORT_CODES);
+}
+
+void rt_report_header(unsigned status, unsigned line, unsigned problem, const ReasonPayload *payload) {
+    report_impl(status, line, problem, payload, REPORT_HEADERS);
+}
+
 static int launch(Entry entry, const char *test, unsigned return_code, Launch layout, Machine *machine,
                   uintptr_t *targets, CpuResolver resolve) {
     State state;
@@ -538,10 +588,10 @@ static int launch(Entry entry, const char *test, unsigned return_code, Launch la
     launch_join(&state);
     int code = return_code ? (int)(result.bits & 255) : 0;
     if (status) {
-        report(status, state.line, state.problem, &state.reason);
+        rt_report_reason(status, state.line, state.problem, &state.reason);
         if (state.secondary.tag) {
             write_all(2, literal("secondary "));
-            report(state.secondary.tag, state.secondary.line, state.secondary.problem, &state.secondary.reason);
+            rt_report_reason(state.secondary.tag, state.secondary.line, state.secondary.problem, &state.secondary.reason);
             if (state.secondary.more) write_all(2, literal("additional cleanup failures\n"));
         }
         code = 1;

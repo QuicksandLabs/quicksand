@@ -1,10 +1,16 @@
 #include "../../runtime/task_reason.h"
+#include "runtime_specialization.h"
 #include <assert.h>
 
 extern unsigned nondet_unsigned(void);
+extern bool nondet_bool(void);
 extern int64_t nondet_int64_t(void);
 
 int main(void) {
+    bool outside = nondet_bool(), generic = nondet_bool(), static_header = nondet_bool(), owned_header = nondet_bool();
+    assert(runtime_reason_codes_only(outside, generic, static_header, owned_header) ==
+           !(outside || generic || static_header || owned_header));
+    assert(runtime_reason_headers_only(outside, generic) == !(outside || generic));
     struct Message { size_t length; unsigned char text[9]; } message = {0};
     _Static_assert(offsetof(struct Message, text) == TEXT_PREFIX, "whole text header");
     size_t length = nondet_unsigned();

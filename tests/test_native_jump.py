@@ -39,7 +39,7 @@ class TagDispatch(CompilerCase):
                 if count > 4:
                     self.assertIn("movsxd rcx, dword [rdx+rax*4]", code)
                     self.assertIn("ja ", code)
-                    self.assertIn("<rt_fail_code>", code)
+                    self.assertRegex(code, r"<rt_fail_code(?:_only)?>")
                     self.assertIn("checked tag jump table", self.command("explicit", "--level", "all").stdout.decode())
         self.output("""union Mode { A(); B(); C(); D(); E(); F(); G(); H() }
 rank(Mode mode) {

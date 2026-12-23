@@ -30,6 +30,48 @@ class ScalarCallingConvention(CompilerCase):
         self.assertEqual(struct.unpack_from("<H", file, 56)[0], 2)
         return code
 
+    def test_link_specializes_diagnostics_only_without_a_custom_producer(self):
+        self.source("""
+noinline int panic divide(int n) { return floordiv(10,n) }
+match divide(read_int(stdin)) { ok(v)=>print(v) panic(e)=>print(e) }
+""")
+        self.assertEqual(self.command("run",stdin=b"0\n").stdout,b"DivisionByZero\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_fail_code_only>",asm)
+        self.assertIn(b"<rt_report_code>",asm)
+        self.assertIn(b"<rt_reason_view_code>",asm)
+        self.assertNotIn(b"<rt_report_reason>",asm)
+        image=(self.work/"main").read_bytes()
+        self.command("build")
+        self.command("build")
+        self.assertEqual((self.work/"main").read_bytes(),image)
+        self.source("""
+noinline int panic divide(int n) { if n<0 {panic("custom")}; return floordiv(10,n) }
+match divide(read_int(stdin)) { ok(v)=>print(v) panic(e)=>print(e) }
+""")
+        self.assertEqual(self.command("run",stdin=b"-1\n").stdout,b"custom\n")
+        self.assertEqual(self.command("run",stdin=b"0\n").stdout,b"DivisionByZero\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_fail_static_header>",asm)
+        self.assertIn(b"<rt_report_header>",asm)
+        self.assertNotIn(b"<rt_report_reason>",asm)
+        self.assertNotIn(b"<rt_report_code>",asm)
+
+    def test_exact_builtin_reason_bindings_are_native_literals(self):
+        self.source("""
+noinline int panic divide(int n) { return floordiv(12,n) }
+match divide(read_int(stdin)) {
+    ok(v)=>print(v)
+    panic(DivisionByZero message)=>print(message.len(),message)
+}
+""")
+        self.assertEqual(self.command("run",stdin=b"0\n").stdout,b"14 DivisionByZero\n")
+        self.assertEqual(self.command("run",stdin=b"3\n").stdout,b"4\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_catch_discard>",asm)
+        self.assertNotIn(b"<rt_catch>",asm)
+        self.assertNotIn(b"<rt_reason_view_code>",asm)
+
     def test_static_failure_reasons_pass_existing_text_headers(self):
         source = """
 noinline literal(int n) { if n<0 {panic("static")}; return n }
@@ -77,6 +119,8 @@ match borrowed("literal") { panic(e)=>print(e) }
 """, "42\nliteral\n")
         asm=self.command("build","--no-cache","--asm").stdout
         self.assertIn(b"<rt_fail>",asm)
+        self.assertIn(b"<rt_report_reason>",asm)
+        self.assertNotIn(b"<rt_report_header>",asm)
         self.assertNotIn(b"<rt_fail_owned_header>",asm)
 
     def test_mixed_gpr_sse_overflow_and_full_arity(self):

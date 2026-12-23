@@ -752,3 +752,19 @@ theorem typedDiagnosticPayloadSavings (arguments : Nat) :
 
 theorem textReasonCountFitsWord (count : Nat) (limit : count ≤ 2147483647) :
     count < 4294967296 := by omega
+
+-- The linker may erase custom-text handling only when no producer or external
+-- state is admitted. The runtime dependency closure supplies these premises.
+def builtinDiagnosticsOnly (outside generic staticHeader ownedHeader : Bool) : Bool :=
+  !(outside || generic || staticHeader || ownedHeader)
+
+theorem builtinDiagnosticsRequiresNoProducer (outside generic staticHeader ownedHeader : Bool)
+    (only : builtinDiagnosticsOnly outside generic staticHeader ownedHeader = true) :
+    outside = false ∧ generic = false ∧ staticHeader = false ∧ ownedHeader = false := by
+  cases outside <;> cases generic <;> cases staticHeader <;> cases ownedHeader <;> simp_all [builtinDiagnosticsOnly]
+
+-- A header-only image may have static or owned native string producers,
+-- but neither external state nor the general strided-view producer.
+theorem headerDiagnosticsRequiresNoView (outside generic : Bool)
+    (only : !(outside || generic) = true) : outside = false ∧ generic = false := by
+  cases outside <;> cases generic <;> simp_all

@@ -431,7 +431,7 @@ show()
                 self.assertIsNotNone(frame)
                 self.assertLessEqual(int(frame[1]), 192)
                 listing = self.command("build", "--asm", "--no-cache", target).stdout
-                self.assertIn(b"<rt_fail_code>", listing)
+                self.assertRegex(listing, rb"<rt_fail_code(?:_only)?>")
                 self.assertIn(b"<rt_catch_discard>", listing)
                 self.assertIn(b"<rt_leave_empty>", listing)
                 self.assertNotRegex(listing, rb"<rt_(?:fail|catch)>")

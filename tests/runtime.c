@@ -609,6 +609,12 @@ static void diagnostic_payload(State *s) {
     assert(reference_count(owner) == 2);
     assert(rt_fail_owned_header(s, header, E_CUSTOM) == ERROR);
     assert(reference_count(owner) == 3 && reason_payload_owner(&s->reason) == owner && reason_payload_value(&s->reason).length == 4);
+    Value header_view = rt_reason_view_header(E_CUSTOM, &s->reason);
+    assert(header_view.owner == owner && header_view.length == 4 && !memcmp(data(header_view), "oops", 4));
+    ReasonPayload duplicate = s->reason;
+    retain_reference(reason_payload_owner(&duplicate));
+    rt_release_reason_header(&duplicate);
+    assert(reference_count(owner) == 3);
     assert(rt_fail_owned_header(s, header, P_CUSTOM) == PANIC);
     assert(reference_count(owner) == 3);
     rt_drop_whole_text(&header);
@@ -643,6 +649,22 @@ static void diagnostic_payload(State *s) {
     assert(unit(text, 0) == 'g' && unit(text, 1) == 'e' && unit(text, 2) == 'c' && unit(text, 3) == 'a');
     release(text);
     assert(!s->heap);
+    // The code-only link variants preserve every builtin reason and never
+    // allocate a diagnostic payload. Whole-program linking admits them only
+    // when no custom reason producer is reachable.
+    for (Reason code = P_OVERFLOW; code < R_COUNT; ++code) {
+        if (code == P_CUSTOM || code == E_CUSTOM) continue;
+        int status = rt_fail_code(s, code);
+        Value original = reason_view(code, &s->reason);
+        rt_catch_discard(s);
+        assert(rt_fail_code_only(s, code) == status && s->problem == (unsigned)code);
+        Value specialized = rt_reason_view_code(code, &s->reason);
+        assert(original.length == specialized.length && !original.owner && !specialized.owner);
+        if (original.length) assert(!memcmp(data(original), data(specialized), (size_t)original.length));
+        rt_release_reason_code(&s->reason);
+        rt_catch_discard(s);
+        assert(!s->tag && !s->heap && !s->reason.address);
+    }
 }
 
 static void restricted_input(State *s) {

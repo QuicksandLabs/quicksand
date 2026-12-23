@@ -955,9 +955,20 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
                     emit(s, arm->token, MOVE_BINDING, write->slot, 0, 0, 1);
             }
             bool binding = arm->b || (arm->name && !is(arm->name, "_"));
-            int slot = binding ? slots(s, arm->token, 1) : 0;
-            emit(s, arm->token, CATCH, slot, 0, 0, 0);
-            payload = reference(slot, STR);
+            // A reason-specific built-in arm has already compared the exact
+            // code. Its public string is a compile-time literal, not a value
+            // to reconstruct from the runtime's outcome state. Custom text
+            // reasons still transfer their actual payload.
+            if (binding && arm->type && arm->type != E_CUSTOM && arm->type != P_CUSTOM) {
+                emit(s, arm->token, CATCH, 0, 0, 0, 0);
+                const char *name = reason_name((Reason)arm->type);
+                size_t length = strlen(name);
+                payload = text_value(s, arm->token, STR, slice(name, length), length);
+            } else {
+                int slot = binding ? slots(s, arm->token, 1) : 0;
+                emit(s, arm->token, CATCH, slot, 0, 0, 0);
+                payload = reference(slot, STR);
+            }
         }
         if (arm->b) unpack(s, arm->b, payload, 1);
         if (arm->name && !is(arm->name, "_")) {

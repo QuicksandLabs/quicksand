@@ -3,6 +3,7 @@
 #include "text_repeat_layout.h"
 #include "argument_layout.h"
 #include "amd64.h"
+#include "runtime_specialization.h"
 #include "artifact.h"
 #include "relocation.h"
 #include "coverage.h"
@@ -157,6 +158,59 @@ static const RuntimeImage *runtime_image(const Encoder *e) {
     return e->cpu >= 3 ? &avx2 : &baseline;
 }
 
+static unsigned relocated_runtime_section(const unsigned *redirect, unsigned section) {
+    return redirect && redirect[section] ? redirect[section] : section;
+}
+
+static unsigned runtime_closure(const RuntimeImage *image, const Encoder *e, const unsigned *redirect,
+                                bool *live, unsigned *pending) {
+    unsigned count = 0;
+    for (Patch *p = e->patches; p; p = p->next) {
+        if (!p->helper) continue;
+        unsigned section = relocated_runtime_section(redirect, image->helpers[p->data]);
+        if (!section) fatal("unavailable runtime helper");
+        if (!live[section]) pending[count++] = section;
+        live[section] = true;
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        const RuntimeBlock *b = image->blocks + pending[i];
+        for (unsigned j = 0; j < b->count; ++j) {
+            unsigned next = relocated_runtime_section(redirect, image->links[b->first + j].target);
+            if (!live[next]) pending[count++] = next;
+            live[next] = true;
+        }
+    }
+    return count;
+}
+
+static unsigned *reason_redirects(Program *program, const RuntimeImage *image, const bool *live, ImageKind kind) {
+    bool outside = kind == LIBRARY_IMAGE || program->library || program->trials || program->contexts ||
+                   program->has_context || program->coverage;
+    for (Instance *i = program->instances; i && !outside; i = i->next)
+        outside |= i->retained && (i->external_imports || i->external_variant || i->exported);
+    bool generic = live[image->helpers[rt_fail]], static_header = live[image->helpers[rt_fail_static_header]],
+         owned_header = live[image->helpers[rt_fail_owned_header]];
+    if (!runtime_reason_headers_only(outside, generic)) return NULL;
+    bool codes = runtime_reason_codes_only(outside, generic, static_header, owned_header);
+    const unsigned pairs[][2] = {
+        {rt_fail_code, codes ? rt_fail_code_only : rt_fail_code},
+        {rt_release_reason_payload, owned_header ? rt_release_reason_header : rt_release_reason_code},
+        {rt_reason_view, codes ? rt_reason_view_code : rt_reason_view_header},
+        {rt_report_reason, codes ? rt_report_code : rt_report_header}
+    };
+    unsigned *redirect = allocate(image->count * sizeof(*redirect));
+    bool any = false;
+    for (size_t j = 0; j < sizeof(pairs) / sizeof(*pairs); ++j) {
+        unsigned from = image->helpers[pairs[j][0]], to = image->helpers[pairs[j][1]];
+        if (!from || !to || from == to || !live[from]) continue;
+        bool whole_entry = true;
+        for (unsigned k = 0; k < image->link_count; ++k)
+            if (image->links[k].target == from && image->links[k].addend != -4) { whole_entry = false; break; }
+        if (whole_entry) { redirect[from] = to; any = true; }
+    }
+    return any ? redirect : NULL;
+}
+
 static size_t link_runtime(Program *program, Encoder *e, ImageKind kind) {
     const RuntimeImage *image = runtime_image(e);
     Footprint *size = e->footprint;
@@ -166,21 +220,11 @@ static size_t link_runtime(Program *program, Encoder *e, ImageKind kind) {
     size_t *address = allocate(image->count * sizeof(*address));
     bool *live = allocate(image->count * sizeof(*live));
     unsigned *pending = allocate(image->count * sizeof(*pending));
-    unsigned count = 0;
-    for (Patch *p = e->patches; p; p = p->next) {
-        if (!p->helper) continue;
-        unsigned section = image->helpers[p->data];
-        if (!section) fatal("unavailable runtime helper");
-        if (!live[section]) pending[count++] = section;
-        live[section] = true;
-    }
-    for (unsigned i = 0; i < count; ++i) {
-        const RuntimeBlock *b = image->blocks + pending[i];
-        for (unsigned j = 0; j < b->count; ++j) {
-            unsigned next = image->links[b->first + j].target;
-            if (!live[next]) pending[count++] = next;
-            live[next] = true;
-        }
+    unsigned count = runtime_closure(image, e, NULL, live, pending);
+    unsigned *redirect = reason_redirects(program, image, live, kind);
+    if (redirect) {
+        memset(live, 0, image->count * sizeof(*live));
+        count = runtime_closure(image, e, redirect, live, pending);
     }
     size_t alignment = kind == DIRECT_IMAGE ? 1 : 64;
     for (unsigned i = 1; i < image->count; ++i) {
@@ -217,15 +261,16 @@ static size_t link_runtime(Program *program, Encoder *e, ImageKind kind) {
         for (unsigned j = 0; j < b->count; ++j) {
             const RuntimeLink *r = &image->links[b->first + j];
             size_t at = address[section] + r->offset;
-            int64_t delta = (int64_t)address[r->target] + r->addend - (int64_t)at;
-            if (!image->blocks[r->target].executable) delta += (int64_t)e->data_gap;
+            unsigned target = relocated_runtime_section(redirect, r->target);
+            int64_t delta = (int64_t)address[target] + r->addend - (int64_t)at;
+            if (!image->blocks[target].executable) delta += (int64_t)e->data_gap;
             if (!b->executable) delta -= (int64_t)e->data_gap;
             if (!put_displacement32(e->code.data, e->code.size, at, delta))
                 fatal("runtime relocation out of range");
         }
     }
     size_t runtime[RT_COUNT] = {0};
-    for (unsigned i = 1; i < RT_COUNT; ++i) runtime[i] = address[image->helpers[i]];
+    for (unsigned i = 1; i < RT_COUNT; ++i) runtime[i] = address[relocated_runtime_section(redirect, image->helpers[i])];
     fixup(e, data_offset, runtime);
     return data_offset;
 }
