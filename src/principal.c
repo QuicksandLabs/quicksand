@@ -818,16 +818,18 @@ static void principal_pattern_arm(Inference *s, const PrincipalScope *scope, Pat
 
 static unsigned principal_pattern_match(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
     unsigned subject = expression_type(s, scope, n->a, depth + 1);
-    unsigned result = type_variable(s->solver, n->token);
+    unsigned count = 0;
+    for (Node *arm = n->b; arm; arm = arm->next) ++count;
+    TypeTermId *arms = allocate(count * sizeof(*arms));
+    unsigned index = 0;
     for (Node *arm = n->b; arm; arm = arm->next) {
         PatternScope first = {0};
         principal_pattern_arm(s, scope, &first, arm, subject, depth);
         PrincipalScope branch = *scope;
         branch.locals = first.scope;
-        unsigned alternative = expression_type(s, &branch, arm->a, depth + 1);
-        type_require_subtype(s->solver, alternative, result, arm->token);
+        arms[index++] = expression_type(s, &branch, arm->a, depth + 1);
     }
-    return result;
+    return type_match_join(s->solver, arms, count, scope->function->module, n->token);
 }
 
 static Record *aggregate_target(const PrincipalScope *scope, Node *call, int *variant) {
@@ -2175,14 +2177,16 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         if (n->mode || n->name) unsupported(n->token, "this match form in principal inference");
         if (n->type) return principal_pattern_match(s, scope, n, depth);
         unsigned success = outcome_subject(s, scope, n, depth);
-        unsigned result = type_variable(s->solver, n->token);
+        unsigned count = 0;
+        for (Node *arm = n->b; arm; arm = arm->next) ++count;
+        TypeTermId *arms = allocate(count * sizeof(*arms));
+        unsigned index = 0;
         for (Node *arm = n->b; arm; arm = arm->next) {
             PrincipalScope branch = *scope;
             branch.locals = outcome_bindings(s, scope, arm, success);
-            unsigned alternative = expression_type(s, &branch, arm->a, depth + 1);
-            type_require_subtype(s->solver, alternative, result, arm->token);
+            arms[index++] = expression_type(s, &branch, arm->a, depth + 1);
         }
-        return result;
+        return type_match_join(s->solver, arms, count, scope->function->module, n->token);
     }
     case COALESCE: {
         Node *fallback = n->b;
@@ -2458,7 +2462,7 @@ typedef struct {
     bool (*store)(void *, unsigned, const FlowBinding *, Token *);
     bool (*update)(void *, const FlowBinding *, Node *, unsigned, unsigned);
     bool (*write_place)(void *, const FlowBinding *, Node *, unsigned);
-    unsigned (*annotation)(void *, unsigned, Type, Token *);
+    unsigned (*annotation)(void *, unsigned, Type, Node *, Token *);
     unsigned (*freeze)(void *, unsigned, Token *);
     unsigned (*join)(void *, unsigned, unsigned, Token *);
     bool (*step)(void *, Token *, unsigned);
@@ -2637,7 +2641,7 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             unsigned type = driver->expression(driver_state, bindings, n->b, depth, true);
             if (type == flow_unknown) return (ResultFlow){0};
             if (n->type) {
-                type = driver->annotation(driver_state, type, n->type, name);
+                type = driver->annotation(driver_state, type, n->type, n->b, name);
                 if (type == flow_unknown) return (ResultFlow){0};
             } else {
                 type = driver->freeze(driver_state, type, name);
@@ -2751,7 +2755,7 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
                 unsigned type = driver->expression(driver_state, bindings, setup->b, depth, true);
                 if (type == flow_unknown) return (ResultFlow){0};
                 Token *name = setup->a->token;
-                type = setup->type ? driver->annotation(driver_state, type, setup->type, name) :
+                type = setup->type ? driver->annotation(driver_state, type, setup->type, setup->b, name) :
                                      driver->freeze(driver_state, type, name);
                 if (type == flow_unknown) return (ResultFlow){0};
                 initial = (FlowBinding){.name = name, .type = type, .writable = setup->mode != 1, .previous = bindings};
@@ -3212,10 +3216,14 @@ static TypeTermId symbolic_declared_shape(SymbolicDriver *s, Type declared, Toke
     return type_atom(inference->solver, declared, site);
 }
 
-static unsigned symbolic_annotation(void *state, unsigned src, Type declared, Token *site) {
+static unsigned symbolic_annotation(void *state, unsigned src, Type declared, Node *initializer, Token *site) {
     SymbolicDriver *s = state;
     TypeSolver *solver = s->inference->solver;
     unsigned storage = symbolic_declared_shape(s, declared, site);
+    /* Only an annotation on the expression itself is a literal context.
+       A later conversion of a previously inferred binding cannot alter it. */
+    if (initializer->kind == MATCH || initializer->kind == CONDITIONAL || initializer->kind == COALESCE)
+        type_expect_join(solver, src, storage);
     quantity_conversion_effect(solver, src, storage, s->scope.effects);
     TypeTermKind kind = type_term(solver, src)->kind;
     TypeTermKind target = type_term(solver, storage)->kind;
@@ -4335,6 +4343,7 @@ static Type call_shape(Program *p, Function *f, const Type *args, const Type *si
     type_check_indexes(s.solver, true);
     type_check_stores(s.solver, true);
     type_check_same(s.solver, true);
+    type_check_literals(s.solver, true);
     if (materialize_closure) {
         Record *nominal = closure_record_layout(closure.function, context, closure.params, closure.types, closure.count);
         type_function_nominal(s.solver, closure.arrow, nominal->type);

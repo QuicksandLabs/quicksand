@@ -151,7 +151,7 @@ static Type integer_literal_type(Type adjacent, uint64_t x, bool minus) {
     return UNKNOWN;
 }
 
-static Literal number(Token *t, bool minus, Type expected, Type adjacent) {
+static Literal number(Token *t, bool minus, Type expected, Type adjacent, bool seed) {
     char *text = numeric_text(t);
     if (t->kind == REAL) {
         Type ty = expected == F32 || adjacent == F32 ? F32 : F64;
@@ -186,12 +186,13 @@ static Literal number(Token *t, bool minus, Type expected, Type adjacent) {
             error(t, "literal cannot be represented exactly as %s", type_string(expected));
     }
     Type ty = expected ? expected : integer_literal_type(adjacent, x, minus);
-    if (!integer(ty)) ty = fits(I32, x, minus) ? I32 : I64;
+    if (!integer(ty)) ty = fits(I32, x, minus) ? I32 :
+        seed && !minus && !expected && !adjacent && x > INT64_MAX ? U64 : I64;
     if (!fits(ty, x, minus)) error(t, "literal does not fit %s", type_string(ty));
     return (Literal){ty, minus ? -x : x};
 }
 
-Literal parse_literal(Node *n, Type expected, Type adjacent) {
+static Literal parse_literal_mode(Node *n, Type expected, Type adjacent, bool seed) {
     expected = unqualified(expected);
     adjacent = expected ? UNKNOWN : unqualified(adjacent);
     bool minus = n->kind == UNARY;
@@ -201,7 +202,7 @@ Literal parse_literal(Node *n, Type expected, Type adjacent) {
         Quantity *unit = value->name ? quantity(value->type) : NULL;
         Quantity *target = quantity(expected), *peer = quantity(adjacent);
         Type scalar = target ? target->scalar : unit ? UNKNOWN : expected;
-        Literal result = number(t, minus, scalar, peer ? peer->scalar : adjacent);
+        Literal result = number(t, minus, scalar, peer ? peer->scalar : adjacent, seed && !unit);
         if (unit) result.type = unit_type(t, unit->unit, result.type);
         else if (target && t->kind == NUMBER && !result.bits) result.type = expected;
         else if (target) error(t, "expected a quantity with unit %s", unit_name(target->unit));
@@ -228,6 +229,18 @@ Literal parse_literal(Node *n, Type expected, Type adjacent) {
         }
     }
     return (Literal){ty, t->length};
+}
+
+Literal parse_literal(Node *n, Type expected, Type adjacent) {
+    return parse_literal_mode(n, expected, adjacent, false);
+}
+
+/* The algebraic literal term retains the original source and can use the
+   full magnitude as a provisional representation while context propagates.
+   This is not a new default: a positive literal beyond I64 still requires
+   an actual contextual type before the term can be materialized. */
+Literal parse_literal_seed(Node *n) {
+    return parse_literal_mode(n, UNKNOWN, UNKNOWN, true);
 }
 
 Ref convert(Check *s, Token *t, Ref v, Type target, bool cast) {

@@ -295,13 +295,31 @@ static bool principal_subtype(Type from, Type to, Token *site) {
     return type_concrete_subtype(refined_value((Ref){.type = from}).type, to);
 }
 
+/* Only contextual parsing can discharge a literal whose magnitude has no
+   signed default. The provisional U64 atom alone is never such evidence. */
+static Literal contextual_literal(const TypeSolver *s, TypeTermId id, Type expected, Type adjacent) {
+    Literal parsed = parse_literal(s->nodes[id].term.literal, expected, adjacent);
+    if (s->nodes[id].term.atom == U64 && (expected || adjacent))
+        s->nodes[id].term.literal_context = true;
+    return parsed;
+}
+
+void type_check_literals(TypeSolver *s, bool concrete) {
+    if (!concrete) return; // a symbolic scheme can still receive a context at application
+    for (TypeTermId id = 0; id < s->node_count; ++id) {
+        TypeSlot *slot = &s->nodes[id];
+        if (slot->term.kind == LITERAL_SHAPE && slot->term.atom == U64 && !slot->term.literal_context)
+            (void)parse_literal(slot->term.literal, UNKNOWN, UNKNOWN);
+    }
+}
+
 void type_check_stores(TypeSolver *s, bool concrete) {
     for (const TypeStore *bound = s->stores; bound; bound = bound->next) {
         Type value = type_single_atom(s, bound->edge.lower);
         Type storage = type_single_atom(s, bound->edge.upper);
         const TypeTerm *source = type_term(s, bound->edge.lower);
         if (storage && source->kind == LITERAL_SHAPE && !(record(storage) && record(storage)->refinement))
-            value = parse_literal(source->literal, storage, UNKNOWN).type;
+            value = contextual_literal(s, bound->edge.lower, storage, UNKNOWN).type;
         /*
          * Storage was fixed by the initializer. Checking separately avoids
          * making a later store another lower bound on the initializer's type.
@@ -685,6 +703,37 @@ TypeTermId type_contextual_join(TypeSolver *s, TypeTermId left, TypeTermId right
     TypeTermId result = type_operator(s, POS, left, right, true, module, site);
     s->last_operation->contextual_join = true;
     return result;
+}
+
+/* All match arms contribute before any direct literal chooses its width.
+   In particular, a typed arm after several literal arms is just as much
+   of a context as one appearing first. Nonliteral joins retain the
+   ordinary algebraic structural lower bounds. */
+TypeTermId type_match_join(TypeSolver *s, const TypeTermId *arms, unsigned count, Module *module, Token *site) {
+    bool literal_arm = false;
+    for (unsigned j = 0; j < count; ++j)
+        literal_arm |= s->nodes[arms[j]].term.kind == LITERAL_SHAPE;
+    if (!literal_arm) {
+        TypeTermId result = type_variable(s, site);
+        for (unsigned j = 0; j < count; ++j)
+            type_require_subtype(s, arms[j], result, site);
+        return result;
+    }
+    TypeTermId result = type_operator(s, POS, arms[0], count > 1 ? arms[1] : 0, count > 1, module, site);
+    TypeTermId *copy = allocate(count * sizeof(*copy));
+    memcpy(copy, arms, count * sizeof(*copy));
+    s->last_operation->arguments = copy;
+    s->last_operation->count = count;
+    s->last_operation->contextual_join = true;
+    return result;
+}
+
+void type_expect_join(TypeSolver *s, TypeTermId result, TypeTermId expected) {
+    for (TypeOperation *op = s->operations; op; op = op->next)
+        if (op->result == result && op->contextual_join) {
+            op->expected_join = expected + 1;
+            return;
+        }
 }
 
 TypeTermId type_predicate_join(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site) {
@@ -1112,7 +1161,7 @@ static Ref quantity_operand(const TypeSolver *s, TypeTermId term, Type type, Typ
     const TypeTerm *shape = type_term(s, term);
     Ref value = {.type = type};
     if (shape->kind == LITERAL_SHAPE) {
-        Literal parsed = parse_literal(shape->literal, UNKNOWN, adjacent);
+        Literal parsed = contextual_literal(s, term, UNKNOWN, adjacent);
         Node *literal = shape->literal;
         value = (Ref){.type = parsed.type, .known = true, .bits = parsed.bits,
                       .unit_literal = quantity(parsed.type) != NULL,
@@ -1131,7 +1180,7 @@ static bool principal_vector_operand(const TypeSolver *s, TypeTermId id, Type ex
     } else {
         Type lane = vector_scalar(expected) | TAINT;
         const TypeTerm *term = type_term(s, id);
-        if (term->kind == LITERAL_SHAPE) actual = parse_literal(term->literal, vector_scalar(expected), UNKNOWN).type;
+        if (term->kind == LITERAL_SHAPE) actual = contextual_literal(s, id, vector_scalar(expected), UNKNOWN).type;
         if (!principal_subtype(actual, lane, site)) error(site, "incompatible vector lane type");
     }
     *qualifier |= actual & TAINT;
@@ -1177,7 +1226,7 @@ static Type intrinsic_representation(const TypeSolver *s, const TypeOperation *o
         Node *literal = term->literal;
         Token *number = literal->kind == UNARY ? literal->a->token : literal->token;
         if (number->kind == REAL && integer(context)) context = UNKNOWN;
-        Type actual = parse_literal(literal, context, UNKNOWN).type;
+        Type actual = contextual_literal(s, op->arguments[j], context, UNKNOWN).type;
         type = type_concrete_join(type, actual, op->site);
     }
     if (!type) return UNKNOWN;
@@ -1194,21 +1243,34 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
             Type actual = type_single_atom(s, op->arguments[j]);
             if (!actual) return UNKNOWN;
             const TypeTerm *term = type_term(s, op->arguments[j]);
-            if (term->kind == LITERAL_SHAPE) actual = parse_literal(term->literal, vector_scalar(op->cast_target), UNKNOWN).type;
+            if (term->kind == LITERAL_SHAPE) actual = contextual_literal(s, op->arguments[j], vector_scalar(op->cast_target), UNKNOWN).type;
             if (!principal_subtype(actual, lane, op->site)) error(op->site, "incompatible vector lane type");
             qualifier |= actual & TAINT;
         }
         return op->cast_target | qualifier;
     }
     if (op->contextual_join) {
-        const TypeTerm *a = type_term(s, op->left), *b = type_term(s, op->right);
-        bool a_literal = a->kind == LITERAL_SHAPE, b_literal = b->kind == LITERAL_SHAPE;
-        Type left = type_result_representation(s, op->left, op->site);
-        Type right = type_result_representation(s, op->right, op->site);
-        if (!left || !right) return UNKNOWN;
-        if (a_literal && !b_literal) left = parse_literal(a->literal, UNKNOWN, right).type;
-        if (b_literal && !a_literal) right = parse_literal(b->literal, UNKNOWN, left).type;
-        return type_concrete_join(left, right, op->site);
+        TypeTermId pair[] = {op->left, op->right};
+        const TypeTermId *arms = op->count ? op->arguments : pair;
+        unsigned count = op->count ? op->count : 2;
+        Type expected = op->expected_join ? type_single_atom(s, op->expected_join - 1) : UNKNOWN;
+        if (op->expected_join && !expected) return UNKNOWN;
+        Type context = NEVER;
+        for (unsigned j = 0; j < count; ++j) {
+            TypeTermId arm = arms[j];
+            if (type_term(s, arm)->kind == LITERAL_SHAPE) continue;
+            Type actual = type_result_representation(s, arm, op->site);
+            if (!actual) return UNKNOWN;
+            context = type_concrete_join(context, actual, op->site);
+        }
+        Type result = context;
+        for (unsigned j = 0; j < count; ++j) {
+            TypeTermId arm = arms[j];
+            if (type_term(s, arm)->kind != LITERAL_SHAPE) continue;
+            Type actual = contextual_literal(s, arm, expected, context == NEVER ? UNKNOWN : context).type;
+            result = type_concrete_join(result, actual, op->site);
+        }
+        return result;
     }
     Type left = type_single_atom(s, op->left);
     Type right = op->binary ? type_single_atom(s, op->right) : UNKNOWN;
@@ -1260,7 +1322,7 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
         Type a = refined_value((Ref){.type = left}).type;
         Type b = refined_value((Ref){.type = target}).type;
         if (quantity(target) && type_term(s, op->left)->kind == LITERAL_SHAPE) {
-            Literal parsed = parse_literal(type_term(s, op->left)->literal, target, UNKNOWN);
+            Literal parsed = contextual_literal(s, op->left, target, UNKNOWN);
             if (quantity_principal_convertible(op->site, parsed.type, target, true)) return target;
         }
         if (((integer(a) || floating(a)) && (integer(b) || floating(b))) ||
@@ -1281,7 +1343,7 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
             } else {
                 const TypeTerm *term = type_term(s, terms[j]);
                 Type lane = vector_scalar(vector) | (vector & TAINT);
-                if (term->kind == LITERAL_SHAPE) value = parse_literal(term->literal, lane, UNKNOWN).type;
+                if (term->kind == LITERAL_SHAPE) value = contextual_literal(s, terms[j], lane, UNKNOWN).type;
                 if (!principal_subtype(value, lane, op->site))
                     error(op->site, "incompatible vector lane type");
             }
@@ -1297,7 +1359,7 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
         } else {
             Type target = element(right) | (left & TAINT);
             const TypeTerm *needle = type_term(s, op->left);
-            if (needle->kind == LITERAL_SHAPE) left = parse_literal(needle->literal, target, UNKNOWN).type;
+            if (needle->kind == LITERAL_SHAPE) left = contextual_literal(s, op->left, target, UNKNOWN).type;
             if (!principal_subtype(left, target, op->site)) error(op->site, "incompatible string membership element");
         }
         return BOOL | ((left | right) & TAINT);
@@ -1344,19 +1406,23 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
         Check lookup = {.module = op->module};
         if (op->binary && type_term(s, op->left)->kind == LITERAL_SHAPE) {
             Type hint = operation_hint(&lookup, op->op, right, true);
-            if (hint) left = parse_literal(type_term(s, op->left)->literal, UNKNOWN, hint).type;
+            if (hint) left = contextual_literal(s, op->left, UNKNOWN, hint).type;
         } else if (op->binary && type_term(s, op->right)->kind == LITERAL_SHAPE) {
             Type hint = operation_hint(&lookup, op->op, left, false);
-            if (hint) right = parse_literal(type_term(s, op->right)->literal, UNKNOWN, hint).type;
+            if (hint) right = contextual_literal(s, op->right, UNKNOWN, hint).type;
         }
         return declared_operator_result(op->module, op->site, op->op, left, op->binary ? right : UNKNOWN);
     }
     if (op->binary) {
         const TypeTerm *a = type_term(s, op->left), *b = type_term(s, op->right);
         if (a->kind == LITERAL_SHAPE && b->kind != LITERAL_SHAPE)
-            left = parse_literal(a->literal, UNKNOWN, right).type;
+            left = contextual_literal(s, op->left, UNKNOWN, right).type;
         else if (b->kind == LITERAL_SHAPE && a->kind != LITERAL_SHAPE)
-            right = parse_literal(b->literal, UNKNOWN, left).type;
+            right = contextual_literal(s, op->right, UNKNOWN, left).type;
+        else if (a->kind == LITERAL_SHAPE && b->kind == LITERAL_SHAPE) {
+            if (left == U64) left = contextual_literal(s, op->left, UNKNOWN, UNKNOWN).type;
+            if (right == U64) right = contextual_literal(s, op->right, UNKNOWN, UNKNOWN).type;
+        }
     }
     Type operand = op->binary ? type_concrete_join(left, right, op->site) : left;
     Type result = type_scalar_result(op->op, operand);
@@ -1374,10 +1440,10 @@ static Function *body_operator_candidate(const TypeSolver *s, const TypeOperatio
     Check lookup = {.module = op->module};
     if (op->binary && type_term(s, op->left)->kind == LITERAL_SHAPE) {
         Type hint = operation_hint(&lookup, op->op, right, true);
-        if (hint) left = parse_literal(type_term(s, op->left)->literal, UNKNOWN, hint).type;
+        if (hint) left = contextual_literal(s, op->left, UNKNOWN, hint).type;
     } else if (op->binary && type_term(s, op->right)->kind == LITERAL_SHAPE) {
         Type hint = operation_hint(&lookup, op->op, left, false);
-        if (hint) right = parse_literal(type_term(s, op->right)->literal, UNKNOWN, hint).type;
+        if (hint) right = contextual_literal(s, op->right, UNKNOWN, hint).type;
     }
     Function *f = typed_operator_candidate(op->module, op->site, op->op, left, right, arguments);
     return f && !f->result && !f->scheme && !f->result_names && !f->targets && !f->implicit && !f->owner ? f : NULL;
@@ -1410,7 +1476,7 @@ static Function *body_operation_candidate(const TypeSolver *s, const TypeOperati
             const TypeTerm *arg = type_term(s, op->arguments[j]);
             Type actual = type_single_atom(s, op->arguments[j]);
             Type target = method_parameter(op, method, offset, j);
-            if (arg->kind == LITERAL_SHAPE) actual = parse_literal(arg->literal, target, UNKNOWN).type;
+            if (arg->kind == LITERAL_SHAPE) actual = contextual_literal(s, op->arguments[j], target, UNKNOWN).type;
             if (!actual || !principal_subtype(actual, target, op->site)) return NULL;
             args[offset + j] = target;
         }
@@ -1547,6 +1613,12 @@ static bool solve_operations(TypeSolver *s, bool provisional) {
         if (++s->work > SOLVER_WORK) error(op->site, "type solver work limit reached");
         if (!provisional && (waits_for_operator(s, op->left) ||
             (op->binary && waits_for_operator(s, op->right)))) continue;
+        if (!provisional && op->contextual_join && op->count) {
+            bool waiting = false;
+            for (unsigned j = 2; j < op->count; ++j)
+                waiting |= waits_for_operator(s, op->arguments[j]);
+            if (waiting) continue;
+        }
         if (op->index_read || op->index_write) {
             if (solve_operator_body(s, op)) return true;
             continue;
@@ -2476,7 +2548,7 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
             Type source = a->term.atom;
             if (lower_kind == LITERAL_SHAPE && b->term.kind == ATOM_SHAPE &&
                 !(record(b->term.atom) && record(b->term.atom)->refinement))
-                source = parse_literal(a->term.literal, b->term.atom, UNKNOWN).type;
+                source = contextual_literal(s, bound.lower, b->term.atom, UNKNOWN).type;
             if ((lower_kind != ATOM_SHAPE && lower_kind != LITERAL_SHAPE) || b->term.kind != ATOM_SHAPE ||
                 !principal_subtype(source, b->term.atom, bound.site))
                 error(bound.site, "incompatible types in algebraic inference");
@@ -2642,7 +2714,7 @@ TypeTermId type_atom(TypeSolver *s, Type atom, Token *site) {
 TypeTermId type_literal(TypeSolver *s, Node *literal) {
     TypeTermId id = shape(s, LITERAL_SHAPE, literal->token);
     s->nodes[id].term.literal = literal;
-    s->nodes[id].term.atom = parse_literal(literal, UNKNOWN, UNKNOWN).type;
+    s->nodes[id].term.atom = parse_literal_seed(literal).type;
     return id;
 }
 
@@ -2916,7 +2988,11 @@ static void freeze_children(TypeSolver *s, TypeTermId field, Token *site) {
 
 TypeTermId type_freeze_shape(TypeSolver *s, TypeTermId id, Token *site) {
     const TypeTerm *t = type_term(s, id);
-    if (t->kind == LITERAL_SHAPE) return type_atom(s, t->atom, site);
+    if (t->kind == LITERAL_SHAPE) {
+        if (t->atom == U64 && !s->nodes[id].term.literal_context)
+            (void)parse_literal(t->literal, UNKNOWN, UNKNOWN);
+        return type_atom(s, t->atom, site);
+    }
     if ((t->kind != LIST_SHAPE && t->kind != TABLE_SHAPE) || !t->fresh) return id;
     s->nodes[id].term.fresh = false;
     if (t->kind == LIST_SHAPE || t->dictionary) freeze_children(s, t->result, site);

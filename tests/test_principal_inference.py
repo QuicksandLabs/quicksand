@@ -1476,6 +1476,61 @@ identity(bool x) { return x }
         invalid = self.report(parts + "bad() { let x = 3; return narrow(x) }", "bad", 1)
         self.assertIn(b"incompatible types in algebraic inference", invalid.stderr)
 
+    def test_full_unsigned_literal_range_requires_a_context(self):
+        self.source("""
+uint64 identity(uint64 x) { return x }
+choose(uint64 x, int n) {
+    uint64 top = 0xffff_ffff_ffff_ffff
+    a = match n { 0 => 9223372036854775808 1 => 18446744073709551615 _ => x }
+    b = match n { 0 => x 1 => 0x8000_0000_0000_0000 _ => 18446744073709551615 }
+    return a, b, top == identity(18446744073709551615)
+}
+wrap uint64 wrapped(wrap uint64 x, bool b) {
+    return match b { true => 18446744073709551615 false => x }
+}
+outcomes(uint64 x) {
+    a = match ilog2(x) { none => 18446744073709551615 ok(v) => v }
+    b = match ilog2(x) { ok(v) => v none => 0xffff_ffff_ffff_ffff }
+    return a, b
+}
+annotated(bool b) {
+    uint64 a = match b { true => 18446744073709551615 false => 0 }
+    uint64 c = 18446744073709551615 if b else 0
+    return a, c
+}
+print(choose(9,0), choose(9,1), choose(9,2), wrapped(7,true), wrapped(7,false))
+print(outcomes(0), outcomes(16), annotated(true), annotated(false))
+""")
+        expected = (b"(9223372036854775808, 9, true) (18446744073709551615, 9223372036854775808, true) "
+                    b"(9, 18446744073709551615, true) 18446744073709551615 7\n"
+                    b"(18446744073709551615, 18446744073709551615) (4, 4) "
+                    b"(18446744073709551615, 18446744073709551615) (0, 0)\n")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, expected)
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        for expression, diagnostic in (
+            ("18446744073709551615", b"does not fit int64"),
+            ("18446744073709551616", b"outside the 64-bit range"),
+            ("-9223372036854775809", b"does not fit int64"),
+            ("18446744073709551615 + 1", b"does not fit int64"),
+        ):
+            with self.subTest(expression=expression):
+                self.source(f"bad() {{ return {expression} }}\nprint(bad())")
+                result = self.command("run", "--require-algebraic-result", status=1)
+                self.assertIn(diagnostic, result.stderr)
+        self.source("""
+bad(bool b) {
+    x = 18446744073709551615 if b else 0
+    uint64 y = x
+    return y
+}
+print(bad(true))
+""")
+        self.assertIn(b"does not fit int64", self.command(
+            "run", "--require-algebraic-result", status=1).stderr)
+
     def test_principal_text_literals_and_declared_string_results(self):
         source = """
 speak(str input) {

@@ -244,6 +244,7 @@ Ref transcode(Check *s, Token *t, Ref v, Type type);
 char *encoded_literal(Check *s, Token *t, Type type, uint64_t *length);
 Ref text_value(Check *s, Token *t, Type type, char *data, size_t size);
 Literal parse_literal(Node *n, Type expected, Type adjacent);
+Literal parse_literal_seed(Node *n);
 Ref convert(Check *s, Token *t, Ref value, Type target, bool cast);
 Ref arithmetic(Check *s, Token *t, Operator op, Node *left, Node *right, Type expected);
 Ref arithmetic_operand(Check *s, Operator op, Node *n, Type peer, bool left, Type context);

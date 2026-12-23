@@ -33,7 +33,7 @@ typedef struct {
     union { Node *literal; Token *const *tuple_names; };
     Module *scope;
     const struct TypeRule *rule;
-    bool writable, fresh, dictionary, flat, member, indexed, integer_index, write_value, fixed_scalar, call_application, borrow_index, exact_result, view_contract;
+    bool writable, fresh, dictionary, flat, member, indexed, integer_index, write_value, fixed_scalar, call_application, borrow_index, exact_result, view_contract, literal_context;
 } TypeTerm;
 
 static inline const TypeTermId *type_arguments_of(const TypeTerm *term) {
@@ -75,6 +75,7 @@ typedef struct TypeOperation {
     union { const Function *requirement; struct Unit *quantity_unit; };
     const TypeTermId *arguments;
     unsigned count;
+    TypeTermId expected_join; /* term ID plus one, zero means no explicit context */
     bool binary, formatting, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved, quantity_conversion, indexed_address, structural_method, contextual_join, text_conversion, intrinsic_call, vector_build;
     uint8_t unit_mode;
     struct TypeOperation *next;
@@ -168,6 +169,8 @@ TypeTermId type_fixed_text(TypeSolver *s, Type type, TypeTermId capacity, Token 
 TypeTermId type_iterable_shape(TypeSolver *s, TypeTermId element, EffectRowId effects, bool generator, Token *site);
 TypeTermId type_task_shape(TypeSolver *s, TypeTermId result, EffectRowId effects, Token *site);
 TypeTermId type_contextual_join(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site);
+TypeTermId type_match_join(TypeSolver *s, const TypeTermId *arms, unsigned count, Module *module, Token *site);
+void type_expect_join(TypeSolver *s, TypeTermId result, TypeTermId expected);
 TypeTermId type_predicate_join(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site);
 TypeTermId type_generator_sum(TypeSolver *s, TypeTermId item, EffectRowId effects, Module *module, Token *site);
 TypeTermId type_range_operation(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site);
@@ -217,6 +220,7 @@ void type_require_storage(TypeSolver *s, TypeTermId value, TypeTermId storage, T
 void type_require_type_list(TypeSolver *s, TypeTermId value, const struct TypeRule *rule, Token *site);
 void type_check_lists(TypeSolver *s, bool concrete);
 void type_check_stores(TypeSolver *s, bool concrete);
+void type_check_literals(TypeSolver *s, bool concrete);
 TypeTermId type_operator(TypeSolver *s, Operator op, TypeTermId left, TypeTermId right, bool binary, Module *module, Token *site);
 TypeTermId type_method_requirement(TypeSolver *s, TypeTermId receiver, const TypeTermId *args,
                                    unsigned count, Module *module, const Function *signature, Token *site);
