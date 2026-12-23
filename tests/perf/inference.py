@@ -229,10 +229,27 @@ def callable_contract_workloads(scale):
     return {"open callable specializations": ("apply", direct), "generic callable list contracts": ("chain", nested)}
 
 
-def compare_callable_contracts(qs, reference, work, repeats, scale):
+def table_contract_workloads(scale):
+    sets = ("generic T\ncombine(set(T) a,set(T) b) { return a.union(b).intersection(a).difference(b) }\n" +
+            "\n".join(f'print(combine({{{n},{n+1}}},{{{n+1},{n+2}}}),combine({{"a","b"}},{{"b","c"}}))'
+                      for n in range(120 * scale)))
+    dictionaries = ("generic K,V\nedit(dict(K,V) source,dict(K,V) more,K key,V fallback) {\n"
+                    "mut dict(K,V) result=source; result.update(more); let output=result.pop(key)??fallback; "
+                    "result.clear(); return output,result.len() }\n" +
+                    "\n".join(f'print(edit({{{n}:{n+1}}},{{{n+1}:{n+2}}},{n+1},0),'
+                              'edit({"a":true},{"b":false},"b",true))'
+                              for n in range(120 * scale)))
+    nested = ("generic T\nread(dict(T,list(T)) d,T key) { return d[key] }\n" +
+              "\n".join(f'print(read({{{n}:[{n},{n+1}]}},{n}),read({{"a":["x","y"]}},"a"))'
+                        for n in range(120 * scale)))
+    return {"generic set algebra": ("combine", sets), "generic table mutation": ("edit", dictionaries),
+            "shared key and nested item": ("read", nested)}
+
+
+def compare_callable_contracts(qs, reference, work, repeats, scale, contract_workloads=callable_contract_workloads):
     rng = random.Random(891277)
     source = work / "main.q"
-    for name, (function, text) in callable_contract_workloads(scale).items():
+    for name, (function, text) in contract_workloads(scale).items():
         source.write_text(text + "\n")
         modes = [("ordinary", qs, []), ("principal", qs, ["--check-principal", function])]
         if reference is not None:
@@ -257,8 +274,14 @@ def compare_callable_contracts(qs, reference, work, repeats, scale):
                                   capture_output=True, timeout=10) for mode, _, _ in modes]
         if any(out.returncode or out.stdout != outputs[0].stdout or out.stderr != outputs[0].stderr for out in outputs):
             raise SystemExit(f"{name}: executable behavior differs")
-        medians = ", ".join(f"{mode}: {statistics.median(times[mode]):.2f} ms" for mode, _, _ in modes)
-        print(f"{name}: {medians}; {len(images['ordinary'])} byte-identical ordinary/principal image, output parity")
+        medians = ", ".join(f"{mode}: {statistics.median(times[mode]):.2f} ms "
+                            f"({min(times[mode]):.2f}–{max(times[mode]):.2f})" for mode, _, _ in modes)
+        reference_bytes = ""
+        if reference is not None:
+            previous = images["previous ordinary"]
+            reference_bytes = "; previous image identical" if previous == images["ordinary"] else \
+                f"; previous image {len(previous)} bytes"
+        print(f"{name}: {medians}; {len(images['ordinary'])} byte-identical ordinary/principal image, output parity{reference_bytes}")
 
 
 def compare_examples(qs, reference, work):
@@ -303,6 +326,7 @@ def main():
     modes = cli.add_mutually_exclusive_group()
     modes.add_argument("--examples", action="store_true", help="Compare actual examples instead of timing workloads")
     modes.add_argument("--callable-contracts", action="store_true", help="Compare ordinary compilation and checked open generic callable contracts")
+    modes.add_argument("--table-contracts", action="store_true", help="Compare ordinary compilation and checked open generic table contracts")
     modes.add_argument("--composite-recursion", action="store_true",
                        help="Compare composite recursive inference with explicit result annotations")
     cli.add_argument("--repeats", type=int, default=11)
@@ -316,8 +340,9 @@ def main():
         reference = args.reference_qs.resolve() if args.reference_qs else None
         if args.examples:
             compare_examples(args.qs.resolve(), reference, Path(name))
-        elif args.callable_contracts:
-            compare_callable_contracts(args.qs.resolve(), reference, Path(name), args.repeats, args.scale)
+        elif args.callable_contracts or args.table_contracts:
+            compare_callable_contracts(args.qs.resolve(), reference, Path(name), args.repeats, args.scale,
+                                       table_contract_workloads if args.table_contracts else callable_contract_workloads)
         else:
             compare(args.qs.resolve(), reference, Path(name), args.repeats, args.scale, args.composite_recursion, args.allow_code_change)
 
