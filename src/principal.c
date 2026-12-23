@@ -1623,6 +1623,18 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             EffectRowId effects = type_effect_row(s->solver, n->name);
             return type_iterable_shape(s->solver, item, effects, true, n->name);
         }
+        if (n->kind == METHOD && is(n->name, "next") && n->a->kind == IDENT) {
+            const FlowBinding *local = local_binding(scope->locals, n->a->token);
+            if (local) {
+                const TypeTerm *generator = type_term(s->solver, local->type);
+                if (generator->kind == GENERATOR_SHAPE) {
+                    if (n->b) error(n->name, "a stored generator only supports .next() without arguments");
+                    type_effect_include(s->solver, generator->effects, scope->effects, n->name);
+                    type_reason_add(s->solver, scope->effects, ABSENT_MASK);
+                    return generator->result;
+                }
+            }
+        }
         if (n->kind == METHOD && n->a->kind == IDENT && quantity(n->a->type)) {
             Quantity *q = quantity(n->a->type);
             if (!is(n->name, "parse") || !integer(q->scalar)) error(n->name, "expected an integer quantity parser");

@@ -788,3 +788,16 @@ theorem schedulerDrainStackCharge (frame task cleanup worker : Nat) :
 
 theorem separateWorkerNeedsNoParentCleanup (task cleanup worker : Nat) :
     task + cleanup + worker ≤ task + 2 * cleanup + worker := by omega
+
+theorem reverseCursorAccessWithinLength (length remaining : Nat)
+    (nonempty : 0 < remaining) (within : remaining ≤ length) :
+    remaining - 1 < length ∧ remaining - 1 < remaining := by omega
+
+theorem reverseCursorVisitsDescendingIndex (length consumed : Nat)
+    (more : consumed < length) :
+    length - consumed - 1 = length - (consumed + 1) ∧
+    length - (consumed + 1) < length := by omega
+
+theorem reverseCursorExhausted (length consumed : Nat)
+    (within : consumed ≤ length) :
+    length - consumed = 0 ↔ consumed = length := by omega
