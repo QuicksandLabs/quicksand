@@ -273,6 +273,27 @@ print(saved)
         self.output('get(int n) {dict(str,int) d={}\nd[str(n)]=1\n'
                     'for k in d {return copy(k)}\nreturn ""}\nprint(get(3))', "3\n")
 
+    def test_managed_table_value_loans_invalidate_before_use(self):
+        prefix = 'n=read_int(stdin)\nd={1:str(n)}\n'
+        for body in (
+            'saved=d[1]\nd.clear()\nprint(saved)',
+            'saved=d[1]\nd[1]="new"\nprint(saved)',
+            'saved=d[1]??"fallback"\nd.clear()\nprint(saved)',
+            'saved=d[1]\nother=d\nother.clear()\nprint(saved)',
+        ):
+            with self.subTest(body=body):
+                self.reject(prefix + body, "borrowed table value may outlive its source")
+        self.reject('d={1:[1,2]}\nsaved=d[1]\nd.clear()\nprint(saved)',
+                    "borrowed table value may outlive its source")
+        self.reject(prefix + 'saved=d[1]\nsaved+="x"\nprint(saved,d)',
+                    "cannot modify a borrowed table value binding")
+        self.reject('get(int n) {d={1:str(n)};return d[1]}\nprint(get(3))',
+                    "cannot return a borrowed local table value")
+        self.output('get(int n) {d={1:str(n)};return copy(d[1])}\nprint(get(3))', "3\n")
+        self.source(prefix + 'saved=copy(d[1])\nd.clear()\nprint(saved)')
+        self.assertEqual(self.command("run", stdin=b"5\n").stdout, b"5\n")
+        self.output('d={1:[1,2]}\nd[1].append(3)\nprint(d)', "{1: [1, 2, 3]}\n")
+
     def test_native_owned_key_heap_ceiling_accounts_for_key_and_copy(self):
         source="""
 noinline use(int n) heap(320,static) {
@@ -607,7 +628,7 @@ print(d["abe"], d)
 print(d, d.get("汉字"), f"{d}", "汉字" in d)
 rows = {"a":[1,2], "z":[3]}
 saved = copy(rows)
-row = rows.get("a")
+row = copy(rows.get("a"))
 row.append(9)
 rows["a"] = row
 print(rows, saved, rows.values(), rows == saved)

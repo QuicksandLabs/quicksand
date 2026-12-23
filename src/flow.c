@@ -509,7 +509,14 @@ static bool table_key_read(Instruction *i) {
     return i->op == TABLE_READ && !(i->imm & 1) && string(type) && !text_view_type(type);
 }
 
-static void ownership(Graph *g, Work *loans) {
+static bool table_value_read(Instruction *i) {
+    Type type = i->imm >> 32;
+    return ((i->op == TABLE_READ && (i->imm & 1)) ||
+            (i->op == TABLE_GET && !(uint32_t)i->imm)) &&
+           owned_type(type) && !text_view_type(type);
+}
+
+static void ownership(Graph *g, Work *key_loans, Work *value_loans) {
     Work w = {0};
     int length = g->blocks[g->count - 1].end;
     for (int pc = 0; pc < length; ++pc) {
@@ -518,6 +525,10 @@ static void ownership(Graph *g, Work *loans) {
             enqueue(&w, pc + 1, i->dst, i->a, i->token);
         if (i->op == MOVE_BINDING && i->imm != LINK_HEAD)
             enqueue(&w, pc + 1, i->dst, i->dst, i->token);
+        if (!i->inactive) {
+            Work *loans = table_key_read(i) ? key_loans : table_value_read(i) ? value_loans : NULL;
+            if (loans) pending_fact(loans, pc + 1, i->a * 2, i->dst, i->token);
+        }
     }
     size_t steps = 0;
     while (w.queue) {
@@ -530,8 +541,10 @@ static void ownership(Graph *g, Work *loans) {
             // A read through either live table alias also depends on the
             // other alias not removing an entry. Rebinding that other
             // name alone does not destroy the actual source of the loan.
-            if (a != b && !i->inactive && table_key_read(i) && (a == i->a || b == i->a))
-                pending_fact(loans, pc + 1, (i->a == a ? b : a) * 2 + 1, i->dst, i->token);
+            if (a != b && !i->inactive && (a == i->a || b == i->a)) {
+                Work *loans = table_key_read(i) ? key_loans : table_value_read(i) ? value_loans : NULL;
+                if (loans) pending_fact(loans, pc + 1, (i->a == a ? b : a) * 2 + 1, i->dst, i->token);
+            }
             if (i->op == READ_BINDING && a == b && a == i->a && i->imm == RESTRICT_USE)
                 error(i->token, "another access overlaps the live restrict pointer, use distinct storage or copy");
             if (i->op == READ_BINDING && a == b && a == i->a && i->imm == INDEXED_USE)
@@ -584,13 +597,14 @@ static void ownership(Graph *g, Work *loans) {
  * The low origin bit marks another table alias: its mutation invalidates
  * the loan, but replacing that alias alone does not invalidate the source.
  */
-static void table_key_loans(Graph *g, Work *w) {
+static void table_element_loans(Graph *g, Instance *fn, Work *w, bool keys) {
+    if (!w->queue) return;
     int length = g->blocks[g->count - 1].end;
-    for (int pc = 0; pc < length; ++pc) {
-        Instruction *i = g->code[pc];
-        if (!i->inactive && table_key_read(i))
-            pending_fact(w, pc + 1, i->a * 2, i->dst, i->token);
-    }
+    // A named copy of a managed value is not the writable table-entry
+    // place used by the frontend to implement d[k].append(...).
+    bool *bindings = keys ? NULL : allocate((size_t)fn->slots * sizeof(bool));
+    if (bindings) for (int pc = 0; pc < length; ++pc)
+        if (g->code[pc]->op == WRITE_BINDING) bindings[g->code[pc]->dst] = true;
     size_t steps = 0;
     while (w->queue) {
         Fact *f = w->queue;
@@ -600,21 +614,26 @@ static void table_key_loans(Graph *g, Work *w) {
         bool alternate = (origin < 0 ? -origin : origin) & 1;
         for (int pc = f->pc; pc < length; ++pc) {
             Instruction *i = g->code[pc];
-            if (++steps > 50000000) error(i->token, "table key lifetime analysis limit reached");
+            if (++steps > 50000000) error(i->token, "table element lifetime analysis limit reached");
             if (i->inactive) continue;
             if (origin < 0 && ((i->op == READ_BINDING || i->op == COPY) && i->a == loan))
-                error(i->token, "borrowed table key may outlive its source, use copy(key) before changing the table");
-            if (i->op == MUTATE_BINDING && i->dst == loan)
-                error(i->token, "cannot modify a borrowed table key, use copy(key)");
+                error(i->token, keys ? "borrowed table key may outlive its source, use copy(key) before changing the table" :
+                                       "borrowed table value may outlive its source, use copy(value) before changing the table");
+            if (i->op == MUTATE_BINDING && i->dst == loan && (keys || bindings[loan]))
+                error(i->token, keys ? "cannot modify a borrowed table key, use copy(key)" :
+                                       "cannot modify a borrowed table value binding, use copy(value)");
             if (i->op == FINISH && i->a && i->a <= loan &&
-                loan - i->a < value_slots(i->imm))
-                error(i->token, "cannot return a borrowed table key as an owned value, use copy(key)");
-            if (i->op == COPY && i->a == loan && i->dst != loan && string(i->imm))
+                loan - i->a < value_slots(i->imm) && (keys || (!alternate && owner > fn->arguments)))
+                error(i->token, keys ? "cannot return a borrowed table key as an owned value, use copy(key)" :
+                                       "cannot return a borrowed local table value as an owned value, use copy(value)");
+            if (i->op == COPY && i->a == loan && i->dst != loan && owned_type(i->imm))
                 pending_fact(w, pc + 1, origin, i->dst, i->token);
             if (origin > 0 && i->op == COPY && i->a == owner && i->dst != owner && table_type(i->imm))
                 pending_fact(w, pc + 1, i->dst * 2 + 1, loan, i->token);
             if (origin > 0 &&
-                ((i->dst == owner && i->op == TABLE_CLEAR) ||
+                ((i->dst == owner && (i->op == TABLE_CLEAR ||
+                   (!keys && ((i->op == TABLE_PUT && i->b != loan) ||
+                              (i->op == TABLE_REPLACE && i->a != loan) || i->op == TABLE_UPDATE)))) ||
                  (i->op == TABLE_REMOVE && i->a == owner)))
                 origin = -origin;
             if (origin > 0 && i->dst == owner &&
@@ -625,8 +644,8 @@ static void table_key_loans(Graph *g, Work *w) {
             }
             if (i->dst == loan &&
                 ((i->op == COPY && i->a != loan) || i->op == END_BINDING ||
-                 i->op == TABLE_READ || i->op == TEXT || i->op == TEXT16 ||
-                 i->op == CLONE)) break;
+                 i->op == TABLE_READ || i->op == TABLE_GET || i->op == TEXT || i->op == TEXT16 ||
+                 i->op == CLONE || i->op == NEW_LIST || i->op == TABLE_NEW)) break;
             if (i->target && i->op != LABEL && i->direction != ONLY_NEXT)
                 pending_fact(w, g->blocks[i->target->block].begin, origin, loan, i->token);
             if (!falls_through(i->op) || i->direction == ONLY_JUMP) break;
@@ -1331,9 +1350,10 @@ void check_flow(Instance *fn) {
     }
     if (labels) mark_paths(&g, false);
     if (decisions) mark_paths(&g, true);
-    Work key_loans = {0};
-    ownership(&g, &key_loans);
-    table_key_loans(&g, &key_loans);
+    Work key_loans = {0}, value_loans = {0};
+    ownership(&g, &key_loans, &value_loans);
+    table_element_loans(&g, fn, &key_loans, true);
+    table_element_loans(&g, fn, &value_loans, false);
     if (g.addresses && fn->resources) atomic_lifetimes(&g, fn);
     if (fn->resources) {
         for (Instruction *op = fn->first; op; op = op->next)
