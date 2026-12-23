@@ -2342,6 +2342,59 @@ print(caller(5, 13))
         error = self.report("illegal(const int *p) { *p = 1; return *p }", "illegal", 1).stderr
         self.assertIn(b"cannot write through a const pointer", error)
 
+    def test_principal_stable_address_projections(self):
+        self.source("""
+struct Pair { int left; int right }
+struct Box { int id; Pair nested }
+put(int *p,int value) { *p=value; return *p }
+param(value, next) { return put(&value,next) }
+field(initial, next) {
+    mut storage=initial
+    put(&storage.nested.right,next)
+    return storage.nested.right
+}
+whole(Pair initial) {
+    p=&initial
+    p->right+=2
+    return p->right
+}
+element(values,index,next) {
+    mut storage=values
+    return put(&storage[index],next)
+}
+int *project(Pair *p) { return &p->right }
+const int *project_const(const Pair *p) { return &p->right }
+print(param(4,9),field(Box(1,Pair(2,3)),10),whole(Pair(5,7)),element([1,2,3],1,11))
+p=Pair(4,8)
+print(put(project(&p),12),*project_const(&p))
+""")
+        expected = b"9 10 9 11\n12 12\n"
+        for function in ("param", "field", "whole", "element", "project", "project_const"):
+            with self.subTest(function=function):
+                self.assertEqual(self.command("run", "--check-principal", function).stdout, expected)
+
+    def test_principal_borrow_projections_respect_const_and_index_constraints(self):
+        const = """
+struct Pair { int first; int second }
+bad(const Pair *p) { x=&p->second; *x=9; return *x }
+"""
+        self.assertIn(b"cannot write through a const pointer", self.report(const, "bad", 1).stderr)
+        self.source("""
+bad(values) { return *(&values[0]) }
+print(bad({1:2}))
+""")
+        self.assertIn(b"flat list or array", self.command("check", "--check-principal", "bad", status=1).stderr)
+        self.source("""
+read(values,index) { return *(&values[index]) }
+print(read([1,2,3],true))
+""")
+        self.assertIn(b"index must be an integer", self.command("check", "--check-principal", "read", status=1).stderr)
+        self.source("""
+bad(value) { return &value }
+print(*bad(9))
+""")
+        self.assertIn(b"cannot return a pointer into local value", self.command("check", "--check-principal", "bad", status=1).stderr)
+
     def test_nominal_field_writes_use_the_existing_field_type(self):
         source = """
 struct Point { int x; int y }

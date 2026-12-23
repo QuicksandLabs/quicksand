@@ -18,7 +18,7 @@ RELOCATION = "tests/verification/relocation.c"
 
 INVENTORY = (
     ("Lexing and parsing", "C/Python and fuzz regression tests", "Formal syntax model and parser refinement"),
-    ("Type, effect and ownership checking", "Conformance and negative tests; Lean soundness model for variable-edge propagation, exact dimension equality, fixed-input guard contract and idempotent admission; bounded C production relation-row mark/read and nonaliasing, positional spread arity bounds, named output assignment masks, outcome forwarding/replacement bits and quantity point-operation rules, Lean ordered tuple-label compatibility, continuing-branch definite assignment and latent task outcomes", "Refine the complete C solver, shape decomposition, defaulting, effects, ownership and source soundness against the model"),
+    ("Type, effect and ownership checking", "Conformance and negative tests; Lean soundness model for variable-edge propagation, exact dimension equality, fixed-input guard contract and idempotent admission; bounded C production relation-row mark/read and nonaliasing, positional spread arity bounds, named output assignment masks, outcome forwarding/replacement bits and quantity point-operation rules, Lean ordered tuple-label compatibility, continuing-branch definite assignment and latent task outcomes; Lean borrow qualifier preservation and bounded C shared pointer-type projection", "Refine the complete C solver, shape decomposition, defaulting, effects, ownership and source soundness against the model"),
     ("Numeric semantics and range analysis", "Lean arithmetic models, replay, bounded C division harness",
      "Relate all IR transfers and emitted arithmetic to the source model"),
     ("Native instruction selection and code layout", "Bounded C encoding and relocation harnesses; EVA and WP relocation checks",
@@ -123,6 +123,7 @@ def commands(tool, large):
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
                "--unwind", str(2 * unit_cells + 2), "--quiet", "-D", f"UNIT_CELLS={unit_cells}",
                "tests/verification/unit_parse.c"]
+        yield [*checked, "tests/verification/borrow_pointer.c"]
         yield [*checked, "--multi-property", "tests/verification/utf8_validation.c"]
         for encoding in (8, 16):
             yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",

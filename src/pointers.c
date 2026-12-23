@@ -422,8 +422,7 @@ static Ref indexed_address(Check *s, Node *base, Token **fields, int count) {
     int width = value_slots(target.type);
     unsigned flags = row_record(list.type) ? ((unsigned)width << 16) | target.slot : list.type;
     if (relative) flags |= UINT32_C(1) << 31;
-    Type type = POINTER_TYPE | INDEX_POINTER | target.type;
-    if (var->immutable || root->immutable) type |= CONST_POINTER;
+    Type type = borrow_pointer_type(target.type, 0, true, var->immutable || root->immutable);
     Ref result = reference(slots(s, site, width + 1), type);
     pointer_info(s)->child_groups = true;
     Element *e = allocate(sizeof(*e));
@@ -456,7 +455,7 @@ Ref take_address(Check *s, Node *n) {
         if (pool_pointer(place.address.type)) unsupported(t, "borrowing a pool field");
         int offset = place.target.slot;
         Ref result = reference(place.address.slot,
-                               POINTER_TYPE | place.target.type | (place.address.type & (CONST_POINTER | INDEX_POINTER)));
+                               borrow_pointer_type(place.target.type, place.address.type, false, false));
         if (offset) {
             result.slot = slots(s, t, 1);
             emit(s, t, POINTER_OFFSET, result.slot, place.address.slot, 0, offset);
@@ -495,8 +494,7 @@ Ref take_address(Check *s, Node *n) {
     bool tagged = readable_union(target.type);
     if (target.shape || (!plain_target(target.type) && !tagged && !pool_layout(target.type)))
         error(t, "expected a pointer to a scalar or plain record");
-    Type type = POINTER_TYPE | target.type;
-    if (var->immutable || root->immutable || tagged) type |= CONST_POINTER;
+    Type type = borrow_pointer_type(target.type, 0, false, var->immutable || root->immutable || tagged);
     int offset = target.slot - root->ref.slot;
     Ref result = reference(slots(s, t, 1), type);
     include_pointer(&result.pointer, (Pointer){.root = root, .low = offset, .high = offset, .payload = var->payload});

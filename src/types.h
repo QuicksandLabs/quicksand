@@ -262,6 +262,11 @@ static inline Type pointee(Type type) {
     return type & (TYPE_VARIABLE | (POINTER_TYPE - 1));
 }
 
+static inline Type borrow_pointer_type(Type target, Type source, bool indexed, bool read_only) {
+    return POINTER_TYPE | target | (source & (CONST_POINTER | INDEX_POINTER)) |
+           (indexed ? INDEX_POINTER : 0) | (read_only ? CONST_POINTER : 0);
+}
+
 static inline unsigned projected_width(uint64_t info) {
     return (unsigned)(info >> 16) & 32767;
 }

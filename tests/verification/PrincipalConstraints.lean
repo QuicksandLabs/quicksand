@@ -351,4 +351,17 @@ theorem pointRemainderRequiresDisplacements (left right same : Bool) :
     acceptsPointOperation .remainder left right same ↔ left = false ∧ right = false := by
   cases left <;> cases right <;> simp [acceptsPointOperation]
 
+def projectBorrow (sourceConst sourceIndex localConst element : Bool) : Bool × Bool :=
+  (sourceConst || localConst, sourceIndex || element)
+
+theorem projectedConstCannotBeWeakened (sourceIndex localConst element : Bool) :
+    (projectBorrow true sourceIndex localConst element).1 = true := by rfl
+
+theorem projectedIndexCannotBeLost (sourceConst localConst element : Bool) :
+    (projectBorrow sourceConst true localConst element).2 = true := by rfl
+
+theorem stableBorrowHasNoExtraQualifiers (sourceConst sourceIndex : Bool) :
+    projectBorrow sourceConst sourceIndex false false = (sourceConst, sourceIndex) := by
+  cases sourceConst <;> cases sourceIndex <;> rfl
+
 end Quicksand.PrincipalConstraints

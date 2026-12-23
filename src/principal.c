@@ -1185,6 +1185,79 @@ static bool unit_target_not_local(const PrincipalScope *scope, Node *target, uns
            unit_target_not_local(scope, target->b, depth + 1);
 }
 
+static TypeTermId principal_address(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
+    if (scope->contract) error(n->token, "taking a safe pointer requires an executable body");
+    TypeSolver *solver = s->solver;
+    Module *module = scope->function->module;
+    Token *site = n->token, *fields[PRINCIPAL_DEPTH];
+    Node *base = n->a;
+    unsigned count = 0;
+    while (base->kind == FIELD) {
+        if (count == PRINCIPAL_DEPTH) error(site, "pointer field path too deep");
+        fields[count++] = base->name;
+        base = base->a;
+    }
+    TypeTermId value, pointer = 0;
+    bool indexed = base->kind == INDEX, read_only = false;
+    if (base->kind == DEREFERENCE) {
+        pointer = expression_type(s, scope, base->a, depth + 1);
+        value = type_variable(solver, site);
+        TypeTermId deref = type_deref_shape(solver, value, false, site);
+        type_require_subtype(solver, pointer, deref, site);
+    } else {
+        Node *owner = indexed ? base->a : base;
+        Token *owner_fields[PRINCIPAL_DEPTH];
+        unsigned owner_count = 0;
+        while (owner->kind == FIELD) {
+            if (owner_count == PRINCIPAL_DEPTH) error(site, "pointer field path too deep");
+            owner_fields[owner_count++] = owner->name;
+            owner = owner->a;
+        }
+        if (owner->kind != IDENT) error(site, "a safe pointer requires a stable variable or field");
+        const FlowBinding *local = local_binding(scope->locals, owner->token);
+        int at = scope_parameter(scope->function, owner->token);
+        if (local) {
+            if (local->atomic) error(site, "an atomic address requires an atomic pointer parameter");
+            if (local->output && !(scope->assigned_outputs & named_output_bit(local->output - 1)))
+                error(owner->token, "named result '%s' may be uninitialized", owner->token->text);
+            if (local->output || local->table_value || (local->fixed && !indexed))
+                error(site, "cannot take a stable address of '%s'", owner->token->text);
+            read_only = !local->writable || constant_name(local->name);
+            value = local->type;
+        } else if (at >= 0) {
+            const Param *param = &scope->function->params[at];
+            if (scope->in_default || param->reference || param->captured)
+                unsupported(site, "this parameter borrow in principal inference");
+            if (param->atomic) error(site, "an atomic address requires an atomic pointer parameter");
+            if (param->shape && !indexed) error(site, "cannot take a stable address of '%s'", owner->token->text);
+            read_only = constant_name(param->name) || (!at && instance_method(scope->function) &&
+                         !updates_receiver(scope->function));
+            value = scope->parameters[at];
+        } else unsupported(site, "this nonlocal borrow in principal inference");
+        while (owner_count) {
+            Token *name = owner_fields[--owner_count];
+            TypeTermId result = type_variable(solver, name);
+            type_require_subtype(solver, value, type_field(solver, name, module, result, false), name);
+            value = result;
+        }
+        if (indexed) {
+            if (base->b->next) error(site, "a borrowed element requires exactly one index");
+            TypeTermId index = expression_type(s, scope, base->b, depth + 1);
+            TypeTermId item = type_variable(solver, site);
+            type_require_subtype(solver, value, type_borrow_index(solver, index, item, scope->effects, site), site);
+            type_effect_add(solver, scope->effects, 0, true);
+            value = item;
+        }
+    }
+    while (count) {
+        Token *name = fields[--count];
+        TypeTermId result = type_variable(solver, name);
+        type_require_subtype(solver, value, type_field(solver, name, module, result, false), name);
+        value = result;
+    }
+    return type_project_address(solver, value, pointer, indexed, read_only, module, site);
+}
+
 static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
     if (depth >= PRINCIPAL_DEPTH) error(n->token, "principal inference nesting limit reached");
     switch (n->kind) {
@@ -1403,16 +1476,8 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         type_effect_add(s->solver, scope->effects, 0, true);
         return result;
     }
-    case ADDRESS_OF: {
-        if (n->a->kind != IDENT) unsupported(n->token, "this borrowed place in principal inference");
-        const FlowBinding *local = local_binding(scope->locals, n->a->token);
-        if (!local) unsupported(n->token, "this nonlocal borrow in principal inference");
-        if (local->atomic) unsupported(n->token, "this atomic borrow in principal inference");
-        if (local->output && !(scope->assigned_outputs & named_output_bit(local->output - 1)))
-            error(n->a->token, "named result '%s' may be uninitialized", n->a->token->text);
-        return type_address_operation(s->solver, local->type, !local->writable || constant_name(local->name),
-                                      scope->function->module, n->token);
-    }
+    case ADDRESS_OF:
+        return principal_address(s, scope, n, depth);
     case DEREFERENCE: {
         unsigned pointer = expression_type(s, scope, n->a, depth + 1);
         unsigned value = type_variable(s->solver, n->token);
@@ -1812,7 +1877,7 @@ static void print_shape(const Inference *s, unsigned id) {
         break;
     }
     case INDEX_SHAPE:
-        printf("%s[", t->member ? "member" : t->writable ? "writable" : "readable");
+        printf("%s[", t->borrow_index ? "borrowable" : t->member ? "member" : t->writable ? "writable" : "readable");
         for (unsigned j = 0; j < t->count - t->write_value; ++j) {
             if (j) printf(", ");
             print_shape(s, type_arguments_of(t)[j]);

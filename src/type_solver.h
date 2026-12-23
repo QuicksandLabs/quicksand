@@ -26,7 +26,7 @@ typedef struct {
     union { Node *literal; Token *const *tuple_names; };
     Module *scope;
     const struct TypeRule *rule;
-    bool writable, fresh, dictionary, flat, member, indexed, integer_index, write_value, fixed_scalar, call_application;
+    bool writable, fresh, dictionary, flat, member, indexed, integer_index, write_value, fixed_scalar, call_application, borrow_index;
 } TypeTerm;
 
 static inline const TypeTermId *type_arguments_of(const TypeTerm *term) {
@@ -64,7 +64,7 @@ typedef struct TypeOperation {
     union { const Function *requirement; struct Unit *quantity_unit; };
     const TypeTermId *arguments;
     unsigned count;
-    bool binary, formatting, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved, quantity_conversion;
+    bool binary, formatting, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved, quantity_conversion, indexed_address;
     uint8_t unit_mode;
     struct TypeOperation *next;
 } TypeOperation;
@@ -183,6 +183,10 @@ TypeTermId type_method_operation(TypeSolver *s, TypeTermId receiver, const TypeT
 TypeTermId type_cast_operation(TypeSolver *s, TypeTermId value, Type target, Module *module, Token *site);
 TypeTermId type_format_operation(TypeSolver *s, TypeTermId value, Module *module, Token *site);
 TypeTermId type_address_operation(TypeSolver *s, TypeTermId value, bool read_only, Module *module, Token *site);
+TypeTermId type_project_address(TypeSolver *s, TypeTermId value, TypeTermId pointer, bool indexed,
+                                bool read_only, Module *module, Token *site);
+TypeTermId type_borrow_index(TypeSolver *s, TypeTermId index, TypeTermId result,
+                            EffectRowId effects, Token *site);
 const TypeOperation *type_operations(const TypeSolver *s);
 TypeTermId type_quantity_to(TypeSolver *s, TypeTermId receiver, struct Unit *unit, unsigned mode, Module *module, Token *site);
 void type_operator_effect_row(TypeSolver *s, EffectRowId row);

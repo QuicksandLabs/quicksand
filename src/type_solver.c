@@ -486,9 +486,15 @@ TypeTermId type_format_operation(TypeSolver *s, TypeTermId value, Module *module
 }
 
 TypeTermId type_address_operation(TypeSolver *s, TypeTermId value, bool read_only, Module *module, Token *site) {
-    TypeTermId result = type_operator(s, POS, value, 0, false, module, site);
+    return type_project_address(s, value, 0, false, read_only, module, site);
+}
+
+TypeTermId type_project_address(TypeSolver *s, TypeTermId value, TypeTermId pointer, bool indexed,
+                                bool read_only, Module *module, Token *site) {
+    TypeTermId result = type_operator(s, POS, value, pointer, pointer != 0, module, site);
     s->last_operation->address = true;
     s->last_operation->read_only = read_only;
+    s->last_operation->indexed_address = indexed;
     return result;
 }
 
@@ -750,9 +756,12 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
         return item;
     }
     if (op->address) {
-        if (integer(left) || floating(left) || unqualified(left) == BOOL)
-            return POINTER_TYPE | left | (op->read_only ? CONST_POINTER : 0);
-        return UNKNOWN;
+        if (pointer_type(left) || list_depth(left) || !plain_target(left))
+            error(op->site, "expected a pointer to a scalar or plain record");
+        if (op->binary && (!pointer_type(right) || (right & OPTIONAL_POINTER) ||
+                           pool_pointer(right) || linked_pointer(right)))
+            error(op->site, "expected a safe borrowed pointer");
+        return borrow_pointer_type(left, op->binary ? right : 0, op->indexed_address, op->read_only);
     }
     if (op->range) {
         if (!integer(left) || !integer(right) || ((left | right) & TAINT))
@@ -1052,6 +1061,17 @@ static bool solve_index(TypeSolver *s, const TypeTerm *receiver, TypeTermId id, 
     TypeTermId key = type_arguments_of(index)[0], result = index->result;
     bool member = index->member, writable = index->writable, write_value = index->write_value;
     EffectRowId effects = index->effects;
+    if (index->borrow_index) {
+        Type layout = receiver->atom;
+        if (receiver->kind != LIST_SHAPE && (receiver->kind != ATOM_SHAPE || list_depth(layout) != 1 ||
+                table_type(layout) || view_list(layout) || pointer_type(layout)))
+            error(site, "a borrowed element requires a flat list or array");
+        index->indexed = index->integer_index = true;
+        TypeTermId item = receiver->kind == LIST_SHAPE ? receiver->result :
+                          type_atom(s, element(layout) | (layout & TAINT), site);
+        type_require_subtype(s, item, result, site);
+        return true;
+    }
     if (index->scope && !member && (!writable || write_value) && receiver->atom && record(receiver->atom)) {
         TypeTerm request = *index;
         TypeTermId base = type_atom(s, receiver->atom, site);
@@ -1973,6 +1993,13 @@ TypeTermId type_index_write_shape(TypeSolver *s, const TypeTermId *indices, unsi
 TypeTermId type_index_shape(TypeSolver *s, TypeTermId index, TypeTermId result, bool write, bool membership,
                             EffectRowId effects, Token *site) {
     return type_index_shape_many(s, &index, 1, result, write, membership, effects, NULL, site);
+}
+
+TypeTermId type_borrow_index(TypeSolver *s, TypeTermId index, TypeTermId result,
+                            EffectRowId effects, Token *site) {
+    TypeTermId id = type_index_shape(s, index, result, false, false, effects, site);
+    s->nodes[id].term.borrow_index = true;
+    return id;
 }
 
 TypeTermId type_table_items(TypeSolver *s, TypeTermId result, Token *site) {
