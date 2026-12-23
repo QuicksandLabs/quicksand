@@ -444,6 +444,7 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
     if (pointer_args || pointer_type(instance->result) || borrowed_record(instance->result))
         returned = pointer_call(s, n, instance, args, origins, thread || virtual_call || s->becoming == n);
     if (thread) {
+        if (typed_outcome_return(instance)) unsupported(n->token, "typed outcome across task entry");
         if (virtual_call || borrowed) error(n->token, "worker requires a concrete entry without borrowed views");
         if (thread->kind == SPAWN) return begin_task(s, n->token, instance, base, args);
         return begin_thread(s, n->token, instance, base, thread->next, args);
@@ -1264,7 +1265,14 @@ Ref call(Check *s, Node *n, Type expected) {
     if (is(name, "read_line")) return input_call(s, n, 0);
     if (is(name, "read_int")) return input_call(s, n, I32);
     if (is(name, "panic") || is(name, "err")) {
-        Ref msg = single_argument(s, n, STR);
+        Ref msg = single_argument(s, n, UNKNOWN);
+        if (msg.type >= 256 && record(msg.type)) {
+            unsigned outcome = is(name, "panic") ? PANIC : ERROR;
+            if (s->guards) check_escape(s, name, msg.type, msg.slot);
+            fallible(s, emit(s, name, FAIL, 0, msg.slot, 0, (uint64_t)msg.type << 32), outcome);
+            return reference(0, NEVER);
+        }
+        msg = convert(s, name, msg, STR, false);
         // The current RISC native subset has only static text storage and
         // returns an unretained span. The legacy amd64 string diagnostic
         // does not yet express failure-borrow lifetimes; do not retain a

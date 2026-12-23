@@ -3,20 +3,6 @@
 #include "runtime.h"
 #include "slice_layout.h"
 
-static inline void store_scalar_cell(unsigned char *p, uint64_t bits, Type type) {
-    switch (unqualified(type) & ~WRAP) {
-    case BOOL: case I8: case U8: *p = (unsigned char)bits; break;
-    case I16: case U16: __builtin_memcpy(p, &bits, 2); break;
-    case I32: case U32: __builtin_memcpy(p, &bits, 4); break;
-    case I64: case U64: case F64: __builtin_memcpy(p, &bits, 8); break;
-    case F32: {
-        float n = (float)real_bits(bits);
-        __builtin_memcpy(p, &n, sizeof(n));
-        break;
-    }
-    }
-}
-
 static void release_packed_owner(Allocation *owner) {
     if (owner && drop_reference(owner)) reclaim(owner);
 }

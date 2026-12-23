@@ -107,6 +107,8 @@ static bool is_transfer(Opcode op) {
 }
 
 static void operation(LeanModel *m, Instruction *i, size_t dest) {
+    if (typed_outcome_payload(i) || (i->op == INVOKE && typed_outcome_return(i->callee)))
+        error(i->token, "Lean export does not yet model native typed outcome payloads");
     Buffer *b = &m->code;
     Token *site = i->token;
     int dst = i->dst, x = i->a, y = i->b;

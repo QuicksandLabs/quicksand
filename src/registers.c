@@ -109,6 +109,7 @@ static bool compact_result(Instance *i) {
 }
 
 static bool compact_signature(Instance *i) {
+    if (typed_outcome_body(i)) return false;
     Function *f = i->function;
     if (i->exported || i->external_variant || i->entry_dispatch || i->thread_entry || i->profile ||
         i->resources || i->pointers || i->recursive || i->tail_loop || i->tail_slots ||
@@ -119,6 +120,7 @@ static bool compact_signature(Instance *i) {
 }
 
 static bool compact_body(Instance *i, bool before_flow) {
+    if (typed_outcome_body(i)) return false;
     if (i->scalar_locals) return false;
     for (Instruction *op = i->first; op; op = op->next) {
         if (before_flow && op->op >= KEEP_ALIVE) continue;
@@ -209,6 +211,7 @@ void select_compact_calls(Program *p) {
 }
 
 static int argument_outputs(Instruction *op) {
+    if (op->op == CATCH && typed_outcome_payload(op) && op->dst) return value_slots(typed_outcome_payload(op));
     if (op->op == INVOKE || thread_edge(op)) return call_outputs(op);
     if (op->op == COPY || op->op == OPEN_VIEW) return value_slots(op->imm);
     if (row_operation(op)) return row_slots(op, 0);
@@ -220,6 +223,7 @@ static int argument_outputs(Instruction *op) {
 }
 
 static int argument_inputs(Instruction *op) {
+    if (op->op == FAIL && typed_outcome_payload(op)) return value_slots(typed_outcome_payload(op));
     if (op->op == INVOKE || thread_edge(op)) return call_inputs(op);
     if (op->op == COPY || op->op == FINISH || op->op == BORROW_VIEW || op->op == ACQUIRE || op->op == POINTER_ADDRESS)
         return value_slots(op->imm);
@@ -1483,6 +1487,17 @@ static void select_word_task_packets(Program *p) {
 }
 
 void select_typed_arguments(Program *p) {
+    // Typed C adapters send scalar words directly. Do not introduce a
+    // generic Value argument packet to transport the new result ABI.
+    if (p->arch == ARCH_AMD64 && p->library) {
+        for (Instance *i = p->instances; i; i = i->next) {
+            if (!typed_outcome_return(i)) continue;
+            bool scalar = true;
+            for (int j = 0; j < i->function->count; ++j) scalar &= abi_scalar(i->args[j]);
+            if (scalar) i->typed_arguments = true;
+        }
+        return;
+    }
     if (p->arch == ARCH_AMD64 && !p->coverage)
         for (Instance *i = p->instances; i; i = i->next) prove_repeat_sources(i);
     if (p->arch == ARCH_AMD64 && p->has_tasks && !p->coverage && !p->testing && !p->library && !p->cpu_regions)
@@ -1635,7 +1650,7 @@ static bool typed_text_leaf(Instance *i) {
 static bool accounted_native_call(Instruction *op) {
     Instance *callee = op->callee;
     if (!direct_argument_edge(op) || op->target || op->resource || op->pins ||
-        !callee || callee->directives || callee->receiver_result || !compact_result(callee) ||
+        !callee || typed_outcome_body(callee) || callee->directives || callee->receiver_result || !compact_result(callee) ||
         (!callee->typed_arguments && !callee->compact_call)) return false;
     for (Instruction *it = callee->first; it; it = it->next)
         if (it->op == FINISH && it->a && !it->native && !callee->compact_call) return false;
@@ -1647,7 +1662,7 @@ void select_accounted_frames(Program *p) {
         p->testing || p->library || p->cpu_regions) return;
     for (Instance *i = p->instances; i; i = i->next) {
         Function *f = i->function;
-        if (!i->storage || i->compact_call || i->directives || i->pin_slots || i->recursive || i->has_handlers ||
+        if (!i->storage || typed_outcome_body(i) || i->compact_call || i->directives || i->pin_slots || i->recursive || i->has_handlers ||
             i->needs_cleanup || i->resources || i->pointers || i->tail_slots || i->tail_loop || i->receiver_result ||
             f->stack || f->heap || f->recursion || f->test || i->exported || i->thread_entry || i->external_variant ||
             i->entry_dispatch || !compact_result(i) || (i->arguments && !i->typed_arguments && !compact_arguments(i)))
@@ -1746,6 +1761,7 @@ void select_typed_register_results(Program *p) {
 }
 
 FrameMode native_frame(Instance *i) {
+    if (typed_outcome_body(i)) return FULL_FRAME;
     if (i->accounted_calls) return ACCOUNTED_SPILLS;
     Function *f = i->function;
     if (i->tail_slots || i->recursive || i->needs_cleanup || i->resources || i->has_handlers ||
@@ -1787,7 +1803,8 @@ static void fixed(Range *ranges, Instruction *op, bool layout) {
         src = row_slots(op, 1);
         dst = row_slots(op, 0);
     } else if (op->op == DB_READ || op->op == DB_OPEN) dst = (int)op->imm;
-    else if (op->op == FAIL) dst = 0;
+    else if (op->op == FAIL) { dst = 0; if (typed_outcome_payload(op)) src = value_slots(typed_outcome_payload(op)); }
+    else if (op->op == CATCH && typed_outcome_payload(op) && op->dst) dst = value_slots(typed_outcome_payload(op));
     else if (op->op == OPEN_VIEW) dst = value_slots(op->imm);
     else if (op->op == TRIAL && op->dst) dst = 2;
     else if (op->op == POINTER_VIEW) dst = projected_slots(op->imm);
@@ -2670,6 +2687,13 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         if (!op->native) {
             if (op->op == LABEL && !branch_label(op->target)) continue;
             if (typed_scalar_print(op)) touch(&ranges[op->a], pc, block, weight, false);
+            else if (op->op == FAIL && typed_outcome_payload(op)) {
+                for (int j = 0; j < value_slots(typed_outcome_payload(op)); ++j)
+                    touch(&ranges[op->a + j], pc, block, weight, false);
+            } else if (op->op == CATCH && typed_outcome_payload(op)) {
+                if (op->dst) for (int j = 0; j < value_slots(typed_outcome_payload(op)); ++j)
+                    touch(&ranges[op->dst + j], pc, block + 1, weight, true);
+            }
             else if (whole_text && op->op == FAIL && (op->imm == P_CUSTOM || op->imm == E_CUSTOM) &&
                      whole_reason_slot(fn, op, &failure_origins, whole_owner)) {
                 text_slot_width(fn, ranges, op->a, 1);
@@ -3762,11 +3786,13 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (!op->callee->compact_call) return false;
             break;
         case FAIL:
+            if (typed_outcome_payload(op)) break;
             if (op->a && (op->imm == P_CUSTOM || op->imm == E_CUSTOM) &&
                 fn->storage[op->a].text_home == TEXT_HOME_OWNED) break;
             if (op->a || !op->imm || op->imm >= R_COUNT || op->imm == P_CUSTOM || op->imm == E_CUSTOM) return false;
             break;
         case CATCH:
+            if (typed_outcome_payload(op)) break;
             if (op->dst) return false;
             break;
         case TEXT: case TEXT16: case DROP:
@@ -4997,6 +5023,26 @@ void assign_storage(Instance *fn, Program *program) {
         }
     }
     fn->frame_bytes = (size_bytes + 15) & ~15u;
+    fn->outcome_tag_offset = fn->outcome_payload_offset = 0;
+    if (typed_outcome_frame(fn)) {
+        OutcomePayload failure = {0, 1};
+        for (size_t j = 0; j < fn->outcome_active.count; ++j) {
+            Type type = fn->outcome_active.items[j].payload;
+            if (!type) continue;
+            OutcomePayload payload = native_outcome_payload_layout(type);
+            if (payload.bytes > MAX_STACK || payload.alignment > 16 ||
+                !outcome_payload_union(&failure, payload))
+                error(fn->function->name, "typed outcome payload exceeds the native frame limit");
+        }
+        OutcomeLayout layout;
+        OutcomePayload success = fn->outcome_register ? native_outcome_payload_layout(fn->result) : (OutcomePayload){0, 1};
+        if (!outcome_layout(success, failure, ERROR | PANIC, false, &layout) ||
+            layout.bytes > MAX_STACK || fn->frame_bytes > MAX_STACK - layout.bytes)
+            error(fn->function->name, "typed outcome payload exceeds the native frame limit");
+        fn->outcome_tag_offset = fn->frame_bytes;
+        fn->outcome_payload_offset = fn->frame_bytes + layout.payload_offset;
+        fn->frame_bytes += (layout.bytes + 15) & ~15u;
+    }
     for (Instruction *op = fn->first; op; op = op->next) {
         if (op->op != TEXT_FORMAT || !(op->imm >> 16)) continue;
         size_t n = (op->imm >> 16) * 16;

@@ -139,3 +139,66 @@ void rt_machine_foreign(Entry entry, ForeignFrame *frame, const uint64_t *stack,
                         CpuResolver resolve, MachineSnapshot *snapshot) {
     detected(entry, (Boundary){frame, stack, plan}, resolve, snapshot, snapshot_machine);
 }
+
+/* Native typed outcome exports receive ordinary scalar words. The payload
+ * pointer refers to the host's declared union when indirect; small results
+ * carry the actual word in RDX. This adapter never constructs a Value. */
+typedef struct { uint64_t tag, payload; } NativeOutcomePair;
+typedef NativeOutcomePair (*NativeOutcomeRegisterEntry)(State *, uint64_t *, const uint64_t *, uint64_t, unsigned char *);
+typedef unsigned (*NativeOutcomeIndirectEntry)(State *, uint64_t *, const uint64_t *, uint64_t, unsigned char *);
+
+void rt_typed_foreign(uintptr_t entry, ForeignFrame *frame, const uint64_t *stack, const NativeOutcomePlan *plan) {
+    frame->result[0] = frame->result[1] = 0;
+    unsigned char *out = plan->memory ? (unsigned char *)(uintptr_t)frame->words[0] : (unsigned char *)frame->result;
+    unsigned char *payload = out + plan->payload_offset;
+    uint64_t *arguments = (uint64_t *)(void *)(frame + 1);
+    for (unsigned j = 0; j < plan->arguments; ++j) {
+        NativeOutcomeArg input = plan->inputs[j];
+        const uint64_t *word = input.word < FOREIGN_STACK ? frame->words + input.word : stack + input.word - FOREIGN_STACK;
+        uint64_t bits = scalar_cell_bits((const unsigned char *)word, input.type);
+        if (input.type == BOOL && bits > 1) {
+            if (plan->checked) {
+                uint16_t tag = plan->builtin_tags[E_BAD_VALUE];
+                __builtin_memcpy(out, &tag, 2);
+                __builtin_memcpy(payload, &plan->line, 4);
+                return;
+            }
+            bits &= 1;
+        }
+        arguments[j] = bits;
+    }
+    State state = {.limit = MAX_HEAP};
+    uint64_t success = 0;
+    NativeOutcomePair result;
+    if (plan->register_result)
+        result = ((NativeOutcomeRegisterEntry)entry)(&state, &success, arguments, 0, payload);
+    else {
+        result.tag = ((NativeOutcomeIndirectEntry)entry)(&state, &success, arguments, 0, payload);
+        result.payload = success;
+    }
+    uint16_t tag;
+    if (result.tag >= OUTCOME_ERROR_TAG) {
+        tag = (uint16_t)result.tag;
+        unsigned family = outcome_tag_family(tag), index = tag & OUTCOME_INDEX_MASK;
+        if ((family == ERROR && index >= plan->errors) || (family == PANIC && index >= plan->panics))
+            __builtin_trap();
+        if (family == PANIC) index += plan->errors;
+        if (plan->register_result) {
+            uint32_t bytes = native_outcome_sizes(plan)[index];
+            if (bytes > sizeof(result.payload)) __builtin_trap();
+            move_bytes(payload, &result.payload, bytes);
+        }
+    } else if (result.tag == OK) {
+        tag = OUTCOME_OK_TAG;
+        if (plan->result_type != VOID) {
+            if (plan->register_result) move_bytes(payload, &result.payload, element_bytes(plan->result_type));
+            else store_scalar_cell(payload, result.payload, plan->result_type);
+        }
+    } else if (result.tag == NONE) tag = OUTCOME_NONE_TAG;
+    else {
+        if (state.problem >= R_COUNT || !plan->builtin_tags[state.problem]) __builtin_trap();
+        tag = plan->builtin_tags[state.problem];
+        __builtin_memcpy(payload, &state.line, 4);
+    }
+    __builtin_memcpy(out, &tag, 2);
+}

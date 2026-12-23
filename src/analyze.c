@@ -1,4 +1,5 @@
 #include "check.h"
+#include "unit.h"
 #include "pointers.h"
 #include "links.h"
 #include "proof.h"
@@ -98,6 +99,10 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->result_text_view = false;
     instance->text_result_aliases = 0;
     instance->reason_mask = 0;
+    instance->outcome_result = f->outcome_row;
+    instance->outcome_active = (OutcomeRow){0};
+    instance->typed_return_mask = instance->legacy_custom_mask = 0;
+    instance->outcome_register = false;
     instance->active = true;
     instance->slots = 1;
     Check state = {.program = program, .module = f->module, .instance = instance, .usage = instance,
@@ -413,9 +418,10 @@ static void check_outcomes(Program *program) {
         if (i->mock_contract && (i->reason_mask & ~i->mock_contract->reason_mask))
             error(f->name, "mock of '%s' can propagate an undeclared outcome", f->name->text);
         if (!explicit_result(f) || (trial_generator(f) && !f->outcomes)) continue;
+        unsigned builtin = i->reason_mask & ~(i->typed_return_mask & ~i->legacy_custom_mask);
         for (Reason code = P_OVERFLOW; code < R_ABSENT; ++code) {
-            unsigned mask = code < P_COUNT ? PANIC_MASK : ERROR_MASK;
-            if ((f->reason_mask & mask) && (i->reason_mask & ~f->reason_mask & (1u << code)))
+            unsigned family = code < P_COUNT ? PANIC : ERROR;
+            if (outcome_row_family_count(f->outcome_row, family) && (builtin & ~f->reason_mask & (1u << code)))
                 error(f->name, "undeclared %s type %s", code < P_COUNT ? "panic" : "error", reason_name(code));
         }
         unsigned missing = i->outcomes & ~f->outcomes;
@@ -428,9 +434,33 @@ static void check_outcomes(Program *program) {
 }
 
 static void check_instance(Program *program, Instance *i) {
-    for (size_t j = 0; j < i->function->outcome_row.count; ++j)
-        if (i->function->outcome_row.items[j].payload)
-            unsupported(i->function->name, "native typed outcome return layout");
+    if (typed_outcome_body(i) && (program->arch != ARCH_AMD64 || program->coverage ||
+        i->resources || i->needs_cleanup || i->pin_slots || i->thread_entry || i->external_variant ||
+        i->function->inlining == INLINE_CALL || i->function->stack || i->function->heap ||
+        i->function->recursion))
+        unsupported(i->function->name, "typed outcome in this target or constrained frame");
+    if (typed_outcome_return(i) && i == program->main)
+        unsupported(i->function->name, "an uncaught typed outcome at the program boundary");
+    if (typed_outcome_return(i)) {
+        Type result = unit_storage(i->result);
+        bool scalar = result == VOID || result == NEVER || integer(result) || floating(result) || unqualified(result) == BOOL;
+        OutcomePayload failure = {0, 1};
+        bool plain = true;
+        OutcomeRow row = i->outcome_result.count ? i->outcome_result : i->function->outcome_row;
+        for (size_t j = 0; j < row.count; ++j) {
+            OutcomeAlternative item = row.items[j];
+            if (!item.payload) continue;
+            if (!plain_outcome_payload(item.payload) ||
+                !outcome_payload_union(&failure, native_outcome_payload_layout(item.payload))) {
+                plain = false;
+                break;
+            }
+        }
+        OutcomeLayout layout;
+        i->outcome_register = scalar && plain && !i->legacy_custom_mask &&
+            outcome_layout(native_outcome_payload_layout(result), failure, ERROR | PANIC, false, &layout) &&
+            layout.bytes <= 16 && layout.payload_bytes <= 8;
+    }
     uint64_t started = program->timings ? nanos() : 0;
     if (!i->restored) {
         if (program->incremental && !i->compact_raw_known) prepare_compact_body(i);

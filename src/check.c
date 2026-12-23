@@ -88,6 +88,35 @@ Instruction *emit(Check *s, Token *t, Opcode op, int dst, int a, int b, uint64_t
     return i;
 }
 
+static void add_outcome_alternative(OutcomeRow *row, OutcomeAlternative item) {
+    uint16_t tag;
+    if (outcome_row_tag(*row, item, &tag)) return;
+    if (outcome_row_family_count(*row, item.family) >= OUTCOME_LIMIT)
+        fatal("typed outcome row exceeds its tag range");
+    OutcomeAlternative *items = allocate((row->count + 1) * sizeof(*items));
+    if (row->count) memcpy(items, row->items, row->count * sizeof(*items));
+    items[row->count] = item;
+    *row = (OutcomeRow){items, row->count + 1};
+}
+
+static bool note_typed_outcome(Check *s, Token *site, OutcomeAlternative item) {
+    if (s->program->arch != ARCH_AMD64 || s->program->coverage ||
+        !plain_outcome_payload(item.payload) || item.payload < 256)
+        unsupported(site, "native outcome payload outside plain records on x86-64");
+    add_outcome_alternative(&s->instance->outcome_active, item);
+    uint16_t tag;
+    unsigned mask = family_mask(item.family);
+    bool handled = (s->handled & mask) == mask || outcome_row_tag(s->typed_handled, item, &tag);
+    if (handled) return true;
+    Function *f = s->instance->function;
+    if (outcome_row_family_count(f->outcome_row, item.family) &&
+        !outcome_row_tag(f->outcome_row, item, &tag))
+        error(site, "undeclared %s type %s", item.family == PANIC ? "panic" : "error", type_string(item.payload));
+    add_outcome_alternative(&s->instance->outcome_result, item);
+    s->instance->typed_return_mask |= typed_outcome_marker(item.family);
+    return false;
+}
+
 void fallible(Check *s, Instruction *i, unsigned outcomes) {
     if (outcomes & NONE) i->reasons |= ABSENT_MASK;
     if ((outcomes & PANIC) && !(i->reasons & PANIC_MASK)) {
@@ -119,11 +148,40 @@ void fallible(Check *s, Instruction *i, unsigned outcomes) {
         default: i->reasons |= 1u << E_MEMORY; break;
         }
     }
-    if (i->op == FAIL) i->imm = (unsigned)__builtin_ctz(i->reasons);
+    if (i->op == FAIL) i->imm = (i->imm & ~UINT64_C(0xffffffff)) | (unsigned)__builtin_ctz(i->reasons);
+    unsigned typed_bits = 0, unhandled_typed = 0, legacy = 0;
+    if (i->op == FAIL) {
+        Type payload = typed_outcome_payload(i);
+        if (payload) {
+            unsigned family = typed_outcome_family(i);
+            typed_bits = typed_outcome_marker(family);
+            if (!note_typed_outcome(s, i->token, (OutcomeAlternative){.payload = payload, .family = family}))
+                unhandled_typed |= typed_bits;
+        } else legacy = i->reasons & ((1u << E_CUSTOM) | (1u << P_CUSTOM));
+    }
+    if (i->op == INVOKE && i->callee) {
+        Instance *callee = i->callee;
+        if (typed_outcome_return(callee)) {
+            if (i->dispatch || callee->function->inlining == INLINE_CALL)
+                unsupported(i->token, "typed outcome in a dynamic or explicitly inlined call");
+            OutcomeRow row = callee->outcome_result;
+            if (!row.count) row = callee->function->outcome_row;
+            for (size_t j = 0; j < row.count; ++j) {
+                OutcomeAlternative item = row.items[j];
+                if (!item.payload) continue;
+                unsigned marker = typed_outcome_marker(item.family);
+                typed_bits |= marker;
+                if (!note_typed_outcome(s, i->token, item)) unhandled_typed |= marker;
+            }
+        }
+        legacy = callee->legacy_custom_mask;
+    }
+    i->reasons |= typed_bits;
+    s->instance->legacy_custom_mask |= legacy & ~s->handled;
     if (s->program->contexts && (i->reasons & (1u << E_MEMORY)))
         context_binding(s, ALLOC_SLOT);
     i->target = s->handler;
-    i->handled = s->handled;
+    i->handled = (s->handled | (typed_bits & ~legacy & ~unhandled_typed)) & ~unhandled_typed;
     s->instance->reason_mask |= i->reasons & ~i->handled;
 }
 
@@ -982,21 +1040,49 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
     if (n->type) return match_value(s, n, expected, exits);
     Label *outer = s->handler, *done = label();
     unsigned handled = s->handled;
+    OutcomeRow typed_handled = s->typed_handled;
     s->handler = label();
     unsigned covered = 0;
     bool wildcard = false;
     Label *arms[R_COUNT + 8] = {0};
+    size_t count = 0;
+    for (Node *arm = n->b; arm; arm = arm->next) ++count;
+    Label **ordered = allocate(count * sizeof(*ordered));
+    size_t index = 0;
     for (Node *arm = n->b; arm; arm = arm->next) {
-        if ((arm->type >= 256)) unsupported(arm->token, "native matching of typed outcome payloads");
+        Label *target_label = ordered[index++] = label();
         if (arm->mode == OTHERWISE) wildcard = true;
-        covered |= arm->type ? 1u << arm->type : family_mask(arm->mode);
-        int key = arm->type ? 8 + (int)arm->type : arm->mode;
-        arms[key] = label();
+        if (arm->type >= 256) {
+            if (!plain_outcome_payload(arm->type) || s->program->arch != ARCH_AMD64)
+                unsupported(arm->token, "native matching of nonplain typed outcome payloads");
+            OutcomeAlternative alternative = {.payload = arm->type, .family = (unsigned)arm->mode};
+            add_outcome_alternative(&s->typed_handled, alternative);
+            add_outcome_alternative(&s->instance->outcome_active, alternative);
+        } else {
+            covered |= arm->type ? 1u << arm->type : family_mask(arm->mode);
+            int key = arm->type ? 8 + (int)arm->type : arm->mode;
+            arms[key] = target_label;
+        }
     }
     s->handled |= covered | (wildcard ? ERROR_MASK : 0);
     Instruction *previous = s->instance->last;
     ReceiverWrite *start = s->writes;
     Ref subject = expression(s, n->a, UNKNOWN);
+    for (Node *arm = n->b; arm; arm = arm->next) {
+        if (arm->type || !arm->name || is(arm->name, "_") ||
+            (arm->mode != ERROR && arm->mode != PANIC)) continue;
+        for (Instruction *op = previous ? previous->next : s->instance->first; op; op = op->next) {
+            if (op->op == FAIL && typed_outcome_payload(op) && typed_outcome_family(op) == (unsigned)arm->mode)
+                unsupported(arm->token, "an untyped family binding over typed outcome alternatives; name the payload type");
+            if (op->op == INVOKE && op->callee) {
+                OutcomeRow row = op->callee->outcome_result;
+                if (!row.count) row = op->callee->function->outcome_row;
+                for (size_t j = 0; j < row.count; ++j)
+                    if (row.items[j].payload && row.items[j].family == (unsigned)arm->mode)
+                        unsupported(arm->token, "an untyped family binding over typed outcome alternatives; name the payload type");
+            }
+        }
+    }
     ReceiverWrite *writes = s->writes;
     if (!(handled & PANIC_MASK & ~covered)) s->writes = start;
     Label *dispatch = s->handler;
@@ -1007,6 +1093,7 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
     }
     s->handler = outer;
     s->handled = handled;
+    s->typed_handled = typed_handled;
     Variable *target = NULL;
     if (n->name) {
         target = lookup(s, n->name, false);
@@ -1028,14 +1115,20 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
     }
     bind_label(s, dispatch);
     int hottest = 0;
+    index = 0;
     for (Node *arm = n->b; arm; arm = arm->next) {
         if (arm->preference > hottest) hottest = arm->preference;
-        int key = arm->type ? 8 + (int)arm->type : arm->mode;
+        Label *destination = ordered[index++];
         if (arm->mode == OTHERWISE) {
-            if (!separate) jump(s, arm->token, IF_TAG, OK, arms[key]);
-            jump(s, arm->token, IF_TAG, ERROR, arms[key]);
-        } else if (arm->type) jump(s, arm->token, IF_REASON, arm->type, arms[key]);
-        else if (!separate || arm->mode != OK) jump(s, arm->token, IF_TAG, arm->mode, arms[key]);
+            if (!separate) jump(s, arm->token, IF_TAG, OK, destination);
+            jump(s, arm->token, IF_TAG, ERROR, destination);
+        } else if (arm->type >= 256) {
+            Instruction *test = emit(s, arm->token, IF_REASON, 0,
+                arm->mode == PANIC ? P_CUSTOM : E_CUSTOM, 0,
+                ((uint64_t)arm->type << 32) | (unsigned)arm->mode);
+            test->target = destination;
+        } else if (arm->type) jump(s, arm->token, IF_REASON, arm->type, destination);
+        else if (!separate || arm->mode != OK) jump(s, arm->token, IF_TAG, arm->mode, destination);
     }
     if (!arms[OK] && !wildcard) {
         if (!n->mode && subject.type != NEVER) error(n->token, "match expression needs an ok arm");
@@ -1044,11 +1137,12 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
     jump(s, n->token, PROPAGATE, 0, outer);
     Join join = {.type = NEVER, .expected = expected};
     bool all_exit = wildcard || arms[OK] || subject.type == NEVER;
+    index = 0;
     for (Node *arm = n->b; arm; arm = arm->next) {
-        int key = arm->type ? 8 + (int)arm->type : arm->mode;
-        arms[key]->detached = arm->preference < hottest;
-        bind_label(s, arms[key]);
-        if (arms[key]->detached) s->instance->last->token = arm->token;
+        Label *destination = ordered[index++];
+        destination->detached = arm->preference < hottest;
+        bind_label(s, destination);
+        if (destination->detached) s->instance->last->token = arm->token;
         if (instrument_match(s)) emit(s, arm->token, COV_MATCH, 0, 0, 0, MATCH_ARM_SITE);
         Variable *scope = s->vars;
         Ref payload = subject;
@@ -1064,7 +1158,12 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
             // code. Its public string is a compile-time literal, not a value
             // to reconstruct from the runtime's outcome state. Custom text
             // reasons still transfer their actual payload.
-            if (binding && arm->type && arm->type != E_CUSTOM && arm->type != P_CUSTOM) {
+            if (arm->type >= 256) {
+                if (!plain_outcome_payload(arm->type)) unsupported(arm->token, "a nonplain typed outcome payload");
+                int slot = binding ? slots(s, arm->token, value_slots(arm->type)) : 0;
+                emit(s, arm->token, CATCH, slot, 0, 0, ((uint64_t)arm->type << 32) | (unsigned)arm->mode);
+                payload = reference(slot, arm->type);
+            } else if (binding && arm->type && arm->type != E_CUSTOM && arm->type != P_CUSTOM) {
                 emit(s, arm->token, CATCH, 0, 0, 0, 0);
                 const char *name = reason_name((Reason)arm->type);
                 size_t length = strlen(name);
@@ -1091,7 +1190,7 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
         } else join_arm(s, &join, arm->token, arm->a);
         leave(s, scope);
         jump(s, arm->token, JUMP, 0, done);
-        if (arms[key]->detached) {
+        if (destination->detached) {
             Label *resume = label();
             resume->resume = true;
             bind_label(s, resume);

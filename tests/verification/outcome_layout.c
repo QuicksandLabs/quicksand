@@ -34,6 +34,26 @@ int main(void) {
     if (which == 2) assert(outcome_remap(source, omitted, tag, &mapped));
     else assert(!outcome_remap(source, omitted, tag, &mapped));
     assert(!outcome_remap(source, destination, OUTCOME_ERROR_TAG+2, &mapped));
+    OutcomeAlternative family_order[] = {panic, left, right};
+    assert(outcome_row_same(source, (OutcomeRow){family_order, 3}));
+    assert(!outcome_row_same(source, destination));
+
+    unsigned width = 1u << (nondet_unsigned() % 4), offset = nondet_unsigned() % 9;
+    if (outcome_register_cell(width, offset)) {
+        uint64_t bits = ((uint64_t)nondet_unsigned() << 32) | nondet_unsigned();
+        uint64_t mask = width == 8 ? UINT64_MAX : (UINT64_C(1) << (width*8)) - 1;
+        uint64_t packed = (bits & mask) << (offset*8);
+        assert((packed >> (offset*8)) == (bits & mask));
+        unsigned other_width = 1u << (nondet_unsigned() % 4), other_offset = nondet_unsigned() % 9;
+        if (outcome_register_cell(other_width, other_offset) &&
+            (offset + width <= other_offset || other_offset + other_width <= offset)) {
+            uint64_t other_mask = other_width == 8 ? UINT64_MAX : (UINT64_C(1) << (other_width*8)) - 1;
+            uint64_t other_bits = ((uint64_t)nondet_unsigned() << 32) | nondet_unsigned();
+            packed |= (other_bits & other_mask) << (other_offset*8);
+            assert(((packed >> (offset*8)) & mask) == (bits & mask));
+            assert(((packed >> (other_offset*8)) & other_mask) == (other_bits & other_mask));
+        }
+    }
 
     OutcomePayload success = {nondet_unsigned() % 65, 1u << (nondet_unsigned() % 5)};
     OutcomePayload error_a = {nondet_unsigned() % 65, 1u << (nondet_unsigned() % 5)};

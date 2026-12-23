@@ -140,7 +140,9 @@ static void validate(Instance *fn, Instruction *i) {
     } else if (i->op == TEXT_JOIN || i->op == TEXT_FORMAT) {
         args = (int)(i->imm & TEXT_PARTS);
         if (!args || !i->a) fatal("empty text construction");
-    } else if ((i->op == FINISH && i->a) || i->op == KEEP_ALIVE ||
+    } else if (i->op == FAIL && typed_outcome_payload(i)) args = value_slots(typed_outcome_payload(i));
+    else if (i->op == CATCH && typed_outcome_payload(i) && i->dst) results = value_slots(typed_outcome_payload(i));
+    else if ((i->op == FINISH && i->a) || i->op == KEEP_ALIVE ||
                i->op == BORROW_VIEW || i->op == ACQUIRE) args = value_slots(i->imm);
     else if (i->op == OPEN_VIEW) results = value_slots(i->imm);
     else if (i->op == DB_READ || i->op == DB_OPEN) results = (int)i->imm;
@@ -596,7 +598,9 @@ static unsigned advance(Graph *g, Paths *paths, int pc, unsigned state, bool pen
     if (op->op == IF_REASON || op->op == IF_TAG) {
         unsigned test = op->op == IF_REASON ? 1u << op->a : op->a ? family_mask(op->a) : 1;
         branch = state & test;
-        state &= ~test;
+        // The flow mask is an accelerator for typed alternatives of one
+        // family. A failed exact typed comparison does not remove siblings.
+        if (!typed_outcome_payload(op)) state &= ~test;
     } else if (op->op == JUMP || op->op == IF_TRUE || op->op == IF_FALSE ||
                op->op == IF_COMPARE || op->op == IF_CPU || op->op == PROPAGATE) {
         branch = state;
@@ -769,7 +773,8 @@ static bool managed(Instruction *op) {
     case TEXT_REPEAT: case TEXT_JOIN: case TEXT_FORMAT:
     case NEW_LIST: case VIEW_LIST: case VIEW: case CLONE: case STACK_ARGS: case ARRAY_STORAGE:
     case ROW_NEW: case ROW_CLONE: case ROW_ORDER:
-    case STRING_OP: case CATCH: case INPUT: return true;
+    case STRING_OP: case INPUT: return true;
+    case CATCH: return !typed_outcome_payload(op);
     default: return false;
     }
 }
@@ -991,7 +996,11 @@ static void transfer(Graph *g, Instruction *op, uint64_t *live, bool drop, bool 
                     op->op == SORT || op->op == REVERSE || op->op == INSERT ||
                     row_mutation(op->op) || (op->op == NEW_LIST && path_indices(op));
     if (op->dst) visit(op->dst, g, live, !edge && !modifies, after);
-    if (row_operation(op)) {
+    if (op->op == FAIL && typed_outcome_payload(op)) {
+        for (int j = 0; j < value_slots(typed_outcome_payload(op)); ++j) visit(op->a + j, g, live, false, after);
+    } else if (op->op == CATCH && typed_outcome_payload(op) && op->dst) {
+        for (int j = 1; j < value_slots(typed_outcome_payload(op)); ++j) visit(op->dst + j, g, live, !edge, after);
+    } else if (row_operation(op)) {
         int results = row_slots(op, 0), args = row_slots(op, 1);
         for (int j = 1; j < results; ++j) visit(op->dst + j, g, live, !edge, after);
         for (int j = 0; j < args; ++j) visit(op->a + j, g, live, false, after);

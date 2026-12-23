@@ -81,7 +81,32 @@ static void structure_layout(Record *r, size_t line) {
 static void result_layout(Instance *i, size_t line) {
     Function *f = i->function;
     unsigned outcomes = f->outcomes | i->outcomes;
-    if (f->implicit || !outcomes || !i->result || i->result == NEVER) return;
+    if (f->implicit || !outcomes || !i->result || (i->result == NEVER && !typed_outcome_return(i))) return;
+    if (typed_outcome_return(i)) {
+        OutcomeRow row = i->outcome_result.count ? i->outcome_result : f->outcome_row;
+        OutcomePayload success = native_outcome_payload_layout(i->result), failure = {0, 1};
+        for (size_t j = 0; j < row.count; ++j) {
+            OutcomeAlternative item = row.items[j];
+            OutcomePayload payload = item.payload ? native_outcome_payload_layout(item.payload) :
+                (OutcomePayload){i->exported ? 4u : 0u, i->exported ? 4u : 1u};
+            if (!outcome_payload_union(&failure, payload)) fatal("invalid reported outcome union");
+        }
+        OutcomeLayout layout;
+        if (!outcome_layout(success, failure, outcomes, false, &layout)) fatal("invalid reported outcome layout");
+        printf("result %s   %s   %s   flat %u bytes   alignment %u   payload offset %u\n",
+               f->name->text, type_string(i->result), i->outcome_register ? "native register tag and payload" :
+               "native tag and caller-owned failure payload", layout.bytes, layout.alignment, layout.payload_offset);
+        for (size_t j = 0; j < row.count; ++j) {
+            OutcomeAlternative item = row.items[j];
+            if (!item.payload) continue;
+            uint16_t tag;
+            if (!outcome_row_tag(row, item, &tag)) fatal("invalid reported outcome tag");
+            OutcomePayload payload = native_outcome_payload_layout(item.payload);
+            printf("  %s(%s)   tag 0x%04X   %u payload bytes   alignment %u\n",
+                   item.family == PANIC ? "panic" : "err", type_string(item.payload), tag, payload.bytes, payload.alignment);
+        }
+        return;
+    }
     bool empty = i->result == VOID;
     size_t size = empty ? 0 : layout_size(i->result, false);
     size_t alignment = empty ? 1 : layout_size(i->result, true);

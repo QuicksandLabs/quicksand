@@ -589,6 +589,7 @@ static bool valid_vector(Instruction *op, int slots, unsigned cpu) {
 
 static bool eligible(Instance *i) {
     Function *f = i->function;
+    if (typed_outcome_body(i)) return false;
     if (i->profile || f->cpu_regions || i->proofs || i->projections || f->trial ||
         i->pointers || i->borrow_layout || f->addresses) return false;
     if (!f->syntax || !f->syntax->tree.size || f->syntax->complex || f->contracts ||
@@ -744,6 +745,7 @@ static bool decode_ir(Incremental *inc, Instance *i, Reuse *saved, unsigned cpu)
         op->b = (int)read_number(&r, slots - 1);
         op->c = (int)read_number(&r, slots - 1);
         op->imm = read_number(&r, UINT64_MAX);
+        if (typed_outcome_payload(op)) return false;
         if (op->owned_text_elements && ((op->op != NEW_LIST && op->op != APPEND) ||
             !(instruction_type(op->imm) & LIST) || !string(element(instruction_type(op->imm))))) return false;
         if (op->op == IF_COMPARE && (op->imm >> 16) > 2) return false;

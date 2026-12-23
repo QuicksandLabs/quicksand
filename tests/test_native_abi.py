@@ -30,6 +30,65 @@ class ScalarCallingConvention(CompilerCase):
         self.assertEqual(struct.unpack_from("<H", file, 56)[0], 2)
         return code
 
+    def test_typed_outcome_payloads_return_in_registers_and_native_storage(self):
+        source = """
+struct BadOffset { int offset }
+struct RetryLater { int delay }
+struct EmptyError {}
+struct Info { int8 low; uint16 high; float f }
+struct WideError { int64 offset; Info info; double real; bool flag }
+int? err(BadOffset | RetryLater) produce(int n) {
+    if n < 0 { return err(BadOffset(n)) }
+    if n == 0 { return err(RetryLater(12)) }
+    if n == 2 { return none }
+    return n
+}
+noinline int? err(RetryLater | BadOffset) relay(int n) { return produce(n) }
+int err(WideError | EmptyError) wide(int n) {
+    if n < 0 { return err(WideError((int64)n, Info((int8)-8,(uint16)4321,1.25),2.5,true)) }
+    if n == 0 { return err(EmptyError()) }
+    return n
+}
+int panic(BadOffset) broken(int n) {
+    if n < 0 { return panic(BadOffset(n)) }
+    return n
+}
+n=read_int(stdin)
+print(match relay(n) {
+    ok(v) => v
+    none => -1
+    err(BadOffset e) => e.offset
+    err(RetryLater e) => e.delay
+})
+match wide(n) {
+    ok(v) => { print(v) }
+    err(WideError e) => { print(e.offset,e.info.low,e.info.high,e.info.f,e.real,e.flag) }
+    err(EmptyError _) => { print("empty") }
+}
+print(match broken(n) { ok(v) => v; panic(BadOffset e) => e.offset })
+"""
+        self.source(source)
+        samples = ((b"-14\n", b"-14\n-14 -8 4321 1.25 2.5 true\n-14\n"),
+                   (b"0\n", b"12\nempty\n0\n"),
+                   (b"2\n", b"-1\n2\n2\n"),
+                   (b"8\n", b"8\n8\n8\n"))
+        for target in ("v1", "v3"):
+            for stdin, expected in samples:
+                self.assertEqual(self.command("run", "--target="+target, stdin=stdin).stdout, expected)
+            asm = self.command("build", "--asm", "--no-cache", "--target="+target).stdout
+            for old in (b"<rt_fail_owned_header>", b"<rt_fail_move_header>", b"<rt_fail_static_header>", b"<rt_reason_view>", b"<rt_format>"):
+                self.assertNotIn(old, asm)
+            report = self.command("layout", "--target="+target).stdout
+            self.assertIn(b"native register tag and payload", report)
+            self.assertIn(b"native tag and caller-owned failure payload", report)
+            self.assertIn(b"err(BadOffset)   tag 0x8001   4 payload bytes", report)
+            original = (self.work / "main").read_bytes()
+            self.command("build", "--target="+target)
+            self.assertEqual((self.work / "main").read_bytes(), original)
+        (self.work / "main").unlink()
+        self.reject(source.replace("err(RetryLater | BadOffset) relay", "err(RetryLater) relay"),
+                    "undeclared error type BadOffset")
+
     def test_unique_whole_strings_use_no_reference_count_helpers(self):
         self.source("""
 n=read_int(stdin)

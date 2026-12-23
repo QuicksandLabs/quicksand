@@ -503,6 +503,11 @@ static unsigned transfer(Analysis *a, Instruction *op) {
         dst = limits_of(element(instruction_type(op->imm)));
         break;
     }
+    case CATCH:
+        if (typed_outcome_payload(op) && op->dst)
+            for (int j = 1; j < value_slots(typed_outcome_payload(op)); ++j)
+                assign(a, op->dst + j, unconstrained());
+        break;
     case TASK_AWAIT: case THREAD_JOIN: case INVOKE:
         if (a->replay && !a->packs_only && direct(op)) capture(a, op);
         for (int j = 1; j < op->callee->results; ++j) assign(a, op->dst + j, unconstrained());

@@ -35,7 +35,42 @@ def workloads(size):
     checksum = (index_total * 1664525 + selected * 1013904223) & 0x7fffffff
     text_chunks = max(1, size // 4)
     header_values = ",".join(str(j) for j in range(1, loops + 1))
+    typed_total = sum(j * (2 if j & 3 == 0 else 3 if j & 3 == 1 else 1)
+                      for j in range(1, loops + 1))
     return {
+        "native-typed-outcomes": Case(f"""
+struct BadOffset {{ int offset }}
+struct RetryLater {{ int delay }}
+noinline int err(BadOffset | RetryLater) choose(int n) {{
+    if (n & 3)==0 {{return err(BadOffset(n))}}
+    if (n & 3)==1 {{return err(RetryLater(n))}}
+    return n
+}}
+int64 total=0
+for j in 1..{loops} {{
+    v=match choose(j) {{
+        ok(x) => x
+        err(BadOffset e) => e.offset*2
+        err(RetryLater e) => e.delay*3
+    }}
+    total += (int64)v
+}}
+print(total)
+""", f"{typed_total}\n".encode(), reference_source=f"""
+struct ManualResult {{ int tag; int payload }}
+noinline ManualResult choose(int n) {{
+    if (n & 3)==0 {{return ManualResult(1,n)}}
+    if (n & 3)==1 {{return ManualResult(2,n)}}
+    return ManualResult(0,n)
+}}
+int64 total=0
+for j in 1..{loops} {{
+    r=choose(j)
+    v=r.payload*2 if r.tag==1 else r.payload*3 if r.tag==2 else r.payload
+    total += (int64)v
+}}
+print(total)
+"""),
         "native-owned-header-list": Case(f"""
 list(str) xs=[]
 for i in 1..{loops} {{ xs.append(str(i)) }}

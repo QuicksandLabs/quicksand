@@ -16,8 +16,7 @@ static char *upper(const char *input) {
     return name;
 }
 
-static char *snake(Reason kind) {
-    const char *name = reason_name(kind);
+static char *snake_text(const char *name) {
     char *result = allocate(strlen(name) * 2 + 1);
     size_t n = 0;
     for (size_t i = 0; name[i]; ++i) {
@@ -145,14 +144,22 @@ static const char *outcome_type(Header *h, Function *f, const char *type, bool s
     if (outcomes & NONE) define(h, site, format("%s_NONE", prefix), outcomes == NONE ? "1" : "0x4000");
     Buffer payloads = {0};
     const char *indent = split ? "    " : "        ";
-    for (Reason reason = P_OVERFLOW; reason < R_ABSENT; ++reason) {
-        if (!(f->reason_mask & (1u << reason))) continue;
-        bool panic = reason < P_COUNT;
-        unsigned tag = function_reason_tag(f, reason);
-        const char *field = snake(reason);
+    for (size_t j = 0; j < f->outcome_row.count; ++j) {
+        OutcomeAlternative item = f->outcome_row.items[j];
+        bool panic = item.family == PANIC;
+        uint16_t tag;
+        if (!outcome_row_tag(f->outcome_row, item, &tag)) fatal("invalid declared C outcome type");
+        Record *r = item.payload ? record(item.payload) : NULL;
+        const char *field = snake_text(r ? r->name->text : reason_name(item.builtin));
         const char *macro = format("%s_%s_%s", prefix, panic ? "PANIC" : "ERR", upper(field));
         define(h, site, macro, format("0x%04X", tag));
-        write_text(&payloads, format("%sstruct { uint32_t line; } %s;\n", indent, field));
+        if (r) {
+            // A payload-free nominal record has only its declared tag.
+            if (!r->count) continue;
+            if (!strcmp(field, "ok")) error(site, "C outcome payload name collides with success");
+            const char *kind = c_value(h, item.payload, format("%s_%s", site->text, field));
+            write_text(&payloads, format("%s%s %s;\n", indent, kind, field));
+        } else write_text(&payloads, format("%sstruct { uint32_t line; } %s;\n", indent, field));
     }
     if (f->single_thread) {
         define(h, site, format("%s_PANIC_WRONG_THREAD", prefix), format("0x%04X", wrong_thread_tag(f)));
@@ -241,6 +248,15 @@ Buffer library_header(Program *program, const char *output) {
     h.signatures.size = 0;
     for (Record *r = program->root->records; r; r = r->next) {
         if (private_name(r->name)) continue;
+        if (!r->count) {
+            bool marker = false;
+            for (Instance *i = program->instances; i && !marker; i = i->next) {
+                if (!i->exported) continue;
+                for (size_t j = 0; j < i->function->outcome_row.count; ++j)
+                    if (i->function->outcome_row.items[j].payload == r->type) marker = true;
+            }
+            if (marker) continue; // A zero-payload alternative exports its tag only.
+        }
         foreign_record(r);
         c_type(&h, r->type, NULL);
     }

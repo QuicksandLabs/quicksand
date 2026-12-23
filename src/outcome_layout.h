@@ -119,6 +119,14 @@ static inline bool outcome_remap(OutcomeRow source, OutcomeRow destination, uint
            outcome_row_tag(destination, alternative, result);
 }
 
+/* Each scalar field packed into a native return register must occupy a
+ * complete nonoverlapping byte span. The native emitter checks this same
+ * predicate before generating shifts and loads/stores. */
+static inline bool outcome_register_cell(unsigned width, unsigned offset) {
+    return (width == 1 || width == 2 || width == 4 || width == 8) &&
+           offset <= 8 && width <= 8 - offset;
+}
+
 typedef struct {
     uint32_t bytes, alignment;
 } OutcomePayload;

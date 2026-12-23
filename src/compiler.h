@@ -450,6 +450,19 @@ static inline unsigned path_indices(const Instruction *op) {
     return op->c && list_update(op->op) ? (unsigned)(op->imm >> 32) & 255 : 0;
 }
 
+static inline Type typed_outcome_payload(const Instruction *op) {
+    return (op->op == FAIL || op->op == CATCH || op->op == IF_REASON) ? (Type)(op->imm >> 32) : UNKNOWN;
+}
+
+static inline unsigned typed_outcome_family(const Instruction *op) {
+    if (op->op == FAIL) return (uint32_t)op->imm == P_CUSTOM ? PANIC : ERROR;
+    return (uint32_t)op->imm;
+}
+
+static inline unsigned typed_outcome_marker(unsigned family) {
+    return 1u << (family == PANIC ? P_CUSTOM : E_CUSTOM);
+}
+
 static inline bool valid_failure_output(const Instruction *op, int arguments) {
     return op->op != FAIL || !op->dst || (op->dst > arguments && op->imm == R_ABSENT &&
            op->reasons == ABSENT_MASK && !op->a && !op->b && !op->c);
@@ -636,6 +649,10 @@ struct Instance {
     bool result_text_view;
     Type result, receiver_result, seed_result;
     unsigned outcomes, reason_mask;
+    OutcomeRow outcome_result, outcome_active;
+    unsigned typed_return_mask, legacy_custom_mask;
+    unsigned outcome_tag_offset, outcome_payload_offset;
+    bool outcome_register;
     unsigned direct_effects, effects;
     Context *context;
     ContextUse *uses;
@@ -663,6 +680,27 @@ struct Instance {
     Instance *next;
     struct Lowering *lowered;
 };
+
+static inline bool typed_outcome_row(OutcomeRow row) {
+    for (size_t j = 0; j < row.count; ++j) if (row.items[j].payload) return true;
+    return false;
+}
+
+static inline bool typed_outcome_return(const Instance *i) {
+    return typed_outcome_row(i->outcome_result) || typed_outcome_row(i->function->outcome_row);
+}
+
+static inline bool typed_outcome_body(const Instance *i) {
+    return i->outcome_active.count || typed_outcome_return(i);
+}
+
+static inline bool typed_outcome_indirect(const Instance *i) {
+    return typed_outcome_return(i) && !i->outcome_register;
+}
+
+static inline bool typed_outcome_frame(const Instance *i) {
+    return i->outcome_active.count || i->outcome_register;
+}
 
 static inline bool typed_text_argument(Instance *i, int index) {
     return i->typed_arguments && (unsigned)index < 64 && (i->typed_text_arguments & (UINT64_C(1) << index));
@@ -718,7 +756,8 @@ static inline bool inline_call(Instruction *op) {
 static inline unsigned frame_size(Instance *i) {
     Instance *body = native_body(i);
     if (body->compact_frame) return body->compact_frame;
-    return body->frame_bytes + body->call_stack_bytes + FRAME_HEADER + FRAME_RESERVE + (i->tail_slots ? 16 : 0);
+    return body->frame_bytes + body->call_stack_bytes + FRAME_HEADER + FRAME_RESERVE + (i->tail_slots ? 16 : 0) +
+           (typed_outcome_indirect(i) ? 16 : 0);
 }
 
 typedef struct {
@@ -915,6 +954,8 @@ Type pool_type(Program *program, Token *site, Record *node);
 Type tuple_type(Token *t, Field *fields, int count);
 int value_slots(Type type);
 size_t layout_size(Type type, bool alignment);
+bool plain_outcome_payload(Type type);
+OutcomePayload native_outcome_payload_layout(Type type);
 size_t field_bytes(Field field, bool alignment);
 size_t field_order(const Record *r, int *order);
 Record *const *record_types(unsigned *count);

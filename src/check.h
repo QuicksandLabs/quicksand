@@ -173,6 +173,7 @@ struct Check {
     bool lifting;
     unsigned jump_steps;
     unsigned handled;
+    OutcomeRow typed_handled;
     int depth, call_depth;
     unsigned statement_depth;
     bool rebind_borrows;
