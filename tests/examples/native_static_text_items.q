@@ -1,3 +1,5 @@
+// TARGETS: x86-64
+// CHECK: <rt_new_static_item_table>
 dict(int,str) names={1:"alpha",2:"beta",3:"gamma"}
 copy_names=copy(names)
 names[2]="delta"
