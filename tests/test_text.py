@@ -252,7 +252,7 @@ repeat_mixed("xy",1,true)
 s = "a\0b"
 s *= 3
 other = s
-backwards = s[:]
+backwards = copy(s[:])
 s += backwards
 print(s, backwards, other, sep="|")
 s = s + s[:3]
@@ -294,7 +294,7 @@ s = "abc\0"
 t = s
 s[-1] = 'q'
 s[1]++
-u = s[:]
+u = copy(s[:])
 u[0] -= 1
 print(s, u, t, t[3])
 a = "abc"
@@ -315,7 +315,7 @@ next_word(word) {
 }
 s = "abcd"
 r = s[:]
-print(next_word(r), s, r)
+print(next_word(copy(r)), s, r)
 for byte in s {
     byte++
     byte += 1
@@ -530,7 +530,7 @@ trim(str text, str chars) heap(0) { return text.strip(chars) }
 print(trim("abxyba", "ab"), trim("xy", ""), trim("ab", "ab").len())
 print("xabyxbax"[1:-1].lstrip("ab"), "xabyxbax"[1:-1].rstrip("ab"))
 mut growable(str) text = "....hi...."
-let part = text.strip(".")
+let part = copy(text.strip("."))
 text[4] = 'X'
 text += "!"
 print(part, text)

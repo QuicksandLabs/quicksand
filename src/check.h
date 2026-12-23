@@ -83,6 +83,13 @@ typedef struct Loan {
     struct Loan *next;
 } Loan;
 
+typedef struct TextViewRead {
+    struct TextViewRead *next;
+    Token *site;
+    Variable *owner;
+    unsigned epoch;
+} TextViewRead;
+
 typedef struct Loop {
     Label *step, *end;
     Node *node;
@@ -95,6 +102,7 @@ typedef struct Loop {
     ListPlace *path;
     bool breaks, clause;
     unsigned entry_clock;
+    TextViewRead *text_reads;
 } Loop;
 
 typedef struct RowEdit RowEdit;
@@ -213,6 +221,7 @@ Ref interpolate(Check *s, Node *n);
 Ref format_value(Check *s, Token *t, Ref v);
 Ref temporary_value(Check *s, Node *n, Type expected);
 bool text_update(Check *s, Node *n, Variable *var);
+void finish_text_view_loop(Loop *loop);
 Ref immutable_text_view(Check *s, Ref result, Ref source);
 void require_text_access(Check *s, Token *at, Ref text, unsigned access);
 Ref transcode(Check *s, Token *t, Ref v, Type type);

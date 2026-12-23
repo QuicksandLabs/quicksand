@@ -341,7 +341,7 @@ Ref immutable_text_view(Check *s, Ref result, Ref source) {
     if (!string(result.type)) return result;
     result.text_view = true;
     result.access = TEXT_READ;
-    result.text_owner = source.text_view ? source.text_owner : (uint16_t)source.slot;
+    result.text_owner = source.text_owner ? source.text_owner : (uint16_t)source.slot;
     result.text_epoch = source.text_view ? source.text_epoch : s->write_clock;
     return result;
 }

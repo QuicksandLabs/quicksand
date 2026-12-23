@@ -1182,6 +1182,16 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (length) frame_access(e, 0x8b, length, displacement(e, op->dst) + 8);
         return;
     }
+    if (op->op == CLONE && string((Type)op->imm) && e->function->storage[op->dst].text_home == TEXT_HOME_OWNED) {
+        if (!e->function->storage[op->a].text_home) fatal("invalid native text copy source");
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        text_span_words(e, op->a, DX, CX);
+        invoke_helper(e, op, wide_string((Type)op->imm) ? rt_clone_native_text16 : rt_clone_native_text);
+        check(e, op->target);
+        return;
+    }
     if (op->op == CLONE && (e->function->storage[op->dst].list_home || e->function->storage[op->dst].slice_home)) {
         Storage destination = e->function->storage[op->dst], source = e->function->storage[op->a];
         if (destination.list_home != source.list_home || destination.slice_home != source.slice_home)

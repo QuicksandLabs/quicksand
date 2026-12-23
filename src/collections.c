@@ -637,6 +637,7 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     start->past_slot = (uint16_t)s->instance->slots;
     if (loop.motion) check_motion(s, &loop);
     bind_label(s, loop.end);
+    finish_text_view_loop(&loop);
     s->loop = loop.outer;
     if (source) source->borrowed = was_borrowed;
     if (path && path->row) leave_row_list(path);

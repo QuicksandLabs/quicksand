@@ -98,6 +98,7 @@ static void set_element(Check *s, Node *n, Variable *var, bool stream) {
 
 void store_value(Check *s, Variable *var, Token *name, Node *source, Ref v) {
     if (string(v.type)) {
+        if (var->ref.text_view && !v.text_view) error(name, "reassignment changes a string view binding; use a separate whole string");
         if (v.text_view && var->ref.access != TEXT_READ)
             error(name, "string views are immutable; use copy(view)");
         if (!v.text_view) var->ref.text_owner = v.text_owner;
@@ -652,6 +653,7 @@ static bool loop(Check *s, Node *n) {
     start->past_slot = (uint16_t)s->instance->slots;
     if (loop.motion) check_motion(s, &loop);
     bind_label(s, loop.end);
+    finish_text_view_loop(&loop);
     s->loop = loop.outer;
     leave(s, scope);
     return unconditional && !loop.breaks;

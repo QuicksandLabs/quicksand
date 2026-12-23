@@ -110,8 +110,9 @@ show() {
     view = source[1:]
     wanted = read_line(stdin)
     print(view == wanted)
+    snapshot = copy(view)
     source += "!"
-    print(view == wanted, source)
+    print(snapshot == wanted, source)
     a = read_line(stdin)
     b = read_line(stdin)
     print(a < b)

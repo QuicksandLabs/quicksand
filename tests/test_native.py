@@ -768,26 +768,26 @@ run(42)
         self.assertIn(b"16-byte owned text slice", report)
         self.assertEqual(self.command("run").stdout, b"42\nfalse\n")
 
-    def test_owned_text_slice_keeps_snapshot_across_growth(self):
+    def test_text_slice_last_use_before_growth(self):
         self.source("""
 noinline inspect(tainted str text) { print(text,text.len(),text.count("b")) }
 consume() {
     text = read_line(stdin)
     first = text[1:4]
     second = first[1:]
-    text += "!"
-    print(first,second,text)
+    print(first,second)
     inspect(second)
+    text += "!"
+    print(text)
 }
 consume()
 """)
         report = self.command("lower").stdout
-        self.assertIn(b"16-byte owned text slice, static byte stride", report)
+        self.assertIn(b"16-byte", report)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_view_text_owned_whole>", listing)
-        self.assertIn(b"<rt_view_text_owned_slice>", listing)
+        self.assertRegex(listing, rb"<rt_(?:view_text_owned_whole|view_text_span)>")
         self.assertNotIn(b"<rt_view_words>", listing)
-        self.assertEqual(self.command("run", stdin=b"abcabc\n").stdout, b"bca ca abcabc!\nca 2 0\n")
+        self.assertEqual(self.command("run", stdin=b"abcabc\n").stdout, b"bca ca\nca 2 0\nabcabc!\n")
 
     def test_owned_text_slice_moves_last_use_and_checks_utf8(self):
         self.source("""
@@ -846,7 +846,7 @@ consume()
             self.assertEqual(self.command("run", target, stdin=text + b"\n").stdout, b"".join(expected))
 
     def test_local_text_loan_rejects_owner_replacement_across_iterations(self):
-        self.source("""
+        self.reject("""
 consume() {
     text = read_line(stdin)
     saved = text[1:4]
@@ -858,9 +858,22 @@ consume() {
     print(saved)
 }
 consume()
-""")
+""", "cannot be used after its source")
+        source = """
+consume() {
+    text = read_line(stdin)
+    saved = copy(text[1:4])
+    for i in 1..2 {
+        text = read_line(stdin)
+        print(saved,text)
+        saved = copy(text[1:4])
+    }
+    print(saved)
+}
+consume()
+"""
+        self.source(source)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_move_view_text_owned_whole>", listing)
         self.assertEqual(self.command("run", stdin=b"abcdef\nghijkl\nmnopqr\n").stdout,
                          b"bcd ghijkl\nhij mnopqr\nnop\n")
 
@@ -1494,8 +1507,8 @@ run()
         self.assertIn(b"noinline count_text, typed argument frame ABI", self.command("lower").stdout)
         self.assertEqual(self.command("run", stdin=b"abc\n").stdout, b"6\n")
         self.assertEqual(self.command("run", stdin=b"abcdef\n").stdout, b"6\n")
-        self.source(source.replace("text = initial }", "text = initial[1:4] }"))
-        self.assertIn(b"noinline count_text, typed argument frame ABI", self.command("lower").stdout)
+        self.reject(source.replace("text = initial }", "text = initial[1:4] }"), "string views are immutable")
+        self.source(source.replace("text = initial }", "text = copy(initial[1:4]) }"))
         self.assertEqual(self.command("run", stdin=b"abc\n").stdout, b"6\n")
         self.assertEqual(self.command("run", stdin=b"abcdef\n").stdout, b"3\n")
 

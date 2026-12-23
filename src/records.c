@@ -380,6 +380,13 @@ Ref snapshot(Check *s, Token *name, Ref input, bool clone) {
     if (clone && record(input.type) && record(input.type)->capability)
         error(name, "cannot clone an opaque capability");
     if (clone && linear(input.type)) error(name, "cannot copy a linear value");
+    if (clone && string(input.type)) {
+        int dst = slots(s, name, 1);
+        fallible(s, emit(s, name, CLONE, dst, input.slot, 0, input.type), ERROR);
+        Ref result = reference(dst, input.type);
+        result.access = TEXT_GROW;
+        return result;
+    }
     int dst = slots(s, name, value_slots(input.type));
     emit(s, name, COPY, dst, input.slot, 0, input.type);
     if (input.merged && record(input.type) && record(input.type)->tag_type) {

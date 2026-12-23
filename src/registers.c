@@ -386,8 +386,12 @@ static bool native_unary_text_shape(Instruction *op) {
            string((Type)(op->imm >> 8)) && !op->b && !op->c;
 }
 
+static bool text_clone_shape(Instruction *op) {
+    return op->op == CLONE && string((Type)op->imm) && op->a && op->a != op->dst && !op->b && !op->c;
+}
+
 static bool intrinsically_owned_text(Instruction *op) {
-    return op->op == TRANSCODE || native_unary_text_shape(op) || replace_shape(op) ||
+    return text_clone_shape(op) || op->op == TRANSCODE || native_unary_text_shape(op) || replace_shape(op) ||
            (op->op == INPUT && !op->a && !op->b && !op->c) || typed_scalar_format(op) ||
            (native_format_shape_words(op) && !(op->imm >> 16)) ||
            (op->op == CONCAT && !op->imm && !op->c) ||
@@ -558,7 +562,8 @@ static bool native_repeat(Instance *i, Instruction *op) {
 }
 
 static bool native_text_transform(Instance *i, Instruction *op) {
-    return ((op->op == TRANSCODE && string((Type)op->imm) && !op->b && !op->c) || native_unary_text_shape(op)) &&
+    return ((op->op == TRANSCODE && string((Type)op->imm) && !op->b && !op->c) || native_unary_text_shape(op) ||
+            text_clone_shape(op)) &&
            op->dst > i->arguments && op->dst < i->slots && op->a > 0 && op->a < i->slots &&
            (op->a > i->arguments || candidate_text_slot(i, op->a));
 }
@@ -2587,8 +2592,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             } else if (native_validation(op)) {
                 text_slot_width(fn, ranges, op->dst, 1);
                 text_slot_width(fn, ranges, op->a, 1);
-            } else if (native_unary_text_shape(op)) {
-                unsigned width = (unsigned)text_width((Type)(op->imm >> 8));
+            } else if (native_unary_text_shape(op) || text_clone_shape(op)) {
+                unsigned width = (unsigned)text_width((Type)(op->op == CLONE ? op->imm : op->imm >> 8));
                 text_slot_width(fn, ranges, op->dst, width);
                 text_slot_width(fn, ranges, op->a, width);
             } else if (op->op == TRANSCODE && string((Type)op->imm)) {
@@ -3726,6 +3731,8 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (!op->scratch || !fn->storage[op->dst].slice_home || !compact_list_storage(&fn->storage[op->a])) return false;
             break;
         case CLONE:
+            if (text_clone_shape(op) && native_text_transform(fn, op) &&
+                fn->storage[op->dst].text_home == TEXT_HOME_OWNED && whole_storage(fn, op->a)) break;
             if (!compact_list_storage(&fn->storage[op->dst]) || !compact_list_storage(&fn->storage[op->a])) return false;
             break;
         case EXTEND:

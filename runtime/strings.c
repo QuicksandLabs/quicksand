@@ -720,6 +720,29 @@ int rt_reversed(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
     return OK;
 }
 
+static inline __attribute__((always_inline)) int native_text_copy(State *s, unsigned char **dst,
+                                                                  const unsigned char *data, size_t length, unsigned width) {
+    if (length > MAX_LENGTH) return failure(s, E_MEMORY);
+    Allocation *fresh = acquire(s, TEXT_PREFIX + (length + 1) * width);
+    if (!fresh) return failure(s, E_MEMORY);
+    unsigned char *out = fresh->data + TEXT_PREFIX;
+    move_bytes(out, data, length * width);
+    __builtin_memcpy(fresh->data, &length, TEXT_PREFIX);
+    if (width == 2) store_unit16(out + length * 2, 0);
+    else out[length] = 0;
+    release_whole_text(*dst);
+    *dst = fresh->data;
+    return OK;
+}
+
+int rt_clone_native_text(State *s, unsigned char **dst, const unsigned char *data, size_t length) {
+    return native_text_copy(s, dst, data, length, 1);
+}
+
+int rt_clone_native_text16(State *s, unsigned char **dst, const unsigned char *data, size_t length) {
+    return native_text_copy(s, dst, data, length, 2);
+}
+
 static inline __attribute__((always_inline)) int native_reverse(State *s, unsigned char **dst,
                                                                  const unsigned char *data, size_t length, Type encoding) {
     size_t width = text_width(encoding);

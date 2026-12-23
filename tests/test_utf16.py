@@ -180,9 +180,9 @@ growable(utf16) text = "A😀"
 saved = text
 text[0]++
 text[-1] = 56831
-copy = text[-2:]
-copy[1]++
-print(text, saved, copy)
+part = copy(text[-2:])
+part[1]++
+print(text, saved, part)
 match edit(text, 0, 55296) { err(e) => print(e, text) }
 match edit(text, 1, 57343) { err(e) => print(e, text) }
 match edit(text, 2, 55296) { err(e) => print(e, text) }

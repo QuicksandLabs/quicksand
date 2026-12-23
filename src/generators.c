@@ -223,6 +223,7 @@ bool iterate_stored_generator(Check *s, Node *n) {
     jump(s, site, JUMP, 0, start);
     if (loop.motion) unsupported(site, "hoisting out of a stored generator loop");
     bind_label(s, loop.end);
+    finish_text_view_loop(&loop);
     s->loop = loop.outer;
     variable->borrowed = false;
     return true;

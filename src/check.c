@@ -137,17 +137,43 @@ bool captured_name(Check *s, Token *name) {
     return false;
 }
 
+static void observe_text_view(Check *s, Variable *view, Token *site) {
+    if (!view->ref.text_view || !view->ref.text_owner) return;
+    for (Variable *owner = s->vars; owner; owner = owner->next) {
+        if (owner == view || owner->ref.slot != view->ref.text_owner) continue;
+        if (owner->written_at > view->ref.text_epoch)
+            error(site, "string view '%s' cannot be used after its source '%s' changed; copy(view) first",
+                  view->name->text, owner->name->text);
+        for (Loop *loop = s->loop; loop; loop = loop->outer) {
+            if (view->ref.text_epoch > loop->entry_clock) continue;
+            bool outside = false;
+            for (Variable *at = loop->scope; at; at = at->next)
+                if (at == view) { outside = true; break; }
+            if (!outside) continue;
+            bool found = false;
+            for (TextViewRead *read = loop->text_reads; read; read = read->next)
+                if (read->owner == owner) { found = true; break; }
+            if (found) continue;
+            TextViewRead *read = allocate(sizeof(*read));
+            *read = (TextViewRead){loop->text_reads, site, owner, view->ref.text_epoch};
+            loop->text_reads = read;
+        }
+        return;
+    }
+}
+
+void finish_text_view_loop(Loop *loop) {
+    for (TextViewRead *read = loop->text_reads; read; read = read->next)
+        if (read->epoch <= loop->entry_clock && read->owner->written_at > loop->entry_clock)
+            error(read->site, "a string view cannot survive a change to its source across iterations; copy(view) first");
+}
+
 Variable *lookup(Check *s, Token *name, bool required) {
     for (Variable *v = s->vars; v; v = v->next) {
         if (is(name, v->name->text)) {
             if (required) {
                 if (v->generator) error(name, "a stored generator cannot escape its binding; use .next()");
-                if (v->ref.text_view && v->ref.text_owner)
-                    for (Variable *owner = s->vars; owner; owner = owner->next)
-                        if (owner != v && owner->ref.slot == v->ref.text_owner &&
-                            owner->written_at > v->ref.text_epoch)
-                            error(name, "string view '%s' cannot be used after its source '%s' changed; copy(view) first",
-                                  name->text, owner->name->text);
+                observe_text_view(s, v, name);
                 if (v->atomic) error(name, "use an atomic operation on '%s'", name->text);
                 if (v->fuel) error(name, "a work allowance can only be used with apply (budget = ...)");
                 v->used = true;
@@ -211,7 +237,7 @@ Variable *declare(Check *s, Token *name, Ref v, bool immutable) {
 
 void writable(Check *s, Variable *v, Token *t, bool resize) {
     if (v->generator) error(t, "a stored generator cannot be replaced");
-    if (v->ref.text_view) error(t, "string views are immutable; use copy(view)");
+    if (v->ref.text_view && !resize) error(t, "string views are immutable; use copy(view)");
     if (v->capture) unsupported(t, "assigning to a captured variable inside a lambda");
     if (v->captured) unsupported(t, format("changing '%s' after a lambda captured it", v->name->text));
     if (v->payload) emit(s, t, READ_BINDING, 0, v->payload, 0, PAYLOAD_USE);
@@ -694,6 +720,7 @@ static Ref lower(Check *s, Node *n, Type expected) {
             error(t, "dynamic borrow cannot escape, call a method or forward to a dyn parameter");
         if (v->collection) return iteration_item(s, t, v);
         Ref result = v->ref;
+        if (string(result.type) && !result.text_view && !result.text_owner) result.text_owner = (uint16_t)result.slot;
         if ((result.type & OPTIONAL_POINTER) && linked_pointer(result.type) && link_present(s, result))
             result.type &= ~OPTIONAL_POINTER;
         return result;
