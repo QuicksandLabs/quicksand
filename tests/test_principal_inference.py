@@ -1330,7 +1330,7 @@ speak(str input) {
         self.assertEqual(self.command("run", "--check-principal", "speak").stdout, b"input: hello\ndone\n")
         self.source("str " + source.lstrip() + 'print(speak("hello"))')
         error = self.command("check", "--check-principal", "speak", status=1).stderr
-        self.assertIn(b"undeclared outcome", error)
+        self.assertIn(b"outcome exceeds the principal outcome bound: err(WriteFailed)", error)
 
     def test_principal_operator_constraints_solve_after_argument_types_arrive(self):
         source = "combine(x) { return (x + 3) * x }"
@@ -2373,6 +2373,57 @@ show(dyn Speaker x) { return x.speak() }
         self.source(source + 'print(show(Dog("dog")), show(Cat()))')
         self.assertEqual(self.command("run", "--check-principal", "show").stdout, b"dog cat\n")
 
+    def test_inferred_dynamic_methods_and_callable_adapters_have_algebraic_results(self):
+        self.source("""
+dyn class Carrier {
+    price(int grams) { return grams }
+}
+dataclass Air extends Carrier {
+    int rate
+    price(int grams) { return grams * this.rate }
+}
+quote(dyn Carrier carrier, int grams) { return carrier.price(grams) + 5 }
+flat(int grams) { return 500 }
+fire(list(fn(int) -> int panic) handlers, int grams) {
+    total = 0
+    for handler in handlers { total += handler(grams) }
+    return total
+}
+let Air air = Air(3)
+let dyn Carrier carrier = air
+mut list(fn(int) -> int panic) handlers = [flat]
+handlers.append((grams) { return carrier.price(grams) })
+handlers.append((grams) { return 10 })
+print(quote(air, 40), fire(handlers, 40))
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"125 630\n")
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+
+    def test_print_outcome_is_constrained_in_expression_and_statement_positions(self):
+        source = """
+show(str text) { print(text) }
+quiet(str text) { match print(text) { err(_) => {} } }
+"""
+        self.assertIn(b"reasons err(WriteFailed)", self.report(source, "show").stdout)
+        quiet = self.report(source, "quiet").stdout
+        self.assertNotIn(b"err(WriteFailed)", quiet)
+        self.assertIn(b"effects io.write", quiet)
+        self.source(source + 'show("one")\nquiet("two")')
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"one\ntwo\n")
+
+    def test_contextual_print_does_not_require_the_system_writer_outcome(self):
+        (self.work / "memory.q").write_text("print(int x) { }\n")
+        self.source("""
+#import "memory.q" as memory
+pure emit(int n) { print(n); return n }
+load() { apply (io = memory) { return emit(7) } }
+print(load())
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"7\n")
+
     def test_principal_dynamic_methods_check_arguments_and_declared_defaults(self):
         source = """
 interface Price { int cost(int units = 7) }
@@ -3239,7 +3290,8 @@ int err(str | WriteFailed) produce(int n) {
 }
 collect(int limit) { return {x: x for x in (produce(n) for n in 1..limit) if x > 2} }
 """
-        self.assertIn(b"reasons err(str)", self.report(source, "collect").stdout)
+        report = self.report(source, "collect").stdout
+        self.assertIn(b"reasons err(WriteFailed) err(str)", report)
         self.source(source + "match collect(3) { ok(d) => print(d.len()), err(e) => print(e) }")
         self.assertEqual(self.command("run", "--check-principal", "collect").stdout,
                          b"item 1\nproducer\n")

@@ -63,7 +63,7 @@ struct Contexts {
     int count, capacity;
     Context *active;
     Transition *transitions;
-    bool budget;
+    bool budget, io_override;
 };
 
 static const char *const slot_names[] = {"rand", "alloc", "io", "budget", "authority", "cpu", "sched"};
@@ -288,6 +288,7 @@ void prepare_contexts(Program *p) {
             }
             validate_provider(scope, b);
             if (b->kind == BUDGET_SLOT) all->budget = true;
+            if (b->kind == IO_SLOT && b->source) all->io_override = true;
         }
     }
     for (Module *m = p->modules; m; m = m->next) {
@@ -296,6 +297,10 @@ void prepare_contexts(Program *p) {
             for (Mock *mock = f->constraint->mocks; mock; mock = mock->next) validate_mock(p, m, mock);
         }
     }
+}
+
+bool context_has_io_override(Program *p) {
+    return p->contexts && p->contexts->io_override;
 }
 
 static Binding *qualified(Context *c, Scope *scope, unsigned slot) {

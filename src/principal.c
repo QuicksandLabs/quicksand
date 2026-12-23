@@ -290,6 +290,7 @@ static bool builtin_named(Function *f, const FlowBinding *locals, Node *n, const
 }
 
 static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth);
+static unsigned principal_output_call(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth);
 
 static TypeTermId principal_argument(Inference *s, Function *f, TypeTermId callee, unsigned index,
                                      TypeTermId value, Token *site) {
@@ -1776,6 +1777,8 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             type_effect_add(s->solver, scope->effects, 0, true);
             return type_format_operation(s->solver, value, STR, scope->function->module, n->a->token);
         }
+        if (builtin_named(scope->function, scope->locals, n, "print"))
+            return principal_output_call(s, scope, n, depth);
         if (builtin_named(scope->function, scope->locals, n, "copy")) {
             Node *arg = n->b;
             if (!arg || arg->next || arg->name || arg->mode || arg->a->kind == SPREAD)
@@ -2573,34 +2576,43 @@ static bool principal_output_arguments(Inference *s, const TypeTermId *args, con
     return true;
 }
 
+static unsigned principal_output_call(Inference *inference, const PrincipalScope *scope, Node *n, unsigned depth) {
+    TypeTermId args[MAX_ARGS];
+    TypeCallArgument metadata[MAX_ARGS];
+    unsigned count = application_arguments(inference, scope, n, args, metadata, depth);
+    bool deferred = false;
+    for (unsigned j = 0; j < count; ++j) deferred |= metadata[j].spread;
+    if (!deferred) {
+        (void)principal_output_arguments(inference, args, metadata, count, scope->function->module);
+    } else {
+        TypeTermId result = type_atom(inference->solver, VOID, n->token);
+        TypeTermId arrow = type_function(inference->solver, NULL, 0, result, scope->effects, n->token);
+        PrincipalCallable *entry = allocate(sizeof(*entry));
+        *entry = (PrincipalCallable){.arrow = arrow, .output = true, .output_scope = scope->function->module, .next = inference->callables};
+        inference->callables = entry;
+        TypeTermId call = type_function_application(inference->solver, args, metadata, count, result, scope->effects, n->token);
+        type_require_subtype(inference->solver, arrow, call, n->token);
+    }
+    if (context_has_io_override(inference->program)) {
+        // The contextual provider can have a different effect/outcome
+        // signature. Until lexical context dispatch is represented in the
+        // solver, do not assert that the system writer will execute.
+        type_effect_add(inference->solver, scope->effects, 0, true);
+        type_reason_defer(inference->solver, scope->effects, 1u << E_WRITE);
+    } else {
+        type_effect_add(inference->solver, scope->effects, 1u << EFFECT_WRITE, false);
+        type_reason_add(inference->solver, scope->effects, 1u << E_WRITE);
+    }
+    return type_atom(inference->solver, VOID, n->token);
+}
+
 static bool symbolic_evaluate(void *state, const FlowBinding *locals, Node *n, unsigned depth, bool *complete) {
     SymbolicDriver *s = state;
     PrincipalScope scope = s->scope;
     scope.locals = locals;
-    if (!builtin_named(scope.function, locals, n, "print")) {
-        TypeTermId term = expression_type(s->inference, &scope, n, depth + 1);
-        const TypeTerm *shape = type_term(s->inference->solver, term);
-        *complete = shape->kind == ATOM_SHAPE && shape->atom == NEVER;
-        return true;
-    }
-    Inference *inference = s->inference;
-    TypeTermId args[MAX_ARGS];
-    TypeCallArgument metadata[MAX_ARGS];
-    unsigned count = application_arguments(inference, &scope, n, args, metadata, depth);
-    bool deferred = false;
-    for (unsigned j = 0; j < count; ++j) deferred |= metadata[j].spread;
-    if (!deferred) {
-        (void)principal_output_arguments(inference, args, metadata, count, scope.function->module);
-    } else {
-        TypeTermId result = type_atom(inference->solver, VOID, n->token);
-        TypeTermId arrow = type_function(inference->solver, NULL, 0, result, scope.effects, n->token);
-        PrincipalCallable *entry = allocate(sizeof(*entry));
-        *entry = (PrincipalCallable){.arrow = arrow, .output = true, .output_scope = scope.function->module, .next = inference->callables};
-        inference->callables = entry;
-        TypeTermId call = type_function_application(inference->solver, args, metadata, count, result, scope.effects, n->token);
-        type_require_subtype(inference->solver, arrow, call, n->token);
-    }
-    type_effect_add(inference->solver, scope.effects, 1u << EFFECT_WRITE, false);
+    TypeTermId term = expression_type(s->inference, &scope, n, depth + 1);
+    const TypeTerm *shape = type_term(s->inference->solver, term);
+    *complete = shape->kind == ATOM_SHAPE && shape->atom == NEVER;
     return true;
 }
 
@@ -3638,7 +3650,7 @@ static TypeTermId concrete_shape(Inference *s, Type type, Module *scope, Token *
     if (r && r->type == type && (r->tag_type || r->tuple || r->refinement) && !r->capability && !r->view_of && !r->active)
         return type_atom(s->solver, type, site);
     if (r && r->type == type && r->callable && !r->callable_context && r->count == r->callable->captures &&
-        r->count <= MAX_ARGS && !r->view_capture) {
+        r->count <= MAX_ARGS) {
         TypeTermId captures[MAX_ARGS];
         for (int j = 0; j < r->count; ++j)
             captures[j] = concrete_shape(s, r->fields[j].type, scope, site, depth + 1);
@@ -3701,7 +3713,10 @@ static TypeTermId infer_operator_specialization(void *context, Function *f, cons
     s->operators = slot;
     TypeTerm signature = *type_term(s->solver, slot->signature);
     for (unsigned j = 0; j < count; ++j) {
-        unsigned argument = concrete_shape(s, args[j], f->module, site, 0);
+        Type actual = args[j];
+        if (!j && instance_method(f) && record(actual) && record(actual)->view_of)
+            actual = generic_record(f->receiver) ? record(actual)->view_of->type : f->receiver->type;
+        unsigned argument = concrete_shape(s, actual, f->module, site, 0);
         type_require_subtype(s->solver, argument, type_arguments_of(&signature)[j], site);
         if (f->params[j].copy) type_require_copy(s->solver, argument, signature.effects, site);
     }
@@ -3884,9 +3899,15 @@ static Type call_shape(Program *p, Function *f, const Type *args, const Type *si
         // interface contract of the caller's packet.
         if (!j && instance_method(f) && record(actual_type) && record(actual_type)->view_of)
             actual_type = generic_record(f->receiver) ? record(actual_type)->view_of->type : f->receiver->type;
-        TypeTermId actual = f->params[j].atomic && actual_type == ATOMIC_REF ? type_atom(s.solver, ATOMIC_REF, site) :
-                                                                            concrete_shape(&s, actual_type, f->module, site, 0);
         unsigned bound = type_arguments_of(&scheme)[j];
+        // The adapter's declared receiver is the exact lexical closure
+        // opened by dispatch. Do not infer its body a second time merely
+        // to compare an independently constructed copy of its own arrow.
+        bool lexical_receiver = !j && instance_method(f) && f->receiver->callable &&
+                               actual_type == f->params[j].type;
+        TypeTermId actual = lexical_receiver ? bound :
+            f->params[j].atomic && actual_type == ATOMIC_REF ? type_atom(s.solver, ATOMIC_REF, site) :
+                                                                            concrete_shape(&s, actual_type, f->module, site, 0);
         if (f->params[j].shape) {
             uint32_t length = f->params[j].shape;
             if (length & SHAPE_VARIABLE) {
