@@ -50,7 +50,8 @@ void rt_move_view_list(TextViewList *dst, TextViewList *src) {
     *src = (TextViewList){0};
 }
 
-static bool append_view_part(State *s, TextViewList *out, Value source, int64_t start, int64_t length) {
+static bool append_view_part(State *s, TextViewList *out, TextSpan source, Allocation *owner,
+                             int64_t start, int64_t length) {
     size_t needed = out->length + 1;
     if (needed > MAX_LENGTH) goto failed;
     Allocation *array = out->allocation;
@@ -71,14 +72,14 @@ static bool append_view_part(State *s, TextViewList *out, Value source, int64_t 
                 move_bytes(fresh->data, array->data, view_list_payload(out->length));
                 if (drop_reference(array)) reclaim(array);
             } else {
-                retain_reference(source.owner);
-                __builtin_memcpy(fresh->data, &source.owner, sizeof(source.owner));
+                retain_reference(owner);
+                __builtin_memcpy(fresh->data, &owner, sizeof(owner));
             }
         }
         out->allocation = array = fresh;
     }
-    TextBytes part = {.address = source.bits, .length = (size_t)length};
-    if (length) part.address = (uintptr_t)(data(source) + start * source.stride);
+    TextBytes part = {.address = (uintptr_t)source.base, .length = (size_t)length};
+    if (length) part.address = (uintptr_t)(source.base + view_part_byte_offset((size_t)start, (size_t)source.stride));
     __builtin_memcpy(array->data + view_list_payload(out->length), &part, sizeof(part));
     out->length = needed;
     return true;
@@ -88,28 +89,28 @@ failed:
     return false;
 }
 
-static int split_view_list(State *s, TextViewList *dst, Value source, const Pattern *pattern, int64_t limit) {
+static int split_view_list(State *s, TextViewList *dst, TextSpan source, Allocation *owner,
+                           const Pattern *pattern, int64_t limit) {
     int64_t start = 0;
     TextViewList out = {0};
     while (limit && start < source.length) {
-        int64_t at = find_span(pattern, span_of(source), start, pattern->wide);
+        int64_t at = find_span(pattern, source, start, pattern->wide);
         if (at < 0) break;
-        if (!append_view_part(s, &out, source, start, at - start)) return ERROR;
+        if (!append_view_part(s, &out, source, owner, start, at - start)) return ERROR;
         if (limit > 0) --limit;
         start = at + pattern->needle.length;
     }
-    if (!append_view_part(s, &out, source, start, source.length - start)) return ERROR;
+    if (!append_view_part(s, &out, source, owner, start, source.length - start)) return ERROR;
     release_view_list(*dst);
     *dst = out;
     return OK;
 }
 
 #define VIEW_SPLIT(suffix, scan, wide) \
-int rt_split_view_list##suffix(State *s, TextViewList *dst, Value *text, Value *separator, unsigned info, Value *extra) { \
-    (void)info; \
-    if (!separator->length) return failure(s, E_SEPARATOR); \
-    Pattern pattern = prepare_pattern(span_of(*separator), scan, wide); \
-    return split_view_list(s, dst, *text, &pattern, signed_bits(extra->bits)); \
+int rt_split_view_list##suffix(State *s, TextViewList *dst, Value *text, const unsigned char *separator, size_t length, int64_t limit) { \
+    if (!length) return failure(s, E_SEPARATOR); \
+    Pattern pattern = prepare_pattern((TextSpan){separator, (int64_t)length, wide ? 2 : 1}, scan, wide); \
+    return split_view_list(s, dst, span_of(*text), text->owner, &pattern, limit); \
 }
 VIEW_SPLIT(, find_byte_baseline, false)
 VIEW_SPLIT(_target, find_byte_target, false)
@@ -117,13 +118,13 @@ VIEW_SPLIT(_auto, select_find(s), false)
 VIEW_SPLIT(16, NULL, true)
 #undef VIEW_SPLIT
 
-static int lines_view_list(State *s, TextViewList *dst, Value source, bool wide, LineBreak find) {
-    TextSpan text = span_of(source);
+static int lines_view_list(State *s, TextViewList *dst, TextSpan source, Allocation *owner, bool wide, LineBreak find) {
+    TextSpan text = source;
     TextViewList out = {0};
     for (int64_t start = 0; start < text.length;) {
         int64_t at = start;
         unsigned width = find(text, &at);
-        if (!append_view_part(s, &out, source, start, at - start)) return ERROR;
+        if (!append_view_part(s, &out, source, owner, start, at - start)) return ERROR;
         start = at + width;
         if (start < text.length && width == 1 && span_unit(wide, text, at) == '\r' &&
             span_unit(wide, text, start) == '\n') ++start;
@@ -134,15 +135,45 @@ static int lines_view_list(State *s, TextViewList *dst, Value source, bool wide,
 }
 
 #define VIEW_LINES(suffix, wide, find) \
-int rt_lines_view_list##suffix(State *s, TextViewList *dst, Value *text, Value *unused, unsigned info) { \
-    (void)unused; \
-    (void)info; \
-    return lines_view_list(s, dst, *text, wide, find); \
+int rt_lines_view_list##suffix(State *s, TextViewList *dst, Value *text) { \
+    return lines_view_list(s, dst, span_of(*text), text->owner, wide, find); \
 }
 VIEW_LINES(, false, byte_line)
 VIEW_LINES(8, false, utf8_line)
 VIEW_LINES(16, true, utf16_line)
 #undef VIEW_LINES
+
+static TextSpan header_span(const unsigned char *header, bool wide) {
+    return (TextSpan){header ? header + TEXT_PREFIX : NULL, (int64_t)whole_text_length(header), wide ? 2 : 1};
+}
+
+#define HEADER_SPLIT(suffix, scan, wide, owned) \
+int rt_split_view_list_header##suffix(State *s, TextViewList *dst, const unsigned char *header, const unsigned char *separator, size_t length, int64_t limit) { \
+    if (!length) return failure(s, E_SEPARATOR); \
+    Pattern pattern = prepare_pattern((TextSpan){separator, (int64_t)length, wide ? 2 : 1}, scan, wide); \
+    return split_view_list(s, dst, header_span(header, wide), owned ? whole_text_owner(header) : NULL, &pattern, limit); \
+}
+HEADER_SPLIT(_owned, find_byte_baseline, false, true)
+HEADER_SPLIT(_owned_target, find_byte_target, false, true)
+HEADER_SPLIT(_owned_auto, select_find(s), false, true)
+HEADER_SPLIT(16_owned, NULL, true, true)
+HEADER_SPLIT(_static, find_byte_baseline, false, false)
+HEADER_SPLIT(_static_target, find_byte_target, false, false)
+HEADER_SPLIT(_static_auto, select_find(s), false, false)
+HEADER_SPLIT(16_static, NULL, true, false)
+#undef HEADER_SPLIT
+
+#define HEADER_LINES(suffix, wide, find, owned) \
+int rt_lines_view_list_header##suffix(State *s, TextViewList *dst, const unsigned char *header) { \
+    return lines_view_list(s, dst, header_span(header, wide), owned ? whole_text_owner(header) : NULL, wide, find); \
+}
+HEADER_LINES(_owned, false, byte_line, true)
+HEADER_LINES(8_owned, false, utf8_line, true)
+HEADER_LINES(16_owned, true, utf16_line, true)
+HEADER_LINES(_static, false, byte_line, false)
+HEADER_LINES(8_static, false, utf8_line, false)
+HEADER_LINES(16_static, true, utf16_line, false)
+#undef HEADER_LINES
 
 static TextBytes view_list_cell(const Allocation *array, size_t index) {
     TextBytes part;
@@ -169,33 +200,52 @@ int rt_get_view_list(State *s, Value *dst, const TextViewList *list, const Value
     return OK;
 }
 
-int rt_join_view_list(State *s, Value *dst, const TextViewList *list, Value *separator, unsigned info) {
+static int join_view_list_header(State *s, unsigned char **dst, const TextViewList *list,
+                                 const unsigned char *separator, size_t separator_length, bool wide) {
     size_t length = 0, count = list->length;
-    Value sep = *separator;
     Allocation *array = list->allocation;
     for (size_t j = 0; j < count; ++j) {
         length += view_list_cell(array, j).length;
-        if (j) length += (size_t)sep.length;
+        if (j) length += separator_length;
         if (length > MAX_LENGTH) return failure(s, E_MEMORY);
     }
-    Type type = wide_string((info >> 8) & ~LIST) ? UTF16 : STR;
-    size_t width = text_width(type);
-    Value out = {0};
-    if (allocate_value(s, &out, length, type)) return ERROR;
-    unsigned char *p = data(out);
+    size_t width = wide ? 2 : 1, bytes;
+    if (!checked_text_storage(length, width, &bytes)) return failure(s, E_MEMORY);
+    Allocation *owner = acquire(s, bytes);
+    if (!owner) return failure(s, E_MEMORY);
+    unsigned char *out = owner->data, *p = whole_text_chars(out);
     for (size_t j = 0; j < count; ++j) {
         if (j) {
-            copy_elements(p, sep, width);
-            p += sep.length * width;
+            move_bytes(p, separator, separator_length * width);
+            p += separator_length * width;
         }
         TextBytes part = view_list_cell(array, j);
         move_bytes(p, (const void *)part.address, part.length * width);
         p += part.length * width;
     }
-    out.length = (int64_t)length;
-    replace(dst, out);
+    __builtin_memcpy(out, &length, TEXT_PREFIX);
+    if (wide) store_unit16(p, 0);
+    else *p = 0;
+    release_whole_text(*dst);
+    *dst = out;
     return OK;
 }
+
+#define VIEW_JOIN(suffix, wide) \
+int rt_join_view_list_header##suffix(State *s, unsigned char **dst, const TextViewList *list, const unsigned char *separator, size_t length) { \
+    return join_view_list_header(s, dst, list, separator, length, wide); \
+} \
+int rt_join_view_list##suffix(State *s, Value *dst, const TextViewList *list, const unsigned char *separator, size_t length) { \
+    unsigned char *header = NULL; \
+    if (join_view_list_header(s, &header, list, separator, length, wide)) return ERROR; \
+    Value out = {.bits = (uintptr_t)whole_text_chars(header), .owner = whole_text_owner(header), \
+                 .length = (int64_t)whole_text_length(header), .stride = wide ? 2 : 1}; \
+    replace(dst, out); \
+    return OK; \
+}
+VIEW_JOIN(, false)
+VIEW_JOIN(16, true)
+#undef VIEW_JOIN
 
 int rt_leave_view_lists_plain(State *s, Value *frame, size_t slots, size_t views) {
     release_view_list_frame(frame + slots, views);

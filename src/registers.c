@@ -2769,6 +2769,25 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             } else if (whole_owner && packed_lists && packed_reduction(op)) {
                 ranges[op->a].pinned = true;
                 touch(&ranges[op->dst], pc, block + 1, weight, true);
+            } else if (whole_owner && op->op == STRING_OP && (op->imm & 255) == JOIN && fn->storage[op->a].view_list_home) {
+                Range *r = &ranges[op->dst];
+                unsigned width = (unsigned)text_width((op->imm >> 8) & ~LIST);
+                text_slot_width(fn, ranges, op->dst, width);
+                text_slot_width(fn, ranges, op->b, width);
+                ranges[op->a].pinned = true;
+                ranges[op->b].text_use = true;
+                r->text_owned = r->text_use = true;
+                if (r->text_literal || r->scalar || r->pinned) r->pinned = true;
+                else fn->storage[op->dst].text_home = TEXT_HOME_OWNED;
+            } else if (whole_owner && op->op == STRING_OP && fn->storage[op->dst].view_list_home) {
+                ranges[op->dst].pinned = true;
+                ranges[op->a].text_use = true;
+                text_slot_width(fn, ranges, op->a, (unsigned)text_width(op->imm >> 8));
+                if (op->b) {
+                    ranges[op->b].text_use = true;
+                    text_slot_width(fn, ranges, op->b, (unsigned)text_width(op->imm >> 8));
+                }
+                if (op->c) touch(&ranges[op->c], pc, block, weight, false);
             } else if (whole_owner && whole_text_predicate(fn, op)) {
                 ranges[op->a].text_use = ranges[op->b].text_use = true;
                 touch(&ranges[op->dst], pc, block + 1, weight, true);
@@ -4012,14 +4031,13 @@ static bool view_list_type(Type type) {
 }
 
 static bool view_list_producer(Instance *fn, Instruction *op) {
-    if (op->op != STRING_OP || op->dst <= fn->arguments || op->native || path_indices(op)) return false;
+    if (op->op != STRING_OP || op->dst <= fn->arguments || direct(op) || path_indices(op)) return false;
     unsigned method = op->imm & 255;
-    return (method == SPLIT || method == LINES) && !fn->storage[op->a].text_home &&
-           !fn->storage[op->b].text_home && !fn->storage[op->c].text_home;
+    return method == SPLIT || method == LINES;
 }
 
 static bool view_list_copy(Instance *fn, Instruction *op) {
-    return op->op == COPY && !op->native && view_list_type(instruction_type(op->imm)) &&
+    return op->op == COPY && !direct(op) && view_list_type(instruction_type(op->imm)) &&
            value_slots(op->imm) == 1 && op->a > fn->arguments && op->dst > fn->arguments &&
            !op->b && !op->c && !op->target && !op->reasons;
 }
@@ -4029,7 +4047,10 @@ static bool view_list_homes(Instance *fn, Range *ranges) {
     for (Instruction *op = fn->first; op; op = op->next)
         if (view_list_producer(fn, op)) producers = true;
     if (!producers || fn->pointers || fn->resources) return false;
-    TextOrigin *groups = allocate((size_t)fn->slots * sizeof(*groups));
+    TextOrigin local_groups[32], *groups = local_groups;
+    size_t size = (size_t)fn->slots * sizeof(*groups);
+    if (fn->slots > 32) groups = allocate(size);
+    else memset(groups, 0, size);
     for (int j = 0; j < fn->slots; ++j) groups[j].parent = j;
     for (Instruction *op = fn->first; op; op = op->next)
         if (view_list_copy(fn, op)) text_origin_link(groups, op->dst, op->a);
@@ -4046,11 +4067,10 @@ static bool view_list_homes(Instance *fn, Range *ranges) {
             fixed_block_range(groups, fn->slots, op->c, 1);
             continue;
         }
-        bool length = op->op == LENGTH && op->native;
-        bool check = op->op == CHECK_INDEX && op->native;
-        bool get = op->op == GET && !op->native && view_list_type(instruction_type(op->imm));
-        bool join = op->op == STRING_OP && (op->imm & 255) == JOIN && !op->native &&
-                    !fn->storage[op->dst].text_home && !fn->storage[op->b].text_home;
+        bool length = op->op == LENGTH && direct(op);
+        bool check = op->op == CHECK_INDEX && direct(op);
+        bool get = op->op == GET && !direct(op) && view_list_type(instruction_type(op->imm));
+        bool join = op->op == STRING_OP && (op->imm & 255) == JOIN && !direct(op);
         bool read = (length || check || get || join) && !path_indices(op) && !op->c;
         int second = op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
                      op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
@@ -4101,11 +4121,24 @@ static void view_list_spans(Instance *fn, Range *ranges) {
     }
     if (!any) return;
     size_t slots = (size_t)fn->slots;
-    TextOrigin *groups = allocate(slots * sizeof(*groups));
-    LocalTextLoan *loans = allocate(slots * sizeof(*loans));
-    LocalTextLoan *owners = allocate(slots * sizeof(*owners));
-    unsigned char *widths = allocate(slots);
-    int *rewind = allocate(((size_t)operations + 1) * sizeof(*rewind));
+    TextOrigin local_groups[32], *groups = local_groups;
+    LocalTextLoan local_loans[32], local_owners[32], *loans = local_loans, *owners = local_owners;
+    unsigned char local_widths[32], *widths = local_widths;
+    int local_rewind[128], *rewind = local_rewind;
+    if (slots > 32) {
+        groups = allocate(slots * sizeof(*groups));
+        loans = allocate(slots * sizeof(*loans));
+        owners = allocate(slots * sizeof(*owners));
+        widths = allocate(slots);
+    } else {
+        memset(groups, 0, slots * sizeof(*groups));
+        memset(loans, 0, slots * sizeof(*loans));
+        memset(owners, 0, slots * sizeof(*owners));
+        memset(widths, 0, slots);
+    }
+    size_t rewind_bytes = ((size_t)operations + 1) * sizeof(*rewind);
+    if (operations >= 128) rewind = allocate(rewind_bytes);
+    else memset(rewind, 0, rewind_bytes);
     for (int j = 0; j < fn->slots; ++j) groups[j].parent = j;
     for (Instruction *op = fn->first; op; op = op->next)
         if (view_span_copy(fn, op)) text_origin_link(groups, op->dst, op->a);
@@ -4201,13 +4234,19 @@ void assign_storage(Instance *fn, Program *program) {
             borrowed_list_layout(&fn->storage[j], typed_list_width(fn, j - 1));
     }
     fn->no_calls = !fn->resources && !program->has_tasks;
+    bool view_lists = program->arch == ARCH_AMD64 && !program->coverage && !program->testing &&
+                      view_list_homes(fn, ranges);
     LoopWindow *loops;
     bool leaf = true, drops = false;
     bool vectors = usage(fn, ranges, &loops, &leaf, &drops, program->arch == ARCH_AMD64 && !program->coverage);
     select_fixed_arrays(fn, ranges, program);
     select_raw_task_handles(fn, ranges, program);
-    if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing) {
-        if (view_list_homes(fn, ranges)) view_list_spans(fn, ranges);
+    if (view_lists) {
+        for (int j = fn->arguments + 1; j < fn->slots; ++j)
+            if (fn->storage[j].view_list_home && (ranges[j].scalar || ranges[j].group || ranges[j].compact_word ||
+                fn->storage[j].text_home || compact_list_storage(&fn->storage[j]) || fn->storage[j].fixed_array))
+                fatal("mixed typed text view list layout");
+        view_list_spans(fn, ranges);
     }
     for (int j = 1; j <= fn->arguments; ++j)
         if (typed_fixed_argument(fn, j - 1)) fn->storage[j].fixed_count = fixed_parameter_count(fn, j - 1);

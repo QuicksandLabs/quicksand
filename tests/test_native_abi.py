@@ -45,6 +45,53 @@ print(parts.len(),alias[0],parts[-1],alias[1].len())
             self.assertIn("<rt_leave_view_lists", asm)
         self.assertIn(b"OutOfBounds", self.command("run", stdin=b"single\n", status=1).stderr)
 
+    def test_native_header_and_generic_view_sources(self):
+        self.source("""
+parts="a,b,c".split(",")
+print(parts.len(),parts[0],parts[-1])
+""")
+        self.assertEqual(self.command("run").stdout,b"3 a c\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_split_view_list_header_static",asm)
+        self.source("""
+text=read_line(stdin)
+parts=text.split(",")
+print(parts.len(),parts[0],parts[-1])
+""")
+        self.assertEqual(self.command("run",stdin=b"a,b,c\n").stdout,b"3 a c\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_input_whole>",asm)
+        self.assertIn(b"<rt_split_view_list_header_owned",asm)
+        self.source("""
+text=read_line(stdin)
+view=text[1:-1]
+parts=view.split(",")
+print(parts.len(),parts[0],parts[-1])
+""")
+        self.assertEqual(self.command("run",stdin=b"xa,b,cy\n").stdout,b"3 a c\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_split_view_list",asm)
+        self.assertNotIn(b"<rt_split_view_list_header",asm)
+
+    def test_native_split_separator_and_limit_packets(self):
+        self.source("""
+text=read_line(stdin)
+separator=read_line(stdin)
+for limit in [0,1,2,-1] {
+    parts=text.split(separator,limit)
+    print(parts.len(),parts[-1])
+}
+""")
+        self.assertEqual(self.command("run",stdin=b"a::b::c\n::\n").stdout,b"1 a::b::c\n2 b::c\n3 c\n3 c\n")
+        self.source("""
+text=utf16(read_line(stdin))
+separator=utf16(read_line(stdin))
+parts=text.split(separator,1)
+print(parts.len(),utf8(parts[0]),utf8(parts[-1]))
+""")
+        self.assertEqual(self.command("run",stdin=b"a::b::c\n::\n").stdout,b"2 a b::c\n")
+        self.assertIn(b"<rt_split_view_list_header16_owned>",self.command("build","--no-cache","--asm").stdout)
+
     def test_compact_unicode_line_view_lists(self):
         self.source("""
 text=utf8(read_line(stdin))
@@ -52,14 +99,14 @@ parts=text.lines()
 print(parts.len(),parts[0],parts[-1])
 """)
         self.assertEqual(self.command("run", stdin="abc\u2028def\n".encode()).stdout, b"2 abc def\n")
-        self.assertIn(b"<rt_lines_view_list8>", self.command("build", "--no-cache", "--asm").stdout)
+        self.assertIn(b"<rt_lines_view_list_header8_owned>", self.command("build", "--no-cache", "--asm").stdout)
         self.source("""
 text=utf16(read_line(stdin))
 parts=text.lines()
 print(parts.len(),utf8(parts[0]),utf8(parts[-1]))
 """)
         self.assertEqual(self.command("run", stdin="abc\u0085def\n".encode()).stdout, b"2 abc def\n")
-        self.assertIn(b"<rt_lines_view_list16>", self.command("build", "--no-cache", "--asm").stdout)
+        self.assertIn(b"<rt_lines_view_list_header16_owned>", self.command("build", "--no-cache", "--asm").stdout)
 
     def test_compact_view_list_loop_and_failure_cleanup(self):
         self.source("""
@@ -92,6 +139,18 @@ print(total)
         self.assertIn(b"<rt_split_view_list", asm)
         self.assertNotIn(b"<rt_get_view_span>", asm)
         self.assertNotIn(b"<rt_get_view_list>", asm)
+
+    def test_reverse_iterator_borrows_native_text_view_cells(self):
+        self.source("""
+text=read_line(stdin)
+parts=text.split(",")
+for part in parts.reverse_iter() { print(part) }
+""")
+        self.assertEqual(self.command("run",stdin=b"a,b,c\n").stdout,b"c\nb\na\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_split_view_list_header_owned",asm)
+        self.assertNotIn(b"<rt_get_view_list>",asm)
+        self.assertNotIn(b"<rt_get_view_span>",asm)
 
     def test_direct_view_span_bounds_preserve_recovery(self):
         self.source("""
@@ -158,7 +217,15 @@ print(parts.join("/"))
         self.assertEqual(self.command("run", stdin=b"a,b,c\n").stdout, b"a/b/c\n")
         asm = self.command("build", "--no-cache", "--asm").stdout
         self.assertIn(b"<rt_split_view_list", asm)
-        self.assertIn(b"<rt_join_view_list>", asm)
+        self.assertIn(b"<rt_join_view_list_header>", asm)
+        self.source("""
+text=utf16(read_line(stdin))
+parts=text.split(utf16(","))
+joined=parts.join(utf16("/"))
+print(utf8(joined),joined.len())
+""")
+        self.assertEqual(self.command("run",stdin=b"a,b,c\n").stdout,b"a/b/c 5\n")
+        self.assertIn(b"<rt_join_view_list_header16>",self.command("build","--no-cache","--asm").stdout)
         self.source("""
 text=read_line(stdin)
 parts=text.split(",")

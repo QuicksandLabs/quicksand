@@ -2613,15 +2613,34 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     size_t selected;
     if (op->op == STRING_OP && e->function->storage[op->dst].view_list_home) {
         Type text = unqualified(op->imm >> 8);
+        unsigned source = e->function->storage[op->a].text_home;
+        if (source == TEXT_HOME_SPAN || source == TEXT_HOME_SLICE)
+            fatal("view list source needs an owning or static header");
+        unsigned group = source == TEXT_HOME_OWNED ? 1 : source ? 2 : 0;
+        unsigned encoding = wide_string(text) ? 2 : text == UTF8 ? 1 : 0;
         if ((op->imm & 255) == SPLIT) {
-            static const size_t splits[] = {rt_split_view_list, rt_split_view_list_target, rt_split_view_list_auto};
-            selected = wide_string(text) ? rt_split_view_list16 : splits[text_variant(e, narrow_helper(e, op))];
-        } else selected = wide_string(text) ? rt_lines_view_list16 : text == UTF8 ? rt_lines_view_list8 : rt_lines_view_list;
+            static const size_t splits[][4] = {
+                {rt_split_view_list, rt_split_view_list_target, rt_split_view_list_auto, rt_split_view_list16},
+                {rt_split_view_list_header_owned, rt_split_view_list_header_owned_target, rt_split_view_list_header_owned_auto, rt_split_view_list_header16_owned},
+                {rt_split_view_list_header_static, rt_split_view_list_header_static_target, rt_split_view_list_header_static_auto, rt_split_view_list_header16_static}
+            };
+            selected = splits[group][encoding == 2 ? 3 : text_variant(e, narrow_helper(e, op))];
+        } else {
+            static const size_t lines[][3] = {
+                {rt_lines_view_list, rt_lines_view_list8, rt_lines_view_list16},
+                {rt_lines_view_list_header_owned, rt_lines_view_list_header8_owned, rt_lines_view_list_header16_owned},
+                {rt_lines_view_list_header_static, rt_lines_view_list_header8_static, rt_lines_view_list_header16_static}
+            };
+            selected = lines[group][encoding];
+        }
     } else if (op->op == GET && e->function->storage[op->a].view_list_home)
         selected = e->function->storage[op->dst].text_home == TEXT_HOME_SPAN ? rt_get_view_span : rt_get_view_list;
-    else if (op->op == STRING_OP && (op->imm & 255) == JOIN && e->function->storage[op->a].view_list_home)
-        selected = rt_join_view_list;
-    else selected = select_helper(e, op, helpers[op->op]);
+    else if (op->op == STRING_OP && (op->imm & 255) == JOIN && e->function->storage[op->a].view_list_home) {
+        bool wide = wide_string((op->imm >> 8) & ~LIST);
+        bool header = e->function->storage[op->dst].text_home == TEXT_HOME_OWNED;
+        selected = header ? (wide ? rt_join_view_list_header16 : rt_join_view_list_header) :
+                            (wide ? rt_join_view_list16 : rt_join_view_list);
+    } else selected = select_helper(e, op, helpers[op->op]);
     if (op->op == NODE_NEW && op->node_layout) selected = rt_node_new_owned;
     if (op->op == POOL_NEW && op->node_layout) selected = rt_pool_new_owned;
     if (op->op == NODE_FREE && op->imm) selected = rt_node_free_owned;
@@ -2652,7 +2671,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         encode(e, 0x48, 0x85, 0xc0);
         branch(e, 0x84, op->target);
     }
-    runtime_context(e, op);
+    bool split_view = op->op == STRING_OP && (op->imm & 255) == SPLIT && e->function->storage[op->dst].view_list_home;
+    if (split_view) {
+        if (op->pins) preserve_pins(e, op->pins, false);
+        load_scalar(e, AX, op->c);
+        context(e);
+    } else runtime_context(e, op);
     if (depth && !output) encode(e, 0x48, 0x89, 0xc6);
     else address(e, 6, op->dst);
     if (op->op == TEXT || op->op == TEXT16)
@@ -2668,7 +2692,19 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         frame_access(e, 0x89, DX, op->scratch);
         address(e, 2, op->a);
     } else if (depth && output) encode(e, 0x48, 0x89, 0xc2);
+    else if (op->op == STRING_OP && e->function->storage[op->dst].view_list_home && e->function->storage[op->a].text_home)
+        whole_text_pointer(e, DX, op->a);
     else address(e, 2, op->a);
+    bool join_view = op->op == STRING_OP && (op->imm & 255) == JOIN && e->function->storage[op->a].view_list_home;
+    if (split_view || join_view || (op->op == STRING_OP && (op->imm & 255) == LINES && e->function->storage[op->dst].view_list_home)) {
+        if (split_view || join_view) text_span_words(e, op->b, CX, 8);
+        if (split_view) {
+            move_scalar(e, 9, AX, false);
+        }
+        invoke_helper(e, op, selected);
+        check(e, op->target);
+        return;
+    }
     if ((op->op == NODE_NEW || op->op == POOL_NEW) && op->node_layout) {
         literal_address(e, CX, (const char *)op->node_layout, node_layout_bytes(op->node_layout->count));
     } else if (op->op == TEXT_FORMAT) {

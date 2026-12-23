@@ -835,3 +835,9 @@ theorem textViewListAddressBounds (count index : Nat) (inside : index < count) :
 
 theorem intervalMembershipNegated (x low high : Int) :
     ¬ (low ≤ x ∧ x ≤ high) ↔ x < low ∨ high < x := by omega
+
+theorem contiguousTextViewPartWithinSource (start count length width : Nat)
+    (within : start + count ≤ length) :
+    start * width + count * width ≤ length * width := by
+  rw [← Nat.add_mul]
+  exact Nat.mul_le_mul_right width within

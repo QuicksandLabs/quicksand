@@ -15,4 +15,8 @@ static inline size_t view_list_address_offset(size_t index) {
     return ALLOCATION_HEADER + view_list_payload(index);
 }
 
+static inline size_t view_part_byte_offset(size_t start, size_t width) {
+    return start * width;
+}
+
 #endif
