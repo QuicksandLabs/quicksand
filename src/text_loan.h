@@ -3,6 +3,12 @@
 
 #include <stdbool.h>
 
+/* Definite owner liveness across a forward control-flow join.
+ * 0 is unreachable, 1 may be dead, 2 is definitely live. */
+static inline void text_owner_flow_merge(unsigned char *state, unsigned char incoming) {
+    if (incoming && (!*state || incoming < *state)) *state = incoming;
+}
+
 static inline void text_loan_rewinds(int *rewind, int operations) {
     for (int j = 1; j <= operations; ++j)
         if (rewind[j - 1] > rewind[j]) rewind[j] = rewind[j - 1];

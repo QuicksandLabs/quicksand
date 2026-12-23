@@ -1531,6 +1531,16 @@ consume() {{
 }}
 consume()
 """, f"{(2 * loops) & 0x7fffffff}\n".encode()),
+        "native-branch-subview-frames": Case(f"""
+noinline join(utf8 a, utf8 b) {{ return a+b }}
+noinline measure(utf8 a, utf8 b, int n) {{
+    text = join(a,b)
+    match text[:n] {{ err(_) => {{ return text.len() }} ok(value) => {{ return value.len()+text.len() }} }}
+}}
+int64 total = 0
+for i in 1..{loops} {{ total += measure("hé","llo",(i & 1)+2) }}
+print(total)
+""", f"{(loops // 2)*15 + (loops % 2)*9}\n".encode()),
         "native-call-result-subview-frames": Case(f"""
 noinline join(str a, str b) {{ return a+b }}
 noinline measure(str a, str b, int n) {{ return join(a,b)[:n][1:].len() }}

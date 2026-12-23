@@ -92,6 +92,7 @@ def commands(tool, large):
         yield [*checked, "--multi-property", "-D", f"WINDOW_LIMIT={16 if large else 8}", "tests/verification/borrowed_windows.c"]
         yield [*checked, "--multi-property", "-D", f"TEXT_WINDOW_LIMIT={16 if large else 8}", "tests/verification/borrowed_text_windows.c"]
         yield [*checked, "--multi-property", "-D", f"LOAN_OPS={7 if large else 5}", "tests/verification/text_loans.c"]
+        yield [*checked, "--multi-property", "-D", f"LOAN_OPS={7 if large else 5}", "tests/verification/text_owner_flow.c"]
         yield [*checked, "--multi-property", "-D", f"FORMAT_PART_LIMIT={16 if large else 8}", "tests/verification/formats.c"]
         for width in (0, 1, 2, 4, 8):
             yield [*checked, "--multi-property", "-D", f"SLICE_WIDTH={width}", "tests/verification/slices.c"]

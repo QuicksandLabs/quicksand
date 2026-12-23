@@ -2506,7 +2506,7 @@ static void borrowed_text_homes(Instance *fn, Range *ranges) {
 
 typedef struct {
     int owner, first, last, write, drop;
-    bool blocked;
+    bool blocked, interference;
 } LocalTextLoan;
 
 static unsigned text_loan_home(Instance *fn, const unsigned char *kinds, int slot) {
@@ -2527,6 +2527,70 @@ static void record_text_loan(Instance *fn, const unsigned char *kinds, TextOrigi
         if (!loan->first) loan->first = pc;
         loan->last = pc;
     }
+}
+
+/* A lexical interval may contain a DROP on an error arm that never
+ * reaches a later successful view use. For a single defining owner and
+ * an acyclic graph, check definite owner liveness on each actual edge.
+ * A failed definition leaves the incoming state unchanged. This does
+ * not lengthen a lifetime or add runtime storage. */
+static bool view_loan_range(Instance *fn, const unsigned char *kinds, TextOrigin *groups,
+                            int root, int first, int count) {
+    if (!first) return false;
+    if (first < 0 || first >= fn->slots || count < 0 || count > fn->slots - first)
+        fatal("invalid forward text loan range");
+    for (int j = first; j < first + count; ++j)
+        if (text_loan_home(fn, kinds, j) == TEXT_HOME_SLICE &&
+            text_origin_root(groups, j) == root) return true;
+    return false;
+}
+
+static bool forward_text_loan(Instance *fn, const unsigned char *kinds, TextOrigin *groups,
+                              int root, int owner, int operations, size_t *budget) {
+    if (fn->pointers || fn->resources || fn->tail_slots || fn->tail_loop ||
+        owner <= fn->arguments || operations < 0 || (size_t)operations > *budget) return false;
+    *budget -= (size_t)operations;
+    unsigned definitions = 0;
+    int pc = 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        if (op->target && op->op != LABEL && op->target->position <= (size_t)pc) return false;
+        if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
+        if (op->dst && op->dst <= owner && owner - op->dst < argument_outputs(op)) ++definitions;
+    }
+    if (definitions != 1 || pc != operations) return false;
+    // No runtime tag: these are compiler facts, 0 unreachable, 1 maybe
+    // dead, 2 definitely live from the sole successful definition.
+    unsigned char *states = allocate((size_t)operations + 2);
+    states[1] = 1;
+    pc = 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        unsigned char live = states[pc];
+        if (!live) continue;
+        if (op->target && op->op != LABEL) {
+            size_t target = op->target->position;
+            if (target > (size_t)operations) return false;
+            text_owner_flow_merge(states + target, live);
+        }
+        if (op->op == DROP) {
+            if (op->dst == owner) live = 1;
+        } else if (op->op != IF_TAG && op->op != IF_REASON && op->op < KEEP_ALIVE) {
+            int outputs = argument_outputs(op);
+            int other = op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
+                        op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+            int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+            if ((view_loan_range(fn, kinds, groups, root, op->dst, outputs) ||
+                 view_loan_range(fn, kinds, groups, root, op->a, argument_inputs(op)) ||
+                 view_loan_range(fn, kinds, groups, root, op->b, other) ||
+                 view_loan_range(fn, kinds, groups, root, op->c, third)) && live != 2)
+                return false;
+            if (op->dst && op->dst <= owner && owner - op->dst < outputs) live = 2;
+        }
+        if (op->op != JUMP && op->op != FAIL && op->op != PROPAGATE && op->op != FINISH)
+            text_owner_flow_merge(states + pc + 1, live);
+    }
+    return true;
 }
 
 /* The same lifetime proof is used before an interprocedural unique
@@ -2597,18 +2661,26 @@ static bool *prove_local_text_views(Instance *fn, int operations, const unsigned
             LocalTextLoan *loan = &loans[text_origin_root(groups, j)];
             if (loan->owner != j || !loan->first) continue;
             text_loan_owner_event(loan->first, loan->last, pc, op->op == DROP,
-                                  &loan->write, &loan->drop, &loan->blocked);
+                                  &loan->write, &loan->drop, &loan->interference);
         }
     }
     text_loan_rewinds(rewind, operations);
     bool *borrowed = allocate((size_t)fn->slots * sizeof(*borrowed));
+    unsigned char *proven = allocate((size_t)fn->slots);
+    size_t budget = 65536;
     for (int j = 1; j < fn->slots; ++j) {
         if (text_loan_home(fn, kinds, j) != TEXT_HOME_SLICE) continue;
-        LocalTextLoan *loan = &loans[text_origin_root(groups, j)];
-        if (!loan->owner || loan->blocked ||
-            !text_loan_interval(loan->first, loan->last, loan->write, loan->drop,
-                                rewind[loan->write], rewind[loan->last])) continue;
-        borrowed[j] = true;
+        int root = text_origin_root(groups, j);
+        LocalTextLoan *loan = &loans[root];
+        if (!loan->owner || loan->blocked) continue;
+        if (!proven[root]) {
+            bool lexical = !loan->interference &&
+                text_loan_interval(loan->first, loan->last, loan->write, loan->drop,
+                                   rewind[loan->write], rewind[loan->last]);
+            proven[root] = lexical || forward_text_loan(fn, kinds, groups, root, loan->owner,
+                                                        operations, &budget) ? 2 : 1;
+        }
+        borrowed[j] = proven[root] == 2;
     }
     return borrowed;
 }

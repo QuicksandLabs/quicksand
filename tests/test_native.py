@@ -888,9 +888,8 @@ cut("abc","def",5)
         listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertNotIn(b"<rt_move_view_text_owned_whole>", listing)
         self.assertNotIn(b"<rt_move_view_text_owned_slice>", listing)
-        report = self.command("lower").stdout
-        self.assertEqual(report.count(b"16-byte borrowed text subview"), 2)
-        self.assertIn(b"statically unique result owner", report)
+        self.assertGreaterEqual(listing.count(b"<rt_view_text_span>"), 2)
+        self.assertIn(b"<rt_move_unique_whole_text>", listing)
         for helper in (b"<rt_copy_whole_text>", b"<rt_move_whole_text>", b"<rt_drop_whole_text>", b"<rt_drop_slice>"):
             self.assertNotIn(helper, listing)
         self.assertEqual(self.command("run").stdout, b"bcde\n")
@@ -904,7 +903,10 @@ cut(utf8 a, utf8 b, int n) {
 cut("hé","llo",2)
 cut("hé","llo",3)
 """)
-        self.assertIn(b"16-byte owned text slice", self.command("lower").stdout)
+        report = self.command("lower").stdout
+        self.assertIn(b"16-byte borrowed text subview", report)
+        self.assertIn(b"statically unique result owner", report)
+        self.assertNotIn(b"16-byte owned text slice", report)
         self.assertEqual(self.command("run").stdout, "InvalidEncoding\nhéllo\nhé\nhéllo\n".encode())
 
     def test_local_borrowed_text_nested_windows_against_byte_slices(self):
