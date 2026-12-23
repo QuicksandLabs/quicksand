@@ -94,6 +94,82 @@ main() { print(tile(), dynamic()) }
         self.source("bad(int n) { return comptime n+1 }\nprint(bad(1))")
         self.assertIn(b"deterministic constant", self.command("check", status=1).stderr)
 
+    def test_linked_node_pool_allocators_and_nullable_head_constraints(self):
+        source = """
+struct Node { int val; Node *? next; Node *? prev; links next <-> prev }
+struct Ring { pool(Node) nodes; Node *? head }
+noinline standalone(int x) {
+    nodes = pool(Node)
+    a = new(nodes) Node{val=x,next=none}
+    result = a->val
+    free(a)
+    return result
+}
+noinline region(int x) {
+    owner = arena()
+    a = new(owner) Node{x}
+    return a->val
+}
+noinline push(Ring *r, int v) {
+    n = new(r->nodes) Node{v}
+    h = r->head
+    if h == none {
+        n->next = n
+        r->head = n
+    } else {
+        p = h->prev
+        if p != none {
+            p->next = n
+            n->next = h
+        }
+    }
+}
+noinline remove(Ring *r, Node *n) {
+    p = n->prev
+    q = n->next
+    if p != none && p != n { p->next = q }
+    if r->head == n { r->head = q if q != n else none }
+    free(n)
+}
+ring = Ring()
+push(&ring, 10)
+push(&ring, 20)
+for i in 1..2 {
+    n = ring.head
+    if n != none { print(n->val); remove(&ring,n) }
+}
+print(ring.head == none,standalone(42),region(19))
+noinline cycles(int count) heap(1KiB) {
+    r=Ring()
+    for i in 1..count {
+        push(&r,i)
+        h=r.head
+        if h != none { assert h->val == i; remove(&r,h) }
+    }
+    return r.head == none
+}
+print(cycles(20))
+"""
+        self.source(source)
+        expected = b"10\n20\ntrue 42 19\ntrue\n"
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, expected)
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        self.assertIn(b"OutOfMemory", self.report(source, "push").stdout)
+        self.assertNotIn(b"outcomes none", self.report(source, "remove").stdout)
+        # The algebraic conversion never authorizes an unchecked nullable
+        # pointer: the normal static presence checker must reject this.
+        self.source(source + "\nbad(Ring *r) { h=r->head; remove(r,h) }\nbad(&ring)")
+        self.assertIn(b"cannot convert Node *? to Node *", self.command("check", status=1).stderr)
+        invalid = """
+struct Node { Node *? next; Node *? prev; links next <-> prev }
+struct Other { Other *? next; Other *? prev; links next <-> prev }
+bad() { nodes=pool(Node); n=new(nodes) Other{}; free(n) }
+"""
+        self.assertIn(b"node type does not match its pool", self.report(invalid,"bad",1).stderr)
+
     def test_vector_lane_types_arithmetic_masks_and_intrinsics_infer(self):
         self.source("""
 work(float4 a, float4 b) {

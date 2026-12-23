@@ -22,7 +22,7 @@ noinline inspect() {
 }
 inspect()
 """)
-        self.assertEqual(self.command("run").stdout, b"true true true true\n")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"true true true true\n")
         listing = self.command("build", "--asm", "--no-cache").stdout
         for helper in (b"rt_available", b"rt_random", b"rt_cpu_here"):
             self.assertIn(b"<" + helper + b"_native>", listing)

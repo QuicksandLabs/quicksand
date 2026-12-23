@@ -708,6 +708,27 @@ TypeTermId type_quantity_to(TypeSolver *s, TypeTermId receiver, Unit *unit, unsi
     return result;
 }
 
+/* A none in an explicitly typed storage context is a nullable linked
+ * pointer value only when that context is a nullable linked pointer.
+ * Otherwise it is an absent outcome, not a zero pointer. */
+TypeTermId type_nullable_choice(TypeSolver *s, TypeTermId success, TypeTermId expected,
+                                EffectRowId effects, Module *module, Token *site) {
+    TypeTermId result = type_operator(s, POS, success, expected, true, module, site);
+    s->last_operation->nullable_choice = true;
+    type_operator_effect_row(s, effects);
+    return result;
+}
+
+/* Conversion to a nonnullable linked-node parameter is subject to the
+ * concrete branch/presence proof. It is not a general optional-to-required
+ * subtype and does not generate an implicit runtime check. */
+TypeTermId type_link_presence(TypeSolver *s, TypeTermId pointer, TypeTermId expected,
+                               Module *module, Token *site) {
+    TypeTermId result = type_operator(s, POS, pointer, expected, true, module, site);
+    s->last_operation->link_presence = true;
+    return result;
+}
+
 TypeTermId type_contextual_join(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site) {
     TypeTermId result = type_operator(s, POS, left, right, true, module, site);
     s->last_operation->contextual_join = true;
@@ -1309,6 +1330,20 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
     Type left = type_single_atom(s, op->left);
     Type right = op->binary ? type_single_atom(s, op->right) : UNKNOWN;
     if (!left || (op->binary && !right)) return UNKNOWN;
+    if (op->link_presence) {
+        if (left == NEVER) return NEVER;
+        if (!linked_pointer(left) || !linked_pointer(right) || (right & OPTIONAL_POINTER) ||
+            !type_concrete_subtype(left & ~OPTIONAL_POINTER, right))
+            error(op->site, "incompatible linked node pointer in principal inference");
+        return right;
+    }
+    if (op->nullable_choice) {
+        if (!linked_pointer(right)) return left;
+        if (!(right & OPTIONAL_POINTER)) error(op->site, "none requires a nullable node pointer");
+        if (left != NEVER && !type_concrete_subtype(left, right))
+            error(op->site, "incompatible nullable node pointer in principal inference");
+        return right;
+    }
     if (op->label_count) {
         if (left == NEVER) return NEVER;
         Record *r = record(left);
@@ -1371,7 +1406,8 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
         return item;
     }
     if (op->address) {
-        if (pointer_type(left) || list_depth(left) || !plain_target(left))
+        if (pointer_type(left) || list_depth(left) ||
+            (!plain_target(left) && !(pool_layout(left) && !op->binary && !op->indexed_address)))
             error(op->site, "expected a pointer to a scalar or plain record");
         if (op->binary && (!pointer_type(right) || (right & OPTIONAL_POINTER) ||
                            pool_pointer(right) || linked_pointer(right)))
@@ -1522,7 +1558,7 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
 }
 
 static Function *body_operator_candidate(const TypeSolver *s, const TypeOperation *op, Type *arguments) {
-    if (op->method || op->index_read || op->index_write || op->cast_target || op->formatting || op->range || op->address || op->predicate_join || op->generator_sum || op->list_sum || op->prefetch || op->label_count || op->quantity_conversion || op->contextual_join || op->intrinsic_call) return NULL;
+    if (op->method || op->index_read || op->index_write || op->cast_target || op->formatting || op->range || op->address || op->predicate_join || op->generator_sum || op->list_sum || op->prefetch || op->label_count || op->nullable_choice || op->link_presence || op->quantity_conversion || op->contextual_join || op->intrinsic_call) return NULL;
     Type left = type_single_atom(s, op->left);
     Type right = op->binary ? type_single_atom(s, op->right) : UNKNOWN;
     left = refined_value((Ref){.type = left}).type;
@@ -1727,6 +1763,8 @@ static bool solve_operations(TypeSolver *s, bool provisional) {
         }
         if ((op->generator_sum || op->list_sum) && integer(result) && !(result & WRAP))
             type_reason_add(s, op->evaluation, 1u << P_OVERFLOW);
+        if (op->nullable_choice && op->has_evaluation && !linked_pointer(type_single_atom(s, op->right)))
+            type_reason_add(s, op->evaluation, ABSENT_MASK);
         if (op->label_count && op->has_evaluation && integer(type_single_atom(s, op->left)))
             type_reason_defer(s, op->evaluation, 1u << P_INDEX);
         if (op->prefetch && op->binary) {
@@ -2031,12 +2069,13 @@ static bool solve_nominal_field(TypeSolver *s, const TypeTerm *from, const TypeT
     if (from->kind != ATOM_SHAPE) return false;
     Record *r = record(from->atom);
     if (!r || (r->type != from->atom && !(vector_type(from->atom) && r->type == unqualified(from->atom))) ||
-        r->tag_type || r->capability || r->view_of || r->links || r->pool || r->destroyers || r->constrained ||
+        r->tag_type || r->capability || r->view_of || r->links || (r->pool && !r->pool->owner) || r->destroyers || r->constrained ||
         (r->application && (record_model(r) == r || r->application->open || r->active))) return false;
     int index = lookup_field(r, request->field);
     if (index < 0 && (r->properties || r->dynamic || r->base)) return false;
     if (index < 0) error(site, "algebraic inference requires field '%s'", request->field->text);
     const Field *field = &r->fields[index];
+    if (pool_layout(field->type)) error(site, "a pool field can only be used for allocation");
     if (field->name && field->scope != request->scope && private_name(field->name))
         error(site, "cannot access a private field in principal inference");
     if (request->writable && field->name && constant_name(field->name))
@@ -2062,8 +2101,10 @@ static void solve_pointer_field(TypeSolver *s, TypeTermId source, TypeTermId tar
     if (!node) {
         // Ordinary borrowed pointers project the pointee directly into the
         // existing nominal field constraint without a second intermediate
-        // dereference variable. Pool field rules are not inferred yet.
-        if (!pointer_type(pointer) || (pointer & OPTIONAL_POINTER) || pool_pointer(pointer))
+        // dereference variable. A pool-owner head field is likewise a
+        // statically typed nullable node pointer, not a movable pool value.
+        if (!pointer_type(pointer) || (pointer & OPTIONAL_POINTER) ||
+            (pool_pointer(pointer) && !pool_pointer(pointer)->owner))
             unsupported(site, "this borrowed pointer in principal inference");
         if (request.writable && (pointer & CONST_POINTER))
             error(site, "cannot write through a const pointer in principal inference");
@@ -2587,6 +2628,28 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
             s->nodes[bound.upper].term.indexed = true;
         } else if (b->term.kind == POINTER_FIELD_SHAPE) {
             solve_pointer_field(s, bound.lower, bound.upper, bound.site);
+        } else if (b->term.kind == POOL_ANCHOR_SHAPE) {
+            Type type = a->term.kind == ATOM_SHAPE ? a->term.atom : UNKNOWN;
+            Type owner = b->term.writable && pointer_type(type) ? pointee(type) : type;
+            if (record(owner)) value_slots(owner);
+            PoolLayout *layout = b->term.writable ? pool_pointer(type) : pool_layout(type);
+            if (!layout || (b->term.writable && (type & OPTIONAL_POINTER)))
+                error(bound.site, "expected a typed pool or arena");
+            if (b->term.writable && (type & CONST_POINTER))
+                error(bound.site, "cannot write through a const pool pointer");
+            if (layout->owner) {
+                if (!b->term.count) error(bound.site, "select a pool field of the owner");
+                int field = lookup_field(layout->record, b->term.field);
+                if (field < 0) error(bound.site, "unknown pool field");
+                Field selected = layout->record->fields[field];
+                if (private_name(selected.name) && selected.scope != b->term.scope)
+                    error(bound.site, "cannot access a private pool field");
+                layout = pool_layout(selected.type);
+                if (!layout) error(bound.site, "expected a pool field");
+            } else if (b->term.count) error(bound.site, "a standalone pool has no fields");
+            if (layout->node && layout->node->type != b->term.atom)
+                error(bound.site, "node type does not match its pool");
+            b->term.indexed = true;
         } else if (b->term.kind == LINK_POINTER_SHAPE) {
             Type type = a->term.kind == ATOM_SHAPE ? a->term.atom : UNKNOWN;
             if (!linked_pointer(type))
@@ -3155,6 +3218,18 @@ void type_require_link_pointer(TypeSolver *s, TypeTermId pointer, bool write, To
     type_require_subtype(s, pointer, id, site);
 }
 
+void type_require_pool_anchor(TypeSolver *s, TypeTermId owner, Type node, Token *field,
+                              bool indirect, Module *scope, Token *site) {
+    TypeTermId id = shape(s, POOL_ANCHOR_SHAPE, site);
+    TypeTerm *t = &s->nodes[id].term;
+    t->atom = node;
+    t->field = field ? field : site;
+    t->count = field != NULL;
+    t->writable = indirect;
+    t->scope = scope;
+    type_require_subtype(s, owner, id, site);
+}
+
 TypeTermId type_index_shape_many(TypeSolver *s, const TypeTermId *indices, unsigned count,
                                  TypeTermId result, bool write, bool membership, EffectRowId effects,
                                  Module *module, Token *site) {
@@ -3347,6 +3422,11 @@ void type_check_indexes(TypeSolver *s, bool concrete) {
         if (access->kind == DATABASE_OP_SHAPE || access->kind == DATABASE_ROW_SHAPE) {
             if (concrete && !access->indexed)
                 unsupported(access->field, "an unresolved database capability or schema in principal inference");
+            continue;
+        }
+        if (access->kind == POOL_ANCHOR_SHAPE) {
+            if (concrete && !access->indexed)
+                unsupported(access->field, "an unresolved pool allocator in principal inference");
             continue;
         }
         if (access->kind == POINTER_FIELD_SHAPE || access->kind == LINK_POINTER_SHAPE) {

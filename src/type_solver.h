@@ -15,7 +15,7 @@ typedef struct TypeOutcomeTerm {
 } TypeOutcomeTerm;
 
 typedef uint32_t TypeAtomSet;
-typedef enum { VARIABLE_SHAPE, ATOM_SHAPE, LITERAL_SHAPE, FUNCTION_SHAPE, FIELD_SHAPE, RECORD_SHAPE, LIST_SHAPE, TABLE_SHAPE, INDEX_SHAPE, TABLE_ITEMS_SHAPE, SLICE_SHAPE, DEREF_SHAPE, TUPLE_SHAPE, ITERABLE_SHAPE, GENERATOR_SHAPE, VARIANT_SHAPE, PATTERN_BIND_SHAPE, TYPE_LIST_SHAPE, APPLICATION_SHAPE, REST_SPREAD_SHAPE, SIZE_SHAPE, FIXED_GUARD_SHAPE, TEXT_CAPACITY_SHAPE, LAYOUT_SHAPE, CAPTURE_WRITE_SHAPE, TASK_SHAPE, COPY_EFFECT_SHAPE, KEYWORD_FIELD_SHAPE, PRINTABLE_SHAPE, REST_TUPLE_SHAPE, REFINEMENT_GUARD_SHAPE, POINTER_FIELD_SHAPE, LINK_POINTER_SHAPE, DATABASE_OP_SHAPE, DATABASE_ROW_SHAPE } TypeTermKind;
+typedef enum { VARIABLE_SHAPE, ATOM_SHAPE, LITERAL_SHAPE, FUNCTION_SHAPE, FIELD_SHAPE, RECORD_SHAPE, LIST_SHAPE, TABLE_SHAPE, INDEX_SHAPE, TABLE_ITEMS_SHAPE, SLICE_SHAPE, DEREF_SHAPE, TUPLE_SHAPE, ITERABLE_SHAPE, GENERATOR_SHAPE, VARIANT_SHAPE, PATTERN_BIND_SHAPE, TYPE_LIST_SHAPE, APPLICATION_SHAPE, REST_SPREAD_SHAPE, SIZE_SHAPE, FIXED_GUARD_SHAPE, TEXT_CAPACITY_SHAPE, LAYOUT_SHAPE, CAPTURE_WRITE_SHAPE, TASK_SHAPE, COPY_EFFECT_SHAPE, KEYWORD_FIELD_SHAPE, PRINTABLE_SHAPE, REST_TUPLE_SHAPE, REFINEMENT_GUARD_SHAPE, POINTER_FIELD_SHAPE, LINK_POINTER_SHAPE, POOL_ANCHOR_SHAPE, DATABASE_OP_SHAPE, DATABASE_ROW_SHAPE } TypeTermKind;
 
 typedef struct {
     Token *name, *site;
@@ -76,7 +76,7 @@ typedef struct TypeOperation {
     const TypeTermId *arguments;
     unsigned count, label_count;
     TypeTermId expected_join; /* term ID plus one, zero means no explicit context */
-    bool binary, formatting, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved, quantity_conversion, indexed_address, structural_method, contextual_join, text_conversion, intrinsic_call, vector_build, prefetch, list_sum, reassociate;
+    bool nullable_choice, link_presence, binary, formatting, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved, quantity_conversion, indexed_address, structural_method, contextual_join, text_conversion, intrinsic_call, vector_build, prefetch, list_sum, reassociate;
     uint8_t unit_mode;
     struct TypeOperation *next;
 } TypeOperation;
@@ -136,6 +136,7 @@ TypeTermId type_field(TypeSolver *s, Token *name, Module *scope, TypeTermId resu
 TypeTermId type_deref_shape(TypeSolver *s, TypeTermId result, bool write, Token *site);
 TypeTermId type_pointer_field(TypeSolver *s, Token *name, Module *scope, TypeTermId result, bool write);
 void type_require_link_pointer(TypeSolver *s, TypeTermId pointer, bool write, Token *site);
+void type_require_pool_anchor(TypeSolver *s, TypeTermId owner, Type node, Token *field, bool indirect, Module *scope, Token *site);
 TypeTermId type_database_operation(TypeSolver *s, TypeTermId receiver, TypeTermId result, Token *site);
 void type_require_database_row(TypeSolver *s, TypeTermId row, Token *site);
 TypeTermId type_index_shape_many(TypeSolver *s, const TypeTermId *indices, unsigned count,
@@ -169,6 +170,8 @@ TypeTermId type_fixed_text(TypeSolver *s, Type type, TypeTermId capacity, Token 
 TypeTermId type_iterable_shape(TypeSolver *s, TypeTermId element, EffectRowId effects, bool generator, Token *site);
 TypeTermId type_task_shape(TypeSolver *s, TypeTermId result, EffectRowId effects, Token *site);
 TypeTermId type_contextual_join(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site);
+TypeTermId type_nullable_choice(TypeSolver *s, TypeTermId success, TypeTermId expected, EffectRowId effects, Module *module, Token *site);
+TypeTermId type_link_presence(TypeSolver *s, TypeTermId pointer, TypeTermId expected, Module *module, Token *site);
 TypeTermId type_match_join(TypeSolver *s, const TypeTermId *arms, unsigned count, Module *module, Token *site);
 void type_expect_join(TypeSolver *s, TypeTermId result, TypeTermId expected);
 TypeTermId type_predicate_join(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site);
