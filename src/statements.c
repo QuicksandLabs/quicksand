@@ -727,16 +727,18 @@ static bool lower_statement(Check *s, Node *n) {
         return false;
     case BREAK: case CONTINUE:
         if (!s->loop) error(t, "'%s' outside a loop", t->text);
-        for (Variable *v = s->vars; v && v != s->loop->scope; v = v->next) {
+        Loop *target = s->loop;
+        while (n->kind == BREAK && target->clause && target->outer) target = target->outer;
+        for (Variable *v = s->vars; v && v != target->scope; v = v->next) {
             if (linear(v->ref.type)) emit(s, t, END_BINDING, v->ref.slot, 0, 0, 0);
             if (s->instance->pointers && s->instance->pointers->links) drop_pool(s, t, v);
         }
         if (n->kind == BREAK) {
-            s->loop->breaks = true;
-            invariants(s, s->loop->node);
+            for (Loop *loop = s->loop; loop != target->outer; loop = loop->outer) loop->breaks = true;
+            invariants(s, target->node);
         }
         if (s->guards) leave_context(s, t, true);
-        jump(s, t, JUMP, 0, n->kind == BREAK ? s->loop->end : s->loop->step);
+        jump(s, t, JUMP, 0, n->kind == BREAK ? target->end : s->loop->step);
         return true;
     case RETURN: case BECOME: return return_statement(s, n);
     case PRECHECK: return precheck(s, n);

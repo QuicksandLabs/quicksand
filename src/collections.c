@@ -450,8 +450,9 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     bool consumer_bounded = false;
     Ref remaining = loop_limit(s, consumer ? consumer->bound : n->bound, consumer ? &consumer_bounded : &bounded);
     Loop loop = {.step = label(), .end = label(), .node = consumer ? consumer : output, .outer = s->loop,
-                 .scope = s->vars, .path = path,
+                 .scope = s->vars, .path = path, .clause = s->clause_loop,
                  .entry_clock = s->write_clock};
+    s->clause_loop = false;
     Label *source_step = consumer && consumer->invariants ? label() : loop.step;
     s->loop = &loop;
     Label *start = label();
@@ -511,7 +512,16 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
             Ref filter = branch_condition(s, output->token, IF_FALSE, output->c, source_step, 0);
             if (output->kind == GENERATOR || output != n) taint |= filter.type & TAINT;
         }
-        if (output->a && output->a->kind == FOR_CLAUSE) {
+        if (output->a && output->a->kind == FOR_CLAUSE && consumer && n == output) {
+            if (consumer->bound || consumer->invariants)
+                unsupported(output->a->token, "a bound or invariant on a loop over more than one for clause");
+            Node clause = *output->a;
+            clause.kind = GENERATOR;
+            Node inner = *consumer;
+            inner.b = &clause;
+            s->clause_loop = true;
+            iteration(s, &inner, expected, materialize);
+        } else if (output->a && output->a->kind == FOR_CLAUSE) {
             if ((!collect && !sum) || n != output)
                 unsupported(output->a->token, "more than one for clause in a generator that a loop consumes");
             Node clause = *output->a;
