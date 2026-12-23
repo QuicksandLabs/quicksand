@@ -886,6 +886,16 @@ static bool decode_ir(Incremental *inc, Instance *i, Reuse *saved, unsigned cpu)
             if (i->function->syntax->independent) return false;
             op->callee = callee(inc, &r, op->imm);
             if (!op->callee) return false;
+            // The ownership of a managed result can depend on the
+            // callee's table argument even when its result type and
+            // signature are unchanged. The cached caller has discarded
+            // source binding markers, so re-lower it whenever this
+            // dependency was not restored transitively.
+            if (owned_type(op->callee->result) &&
+                (!op->callee->restored || !op->callee->reuse->stable_dependencies)) {
+                for (int j = 0; j < op->callee->function->count; ++j)
+                    if (table_type(op->callee->args[j])) return false;
+            }
             if (stable && (!op->callee->restored || !op->callee->reuse->stable_dependencies)) {
                 for (int j = 0; j < op->callee->function->count; ++j)
                     if (sequence(op->callee->args[j])) stable = false;
