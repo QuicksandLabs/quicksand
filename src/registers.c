@@ -1595,8 +1595,12 @@ static void select_word_task_packets(Program *p) {
         }
         i->compact_visit = 0;
     }
-    for (Instance *i = p->instances; i; i = i->next)
-        if (i->task_word_packet) i->task_reason_values = task_custom_reasons(i, 0);
+    bool custom = false;
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (!i->task_word_packet) continue;
+        i->task_reason_values = task_custom_reasons(i, 0);
+        custom |= i->task_reason_values;
+    }
     for (Instance *i = p->instances; i; i = i->next) i->compact_visit = 0;
     for (Instance *i = p->instances; i; i = i->next) {
         bool real = sim_threads(i) == 0, typed = false;
@@ -1607,6 +1611,7 @@ static void select_word_task_packets(Program *p) {
         }
         if (typed) reset_task_storage(i);
     }
+    if (p->task_word_packets == TASK_RUNTIME_WORDS && !custom) p->task_word_packets = TASK_RUNTIME_CODES;
 }
 
 void select_typed_arguments(Program *p) {

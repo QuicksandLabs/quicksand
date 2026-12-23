@@ -74,7 +74,11 @@ static inline unsigned task_results(const Task *task) {
 }
 
 static inline Value *task_result_address(Task *task) {
+#ifdef QS_TASK_CODES_ONLY
+    return (Value *)(void *)((unsigned char *)task->values + task->arguments);
+#else
     return (Value *)(void *)((unsigned char *)task->values + task_argument_bytes(task->arguments));
+#endif
 }
 
 static inline uint64_t *task_result_word(Task *task) {
@@ -82,9 +86,14 @@ static inline uint64_t *task_result_word(Task *task) {
 }
 
 static inline Value *task_reason_values(Task *task) {
+#ifdef QS_TASK_CODES_ONLY
+    (void)task;
+    return NULL;
+#else
     if (!(task->arguments & TASK_ARGUMENT_REASON_VALUES)) return NULL;
     return (Value *)(void *)((unsigned char *)task_result_address(task) +
                             task_payload_bytes(0, task_results(task), task_words(task)));
+#endif
 }
 
 static void capture_task_diagnostic(Task *task, State *s) {
@@ -416,7 +425,12 @@ int rt_task_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned la
         break;
     }
 #ifdef QS_TASK_WORD_PACKETS
+#ifdef QS_TASK_CODES_ONLY
+    if (layout & TASK_LAYOUT_REASON_VALUES) return failure(s, E_DENIED);
+    const bool reasons = false;
+#else
     bool reasons = !words || (layout & TASK_LAYOUT_REASON_VALUES);
+#endif
     size_t payload = task_payload_bytes(count, results, words);
     size_t reason_bytes = task_reason_bytes(reasons);
     size_t bytes = sizeof(Task) + payload + reason_bytes;
@@ -442,7 +456,9 @@ int rt_task_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned la
     Task *task = (Task *)(void *)storage->data;
     *task = (Task){.storage = storage, .scope = group, .entry = entry, .previous = group->last,
 #ifdef QS_TASK_WORD_PACKETS
-#ifdef QS_TASK_WORD_ONLY
+#ifdef QS_TASK_CODES_ONLY
+                   .line = s->line, .arguments = (unsigned)task_payload_bytes(count, 0, true)};
+#elif defined(QS_TASK_WORD_ONLY)
                    .line = s->line, .arguments = task_argument_layout(count, true, reasons) & ~TASK_WORDS};
 #else
                    .line = s->line, .arguments = task_argument_layout(count, words, reasons), .results = results};
