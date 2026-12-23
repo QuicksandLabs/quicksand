@@ -114,7 +114,7 @@ def commands(tool, large):
         yield [*checked, "tests/verification/native_table_layout.c"]
         yield [*checked, "tests/verification/native_table_update.c"]
         yield [*checked, "tests/verification/native_table_loan.c"]
-        yield [*checked, "tests/verification/native_text_key_transfer.c"]
+        yield [*checked, "tests/verification/native_text_header_transfer.c"]
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
                "--unwind", "16", "--quiet", "tests/verification/snapshot_graph.c"]
         yield [*common, "tests/verification/floordiv.c"]

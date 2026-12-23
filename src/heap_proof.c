@@ -318,7 +318,7 @@ static bool collect(Proof *p, Slot *dst, Collection *loop) {
     if (loop->make->op == TABLE_CLEAR) {
         // Child header allocations are not accounted for by the
         // scalar collection summary. Do not certify an incomplete bound.
-        if (p->instance->storage && native_table_owned_keys(p->instance->storage[loop->make->dst]))
+        if (p->instance->storage && native_table_owns_text(p->instance->storage[loop->make->dst]))
             return false;
         Type type = (Type)loop->make->imm;
         Slot next = {.extent = extent(count), .table = 1};
@@ -550,7 +550,8 @@ static bool transfer(Proof *p, Instruction *op) {
         else if (op->dst) *dst = (Slot){0};
         return true;
     }
-    bool owning_table = p->instance->storage && native_table_owned_keys(p->instance->storage[op->dst]);
+    bool owning_table = p->instance->storage && native_table_owns_text(p->instance->storage[op->dst]);
+    bool owning_items = owning_table && native_table_owned_items(p->instance->storage[op->dst]);
     switch (op->op) {
     case CONSTANT:
         *dst = (Slot){.extent = extent(op->imm), .lower = (uint32_t)op->imm};
@@ -588,9 +589,11 @@ static bool transfer(Proof *p, Instruction *op) {
         memset(dst, 0, sizeof(Slot) * (size_t)value_slots(op->imm));
         return true;
     case TABLE_NEW: {
-        uint32_t moved = a->charge, bound = 0;
-        if (owning_table && (!a->extent ||
-            !reservation(p, TEXT_PREFIX + (size_t)a->extent * text_width(table_key(op->imm)), &bound, NULL)))
+        Slot *header = owning_items ? b : a;
+        uint32_t moved = header->charge, bound = 0;
+        if (owning_table && (!header->extent ||
+            !reservation(p, TEXT_PREFIX + (size_t)header->extent *
+                         text_width(owning_items ? table_item(op->imm) : table_key(op->imm)), &bound, NULL)))
             return false;
         forget(a);
         if (op->b) forget(b);
@@ -607,10 +610,12 @@ static bool transfer(Proof *p, Instruction *op) {
         if (p->collections[op->dst].make == op) return collect(p, dst, p->collections + op->dst);
         return new_table(p, dst, (Type)op->imm, 0);
     case TABLE_PUT: {
-        uint32_t moved = a->charge, bound = 0;
+        Slot *header = owning_items ? b : a;
+        uint32_t moved = header->charge, bound = 0;
         bool was_empty = dst->extent == 1;
-        if (owning_table && (!a->extent ||
-            !reservation(p, TEXT_PREFIX + (size_t)a->extent * text_width(table_key(op->imm)), &bound, NULL)))
+        if (owning_table && (!header->extent ||
+            !reservation(p, TEXT_PREFIX + (size_t)header->extent *
+                         text_width(owning_items ? table_item(op->imm) : table_key(op->imm)), &bound, NULL)))
             return false;
         forget(a);
         if (op->b) forget(b);
@@ -623,13 +628,26 @@ static bool transfer(Proof *p, Instruction *op) {
             // released rather than stored. Never subtract it without
             // proving insertion; retaining an upper bound is safe.
             if (was_empty) dst->children = moved;
+            else if (owning_items) dst->children = 0;
         }
         return true;
     }
     case TABLE_REPLACE:
+        if (owning_items) {
+            uint32_t bound;
+            if (!a->extent || !reservation(p, TEXT_PREFIX + (size_t)a->extent * text_width(table_item(op->imm)), &bound, NULL) ||
+                bound > MAX_HEAP || dst->child_bound > MAX_HEAP - bound) return false;
+            dst->child_bound += bound;
+            // The old charge is unknown after a replacement. Do not
+            // subtract a child charge unless the stored extent is proven.
+            dst->children = 0;
+        }
         forget(a);
         return change_table(p, dst, (Type)op->imm, false);
     case TABLE_REMOVE:
+        // A popped owning item transfers an unknown allocation to the
+        // caller slot; no exact finite heap certificate until tracked.
+        if (p->instance->storage && native_table_owned_items(p->instance->storage[op->a])) return false;
         if (p->instance->storage && native_table_owned_keys(p->instance->storage[op->a]))
             a->children = 0; // which accounted key was removed is unknown
         if (!change_table(p, a, UNKNOWN, false)) return false;

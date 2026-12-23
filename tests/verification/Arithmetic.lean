@@ -1050,6 +1050,17 @@ theorem uniqueTextKeyTransfer (preflight duplicate : Bool) :
     caller + inserted + discarded = (1 : Nat) := by
   cases preflight <;> cases duplicate <;> decide
 
+-- Replacing an owning item transfers the incoming header and releases
+-- exactly the preceding cell owner. Failed preflight changes neither.
+theorem uniqueTextHeaderExchange (preflight : Bool) :
+    let incomingSource := if preflight then 0 else 1
+    let incomingDest := if preflight then 1 else 0
+    let previousDest := if preflight then 0 else 1
+    let previousRelease := if preflight then 1 else 0
+    incomingSource + incomingDest = (1 : Nat) ∧
+    previousDest + previousRelease = (1 : Nat) := by
+  cases preflight <;> decide
+
 -- A preflighted table update needs no growth during its insertion phase.
 theorem nativeTableReservedInsert (length additions index limit : Nat)
     (reserve : length + additions ≤ limit) (next : index < additions) :

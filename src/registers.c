@@ -1376,7 +1376,7 @@ static void reset_task_storage(Instance *i) {
     if (!i->storage) return;
     i->storage = NULL;
     i->saved = i->frame_bytes = i->full_slots = i->whole_slots = i->unique_whole_slots = i->static_text_slots =
-        i->borrowed_span_words = i->packed_slots = i->view_list_slots = i->unique_packed_slots = i->header_list_slots = i->owned_key_table_slots = i->call_stack_bytes = 0;
+        i->borrowed_span_words = i->packed_slots = i->view_list_slots = i->unique_packed_slots = i->header_list_slots = i->owned_text_table_slots = i->call_stack_bytes = 0;
     i->reads_cpu = 0;
 }
 
@@ -1581,7 +1581,7 @@ void select_typed_arguments(Program *p) {
         if ((i->typed_arguments || typed_result_used) && i->storage) {
             i->storage = NULL;
             i->saved = i->frame_bytes = i->full_slots = i->whole_slots = i->unique_whole_slots = i->static_text_slots = i->borrowed_span_words =
-            i->packed_slots = i->view_list_slots = i->unique_packed_slots = i->header_list_slots = i->owned_key_table_slots = i->call_stack_bytes = 0;
+            i->packed_slots = i->view_list_slots = i->unique_packed_slots = i->header_list_slots = i->owned_text_table_slots = i->call_stack_bytes = 0;
             i->reads_cpu = 0;
         }
     }
@@ -2792,7 +2792,9 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                         Range *r = &ranges[op->dst];
                         text_slot_width(fn, ranges, op->dst, text_width(text_item ? table_item(type) : table_key(type)));
                         r->text_use = r->text_literal = true;
-                        if (fn->storage[op->dst].text_home != TEXT_HOME_BORROWED_HEADER)
+                        if (fn->storage[op->dst].text_home != TEXT_HOME_BORROWED_HEADER &&
+                            !(fn->storage[op->dst].text_home == TEXT_HOME_OWNED &&
+                              native_table_owned_items(fn->storage[home]) && op->op == TABLE_REMOVE))
                             fn->storage[op->dst].text_home = TEXT_HOME_STATIC;
                     } else if (op->dst) touch(&ranges[op->dst], pc, block + 1, weight, true);
                 }
@@ -5101,6 +5103,7 @@ static void unique_whole_text_homes(Instance *fn) {
         }
         bool producer = dst && (op->op == INPUT || typed_scalar_format(op) ||
             whole_join_parts(fn, op) || whole_text_operation(fn, op) || native_text_transform(fn, op) ||
+            (op->op == TABLE_REMOVE && native_table_owned_items(fn->storage[op->a])) ||
             (op->op == STRING_OP && (op->imm & 255) == JOIN && fn->storage[op->a].header_list_home));
         if (producer) {
             groups[op->dst].defined = groups[op->dst].whole = true;
@@ -5114,6 +5117,9 @@ static void unique_whole_text_homes(Instance *fn) {
             local_whole_owner(fn, op->b)) continue;
         if ((op->op == TABLE_NEW || op->op == TABLE_PUT) &&
             native_table_owned_keys(fn->storage[op->dst]) && local_whole_owner(fn, op->a)) continue;
+        if (native_table_owned_items(fn->storage[op->dst]) &&
+            (((op->op == TABLE_NEW || op->op == TABLE_PUT) && local_whole_owner(fn, op->b)) ||
+             (op->op == TABLE_REPLACE && local_whole_owner(fn, op->a)))) continue;
         bool view = a && text_view_shape(op) && fn->storage[op->dst].text_home == TEXT_HOME_SPAN;
         bool pieces = a && view_list_producer(fn, op) && fn->storage[op->dst].view_list_home &&
                       fn->storage[op->dst].view_list_borrowed_source;
@@ -6359,7 +6365,7 @@ typedef struct {
     unsigned char *width;
     int *table;
     Instruction **read;
-    bool *literal, *multiple_reads, *borrowed;
+    bool *literal, *multiple_reads, *borrowed, *taken;
 } StaticTableKeys;
 
 static int table_key_operand(Instruction *op) {
@@ -6389,7 +6395,7 @@ static StaticTableKeys static_table_keys(Instance *fn, TextOrigin *tables, Type 
     StaticTableKeys plan = {.origins = allocate(slots * sizeof(TextOrigin)),
                             .width = allocate(slots), .table = allocate(slots * sizeof(int)),
                             .read = allocate(slots * sizeof(Instruction *)), .literal = allocate(slots),
-                            .multiple_reads = allocate(slots), .borrowed = allocate(slots)};
+                            .multiple_reads = allocate(slots), .borrowed = allocate(slots), .taken = allocate(slots)};
     TextOrigin *origins = plan.origins;
     for (int j = 0; j < fn->slots; ++j) origins[j].parent = j;
     if (copies) for (Instruction *op = fn->first; op; op = op->next)
@@ -6433,7 +6439,7 @@ static StaticTableKeys static_table_keys(Instance *fn, TextOrigin *tables, Type 
                     if (plan.table[origin]) link_dependency(parents, root, plan.table[origin]);
                     else plan.table[origin] = root;
                     origins[op->dst].defined = origins[op->dst].whole = key_output = true;
-                    if (op->op == TABLE_READ) {
+                    if (op->op == TABLE_READ || (items && (op->op == TABLE_GET || op->op == TABLE_REMOVE))) {
                         if (plan.read[origin] && plan.read[origin] != op) plan.multiple_reads[origin] = true;
                         else plan.read[origin] = op;
                     }
@@ -6460,11 +6466,12 @@ static int table_owner_slot(const bool *loans, const int *anchors, int slot) {
     return slot && loans[slot] && anchors[slot] ? anchors[slot] : slot;
 }
 
-/* A key borrowed from an owning table must be used only within a
+/* A header borrowed from an owning table must be used only within a
  * closed region that preserves that exact table owner and its entries.
  * A re-entered loop may form a new loan, but cannot skip formation. */
-static bool owning_key_loan(Instance *fn, StaticTableKeys plan, int root,
-                            const bool *loans, const int *anchors, size_t instructions, size_t *budget) {
+static bool owning_column_loan(Instance *fn, StaticTableKeys plan, int root, bool key,
+                               const bool *loans, const int *anchors, TableLoanEnd *end,
+                               size_t instructions, size_t *budget) {
     if (!plan.read[root] || plan.multiple_reads[root] || plan.literal[root] ||
         instructions > *budget / 2) return false;
     *budget -= 2 * instructions;
@@ -6485,10 +6492,12 @@ static bool owning_key_loan(Instance *fn, StaticTableKeys plan, int root,
             snapshot_group_access(plan.origins, fn->slots, op->c, cn, root)) {
             if (!first) return false;
             last = pc;
+            end->loan_drop = op;
         }
     }
     if (!first || last < first) return false;
     ++last;
+    size_t source_drop = 0;
     pc = 0;
     for (Instruction *op = fn->first; op; op = op->next) {
         ++pc;
@@ -6506,11 +6515,28 @@ static bool owning_key_loan(Instance *fn, StaticTableKeys plan, int root,
             if (next && ((next->op == PROPAGATE && !next->target) || next->op == FINISH)) continue;
         }
         if (op->op == DROP && op->dst != source && loans[op->dst]) continue;
-        if ((destination == source && op->op != TABLE_REPLACE &&
+        if (op->op == DROP && op->dst == source && !source_drop &&
+            !op->target && !op->reasons && !op->pins && !op->inactive &&
+            op->profile == plan.read[root]->profile) {
+            source_drop = pc;
+            end->source_drop = op;
+            continue;
+        }
+        if (source_drop && (op->op == FINISH || op->op == PROPAGATE ||
+                           op->a == source || op->b == source || op->c == source)) return false;
+        if ((destination == source && (!key || op->op != TABLE_REPLACE) &&
              !(op->op == COPY && op->dst != source && loans[op->dst])) ||
             (a == source && op->op == TABLE_REMOVE) ||
             (a == source && op->op == COPY && packed_owner_transfer(op) && !loans[op->dst]))
             return false;
+    }
+    if (source_drop) {
+        pc = 0;
+        for (Instruction *op = fn->first; op; op = op->next) {
+            ++pc;
+            if (op->target && op->op != LABEL &&
+                !loan_drop_edge_closed(source_drop, last, pc, op->target->position)) return false;
+        }
     }
     return true;
 }
@@ -6594,6 +6620,7 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
     bool *loans = allocate((size_t)fn->slots * sizeof(*loans));
     int *anchors = allocate((size_t)fn->slots * sizeof(*anchors));
     TableLoanEnd *ends = allocate((size_t)fn->slots * sizeof(*ends));
+    TableLoanEnd *column_ends = text_keys ? allocate((size_t)fn->slots * sizeof(*column_ends)) : NULL;
     bool *blocked = allocate((size_t)fn->slots * sizeof(*blocked));
     for (int j = 0; j < fn->slots; ++j) groups[j].parent = parents[j] = j;
     for (Instruction *op = fn->first; op; op = op->next)
@@ -6619,22 +6646,29 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
     enum { KEY_STATIC = 1, KEY_OWNED = 2 };
     unsigned char *key_modes = text_keys ? allocate((size_t)fn->slots) : NULL;
     if (key_modes) for (Instruction *op = fn->first; op; op = op->next) {
-        if (op->op != TABLE_NEW && op->op != TABLE_PUT) continue;
+        if (op->op != TABLE_NEW && op->op != TABLE_PUT && op->op != TABLE_REPLACE) continue;
         int root = text_origin_root(groups, op->dst);
         Type type = types[root];
-        if (!native_text_key_table_type(type)) continue;
-        if (static_keys.origins && text_origin_whole(static_keys.origins, op->a))
+        bool item = native_text_item_table_type(type);
+        if (!native_text_key_table_type(type) && !item) continue;
+        int header = item ? table_item_operand(op) : table_key_operand(op);
+        if (!header) continue;
+        if (static_keys.origins && text_origin_whole(static_keys.origins, header))
             key_modes[root] |= KEY_STATIC;
-        else if (direct_table_query(fn, keys, op->a, type, whole_keys))
+        else if (whole_keys && direct_whole_key_source(fn, keys, header,
+                 text_width(item ? table_item(type) : table_key(type)), false, 0))
             key_modes[root] |= KEY_OWNED;
         else groups[root].blocked = true;
         if (key_modes[root] == (KEY_STATIC | KEY_OWNED)) groups[root].blocked = true;
     }
     if (key_modes) for (Instruction *op = fn->first; op; op = op->next) {
-        if (op->op != TABLE_READ || (uint32_t)op->imm || !op->dst ||
-            key_modes[text_origin_root(groups, op->a)] != KEY_OWNED) continue;
+        if (!op->dst || !op->a || key_modes[text_origin_root(groups, op->a)] != KEY_OWNED) continue;
+        Type type = types[text_origin_root(groups, op->a)];
+        bool item = native_text_item_table_type(type);
+        if (item ? !table_item_output(op) : (op->op != TABLE_READ || (uint32_t)op->imm)) continue;
         int origin = text_origin_root(static_keys.origins, op->dst);
-        static_keys.borrowed[origin] = true;
+        if (item && op->op == TABLE_REMOVE) static_keys.taken[origin] = true;
+        else static_keys.borrowed[origin] = true;
         if (static_keys.read[origin] != op) static_keys.multiple_reads[origin] = true;
         static_keys.read[origin] = op;
     }
@@ -6658,7 +6692,8 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
                   (native_text_item_table_type(types[ar]) && (op->imm & TABLE_VALUES))))) &&
                 element(types[dr]) == ((op->imm & TABLE_VALUES) ? table_item(types[ar]) : table_key(types[ar]))) {
                 link_dependency(parents, dr, ar);
-                if (key_modes && key_modes[ar] == KEY_OWNED && !(op->imm & TABLE_VALUES))
+                if (key_modes && key_modes[ar] == KEY_OWNED &&
+                    (native_text_item_table_type(types[ar]) ? (op->imm & TABLE_VALUES) : !(op->imm & TABLE_VALUES)))
                     groups[ar].blocked = true;
                 continue;
             }
@@ -6764,7 +6799,13 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
                     }
                     if (native_text_item_table_type(type)) {
                         int item = table_item_operand(op);
-                        if ((item && (!static_keys.origins || !text_origin_whole(static_keys.origins, item))) ||
+                        bool owned = key_modes[text_origin_root(groups, home)] == KEY_OWNED;
+                        bool static_header = item && static_keys.origins && text_origin_whole(static_keys.origins, item);
+                        bool dependent = item && static_keys.origins &&
+                            (static_keys.borrowed[text_origin_root(static_keys.origins, item)] ||
+                             static_keys.taken[text_origin_root(static_keys.origins, item)]);
+                        bool direct = item && whole_keys && direct_whole_key_source(fn, keys, item, text_width(table_item(type)), false, 0);
+                        if ((item && (dependent || (owned ? !direct : !static_header))) ||
                             (table_item_output(op) && (!static_keys.origins ||
                                 !text_origin_whole(static_keys.origins, op->dst)))) {
                             groups[text_origin_root(groups, home)].blocked = true;
@@ -6787,11 +6828,20 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
             (!anchors[op->dst] || anchors[op->dst] != anchors[op->a]))
             groups[text_origin_root(groups, op->dst)].blocked = true;
     if (key_modes) for (int j = 1; j < fn->slots; ++j) {
-        if (!static_keys.borrowed[j]) continue;
+        if (!static_keys.borrowed[j] && !static_keys.taken[j]) continue;
         int root = text_origin_root(groups, static_keys.read[j]->a);
+        bool taken = static_keys.taken[j];
         if (!text_origin_whole(static_keys.origins, j) ||
-            !owning_key_loan(fn, static_keys, j, loans, anchors, instructions, &budget))
+            (taken ? (static_keys.borrowed[j] || static_keys.literal[j] || static_keys.multiple_reads[j]) :
+             !owning_column_loan(fn, static_keys, j, native_text_key_table_type(types[root]),
+                                 loans, anchors, &column_ends[j], instructions, &budget)))
             groups[root].blocked = true;
+    }
+    if (key_modes) for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->op != COPY || !string((Type)op->imm)) continue;
+        int origin = text_origin_root(static_keys.origins, op->dst);
+        if (static_keys.taken[origin] && !packed_owner_transfer(op))
+            groups[text_origin_root(groups, static_keys.read[origin]->a)].blocked = true;
     }
     text_origin_finish(groups, fn->slots);
     for (int j = 1; j <= fn->arguments; ++j)
@@ -6818,7 +6868,7 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
                                   .borrowed_list = loans[j]};
         if (local_native_table_type(types[root])) {
             fn->storage[j].table_kind = types[root] |
-                (key_modes && key_modes[root] == KEY_OWNED ? NATIVE_TABLE_OWNED_KEYS : 0);
+                (key_modes && key_modes[root] == KEY_OWNED ? NATIVE_TABLE_OWNED_TEXT : 0);
             fn->storage[j].table_anchor = (uint32_t)anchors[j];
         }
         else fn->storage[j].slice_width = element_bytes(element(types[root]));
@@ -6826,10 +6876,12 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
     }
     if (key_modes) for (int j = fn->arguments + 1; j < fn->slots; ++j) {
         int key_root = text_origin_root(static_keys.origins, j);
-        if (!static_keys.borrowed[key_root]) continue;
+        if (!static_keys.borrowed[key_root] && !static_keys.taken[key_root]) continue;
         int table_root = text_origin_root(groups, static_keys.read[key_root]->a);
-        if (!blocked[dependency_root(parents, table_root)])
-            fn->storage[j].text_home = TEXT_HOME_BORROWED_HEADER;
+        if (!blocked[dependency_root(parents, table_root)]) {
+            fn->storage[j].text_home = static_keys.taken[key_root] ? TEXT_HOME_OWNED : TEXT_HOME_BORROWED_HEADER;
+            if (static_keys.taken[key_root]) fn->storage[j].unique_owner = true;
+        }
     }
     for (Instruction *op = fn->first; op; op = op->next)
         if (op->op == COPY && scalar_list_type((Type)op->imm) && loans[op->dst] &&
@@ -6848,6 +6900,21 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
         while (j < count && deferred[j].source_drop != end.source_drop) ++j;
         if (j == count) ++count;
         deferred[j] = end;
+    }
+    if (column_ends) for (int j = 1; j < fn->slots; ++j) {
+        TableLoanEnd end = column_ends[j];
+        if (!end.source_drop || !end.loan_drop || !static_keys.borrowed[j]) continue;
+        int root = text_origin_root(groups, static_keys.read[j]->a);
+        if (blocked[dependency_root(parents, root)]) continue;
+        size_t index = 0;
+        while (index < count && deferred[index].source_drop != end.source_drop) ++index;
+        if (index == count) deferred[count++] = end;
+        else {
+            // The same exact owner may anchor several headers and table
+            // aliases. Defer through the greatest lexical use.
+            for (Instruction *op = deferred[index].loan_drop; op; op = op->next)
+                if (op == end.loan_drop) { deferred[index] = end; break; }
+        }
     }
     for (size_t j = 0; j < count; ++j) {
         Instruction *drop = deferred[j].source_drop, *last = deferred[j].loan_drop;
@@ -6989,7 +7056,7 @@ void assign_storage(Instance *fn, Program *program) {
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
-        if (native_table_owned_keys(fn->storage[j])) continue;
+        if (native_table_owns_text(fn->storage[j])) continue;
         if (!(fn->storage[j].list_home && fn->storage[j].unique_owner) &&
             (!fn->storage[j].view_list_home || !fn->storage[j].view_list_unique) &&
             (!fn->storage[j].header_list_home || !fn->storage[j].header_list_static || fn->storage[j].header_list_alias)) continue;
@@ -7004,13 +7071,13 @@ void assign_storage(Instance *fn, Program *program) {
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
-        if (!native_table_owned_keys(fn->storage[j]) || fn->storage[j].borrowed_list) continue;
+        if (!native_table_owns_text(fn->storage[j]) || fn->storage[j].borrowed_list) continue;
         fn->storage[j].offset = (unsigned)packed_slot_offset(fn->full_slots, fn->whole_slots,
-            fn->packed_slots + fn->view_list_slots + fn->unique_packed_slots + fn->header_list_slots + fn->owned_key_table_slots++);
+            fn->packed_slots + fn->view_list_slots + fn->unique_packed_slots + fn->header_list_slots + fn->owned_text_table_slots++);
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
     unsigned typed_words = fn->whole_slots + 2 * (fn->packed_slots + fn->view_list_slots + fn->unique_packed_slots +
-                                                fn->header_list_slots + fn->owned_key_table_slots);
+                                                fn->header_list_slots + fn->owned_text_table_slots);
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
         if (fn->storage[j].text_home != TEXT_HOME_OWNED || !fn->storage[j].unique_owner) continue;
         fn->storage[j].offset = (unsigned)whole_slot_offset(fn->full_slots, typed_words + fn->unique_whole_slots++);

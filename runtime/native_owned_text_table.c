@@ -5,7 +5,7 @@
 #include "table_seed.h"
 #include "native_table_storage.h"
 #include "native_table_mutations.h"
-#include "text_key_transfer.h"
+#include "text_header_transfer.h"
 
 /* An owning key table has the same native two-word handle and packed
  * header-pointer column as a static key table. Its destructor is chosen
@@ -37,7 +37,7 @@ int rt_new_native_owned_text_table(State *s, PackedList *dst, unsigned char **ow
     Swiss *t = native_swiss(&next);
     uint64_t key = (uintptr_t)*owned_key, hash = native_table_hash(t, type, key);
     uint32_t pos = native_insert_position(t, type, (uint32_t)hash & t->mask, hash);
-    native_table_write(t, type, pos, (uintptr_t)take_text_key(owned_key), false);
+    native_table_write(t, type, pos, (uintptr_t)take_text_header(owned_key), false);
     if (table_item(type)) native_table_write(t, type, pos, value, true);
     next.length = 1;
     rt_move_native_owned_text_table(dst, &next, type);
@@ -56,9 +56,9 @@ int rt_put_native_owned_text_table(State *s, PackedList *v, unsigned char **owne
         if (prepare_native_insert(s, v, type, &hit.slot, hash)) return ERROR;
         t = native_swiss(v);
         hit.position = native_insert_position(t, type, hit.slot, hash);
-        native_table_write(t, type, hit.position, (uintptr_t)take_text_key(owned_key), false);
+        native_table_write(t, type, hit.position, (uintptr_t)take_text_header(owned_key), false);
         ++v->length;
-    } else release_unique_whole_text(take_text_key(owned_key));
+    } else release_unique_whole_text(take_text_header(owned_key));
     if (table_item(type)) native_table_write(t, type, hit.position, value, true);
     return OK;
 }

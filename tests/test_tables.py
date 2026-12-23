@@ -360,6 +360,77 @@ print(saved)
         self.assertEqual(self.command("run", stdin=b"5\n").stdout, b"5\n")
         self.output('d={1:[1,2]}\nd[1].append(3)\nprint(d)', "{1: [1, 2, 3]}\n")
 
+    def test_native_owned_text_items_lookup_move_clone_and_iteration(self):
+        for kind, make in (("str","str"), ("utf16","utf16")):
+            new = "str(n)" if make == "str" else "utf16(str(n))"
+            next_value = "str(n+1)" if make == "str" else "utf16(str(n+1))"
+            prefix = f'dict(int,{kind}) d={{}}\nn=read_int(stdin)\nd[1]={new}\n'
+            for body, expected, helper in (
+                ('print(d,d[1],d[1].len())', b"{1: 3} 3 1\n", "get_static_item_table"),
+                (f'd[1]={next_value}\nprint(d[1])', b"4\n", "put_native_owned_item_table"),
+                ('e=copy(d)\nd.clear()\nprint(e[1])', b"3\n", "clone_native_owned_item_table"),
+                ('x=d.pop(1)\nprint(x,x.len(),d)', b"3 1 {}\n", "remove_native_owned_item_table"),
+                ('for k,v in d.items(){print(k,v,v.len())}', b"1 3 1\n", "read_static_item_table"),
+                (f'for k,v in d.items(){{v={next_value}}}\nprint(d)', b"{1: 4}\n", "replace_native_owned_item_table"),
+            ):
+                with self.subTest(kind=kind, body=body):
+                    self.source(prefix+body)
+                    self.assertEqual(self.command("run",stdin=b"3\n").stdout, expected)
+                    asm=self.command("build","--asm","--no-cache").stdout
+                    self.assertIn(f"<rt_{helper}>".encode(),asm)
+                    self.assertIn(b"<rt_drop_native_owned_item_table>",asm)
+                    self.assertNotIn(b"<rt_table_",asm)
+        self.source('dict(int,str) d={}\nn=read_int(stdin)\nd[1]=str(n)\n'
+                    'print(d[1].len())')
+        self.assertEqual(self.command("run",stdin=b"3\n").stdout,b"1\n")
+        self.assertIn(b"borrow native table item header, statically bounded lifetime",self.command("lower").stdout)
+        # Popping repeatedly writes into a unique result slot, replacing any
+        # previous ownership, and survives destruction of the table.
+        self.source('dict(int,str) d={}\nfor i in 1..1000 {d[i]=str(i)}\n'
+                    'int64 total=0\nfor i in 1..1000 {v=d.pop(i);total+=v.len()}\nprint(total,d.len())')
+        self.assertEqual(self.command("run").stdout,b"2893 0\n")
+        self.assertNotIn(b"<rt_table_",self.command("build","--asm","--no-cache").stdout)
+
+    def test_native_owned_text_item_differential(self):
+        rng=random.Random(9325)
+        for kind in ("str","utf16"):
+            for flat in (False,True):
+                for trial in range(20):
+                    n=rng.randrange(100,10000)
+                    source=['n=read_int(stdin)', f'{"FlatDict" if flat else "dict"}(int,{kind}) d=' +
+                            ("FlatDict()" if flat else "{}")]
+                    model={}
+                    for _ in range(30):
+                        key=rng.randrange(8)
+                        if key in model and rng.randrange(4)==0:
+                            source.append(f'_ = d.pop({key})')
+                            del model[key]
+                        else:
+                            offset=rng.randrange(1000)
+                            item=f'str(n+{offset})'
+                            if kind=="utf16": item=f'utf16({item})'
+                            source.append(f'd[{key}]={item}')
+                            model[key]=str(n+offset)
+                    source.append('print(d.len())')
+                    for key in sorted(model):
+                        source.append(f'print(d[{key}])')
+                    self.source("\n".join(source))
+                    expected=f"{len(model)}\n"+"".join(model[key]+"\n" for key in sorted(model))
+                    self.assertEqual(self.command("run",stdin=f"{n}\n".encode()).stdout,expected.encode())
+                    asm=self.command("build","--asm","--no-cache").stdout
+                    self.assertNotIn(b"<rt_table_",asm)
+
+    def test_native_owned_text_item_heap_ceiling(self):
+        for body, bound in (
+            ('return d[1].len()', 288),
+            ('e=copy(d);return e[1].len()', 576),
+            ('d[1]=str(n+1);return d[1].len()', 320),
+        ):
+            source = f'noinline use(int n) heap({bound},static) {{dict(int,str) d={{}};d[1]=str(n);{body}}}\nprint(use(7))'
+            self.output(source,"1\n")
+            (self.work / "main").unlink(missing_ok=True)
+            self.reject(source.replace(f"{bound},static",f"{bound-1},static"),"exceeds heap")
+
     def test_native_owned_key_heap_ceiling_accounts_for_key_and_copy(self):
         source="""
 noinline use(int n) heap(320,static) {

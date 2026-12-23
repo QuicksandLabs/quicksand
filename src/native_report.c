@@ -437,20 +437,29 @@ void native_report(Program *p, Instance *i) {
         if (i->storage && native_table_operation(i->storage, op)) {
             bool owns_keys = native_table_owned_keys(i->storage[native_table_slot(op)]);
             bool text_items = native_text_item_table_type(native_table_operation(i->storage, op));
+            bool owns_items = native_table_owned_items(i->storage[native_table_slot(op)]);
             if (op->op == TABLE_NEW || op->op == TABLE_CLEAR)
                 name = owns_keys ? "16-byte statically owned Swiss table with unique text keys" :
+                                   owns_items ? "16-byte statically owned Swiss table with unique text items" :
                                    "16-byte statically owned Swiss table, no managed prefix";
             else if (op->op == CLONE) name = owns_keys ? "explicit independent native owning text key table copy" :
+                owns_items ? "explicit independent native owning text item table copy" :
                 native_text_key_table_type(native_table_operation(i->storage, op)) ?
                 "explicit independent native static text key table copy" : text_items ?
                 "explicit independent native static text item table copy" : "explicit independent native scalar table copy";
             else if (op->op == PRINT) name = owns_keys ? "print native owning text key table without retain" :
+                owns_items ? "print native owning text item table without retain" :
                 native_text_key_table_type(native_table_operation(i->storage, op)) ?
                 "print native static text key table without retain" : text_items ?
                 "print native static text item table without retain" : "print native scalar table without retain";
-            else if (op->op == TABLE_READ && i->storage[op->dst].text_home == TEXT_HOME_BORROWED_HEADER)
-                name = "borrow native table key header, statically bounded lifetime";
+            else if ((op->op == TABLE_READ || op->op == TABLE_GET) &&
+                     i->storage[op->dst].text_home == TEXT_HOME_BORROWED_HEADER)
+                name = owns_items ? "borrow native table item header, statically bounded lifetime" :
+                                    "borrow native table key header, statically bounded lifetime";
+            else if (op->op == TABLE_REMOVE && owns_items)
+                name = "move uniquely owned table item header to result slot";
             else if (name) name = format("%s, %s", name, owns_keys ? "native uniquely owned text key cells" :
+                                        owns_items ? "native uniquely owned text item cells" :
                                         native_text_key_table_type(native_table_operation(i->storage, op)) ?
                                         "native static text key cells" : text_items ? "native static text item cells" : "native scalar cells");
         }

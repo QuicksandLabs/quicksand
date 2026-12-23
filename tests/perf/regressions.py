@@ -304,6 +304,21 @@ int64 total=0
 for i in 1..{loops} {{total+=d.values().join("|").len()}}
 print(total,d.len())
 """, f"{16*loops} 3\n".encode()),
+        **{f"native-owned-text-item-table-{kind}": Case(f"""
+dict(int,{kind}) d={{}}
+for i in 1..{loops} {{d[i]={item}}}
+int64 total=0
+for i in 1..{loops} {{total+=d[i].len()}}
+print(total,d.len())
+""", f"{sum(len(str(i)) for i in range(1,loops+1))} {loops}\n".encode())
+           for kind,item in (("str","str(i)"),("utf16","utf16(str(i))"))},
+        "native-owned-item-pop": Case(f"""
+dict(int,str) d={{}}
+for i in 1..{loops} {{d[i]=str(i)}}
+int64 total=0
+for i in 1..{loops} {{value=d.pop(i);total+=value.len()}}
+print(total,d.len())
+""", f"{sum(len(str(i)) for i in range(1,loops+1))} 0\n".encode()),
         "native-static-table-copy": Case(f"""
 d={{"alpha":1,"beta":2,"gamma":3}}
 int64 total=0

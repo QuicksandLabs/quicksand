@@ -3,6 +3,7 @@
 #include "native_text_table_api.h"
 #include "native_text_item_table_api.h"
 #include "native_owned_text_table_api.h"
+#include "native_owned_text_item_table_api.h"
 #include "cpu.h"
 #include <assert.h>
 #include <string.h>
@@ -794,6 +795,100 @@ static void static_text_item_differential(State *s, bool flat, bool wide) {
     assert(s->heap == initial);
 }
 
+static void owned_text_item_differential(State *s, bool flat, bool wide) {
+    enum { COUNT = 73 };
+    size_t initial = s->heap;
+    StaticKey texts[COUNT] = {0};
+    unsigned expected[COUNT] = {0}; // zero is absent, otherwise literal index + 1
+    Type type = table_layout(I32, wide ? UTF16 : STR, flat);
+    uint64_t rng = UINT64_C(0x42fc7a219a) + flat + 2 * wide;
+    for (unsigned j = 0; j < COUNT; ++j) {
+        texts[j].length = j % 35;
+        for (size_t k = 0; k < texts[j].length * (wide ? 2 : 1); ++k)
+            texts[j].data[k] = (unsigned char)(j ^ (13 * k));
+    }
+    PackedList table = {0}, clone = {0};
+    unsigned char *popped = NULL;
+    for (unsigned step = 0; step < 12000; ++step) {
+        unsigned key = roll(&rng) % COUNT, item = roll(&rng) % COUNT;
+        NativeProbe probe = native_probes[step % variants];
+        unsigned action = roll(&rng) % 10;
+        if (action < 5) {
+            unsigned char *header = owned_test_header(s, &texts[item], wide);
+            assert(rt_put_native_owned_item_table(s, &table, key, &header, type, probe) == OK && !header);
+            expected[key] = item + 1;
+        } else if (action < 7) {
+            bool present = expected[key] != 0;
+            assert(rt_remove_native_owned_item_table(s, &table, key,
+                type | ((uint64_t)!present << 32), probe, &popped) == OK);
+            if (present) {
+                StaticKey *text = &texts[expected[key] - 1];
+                assert(whole_text_length(popped) == text->length);
+                assert(!text->length || !memcmp(whole_text_chars(popped), text->data, text->length * (wide ? 2 : 1)));
+                rt_drop_unique_whole_text(&popped);
+            }
+            expected[key] = 0;
+        } else {
+            NativeTableResult result = rt_get_static_item_table(s, &table, key, type, probe);
+            assert(result.status == (expected[key] ? OK : NONE));
+            if (expected[key]) {
+                StaticKey *text = &texts[expected[key] - 1];
+                unsigned char *header = (unsigned char *)(uintptr_t)result.bits;
+                assert(whole_text_length(header) == text->length);
+                assert(!text->length || !memcmp(whole_text_chars(header), text->data, text->length * (wide ? 2 : 1)));
+            } else rt_catch(s, NULL);
+        }
+        if (step % 211 == 0 && table.length) {
+            Swiss *t = native_swiss(&table);
+            uint32_t pos = native_table_next(t, type, 0);
+            unsigned key_at = native_table_read(t, type, pos, false);
+            unsigned char *header = owned_test_header(s, &texts[item], wide);
+            assert(rt_replace_native_owned_item_table(s, &table, &header, pos + 1, type) == OK && !header);
+            expected[key_at] = item + 1;
+        }
+    }
+    assert(rt_clone_native_owned_item_table(s, &clone, &table, type) == OK);
+    assert(rt_equal_static_item_table(&table, &clone, type, type, 0, native_probes[0]));
+    for (unsigned j = 0; j < COUNT; ++j) if (expected[j]) {
+        NativeTableResult a = rt_get_static_item_table(s, &table, j, type, native_probes[0]);
+        NativeTableResult b = rt_get_static_item_table(s, &clone, j, type, native_probes[0]);
+        assert(a.status == OK && b.status == OK);
+        assert(!a.bits || a.bits != b.bits);
+    }
+    if (table.length) {
+        size_t limit = s->limit, heap = s->heap;
+        Allocation *old = clone.allocation;
+        s->limit = s->heap;
+        assert(rt_clone_native_owned_item_table(s, &clone, &table, type) == ERROR);
+        rt_catch(s, NULL);
+        assert(clone.allocation == old && s->heap == heap);
+        s->limit = limit;
+    }
+    rt_drop_native_owned_item_table(&table, type);
+    rt_drop_native_owned_item_table(&clone, type);
+    assert(s->heap == initial);
+    for (unsigned j = 1; j <= 7; ++j) {
+        unsigned char *header = owned_test_header(s, &texts[j], wide);
+        assert(rt_put_native_owned_item_table(s, &table, j, &header, type, native_probes[0]) == OK && !header);
+    }
+    unsigned char *header = owned_test_header(s, &texts[8], wide), *saved = header;
+    size_t limit = s->limit;
+    s->limit = s->heap;
+    assert(rt_put_native_owned_item_table(s, &table, 8, &header, type, native_probes[0]) == ERROR);
+    rt_catch(s, NULL);
+    assert(header == saved && table.length == 7);
+    rt_drop_unique_whole_text(&header);
+    s->limit = limit;
+    header = owned_test_header(s, &texts[3], wide);
+    s->limit = s->heap;
+    assert(rt_put_native_owned_item_table(s, &table, 3, &header, type, native_probes[0]) == OK && !header);
+    s->limit = limit;
+    rt_move_native_owned_item_table(&clone, &table, type);
+    assert(!table.allocation && clone.length == 7);
+    rt_drop_native_owned_item_table(&clone, type);
+    assert(s->heap == initial);
+}
+
 void table_tests(State *s) {
     size_t initial = s->heap;
     unsigned features = cpu_facilities();
@@ -815,6 +910,7 @@ void table_tests(State *s) {
         native_collect_columns(s, i);
         for (unsigned wide = 0; wide < 2; ++wide) {
             static_text_item_differential(s, i, wide);
+            owned_text_item_differential(s, i, wide);
             static_text_differential(s, i, wide, false);
             static_text_differential(s, i, wide, true);
             owned_text_table_differential(s, i, wide, false);
