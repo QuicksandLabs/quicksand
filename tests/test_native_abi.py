@@ -79,6 +79,76 @@ match measure(text,0) { ok(n)=>print(n) panic(e)=>print(e) }
         self.assertIn(b"<rt_get_view_list>", asm)
         self.assertIn(b"<rt_leave_view_lists", asm)
 
+    def test_borrowed_view_list_iteration_has_no_value_element(self):
+        self.source("""
+source=read_line(stdin)
+parts=source.split(",")
+int total=0
+for part in parts { total+=int.parse(part) }
+print(total)
+""")
+        self.assertEqual(self.command("run", stdin=b"12,34,56\n").stdout, b"102\n")
+        asm=self.command("build", "--no-cache", "--asm").stdout
+        self.assertIn(b"<rt_split_view_list", asm)
+        self.assertNotIn(b"<rt_get_view_span>", asm)
+        self.assertNotIn(b"<rt_get_view_list>", asm)
+
+    def test_direct_view_span_bounds_preserve_recovery(self):
+        self.source("""
+noinline lookup(tainted str text, int i) {
+    parts=text.split(",")
+    print(parts[i])
+    return parts.len()
+}
+text=read_line(stdin)
+match lookup(text,4) {ok(n)=>print(n) panic(e)=>print(e)}
+match lookup(text,1) {ok(n)=>print(n) panic(e)=>print(e)}
+""")
+        self.assertEqual(self.command("run", stdin=b"a,b,c\n").stdout, b"OutOfBounds\nb\n3\n")
+        asm=self.command("build", "--no-cache", "--asm").stdout
+        self.assertIn(b"<rt_split_view_list", asm)
+        self.assertNotIn(b"<rt_get_view_span>", asm)
+        self.assertNotIn(b"<rt_get_view_list>", asm)
+
+    def test_view_list_escape_and_replacement_preserve_sources(self):
+        self.source("""
+noinline piece(int n) {
+    source=str(n)+",x"
+    parts=source.split(",")
+    return parts[0]
+}
+first=piece(123)
+second=piece(456)
+print(first,second)
+""")
+        self.assertEqual(self.command("run").stdout, b"123 456\n")
+        asm=self.command("build", "--no-cache", "--asm").stdout
+        self.assertIn(b"<rt_split_view_list", asm)
+        self.assertIn(b"<rt_get_view_list>", asm)
+        self.assertNotIn(b"<rt_get_view_span>", asm)
+        self.source("""
+source=str(read_int(stdin))+",x"
+other=str(read_int(stdin))+",y"
+parts=source.split(",")
+old=parts[0]
+parts=other.split(",")
+print(old,parts[0])
+""")
+        self.assertEqual(self.command("run", stdin=b"123\n456\n").stdout, b"123 456\n")
+        asm=self.command("build", "--no-cache", "--asm").stdout
+        self.assertIn(b"<rt_get_view_list>", asm)
+        self.assertNotIn(b"<rt_get_view_span>", asm)
+        self.source("""
+first=str(read_int(stdin))+",old"
+other=str(read_int(stdin))+"new"
+parts=first.split(",")
+parts[0]=other[0:2]
+print(parts[0],parts[1])
+""")
+        self.assertEqual(self.command("run", stdin=b"12\n34\n").stdout, b"34 old\n")
+        asm=self.command("build", "--no-cache", "--asm").stdout
+        self.assertNotIn(b"<rt_split_view_list", asm)
+
     def test_compact_join_view_lists_and_general_fallback(self):
         self.source("""
 text=read_line(stdin)

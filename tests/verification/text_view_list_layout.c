@@ -13,6 +13,9 @@ int main(void) {
         size_t offset = view_list_payload(index);
         assert(offset >= VIEW_LIST_PREFIX && offset < bytes);
         assert(offset + VIEW_LIST_CELL <= bytes);
+        size_t address = view_list_address_offset(index);
+        assert(address == view_list_address_offset(0) + (index << 4));
+        assert(address + VIEW_LIST_CELL <= ALLOCATION_HEADER + bytes);
     }
     if (count < MAX_LENGTH) {
         size_t required = view_list_payload(count + 1);

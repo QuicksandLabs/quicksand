@@ -677,6 +677,7 @@ int rt_lines_view_list(State *s, TextViewList *dst, Value *text, Value *unused, 
 int rt_lines_view_list8(State *s, TextViewList *dst, Value *text, Value *unused, unsigned info);
 int rt_lines_view_list16(State *s, TextViewList *dst, Value *text, Value *unused, unsigned info);
 int rt_get_view_list(State *s, Value *dst, const TextViewList *list, const Value *index, unsigned flags);
+int rt_get_view_span(State *s, TextBytes *dst, const TextViewList *list, const Value *index, unsigned flags);
 int rt_join_view_list(State *s, Value *dst, const TextViewList *list, Value *separator, unsigned info);
 
 void rt_drop_slice(PackedSlice *slice);

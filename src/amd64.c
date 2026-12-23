@@ -1106,7 +1106,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         e->features |= ISA_AVX;
         zero_upper(e, op, "before boundary");
     }
-    if (op->native) {
+    bool view_span = op->op == GET && !op->pins && e->function->storage[op->a].view_list_home &&
+                     e->function->storage[op->dst].text_home == TEXT_HOME_SPAN;
+    if (op->native || view_span) {
         machine_op(e, op);
         return;
     }
@@ -2616,7 +2618,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             selected = wide_string(text) ? rt_split_view_list16 : splits[text_variant(e, narrow_helper(e, op))];
         } else selected = wide_string(text) ? rt_lines_view_list16 : text == UTF8 ? rt_lines_view_list8 : rt_lines_view_list;
     } else if (op->op == GET && e->function->storage[op->a].view_list_home)
-        selected = rt_get_view_list;
+        selected = e->function->storage[op->dst].text_home == TEXT_HOME_SPAN ? rt_get_view_span : rt_get_view_list;
     else if (op->op == STRING_OP && (op->imm & 255) == JOIN && e->function->storage[op->a].view_list_home)
         selected = rt_join_view_list;
     else selected = select_helper(e, op, helpers[op->op]);

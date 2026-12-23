@@ -5,6 +5,7 @@
 #include "native_target.h"
 #include "numeric.h"
 #include "rows.h"
+#include "text_view_list_layout.h"
 
 static Cold *slow_path(Encoder *e, Instruction *op, Reason reason) {
     if (reason && e->cold && e->cold->reason == reason && e->cold->upper_dirty == e->upper_dirty &&
@@ -974,6 +975,20 @@ static void prefetch_data(Encoder *e, Instruction *op) {
     if (done) mark(e, done);
 }
 
+static void get_view_span(Encoder *e, Instruction *op) {
+    unsigned source = displacement(e, op->a), destination = displacement(e, op->dst);
+    position(e, op, source);
+    memory(e, 0x8b, DX, source);
+    _Static_assert(VIEW_LIST_CELL == 16, "packed text view cell");
+    encode(e, 0x48, 0xc1, 0xe1, 4);
+    encode(e, 0x48, 0x8b);
+    element_address(e, AX, DX, 0, (unsigned)view_list_address_offset(0));
+    frame_access(e, 0x89, AX, destination);
+    encode(e, 0x48, 0x8b);
+    element_address(e, AX, DX, 0, (unsigned)view_list_address_offset(0) + sizeof(uintptr_t));
+    frame_access(e, 0x89, AX, destination + sizeof(uintptr_t));
+}
+
 static unsigned get(Encoder *e, Instruction *op) {
     Type type = unqualified(op->op == ROW_GET ? row_operand(op) :
                             op->op == NODE_LOAD ? (op->imm & 255) : element(instruction_type(op->imm))) & ~WRAP;
@@ -1769,6 +1784,10 @@ static void emit_machine_op(Encoder *e, Instruction *op) {
         encode(e, 0x48, 0x8b, 0x40, op->imm * 8);
         break;
     case GET: case ROW_GET: case ITER_LOAD: case NODE_LOAD:
+        if (op->op == GET && out.text_home == TEXT_HOME_SPAN && e->function->storage[op->a].view_list_home) {
+            get_view_span(e, op);
+            return;
+        }
         if (!out.memory_operand) store_scalar(e, op->dst, get(e, op));
         return;
     case CHECK_INDEX:

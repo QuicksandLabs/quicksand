@@ -35,6 +35,14 @@ def workloads(size):
     checksum = (index_total * 1664525 + selected * 1013904223) & 0x7fffffff
     text_chunks = max(1, size // 4)
     return {
+        "native-view-list-iteration": Case("""
+n=read_int(stdin)
+text="12,34,"*n+"56"
+parts=text.split(",")
+int total=0
+for part in parts { total+=int.parse(part) }
+print(total)
+""", f"{46*text_chunks+56}\n".encode(), f"{text_chunks}\n".encode()),
         "native-view-list-split": Case("""
 n=read_int(stdin)
 text="a,b,"*n

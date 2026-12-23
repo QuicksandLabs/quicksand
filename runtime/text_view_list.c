@@ -150,6 +150,13 @@ static TextBytes view_list_cell(const Allocation *array, size_t index) {
     return part;
 }
 
+int rt_get_view_span(State *s, TextBytes *dst, const TextViewList *list, const Value *index, unsigned flags) {
+    int64_t pos = signed_bits(index->bits + (flags & RELATIVE ? list->length : 0));
+    if (pos < 0 || (size_t)pos >= list->length) return failure(s, P_INDEX);
+    *dst = view_list_cell(list->allocation, (size_t)pos);
+    return OK;
+}
+
 int rt_get_view_list(State *s, Value *dst, const TextViewList *list, const Value *index, unsigned flags) {
     int64_t pos = signed_bits(index->bits + (flags & RELATIVE ? list->length : 0));
     if (pos < 0 || (size_t)pos >= list->length) return failure(s, P_INDEX);
@@ -210,4 +217,3 @@ int rt_leave_view_lists(State *s, Value *frame, size_t slots, size_t whole, size
     release_view_list_frame(lists, views);
     return rt_leave_packed_plain(s, frame, slots, whole, packed);
 }
-

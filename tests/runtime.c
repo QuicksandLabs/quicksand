@@ -1651,6 +1651,9 @@ static void typed_view_lists(State *s) {
     rt_copy_view_list(&alias, &list);
     assert(reference_count(text.owner) == 2 && reference_count(list.allocation) == 2);
     index = number(2);
+    TextBytes span = {0};
+    assert(!rt_get_view_span(s, &span, &alias, &index, LIST | STR));
+    assert(span.length == 1 && *(const unsigned char *)span.address == 'b' && reference_count(text.owner) == 2);
     assert(!rt_get_view_list(s, &item, &alias, &index, LIST | STR));
     assert(item.length == 1 && *data(item) == 'b' && reference_count(text.owner) == 3);
     rt_move_view_list(&moved, &alias);

@@ -829,3 +829,6 @@ theorem textViewListCellBounds (count index : Nat) (inside : index < count) :
 
 theorem textViewListAppendPayload (count : Nat) :
     8 + 16 * (count + 1) = (8 + 16 * count) + 16 := by omega
+
+theorem textViewListAddressBounds (count index : Nat) (inside : index < count) :
+    16 + 16 * index + 16 ≤ 16 + 16 * count := by omega

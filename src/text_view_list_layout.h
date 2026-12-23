@@ -11,4 +11,8 @@ static inline size_t view_list_payload(size_t count) {
     return VIEW_LIST_PREFIX + count * VIEW_LIST_CELL;
 }
 
+static inline size_t view_list_address_offset(size_t index) {
+    return ALLOCATION_HEADER + view_list_payload(index);
+}
+
 #endif
