@@ -421,7 +421,14 @@ Ref snapshot(Check *s, Token *name, Ref input, bool clone) {
     if (clone && record(input.type) && record(input.type)->capability)
         error(name, "cannot clone an opaque capability");
     if (clone && linear(input.type)) error(name, "cannot copy a linear value");
-    if (clone && table_type(input.type)) {
+    Type cell = element(input.type);
+    // A homogeneous scalar list has no recursively managed element fields.
+    // Clone directly into independent storage, just as for a whole string or
+    // table. A temporary shallow snapshot would introduce an unnecessary
+    // retain and obscure the compiler's single-owner proof.
+    bool plain_list = list_depth(input.type) == 1 && !view_list(input.type) &&
+                      (integer(cell) || floating(cell) || unqualified(cell) == BOOL);
+    if (clone && (table_type(input.type) || plain_list)) {
         int dst = slots(s, name, 1);
         fallible(s, emit(s, name, CLONE, dst, input.slot, 0, input.type), ERROR);
         return reference(dst, input.type);

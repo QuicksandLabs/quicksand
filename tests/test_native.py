@@ -852,8 +852,9 @@ consume()
         listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertIn(b"<rt_view_text_span>", listing)
         for helper in (b"<rt_view_words>", b"<rt_view_text_owned_whole>", b"<rt_view_text_owned_slice>",
-                       b"<rt_copy_slice>", b"<rt_drop_slice>"):
+                       b"<rt_copy_slice>", b"<rt_drop_slice>", b"<rt_copy_whole_text>"):
             self.assertNotIn(helper, listing)
+        self.assertNoTextHelper(b"<rt_clone_native_text>", listing)
         self.assertEqual(self.command("run", stdin=b"abcabc\n").stdout, b"bca ca\nca 2 0\nabcabc!\n")
 
     def test_text_loan_selects_the_owner_generation(self):
@@ -2545,8 +2546,9 @@ run(int n) {
     xs = relay(n)
     print(xs.sum(), measure(xs), again(xs).sum())
     xs = relay(n+1)
+    saved = copy(xs)
     xs.append(9)
-    print(xs.sum())
+    print(xs.sum(), saved.sum())
     relay(n)
     print(maybe(n).sum())
 }
@@ -2562,12 +2564,12 @@ consume(2)
         for name in (b"make", b"relay", b"maybe"):
             self.assertIn(b"noinline " + name + b", typed argument frame ABI, packed list result, statically unique result owner", report)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        for name in (b"rt_move_unique_packed", b"rt_new_unique_packed", b"rt_drop_unique_packed"):
+        for name in (b"rt_move_unique_packed", b"rt_new_unique_packed", b"rt_drop_unique_packed", b"rt_clone_unique_packed"):
             self.assertIn(b"<" + name + b">", listing)
         for name in (b"rt_move_packed", b"rt_copy_packed", b"rt_drop_packed", b"rt_new_packed"):
             self.assertNotIn(b"<" + name + b">", listing)
         self.assertIn(b"noinline again, typed argument frame ABI, packed list arguments, packed list result, statically unique result owner", report)
-        self.assertEqual(self.command("run").stdout, b"12 12 8\n24\n7\n9000\n")
+        self.assertEqual(self.command("run").stdout, b"12 12 8\n24 15\n7\n9000\n")
         first = (self.work / "main").read_bytes()
         self.command("build", "--no-cache", "-j4")
         self.assertEqual((self.work / "main").read_bytes(), first)
@@ -2628,8 +2630,10 @@ scan(5)
             with self.subTest(level=level):
                 target = f"--target=v{level}"
                 listing = self.command("build", "--asm", "--no-cache", target).stdout
-                for helper in (b"rt_new_packed", b"rt_push_packed", b"rt_clone_packed", b"rt_set_packed", b"rt_leave_packed_only"):
+                for helper in (b"rt_new_unique_packed", b"rt_push_unique_packed", b"rt_clone_unique_packed", b"rt_release_unique_packed_frame"):
                     self.assertIn(b"<" + helper + b">", listing)
+                for helper in (b"rt_new_packed", b"rt_clone_packed", b"rt_copy_packed", b"rt_set_packed"):
+                    self.assertNotIn(b"<" + helper + b">", listing)
                 self.assertNotRegex(listing, rb"<rt_(?:list|push_bits|set_bits)>")
                 if level < 4:
                     self.assertEqual(self.command("run", target).stdout, b"99 1 6 5 15 7\n")
@@ -3226,7 +3230,7 @@ scan(6, 3)
         for level in (1, 2, 3, 4):
             target = f"--target=v{level}"
             asm = self.command("build", "--asm", "--no-cache", target).stdout
-            for kind in ("packed", "slice"):
+            for kind in ("unique_packed", "slice"):
                 for op in ("insert", "remove", "pop", "reverse"):
                     self.assertIn(f"<rt_{op}_{kind}>".encode(), asm)
             if level < 4:
