@@ -1001,3 +1001,17 @@ theorem nativeAnchoredRowSliceFits (first count row length : Nat)
     (window : first + count ≤ length) (index : row < count) :
     first + row < length := by
   omega
+
+-- With positive extents, comparing the difference of ordered addresses is
+-- equivalent to disjoint half-open byte intervals, without forming an
+-- overflowing one-past address.
+theorem nativePointerRangeDisjoint (a b left right : Nat)
+    (hl : 0 < left) (hr : 0 < right) :
+    (if a ≤ b then left ≤ b - a else right ≤ a - b) ↔
+      (a + left ≤ b ∨ b + right ≤ a) := by
+  split <;> omega
+
+-- A nested field's physical extent lies within its parent column.
+theorem nativeNestedPointerFits (column outer inner child : Nat)
+    (outerFits : outer ≤ column) (childFits : inner + child ≤ column - outer) :
+    outer + inner + child ≤ column := by omega

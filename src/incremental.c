@@ -1153,8 +1153,10 @@ static void instance_key(Program *p, Instance *i) {
             hash_bytes(&h, move, sizeof(move));
         }
         if (op->slice_plan || op->cell_read_alias || op->native_cell) {
-            unsigned layout[] = {index, op->op, op->slice_plan, op->cell_read_alias, op->native_cell, op->cell_type};
+            unsigned layout[] = {index, op->op, op->slice_plan, op->cell_read_alias, op->native_cell, op->cell_type, op->scratch, op->cell_extent};
             hash_bytes(&h, layout, sizeof(layout));
+            if (op->op == POINTER_EQUAL && op->native_cell && (op->imm >> 31))
+                hash_bytes(&h, &op->divisor, sizeof(op->divisor));
         }
         if (op->op == TEXT_FORMAT) {
             uint64_t placement[] = {index, op->op, op->imm, op->scratch};
@@ -1220,6 +1222,12 @@ static void instance_key(Program *p, Instance *i) {
                 (uint64_t)op->dst | ((uint64_t)op->a << 16) | ((uint64_t)op->b << 32) | ((uint64_t)op->c << 48)
             };
             hash_bytes(&h, identity, sizeof(identity));
+            if (op->native_cell) {
+                hash_bytes(&h, &op->scratch, sizeof(op->scratch));
+                hash_bytes(&h, &op->cell_extent, sizeof(op->cell_extent));
+                if (op->op == POINTER_EQUAL && (op->imm >> 31))
+                    hash_bytes(&h, &op->divisor, sizeof(op->divisor));
+            }
             if (op->op == ACQUIRE && op->resource->cleanup)
                 hash_bytes(&h, &shapes[op->resource->cleanup->ordinal], sizeof(Digest));
             if (op->op == ITER_LOAD || op->op == ITER_NEXT)

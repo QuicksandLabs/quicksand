@@ -28,6 +28,42 @@ bool plain_target(Type type) {
     return true;
 }
 
+/* Native target layout is independent of flattened compiler slots. */
+unsigned pointer_target_bytes(Type type) {
+    if (!plain_target(type)) return 0;
+    Record *r = record(type);
+    if (r) return r->bytes <= MAX_HEAP ? (unsigned)r->bytes : 0;
+    return element_bytes(type);
+}
+
+static bool pointer_projection(Type base, unsigned flat, Type target, unsigned *offset) {
+    if (!flat && base == target) return true;
+    Record *r = record(base);
+    if (!plain_group(r)) return false;
+    value_slots(base);
+    for (int j = 0; j < r->count; ++j) {
+        Field f = r->fields[j];
+        unsigned first = (unsigned)f.offset;
+        if (flat < first || flat - first >= (unsigned)value_slots(f.type)) continue;
+        if (f.shape) return false;
+        *offset += f.byte_offset;
+        return pointer_projection(f.type, flat - first, target, offset);
+    }
+    return false;
+}
+
+static void pointer_cell(Instruction *op, Type base, unsigned flat) {
+    Record *r = record(base);
+    Type cell = r ? r->flat[flat] : base;
+    Type type = unqualified(unit_storage(cell)) & ~WRAP;
+    unsigned offset = 0;
+    if ((type == BOOL || integer(type) || floating(type)) &&
+        pointer_projection(base, flat, cell, &offset)) {
+        op->cell_type = (uint8_t)type;
+        op->scratch = offset;
+    }
+}
+
 static bool readable_union(Type type) {
     Record *r = record(type);
     if (!r || !r->tag_type || r->constrained || r->invariants) return false;
@@ -404,9 +440,15 @@ static Ref indexed_address(Check *s, Node *base, Token **fields, int count) {
     if (whole && var->row_layout > ROW_AOS)
         error(site, "cannot borrow a whole split row, take a pointer to a column or gather a copy");
     Ref target = reference(0, element(list.type));
+    unsigned column_offset = 0;
+    bool top = true;
     while (count) {
-        if (!plain_group(record(target.type))) error(site, "expected a plain row field");
-        target = field_value(s, target, fields[--count]);
+        Record *r = record(target.type);
+        if (!plain_group(r)) error(site, "expected a plain row field");
+        Token *field = fields[--count];
+        target = field_value(s, target, field);
+        if (!top) column_offset += r->fields[lookup_field(r, field)].byte_offset;
+        top = false;
     }
     if (target.shape || !plain_target(target.type))
         error(site, "expected a scalar or plain record element");
@@ -440,6 +482,8 @@ static Ref indexed_address(Check *s, Node *base, Token **fields, int count) {
                                        .low = target.slot, .high = target.slot});
     Instruction *view = emit(s, site, POINTER_VIEW, result.slot, list.slot, index.slot, flags);
     view->contract = whole;
+    view->scratch = column_offset;
+    view->cell_extent = pointer_target_bytes(target.type);
     fallible(s, view, PANIC);
     emit(s, site, WRITE_BINDING, result.slot, 0, 0, 0);
     return result;
@@ -457,9 +501,17 @@ Ref take_address(Check *s, Node *n) {
         int offset = place.target.slot;
         Ref result = reference(place.address.slot,
                                borrow_pointer_type(place.target.type, place.address.type, false, false));
-        if (offset) {
+        if (offset || ((place.address.type & INDEX_POINTER) && place.target.type != pointee(place.address.type))) {
             result.slot = slots(s, t, 1);
-            emit(s, t, POINTER_OFFSET, result.slot, place.address.slot, 0, offset);
+            Instruction *projection = emit(s, t, POINTER_OFFSET, result.slot, place.address.slot, 0, offset);
+            if (place.address.type & INDEX_POINTER) {
+                projection->cell_extent = UINT32_MAX;
+                unsigned physical = 0;
+                if (pointer_projection(pointee(place.address.type), (unsigned)offset, place.target.type, &physical)) {
+                    projection->scratch = physical;
+                    projection->cell_extent = pointer_target_bytes(place.target.type);
+                }
+            }
         }
         project(&result.pointer, place.address.pointer, offset, offset);
         return result;
@@ -536,10 +588,7 @@ static Ref load_target(Check *s, Token *t, Indirect place) {
     bool indexed = (place.address.type & INDEX_POINTER) != 0;
     for (int j = 0; j < width; ++j) {
         Instruction *load = emit(s, t, indexed ? POINTER_GET : POINTER_LOAD, dst + j, place.address.slot, 0, place.target.slot + j);
-        if (indexed && width == 1 && !place.target.slot) {
-            Type cell = unqualified(unit_storage(place.target.type)) & ~WRAP;
-            if (cell == BOOL || integer(cell) || floating(cell)) load->cell_type = (uint8_t)cell;
-        }
+        if (indexed) pointer_cell(load, pointee(place.address.type), (unsigned)(place.target.slot + j));
     }
     keep_pointer(s, t, place.address);
     return reference(dst, place.target.type);
@@ -579,10 +628,7 @@ void pointer_assign(Check *s, Node *n) {
     } else if (place.address.type & INDEX_POINTER) {
         for (int j = 0; j < width; ++j) {
             Instruction *store = emit(s, t, POINTER_SET, place.address.slot, input.slot + j, 0, place.target.slot + j);
-            if (width == 1 && !place.target.slot) {
-                Type cell = unqualified(unit_storage(place.target.type)) & ~WRAP;
-                if (cell == BOOL || integer(cell) || floating(cell)) store->cell_type = (uint8_t)cell;
-            }
+            pointer_cell(store, pointee(place.address.type), (unsigned)(place.target.slot + j));
             fallible(s, store, ERROR);
         }
         keep_pointer(s, t, place.address);

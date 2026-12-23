@@ -358,6 +358,78 @@ print(*p,xs[0].x,xs[0].y,xs[0].z)
                     self.assertIn(b"16-byte statically owned row list, no managed prefix", report)
                     self.assertIn(b"native indexed field store, statically unique row owner", report)
 
+    def test_native_whole_row_pointer_uses_physical_offsets(self):
+        self.source("""
+reorder struct _Row { int8 small; int64 big; uint16 tail }
+noinline int8 *first(_Row *p) { return &p->small }
+noinline uint16 *last(_Row *p) { return &p->tail }
+noinline update(_Row *p) {
+    p->small += (int8)3
+    p->big += 1000
+    p->tail += (uint16)7
+    return *p
+}
+noinline bool separate(_Row *a, uint16 *b) { return disjoint(a,b) }
+n=read_int(stdin)
+aos xs=[_Row(1,200,3),_Row(4,500,6)]
+p=&xs[n]
+q=first(p)
+r=last(p)
+b=&xs[1].tail
+print(update(p),q==&xs[n].small,r==&xs[n].tail,separate(p,r),separate(p,b),*q,*r)
+*p=_Row(7,800,9)
+print(xs[0],xs[1])
+""")
+        for target in ("v1", "v3"):
+            self.assertEqual(self.command("run", "--target="+target, stdin=b"0\n").stdout,
+                b"_Row(small=4, big=1200, tail=10) true true false true 4 10\n"
+                b"_Row(small=7, big=800, tail=9) _Row(small=4, big=500, tail=6)\n")
+            self.assertEqual(self.command("run", "--target="+target, stdin=b"1\n").stdout,
+                b"_Row(small=7, big=1500, tail=13) true true false false 7 13\n"
+                b"_Row(small=1, big=200, tail=3) _Row(small=7, big=800, tail=9)\n")
+            listing=self.command("build","--asm","--no-cache","--target="+target).stdout
+            self.assertNotIn(b"<rt_project_",listing)
+            self.assertIn(b"<rt_new_unique_rows>",listing)
+
+    def test_native_projected_record_pointer_in_contiguous_column(self):
+        for layout in ("aos","soa","aosoa(4)","aosoa(simd)"):
+            with self.subTest(layout=layout):
+                self.source("""
+reorder struct _Inner { int8 small; int64 big; uint16 tail }
+struct Mid { uint16 prefix; _Inner inner }
+struct Outer { bool flag; Mid mid; int32 end }
+noinline _Inner *inner(Mid *p) { return &p->inner }
+noinline int8 *first(_Inner *p) { return &p->small }
+noinline update(_Inner *p) {
+    p->small += (int8)5
+    p->big += 10
+    p->tail += (uint16)2
+    return *p
+}
+noinline bool separate(Mid *a, _Inner *b) { return disjoint(a,b) }
+""" + f"""
+n=read_int(stdin)
+{layout} xs=[Outer(true,Mid(2,_Inner(3,4,5)),6),Outer(false,Mid(7,_Inner(8,9,10)),11)]
+mid=&xs[n].mid
+p=inner(mid)
+q=&xs[n].mid.inner
+r=first(p)
+other=&xs[1].mid.inner
+print(update(p),p==q,r==&xs[n].mid.inner.small,separate(mid,p),separate(mid,other),*r)
+*p=_Inner(12,13,14)
+print(xs[0].mid.inner,xs[1].mid.inner)
+""")
+                for target in ("v1","v3"):
+                    self.assertEqual(self.command("run","--target="+target,stdin=b"0\n").stdout,
+                        b"_Inner(small=8, big=14, tail=7) true true false true 8\n"
+                        b"_Inner(small=12, big=13, tail=14) _Inner(small=8, big=9, tail=10)\n")
+                    self.assertEqual(self.command("run","--target="+target,stdin=b"1\n").stdout,
+                        b"_Inner(small=13, big=19, tail=12) true true false false 13\n"
+                        b"_Inner(small=3, big=4, tail=5) _Inner(small=12, big=13, tail=14)\n")
+                    listing=self.command("build","--asm","--no-cache","--target="+target).stdout
+                    self.assertNotIn(b"<rt_project_",listing)
+                    self.assertIn(b"<rt_new_unique_rows>",listing)
+
     def test_whole_row_and_returned_leaf(self):
         for layout in ("", "aos"):
             with self.subTest(layout=layout):

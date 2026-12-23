@@ -1719,7 +1719,7 @@ static void emit_machine_op(Encoder *e, Instruction *op) {
         if (projected_width(op->imm)) {
             const RowLayout *layout = (const RowLayout *)op->text;
             unsigned slot = (unsigned)op->imm & 65535;
-            if (!layout || slot >= layout->slots || projected_width(op->imm) != 1) fatal("invalid native row cell address");
+            if (!layout || slot >= layout->slots) fatal("invalid native row cell address");
             RowLeaf leaf = row_leaves(layout)[slot];
             unsigned base = displacement(e, op->a);
             position(e, op, base);
@@ -1727,7 +1727,8 @@ static void emit_machine_op(Encoder *e, Instruction *op) {
             scale = native_row_home(e->function->storage[op->a]) ?
                 unique_row_address(e, layout, leaf.column, base, &offset) :
                 row_layout_address(e, layout, leaf.column, NULL, &offset);
-            offset += leaf.offset;
+            if (op->contract) offset -= layout->columns[leaf.column].offset;
+            else offset += op->scratch;
         } else {
             scale = indexed_address(e, op);
             offset = sequence_header(e, op->a);
@@ -1740,20 +1741,41 @@ static void emit_machine_op(Encoder *e, Instruction *op) {
         if (!op->native_cell || !op->cell_type) fatal("non-native projected read in machine emitter");
         Instruction load = *op;
         load.op = NODE_LOAD;
-        load.imm = op->cell_type;
+        load.imm = op->cell_type | ((uint64_t)op->scratch << 8);
         store_scalar(e, op->dst, get(e, &load));
         return;
     }
     case POINTER_SET:
         if (!op->native_cell || !op->cell_type) fatal("non-native projected write in machine emitter");
         load_scalar(e, DX, op->dst);
-        write_numeric(e, op->a, op->cell_type, -1, 0, false);
+        write_numeric(e, op->a, op->cell_type, -1, op->scratch, false);
         return;
     case POINTER_EQUAL:
         if (!op->native_cell) fatal("non-native projected comparison in machine emitter");
         load_scalar(e, AX, op->a);
         load_scalar(e, CX, op->b);
-        encode(e, 0x48, 0x39, 0xc8, 0x0f, op->imm ? 0x95 : 0x94, 0xc0, 0x0f, 0xb6, 0xc0);
+        if (op->imm >> 31) {
+            unsigned left_slots = (op->imm >> 15) & 32767, right_slots = op->imm & 32767;
+            bool indexed = (op->imm & (1u << 30)) != 0;
+            unsigned left = indexed ? op->divisor >> 32 : left_slots * SLOT_SIZE;
+            unsigned right = indexed ? (uint32_t)op->divisor : right_slots * SLOT_SIZE;
+            if (left_slots == 1 && right_slots == 1)
+                encode(e, 0x48, 0x39, 0xc8, 0x0f, 0x95, 0xc0);
+            else {
+                Label *after = allocate(sizeof(Label)), *done = allocate(sizeof(Label));
+                encode(e, 0x48, 0x39, 0xc8); // compare a, b
+                branch(e, 0x87, after);
+                encode(e, 0x48, 0x29, 0xc1); // b-a
+                binary_immediate(e, CX, 7, left, true);
+                branch(e, 0, done);
+                mark(e, after);
+                encode(e, 0x48, 0x29, 0xc8); // a-b
+                binary_immediate(e, AX, 7, right, true);
+                mark(e, done);
+                encode(e, 0x0f, 0x93, 0xc0); // setae
+            }
+        } else encode(e, 0x48, 0x39, 0xc8, 0x0f, op->imm ? 0x95 : 0x94, 0xc0);
+        encode(e, 0x0f, 0xb6, 0xc0);
         break;
     case POINTER_ADDRESS:
         frame_access(e, 0x8d, AX, displacement(e, op->a));
@@ -1761,7 +1783,7 @@ static void emit_machine_op(Encoder *e, Instruction *op) {
     case POINTER_LOAD: case POINTER_OFFSET:
         load_scalar(e, AX, op->a);
         encode(e, 0x48, op->op == POINTER_LOAD ? 0x8b : 0x8d);
-        element_address(e, AX, AX, -1, (unsigned)op->imm * SLOT_SIZE);
+        element_address(e, AX, AX, -1, op->native_cell ? op->scratch : (unsigned)op->imm * SLOT_SIZE);
         break;
     case POINTER_STORE:
         load_scalar(e, AX, op->a);

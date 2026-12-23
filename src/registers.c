@@ -232,7 +232,7 @@ static int argument_outputs(Instruction *op) {
     if (row_operation(op)) return row_slots(op, 0);
     if (vector_op(op)) return vector_slots(op, 0);
     if (op->op == DB_READ || op->op == DB_OPEN) return (int)op->imm;
-    if (op->op == POINTER_VIEW) return projected_slots(op->imm);
+    if (op->op == POINTER_VIEW) return op->native_cell ? 1 : projected_slots(op->imm);
     if (op->op == OPEN_NODES || op->op == CLOSE_NODES || op->op == TRIAL) return 2;
     return 1;
 }
@@ -1838,7 +1838,7 @@ static void fixed(Range *ranges, Instruction *op, bool layout) {
     else if (op->op == CATCH && typed_outcome_payload(op) && op->dst) dst = value_slots(typed_outcome_payload(op));
     else if (op->op == OPEN_VIEW) dst = value_slots(op->imm);
     else if (op->op == TRIAL && op->dst) dst = 2;
-    else if (op->op == POINTER_VIEW) dst = projected_slots(op->imm);
+    else if (op->op == POINTER_VIEW) dst = op->native_cell ? 1 : projected_slots(op->imm);
     else if (op->op == OPEN_NODES || op->op == CLOSE_NODES) dst = 2;
     else if (op->op == NODE_NEW) src = 2;
     else if (op->op == VIEW_LIST || op->op == COV_SAMPLE) src = (int)op->imm;
@@ -4600,14 +4600,31 @@ static CellSlice *plan_cell_slices(Instance *fn, TextOrigin *groups, bool *valid
 
 static bool native_projected_row_cell(Instruction *op) {
     const RowLayout *layout = (const RowLayout *)op->text;
-    unsigned slot = (unsigned)op->imm & 65535;
-    if (!layout || projected_width(op->imm) != 1 || op->contract || layout->managed ||
-        layout->inline_bytes || slot >= layout->slots) return false;
-    RowLeaf leaf = row_leaves(layout)[slot];
-    return !leaf.shape && leaf.column < layout->count &&
-           (integer(leaf.type) || floating(leaf.type) || unqualified(leaf.type) == BOOL) &&
-           element_bytes(leaf.type) <= layout->columns[leaf.column].width &&
-           leaf.offset <= layout->columns[leaf.column].width - element_bytes(leaf.type);
+    unsigned slot = (unsigned)op->imm & 65535, width = projected_width(op->imm);
+    if (!layout || !width || layout->managed || layout->inline_bytes ||
+        slot >= layout->slots || width > layout->slots - slot || !op->cell_extent) return false;
+    if (op->contract) {
+        // Only ordinary physically contiguous AoS has the native whole-record layout.
+        if (layout->block != 1 || slot || width != layout->slots ||
+            layout->pitch != op->cell_extent || op->scratch) return false;
+    } else {
+        RowLeaf leaf = row_leaves(layout)[slot];
+        if (leaf.column >= layout->count ||
+            op->cell_extent > layout->columns[leaf.column].width ||
+            op->scratch > layout->columns[leaf.column].width - op->cell_extent) return false;
+        for (unsigned j = slot; j < slot + width; ++j) {
+            RowLeaf cell = row_leaves(layout)[j];
+            if (cell.column != leaf.column || cell.offset < op->scratch ||
+                cell.offset - op->scratch > op->cell_extent ||
+                element_bytes(cell.type) > op->cell_extent - (cell.offset - op->scratch)) return false;
+        }
+    }
+    for (unsigned j = slot; j < slot + width; ++j) {
+        RowLeaf cell = row_leaves(layout)[j];
+        if (cell.shape || cell.column >= layout->count ||
+            (!integer(cell.type) && !floating(cell.type) && unqualified(cell.type) != BOOL)) return false;
+    }
+    return true;
 }
 
 static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget) {
@@ -4729,9 +4746,10 @@ static void select_pointer_cells(Program *p) {
             if (op->op == OPEN_NODES || op->op == CLOSE_NODES || op->op == POOL_NEW ||
                 op->op == ARENA_RESET || (op->op >= NODE_NEW && op->op <= NODE_WRITE_VALUE)) goto reject;
             if (op->op == POINTER_VIEW) found = true;
-            if ((op->op == POINTER_GET || op->op == POINTER_SET) && (!op->cell_type || op->imm)) goto reject;
+            if ((op->op == POINTER_GET || op->op == POINTER_SET) && !op->cell_type) goto reject;
             if (op->op == POINTER_EQUAL && (op->imm >> 31) && (op->imm & (1u << 30)) &&
-                (((op->imm >> 15) & 32767) != 1 || (op->imm & 32767) != 1)) goto reject;
+                (!(op->divisor >> 32) || !(uint32_t)op->divisor)) goto reject;
+            if (op->op == POINTER_OFFSET && op->cell_extent == UINT32_MAX) goto reject;
         }
     }
     if (!found) goto reject;
@@ -4743,7 +4761,8 @@ static void select_pointer_cells(Program *p) {
         bool removed_allocation = false;
         for (Instruction *op = i->first; op; op = op->next) {
             if (op->op == POINTER_VIEW || op->op == POINTER_GET || op->op == POINTER_SET ||
-                (op->op == POINTER_EQUAL && (!(op->imm >> 31) || (op->imm & (1u << 30))))) {
+                (op->op == POINTER_OFFSET && op->cell_extent) ||
+                op->op == POINTER_EQUAL) {
                 op->native_cell = i->native_cell_pointers = true;
                 if (op->op == POINTER_SET) {
                     removed_allocation |= (op->reasons & (1u << E_MEMORY)) != 0;
@@ -5941,7 +5960,7 @@ static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget,
             case LENGTH: case CHECK_INDEX: continue;
             case ROW_GET: case ROW_REMOVE: continue;
             case ROW_ORDER: if (order.slots && order.slots[op->dst]) continue; break;
-            case POINTER_VIEW: if (op->native_cell && projected_width(op->imm) == 1) continue; break;
+            case POINTER_VIEW: if (op->native_cell && projected_width(op->imm)) continue; break;
             default: break;
             }
         }

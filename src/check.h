@@ -260,6 +260,7 @@ void capture_receiver(Check *s, Variable *root);
 void layout_borrows(Record *r);
 struct Pointer *pointer_fact(Check *s, int slot);
 bool plain_target(Type type);
+unsigned pointer_target_bytes(Type type);
 Ref pointer_value(Check *s, Ref value);
 void remember_pointer(Check *s, Token *site, int slot, struct Pointer *pointer);
 void copy_pointers(Check *s, Token *site, int dst, int src, Type type);

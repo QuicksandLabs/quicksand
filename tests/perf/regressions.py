@@ -209,6 +209,26 @@ for i in 1..{loops} {{ total+=(int64)inc(p) }}
 print(*p,total,xs[1].x)
 """, f"{loops+2} {2*loops+loops*(loops+1)//2} {loops+2}\n".encode())
            for layout in ("aos", "soa", "aosoa(4)")},
+        **{f"native-record-pointer-{layout}": Case(f"""
+struct Pair {{ int x; int y }}
+struct Outer {{ int8 id; Pair pos; uint16 z }}
+noinline adjust(Pair *p) {{p->x+=p->y; return p->x}}
+{layout} xs=[Outer(1,Pair(2,3),4),Outer(2,Pair(5,2),3)]
+p=&xs[1].pos
+int64 total=0
+for i in 1..{loops} {{ total+=(int64)adjust(p) }}
+print(*p,total,xs[1].pos.x)
+""", f"Pair(x={5+2*loops}, y=2) {5*loops+loops*(loops+1)} {5+2*loops}\n".encode())
+           for layout in ("aos", "soa", "aosoa(4)")},
+        "native-whole-row-pointer": Case(f"""
+struct Pair {{ int x; int y }}
+noinline adjust(Pair *p) {{p->x+=p->y; return p->x}}
+aos xs=[Pair(2,3),Pair(5,2)]
+p=&xs[1]
+int64 total=0
+for i in 1..{loops} {{ total+=(int64)adjust(p) }}
+print(*p,total,xs[1].x)
+""", f"Pair(x={5+2*loops}, y=2) {5*loops+loops*(loops+1)} {5+2*loops}\n".encode()),
         "native-typed-outcomes": Case(f"""
 struct BadOffset {{ int offset }}
 struct RetryLater {{ int delay }}
