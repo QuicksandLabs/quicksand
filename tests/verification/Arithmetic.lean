@@ -841,3 +841,32 @@ theorem contiguousTextViewPartWithinSource (start count length width : Nat)
     start * width + count * width ≤ length * width := by
   rw [← Nat.add_mul]
   exact Nat.mul_le_mul_right width within
+
+def sharedViewSourceRefs (external aliases escaped : Nat) : Nat :=
+    external + (if aliases = 0 then 0 else 1) + escaped
+
+theorem sharedViewCopyPreservesSourceRefs (external aliases escaped : Nat) (live : 0 < aliases) :
+    sharedViewSourceRefs external (aliases + 1) escaped = sharedViewSourceRefs external aliases escaped := by
+  have positive : aliases ≠ 0 := by omega
+  simp [sharedViewSourceRefs, positive]
+
+theorem sharedViewDropLastSourceRef (external escaped : Nat) :
+    sharedViewSourceRefs external 1 escaped = sharedViewSourceRefs external 0 escaped + 1 := by
+  simp [sharedViewSourceRefs]
+  omega
+
+theorem sharedViewDropSharedSourceRef (external aliases escaped : Nat) (shared : 1 < aliases) :
+    sharedViewSourceRefs external (aliases - 1) escaped = sharedViewSourceRefs external aliases escaped := by
+  have positive : aliases ≠ 0 := by omega
+  have remaining : aliases - 1 ≠ 0 := by omega
+  simp [sharedViewSourceRefs, positive, remaining]
+
+theorem sharedViewEscapeAddsSourceRef (external aliases escaped : Nat) :
+    sharedViewSourceRefs external aliases (escaped + 1) = sharedViewSourceRefs external aliases escaped + 1 := by
+  simp [sharedViewSourceRefs, Nat.add_assoc]
+
+theorem sharedViewBorrowSourceAlive (external aliases escaped : Nat) (live : 0 < aliases) :
+    0 < sharedViewSourceRefs external aliases escaped := by
+  have positive : aliases ≠ 0 := by omega
+  simp [sharedViewSourceRefs, positive]
+  omega

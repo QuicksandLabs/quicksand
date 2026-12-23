@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from verification.run import claim_cache_command, native_claim_cache_available, commands, main, run_checked_command, run_command, verified
 from verification.proof_cache import ProofCache, local_sources
-from verification.final_bytes import source_literal, source_arithmetic, source_identity, source_increment, source_binary_sum, source_choose, fixture, changed, model_environment, proof_batches, prove_batch, MODEL, LEAN_COMMIT
+from verification.final_bytes import source_literal, source_arithmetic, source_identity, source_increment, source_binary_sum, source_binary_operation, source_choose, fixture, changed, model_environment, proof_batches, prove_batch, MODEL, LEAN_COMMIT
 
 
 class Verification(unittest.TestCase):
@@ -51,6 +51,22 @@ class Verification(unittest.TestCase):
         term=fixture(bytes([0,255,42]),(40,2),True,"binary_sum",source,("binary_sum",))
         self.assertIn("SignedBinarySumProgramTheorem",term)
         self.assertIn("checkedSignedBinarySumProgram binary_sum_checked",term)
+
+    def test_signed_difference_and_product_source_witnesses(self):
+        for kind, name, operator, operation, overflow in (
+            ("binary_difference", "difference", "-", "sub", "2147483647,-1"),
+            ("binary_product", "product", "*", "mul", "46341,46341"),
+        ):
+            source=f"noinline {name}(int x, int y) {{ return x{operator}y }}\nmain() {{ return {name}(-6,7) }}\n".encode()
+            self.assertEqual(source_binary_operation(source,kind),(-6,7))
+            self.assertEqual(source_binary_operation(source.replace(b"-6,7",b"0,-1"),kind),(0,-1))
+            for invalid in (source.replace(b"-6,7",overflow.encode()), source.replace(b"-6,7",b"-0,7"),
+                            source.replace(f"x{operator}y".encode(),b"x+y"),source+b"print(1)\n"):
+                with self.assertRaises(ValueError):
+                    source_binary_operation(invalid,kind)
+            term=fixture(bytes([0,255,42]),(-6,7),True,"arith",source,(kind,))
+            self.assertIn(f"SignedArithmeticProgramTheorem .{operation}",term)
+            self.assertIn("checkedSignedArithmeticProgram arith_checked",term)
 
     def test_increment_source_witness_and_certificate(self):
         source = b"noinline inc(int x) { return x+1 }\nmain() { return inc(41) }\n"
@@ -249,6 +265,9 @@ class Verification(unittest.TestCase):
             view_lists = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/text_view_list_layout.c"]
             self.assertEqual(len(view_lists), 1)
             self.assertIn("--unsigned-overflow-check", view_lists[0])
+            view_ownership = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/text_view_list_ownership.c"]
+            self.assertEqual(len(view_ownership), 1)
+            self.assertIn(f"VIEW_OWNERSHIP_STEPS={8 if large else 6}", view_ownership[0])
             reversals = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/text_reverse.c"]
             self.assertEqual(len(reversals), 2)
             for encoding, command in zip((8, 16), reversals):
@@ -259,7 +278,7 @@ class Verification(unittest.TestCase):
             for encoding, command in zip((8, 16), edits):
                 self.assertIn(f"EDIT_ENCODING={encoding}", command)
                 self.assertIn("--unsigned-overflow-check", command)
-            relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, formats, *views, search, wide_search, scalar_search, comparison, mutation, divide, relation, encoding, spread, outputs, effects, points, rounding, units, borrow_pointer, copy_snapshot, task_layout, task_reason, validation, trim8, trim16, replace, repeat, ownership, lifetime = [cmd for cmd in all_commands if cmd[-1] not in ("tests/verification/direct_array.c", "tests/verification/text_reverse.c", "tests/verification/text_view_types.c", "tests/verification/text_edit.c", "tests/verification/text_view_list_layout.c")]
+            relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, formats, *views, search, wide_search, scalar_search, comparison, mutation, divide, relation, encoding, spread, outputs, effects, points, rounding, units, borrow_pointer, copy_snapshot, task_layout, task_reason, validation, trim8, trim16, replace, repeat, ownership, lifetime = [cmd for cmd in all_commands if cmd[-1] not in ("tests/verification/direct_array.c", "tests/verification/text_reverse.c", "tests/verification/text_view_types.c", "tests/verification/text_edit.c", "tests/verification/text_view_list_layout.c", "tests/verification/text_view_list_ownership.c")]
             size = int(relocation[relocation.index("-D") + 1].split("=")[1])
             self.assertEqual(size, 32 if large else 8)
             self.assertGreater(int(relocation[relocation.index("--unwind") + 1]), size)

@@ -2,8 +2,8 @@
 
 This is not full C16 evidence. It kernel-checks a conditional model program
 theorem for literal and closed checked arithmetic exits, canonical positive-int
-noinline identity and checked increment calls, and signed-int binary sum
-and conditional minimum calls. The theorems assume a valid loaded state, one or
+noinline identity and checked increment calls, signed-int binary addition,
+subtraction, multiplication and conditional minimum calls. The theorems assume a valid loaded state, one or
 three mapped private stack words, passed syscalls and a passive world.
 Compiler correctness and other executions/source constructs remain open.
 """
@@ -85,6 +85,25 @@ def source_binary_sum(source):
     a, b = int(match[1]), int(match[2])
     if not all(-(1 << 31) <= n < (1 << 31) for n in (a, b, a+b)):
         raise ValueError("binary sum outside checked int range")
+    return a, b
+
+
+BINARY_OPERATION = {
+    "binary_difference": ("difference", "-", "sub", lambda a, b: a-b),
+    "binary_product": ("product", "*", "mul", lambda a, b: a*b),
+}
+
+
+def source_binary_operation(source, kind):
+    name, operator, _, evaluate = BINARY_OPERATION[kind]
+    prefix = f"noinline {name}(int x, int y) {{ return x{operator}y }}\nmain() {{ return {name}(".encode()
+    pattern = re.escape(prefix) + rb"(0|-?[1-9][0-9]{0,9}),(0|-?[1-9][0-9]{0,9})\) \}\n?"
+    match = re.fullmatch(pattern, source)
+    if not match:
+        raise ValueError(f"unsupported {name} call source")
+    a, b = int(match[1]), int(match[2])
+    if not all(-(1 << 31) <= n < (1 << 31) for n in (a, b, evaluate(a, b))):
+        raise ValueError(f"{name} outside checked int range")
     return a, b
 
 
@@ -216,6 +235,19 @@ def fixture(bytes_, literal, accepted, name, source=None, expression=None):
             return term + (f"theorem {name}_checked : {predicate} = true := by decide +kernel\n"
                            f"theorem {name}_execution : SignedBinarySumProgramTheorem [{source_values}] "
                            f"{name} ({a}) ({b})  := checkedSignedBinarySumProgram {name}_checked\n"
+                           f"#print axioms {name}_execution\n")
+        return term + f"example : {predicate} = false := by decide +kernel\n"
+    if expression in (("binary_difference",), ("binary_product",)):
+        if source is None:
+            raise ValueError("binary arithmetic witness requires source bytes")
+        a, b = literal
+        operation = BINARY_OPERATION[expression[0]][2]
+        source_values = ", ".join(f"{byte}#8" for byte in source)
+        predicate = f"checkSignedArithmetic .{operation} [{source_values}] {name} ({a}) ({b})"
+        if accepted:
+            return term + (f"theorem {name}_checked : {predicate} = true := by decide +kernel\n"
+                           f"theorem {name}_execution : SignedArithmeticProgramTheorem .{operation} [{source_values}] "
+                           f"{name} ({a}) ({b}) := checkedSignedArithmeticProgram {name}_checked\n"
                            f"#print axioms {name}_execution\n")
         return term + f"example : {predicate} = false := by decide +kernel\n"
     if expression == ("increment",):
@@ -424,6 +456,37 @@ def cases(compiler, work):
             if target == "x86-64-v3" and (a,b) == (0,0):
                 result.append((changed(data, 178, 0xf6), (a,b), False,
                                "reject_signed_sum_zero_register", source, ("binary_sum",)))
+    for kind, samples in (
+        ("binary_difference", ((40, 2), (-1, 2), (2, -1), (-2, -1),
+                               (-2147483648, 0), (2147483647, 0), (0, 2147483647),
+                               (-1, 2147483647), (0, 0))),
+        ("binary_product", ((6, 7), (-6, 7), (6, -7), (-6, -7), (0, 7), (7, 0),
+                            (46340, 46340), (-2147483648, 1), (2147483647, 1))),
+    ):
+        function, operator, operation, _ = BINARY_OPERATION[kind]
+        for target in TARGETS:
+            for a, b in samples:
+                source = f"noinline {function}(int x, int y) {{ return x{operator}y }}\nmain() {{ return {function}({a},{b}) }}\n".encode()
+                name = f"{kind}_{target[-2:]}_{str(a).replace('-','neg')}_{str(b).replace('-','neg')}"
+                q = work / f"{name}.q"
+                q.write_bytes(source)
+                image = work / name
+                run([compiler, "build", q, "-o", image, f"--target={target}"], env=env, cwd=work)
+                data = image.read_bytes()
+                result.append((data, source_binary_operation(source, kind), True, name, source, (kind,)))
+                if target == "x86-64-v3" and (a, b) == samples[0]:
+                    entry = int.from_bytes(data[24:32], "little")
+                    body = entry - (17 if operation == "mul" else 16)
+                    opcode = body + (11 if operation == "mul" else 10)
+                    overflow = (46341,46341) if operation == "mul" else (2147483647,-1)
+                    bad_source = source.replace(f"{function}({a},{b})".encode(), f"{function}({overflow[0]},{overflow[1]})".encode())
+                    result.extend([
+                        (changed(data, opcode, 0x31), (a,b), False, f"reject_{kind}_opcode", source, (kind,)),
+                        (data, (a,b), False, f"reject_{kind}_source", source.replace(f"x{operator}y".encode(), b"x+y"), (kind,)),
+                        (data, (a+1,b), False, f"reject_{kind}_argument", source, (kind,)),
+                        (data, overflow, False, f"reject_{kind}_overflow", bad_source, (kind,)),
+                        (data[:entry], (a,b), False, f"reject_{kind}_truncated", source, (kind,)),
+                    ])
     for target in TARGETS:
         for a, b in ((1, 2), (2, 1), (42, 42), (2147483647, 1), (1, 2147483647),
                      (-1, 2), (2, -1), (-2, -1), (-1, -2), (-2147483648, 2147483647),
@@ -525,7 +588,8 @@ def prove_batch(trials, lean, work, env, certificate=None, profile=None, replay=
 
 
 def check_profile_replay(trials, lean, work, env):
-    for case, label in (("identity_v1_42", "identity"), ("choose_v1_2_1", "choose")):
+    for case, label in (("identity_v1_42", "identity"), ("choose_v1_2_1", "choose"),
+                        ("binary_difference_v1_40_2", "difference"), ("binary_product_v1_6_7", "product")):
         first = next(t for t in trials if t[3] == case)
         image, value, accepted, _, source, *expression = first
         pair = [(image, value, accepted, f"profile_{label}", source, *expression)]
@@ -582,23 +646,21 @@ def main():
         if args.source:
             source = args.source.read_bytes()
             image = args.binary.read_bytes()
-            try:
-                trials = [(image, source_literal(source), True, "supplied_image", source)]
-            except ValueError:
+            parsers = ((source_literal, None), (source_identity, ("identity",)), (source_increment, ("increment",)),
+                       (source_binary_sum, ("binary_sum",)),
+                       (lambda text: source_binary_operation(text, "binary_difference"), ("binary_difference",)),
+                       (lambda text: source_binary_operation(text, "binary_product"), ("binary_product",)),
+                       (source_choose, ("choose",)))
+            for parse, expression in parsers:
                 try:
-                    trials = [(image, source_identity(source), True, "supplied_image", source, ("identity",))]
+                    literal = parse(source)
                 except ValueError:
-                    try:
-                        trials = [(image, source_increment(source), True, "supplied_image", source, ("increment",))]
-                    except ValueError:
-                        try:
-                            trials = [(image, source_binary_sum(source), True, "supplied_image", source, ("binary_sum",))]
-                        except ValueError:
-                            try:
-                                trials = [(image, source_choose(source), True, "supplied_image", source, ("choose",))]
-                            except ValueError:
-                                expr, result = source_arithmetic(source)
-                                trials = [(image, result, True, "supplied_image", source, expr)]
+                    continue
+                trials = [(image, literal, True, "supplied_image", source, expression)]
+                break
+            else:
+                expression, literal = source_arithmetic(source)
+                trials = [(image, literal, True, "supplied_image", source, expression)]
             print(f"source SHA256 {digest(source)}; image SHA256 {digest(image)}; requested profile {args.profile}", flush=True)
         else:
             trials = cases(args.compiler.resolve(), work)
@@ -610,7 +672,7 @@ def main():
                     print(report, flush=True)
         if not args.source:
             check_profile_replay(trials, lean, work, env)
-        print(f"{len(trials)} exact-byte model checks; literal, closed checked arithmetic, and canonical noinline identity/increment/binary sum/conditional minimum calls have conditional model theorems; C16 remains open")
+        print(f"{len(trials)} exact-byte model checks; literal, closed checked arithmetic, and canonical noinline identity/increment/signed add/subtract/multiply/conditional minimum calls have conditional model theorems; C16 remains open")
 
 
 if __name__ == "__main__":
