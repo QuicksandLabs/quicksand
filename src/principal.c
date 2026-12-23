@@ -8,6 +8,7 @@
 #include "effects.h"
 #include "members.h"
 #include "parallel_loop.h"
+#include "native_pins.h"
 #include <string.h>
 
 #include "type_solver.h"
@@ -44,7 +45,8 @@ static bool principal_atom(Type type) {
 }
 
 static bool plain_binding(Node *n) {
-    return n->kind == ASSIGN && n->mode <= 3 && !n->name && !n->bound &&
+    return n->kind == ASSIGN && n->mode <= 3 &&
+           (!n->name || is(n->name, "scalar") || register_token(n->name)) && !n->bound &&
            (!n->type || principal_atom(n->type) || open_type(n->type) || callable_view_rule(list_leaf(n->type))) && !n->row_layout && n->a->kind == IDENT && !is(n->a->token, "_");
 }
 
@@ -1712,6 +1714,10 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         type_effect_add(s->solver, scope->effects, 0, true);
         return result;
     }
+    case ISEL: case HOIST:
+        // Requested encoding or placement does not alter the source type.
+        // Concrete lowering still verifies applicability and safe motion.
+        return expression_type(s, scope, n->a, depth + 1);
     case ADDRESS_OF:
         return principal_address(s, scope, n, depth);
     case DEREFERENCE: {
@@ -2546,12 +2552,25 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             if (type == flow_unknown) return (ResultFlow){0};
             merge_result(driver, driver_state, &flow, type, n->token);
             flow.complete = true;
-        } else if (n->kind == BLOCK && !n->mode) {
-            ResultFlow block = collect_flow(driver, driver_state, function, bindings, n->a, depth + 1, loops);
+        } else if ((n->kind == BLOCK && !n->mode) || n->kind == SELECTION_BLOCK || n->kind == ENCODING_BLOCK) {
+            Node *nested = n->kind == BLOCK ? n->a : n->a->a;
+            ResultFlow block = collect_flow(driver, driver_state, function, bindings, nested, depth + 1, loops);
             if (!block.valid) return (ResultFlow){0};
             if (block.returned) merge_result(driver, driver_state, &flow, block.result, n->token);
             flow.complete = block.complete;
             flow.assigned = block.assigned;
+        } else if (n->kind == RELEASE) {
+            // A register release changes physical placement, not the
+            // lexical type. Concrete checking verifies pin lifetime.
+        } else if (n->kind == UNSWITCH) {
+            unsigned guard = driver->expression(driver_state, bindings, n->a, depth, false);
+            if (guard == flow_unknown || !driver->test(driver_state, guard, n->token))
+                return (ResultFlow){0};
+            ResultFlow loop = collect_flow(driver, driver_state, function, bindings, n->b, depth + 1, loops);
+            if (!loop.valid) return (ResultFlow){0};
+            if (loop.returned) merge_result(driver, driver_state, &flow, loop.result, n->token);
+            flow.complete = loop.complete;
+            flow.assigned = loop.assigned;
         } else if (n->kind == EACH && (!n->a || driver->bind_iteration) &&
                    n->d && n->d->kind == BLOCK && !n->d->mode && driver->iterate) {
             Token *name = n->name;

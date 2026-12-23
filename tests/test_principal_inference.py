@@ -6,6 +6,30 @@ class PrincipalInference(CompilerCase):
         self.source(source)
         return self.command("lower", "--principal", name, status=status)
 
+    def test_machine_selection_and_placement_directives_keep_lexical_types(self):
+        self.source("""
+divide(int x) { isel {avoid:[div]} { return floordiv(x, 7) } }
+pinned(int x) {
+    temp1 int k = x + 1
+    release k
+    return isel(lea) k + 4
+}
+sum(list(int) xs, int x, bool plus) {
+    total = 0
+    unswitch(plus) for v in xs {
+        value = hoist(x*x)
+        if plus { total += value + v } else { total -= value + v }
+    }
+    return total
+}
+print(divide(42), pinned(6), sum([1,2,3], 2, true))
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"6 11 18\n")
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+
     def test_inference_report_reuses_command_analysis_without_execution(self):
         self.source("""
 inc(int x) { return x + 1 }
