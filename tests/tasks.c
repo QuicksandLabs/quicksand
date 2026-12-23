@@ -167,6 +167,17 @@ static void check_word_jobs(State *s) {
     assert(wrong.status == ERROR && s->problem == E_DENIED && handles[0].bits);
     rt_catch(s, NULL);
     assert(!rt_task_await_mixed(s, &output, handles) && output.bits == 13 && !handles[0].bits);
+    uint64_t guarded[3] = {UINT64_C(0x1122334455667788), 0, UINT64_C(0xfedcba9876543210)};
+    uint64_t pair[2] = {5, 8};
+    assert(!rt_task_spawn_word_raw(s, guarded + 1, pair, word_pair, PAIR));
+    assert(guarded[0] == UINT64_C(0x1122334455667788) && guarded[1] &&
+           guarded[2] == UINT64_C(0xfedcba9876543210));
+    assert(!rt_task_spawn_mixed(s, handles, inputs, value_pair, PAIR));
+    output = (Value){0};
+    assert(!rt_task_await_mixed(s, &output, handles) && output.bits == 13);
+    TaskWord raw = rt_task_await_word_raw(s, guarded + 1);
+    assert(!raw.status && raw.bits == 13 && !guarded[1] &&
+           guarded[0] == UINT64_C(0x1122334455667788) && guarded[2] == UINT64_C(0xfedcba9876543210));
 }
 
 static void check_values(State *s) {

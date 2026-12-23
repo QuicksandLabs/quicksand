@@ -2351,8 +2351,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         location(e, op->token);
         runtime_context(e, op);
         address(e, SI, op->a);
-        invoke_helper(e, op, e->function->storage[op->a].raw_task ? rt_task_await_words_raw :
-                      e->word_tasks == TASK_RUNTIME_WORDS ? rt_task_await_words_only : rt_task_await_word);
+        bool raw_handle = e->function->storage[op->a].raw_task;
+        invoke_helper(e, op, e->word_tasks == TASK_RUNTIME_WORDS ?
+                      (raw_handle ? rt_task_await_words_raw : rt_task_await_words_only) :
+                      (raw_handle ? rt_task_await_word_raw : rt_task_await_word));
         encode(e, 0x85, 0xd2);
         branch(e, 0x85, op->target);
         store_scalar(e, op->dst, AX);
@@ -2394,8 +2396,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (e->word_tasks == TASK_RUNTIME_WORDS && !simulated && !worker->task_word_packet)
             fatal("managed task in scalar-only scheduler");
         invoke_helper(e, op, simulated ? rt_sim_spawn : worker->task_word_packet ?
-                      (e->function->storage[op->dst].raw_task ? rt_task_spawn_words_raw :
-                       e->word_tasks == TASK_RUNTIME_WORDS ? rt_task_spawn_words_only : rt_task_spawn_word) :
+                      (e->word_tasks == TASK_RUNTIME_WORDS ?
+                       (e->function->storage[op->dst].raw_task ? rt_task_spawn_words_raw : rt_task_spawn_words_only) :
+                       (e->function->storage[op->dst].raw_task ? rt_task_spawn_word_raw : rt_task_spawn_word)) :
                       e->word_tasks ? rt_task_spawn_mixed : rt_task_spawn);
         if (worker->task_word_packet) {
             adjust_frame(e, packet_reserve, false);

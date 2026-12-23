@@ -145,6 +145,20 @@ apply (sched=Scheduler(threads=3)) {{
 }}
 print(total)
 """, f"{max(1,loops//4)*(max(1,loops//4)+4)}\n".encode()),
+        "task-mixed-packets": Case(f"""
+noinline worker(int a,int b) {{return a+b}}
+noinline label(str input) {{return input+"!"}}
+int64 total=0
+apply (sched=Scheduler()) {{
+    for i in 1..{loops} {{
+        text=spawn label("abc")
+        a=spawn worker(i,1)
+        b=spawn worker(i,2)
+        total+=await a+(await text).len()+await b
+    }}
+}}
+print(total)
+""", f"{loops*(loops+1)+7*loops}\n".encode()),
         "task-managed-packets": Case(f"""
 noinline worker(str input) {{return input}}
 int64 total=0

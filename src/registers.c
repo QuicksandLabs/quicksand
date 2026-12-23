@@ -4054,11 +4054,6 @@ bool typed_argument_direct(Instance *i, Instruction *op) {
     return true;
 }
 
-static bool raw_task_type(Type type) {
-    Record *r = record(type);
-    return r && r->type == type && r->task;
-}
-
 static bool raw_task_range(const bool *raw, int slots, int first, int count) {
     if (first <= 0 || first >= slots) return false;
     for (int j = 0; j < count && j < slots - first; ++j)
@@ -4067,17 +4062,16 @@ static bool raw_task_range(const bool *raw, int slots, int first, int count) {
 }
 
 static void select_raw_task_handles(Instance *fn, Range *ranges, Program *p) {
-    if (p->task_word_packets != TASK_RUNTIME_WORDS || sim_threads(fn) || fn->directives ||
+    if (!p->task_word_packets || sim_threads(fn) || fn->directives ||
         fn->pin_slots || fn->tail_loop || fn->tail_slots) return;
     bool *raw = NULL;
     for (Instruction *op = fn->first; op; op = op->next) {
         bool spawn = op->op == TASK_SPAWN && op->callee->task_word_packet;
         bool await = op->op == TASK_AWAIT && op->callee->task_word_packet;
-        bool copy = op->op == COPY && raw_task_type(op->imm);
-        if (!spawn && !await && !copy) continue;
+        if (!spawn && !await) continue;
         if (!raw) raw = allocate((size_t)fn->slots * sizeof(*raw));
-        if (spawn || copy) raw[op->dst] = true;
-        if (await || copy) raw[op->a] = true;
+        if (spawn) raw[op->dst] = true;
+        if (await) raw[op->a] = true;
     }
     if (!raw) return;
     TextOrigin *aliases = allocate((size_t)fn->slots * sizeof(*aliases));

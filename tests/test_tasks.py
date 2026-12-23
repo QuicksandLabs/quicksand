@@ -88,8 +88,8 @@ apply (sched=Scheduler(threads=WORKERS)) {
             self.source(program.replace("WORKERS",str(count)))
             self.assertEqual(self.command("run","--no-cache").stdout,b"7 value! 15\nbad\n7\n")
             listing=self.command("build","--asm","--no-cache","--target=x86-64-v3").stdout
-            self.assertIn(b"<rt_task_spawn_word>",listing)
-            self.assertIn(b"<rt_task_await_word>",listing)
+            self.assertIn(b"<rt_task_spawn_word_raw>",listing)
+            self.assertIn(b"<rt_task_await_word_raw>",listing)
             self.assertTrue(b"<rt_task_spawn_mixed>" in listing, "managed task did not use the mixed scheduler")
             self.assertNotIn(b"<rt_task_spawn>",listing)
             lower=self.command("lower").stdout
@@ -107,7 +107,7 @@ apply (sched=Scheduler()) {
 """)
         self.assertEqual(self.command("run").stdout,b"3\n7 15\n")
         asm=self.command("build","--asm","--no-cache").stdout
-        self.assertNotIn(b"<rt_task_spawn_word>",asm)
+        self.assertNotIn(b"<rt_task_spawn_word_raw>",asm)
 
     def test_scalar_only_scheduler_does_not_link_mixed_payloads(self):
         program = """
@@ -158,7 +158,7 @@ apply (sched=Scheduler()) {
         self.source(mixed)
         self.assertEqual(self.command("run").stdout,b"cache! again!\n7 9\n")
         self.assertIn(b"<rt_task_spawn_mixed>",self.command("build","--asm").stdout)
-        self.assertIn(b"<rt_task_spawn_word>",self.command("build","--asm").stdout)
+        self.assertIn(b"<rt_task_spawn_word_raw>",self.command("build","--asm").stdout)
         warm=(self.work / "main").read_bytes()
         self.command("build","--no-cache")
         self.assertEqual((self.work / "main").read_bytes(),warm)
