@@ -3738,6 +3738,18 @@ void principal_check_call(Program *p, Function *f, const Type *args, const Type 
     (void)call_shape(p, f, args, bindings, type_solver(), NULL);
 }
 
+typedef struct {
+    Program *program;
+    Function *function;
+    const Type *args, *sizes;
+    bool *recursive;
+} ResultSeed;
+
+static Type solve_result_seed(TypeSolver *solver, void *context) {
+    const ResultSeed *seed = context;
+    return call_shape(seed->program, seed->function, seed->args, seed->sizes, solver, seed->recursive);
+}
+
 Type principal_result_seed(Program *p, Function *f, const Type *args, const Type *size_inputs, bool *recursive) {
     *recursive = false;
     if (p->skip_type_seed || p->contexts || p->library || p->cpu_regions ||
@@ -3750,7 +3762,8 @@ Type principal_result_seed(Program *p, Function *f, const Type *args, const Type
         *recursive = false;
         return UNKNOWN;
     }
-    Type result = call_shape(p, f, args, size_inputs, type_solver_reserved(8, 8), recursive);
+    ResultSeed seed = {p, f, args, size_inputs, recursive};
+    Type result = type_solver_with_local(solve_result_seed, &seed);
     catch_errors(previous);
     return result;
 }

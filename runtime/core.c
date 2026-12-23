@@ -647,7 +647,7 @@ int rt_machine_launch(Entry entry, const char *test, unsigned mode, Launch layou
 static uint64_t export_result(Entry entry, const int32_t *input, unsigned count,
                               const unsigned char *order, unsigned outcomes, Machine *machine,
                               uintptr_t *targets) {
-    State state = {.limit = MAX_HEAP, .work = INT64_MAX, .machine = machine,
+    State state = {.limit = MAX_HEAP, .machine = machine,
                    .facilities = machine ? machine->facilities : 0, .targets = targets};
     Value args[6] = {0}, result = {0};
     for (unsigned i = 0; i < count; ++i) args[i] = number((uint64_t)(int64_t)input[i]);

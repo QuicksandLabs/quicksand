@@ -96,7 +96,7 @@ static void invoke(Entry entry, Boundary call, Machine *machine, uintptr_t *targ
         returned(call, 0x8000 | plan->order[E_BAD_VALUE], plan->line, failure);
         return;
     }
-    State state = {.limit = MAX_HEAP, .work = INT64_MAX, .machine = machine,
+    State state = {.limit = MAX_HEAP, .machine = machine,
                    .facilities = machine ? machine->facilities : 0, .targets = targets};
     for (unsigned j = 0; j < plan->results; ++j) result[j] = (Value){0};
     int status = entry(&state, result, args);

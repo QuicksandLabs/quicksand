@@ -8,8 +8,11 @@ static void transfer(unsigned char *out, Value text) {
     copy_elements(out, text, 1);
 }
 
-static inline __attribute__((always_inline)) Allocation *reserve_text_storage(State *s, Allocation *old,
-        size_t length, size_t needed, size_t max, size_t width, bool exclusive, bool unique, bool *reused) {
+/* Callers establish exclusive access, either statically or at the remaining
+ * shared-storage boundary. The allocator need not repeat that check, nor
+ * dispatch on ownership mode. */
+static Allocation *reserve_text_storage(State *s, Allocation *old, size_t length, size_t needed,
+                                        size_t max, size_t width, bool exclusive, bool *reused) {
     if (needed > max || needed > MAX_LENGTH || needed < length) return NULL;
     size_t required = TEXT_PREFIX + (needed + 1) * width;
     if (exclusive && required <= payload_bytes(old)) {
@@ -21,9 +24,9 @@ static inline __attribute__((always_inline)) Allocation *reserve_text_storage(St
     bool remap = exclusive && direct_block(old);
     size_t available = available_heap(s) + (remap ? allocated_bytes(old) : 0);
     if (capacity < required || block_bytes(capacity) > available) capacity = required;
-    Allocation *fresh = remap ? (unique ? grow_unique_direct(s, old, capacity) : grow_direct(s, old, capacity)) : acquire(s, capacity);
+    Allocation *fresh = remap ? grow_unique_direct(s, old, capacity) : acquire(s, capacity);
     if (!fresh && capacity > required)
-        fresh = remap ? (unique ? grow_unique_direct(s, old, required) : grow_direct(s, old, required)) : acquire(s, required);
+        fresh = remap ? grow_unique_direct(s, old, required) : acquire(s, required);
     *reused = remap;
     return fresh;
 }
@@ -34,7 +37,7 @@ bool reserve_units(State *s, Value *text, size_t needed, size_t max, size_t widt
                      data(*text) == old->data + TEXT_PREFIX &&
                      ((old->extent & STACK_ALLOCATION) || allocation_region(old) == s->region);
     bool reused;
-    Allocation *fresh = reserve_text_storage(s, old, (size_t)text->length, needed, max, width, exclusive, false, &reused);
+    Allocation *fresh = reserve_text_storage(s, old, (size_t)text->length, needed, max, width, exclusive, &reused);
     if (!fresh) return false;
     if (!reused) {
         copy_elements(fresh->data + TEXT_PREFIX, *text, width);
@@ -53,7 +56,7 @@ static inline __attribute__((always_inline)) bool reserve_whole_selected(State *
     bool exclusive = old && (unique || exclusive_owner(old)) &&
                      ((old->extent & STACK_ALLOCATION) || allocation_region(old) == s->region);
     bool reused;
-    Allocation *fresh = reserve_text_storage(s, old, length, needed, max, width, exclusive, unique, &reused);
+    Allocation *fresh = reserve_text_storage(s, old, length, needed, max, width, exclusive, &reused);
     if (!fresh) return false;
     if (!reused) {
         move_bytes(fresh->data + TEXT_PREFIX, whole_text_chars(*header), length * width);

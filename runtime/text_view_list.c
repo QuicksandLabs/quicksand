@@ -65,7 +65,7 @@ static bool append_view_part(State *s, TextViewList *out, TextSpan source, Alloc
             block_bytes(view_list_payload(capacity)) > available)
             capacity = needed;
         size_t bytes = view_list_payload(capacity);
-        Allocation *fresh = remap ? grow_direct(s, array, bytes) : acquire(s, bytes);
+        Allocation *fresh = remap ? grow_unique_direct(s, array, bytes) : acquire(s, bytes);
         if (!fresh) goto failed;
         if (!remap) {
             if (array) {

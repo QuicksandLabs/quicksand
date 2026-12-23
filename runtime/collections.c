@@ -99,7 +99,7 @@ int unique(State *s, Value *v, size_t extra, Type type) {
     if (remap) available += allocated_bytes(p);
     if (capacity > MAX_LENGTH || block_bytes(capacity * size + prefix) > available) capacity = needed;
     if (remap) {
-        Allocation *grown = grow_direct(s, p, capacity * size + prefix);
+        Allocation *grown = grow_unique_direct(s, p, capacity * size + prefix);
         if (!grown) return failure(s, E_MEMORY);
         v->owner = grown;
         v->bits = (uintptr_t)(grown->data + prefix);

@@ -154,7 +154,7 @@ struct State {
     Entry join;
 #endif
     size_t stack, heap, limit, stack_limit;
-    uint64_t work;
+    WorkBudget *budget;
     Frame *frame;
     Region *region;
     Value *authority;
@@ -185,7 +185,6 @@ struct State {
     unsigned work_lock;
     void (*finish_budget_tasks)(State *, WorkBudget *);
 #endif
-    WorkBudget *budget;
 };
 
 struct Region {

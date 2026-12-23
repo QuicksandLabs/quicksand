@@ -348,7 +348,7 @@ static void task_remote(State *s, TaskLane *lane, Task *task) {
         State *local = task->transfer;
         *local = (State){.root = heap_root(s), .limit = s->limit, .stack_limit = s->stack_limit,
                          .cpu = s->cpu, .machine = s->machine, .targets = s->targets, .facilities = s->facilities,
-                         .work = INT64_MAX, .spawn = s->spawn, .join = s->join};
+                         .spawn = s->spawn, .join = s->join};
 #ifdef QS_NUMA
         local->pages.policy = task->policy;
 #endif
@@ -516,7 +516,7 @@ int rt_task_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned la
     bool frame_bounded = false;
     for (Frame *frame = s->frame; frame && !frame_bounded; frame = frame->parent)
         frame_bounded = frame->limits != NULL;
-    bool bounded = frame_bounded || s->budget || s->work != INT64_MAX;
+    bool bounded = frame_bounded || s->budget;
 #ifdef QS_TASK_WORD_PACKETS
 #ifdef QS_TASK_CODES_ONLY
     if (layout & TASK_LAYOUT_REASON_VALUES) return failure(s, E_DENIED);
@@ -539,7 +539,7 @@ int rt_task_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned la
     size_t bytes = sizeof(Task) + (count + results) * sizeof(Value);
 #endif
 #ifdef QS_THREADS
-    bool threaded = !frame_bounded && (s->budget || s->work == INT64_MAX) && group->pool->workers > 1;
+    bool threaded = !frame_bounded && group->pool->workers > 1;
     bool transfer = threaded && (layout & TASK_STATE);
     if (transfer) bytes += sizeof(State);
     if (s->budget) bytes += sizeof(WorkBudget *);

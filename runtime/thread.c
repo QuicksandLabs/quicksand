@@ -94,7 +94,6 @@ static Worker *workspace(State *s, unsigned arguments, unsigned results, size_t 
 #endif
     w->local.limit = available_heap(s);
     w->local.stack_limit = stack;
-    w->local.work = INT64_MAX;
     w->local.cpu = s->cpu;
     w->local.facilities = s->facilities;
     w->local.targets = s->targets;

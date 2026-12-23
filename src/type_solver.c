@@ -2114,6 +2114,20 @@ TypeSolver *type_solver_reserved(unsigned terms, unsigned edges) {
     return s;
 }
 
+/* Small monomorphic instantiations need no retained graph allocation.
+ * The stack workspace also seeds the effect rows; all storage grows via
+ * the ordinary graph allocator when a larger scheme needs it. The action
+ * must return a materialized Type, never a graph term or pointer. */
+Type type_solver_with_local(TypeSolverLocalAction action, void *context) {
+    TypeSlot nodes[8] = {0};
+    Bound edges[8] = {0};
+    EffectRow rows[4] = {0};
+    TypeSolver solver = {.nodes = nodes, .edges = edges, .rows = rows,
+        .node_capacity = 8, .edge_capacity = 8, .edge_count = 1, .row_capacity = 4};
+    type_atom(&solver, BOOL, NULL);
+    return action(&solver, context);
+}
+
 TypeSolver *type_solver(void) {
     return type_solver_reserved(8, 8);
 }

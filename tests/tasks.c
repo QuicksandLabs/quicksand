@@ -169,7 +169,7 @@ static void check_shared_work_budget(State *s) {
     assert(rt_charge_work(s) == ERROR && s->problem == E_BUDGET);
     rt_catch(s, NULL);
     rt_exit_scope(s, &node);
-    assert(!credit.bits && !s->budget && s->work == INT64_MAX);
+    assert(!credit.bits && !s->budget);
 
     // The lexical budget may end inside an outer scheduler. Its tasks
     // must finish borrowing it before the scope record is reclaimed.
@@ -493,8 +493,6 @@ void task_tests(State *s, unsigned workers) {
     assert(!s->heap && !s->stack);
     assert(!rt_scheduler_open_words(s, &handle, &count, &node, MAX_STACK));
     check_word_jobs(s);
-    uint64_t saved_work = s->work;
-    s->work = INT64_MAX;
     check_word_jobs(s);
     if (workers > 1) {
         check_remote_word(s, false);
@@ -614,7 +612,6 @@ void task_tests(State *s, unsigned workers) {
     assert(rt_scheduler_close_words_only(s, &handle, &node) == PANIC);
     assert(s->problem == P_ZERO && s->line == 93);
     rt_catch(s, NULL);
-    s->work = saved_work;
     drain_heap(s);
     assert(!frame.duties && !s->tasks && !s->heap && !s->stack);
     s->frame = NULL;

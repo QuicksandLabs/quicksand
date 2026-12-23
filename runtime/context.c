@@ -22,7 +22,6 @@ static int return_credit(State *s, Value *unused, Value *meta) {
     uint64_t spent = work_budget_spent(scope);
     *scope->credit -= spent;
     s->budget = scope->parent;
-    if (!scope->parent && s->work != INT64_MAX) s->work -= spent;
     // The legacy frame cleanup traverses its generic slots after scope
     // duties have run. Clear the typed scope record before that traversal.
     *meta = (Value){0};
@@ -34,7 +33,6 @@ int rt_enter_scope(State *s, Value *node, Value *arg, Value *meta, unsigned kind
         return enter_region(s, node, meta, kind, arg->bits);
     if (kind != SCOPE_FUEL || arg->bits > INT64_MAX) return failure(s, E_BUDGET);
     uint64_t initial = arg->bits;
-    if (!s->budget && s->work < initial) initial = s->work;
     WorkBudget *scope = (WorkBudget *)(void *)meta;
     *scope = (WorkBudget){.parent = s->budget, .credit = &arg->bits, .initial = initial, .remaining = initial};
     s->budget = scope;
@@ -50,11 +48,7 @@ void rt_exit_scope(State *s, Value *node) {
 }
 
 int rt_charge_work(State *s) {
-    if (!s->budget) {
-        if (!s->work) return failure(s, E_BUDGET);
-        if (s->work != INT64_MAX) --s->work;
-        return OK;
-    }
+    if (!s->budget) return OK;
 #ifdef QS_THREADS
     unsigned *lock = &heap_root(s)->work_lock;
     stream_lock(lock);

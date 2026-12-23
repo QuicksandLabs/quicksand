@@ -110,6 +110,8 @@ void type_add_lower_bound(TypeBounds *bounds, Type lower, Token *site);
 
 TypeSolver *type_solver(void);
 TypeSolver *type_solver_reserved(unsigned terms, unsigned edges);
+typedef Type (*TypeSolverLocalAction)(TypeSolver *, void *);
+Type type_solver_with_local(TypeSolverLocalAction action, void *context);
 TypeTermId type_variable(TypeSolver *s, Token *site);
 TypeTermId type_boolean(void);
 TypeTermId type_atom(TypeSolver *s, Type atom, Token *site);

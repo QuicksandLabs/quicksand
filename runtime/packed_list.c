@@ -181,7 +181,7 @@ static int packed_room(State *s, Allocation **home, size_t length, size_t offset
     if (remap) available += allocated_bytes(owner);
     size_t capacity = packed_capacity(length, extra, width, available);
     if (remap) {
-        Allocation *grown = grow_direct(s, owner, capacity * width);
+        Allocation *grown = grow_unique_direct(s, owner, capacity * width);
         if (!grown) return failure(s, E_MEMORY);
         *home = grown;
         return OK;

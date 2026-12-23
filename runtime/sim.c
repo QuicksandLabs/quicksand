@@ -12,7 +12,6 @@ typedef struct SimTask SimTask;
 
 typedef struct {
     size_t stack, limit, stack_limit;
-    uint64_t work;
     WorkBudget *budget;
     Frame *frame;
     Region *region;
@@ -55,7 +54,7 @@ struct Simulation {
 
 static void sim_save(State *s, Activation *context) {
     *context = (Activation){
-        .stack = s->stack, .limit = s->limit, .stack_limit = s->stack_limit, .work = s->work, .budget = s->budget,
+        .stack = s->stack, .limit = s->limit, .stack_limit = s->stack_limit, .budget = s->budget,
         .frame = s->frame, .region = s->region, .placement = s->placement, .authority = s->authority,
         .request = s->request, .error = {s->tag, s->line, s->problem, false, s->reason}, .secondary = s->secondary
     };
@@ -65,7 +64,6 @@ static void sim_load(State *s, Activation *context) {
     s->stack = context->stack;
     s->limit = context->limit;
     s->stack_limit = context->stack_limit;
-    s->work = context->work;
     s->budget = context->budget;
     s->frame = context->frame;
     s->region = context->region;
@@ -292,7 +290,7 @@ int rt_sim_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned lay
     SimTask *parent = pool->current;
     *task = (SimTask){.parent = parent, .entry = entry, .arguments = count, .results = results,
                       .storage = storage, .before = parent->last};
-    task->context = (Activation){.limit = s->limit, .work = s->work, .placement = s->placement, .error.line = s->line};
+    task->context = (Activation){.limit = s->limit, .placement = s->placement, .error.line = s->line};
     if (!sim_stack(s, task, stack)) {
         release((Value){.owner = storage});
         return failure(s, E_MEMORY);
