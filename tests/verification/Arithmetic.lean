@@ -433,7 +433,7 @@ theorem contiguousSliceCountBounds (first last length : Nat)
   omega
 
 theorem contiguousSliceElement (first last length index width : Nat)
-    (startBound : first ≤ length) (endBound : last ≤ length)
+    (endBound : last ≤ length)
     (inSlice : index < last - first) :
     (first + index + 1) * width ≤ length * width := by
   have position : first + index + 1 ≤ length := by omega
