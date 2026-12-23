@@ -15,7 +15,7 @@ typedef struct TypeOutcomeTerm {
 } TypeOutcomeTerm;
 
 typedef uint32_t TypeAtomSet;
-typedef enum { VARIABLE_SHAPE, ATOM_SHAPE, LITERAL_SHAPE, FUNCTION_SHAPE, FIELD_SHAPE, RECORD_SHAPE, LIST_SHAPE, TABLE_SHAPE, INDEX_SHAPE, TABLE_ITEMS_SHAPE, SLICE_SHAPE, DEREF_SHAPE, TUPLE_SHAPE, ITERABLE_SHAPE, GENERATOR_SHAPE, VARIANT_SHAPE, PATTERN_BIND_SHAPE, TYPE_LIST_SHAPE, APPLICATION_SHAPE, REST_SPREAD_SHAPE, SIZE_SHAPE, FIXED_GUARD_SHAPE, TEXT_CAPACITY_SHAPE, LAYOUT_SHAPE, CAPTURE_WRITE_SHAPE, TASK_SHAPE, COPY_EFFECT_SHAPE, KEYWORD_FIELD_SHAPE, PRINTABLE_SHAPE, REST_TUPLE_SHAPE, REFINEMENT_GUARD_SHAPE, POINTER_FIELD_SHAPE, LINK_POINTER_SHAPE } TypeTermKind;
+typedef enum { VARIABLE_SHAPE, ATOM_SHAPE, LITERAL_SHAPE, FUNCTION_SHAPE, FIELD_SHAPE, RECORD_SHAPE, LIST_SHAPE, TABLE_SHAPE, INDEX_SHAPE, TABLE_ITEMS_SHAPE, SLICE_SHAPE, DEREF_SHAPE, TUPLE_SHAPE, ITERABLE_SHAPE, GENERATOR_SHAPE, VARIANT_SHAPE, PATTERN_BIND_SHAPE, TYPE_LIST_SHAPE, APPLICATION_SHAPE, REST_SPREAD_SHAPE, SIZE_SHAPE, FIXED_GUARD_SHAPE, TEXT_CAPACITY_SHAPE, LAYOUT_SHAPE, CAPTURE_WRITE_SHAPE, TASK_SHAPE, COPY_EFFECT_SHAPE, KEYWORD_FIELD_SHAPE, PRINTABLE_SHAPE, REST_TUPLE_SHAPE, REFINEMENT_GUARD_SHAPE, POINTER_FIELD_SHAPE, LINK_POINTER_SHAPE, DATABASE_OP_SHAPE, DATABASE_ROW_SHAPE } TypeTermKind;
 
 typedef struct {
     Token *name, *site;
@@ -104,6 +104,7 @@ typedef TypeTermId (*TypeOverloadInference)(void *context, Function *function,
 typedef bool (*TypeCallableInference)(void *context, TypeTermId callable, TypeTermId application, Token *site);
 typedef TypeTermId (*TypeProjectionInference)(void *context, Type type, Module *scope, Token *site);
 typedef void (*TypeKeywordFallbackInference)(void *context, TypeTermId requirement, Token *site);
+typedef void (*TypeDatabaseInference)(void *context, Type receiver, TypeTermId requirement, Token *site);
 
 /* Streaming checked lower bounds at a concrete ABI boundary. */
 typedef struct {
@@ -134,6 +135,8 @@ TypeTermId type_field(TypeSolver *s, Token *name, Module *scope, TypeTermId resu
 TypeTermId type_deref_shape(TypeSolver *s, TypeTermId result, bool write, Token *site);
 TypeTermId type_pointer_field(TypeSolver *s, Token *name, Module *scope, TypeTermId result, bool write);
 void type_require_link_pointer(TypeSolver *s, TypeTermId pointer, bool write, Token *site);
+TypeTermId type_database_operation(TypeSolver *s, TypeTermId receiver, TypeTermId result, Token *site);
+void type_require_database_row(TypeSolver *s, TypeTermId row, Token *site);
 TypeTermId type_index_shape_many(TypeSolver *s, const TypeTermId *indices, unsigned count,
                                  TypeTermId result, bool write, bool membership, EffectRowId effects,
                                  Module *module, Token *site);
@@ -235,6 +238,7 @@ void type_infer_overloads(TypeSolver *s, TypeOverloadInference inference, void *
 void type_infer_callables(TypeSolver *s, TypeCallableInference inference, void *context);
 void type_infer_projections(TypeSolver *s, TypeProjectionInference inference, void *context);
 void type_infer_keyword_fallbacks(TypeSolver *s, TypeKeywordFallbackInference inference, void *context);
+void type_infer_database(TypeSolver *s, TypeDatabaseInference inference, void *context);
 void type_check_operators(TypeSolver *s, bool latent, EffectRowId row);
 bool type_unique_function_lower(const TypeSolver *s, TypeTermId id, TypeTermId *arrow);
 const TypeStore *type_stores(const TypeSolver *s);

@@ -1,4 +1,5 @@
 #include "type_solver.h"
+#include "context_db.h"
 #include "type_relation_bits.h"
 #include "principal_effects.h"
 #include "principal_spread.h"
@@ -93,6 +94,8 @@ struct TypeSolver {
     void *projection_context;
     TypeKeywordFallbackInference keyword_fallback_inference;
     void *keyword_fallback_context;
+    TypeDatabaseInference database_inference;
+    void *database_context;
     unsigned node_count, node_capacity, edge_count, edge_capacity, variables, work;
 };
 
@@ -2256,6 +2259,17 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
             type_require_subtype(s, a->term.result, bound.upper, bound.site);
         } else if (a->term.kind == APPLICATION_SHAPE || b->term.kind == APPLICATION_SHAPE) {
             solve_application(s, &a->term, &b->term, bound.site);
+        } else if (b->term.kind == DATABASE_OP_SHAPE) {
+            Type receiver = type_single_atom(s, bound.lower);
+            if (!s->database_inference || !receiver)
+                unsupported(bound.site, "this database receiver in principal inference");
+            s->database_inference(s->database_context, receiver, bound.upper, bound.site);
+            s->nodes[bound.upper].term.indexed = true;
+        } else if (b->term.kind == DATABASE_ROW_SHAPE) {
+            Type row = type_single_atom(s, bound.lower);
+            if (!row) error(bound.site, "expected a flat database row");
+            database_principal_row(bound.site, row);
+            s->nodes[bound.upper].term.indexed = true;
         } else if (b->term.kind == POINTER_FIELD_SHAPE) {
             solve_pointer_field(s, bound.lower, bound.upper, bound.site);
         } else if (b->term.kind == LINK_POINTER_SHAPE) {
@@ -2784,6 +2798,25 @@ TypeTermId type_deref_shape(TypeSolver *s, TypeTermId result, bool write, Token 
     return id;
 }
 
+void type_infer_database(TypeSolver *s, TypeDatabaseInference inference, void *context) {
+    s->database_inference = inference;
+    s->database_context = context;
+}
+
+TypeTermId type_database_operation(TypeSolver *s, TypeTermId receiver, TypeTermId result, Token *site) {
+    TypeTermId id = shape(s, DATABASE_OP_SHAPE, site);
+    s->nodes[id].term.field = site;
+    s->nodes[id].term.result = result;
+    type_require_subtype(s, receiver, id, site);
+    return id;
+}
+
+void type_require_database_row(TypeSolver *s, TypeTermId row, Token *site) {
+    TypeTermId id = shape(s, DATABASE_ROW_SHAPE, site);
+    s->nodes[id].term.field = site;
+    type_require_subtype(s, row, id, site);
+}
+
 TypeTermId type_pointer_field(TypeSolver *s, Token *name, Module *scope, TypeTermId result, bool write) {
     TypeTermId id = shape(s, POINTER_FIELD_SHAPE, name);
     TypeTerm *t = &s->nodes[id].term;
@@ -2988,6 +3021,11 @@ void type_check_indexes(TypeSolver *s, bool concrete) {
                 error(access->field, "fixed array requires a scalar element");
             if (concrete && (!dimension || !item))
                 unsupported(access->field, "an unresolved fixed array layout in principal inference");
+            continue;
+        }
+        if (access->kind == DATABASE_OP_SHAPE || access->kind == DATABASE_ROW_SHAPE) {
+            if (concrete && !access->indexed)
+                unsupported(access->field, "an unresolved database capability or schema in principal inference");
             continue;
         }
         if (access->kind == POINTER_FIELD_SHAPE || access->kind == LINK_POINTER_SHAPE) {

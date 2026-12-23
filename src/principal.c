@@ -3,6 +3,7 @@
 #include "arguments.h"
 #include "incremental.h"
 #include "context.h"
+#include "context_db.h"
 #include "pipeline.h"
 #include "effects.h"
 #include "members.h"
@@ -83,6 +84,18 @@ typedef struct PrincipalOpenCall {
     struct PrincipalOpenCall *next;
 } PrincipalOpenCall;
 
+typedef enum { PRINCIPAL_DB_GET, PRINCIPAL_DB_PUT, PRINCIPAL_DB_TRANSACTION } PrincipalDatabaseKind;
+typedef struct PrincipalDatabaseCall {
+    PrincipalDatabaseKind kind;
+    TypeTermId requirement, result, arguments[3], body;
+    EffectRowId effects;
+    Type row;
+    Token *name, *site;
+    Module *module;
+    bool read_only;
+    struct PrincipalDatabaseCall *next;
+} PrincipalDatabaseCall;
+
 typedef struct PrincipalKeywordFallback PrincipalKeywordFallback;
 
 typedef struct {
@@ -93,6 +106,7 @@ typedef struct {
     PrincipalCallable *callables;
     PrincipalOpenCall *open_calls;
     PrincipalKeywordFallback *keyword_fallbacks;
+    PrincipalDatabaseCall *database_calls;
     bool cyclic, concrete;
 } Inference;
 
@@ -1386,6 +1400,65 @@ static TypeTermId principal_address(Inference *s, const PrincipalScope *scope, N
     return type_project_address(solver, value, pointer, indexed, read_only, module, site);
 }
 
+static bool principal_database_call(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth,
+                                    TypeTermId *result) {
+    if (n->kind != METHOD || plain_call(scope->function, scope->locals, n)) return false;
+    Node *first = n->b;
+    PrincipalDatabaseCall call = {.effects = scope->effects, .name = n->name, .site = n->token,
+                                  .module = scope->function->module};
+    if (is(n->name, "transaction")) {
+        Node *body = NULL;
+        bool serializable = false;
+        for (Node *arg = first; arg; arg = arg->next) {
+            if (arg->name && is(arg->name, "body") && !body && arg->a->kind == TRANSACTION_BODY)
+                body = arg->a;
+            else if (arg->name && is(arg->name, "isolation") && !serializable &&
+                     arg->a->kind == IDENT && is(arg->a->token, "serializable")) serializable = true;
+            else return false;
+        }
+        if (!body || !serializable) return false;
+        call.kind = PRINCIPAL_DB_TRANSACTION;
+        // The transaction body has its own lexical scope and no implicit
+        // captures. Its parameter receives the receiver's transaction
+        // capability when the receiver constraint is solved.
+        Function *f = &((TransactionBody *)body)->function;
+        call.body = infer_function(s, f, NULL, depth + 1, NULL, NULL);
+    } else if (is(n->name, "get") && first && first->a->kind == IDENT && !first->name && !first->mode &&
+               first->next && !first->next->next && !first->next->name && !first->next->mode &&
+               scope_parameter(scope->function, first->a->token) < 0 && !local_binding(scope->locals, first->a->token)) {
+        Record *row = find_record(call.module, first->a->token);
+        if (!row) return false;
+        call.kind = PRINCIPAL_DB_GET;
+        call.row = row->type;
+        call.arguments[0] = expression_type(s, scope, first->next->a, depth + 1);
+    } else if (is(n->name, "put") && first && first->a->kind == LITERAL && first->a->token->kind == STRING &&
+               first->next && first->next->next && !first->next->next->next &&
+               !first->name && !first->mode && !first->next->name && !first->next->mode &&
+               !first->next->next->name && !first->next->next->mode) {
+        call.kind = PRINCIPAL_DB_PUT;
+        unsigned j = 0;
+        for (Node *arg = first; arg; arg = arg->next)
+            call.arguments[j++] = expression_type(s, scope, arg->a, depth + 1);
+    } else return false;
+    TypeTermId receiver = expression_type(s, scope, n->a, depth + 1);
+    Node *root = n->a;
+    while (root->kind == INDEX || root->kind == FIELD) root = root->a;
+    bool writable = root->kind == DEREFERENCE;
+    if (root->kind == IDENT) {
+        const FlowBinding *local = local_binding(scope->locals, root->token);
+        writable = local ? local->writable : scope_parameter(scope->function, root->token) >= 0 && !constant_name(root->token);
+    }
+    call.read_only = !writable;
+    call.result = type_variable(s->solver, n->token);
+    call.requirement = type_database_operation(s->solver, receiver, call.result, n->name);
+    PrincipalDatabaseCall *entry = allocate(sizeof(*entry));
+    *entry = call;
+    entry->next = s->database_calls;
+    s->database_calls = entry;
+    *result = call.result;
+    return true;
+}
+
 static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
     if (depth >= PRINCIPAL_DEPTH) error(n->token, "principal inference nesting limit reached");
     switch (n->kind) {
@@ -1679,6 +1752,8 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                 !(n->kind == CALL && n->a->kind == IDENT && local_binding(scope->locals, n->a->token)))
                 error(spawn->token, "spawn requires a named function call or a lambda binding");
         }
+        TypeTermId database_result;
+        if (principal_database_call(s, scope, n, depth, &database_result)) return database_result;
         if (n->kind == METHOD && reverse_iterator_expression(n)) {
             if (n->b) error(n->name, "reverse_iter expects no arguments");
             TypeTermId item = principal_element(s, scope, n->a, NULL, depth + 1);
@@ -2156,6 +2231,13 @@ static void print_shape(const Inference *s, unsigned id) {
             print_shape(s, t->result);
         }
         printf(")");
+        break;
+    case DATABASE_OP_SHAPE:
+        printf("database operation %s -> ", t->field->text);
+        print_shape(s, t->result);
+        break;
+    case DATABASE_ROW_SHAPE:
+        printf("trusted flat database row");
         break;
     case POINTER_FIELD_SHAPE:
         printf("%s pointer field %s (presence and lifetime proof) -> ", t->writable ? "writable" : "readable", t->field->text);
@@ -3710,6 +3792,8 @@ static TypeTermId concrete_shape(Inference *s, Type type, Module *scope, Token *
         return value;
     }
     Record *pending = record(type);
+    if (pending && pending->type == type && pending->capability)
+        return type_atom(s->solver, type, site);
     bool lazy = pending && pending->application && !pending->application->open &&
                 pending->application->model != pending &&
                 pending->count != pending->application->model->count;
@@ -3892,11 +3976,65 @@ static TypeTermId infer_projection(void *context, Type type, Module *scope, Toke
     return concrete_shape(context, type, scope, site, 0);
 }
 
+static void infer_database_operation(void *context, Type receiver, TypeTermId requirement, Token *site) {
+    Inference *s = context;
+    PrincipalDatabaseCall *call = s->database_calls;
+    while (call && call->requirement != requirement) call = call->next;
+    if (!call) fatal("missing principal database operation");
+    TypeSolver *solver = s->solver;
+    unsigned rights;
+    Type schema;
+    bool protected_source;
+    if (!database_principal_layout(receiver, &rights, &schema, &protected_source)) {
+        // An ordinary user method may also be named put. The same
+        // application terms resolve against its ordinary method signature.
+        if (call->kind != PRINCIPAL_DB_PUT)
+            unsupported(site, "this database-type selector or transaction receiver in principal inference");
+        TypeTermId result = type_method_operation(solver, type_atom(solver, receiver, site), call->arguments, 3,
+                                                  call->module, call->name, call->site);
+        type_method_read_only(solver, call->read_only);
+        type_operator_effect_row(solver, call->effects);
+        type_effect_add(solver, call->effects, 0, true);
+        type_require_subtype(solver, result, call->result, site);
+        return;
+    }
+    if (protected_source || (rights != DB_FULL && rights != DB_TX))
+        unsupported(site, "this protected or restricted database operation in principal inference");
+    if (call->kind == PRINCIPAL_DB_TRANSACTION) {
+        Type tx = database_principal_transaction(receiver);
+        if (!tx) error(site, "transaction requires an unrestricted database capability");
+        TypeTerm body = *type_term(solver, call->body);
+        type_require_subtype(solver, type_atom(solver, tx, site), type_arguments_of(&body)[0], site);
+        type_require_subtype(solver, body.result, call->result, site);
+        type_effect_include(solver, body.effects, call->effects, site);
+        // Begin always allocates; commit and rollback depend on the
+        // body's outcome. Concrete checking enforces irreversible-effect
+        // restrictions and the lifetime of the transaction capability.
+        type_effect_add(solver, call->effects, 1u << EFFECT_ALLOC, true);
+        type_reason_add(solver, call->effects, (1u << E_MEMORY) | (1u << E_DENIED));
+    } else if (call->kind == PRINCIPAL_DB_GET) {
+        database_principal_row(site, call->row);
+        if (schema && schema != call->row) error(site, "memory database row type mismatch");
+        type_require_subtype(solver, call->arguments[0], type_atom(solver, I32, site), site);
+        type_require_subtype(solver, type_atom(solver, call->row, site), call->result, site);
+        type_effect_add(solver, call->effects, 1u << EFFECT_DB_READ, false);
+        type_reason_add(solver, call->effects, (1u << E_DENIED) | ABSENT_MASK);
+    } else {
+        type_require_subtype(solver, call->arguments[1], type_atom(solver, I32, site), site);
+        type_require_database_row(solver, call->arguments[2], site);
+        if (schema) type_require_same(solver, call->arguments[2], type_atom(solver, schema, site), site);
+        type_require_subtype(solver, type_atom(solver, VOID, site), call->result, site);
+        type_effect_add(solver, call->effects, (1u << EFFECT_ALLOC) | (1u << EFFECT_DB_WRITE), false);
+        type_reason_add(solver, call->effects, (1u << E_MEMORY) | (1u << E_DENIED));
+    }
+}
+
 static void solve_inference(Inference *s, const TypeTerm *type, Token *site) {
     type_infer_overloads(s->solver, infer_operator_specialization, s);
     type_infer_callables(s->solver, infer_callable_application, s);
     type_infer_projections(s->solver, infer_projection, s);
     type_infer_keyword_fallbacks(s->solver, infer_keyword_fallback, s);
+    type_infer_database(s->solver, infer_database_operation, s);
     type_solve(s->solver);
     if (s->concrete)
         for (const PrincipalKeywordFallback *entry = s->keyword_fallbacks; entry; entry = entry->next)

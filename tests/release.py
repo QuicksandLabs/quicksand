@@ -394,6 +394,7 @@ def main():
         # for their entire duration.
         short = [
             ("examples", gcc, [*make, "-j1", gcc_cc, "examples", "EXAMPLE_ARGS=--coverage"]),
+            ("principal-results", gcc, [*make, "-j1", gcc_cc, "principal-result-gate"]),
             ("clang-test", clang, [sys.executable, "-B", "-m", "unittest", *CLANG_TESTS]),
         ]
         if not run_phases(short, args.jobs, logs, env):

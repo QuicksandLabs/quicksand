@@ -1,6 +1,6 @@
 {
   "cases": 210,
-  "counts": {"algebraic": 1313, "declared": 59, "fallback": 2},
+  "counts": {"algebraic": 1315, "declared": 59},
   "instances": [
     {"case":"generated/annotated scalar storage","gap":null,"identity":"<generated>/main.q:1:1\tpick(bool, int, int)\t","result":"int","status":"algebraic"},
     {"case":"generated/chains of named calls","gap":null,"identity":"<generated>/main.q:100:1\trelay49(int)\t","result":"int","status":"algebraic"},
@@ -957,8 +957,8 @@
     {"case":"tests/examples/contiguous_slices.q","gap":null,"identity":"tests/examples/contiguous_slices.q:5:1\tsample_window(int)\t","result":"void","status":"algebraic"},
     {"case":"tests/examples/contiguous_windows.q","gap":null,"identity":"tests/examples/contiguous_windows.q:4:1\tshow(list(int), int, int)\t","result":"void","status":"algebraic"},
     {"case":"tests/examples/data/vote_tally.q","gap":null,"identity":"tests/examples/data/vote_tally.q:4:1\ttally(list(str))\t","result":"dict(str, int)","status":"algebraic"},
-    {"case":"tests/examples/data/warehouse.q","gap":"tests/examples/data/warehouse.q:11: unknown parameter or local-module function in principal inference","identity":"tests/examples/data/warehouse.q:10:54\tbody(Transaction)\t","result":"int","status":"fallback"},
-    {"case":"tests/examples/data/warehouse.q","gap":"tests/examples/data/warehouse.q:10: unsupported feature in this development profile: these arguments in principal inference","identity":"tests/examples/data/warehouse.q:9:1\treplenish(Db)\t","result":"int","status":"fallback"},
+    {"case":"tests/examples/data/warehouse.q","gap":null,"identity":"tests/examples/data/warehouse.q:10:54\tbody(Transaction)\t","result":"int","status":"algebraic"},
+    {"case":"tests/examples/data/warehouse.q","gap":null,"identity":"tests/examples/data/warehouse.q:9:1\treplenish(Db)\t","result":"int","status":"algebraic"},
     {"case":"tests/examples/dictionary_outcomes.q","gap":null,"identity":"tests/examples/dictionary_outcomes.q:4:1\tlookup(dict(str, int), str)\t","result":"int","status":"algebraic"},
     {"case":"tests/examples/dictionary_outcomes.q","gap":null,"identity":"tests/examples/dictionary_outcomes.q:5:1\tindexed(dict(str, int), str)\t","result":"int","status":"algebraic"},
     {"case":"tests/examples/dictionary_outcomes.q","gap":null,"identity":"tests/examples/dictionary_outcomes.q:6:1\tkeys(dict(str, int))\t","result":"list(str)","status":"algebraic"},

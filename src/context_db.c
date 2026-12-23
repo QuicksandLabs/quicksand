@@ -70,6 +70,25 @@ static Type handle(Catalog *c, unsigned rights) {
     return r->type;
 }
 
+/* Read-only catalog facts for principal inference. The transaction handle
+ * uses the same nominal type factory as concrete specialization. */
+bool database_principal_layout(Type type, unsigned *rights, Type *row, bool *protected_source) {
+    Record *r = record(type);
+    if (!r || r->type != type || !r->capability) return false;
+    Capability *cap = r->capability;
+    *rights = cap->rights;
+    *row = cap->catalog->row ? cap->catalog->row->type : UNKNOWN;
+    *protected_source = cap->catalog->protection != NULL;
+    return true;
+}
+
+Type database_principal_transaction(Type type) {
+    Record *r = record(type);
+    if (!r || !r->capability || r->capability->rights != DB_FULL || r->capability->catalog->protection)
+        return UNKNOWN;
+    return handle(r->capability->catalog, DB_TX);
+}
+
 static Instruction *operation(Check *s, Token *t, Opcode op, int dst, int a, int b, unsigned width) {
     if (s->context) charge_work(s, t);
     Instruction *i = emit(s, t, op, dst, a, b, width);
@@ -120,6 +139,12 @@ static void flat_row(Token *t, Record *row) {
             error(t, "memory database rows require trusted scalar fields");
     }
     value_slots(row->type);
+}
+
+void database_principal_row(Token *site, Type type) {
+    Record *r = record(type);
+    if (!r || r->type != type) error(site, "expected a trusted flat database row");
+    flat_row(site, r);
 }
 
 static void schema(Catalog *c, Token *t, Record *row) {

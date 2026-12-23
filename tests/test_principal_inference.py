@@ -2513,6 +2513,60 @@ free(c)
                 self.source(node + f"bad({signature}) {{ {body} }}\na = new Node{{1}}\nbad(a)")
                 self.assertIn(diagnostic, self.command("check", "--require-algebraic-result", status=1).stderr)
 
+    def test_database_transaction_constrains_capability_schema_result_and_outcomes(self):
+        source = """
+#import <db>
+dataclass Item { int count }
+write(tx, int key, int count) { tx.put("items", key, Item(count)) }
+read(tx, int key) { return tx.get(Item, key).count }
+change(store) {
+    return store.transaction(body=tx => {
+        old = read(tx, 1)
+        if old >= 6 { return none }
+        write(tx, 1, old + 1)
+        return old + 1
+    }, isolation=serializable)
+}
+store = db.memory()
+store.put("items", 1, Item(5))
+print(change(store), change(store) ?? -1, store.get(Item, 1).count)
+"""
+        self.source(source)
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"6 -1 6\n")
+        report = self.command("lower", "--inference-all").stdout
+        for name in (b"change", b"body", b"read"):
+            self.assertIn(name + b": algebraic result int", report)
+        self.assertIn(b"write: algebraic result void", report)
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        declarations = """
+#import <db>
+dataclass Item { int count }
+dataclass Other { int count }
+store = db.memory()
+store.put("items", 1, Item(5))
+"""
+        for body, diagnostic in (
+            ('return tx.get(Other, 1).count', b"row type mismatch"),
+            ('print(1); return 2', b"irreversible effect"),
+            ('return tx', b"cannot escape"),
+        ):
+            with self.subTest(body=body):
+                self.source(declarations + f"store.transaction(isolation=serializable, body=tx=>{{ {body} }})")
+                self.assertIn(diagnostic, self.command("check", "--require-algebraic-result", status=1).stderr)
+
+    def test_database_syntax_does_not_steal_ordinary_put_methods(self):
+        self.source("""
+class Writer {
+    put(str name, int key, int count) { return key + count + name.len() }
+}
+relay(writer) { return writer.put("items", 1, 2) }
+print(relay(Writer()))
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"8\n")
+
     def test_principal_dynamic_methods_check_arguments_and_declared_defaults(self):
         source = """
 interface Price { int cost(int units = 7) }

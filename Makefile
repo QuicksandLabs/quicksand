@@ -282,7 +282,7 @@ principal-regressions: qs
 	python3 -B tests/verification/principal_inventory.py --generated --baseline tests/verification/principal_inventory_baseline.json
 
 principal-result-gate: qs
-	python3 -B tests/verification/principal_inventory.py --generated --require-zero
+	python3 -B tests/verification/principal_inventory.py --generated --baseline tests/verification/principal_inventory_baseline.json --require-zero
 
 value-inventory:
 	python3 -B tests/verification/value_inventory.py
