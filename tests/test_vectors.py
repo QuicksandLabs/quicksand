@@ -111,7 +111,7 @@ ys = copy(xs)
 xs.sort()
 print(xs[0], xs[4], xs.min(), xs.max(), xs.sum(), xs.count(2), xs.index(9))
 print(xs != ys, xs == [-1, 2, 2, 5, 9], 2 in xs, 3 not in ys)
-print(xs[::-1].sum(), xs[::2].sum(), xs[::-1].index(2))
+print(xs[:].sum(), xs[:].sum(), xs[:].index(2))
 """)
         self.command("build")
         self.assertNotIn(b"UnsupportedCpu", (self.work / "main").read_bytes())
@@ -224,7 +224,7 @@ main() {{ print(total({[1] * n})) }}
         for name in ["int8", "uint8", "int16", "uint16", "int", "uint32", "int64", "uint64", "float", "double"]:
             with self.subTest(name=name):
                 items = [0, 1, 2, 3] * 20
-                self.source(f"list({name}) xs = {items}\nprint(xs.sum(), xs[::-2].sum())")
+                self.source(f"list({name}) xs = {items}\nprint(xs.sum(), xs[:].sum())")
                 self.command("build")
                 self.assertNotIn(b"UnsupportedCpu", (self.work / "main").read_bytes())
                 result = b"120.0 80.0\n" if name in {"float", "double"} else b"120 80\n"

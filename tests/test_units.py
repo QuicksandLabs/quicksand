@@ -247,7 +247,7 @@ print(read(line))
         self.assertNotIn(b"<rt_copy>",asm)
         self.source("""
 noinline parse(str input) { return int(ms).parse(input) }
-print(parse("2x5x0xmxsx"[::2]),parse("sm052"[::-1]))
+print(parse("x250msx"[1:-1]),parse("x250msx"[1:-1]))
 """)
         self.assertEqual(self.command("run").stdout,b"250ms 250ms\n")
         self.source("""

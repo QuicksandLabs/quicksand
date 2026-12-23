@@ -1095,7 +1095,7 @@ static Node *subscript(Parser *p, Node *base, Token *t) {
     if (take(p, ":")) {
         n->kind = SLICE;
         if (!is(p->at, "]") && !is(p->at, ":")) n->c = expression(p, 1);
-        if (take(p, ":") && !is(p->at, "]")) n->d = expression(p, 1);
+        if (is(p->at, ":")) error(p->at, "slice steps are not supported; use start:end");
     } else {
         Node *last = n->b;
         while (take(p, ",")) {

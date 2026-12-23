@@ -1797,6 +1797,55 @@ static void packed_lists(State *s) {
     }
 }
 
+static int64_t reference_clamp(int64_t x, int64_t length, bool reverse) {
+    if (x < 0) return reverse ? -1 : 0;
+    if (x >= length) return length - reverse;
+    return x;
+}
+
+static bool reference_boundary(Value text, int64_t pos) {
+    return pos == 0 || pos == text.length || (unit(text, pos) & 192) != 128;
+}
+
+static bool reference_boundary16(Value text, int64_t pos) {
+    return pos == 0 || pos == text.length || unit_kind(read_unit16(data(text) + pos * 2)) != LOW_SURROGATE;
+}
+
+static int reference_view_words(State *s, Value *dst, Value *base, const int64_t *bounds, unsigned flags) {
+    int64_t len = base->length;
+    int64_t lo = bounds[0], hi = bounds[1], step = bounds[2];
+    if (step == 0 || (step < 0 && !(flags & REL_STEP))) return failure(s, P_STRIDE);
+    if ((lo < 0 && !(flags & RELATIVE)) || (hi < 0 && !(flags & REL_END)))
+        return failure(s, P_INDEX);
+    bool reverse = step < 0;
+    if ((unqualified(flags & 255) == UTF8 || wide_string(flags & 255)) && step != 1)
+        return failure(s, P_STRIDE);
+    if (flags & RELATIVE) lo += len;
+    if (flags & REL_END) hi += len;
+    lo = flags & OMIT_START ? (reverse ? len - 1 : 0) : reference_clamp(lo, len, reverse);
+    hi = flags & OMIT_END ? (reverse ? -1 : len) : reference_clamp(hi, len, reverse);
+    if (unqualified(flags & 255) == UTF8 && (!reference_boundary(*base, lo) || !reference_boundary(*base, hi)))
+        return failure(s, E_ENCODING);
+    if (wide_string(flags & 255) && (!reference_boundary16(*base, lo) || !reference_boundary16(*base, hi)))
+        return failure(s, E_ENCODING);
+    int64_t span = reverse ? lo - hi : hi - lo;
+    uint64_t magnitude = reverse ? -(uint64_t)step : (uint64_t)step;
+    int64_t size = span <= 0 ? 0 : 1 + (int64_t)((uint64_t)(span - 1) / magnitude);
+    Value v = retain(*base);
+    if ((flags & 255) == LIST && borrowed_rows(v)) {
+        int64_t first = first_row(v), distance = row_step(v);
+        if (size) first += lo * distance;
+        if (size > 1) distance *= step;
+        v.stride = row_cursor(first, distance);
+    } else {
+        if (size) v.bits = (uintptr_t)(data(v) + lo * v.stride);
+        if (size > 1) v.stride *= step;
+    }
+    v.length = size;
+    replace(dst, v);
+    return OK;
+}
+
 static void compact_slices(void) {
     State s = {.limit = MAX_HEAP}, ref = {.limit = MAX_HEAP};
     for (Type item = BOOL; item <= F64; ++item) {
@@ -1853,9 +1902,9 @@ static void compact_slices(void) {
         assert(!rt_view_words(&ref, &old_nested, &old_selected, tail, type));
         Allocation *first = selected.allocation;
         assert(reference_count(first) == 3 && reference_count(generic.owner) == 3);
-        const int64_t bad[] = {0, 2, 0};
+        const int64_t bad[] = {-1, 2, 1};
         PackedSlice prior = nested;
-        assert(rt_view_slice(&s, &nested, &selected, bad, type) == PANIC && s.problem == P_STRIDE);
+        assert(rt_view_slice(&s, &nested, &selected, bad, type) == PANIC && s.problem == P_INDEX);
         assert(nested.allocation == prior.allocation && nested.offset == prior.offset && nested.length == prior.length);
         assert(reference_count(first) == 3);
         rt_catch(&s, NULL);
@@ -1901,7 +1950,7 @@ static void borrowed_subviews(void) {
             State state = {0}, ref = {0}, fixed = {0};
             BorrowedSpan dynamic = root, plain = root;
             Value old = {0};
-            int status = rt_view_words(&ref, &old, &generic, bounds, flags);
+            int status = reference_view_words(&ref, &old, &generic, bounds, flags);
             assert(rt_view_borrowed_dynamic(&state, &dynamic, &dynamic, bounds, flags, stride) == status);
             assert(rt_view_borrowed(&fixed, &plain, &root, bounds, flags, stride) == status);
             if (step == 1) {
@@ -1947,7 +1996,7 @@ static void dynamic_slices(void) {
             const int64_t bounds[] = {0, 0, step};
             DynamicSlice typed = {0}, nested = {0};
             Value old = {0}, old_nested = {0};
-            int expected = rt_view_words(&ref, &old, &generic, bounds, flags);
+            int expected = reference_view_words(&ref, &old, &generic, bounds, flags);
             assert(rt_view_dynamic_packed(&s, &typed, &root, bounds, flags) == expected);
             if (expected) {
                 assert(s.problem == ref.problem && !typed.allocation);
@@ -1959,7 +2008,7 @@ static void dynamic_slices(void) {
             assert(typed.offset == (uint32_t)(data(old) - data(generic)));
             const int64_t reverse[] = {0, 0, -1};
             unsigned rev = type | OMIT_START | OMIT_END | REL_STEP;
-            assert(!rt_view_words(&ref, &old_nested, &old, reverse, rev));
+            assert(!reference_view_words(&ref, &old_nested, &old, reverse, rev));
             assert(!rt_move_view_dynamic_slice(&s, &nested, &typed, reverse, rev));
             assert(!typed.allocation && nested.allocation == root.allocation);
             assert(nested.length == (uint32_t)old_nested.length && nested.stride == old_nested.stride);
@@ -2045,7 +2094,7 @@ static void compact_strided_slices(void) {
                 const int64_t bounds[] = {windows[j].lo, windows[j].hi, step};
                 PackedSlice typed = {0};
                 Value old = {0};
-                int expected = rt_view_words(&ref, &old, &generic, bounds, flags);
+                int expected = reference_view_words(&ref, &old, &generic, bounds, flags);
                 assert(rt_view_strided_packed(&s, &typed, &root, bounds, flags) == expected);
                 if (expected) {
                     assert(s.problem == ref.problem && !typed.allocation);
@@ -2068,11 +2117,11 @@ static void compact_strided_slices(void) {
         unsigned rev_flags = type | OMIT_START | OMIT_END | REL_STEP;
         assert(!rt_move_view_strided_packed(&s, &first, &root, every, type));
         assert(!root.allocation && reference_count(first.allocation) == 1);
-        assert(!rt_view_words(&ref, &old_first, &generic, every, type));
+        assert(!reference_view_words(&ref, &old_first, &generic, every, type));
         release(generic);
         generic = (Value){0};
         assert(!rt_move_view_strided_slice(&s, &second, &first, reverse, rev_flags, 2 * width));
-        assert(!rt_view_words(&ref, &old_second, &old_first, reverse, rev_flags));
+        assert(!reference_view_words(&ref, &old_second, &old_first, reverse, rev_flags));
         assert(!first.allocation && second.length == (uint32_t)old_second.length);
         for (uint32_t n = 0; n < second.length; ++n)
             assert(scalar_cell_bits(second.allocation->data + second.offset - (int64_t)n * 2 * width, item) ==
@@ -2132,7 +2181,7 @@ static void compact_slice_mutations(void) {
         }
         const int64_t bounds[] = {3, 15, 1};
         assert(!rt_view_packed(&s, &slice, &root, bounds, type));
-        assert(!rt_view_words(&ref, &old, &generic, bounds, type));
+        assert(!reference_view_words(&ref, &old, &generic, bounds, type));
         assert(!rt_clone_slice(&s, &clone, &slice, type));
         assert(!duplicate(&ref, &old_clone, old, (size_t)old.length, type));
         assert(clone.offset == 0 && clone.length == slice.length && clone.allocation != slice.allocation);
@@ -2163,7 +2212,7 @@ static void compact_slice_mutations(void) {
         Value old_lone = {0};
         const int64_t tail[] = {1, 6, 1};
         assert(!rt_view_slice(&s, &lone, &slice, tail, type));
-        assert(!rt_view_words(&ref, &old_lone, &old, tail, type));
+        assert(!reference_view_words(&ref, &old_lone, &old, tail, type));
         rt_drop_slice(&slice);
         release(old);
         old = (Value){0};
@@ -2216,9 +2265,9 @@ static void scalar_list_compare(void) {
         DynamicSlice right = {0}, blank = {0};
         const int64_t ab[] = {1, 10, 1}, bb[] = {0, 0, -2};
         assert(!rt_view_packed(&s, &left, &first, ab, type));
-        assert(!rt_view_words(&ref, &u, &a, ab, type));
+        assert(!reference_view_words(&ref, &u, &a, ab, type));
         assert(!rt_view_dynamic_packed(&s, &right, &second, bb, type | OMIT_START | OMIT_END | REL_STEP));
-        assert(!rt_view_words(&ref, &v, &b, bb, type | OMIT_START | OMIT_END | REL_STEP));
+        assert(!reference_view_words(&ref, &v, &b, bb, type | OMIT_START | OMIT_END | REL_STEP));
 #define CHECK_COMPARISONS(name) do { \
     for (Operator op = EQ; op <= GE; ++op) { \
         assert(rt_compare_pp_##name(&s, &first, &second, op) == relation(op, compare_value(type, a, b))); \
@@ -2295,9 +2344,9 @@ static void scalar_list_extend_sort(void) {
         PackedSlice slice = {0};
         const int64_t reversed[] = {0, 0, -2}, contiguous[] = {1, 20, 1};
         assert(!rt_view_dynamic_packed(&s, &view, &list, reversed, type | OMIT_START | OMIT_END | REL_STEP));
-        assert(!rt_view_words(&ref, &old_view, &old, reversed, type | OMIT_START | OMIT_END | REL_STEP));
+        assert(!reference_view_words(&ref, &old_view, &old, reversed, type | OMIT_START | OMIT_END | REL_STEP));
         assert(!rt_view_packed(&s, &slice, &list, contiguous, type));
-        assert(!rt_view_words(&ref, &old_slice, &old, contiguous, type));
+        assert(!reference_view_words(&ref, &old_slice, &old, contiguous, type));
         Allocation *allocation = view.allocation;
         uint32_t length = view.length, offset = view.offset;
         int32_t stride = view.stride;
@@ -2362,7 +2411,7 @@ static void scalar_list_mutations(void) {
         DynamicSlice view = {0};
         const int64_t bounds[] = {0, 0, -2};
         assert(!rt_view_dynamic_packed(&s, &view, &root, bounds, type | OMIT_START | OMIT_END | REL_STEP));
-        assert(!rt_view_words(&ref, &old, &generic, bounds, type | OMIT_START | OMIT_END | REL_STEP));
+        assert(!reference_view_words(&ref, &old, &generic, bounds, type | OMIT_START | OMIT_END | REL_STEP));
         Allocation *owner = view.allocation;
         uint32_t length = view.length, offset = view.offset;
         int32_t stride = view.stride;
@@ -2473,7 +2522,7 @@ static void scalar_list_search(void) {
             int32_t step = steps[k], stride = step * (int32_t)element_bytes(item);
             const int64_t bounds[] = {0, 0, step};
             Value view = {0};
-            assert(!rt_view_words(&ref, &view, &generic, bounds, type | OMIT_START | OMIT_END | (step < 0 ? REL_STEP : 0)));
+            assert(!reference_view_words(&ref, &view, &generic, bounds, type | OMIT_START | OMIT_END | (step < 0 ? REL_STEP : 0)));
             const unsigned char *data_start = packed_data(&list) + (step < 0 ? (list.length - 1) * element_bytes(item) : 0);
             for (unsigned i = 0; i <= list.length; ++i) {
                 uint64_t needle = i < list.length ? list_value(generic, i, item).bits :
@@ -3184,15 +3233,15 @@ static void ownership(State *s) {
     assert(string_value.owner->references == 1025);
     assert(!rt_extend(s, &list, &list, NULL, LIST | STR));
     assert((uintptr_t)data(list) % ALLOCATION_ALIGNMENT == 0);
-    Value bounds[] = {number(0), number(0), number(-2)};
-    unsigned flags = LIST | STR | OMIT_START | OMIT_END | REL_STEP;
+    Value bounds[] = {number(0), number(1024), number(1)};
+    unsigned flags = LIST | STR;
     assert(!rt_view(s, &slice, &list, bounds, flags));
-    assert(slice.length == 1024 && slice.stride == -2 * (int64_t)sizeof(Value));
+    assert(slice.length == 1024 && slice.stride == (int64_t)sizeof(Value));
     Value typed = {0};
-    assert(!rt_view_words(s, &typed, &list, (const int64_t[]){0, 0, -2}, flags));
+    assert(!rt_view_words(s, &typed, &list, (const int64_t[]){0, 1024, 1}, flags));
     assert(typed.bits == slice.bits && typed.owner == slice.owner && typed.length == slice.length &&
            typed.stride == slice.stride);
-    assert(rt_view_words(s, &typed, &list, (const int64_t[]){0, 0, 0}, flags) == PANIC && s->problem == P_STRIDE);
+    assert(rt_view_words(s, &typed, &list, (const int64_t[]){-1, 0, 1}, flags) == PANIC && s->problem == P_INDEX);
     assert(typed.bits == slice.bits && typed.owner == slice.owner && typed.length == slice.length);
     rt_catch(s, NULL);
     release(typed);
@@ -3445,8 +3494,7 @@ static void stacked_rows(State *s, unsigned block) {
     uint64_t info = (UINT64_C(9) << 32) | (9 << 8) | LIST;
     assert(!rt_stack_rows(s, &packed, fields, storage, info, 0));
     assert(borrowed_rows(packed) && packed.length == 9 && storage[row_payload(layout, 9)] == 0xa5);
-    Value bounds[] = {number(0), number(0), number((uint64_t)-2)};
-    assert(!rt_view(s, &slice, &packed, bounds, LIST | OMIT_START | OMIT_END | REL_STEP));
+    assert(!reference_view_words(s, &slice, &packed, (int64_t[]){0, 0, -2}, LIST | OMIT_START | OMIT_END | REL_STEP));
     assert(borrowed_rows(slice) && slice.length == 5 && first_row(slice) == 8 && row_step(slice) == -2);
     Value inputs[9];
     memcpy(inputs, fields + 4, 4 * sizeof(Value));
@@ -3526,8 +3574,8 @@ static void record_lists(State *s, unsigned block, bool reordered) {
         assert(real_bits(out[2].bits) == j + 0.25 && out[3].owner == row[3].owner);
         replace(out + 3, number(0));
     }
-    Value bounds[] = {number(0), number(0), number((uint64_t)-2)}, view = {0}, copy = {0};
-    assert(!rt_view(s, &view, &list, bounds, LIST | OMIT_START | OMIT_END | REL_STEP));
+    Value view = {0}, copy = {0};
+    assert(!reference_view_words(s, &view, &list, (int64_t[]){0, 0, -2}, LIST | OMIT_START | OMIT_END | REL_STEP));
     assert(view.length == N / 2 && view.stride == -2 && view.owner == list.owner);
     s->limit = s->heap;
     Value current = view, first = number(0), last = number((uint64_t)-1);

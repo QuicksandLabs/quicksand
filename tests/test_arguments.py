@@ -210,7 +210,7 @@ work()
     def test_single_spread_borrows_strided_view(self):
         self.output("""
 pack(int ...xs) { return xs.sum() }
-work(list(int) ys) heap(0) { return pack(...ys[::-1]) }
+work(list(int) ys) heap(0) { return pack(...ys[:]) }
 print(work([1, 2, 3]))
 """, "6\n")
         self.assertNotIn(b"arguments on stack", self.command("lower").stdout)
@@ -230,10 +230,10 @@ print(ys, zs)
         self.output("""
 sum(int ...xs) { return xs.sum() }
 sample(list(int) ys) heap(0) {
-    return sum(3, ...ys[:3], 4, ...ys[-2:], ...ys[:-3:-1], ...ys[3::-1])
+    return sum(3, ...ys[:3], 4, ...ys[-2:], ...ys[:-3], ...ys[3:])
 }
 print(sample([1, 2, 3, 4]))
-""", "37\n")
+""", '25\n')
         self.assertIn(b"rt_stack_args pack int", self.command("lower").stdout)
 
     def test_unbounded_or_oversized_mixed_spread(self):
@@ -248,9 +248,9 @@ print(sample([1, 2, 3, 4]))
 show(str ...xs) { print(xs, xs.len()) }
 rows(list(int) ...xs) { print(xs, xs.len()) }
 labels = ["a", "b"]
-show("first", ...labels, "last", ...labels[::-1])
+show("first", ...labels, "last", ...labels[:])
 rows([1, 2], [3, 4])
-""", "[first, a, b, last, b, a] 6\n[[1, 2], [3, 4]] 2\n")
+""", '[first, a, b, last, a, b] 6\n[[1, 2], [3, 4]] 2\n')
 
     def test_managed_alias_outlives_call(self):
         self.output("""
@@ -272,7 +272,7 @@ id(list(int) values) { return values }
 nested(list(int) ...rows) { return rows[0] }
 first(...args) { return args.0 }
 """
-        for result in ["xs", "xs[::-1]", "(name=\"row\", data=xs)", "id(xs)", "nested(xs)", "first(xs, 42)"]:
+        for result in ["xs", "xs[:]", "(name=\"row\", data=xs)", "id(xs)", "nested(xs)", "first(xs, 42)"]:
             with self.subTest(result=result):
                 self.fails(prefix + f"""
 get(int ...xs) {{ return {result} }}
@@ -332,10 +332,10 @@ class StackedRecords(CompilerCase):
 LAYOUT dataclass R { int x; str name; list(int) values }
 show(R ...rows) {
     print(rows.len(), rows[0].name, rows[-1].x)
-    for item in rows[::-1][1::2] { print(item.x, item.values[0]) }
+    for item in rows[:][1:] { print(item.x, item.values[0]) }
 }
 work(list(R) table) heap(0) {
-    show(table[0], ...table[:-3:-1], table[-1], ...table[:3], table[1])
+    show(table[0], ...table[:2], table[-1], ...table[:3], table[1])
 }
 soa table = [R(k, "n" + str(k), [k + 10]) for k in 1..8]
 work(table)
@@ -349,7 +349,7 @@ work(table)
         source = """
 LAYOUT dataclass R { int x; str name; list(int) values }
 show(R ...rows) {
-    saved = rows[::-1]
+    saved = rows[:]
     rows[0].values[0] = 101
     rows[-1].name = "new"
     print(rows[0].values, rows[-1].name, saved[-1].values, saved[0].name)
@@ -360,13 +360,13 @@ print(table[0].values, table[1].name)
 """
         for layout in self.layouts:
             with self.subTest(layout=layout):
-                self.output(source.replace("LAYOUT", layout), "[101] new [11] n2\n[11] n2\n")
+                self.output(source.replace("LAYOUT", layout), '[101] new [12] n1\n[11] n2\n')
 
     def test_escape_through_returned_view_and_helper(self):
         source = """
 LAYOUT dataclass R { int x; str name; list(int) values }
 take(list(R) items) { return items }
-reverse(R ...rows) { return take(rows[::-1]) }
+reverse(R ...rows) { return take(rows[:]) }
 make(int n) {
     a = R(n, "first" + str(n), [n])
     b = R(n, "last" + str(n), [n + 1])
@@ -375,8 +375,8 @@ make(int n) {
 for i in 1..100 {
     a = make(i)
     b = make(i + 1)
-    assert a[0].values[0] == i + 1 && a[1].name == "first" + str(i)
-    assert b[0].values[0] == i + 2 && b[1].name == "first" + str(i + 1)
+    assert a[0].values[0] == i && a[1].name == "last" + str(i)
+    assert b[0].values[0] == i + 1 && b[1].name == "last" + str(i + 1)
 }
 """
         for layout in self.layouts:
@@ -423,17 +423,16 @@ run_one([3,4,5])
         self.output("""
 worker(int ...xs){return xs.sum()}
 x=[1,2]
-t=thread.start(worker,3,...x[::-1])
+t=thread.start(worker,3,...x[:])
 print(join(t))
 """, "6\n")
         self.output("""
 dataclass R { int value; str name }
-worker(R ...xs) { return xs[::-1] }
+worker(R ...xs) { return xs[:] }
 soa ys = [R(1,"one"), R(2,"two"), R(3,"three")]
-t = thread.start(worker, R(4,"four"), ...ys[::-1], R(5,"five"))
+t = thread.start(worker, R(4,"four"), ...ys[:], R(5,"five"))
 print(join(t))
-""", "[R(value=5, name=five), R(value=1, name=one), R(value=2, name=two), "
-            "R(value=3, name=three), R(value=4, name=four)]\n")
+""", '[R(value=4, name=four), R(value=1, name=one), R(value=2, name=two), R(value=3, name=three), R(value=5, name=five)]\n')
 
     def test_unknown_worker_lengths_and_growth_are_rejected(self):
         self.reject("""
@@ -463,7 +462,7 @@ print(run_one([5],3))
         self.fails("""
 worker(int ...xs) { return xs[4] }
 x=[1,2]
-t=thread.start(worker,3,...x[::-1])
+t=thread.start(worker,3,...x[:])
 print(join(t))
 """, "Panicked", "err")
 
@@ -477,7 +476,7 @@ print(join(h))
     def test_borrowed_slice_through_multiple_frames(self):
         self.output("""
 worker(list(int) items) { return items }
-start(list(int) rows) { return thread.start(worker, rows[::-1]) }
+start(list(int) rows) { return thread.start(worker, rows[:]) }
 helper(list(int) rows) { return start(rows[1:]) }
 fork_worker(int ...inputs) { return helper(inputs) }
 run_one(int i) { return fork_worker(i, i+1, i+2, i+3, i+4) }
@@ -486,17 +485,17 @@ for i in 1..25 {
     b = run_one(i + 10)
     y = join(b)
     x = join(a)
-    assert y == [i+14, i+13, i+12, i+11]
-    assert x == [i+4, i+3, i+2, i+1]
+    assert y == [i+11, i+12, i+13, i+14]
+    assert x == [i+1, i+2, i+3, i+4]
 }
 """, "")
 
     def test_worker_spread_after_reversed_row_views(self):
         self.output("""
 soa dataclass R { int x; str name; list(int) data }
-worker(R ...inputs) { return inputs[::-1] }
+worker(R ...inputs) { return inputs[:] }
 send(list(R) xs) { return thread.start(worker, ...xs[1:]) }
-start(R ...inputs) { return send(inputs[::-1]) }
+start(R ...inputs) { return send(inputs[:]) }
 fork_worker(int n) {
     return start(R(n,"first"+str(n),[n]), R(n+1, "last"+str(n), [n+1]))
 }
@@ -505,8 +504,8 @@ for i in 1..25 {
     b = fork_worker(i+1)
     x = join(a)
     y = join(b)
-    assert x[0].name == "first" + str(i) && x[0].data[0] == i
-    assert y[0].name == "first" + str(i+1) && y[0].data[0] == i + 1
+    assert x[0].name == "last" + str(i) && x[0].data[0] == i + 1
+    assert y[0].name == "last" + str(i+1) && y[0].data[0] == i + 2
 }
 """, "")
 

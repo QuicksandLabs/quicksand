@@ -203,7 +203,7 @@ noinline inspect(list(int) xs, int seed) {
     arg0 int e = 0
     temp1 int f = 0
     ys = copy_tail(xs, b)
-    z = ys[::-1]
+    z = ys[:]
     z[e] = c
     z.append(a)
     prefetch(ys)
@@ -216,7 +216,7 @@ noinline inspect(list(int) xs, int seed) {
 }
 print(inspect([0,1,2,3,4,5,6,7,8], 0))
 """)
-        expected = b"range 1 3\n[1, 2] [6, 1, 0]\nnegative 0 2 6 9 0 0\nOutOfBounds 0 2 6 9 0 0\n1\n53\n"
+        expected = b"range 1 3\n[1, 2] [6, 2, 0]\nnegative 0 2 6 9 0 0\nOutOfBounds 0 2 6 9 0 0\n1\n53\n"
         binary = self.work / "main"
         for level in (1, 2, 3):
             with self.subTest(level=level):

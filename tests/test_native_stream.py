@@ -77,14 +77,14 @@ print(xs)
 struct Box { list(int) data }
 struct Pair { Box left; Box right }
 xs = [0,1,2,3,4,5,6]
-ys = xs[::-2]
+ys = xs[:]
 pair = Pair(Box(xs[1:5]), Box(ys))
 stream(pair.left.data[2], 19)
 stream(pair.right.data[-1], 21)
 stream(ys[0], 42)
 stream(ys[1], ys[0])
 print(xs, ys, pair.left.data, pair.right.data)
-""", "[0, 1, 2, 3, 4, 5, 6] [42, 42, 2, 0] [1, 2, 19, 4] [6, 4, 2, 21]\n")
+""", '[0, 1, 2, 3, 4, 5, 6] [42, 42, 2, 3, 4, 5, 6] [1, 2, 19, 4] [0, 1, 2, 3, 4, 5, 21]\n')
 
     def test_failed_copy_preserves_destination(self):
         self.output("""

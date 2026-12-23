@@ -68,10 +68,10 @@ print(x.label, x.values, y.label, y.values)
         self.output("""
 worker(list(list(int)) rows) { rows[1].append(5); return rows }
 d = [[1,2], [7,8]]
-t = thread.start(worker, d[::-1])
+t = thread.start(worker, d[:])
 d[1][1] = -20
 print(join(t), d)
-""", "[[7, 8], [1, 2, 5]] [[1, 2], [7, -20]]\n")
+""", '[[1, 2], [7, 8, 5]] [[1, 2], [7, -20]]\n')
 
     def test_shared_swiss_table(self):
         self.output("""

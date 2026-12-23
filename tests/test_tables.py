@@ -133,10 +133,10 @@ print({i:i for i in 1..0}, {i for i in 1..0})
     def test_slices_and_reversed_text_are_equal_keys(self):
         self.output("""d = {"alpha":1, "beta":2}
 x = "ahpla"
-print(d.get(x[::-1]) ?? -1, d["__beta!"[2:6]] ?? -1)
-d["axbxe" [::2]] = 3
+print(d.get(x[:]) ?? -1, d["__beta!"[2:6]] ?? -1)
+d["xabex"[1:-1]] = 3
 print(d["abe"], d)
-""", "1 2\n3 {alpha: 1, beta: 2, abe: 3}\n")
+""", '-1 2\n3 {alpha: 1, beta: 2, abe: 3}\n')
 
     def test_text_encodings_and_nested_values(self):
         self.output("""dict(utf16,utf16) d = {"汉字":"🐾", "a":"α"}

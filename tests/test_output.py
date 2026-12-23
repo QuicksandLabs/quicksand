@@ -157,12 +157,12 @@ show([7],0)
 show(list(int) xs, bool reverse) {
     mut label = "ab"
     if reverse { label = "xyz" }
-    print(xs[0], label, label[::-1], label[1:], sep="/", end="!")
+    print(xs[0], label, label[:], label[1:], sep="/", end="!")
 }
 show([7],false)
 show([8],true)
 """)
-        self.assertEqual(self.command("run").stdout, b"7/ab/ba/b!8/xyz/zyx/yz!")
+        self.assertEqual(self.command("run").stdout, b'7/ab/ab/b!8/xyz/xyz/yz!')
         asm = self.command("build", "--asm").stdout
         self.assertIn(b"\nrt_print_text:", asm)
         self.assertIn(b"\nrt_print_whole:", asm)
@@ -266,8 +266,8 @@ show([42])
                 x = ("ab" * 2100)[:width]
                 source = f"""
 s = "{x}"
-values = [s[::-1], "", s, "end"]
-print(values, values[::-1], sep = "|", end = "!")
+values = [s[:], "", s, "end"]
+print(values, values[:], sep = "|", end = "!")
 """
                 self.output(source, f"[{x[::-1]}, , {x}, end]|[end, {x}, , {x[::-1]}]!")
 

@@ -1546,9 +1546,9 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         return principal_table(s, scope, n, depth);
     case SLICE: {
         unsigned receiver = expression_type(s, scope, n->a, depth + 1);
-        Node *parts[] = {n->b, n->c, n->d};
-        TypeTermId bounds[3] = {0};
-        for (unsigned j = 0; j < 3; ++j) {
+        Node *parts[] = {n->b, n->c};
+        TypeTermId bounds[2] = {0};
+        for (unsigned j = 0; j < 2; ++j) {
             Node *part = parts[j];
             if (!part) continue;
             bounds[j] = expression_type(s, scope, part, depth + 1);
@@ -1556,7 +1556,6 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                 Literal bound = parse_literal(part, UNKNOWN, UNKNOWN);
                 if (integer(bound.type) && !bound.bits) {
                     if (part->kind == UNARY) error(part->token, "negative zero is not a valid index");
-                    if (j == 2) error(part->token, "slice step cannot be zero");
                 }
             }
         }
@@ -1999,9 +1998,9 @@ static void print_shape(const Inference *s, unsigned id) {
         break;
     case SLICE_SHAPE: {
         Node *slice = t->literal;
-        Node *bounds[] = {slice->b, slice->c, slice->d};
+        Node *bounds[] = {slice->b, slice->c};
         printf("slice[");
-        for (unsigned j = 0; j < 3; ++j) {
+        for (unsigned j = 0; j < 2; ++j) {
             if (j) printf(":");
             if (bounds[j]) print_shape(s, type_arguments_of(t)[j]);
         }

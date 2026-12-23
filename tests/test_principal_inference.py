@@ -3086,11 +3086,11 @@ forward() { return increment() }
 
     def test_slice_shape_is_polymorphic_over_sequence_layouts(self):
         source = """
-sample(xs, start, step) { return xs[start::step][0] }
-print(sample([10, 20, 30, 40], 1, 2), sample("abcdef", 2, 2))
+sample(xs, start, stop) { return xs[start:stop][0] }
+print(sample([10, 20, 30, 40], 1, 2), sample("abcdef", 2, 4))
 """
         out = self.report(source, "sample").stdout
-        self.assertIn(b"t0 <: slice[t1::t2] -> ", out)
+        self.assertIn(b"t0 <: slice[t1:t2] -> ", out)
         self.assertIn(b"readable[", out)
         self.assertEqual(self.command("lower", "--principal", "sample", "--no-cache", "-j4").stdout, out)
         self.assertEqual(self.command("run", "--check-principal", "sample").stdout, b"20 99\n")
@@ -3108,11 +3108,11 @@ print(window(text, 1, 2), head(text))
 
     def test_slice_checks_bounds_zero_steps_and_unsupported_receiver_layouts(self):
         for source, diagnostic in (
-            ("bad(xs) { return xs[::0] }", b"step cannot be zero"),
+            ("bad(xs) { return xs[::0] }", b"slice steps are not supported"),
             ("bad(xs) { return xs[-0:] }", b"negative zero"),
             ("bad(xs) { return xs[true:] }", b"integer with checked arithmetic"),
-            ("bad(utf8 xs) { return xs[::-1] }", b"require a step of one"),
-            ("bad(utf16 xs) { return xs[::2] }", b"require a step of one"),
+            ("bad(utf8 xs) { return xs[::-1] }", b"slice steps are not supported"),
+            ("bad(utf16 xs) { return xs[::2] }", b"slice steps are not supported"),
             ("bad() { return {1: 2}[:] }", b"this sliced sequence"),
         ):
             with self.subTest(source=source):

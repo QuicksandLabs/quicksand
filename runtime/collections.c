@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "slice_layout.h"
 
 int compare_value(Type t, Value a, Value b) {
     if (!sequence(t)) return compare_numbers(t, a.bits, b.bits);
@@ -397,12 +398,6 @@ int rt_set16(State *s, Value *base, Value *value, Value *index, unsigned flags) 
     return OK;
 }
 
-static int64_t clamp(int64_t x, int64_t length, bool reverse) {
-    if (x < 0) return reverse ? -1 : 0;
-    if (x >= length) return length - reverse;
-    return x;
-}
-
 static bool boundary(Value text, int64_t pos) {
     return pos == 0 || pos == text.length || (unit(text, pos) & 192) != 128;
 }
@@ -412,42 +407,30 @@ static bool boundary16(Value text, int64_t pos) {
 }
 
 int rt_view_words(State *s, Value *dst, Value *base, const int64_t *bounds, unsigned flags) {
-    int64_t len = base->length;
-    int64_t lo = bounds[0], hi = bounds[1], step = bounds[2];
-    if (step == 0 || (step < 0 && !(flags & REL_STEP))) return failure(s, P_STRIDE);
+    uint32_t len = (uint32_t)base->length;
+    int64_t lo = bounds[0], hi = bounds[1];
     if ((lo < 0 && !(flags & RELATIVE)) || (hi < 0 && !(flags & REL_END)))
         return failure(s, P_INDEX);
-    bool reverse = step < 0;
-    if ((unqualified(flags & 255) == UTF8 || wide_string(flags & 255)) && step != 1)
-        return failure(s, P_STRIDE);
-    if (flags & RELATIVE) lo += len;
-    if (flags & REL_END) hi += len;
-    lo = flags & OMIT_START ? (reverse ? len - 1 : 0) : clamp(lo, len, reverse);
-    hi = flags & OMIT_END ? (reverse ? -1 : len) : clamp(hi, len, reverse);
-    if (unqualified(flags & 255) == UTF8 && (!boundary(*base, lo) || !boundary(*base, hi)))
+    uint32_t first = flags & OMIT_START ? 0 : contiguous_bound(lo, len, flags & RELATIVE);
+    uint32_t end = flags & OMIT_END ? len : contiguous_bound(hi, len, flags & REL_END);
+    if (unqualified(flags & 255) == UTF8 && (!boundary(*base, first) || !boundary(*base, end)))
         return failure(s, E_ENCODING);
-    if (wide_string(flags & 255) && (!boundary16(*base, lo) || !boundary16(*base, hi)))
+    if (wide_string(flags & 255) && (!boundary16(*base, first) || !boundary16(*base, end)))
         return failure(s, E_ENCODING);
-    int64_t span = reverse ? lo - hi : hi - lo;
-    uint64_t magnitude = reverse ? -(uint64_t)step : (uint64_t)step;
-    int64_t size = span <= 0 ? 0 : 1 + (int64_t)((uint64_t)(span - 1) / magnitude);
+    uint32_t count = end > first ? end - first : 0;
     Value v = retain(*base);
     if ((flags & 255) == LIST && borrowed_rows(v)) {
-        int64_t first = first_row(v), distance = row_step(v);
-        if (size) first += lo * distance;
-        if (size > 1) distance *= step;
-        v.stride = row_cursor(first, distance);
-    } else {
-        if (size) v.bits = (uintptr_t)(data(v) + lo * v.stride);
-        if (size > 1) v.stride *= step;
-    }
-    v.length = size;
+        int64_t row = first_row(v), distance = row_step(v);
+        if (count) row += (int64_t)first * distance;
+        v.stride = row_cursor(row, distance);
+    } else if (count) v.bits = (uintptr_t)(data(v) + (int64_t)first * v.stride);
+    v.length = count;
     replace(dst, v);
     return OK;
 }
 
 int rt_view(State *s, Value *dst, Value *base, Value *bounds, unsigned flags) {
-    const int64_t words[] = {signed_bits(bounds[0].bits), signed_bits(bounds[1].bits), signed_bits(bounds[2].bits)};
+    const int64_t words[] = {signed_bits(bounds[0].bits), signed_bits(bounds[1].bits)};
     return rt_view_words(s, dst, base, words, flags);
 }
 

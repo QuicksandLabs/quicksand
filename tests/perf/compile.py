@@ -44,7 +44,7 @@ def program(go, count, edit, text=False, list_mode=False):
         if go:
             lines.append("    values := []int32{1,3,5}")
         else:
-            lines.extend(["    original = [1,2,3,4,5]", "    values = original[::2]"])
+            lines.extend(["    original = [1,2,3,4,5]", "    values = original[1:4]"])
     lines.extend(f"    x = g{i}({arguments})" for i in groups)
     lines.extend(["    println(x)" if go else "    print(x)", "}"])
     return "\n".join(lines) + "\n"
@@ -116,7 +116,7 @@ def main():
     parser.add_argument("--go")
     shapes = parser.add_mutually_exclusive_group()
     shapes.add_argument("--text", action="store_true", help="compile a typed text forwarding call graph")
-    shapes.add_argument("--list", dest="list_mode", action="store_true", help="compile a strided list forwarding call graph")
+    shapes.add_argument("--list", dest="list_mode", action="store_true", help="compile a contiguous list slice forwarding call graph")
     parser.add_argument("--level", type=int, choices=(1, 2, 3), default=3)
     parser.add_argument("--count", type=int, default=10000)
     parser.add_argument("--repeat", type=int, default=5)

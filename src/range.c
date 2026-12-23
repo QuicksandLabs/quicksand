@@ -99,19 +99,10 @@ static RangeFact formatted_length(RangeFact value, Type type) {
 
 static RangeFact view_length(RangeFact *values, Instruction *op) {
     int64_t maximum = length_of(values[op->a]).hi;
-    RangeFact start = values[op->b], end = values[op->b + 1], step = values[op->b + 2];
-    int64_t stride = 1;
-    if (op->imm & REL_STEP) {
-        if (!(op->imm & (RELATIVE | OMIT_START)) && start.hi >= 0 && start.hi < maximum)
-            maximum = start.hi + 1;
-        if ((op->imm & REL_END) && end.lo < 0 && end.lo > -maximum) maximum = -end.lo;
-        if (step.hi < -1 && step.hi > INT64_MIN) stride = -step.hi;
-    } else {
-        if (!(op->imm & (REL_END | OMIT_END)) && end.hi >= 0 && end.hi < maximum) maximum = end.hi;
-        if ((op->imm & RELATIVE) && start.lo < 0 && start.lo > -maximum) maximum = -start.lo;
-        if (step.lo > 1) stride = step.lo;
-    }
-    return interval(0, maximum ? (maximum - 1) / stride + 1 : 0);
+    RangeFact start = values[op->b], end = values[op->b + 1];
+    if (!(op->imm & (REL_END | OMIT_END)) && end.hi >= 0 && end.hi < maximum) maximum = end.hi;
+    if ((op->imm & RELATIVE) && start.lo < 0 && start.lo > -maximum) maximum = -start.lo;
+    return interval(0, maximum);
 }
 
 static void forget(Analysis *a, RangeFact *fact, int slot, bool grows) {

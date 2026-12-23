@@ -252,7 +252,7 @@ repeat_mixed("xy",1,true)
 s = "a\0b"
 s *= 3
 other = s
-backwards = s[::-1]
+backwards = s[:]
 s += backwards
 print(s, backwards, other, sep="|")
 s = s + s[:3]
@@ -262,8 +262,8 @@ print(s.len(), other, backwards, sep=":")
 t = backwards
 t += t
 print(t)
-""", "a\0b" * 3 + "b\0a" * 3 + "|" + "b\0a" * 3 + "|" + "a\0b" * 3 +
-             "\n21 9\n0:" + "a\0b" * 3 + ":" + "b\0a" * 3 + "\n" + "b\0a" * 6 + "\n")
+""", "a\0b" * 3 + "a\0b" * 3 + "|" + "a\0b" * 3 + "|" + "a\0b" * 3 +
+             "\n21 9\n0:" + "a\0b" * 3 + ":" + "a\0b" * 3 + "\n" + "a\0b" * 6 + "\n")
 
     def test_growth_in_tight_allocations(self):
         self.output("""
@@ -294,13 +294,13 @@ s = "abc\0"
 t = s
 s[-1] = 'q'
 s[1]++
-u = s[::-1]
+u = s[:]
 u[0] -= 1
 print(s, u, t, t[3])
 a = "abc"
 a[0] = a[-1]
 print(a)
-""", "accq pcca abc\0 0\ncbc\n")
+""", 'accq `ccq abc\x00 0\ncbc\n')
         self.fails('s = "a"\ns[1] = 2', "OutOfBounds")
         self.fails('s = ""\ns[-1] = 2', "OutOfBounds")
         self.fails(r's = "\xff"; s[0]++', "IntegerOverflow")
@@ -314,14 +314,14 @@ next_word(word) {
     return word
 }
 s = "abcd"
-r = s[::-1]
+r = s[:]
 print(next_word(r), s, r)
 for byte in s {
     byte++
     byte += 1
 }
 print(s)
-""", "edcb abcd dcba\ncdef\n")
+""", 'bcde abcd abcd\ncdef\n')
         self.reject('str a = "abc"\nfor c in a { c++ }', "immutable")
         self.reject('change(s) { for c in s { c++ } }\nchange("abc")', "requires a mutable string")
         self.reject('s = "abc"\nfor c in s { s += "!" }', "borrowed")
@@ -528,7 +528,7 @@ print(text)
         self.output("""
 trim(str text, str chars) heap(0) { return text.strip(chars) }
 print(trim("abxyba", "ab"), trim("xy", ""), trim("ab", "ab").len())
-print("abxyba"[::-1].lstrip("ab"), "abxyba"[::-1].rstrip("ab"))
+print("xabyxbax"[1:-1].lstrip("ab"), "xabyxbax"[1:-1].rstrip("ab"))
 mut growable(str) text = "....hi...."
 let part = text.strip(".")
 text[4] = 'X'

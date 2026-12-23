@@ -20,7 +20,7 @@ print(integer(), read_line(stdin), uint64.read_int(stdin))
 show(list(int) xs) {
     n = int8.read_int(stdin, max=4)
     text = read_line(stdin)
-    r = int.parse(text[::-1])
+    r = int.parse(text[:])
     print(xs[0] + n, r, n < 0)
 }
 show([7])
@@ -37,7 +37,7 @@ show([7])
                 for helper in (b"rt_input_int", b"rt_parse_int"):
                     self.assertRegex(listing, rb"<" + helper + rb">\n[^\n]+test edx, edx")
                 if level <= 3:
-                    self.assertEqual(self.command("run", target, stdin=data).stdout, b"-5 123 true\n")
+                    self.assertEqual(self.command("run", target, stdin=data).stdout, b'-5 321 true\n')
                 first = (self.work / "main").read_bytes()
                 self.command("build", "--no-cache", "-j4", target)
                 self.assertEqual((self.work / "main").read_bytes(), first)

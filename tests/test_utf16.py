@@ -67,7 +67,7 @@ view16(utf16 text) { wide(text[1:]) }
 raw(str text) { print(text.lines().len(), text.lines().join("|")) }
 ascii ascii_text = "a\\x0b\\x0c\\x1c\\r\\nb"
 print(ascii_text.lines().len(), ascii_text.lines().join("|"))
-raw("b\\na"[::-1])
+raw("xa\\nbx"[1:-1])
 raw("a\\xc2\\x85b\\xe2\\x80\\xa8c\\nd")
 """]
         want = ["2 a\v\f\x1c|b\n", "2 a|b\n", "2 a\x85b\u2028c|d\n"]
@@ -134,14 +134,14 @@ print(answer, many, first("x"))
         self.command("build")
         self.assertEqual(compiled, (self.work / "main").read_bytes())
 
-    def test_explicit_conversion_and_stride(self):
+    def test_explicit_conversion_and_contiguous_slice(self):
         self.output("""
 raw = "aé日🧪"
 wide = utf16(raw)
 print(raw.len(), wide.len(), utf8(wide), str(wide), utf16(wide))
 v = "a0b1c2"
-print(utf16(v[::-1]), ascii(utf16(v[::2])))
-""", "10 5 aé日🧪 aé日🧪 aé日🧪\n2c1b0a abc\n")
+print(utf16(v[1:5]), ascii(utf16(v[2:4])))
+""", "10 5 aé日🧪 aé日🧪 aé日🧪\n0b1c b1\n")
         self.fails('utf16 x = "helloλ"\nprint(ascii(x))', "InvalidEncoding", "err")
         self.reject('utf16 x = "a"\nstr y = x', "cannot convert")
         self.reject('s = "x"\nutf16 x = s', "cannot convert")
@@ -167,7 +167,7 @@ match t[2:2] { err(e) => print(e) }
 print(t, t[:].len())
 """, "😀 😀 😀b\nInvalidEncoding\nInvalidEncoding\nInvalidEncoding\na😀b 4\n")
         for step in ["2", "-1", "i"]:
-            self.reject(f'utf16 t = "a"\ni = 1\nprint(t[::{step}])', "step of one")
+            self.reject(f'utf16 t = "a"\ni = 1\nprint(t[::{step}])', "slice steps are not supported")
         self.fails('utf16 s = "x"\nprint(s[1])', "OutOfBounds")
 
     def test_surrogate_edits_and_aliases(self):

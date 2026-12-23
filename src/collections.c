@@ -140,25 +140,20 @@ Ref collection(Check *s, Node *n, Type expected) {
     }
     int dst = slots(s, n->token, 1);
     int args = slots(s, n->token, 3);
-    Node *bounds[] = {n->b, n->c, n->d};
+    Node *bounds[] = {n->b, n->c};
     unsigned flags = row_record(base.type) ? LIST : list_info(base.type);
-    unsigned negative[] = {RELATIVE, REL_END, REL_STEP};
-    for (int i = 0; i < 3; ++i) {
+    unsigned negative[] = {RELATIVE, REL_END};
+    for (int i = 0; i < 2; ++i) {
         if (!bounds[i]) {
-            if (i == 0) flags |= OMIT_START;
-            if (i == 1) flags |= OMIT_END;
-            emit(s, n->token, CONSTANT, args + i, 0, 0, i == 2);
+            flags |= i ? OMIT_END : OMIT_START;
+            emit(s, n->token, CONSTANT, args + i, 0, 0, 0);
             continue;
         }
         Ref bound = index_value(s, bounds[i], &relative);
         if (relative) flags |= negative[i];
-        if (i == 2) {
-            if (bound.known && !bound.bits) error(bounds[i]->token, "slice step cannot be zero");
-            if ((unqualified(base.type) == UTF8 || wide_string(base.type)) && (!bound.known || bound.bits != 1))
-                error(bounds[i]->token, "%s slices require a step of one", type_string(base.type));
-        }
         emit(s, bounds[i]->token, COPY, args + i, bound.slot, 0, bound.type);
     }
+    emit(s, n->token, CONSTANT, args + 2, 0, 0, 1);
     bool encoded = unqualified(base.type) == UTF8 || wide_string(base.type);
     fallible(s, emit(s, n->token, VIEW, dst, base.slot, args, flags), PANIC | (encoded ? ERROR : 0));
     return reference(dst, base.type);

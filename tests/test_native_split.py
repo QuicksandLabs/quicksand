@@ -57,7 +57,7 @@ class NativeSplit(CompilerCase):
                 with self.subTest(ty=ty):
                     self.output("\n".join(source), "\n".join(expected) + "\n")
 
-    def test_wrapping_large_steps_and_empty_slices(self):
+    def test_wrapping_contiguous_and_empty_slices(self):
         rng = random.Random(448301)
         for width in [8, 16, 32, 64]:
             for unsigned in [False, True]:
@@ -68,8 +68,8 @@ class NativeSplit(CompilerCase):
                 source = [f"list({ty}) xs = {xs}"]
                 expected = []
                 for count in [1, 2, 3, 4, 5, 7, 8, 15, 16]:
-                    for suffix, items in [("", xs), ("[::-1]", xs[::-1]), ("[::3]", xs[::3]),
-                                          ("[::-7]", xs[::-7]), ("[1:1]", []), ("[::200]", xs[:1])]:
+                    for suffix, items in [("", xs), ("[-3:]", xs[-3:]), ("[3:21]", xs[3:21]),
+                                          ("[:-7]", xs[:-7]), ("[1:1]", []), ("[:1]", xs[:1])]:
                         source.append(f"print(xs{suffix}.sum(split({count})))")
                         expected.append(str((sum(items) - lo) % (1 << width) + lo))
                 with self.subTest(ty=ty):
@@ -84,7 +84,7 @@ class NativeSplit(CompilerCase):
             total = 0
             for count in range(1, 17):
                 for suffix, items in [("", xs), ("[:4]", xs[:4]), ("[:8]", xs[:8]),
-                                      ("[::-1]", xs[::-1]), ("[::-3]", xs[::-3]),
+                                      ("[-5:]", xs[-5:]), ("[3:]", xs[3:]),
                                       ("[2:2]", []), ("[2:3]", xs[2:3])]:
                     expected = split_sum(items, count, ty)
                     if count % 2:

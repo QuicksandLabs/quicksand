@@ -418,13 +418,13 @@ scan(list(int) values) {{
     int64 total = 0
     for i in 1..{loops} {{
         lo = i % 3
-        part = values[lo:lo+4:2]
-        total += part.len() + values[::2].len()
+        part = values[lo:lo+4]
+        total += part.len() + values[1:5].len()
     }}
     print(total)
 }}
 scan([1,2,3,4,5,6,7,8])
-""", f"{6 * loops}\n".encode()),
+""", f"{8 * loops}\n".encode()),
         "contiguous-slices": Case(f"""
 scan(int n) {{
     values = [i for i in 1..64]
@@ -462,28 +462,28 @@ scan(int n) {{
 }}
 scan({loops})
 """, f"{sum(2 * (136 + 16 * (i % 8)) + 5 for i in range(1, loops + 1))}\n".encode()),
-        "strided-slices": Case(f"""
+        "nested-contiguous-slices": Case(f"""
 scan(int n) {{
     values = [i for i in 1..64]
     int64 total = 0
     for i in 1..n {{
         start = i % 8
-        part = values[start:start+16:2]
-        backward = part[::-1]
-        total += backward.sum() + backward.len()
+        part = values[start:start+12]
+        inner = part[2:10]
+        total += inner.sum() + inner.len()
     }}
     print(total)
 }}
 scan({loops})
-""", f"{sum(72 + 8 * (i % 8) for i in range(1, loops + 1))}\n".encode()),
-        "strided-output": Case(f"""
+""", f"{sum(sum(range(i % 8 + 3, i % 8 + 11)) + 8 for i in range(1, loops + 1))}\n".encode()),
+        "contiguous-window-output": Case(f"""
 show(int n) {{
     values = [i % 1234 - 617 for i in 1..n]
-    part = values[::2]
+    part = values[1:]
     print(part)
 }}
 show({loops})
-""", ("[" + ", ".join(str(i % 1234 - 617) for i in range(1, loops + 1, 2)) + "]\n").encode()),
+""", ("[" + ", ".join(str(i % 1234 - 617) for i in range(2, loops + 1)) + "]\n").encode()),
         "dynamic-slices": Case(f"""
 scan(int n) {{
     values = [i for i in 1..64]
@@ -491,14 +491,14 @@ scan(int n) {{
     for i in 1..n {{
         start = i % 8
         step = 2 + i % 2
-        part = values[start:start+16:step]
-        backward = part[::-1]
-        total += backward.sum() + backward.len()
+        part = values[start:start+16-step]
+        inner = part[2:]
+        total += inner.sum() + inner.len()
     }}
     print(total)
 }}
 scan({loops})
-""", f"{sum(sum(range(i % 8 + 1, i % 8 + 17, 2 + i % 2)) + len(range(0, 16, 2 + i % 2)) for i in range(1, loops + 1))}\n".encode()),
+""", f"{sum(sum(range(i % 8 + 3, i % 8 + 17 - (2 + i % 2))) + 14 - (2 + i % 2) for i in range(1, loops + 1))}\n".encode()),
         "dynamic-slice-mutation": Case(f"""
 scan(int n) {{
     values = [i for i in 1..64]
@@ -506,7 +506,7 @@ scan(int n) {{
     for i in 1..n {{
         start = i % 8
         step = 2 + i % 2
-        part = values[start:start+16:step]
+        part = values[start:start+16-step]
         snapshot = copy(part)
         part[0] = 0
         part.append(5)
@@ -515,7 +515,7 @@ scan(int n) {{
     print(total)
 }}
 scan({loops})
-""", f"{sum(2 * sum(range(i % 8 + 1, i % 8 + 17, 2 + i % 2)) + 5 for i in range(1, loops + 1))}\n".encode()),
+""", f"{sum(2 * sum(range(i % 8 + 1, i % 8 + 17 - (2 + i % 2))) + 5 for i in range(1, loops + 1))}\n".encode()),
         "scalar-list-compare": Case(f"""
 scan(int n) {{
     values = [i % 7 for i in 1..64]
@@ -524,16 +524,16 @@ scan(int n) {{
     for i in 1..n {{
         start = i % 8
         step = 2 + i % 2
-        a = values[start:start+16:step]
-        b = other[start:start+16:step]
-        c = other[start+1:start+17:step]
+        a = values[start:start+16-step]
+        b = other[start:start+16-step]
+        c = other[start+1:start+17-step]
         if a == b {{ total += a.len() }}
         if a != c {{ total += 1 }}
     }}
     print(total)
 }}
 scan({loops})
-""", f"{sum(len(a) + (a != c) for i in range(1, loops+1) for a,c in [([j%7 for j in range(i%8+1,i%8+17,2+i%2)], [j%7 for j in range(i%8+2,i%8+18,2+i%2)])])}\n".encode()),
+""", f"{sum(len(a) + (a != c) for i in range(1, loops+1) for a,c in [([j%7 for j in range(i%8+1,i%8+17-(2+i%2))], [j%7 for j in range(i%8+2,i%8+18-(2+i%2))])])}\n".encode()),
         "scalar-list-extend-sort": Case(f"""
 scan(int n) {{
     values = [64-i for i in 1..64]
@@ -541,7 +541,7 @@ scan(int n) {{
     for i in 1..n {{
         start = i % 8
         step = 2 + i % 2
-        part = values[start:start+16:step]
+        part = values[start:start+16-step]
         part.extend(part)
         part.sort()
         total += part[0] + part[-1] + part.len()
@@ -549,7 +549,7 @@ scan(int n) {{
     print(total)
 }}
 scan({loops})
-""", f"{sum(min(seq) + max(seq) + 2 * len(seq) for i in range(1, loops+1) for seq in [[64-j for j in range(i % 8 + 1, i % 8 + 17, 2+i%2)]])}\n".encode()),
+""", f"{sum(min(seq) + max(seq) + 2 * len(seq) for i in range(1, loops+1) for seq in [[64-j for j in range(i % 8 + 1, i % 8 + 17 - (2+i%2))]])}\n".encode()),
         "scalar-list-mutations": Case(f"""
 scan(int n) {{
     values = [i for i in 1..64]
@@ -557,7 +557,7 @@ scan(int n) {{
     for i in 1..n {{
         start = i % 8
         step = 2 + i % 2
-        part = values[start:start+16:step]
+        part = values[start:start+16-step]
         part.insert(1, 99)
         removed = part.remove(-2)
         popped = part.pop()
@@ -567,7 +567,7 @@ scan(int n) {{
     print(total)
 }}
 scan({loops})
-""", f"{sum(sum(seq) + 99 + seq[-3] + i % 8 + 1 for i in range(1, loops + 1) for seq in [[j for j in range(i % 8 + 1, i % 8 + 17, 2 + i % 2)]])}\n".encode()),
+""", f"{sum(sum(seq) + 99 + seq[-3] + i % 8 + 1 for i in range(1, loops + 1) for seq in [[j for j in range(i % 8 + 1, i % 8 + 17 - (2 + i % 2))]])}\n".encode()),
         "scalar-list-extrema": Case(f"""
 scan(int n) {{
     values = [i % 7 - 3 for i in 1..64]
@@ -575,13 +575,13 @@ scan(int n) {{
     for i in 1..n {{
         start = i % 8
         step = 2 + i % 2
-        part = values[start:start+16:step]
+        part = values[start:start+16-step]
         total += (part.min() ?? 0) + (part.max() ?? 0)
     }}
     print(total)
 }}
 scan({loops})
-""", f"{sum(min(seq) + max(seq) for i in range(1, loops + 1) for seq in [[j % 7 - 3 for j in range(i % 8 + 1, i % 8 + 17, 2 + i % 2)]])}\n".encode()),
+""", f"{sum(min(seq) + max(seq) for i in range(1, loops + 1) for seq in [[j % 7 - 3 for j in range(i % 8 + 1, i % 8 + 17 - (2 + i % 2))]])}\n".encode()),
         "scalar-list-search": Case(f"""
 scan(int n) {{
     values = [i % 7 for i in 1..64]
@@ -589,7 +589,7 @@ scan(int n) {{
     for i in 1..n {{
         start = i % 8
         step = 2 + i % 2
-        part = values[start:start+16:step]
+        part = values[start:start+16-step]
         needle = i % 7
         total += part.count(needle) + (part.index(needle) ?? -1)
         if needle in part {{ total += 1 }}
@@ -597,7 +597,7 @@ scan(int n) {{
     print(total)
 }}
 scan({loops})
-""", f"{sum((seq.count(i % 7) + seq.index(i % 7) + 1 if i % 7 in seq else -1) for i in range(1, loops + 1) for seq in [[j % 7 for j in range(i % 8 + 1, i % 8 + 17, 2 + i % 2)]])}\n".encode()),
+""", f"{sum((seq.count(i % 7) + seq.index(i % 7) + 1 if i % 7 in seq else -1) for i in range(1, loops + 1) for seq in [[j % 7 for j in range(i % 8 + 1, i % 8 + 17 - (2 + i % 2))]])}\n".encode()),
         "typed-frame-input": Case(f"""
 collect() stack(4096) {{
     int64 total = 0
@@ -929,7 +929,7 @@ consume()
         "borrowed-static-subview-frames": Case(f"""
 noinline measure(list(int) values, int k) {{ return values[k] + values.len() }}
 noinline relay(list(int) values, int k) {{
-    window = values[::-2]
+    window = values[2:6]
     return measure(window,k)
 }}
 consume() {{
@@ -940,11 +940,11 @@ consume() {{
     print(total & 2147483647)
 }}
 consume()
-""", f"{(72 * (size // 4) + sum((19, 17, 15, 21)[:size % 4])) & 0x7fffffff}\n".encode(), b"10\n"),
+""", f"{(70 * (size // 4) + sum((17, 18, 19, 16)[:size % 4])) & 0x7fffffff}\n".encode(), b"10\n"),
         "borrowed-dynamic-subview-frames": Case(f"""
 noinline measure(list(int) values, int k) {{ return values[k] + values.len() }}
 noinline relay(list(int) values, int step, int k) {{
-    window = values[::step]
+    window = values[step:step+4]
     return measure(window,k)
 }}
 consume() {{
@@ -956,34 +956,34 @@ consume() {{
     print(total & 2147483647)
 }}
 consume()
-""", f"{(68 * (size // 4) + sum((16, 18, 20, 14)[:size % 4])) & 0x7fffffff}\n".encode(), b"10\n2\n"),
-        "borrowed-static-stride-frames": Case(f"""
+""", f"{(70 * (size // 4) + sum((17, 18, 19, 16)[:size % 4])) & 0x7fffffff}\n".encode(), b"10\n2\n"),
+        "borrowed-static-window-frames": Case(f"""
 noinline measure(list(int) values, int k) {{ return values[k] + values.len() }}
 noinline relay(list(int) values, int k) {{ return measure(values,k) }}
 consume() {{
     n = read_int(stdin)
     xs = [n,n+1,n+2,n+3,n+4,n+5,n+6,n+7]
-    window = xs[::-2]
+    window = xs[2:6]
     wrap int total = 0
     for i in 1..{size} {{ total += (wrap int)relay(window, i & 3) }}
     print(total & 2147483647)
 }}
 consume()
-""", f"{(72 * (size // 4) + sum((19, 17, 15, 21)[:size % 4])) & 0x7fffffff}\n".encode(), b"10\n"),
-        "borrowed-dynamic-stride-frames": Case(f"""
+""", f"{(70 * (size // 4) + sum((17, 18, 19, 16)[:size % 4])) & 0x7fffffff}\n".encode(), b"10\n"),
+        "borrowed-dynamic-window-frames": Case(f"""
 noinline measure(list(int) values, int k) {{ return values[k] + values.len() }}
 noinline relay(list(int) values, int k) {{ return measure(values,k) }}
 consume() {{
     n = read_int(stdin)
     step = read_int(stdin)
     xs = [n,n+1,n+2,n+3,n+4,n+5,n+6,n+7]
-    window = xs[::step]
+    window = xs[step:step+4]
     wrap int total = 0
     for i in 1..{size} {{ total += (wrap int)relay(window, i & 3) }}
     print(total & 2147483647)
 }}
 consume()
-""", f"{(68 * (size // 4) + sum((16, 18, 20, 14)[:size % 4])) & 0x7fffffff}\n".encode(), b"10\n2\n"),
+""", f"{(70 * (size // 4) + sum((17, 18, 19, 16)[:size % 4])) & 0x7fffffff}\n".encode(), b"10\n2\n"),
         "borrowed-contiguous-span-frames": Case(f"""
 noinline measure(list(int) values, int k) {{ return values[k] + values.len() }}
 noinline relay(list(int) values, int k) {{ return measure(values,k) }}

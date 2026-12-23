@@ -3,16 +3,14 @@ import random
 from support import CompilerCase
 
 
-def encoded(value, step):
-    if step < 0:
-        value = value[::-1]
-    raw = ("." * (abs(step) - 1)).join(value)
-    text = '"' + raw.replace("\0", "\\0") + '"'
-    return text if step == 1 else f"{text}[::{step}]"
+def encoded(value, padding):
+    prefix = "." * abs(padding)
+    raw = prefix + value + "."
+    return '"' + raw.replace("\0", "\\0") + '"' + f"[{len(prefix)}:-1]"
 
 
 class SearchTests(CompilerCase):
-    def test_substrings_in_strided_views(self):
+    def test_substrings_in_contiguous_views(self):
         rng = random.Random(96257)
         for trial in range(48):
             alphabet = "abc\0"[:1 + trial % 4]

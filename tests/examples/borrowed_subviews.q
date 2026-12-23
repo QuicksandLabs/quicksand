@@ -1,17 +1,17 @@
 // TARGETS: x86-64
 // CHECK: <rt_view_borrowed
 noinline inspect(list(int) values) { print(values,values.sum()) }
-noinline relay(list(int) values, int step) {
+noinline relay(list(int) values, int start) {
     window = values[1:]
-    inspect(window[::step])
-    inspect(values[::-2])
+    inspect(window[start:])
+    inspect(values[-3:])
 }
-noinline reverse_only(list(int) values) { return values[::-2].sum() }
+noinline tail_sum(list(int) values) { return values[-3:].sum() }
 run(int n) {
     values = [i for i in 1..n]
-    print(reverse_only(values))
+    print(tail_sum(values))
     relay(values,2)
-    relay(values[::-1],2)
+    relay(values[1:],2)
     print(values)
 }
 run(5)

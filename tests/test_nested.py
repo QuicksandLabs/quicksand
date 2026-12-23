@@ -56,7 +56,7 @@ b = copy(a)
 b[0][0] = 8
 print(a == b, a != b, a.count([1, 2]), a.index([3]) ?? -1)
 print([1, 2] in a, [8] not in b, [8, 2] in b, a.index([99]) ?? -1)
-print(a == a[::-1], a[-1] == a[0])
+print(a == a[:], a[-1] == a[0])
 """, "false true 2 1\ntrue true true -1\ntrue true\n")
         self.reject("a = [[1], [2]]\na.sort()", "ordering is not defined")
         self.reject("print([[1], [2]].sorted())", "ordering is not defined")
@@ -186,13 +186,13 @@ print(total(m, 2))
 
     def test_negative_indices_strided_views_and_aliases(self):
         self.output("""a = [[1,2], [3,4], [5,6], [7,8]]
-b = a[::-2]
-c = b[0][::-1]
+b = a[:]
+c = b[0][:]
 b[-1][0] = -7
 b[0].extend(b[0])
 c[1] = 17
 print(a, b, c)
-""", "[[1, 2], [3, 4], [5, 6], [7, 8]] [[7, 8, 7, 8], [-7, 4]] [8, 17]\n")
+""", '[[1, 2], [3, 4], [5, 6], [7, 8]] [[1, 2, 1, 2], [3, 4], [5, 6], [-7, 8]] [1, 17]\n')
         self.output("""xs = [[1,2],[3,4]]
 xs[1] = xs[0]
 xs[0][0] = 99

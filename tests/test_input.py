@@ -84,12 +84,12 @@ show()
 show() {
     a = read_line(stdin)
     b = read_line(stdin)
-    result = a[::-1] == b
+    result = a[:] == b
     print(result, a.len())
 }
 show()
 """)
-        self.assertEqual(self.command("run", stdin=b"abc\ncba\n").stdout, b"true 3\n")
+        self.assertEqual(self.command("run", stdin=b"abc\ncba\n").stdout, b'false 3\n')
         self.assertRegex(self.command("build", "--asm").stdout, rb"<rt_compare_text(?:_target|_auto)?>")
         self.source("""
 report(tainted bool result) { print(result) }
@@ -107,7 +107,7 @@ show()
         self.source("""
 show() {
     source = read_line(stdin)
-    view = source[::-2]
+    view = source[:]
     wanted = read_line(stdin)
     print(view == wanted)
     source += "!"
@@ -119,7 +119,7 @@ show() {
 show()
 """)
         self.assertEqual(self.command("run", stdin=b"abcdef\nfdb\na\nb\n").stdout,
-                         b"true\ntrue abcdef!\ntrue\n")
+                         b'false\nfalse abcdef!\ntrue\n')
         listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertIn(b"<rt_view_words>", listing)
         self.assertRegex(listing, rb"<rt_compare_text(?:_target|_auto)?>")
@@ -176,12 +176,12 @@ show()
 show() {
     a = read_line(stdin)
     b = read_line(stdin)
-    combined = a + b[::-1]
+    combined = a + b[:]
     print(combined)
 }
 show()
 """)
-        self.assertEqual(self.command("run", stdin=b"abc\ndef\n").stdout, b"abcfed\n")
+        self.assertEqual(self.command("run", stdin=b"abc\ndef\n").stdout, b'abcdef\n')
         self.assertIn(b"<rt_concat>", self.command("build", "--asm").stdout)
 
     def test_whole_text_large_self_append(self):
@@ -241,11 +241,11 @@ choose(1)
 choose() {
     text = "abc"
     saved = text
-    print(saved[::-1], text)
+    print(saved[:], text)
 }
 choose()
 """)
-        self.assertEqual(self.command("run").stdout, b"cba abc\n")
+        self.assertEqual(self.command("run").stdout, b'abc abc\n')
         self.assertIn(b"<rt_text>", self.command("build", "--asm").stdout)
 
     def test_static_text_with_owned_header_and_live_registers(self):
@@ -321,11 +321,11 @@ show()
 show() {
     first = read_line(stdin)
     saved = first
-    print(first, saved[::-1])
+    print(first, saved[:])
 }
 show()
 """)
-        self.assertEqual(self.command("run", stdin=b"abc\n").stdout, b"abc cba\n")
+        self.assertEqual(self.command("run", stdin=b"abc\n").stdout, b'abc abc\n')
         self.assertIn(b"<rt_input>", self.command("build", "--asm").stdout)
 
     def test_owned_text_copy_paths_and_failed_replacement(self):
@@ -495,7 +495,7 @@ print(read_line(stdin))
         self.assertEqual(self.command("run", stdin=data).stdout, b"rejected\nnext\n")
         self.source('for i in 0..3 { print(read_line(stdin)) }')
         self.assertEqual(self.command("run", stdin=b"one\n\nthree\nfour").stdout, b"one\n\nthree\nfour\n")
-        self.source('print(read_line(stdin)[::-1])')
+        self.source('print(read_line(stdin)[:])')
         listing = self.command("build", "--asm").stdout
         self.assertIn(b"<rt_input>", listing)
         self.assertEqual(self.command("run", stdin=b"abc\n").stdout, b"cba\n")

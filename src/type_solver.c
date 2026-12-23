@@ -1303,12 +1303,6 @@ static void solve_slice(TypeSolver *s, TypeTermId source, TypeTermId target, Tok
     Type type = receiver->kind == ATOM_SHAPE || receiver->kind == LITERAL_SHAPE ? receiver->atom : UNKNOWN;
     if (receiver->kind != LIST_SHAPE && !type_plain_list(type) && !string(type))
         unsupported(site, "this sliced sequence in principal inference");
-    Node *step = slice->literal->d;
-    if ((wide_string(type) || unqualified(type) == UTF8) && step && literal(step)) {
-        Literal count = parse_literal(step, UNKNOWN, UNKNOWN);
-        if (integer(count.type) && count.bits != 1)
-            error(step->token, "%s slices require a step of one", type_string(type));
-    }
     TypeTermId result = slice->result;
     slice->indexed = true;
     TypeTermId storage = type_freeze_shape(s, source, site);
@@ -2349,14 +2343,14 @@ TypeTermId type_slice_shape(TypeSolver *s, Node *slice, const TypeTermId *bounds
     t->result = result;
     t->field = slice->token;
     t->literal = slice;
-    shape_arguments(t, bounds, 3);
+    shape_arguments(t, bounds, 2);
     return id;
 }
 
 static void check_slice_bounds(TypeSolver *s, const TypeTerm *access, bool concrete) {
     Node *slice = access->literal;
-    Node *parts[] = {slice->b, slice->c, slice->d};
-    for (unsigned j = 0; j < 3; ++j) {
+    Node *parts[] = {slice->b, slice->c};
+    for (unsigned j = 0; j < 2; ++j) {
         if (!parts[j]) continue;
         Type bound = type_single_atom(s, type_arguments_of(access)[j]);
         Token *site = parts[j]->token;

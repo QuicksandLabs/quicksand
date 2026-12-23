@@ -135,7 +135,7 @@ void rt_move_slice(PackedSlice *dst, PackedSlice *src) {
 static int make_contiguous_slice(State *s, PackedSlice *dst, Allocation *allocation,
                                  uint32_t offset, uint32_t length, const int64_t *bounds, unsigned flags, bool move) {
     SliceWindow window;
-    Reason reason = contiguous_window(length, bounds[0], bounds[1], bounds[2], flags, &window);
+    Reason reason = contiguous_window(length, bounds[0], bounds[1], 1, flags, &window);
     if (reason != R_OK) return failure(s, reason);
     if (window.length) offset = slice_byte_offset(offset, window.first,
                                                   element_bytes(element(instruction_type(flags))));

@@ -47,10 +47,10 @@ print(xs.sum())
     def test_reversed_output(self):
         self.output("""
 int x[4]=[1,2,3,4]
-y = x[::-1]
+y = x[:]
 par for i in 0..3 { y[i] += 9 }
 print(y)
-""", "[13, 12, 11, 10]\n")
+""", '[10, 11, 12, 13]\n')
 
     def test_inside_function(self):
         self.output("""

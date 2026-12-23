@@ -94,7 +94,7 @@ inline build(int n) {{
 check(int n) {{
     xs = build(n)
     whole = xs[:]
-    backwards = xs[::-2]
+    backwards = xs[:]
     whole[n - 1] = {expr.replace("X", "(n + 1)")}
     backwards[n - n] = {expr.replace("X", "(n + 2)")}
     print(xs.len(), xs[0], xs[n-1], xs[n], whole[n-1], backwards[0], backwards[1])
@@ -104,7 +104,7 @@ check(int n) {{
             for n in [7, 31, 32, 33, 255, 1023, 4095, 4096, 4097, 9999]:
                 code += f"check({n})\n"
                 expected.append(" ".join(str(x) for x in [
-                    n + 1, value(0), value(n-1), value(n), value(n+1), value(n+2), value(n-2),
+                    n + 1, value(0), value(n-1), value(n), value(n+1), value(n+2), value(1),
                 ]))
             with self.subTest(ty=ty):
                 self.output(code, "\n".join(expected) + "\n")
@@ -244,15 +244,15 @@ unroll(8) for x in xs {
     if x == 23 { break }
 }
 print(total)
-unroll(4) for x in xs[::-3] {
-    unroll(5) for y in ys[::2] { total -= x - y }
+unroll(4) for x in xs[:] {
+    unroll(5) for y in ys[:] { total -= x - y }
 }
 print(total)
 """
         xs = [i - 18 for i in range(47)]
         ys = [i * 3 for i in range(13)]
         first = sum(x * y + x + y for x in xs if x != -6 and x <= 23 for y in ys if y != 9 and y <= x + 12)
-        second = first - sum(x - y for x in xs[::-3] for y in ys[::2])
+        second = first - sum(x - y for x in xs[:] for y in ys[:])
         self.output(text, f"{first}\n{second}\n")
 
     def test_saved_register_reuse_with_disjoint_loops_and_aliases(self):
@@ -312,8 +312,8 @@ main() {
 }
 """
         values = [i * 3 - 5 for i in range(14)]
-        for expression, items in [("xs", values), ("xs[::-1]", values[::-1]),
-                                  ("xs[::2]", values[::2]), ("copy(xs)", values)]:
+        for expression, items in [("xs", values), ("xs[2:]", values[2:]),
+                                  ("xs[:-1]", values[:-1]), ("copy(xs)", values)]:
             expected = 0
             for x in items:
                 expected = (expected * 31 + x + (1 << 31)) % (1 << 32) - (1 << 31)

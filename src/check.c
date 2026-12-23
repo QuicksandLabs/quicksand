@@ -71,7 +71,7 @@ void fallible(Check *s, Instruction *i, unsigned outcomes) {
     if ((outcomes & PANIC) && !(i->reasons & PANIC_MASK)) {
         switch (i->op) {
         case CONVERT: i->reasons |= 1u << P_CAST; break;
-        case VIEW: i->reasons |= (1u << P_STRIDE) | (1u << P_INDEX); break;
+        case VIEW: i->reasons |= 1u << P_INDEX; break;
         case SET: case GET: case CHECK_INDEX: case VIEW_AT: case PREFETCH: case POP: case INSERT: case REMOVE:
         case ROW_SET: case ROW_GET: case ROW_INSERT: case ROW_REMOVE: case POINTER_VIEW:
             i->reasons |= 1u << P_INDEX;
