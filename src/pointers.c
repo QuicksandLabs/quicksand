@@ -1,4 +1,5 @@
 #include "links.h"
+#include "unit.h"
 
 typedef struct {
     Ref address;
@@ -533,8 +534,13 @@ static Ref load_target(Check *s, Token *t, Indirect place) {
     int width = value_slots(place.target.type);
     int dst = slots(s, t, width);
     bool indexed = (place.address.type & INDEX_POINTER) != 0;
-    for (int j = 0; j < width; ++j)
-        emit(s, t, indexed ? POINTER_GET : POINTER_LOAD, dst + j, place.address.slot, 0, place.target.slot + j);
+    for (int j = 0; j < width; ++j) {
+        Instruction *load = emit(s, t, indexed ? POINTER_GET : POINTER_LOAD, dst + j, place.address.slot, 0, place.target.slot + j);
+        if (indexed && width == 1 && !place.target.slot) {
+            Type cell = unqualified(unit_storage(place.target.type)) & ~WRAP;
+            if (cell == BOOL || integer(cell) || floating(cell)) load->cell_type = (uint8_t)cell;
+        }
+    }
     keep_pointer(s, t, place.address);
     return reference(dst, place.target.type);
 }
@@ -571,8 +577,14 @@ void pointer_assign(Check *s, Node *n) {
             emit(s, t, SET, e->list, input.slot, e->position, e->type | flags);
         fallible(s, store, ERROR);
     } else if (place.address.type & INDEX_POINTER) {
-        for (int j = 0; j < width; ++j)
-            fallible(s, emit(s, t, POINTER_SET, place.address.slot, input.slot + j, 0, place.target.slot + j), ERROR);
+        for (int j = 0; j < width; ++j) {
+            Instruction *store = emit(s, t, POINTER_SET, place.address.slot, input.slot + j, 0, place.target.slot + j);
+            if (width == 1 && !place.target.slot) {
+                Type cell = unqualified(unit_storage(place.target.type)) & ~WRAP;
+                if (cell == BOOL || integer(cell) || floating(cell)) store->cell_type = (uint8_t)cell;
+            }
+            fallible(s, store, ERROR);
+        }
         keep_pointer(s, t, place.address);
     } else {
         for (int j = 0; j < width; ++j)

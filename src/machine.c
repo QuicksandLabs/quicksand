@@ -889,12 +889,13 @@ static void text_position(Encoder *e, Instruction *op) {
 
 static void position(Encoder *e, Instruction *op, unsigned base) {
     int slot = op->op == SET || op->op == ROW_SET || op->op == PAR_STORE ? op->dst : op->a;
+    bool relative = op->op == POINTER_VIEW ? (op->imm >> 31) != 0 : (op->imm & RELATIVE) != 0;
     unsigned length = base + (compact_sequence(e, slot) ? 8 : 16);
     load_scalar(e, CX, op->b);
     uint32_t count = e->function->storage[slot].fixed_array ? direct_array_count(e, slot) :
                      borrowed_fixed_count(e->function->storage[slot]);
     if (count) {
-        if (op->imm & RELATIVE) binary_immediate(e, CX, 0, count, true);
+        if (relative) binary_immediate(e, CX, 0, count, true);
         if (op->reasons & (1u << P_INDEX)) {
             binary_immediate(e, CX, 7, count, true);
             branch(e, 0x83, &slow_path(e, op, P_INDEX)->start);
@@ -902,16 +903,16 @@ static void position(Encoder *e, Instruction *op, unsigned base) {
         return;
     }
     if (short_sequence_length(e, slot)) {
-        if ((op->imm & RELATIVE) || (op->reasons & (1u << P_INDEX)))
+        if (relative || (op->reasons & (1u << P_INDEX)))
             sequence_length(e, AX, slot);
-        if (op->imm & RELATIVE) encode(e, 0x48, 0x01, 0xc1);
+        if (relative) encode(e, 0x48, 0x01, 0xc1);
         if (op->reasons & (1u << P_INDEX)) {
             encode(e, 0x48, 0x39, 0xc1);
             branch(e, 0x83, &slow_path(e, op, P_INDEX)->start);
         }
         return;
     }
-    if (op->imm & RELATIVE) memory(e, 0x03, CX, length);
+    if (relative) memory(e, 0x03, CX, length);
     if (op->reasons & (1u << P_INDEX)) {
         memory(e, 0x3b, CX, length);
         branch(e, 0x83, &slow_path(e, op, P_INDEX)->start);
@@ -919,6 +920,7 @@ static void position(Encoder *e, Instruction *op, unsigned base) {
 }
 
 static int indexed_address(Encoder *e, Instruction *op) {
+    Type sequence = op->op == POINTER_VIEW ? (Type)(op->imm & 65535u) : instruction_type(op->imm);
     Storage source = e->function->storage[op->a];
     if (source.text_home) {
         text_position(e, op);
@@ -927,13 +929,13 @@ static int indexed_address(Encoder *e, Instruction *op) {
     if (source.fixed_array) {
         position(e, op, 0);
         frame_access(e, 0x8d, DX, direct_array_offset(e, op->a));
-        return __builtin_ctz(element_bytes(element(instruction_type(op->imm))));
+        return __builtin_ctz(element_bytes(element(sequence)));
     }
     unsigned base = displacement(e, op->a);
     position(e, op, base);
     int scale = 0;
     if (source.packed)
-        scale = __builtin_ctz(element_bytes(element(instruction_type(op->imm))));
+        scale = __builtin_ctz(element_bytes(element(sequence)));
     else {
         if (source.slice_home || source.borrowed_list) fatal("noncontiguous compact read");
         encode(e, 0x48, 0x0f, 0xaf);
@@ -1698,6 +1700,32 @@ static void emit_machine_op(Encoder *e, Instruction *op) {
     case NODE_LINK:
         pair_links(e, op);
         return;
+    case POINTER_VIEW: {
+        if (!op->native_cell) fatal("non-native projected address in machine emitter");
+        int scale = indexed_address(e, op);
+        encode(e, 0x48, 0x8d);
+        element_address(e, AX, DX, scale, sequence_header(e, op->a));
+        break;
+    }
+    case POINTER_GET: {
+        if (!op->native_cell || !op->cell_type) fatal("non-native projected read in machine emitter");
+        Instruction load = *op;
+        load.op = NODE_LOAD;
+        load.imm = op->cell_type;
+        store_scalar(e, op->dst, get(e, &load));
+        return;
+    }
+    case POINTER_SET:
+        if (!op->native_cell || !op->cell_type) fatal("non-native projected write in machine emitter");
+        load_scalar(e, DX, op->dst);
+        write_numeric(e, op->a, op->cell_type, -1, 0, false);
+        return;
+    case POINTER_EQUAL:
+        if (!op->native_cell) fatal("non-native projected comparison in machine emitter");
+        load_scalar(e, AX, op->a);
+        load_scalar(e, CX, op->b);
+        encode(e, 0x48, 0x39, 0xc8, 0x0f, op->imm ? 0x95 : 0x94, 0xc0, 0x0f, 0xb6, 0xc0);
+        break;
     case POINTER_ADDRESS:
         frame_access(e, 0x8d, AX, displacement(e, op->a));
         break;

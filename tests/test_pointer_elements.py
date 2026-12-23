@@ -20,6 +20,59 @@ int *choose(int *x, int *y, bool pick) {
 
 
 class PointerElements(CompilerCase):
+    def test_native_scalar_element_addresses_and_register_calls(self):
+        self.source(INC + CHOOSE + """
+n=read_int(stdin)
+xs=[2,5,7]
+p=&xs[n]
+q=&xs[-1]
+r=choose(p,q,n==1)
+print(inc(r),*p,*q,p==q,p!=q,disjoint(p,q),xs)
+""")
+        for target in ("v1", "v3"):
+            self.assertEqual(self.command("run", "--target="+target, stdin=b"1\n").stdout,
+                             b"6 6 7 false true true [2, 6, 7]\n")
+            self.assertEqual(self.command("run", "--target="+target, stdin=b"2\n").stdout,
+                             b"8 8 8 true false false [2, 5, 8]\n")
+            for index in (b"-1\n", b"3\n"):
+                error = self.command("run", "--target="+target, stdin=index, status=1)
+                self.assertIn(b"OutOfBounds", error.stderr)
+            asm = self.command("build", "--asm", "--no-cache", "--target="+target).stdout
+            self.assertNotIn(b"<rt_project_", asm)
+            self.assertIn(b"<rt_new_unique_packed>", asm)
+            self.assertNotIn(b"<rt_copy_packed>", asm)
+            report = self.command("lower", "--target="+target).stdout
+            self.assertIn(b"form native cell address", report)
+            self.assertIn(b"store native cell", report)
+            self.assertIn(b"1-word register arguments", report)
+            self.assertIn(b"int panic inc", report)
+            self.assertNotIn(b"int err panic inc", report)
+
+    def test_native_fixed_array_cells_keep_actual_scalar_widths(self):
+        self.source("""
+set8(int8 *p, int8 v) { *p=v; return *p }
+set16(uint16 *p, uint16 v) { *p=v; return *p }
+set32(float *p, float v) { *p=v; return *p }
+set64(double *p, double v) { *p=v; return *p }
+setflag(bool *p, bool v) { *p=v; return *p }
+n=read_int(stdin)
+int8 a[2]=[-8,7]
+uint16 b[2]=[63,65535]
+float c[2]=[1.25,3.5]
+double d[2]=[2.75,-8.5]
+bool e[2]=[false,true]
+print(set8(&a[n],(int8)-12),set16(&b[n],(uint16)60000),set32(&c[n],-2.25),set64(&d[n],-9.5),setflag(&e[n],true))
+print(a[0],a[1],b[0],b[1],c[0],c[1],d[0],d[1],e[0],e[1])
+""")
+        for target in ("v1", "v3"):
+            self.assertEqual(self.command("run", "--target="+target, stdin=b"0\n").stdout,
+                             b"-12 60000 -2.25 -9.5 true\n-12 7 60000 65535 -2.25 3.5 -9.5 -8.5 true true\n")
+            asm = self.command("build", "--asm", "--no-cache", "--target="+target).stdout
+            self.assertNotIn(b"<rt_project_", asm)
+            self.assertNotIn(b"<rt_array>", asm)
+            report = self.command("lower", "--target="+target).stdout
+            self.assertIn(b"form native cell address", report)
+
     def test_last_index_and_identity(self):
         self.output("""
 xs = [2, 5, 7]

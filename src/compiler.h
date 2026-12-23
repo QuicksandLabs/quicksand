@@ -417,9 +417,9 @@ struct Instruction {
     unsigned handled, reasons, required, discharged;
     bool native : 1, discarded : 1, loaded_branch : 1, guard : 1, writes_receiver : 1;
     uint8_t encoding : 3;
-    bool narrow : 1, owned_text_elements : 1;
+    bool narrow : 1, owned_text_elements : 1, native_cell : 1;
     uint8_t direction : 2, tail : 2, split_result : 1, fixed_condition : 1, test_copy : 1, trial_guard : 1;
-    uint8_t form;
+    uint8_t form, cell_type;
     union {
         int region_boundary;
         unsigned scratch;
@@ -652,7 +652,7 @@ struct Instance {
     OutcomeRow outcome_result, outcome_active;
     unsigned typed_return_mask, legacy_custom_mask;
     unsigned outcome_tag_offset, outcome_payload_offset;
-    bool outcome_register, outcome_leaf;
+    bool outcome_register, outcome_leaf, native_cell_pointers;
     unsigned direct_effects, effects;
     Context *context;
     ContextUse *uses;
@@ -987,6 +987,8 @@ void assign_storage(Instance *instance, Program *program);
 bool compact_calls_allowed(Program *program);
 void select_compact_calls(Program *program);
 void select_typed_arguments(Program *program);
+bool projected_cell_candidates(Program *program);
+void select_native_cells(Program *program);
 void select_accounted_frames(Program *program);
 void select_static_stack_guards(Program *program);
 void select_typed_register_results(Program *program);

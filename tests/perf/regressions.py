@@ -38,6 +38,22 @@ def workloads(size):
     typed_total = sum(j * (2 if j & 3 == 0 else 3 if j & 3 == 1 else 1)
                       for j in range(1, loops + 1))
     return {
+        "native-scalar-pointer": Case(f"""
+noinline inc(int *p) {{ *p+=1; return *p }}
+xs=[0,1,2,3]
+p=&xs[2]
+int64 total=0
+for i in 1..{loops} {{ total+=(int64)inc(p) }}
+print(*p,total,xs[2])
+""", f"{loops+2} {2*loops+loops*(loops+1)//2} {loops+2}\n".encode()),
+        "native-fixed-pointer": Case(f"""
+noinline inc(int *p) {{ *p+=1; return *p }}
+int xs[4]=[0,1,2,3]
+p=&xs[2]
+int64 total=0
+for i in 1..{loops} {{ total+=(int64)inc(p) }}
+print(*p,total,xs[2])
+""", f"{loops+2} {2*loops+loops*(loops+1)//2} {loops+2}\n".encode()),
         "native-typed-outcomes": Case(f"""
 struct BadOffset {{ int offset }}
 struct RetryLater {{ int delay }}

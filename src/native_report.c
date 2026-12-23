@@ -185,10 +185,10 @@ static const char *instruction(Program *p, Instruction *op) {
     case POINTER_OFFSET: return "borrow field";
     case POINTER_LOAD: return "read through pointer";
     case POINTER_STORE: return "write through pointer";
-    case POINTER_VIEW: return "borrow indexed storage";
-    case POINTER_GET: return "read borrowed element";
-    case POINTER_SET: return "write borrowed element";
-    case POINTER_EQUAL: return "compare borrowed elements";
+    case POINTER_VIEW: return op->native_cell ? "form native cell address" : "borrow indexed storage";
+    case POINTER_GET: return op->native_cell ? "load native cell" : "read borrowed element";
+    case POINTER_SET: return op->native_cell ? "store native cell" : "write borrowed element";
+    case POINTER_EQUAL: return op->native_cell ? "compare native addresses" : "compare borrowed elements";
     case SCHED_OPEN: return "open scheduler";
     case SCHED_CLOSE: return "finish scheduler";
     case TASK_SPAWN:

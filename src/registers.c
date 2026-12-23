@@ -1,4 +1,5 @@
 #include "amd64.h"
+#include "check.h"
 #include "text_repeat_layout.h"
 #include "text_ownership.h"
 #include "incremental.h"
@@ -60,6 +61,7 @@ static bool direct(Instruction *i) {
     case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT: return true;
     case ATOMIC_ADDRESS: case ATOMIC_OP: case CPU_VALUE: return true;
     case POINTER_ADDRESS: case POINTER_OFFSET: case POINTER_LOAD: case POINTER_STORE: return true;
+    case POINTER_VIEW: case POINTER_GET: case POINTER_SET: case POINTER_EQUAL: return i->native_cell;
     case NODE_LOAD: case NODE_STORE: case NODE_LINK: return true;
     case STACK_ARGS: return !i->contract && !(i->imm & PACK_OWNED) && !i->spreads && scalar(element(type));
     case ARRAY_STORAGE:
@@ -85,6 +87,17 @@ static bool direct(Instruction *i) {
 
 static bool abi_scalar(Type type) {
     return integer(type) || floating(type) || unqualified(type) == BOOL;
+}
+
+static bool native_pointer_word(Instance *i, Type type) {
+    if (!i->native_cell_pointers || !pointer_type(type) || (type & OPTIONAL_POINTER)) return false;
+    Record *r = record(pointee(type));
+    if (r && (r->links || r->pool)) return false;
+    return plain_target(pointee(type));
+}
+
+static bool typed_word_result(Instance *i, Type type) {
+    return abi_scalar(type) || native_pointer_word(i, type);
 }
 
 static bool compact_arguments(Instance *i) {
@@ -1627,6 +1640,7 @@ static bool frame_independent(Instance *i, Instruction *op) {
     case IF_TRUE: case IF_FALSE: case IF_COMPARE: case CHECK_INDEX: case LENGTH: case COUNT: case CPU_VALUE:
     case GET: case ROW_GET: case PREFETCH: case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT:
         return true;
+    case POINTER_VIEW: case POINTER_GET: case POINTER_SET: case POINTER_EQUAL: return op->native_cell;
     default: return false;
     }
 }
@@ -1695,11 +1709,11 @@ void select_static_stack_guards(Program *p) {
     for (Instance *i = p->instances; i; i = i->next) {
         Function *f = i->function;
         if (!i->stack_bound || i->stack_bound > MAX_STACK || i->recursive || i->tail_loop || i->tail_slots ||
-            i->resources || i->needs_cleanup || i->pointers || i->pin_slots || i->entry_dispatch ||
+            i->resources || i->needs_cleanup || (i->pointers && !i->native_cell_pointers) || i->pin_slots || i->entry_dispatch ||
             i->external_variant || i->thread_entry || i->exported || i->profile ||
             f->stack || f->heap || f->recursion || f->test) return;
         Instance *body = native_body(i);
-        if (body->directives || body->resources || body->pointers || body->needs_cleanup || body->pin_slots) return;
+        if (body->directives || body->resources || (body->pointers && !body->native_cell_pointers) || body->needs_cleanup || body->pin_slots) return;
         for (int pass = 0; pass < (body == i ? 1 : 2); ++pass) {
             for (Instruction *op = (pass ? body : i)->first; op; op = op->next) {
                 if (op->tail || op->dispatch || op->resource || op->pins || thread_edge(op)) return;
@@ -1754,7 +1768,7 @@ void select_typed_register_results(Program *p) {
             continue;
         }
         if (!i->typed_arguments || body->directives || i->pin_slots || body->pin_slots ||
-            i->results != 1 || !abi_scalar(i->result) || i->typed_text_result || i->typed_list_result ||
+            i->results != 1 || !typed_word_result(i, i->result) || i->typed_text_result || i->typed_list_result ||
             native_frame(body) == FULL_FRAME || (invalid_expanded && invalid_expanded[i->ordinal])) continue;
         bool valid = i->caller_count != 0, returns = false;
         for (unsigned j = 0; j < i->caller_count && valid; ++j) {
@@ -1765,7 +1779,7 @@ void select_typed_register_results(Program *p) {
         for (Instruction *op = body->first; op && valid; op = op->next) {
             if (op->op != FINISH) continue;
             returns = true;
-            valid = op->native && op->a && !op->split_result && abi_scalar(instruction_type(op->imm));
+            valid = op->native && op->a && !op->split_result && typed_word_result(body, (Type)op->imm);
         }
         i->typed_register_result = body->typed_register_result = valid && returns;
         size_t words = typed_argument_packet_word(typed_pair_arguments(i), (size_t)i->arguments);
@@ -2243,6 +2257,12 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
             continue;
         }
         if (op->op == DROP) continue;
+        if (op->op == POINTER_VIEW && op->native_cell) {
+            mark_list_width(&ranges[op->a], element_bytes(element((Type)(op->imm & 65535u))));
+            pin_layout(ranges, op->dst, 1, true);
+            pin_layout(ranges, op->b, 1, true);
+            continue;
+        }
         if (op->op == PRINT && numeric_list && !(op->imm & END_PRINT)) {
             mark_list_width(&ranges[op->a], width);
             continue;
@@ -2953,6 +2973,11 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             continue;
         }
         if (op->op == POINTER_ADDRESS) pin(ranges, op->a, value_slots(op->imm));
+        else if (op->op == POINTER_VIEW && op->native_cell) ranges[op->a].pinned = true;
+        else if (op->op == POINTER_SET && op->native_cell) {
+            touch(&ranges[op->dst], pc, block, weight, false);
+            touch(&ranges[op->a], pc, block, weight, false);
+        }
         else if (whole_text && (op->op == LENGTH || text_read_shape(op) ||
                                 (op->op == COUNT && !op->b && byte_string(instruction_type(op->imm)))))
             ranges[op->a].text_use = true;
@@ -2965,6 +2990,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             ranges[op->c].pinned = true;
         else if (op->c) touch(&ranges[op->c], pc, block, weight, false);
         if (op->op == APPEND || op->op == SET || op->op == PAR_STORE || op->op == ROW_SET) ranges[op->dst].pinned = true;
+        else if (op->op == POINTER_SET && op->native_cell) { /* pointer already read above */ }
         else if (op->dst) {
             Range *dst = &ranges[op->dst];
             dst->narrow = (!dst->writes || dst->narrow) && narrow_result(op);
@@ -3655,7 +3681,7 @@ static bool fixed_loop_lifetimes(Instance *fn, TextOrigin *groups, const bool *r
 
 static void select_fixed_arrays(Instance *fn, Range *ranges, Program *program) {
     if (!fn->arrays || fn->resources || fn->needs_cleanup ||
-        fn->pointers || fn->directives || fn->tail_slots || fn->tail_loop ||
+        (fn->pointers && !fn->native_cell_pointers) || fn->directives || fn->tail_slots || fn->tail_loop ||
         program->arch != ARCH_AMD64 || program->coverage || program->testing || program->has_tasks ||
         program->contexts || program->cpu_regions) return;
     TextOrigin *groups = allocate((size_t)fn->slots * sizeof(*groups));
@@ -3746,7 +3772,8 @@ static void select_fixed_arrays(Instance *fn, Range *ranges, Program *program) {
         bool read = (op->native && !op->c && (op->op == GET || op->op == CHECK_INDEX ||
                      op->op == PREFETCH || op->op == LENGTH || op->op == ITER_BEGIN ||
                      op->op == ITER_END || op->op == ITER_LOAD || op->op == ITER_NEXT)) ||
-                    packed_reduction(op) || (searched && searched == op->a) || packet_borrow || compare;
+                    packed_reduction(op) || (searched && searched == op->a) || packet_borrow || compare ||
+                    (op->op == POINTER_VIEW && op->native_cell);
         if (!origin_definition && !drop && !write) fixed_block_range(groups, fn->slots, op->dst, output);
         if (direct_argument_edge(op) && op->callee->typed_arguments && op->callee->typed_list_arguments &&
             op->a > 0 && op->a < fn->slots && input <= fn->slots - op->a) {
@@ -3822,6 +3849,12 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
         case APPEND: case SET:
             if (native_text_edit(fn, op) && fn->storage[op->dst].text_home == TEXT_HOME_OWNED) break;
             if (!compact_list_storage(&fn->storage[op->dst]) && !fn->storage[op->dst].header_list_home && !fn->storage[op->dst].fixed_array) return false;
+            break;
+        case POINTER_VIEW:
+            if (!op->native_cell || (!compact_list_storage(&fn->storage[op->a]) && !fn->storage[op->a].fixed_array)) return false;
+            break;
+        case POINTER_GET: case POINTER_SET: case POINTER_EQUAL:
+            if (!op->native_cell) return false;
             break;
         case POP: case REMOVE: case INSERT: case REVERSE: case SORT:
             if (!packed_mutation_list(op) || !compact_list_storage(&fn->storage[packed_mutation_list(op)])) return false;
@@ -4204,6 +4237,162 @@ static bool packed_owner_transfer(Instruction *op) {
            !op->inactive && !drop->inactive && !op->pins && !drop->pins && owned_type(op->imm));
 }
 
+/* Native element addresses are a closed representation choice. At this
+ * stage every projected origin must be a scalar cell of local storage,
+ * and the borrow checker has already proved no structural invalidation.
+ * Prove that no shared snapshot/escaping alias can cause an implicit
+ * allocation move while a raw address is live. */
+bool projected_cell_candidates(Program *p) {
+    if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library ||
+        p->has_tasks || p->threaded || p->contexts || p->cpu_regions) return false;
+    for (Instance *i = p->instances; i; i = i->next)
+        if (i->pointers)
+            for (Instruction *op = i->first; op; op = op->next)
+                if (op->op == POINTER_VIEW) return true;
+    return false;
+}
+
+static bool cell_group_range(TextOrigin *groups, int slots, int start, int count) {
+    if (!start || count <= 0) return false;
+    if (start < 0 || start >= slots || count > slots - start) return true;
+    for (int j = start; j < start + count; ++j)
+        if (text_origin_marked(groups, j)) return true;
+    return false;
+}
+
+static bool cell_source_copy(Instruction *op) {
+    return op->op == COPY && scalar_list_type((Type)op->imm) && op->dst && op->a && !op->b && !op->c;
+}
+
+static bool cell_sources_stable(Instance *fn) {
+    bool found = false;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->op != POINTER_VIEW) continue;
+        if (projected_width(op->imm) || op->contract || !scalar_list_type((Type)(op->imm & 65535u)) ||
+            op->a <= fn->arguments || op->pins || op->resource) return false;
+        found = true;
+    }
+    if (!found) return true;
+    if (fn->resources || fn->needs_cleanup || fn->receiver_result || fn->pin_slots ||
+        fn->function->inlining == INLINE_CALL || fn->external_imports || fn->external_variant) return false;
+    TextOrigin *groups = allocate((size_t)fn->slots * sizeof(*groups));
+    for (int j = 0; j < fn->slots; ++j) groups[j].parent = j;
+    for (Instruction *op = fn->first; op; op = op->next)
+        if (cell_source_copy(op)) text_origin_link(groups, op->a, op->dst);
+    for (Instruction *op = fn->first; op; op = op->next)
+        if (op->op == POINTER_VIEW) text_origin_mark(groups, op->a);
+    for (int j = 1; j <= fn->arguments; ++j)
+        if (text_origin_marked(groups, j)) return false;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        bool dst = cell_group_range(groups, fn->slots, op->dst, argument_outputs(op));
+        bool a = cell_group_range(groups, fn->slots, op->a, argument_inputs(op));
+        int bn = op->op == VIEW ? 2 : op->op == DB_WRITE ? (int)op->imm :
+                 op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+        bool b = cell_group_range(groups, fn->slots, op->b, bn);
+        bool c = cell_group_range(groups, fn->slots, op->c, path_indices(op) ? (int)path_indices(op) :
+                                 op->c && vector_op(op) ? vector_slots(op, 3) : 1);
+        if (!dst && !a && !b && !c) continue;
+        if (op->pins || op->resource || path_indices(op)) return false;
+        if (cell_source_copy(op) && dst && a && !b && !c) {
+            if (!packed_owner_transfer(op)) return false;
+            continue;
+        }
+        bool fresh = (op->op == NEW_LIST && scalar_list_type(instruction_type(op->imm))) ||
+                     (op->op == ARRAY_STORAGE && scalar_list_type(instruction_type(op->imm)) && !op->contract &&
+                      !(op->imm & (PACK_OWNED | PACK_LAZY)) &&
+                      (array_mode(op->imm) == ARRAY_VALUES || array_mode(op->imm) == ARRAY_ZERO));
+        if (fresh && dst && !a && !b && !c) {
+            groups[text_origin_root(groups, op->dst)].defined = true;
+            continue;
+        }
+        if (op->op == DROP && dst && !a && !b && !c) continue;
+        if (a && !dst && !b && !c) {
+            switch (op->op) {
+            case POINTER_VIEW: case LENGTH: case GET: case CHECK_INDEX: case PREFETCH:
+            case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT: case PRINT: case REDUCE:
+                continue;
+            default: break;
+            }
+        }
+        if (!b && !c && (op->op == APPEND || op->op == SET) && dst && !a &&
+            scalar_list_type(instruction_type(op->imm)) && !op->contract) continue;
+        int mutated = packed_mutation_list(op);
+        if (!b && !c && mutated && text_origin_marked(groups, mutated) &&
+            ((dst && !a && mutated == op->dst) || (a && !dst && mutated == op->a))) continue;
+        return false;
+    }
+    for (int j = fn->arguments + 1; j < fn->slots; ++j)
+        if (groups[j].parent == j && groups[j].whole && !groups[j].defined) return false;
+    return true;
+}
+
+void select_native_cells(Program *p) {
+    bool found = false;
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (i->pointers && (i->external_imports || i->external_variant || i->exported)) return;
+        if (!cell_sources_stable(i)) return;
+        for (Instruction *op = i->first; op; op = op->next) {
+            if (op->op == OPEN_NODES || op->op == CLOSE_NODES || op->op == POOL_NEW ||
+                op->op == ARENA_RESET || (op->op >= NODE_NEW && op->op <= NODE_WRITE_VALUE)) return;
+            if (op->op == POINTER_VIEW) found = true;
+            if ((op->op == POINTER_GET || op->op == POINTER_SET) && (!op->cell_type || op->imm)) return;
+            if (op->op == POINTER_EQUAL && (op->imm >> 31) && (op->imm & (1u << 30)) &&
+                (((op->imm >> 15) & 32767) != 1 || (op->imm & 32767) != 1)) return;
+        }
+    }
+    if (!found) return;
+    for (Instance *i = p->instances; i; i = i->next) {
+        // Forwarding a pointer is also one native word, even when the
+        // function does not itself form or dereference that pointer.
+        i->native_cell_pointers = i->pointers != NULL;
+        unsigned kept = 0;
+        bool removed_allocation = false;
+        for (Instruction *op = i->first; op; op = op->next) {
+            if (op->op == POINTER_VIEW || op->op == POINTER_GET || op->op == POINTER_SET ||
+                (op->op == POINTER_EQUAL && (!(op->imm >> 31) || (op->imm & (1u << 30))))) {
+                op->native_cell = i->native_cell_pointers = true;
+                if (op->op == POINTER_SET) {
+                    removed_allocation |= (op->reasons & (1u << E_MEMORY)) != 0;
+                    op->discharged |= op->reasons & (1u << E_MEMORY);
+                    op->reasons &= ~(1u << E_MEMORY);
+                    if (!op->reasons) op->target = NULL;
+                }
+            }
+            kept |= op->reasons & ~op->handled;
+        }
+        // The call graph later propagates the remaining callees' effects.
+        // Do not erase an implicit cleanup obligation.
+        if (removed_allocation && !(kept & (1u << E_MEMORY)) && !i->resources && !i->needs_cleanup)
+            i->reason_mask &= ~(1u << E_MEMORY);
+    }
+    // These ordinary non-owning parameters use the existing word-packet
+    // ABI. The direct register selection later removes packets entirely
+    // for small leaf signatures; no Value argument is needed.
+    for (Instance *i = p->instances; i; i = i->next) {
+        Function *f = i->function;
+        if (!i->native_cell_pointers || i == p->main || !i->arguments || i->arguments > MAX_ARGS ||
+            i->compact_call || i->scalar_locals || i->exported || i->external_variant || i->entry_dispatch ||
+            i->thread_entry || i->profile || i->recursive || i->tail_loop || i->tail_slots ||
+            i->receiver_result || i->resources || i->needs_cleanup || f->receiver || f->test ||
+            f->inlining == INLINE_CALL || i->arguments != f->count) continue;
+        bool valid = true, pointer = false;
+        for (int j = 0; j < f->count; ++j) {
+            Type type = i->args[j];
+            pointer |= native_pointer_word(i, type);
+            valid &= abi_scalar(type) || native_pointer_word(i, type);
+        }
+        if (valid && pointer) i->typed_arguments = true;
+    }
+    for (Instance *i = p->instances; i; i = i->next)
+        for (Instruction *op = i->first; op; op = op->next) {
+            if (direct_argument_edge(op)) continue;
+            for (size_t j = 0; j < target_count(op); ++j) {
+                Instance *target = target_at(op, j);
+                if (target->native_cell_pointers) target->typed_arguments = false;
+            }
+        }
+}
+
 /* A read-only scalar list assignment may borrow an existing owner instead
  * of retaining it. This first plan deliberately accepts only straight-line,
  * single-definition alias chains. Ownership can move before the first loan;
@@ -4304,7 +4493,7 @@ static PackedLoan *scalar_packed_loans(Instance *fn, TextOrigin *groups) {
 }
 
 static void unique_scalar_list_homes(Instance *fn) {
-    if (fn->needs_cleanup || fn->resources || fn->pointers || fn->has_handlers) return;
+    if (fn->needs_cleanup || fn->resources || (fn->pointers && !fn->native_cell_pointers) || fn->has_handlers) return;
     bool any = false;
     for (int j = fn->arguments + 1; j < fn->slots; ++j) any |= local_packed_owner(fn->storage[j]);
     if (!any || native_frame(fn) != FULL_FRAME) return;
@@ -4338,7 +4527,7 @@ static void unique_scalar_list_homes(Instance *fn) {
         bool read = op->op == LENGTH || op->op == CHECK_INDEX || op->op == PREFETCH ||
                     op->op == ITER_BEGIN || op->op == ITER_END || op->op == ITER_LOAD || op->op == ITER_NEXT ||
                     op->op == GET || op->op == PRINT || op->op == FIND || op->op == COUNT ||
-                    op->op == REDUCE || op->op == COMPARE;
+                    op->op == REDUCE || op->op == COMPARE || (op->op == POINTER_VIEW && op->native_cell);
         bool mutation = plain && !op->c && ((op->native && (op->op == APPEND || op->op == SET)) ||
                         packed_mutation_list(op));
         bool extension = packed_extension(op) && dst && a;
@@ -4957,7 +5146,8 @@ void assign_storage(Instance *fn, Program *program) {
     coalesce_copies(fn, ranges);
     coalesce_tail(fn, ranges);
     place_argument_packets(fn, ranges);
-    bool compact = (!leaf || typed_text_leaf(fn) || fn->outcome_leaf) && program->arch == ARCH_AMD64 && !program->coverage &&
+    bool compact = (!leaf || typed_text_leaf(fn) || fn->outcome_leaf ||
+                    (fn->native_cell_pointers && fn->typed_arguments)) && program->arch == ARCH_AMD64 && !program->coverage &&
                    !program->testing && descriptor_free_frame(fn, ranges);
     for (int j = compact ? 1 : 0; j < fn->slots; ++j) {
         if (!j || (j <= fn->arguments && !fn->typed_arguments) ||

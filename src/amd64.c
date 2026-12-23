@@ -592,13 +592,19 @@ static void check(Encoder *e, Label *target) {
     branch(e, 0x85, target);
 }
 
+static bool register_cell_leaf(const Instance *i) {
+    return i->native_cell_pointers && i->typed_register_result && i->typed_register_arguments &&
+           !i->frame_bytes && !i->pin_slots && !i->directives;
+}
+
 static unsigned frame_header(Instance *i, bool leaf) {
-    if (i->outcome_leaf) return 0; // no calls or alignment-sensitive spills
+    if (i->outcome_leaf || (leaf && register_cell_leaf(i))) return 0; // no calls or alignment-sensitive spills
     return (leaf ? 0 : FRAME_HEADER) + typed_frame_padding(i->saved, i->typed_register_result || i->outcome_leaf) +
            (i->tail_slots ? 16 : 0) + (typed_outcome_indirect(i) ? 16 : 0);
 }
 
 static bool saved_frame_base(const Instance *i) {
+    if (register_cell_leaf(i)) return false;
     return !i->outcome_leaf || i->frame_bytes || (i->arguments && !i->typed_register_arguments);
 }
 

@@ -433,7 +433,7 @@ static void check_outcomes(Program *program) {
     }
 }
 
-static void check_instance(Program *program, Instance *i) {
+static void prepare_instance(Program *program, Instance *i) {
     if (typed_outcome_body(i) && (program->arch != ARCH_AMD64 || program->coverage ||
         i->resources || i->needs_cleanup || i->pin_slots || i->thread_entry || i->external_variant ||
         i->function->inlining == INLINE_CALL || i->function->stack || i->function->heap ||
@@ -468,6 +468,11 @@ static void check_instance(Program *program, Instance *i) {
     }
     if (i->arrays) prepare_first_touch(i);
     if (i->compact_call && !i->restored) verify_compact_call(i);
+    if (started) i->checking_ns += nanos() - started;
+}
+
+static void finish_instance(Program *program, Instance *i) {
+    uint64_t started = program->timings ? nanos() : 0;
     if (!i->storage) assign_storage(i, program);
 #ifdef QS_AUDIT_NATIVE
     else {
@@ -486,6 +491,11 @@ static void check_instance(Program *program, Instance *i) {
     if (!i->restored) save_checks(program, i);
     prove_ranges(program, i);
     if (started) i->checking_ns += nanos() - started;
+}
+
+static void check_instance(Program *program, Instance *i) {
+    prepare_instance(program, i);
+    finish_instance(program, i);
 }
 
 static void retain_entries(Program *program, Instance *checked) {
@@ -634,7 +644,11 @@ void analyze(Program *program) {
     resolve_stack_arguments(program);
     if (compact_calls_allowed(program)) select_compact_calls(program);
     select_typed_arguments(program);
-    parallel(program, check_instance);
+    if (projected_cell_candidates(program)) {
+        parallel(program, prepare_instance);
+        select_native_cells(program);
+        parallel(program, finish_instance);
+    } else parallel(program, check_instance);
     if (program->has_tasks) connect_tasks(program);
     index_callers(program);
     propagate_ranges(program);
