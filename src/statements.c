@@ -606,7 +606,10 @@ static bool return_statement(Check *s, Node *n) {
             }
         }
         s->returned = true;
-        type_add_lower_bound(&s->return_bounds, result.type, n->token);
+        if (s->instance->seed_result) {
+            s->return_bounds.representation = type_validate_principal_return(s->instance->seed_result,
+                result.type, s->return_bounds.representation, n->token);
+        } else type_add_lower_bound(&s->return_bounds, result.type, n->token);
         if (!s->instance->result) s->instance->result = s->return_bounds.representation;
     }
     if (s->returned && s->bare_return) error(n->token, "missing value on a return path");

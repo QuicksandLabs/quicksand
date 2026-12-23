@@ -33,7 +33,7 @@ static const FlowBinding *local_binding(const FlowBinding *binding, Token *name)
 }
 
 static bool principal_atom(Type type) {
-    if (quantity(type) || type_atom_set(unqualified(type)) || string(type) || type_plain_list(type) || pointer_type(type) ||
+    if (quantity(type) || integer(type) || type_atom_set(unqualified(type)) || string(type) || type_plain_list(type) || pointer_type(type) ||
         (table_type(type) && !open_type(type)))
         return true;
     Record *view = record(type);
@@ -1659,6 +1659,54 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                     return generator->result;
                 }
             }
+        }
+        // Primitive numeric parsing and stdin acquisition have declared
+        // signatures, not user-method lookup or unconstrained call shapes.
+        Type primitive = n->a->kind == IDENT ? (n->a->type ? n->a->type : type_name(n->a->token->text)) : UNKNOWN;
+        bool local_binding_present = n->a->kind == IDENT && (scope_parameter(scope->function, n->a->token) >= 0 ||
+                                            local_binding(scope->locals, n->a->token));
+        bool parse = n->kind == METHOD && is(n->name, "parse") && integer(primitive) && !local_binding_present;
+        if (parse) {
+            Node *arg = n->b;
+            if (!arg || arg->next || arg->mode || arg->name || arg->a->kind == SPREAD)
+                error(n->name, "integer parse expects one argument");
+            TypeTermId input = expression_type(s, scope, arg->a, depth + 1);
+            type_require_subtype(s->solver, input, type_atom(s->solver, STR | TAINT, n->name), n->name);
+            type_reason_defer(s->solver, scope->effects, 1u << E_INTEGER);
+            return type_atom(s->solver, primitive, n->name);
+        }
+        bool read_number = builtin_named(scope->function, scope->locals, n, "read_int") ||
+            (n->kind == METHOD && integer(primitive) && !local_binding_present && is(n->name, "read_int"));
+        bool read_text = builtin_named(scope->function, scope->locals, n, "read_line");
+        if (read_number || read_text) {
+            Token *site = n->kind == METHOD ? n->name : n->a->token;
+            Node *stream = n->b;
+            if (!stream || stream->name || stream->mode || stream->a->kind != IDENT ||
+                !is(stream->a->token, "stdin") || scope_parameter(scope->function, stream->a->token) >= 0 ||
+                local_binding(scope->locals, stream->a->token))
+                error(site, "%s requires stdin and an optional max byte count", site->text);
+            Node *limit = stream->next;
+            if (limit) {
+                if (limit->next || !limit->name || !is(limit->name, "max") || limit->mode)
+                    error(limit->token, "expected max byte count");
+                TypeTermId value = expression_type(s, scope, limit->a, depth + 1);
+                type_require_subtype(s->solver, value, type_atom(s->solver, I32, site), limit->token);
+            }
+            unsigned reasons = ABSENT_MASK | (1u << E_READ) | (1u << E_LONG);
+            if (read_number) reasons |= (1u << E_INTEGER) | (1u << E_DENIED) | (1u << E_REVOKED);
+            else reasons |= 1u << E_MEMORY;
+            type_reason_add(s->solver, scope->effects, reasons);
+            type_effect_add(s->solver, scope->effects, (1u << EFFECT_READ) | (read_text ? 1u << EFFECT_ALLOC : 0), false);
+            return type_atom(s->solver, read_text ? STR | TAINT : n->kind == METHOD ? primitive : I32, site);
+        }
+        if (n->kind == CALL && !local_binding_present && string(primitive) && unqualified(primitive) != STR) {
+            Node *arg = n->b;
+            if (!arg || arg->next || arg->name || arg->mode || arg->a->kind == SPREAD)
+                error(n->token, "text conversion expects one argument");
+            TypeTermId value = expression_type(s, scope, arg->a, depth + 1);
+            TypeTermId result = type_text_conversion(s->solver, value, primitive, scope->function->module, n->a->token);
+            type_operator_effect_row(s->solver, scope->effects);
+            return result;
         }
         if (n->kind == METHOD && n->a->kind == IDENT && quantity(n->a->type)) {
             Quantity *q = quantity(n->a->type);
@@ -3351,7 +3399,7 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
     }
     for (int j = 0; j < f->count; ++j) {
         Param *a = &f->params[j];
-        if ((a->type && !a->atomic && !principal_atom(a->type) && !callable_view_rule(a->type)) ||
+        if ((a->type && !a->atomic && !principal_atom(a->type) && !callable_view_rule(list_leaf(a->type))) ||
             (a->reference && !(a->captured && captures && !capture_writable)))
             unsupported(a->name, "this parameter in principal inference");
         const TypePattern pattern = f->scheme ? f->scheme->parameters[j] : (TypePattern){0};
@@ -3714,7 +3762,14 @@ static void solve_inference(Inference *s, const TypeTerm *type, Token *site) {
 static Type call_shape(Program *p, Function *f, const Type *args, const Type *size_inputs,
                        TypeSolver *solver, bool *recursive) {
     Inference s = {.solver = solver, .program = p, .concrete = true};
-    TypeTerm scheme = *type_term(s.solver, infer_function(&s, f, NULL, 0, NULL, NULL));
+    TypeTermId captures[MAX_ARGS];
+    int visible = f->count - f->captures;
+    for (int j = 0; j < f->captures; ++j) {
+        Token *site = f->params[visible + j].name;
+        captures[j] = concrete_shape(&s, args[visible + j], f->module, site, 0);
+    }
+    TypeTerm scheme = *type_term(s.solver, infer_function(&s, f, NULL, 0,
+                                                        f->captures ? captures : NULL, NULL));
     Type bindings[MAX_ARGS] = {0};
     for (unsigned j = 0; j < scheme.count; ++j) {
         Token *site = f->params[j].name;
@@ -3772,21 +3827,33 @@ static Type solve_result_seed(TypeSolver *solver, void *context) {
     return call_shape(seed->program, seed->function, seed->args, seed->sizes, solver, seed->recursive);
 }
 
-Type principal_result_seed(Program *p, Function *f, const Type *args, const Type *size_inputs, bool *recursive) {
+Type principal_result_seed(Program *p, Function *f, const Type *args, const Type *size_inputs,
+                           bool *recursive, const char **gap) {
     *recursive = false;
+    if (gap) *gap = NULL;
     if (p->skip_type_seed || p->contexts || p->library || p->cpu_regions ||
-        f->implicit || f->test || f->result || (f->scheme && f->scheme->result)) return UNKNOWN;
+        f->implicit || f->test || f->result || (f->scheme && f->scheme->result)) {
+        if (gap) *gap = p->skip_type_seed ? "disabled by --no-type-seed" :
+            p->contexts ? "context specializations are not inferred by the principal pass" :
+            p->library ? "library specialization is not inferred by the principal pass" :
+            p->cpu_regions ? "CPU-region specialization is not inferred by the principal pass" :
+            "declaration outside the current principal result inference";
+        return UNKNOWN;
+    }
     Failure *failure = allocate(sizeof(*failure));
     Failure *previous = catch_errors(failure);
     if (setjmp(failure->resume)) {
         catch_errors(previous);
         if (!failure->location.source) fatal("%s", failure->message);
+        if (gap) *gap = format("%s:%u: %s", failure->location.source->path,
+                               failure->location.line, failure->message);
         *recursive = false;
         return UNKNOWN;
     }
     ResultSeed seed = {p, f, args, size_inputs, recursive};
     Type result = type_solver_with_local(solve_result_seed, &seed);
     catch_errors(previous);
+    if (!result && gap) *gap = "principal constraints do not resolve a concrete result representation";
     return result;
 }
 
@@ -3865,7 +3932,7 @@ void principal_type(Program *p, const char *name) {
     }
     for (const TypeOperation *op = type_operations(s->solver); op; op = op->next) {
         if (op->solved) continue;
-        const char *kind = op->method ? "method" : op->cast_target ? "cast" : op->formatting ? "format" :
+        const char *kind = op->method ? "method" : op->text_conversion ? "text conversion" : op->cast_target ? "cast" : op->formatting ? "format" :
                            op->range ? "range" : op->address ? "borrow" : op->predicate_join ? "predicate" :
                            op->contextual_join ? "contextual join" : op->generator_sum ? "reduction" : op->quantity_conversion ? "unit conversion" : "operator";
         const char *label_text = op->method ? op->method->text : op->cast_target ? type_string(op->cast_target) : op->quantity_conversion ? unit_name(op->quantity_unit) : op->site->text;

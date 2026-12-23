@@ -22,6 +22,43 @@ print(read(true), read(false), choose(true, 9), choose(false, 9))
         self.command("build", "--no-cache")
         self.assertEqual(reference, (self.work / "main").read_bytes())
 
+    def test_default_authoritative_generic_capture_method_and_builtin_results(self):
+        self.source("""
+generic T
+struct Box { T value }
+make(x) { return Box(x) }
+dataclass Score { int value
+    adjusted(int delta) { return value + delta }
+}
+sum2(int n) {
+    offset = 3
+    f = (x) { return x + offset }
+    return f(n)
+}
+wide(str text) { return utf16(text) }
+parse(str text) { return int.parse(text) }
+repeat(str text, int n) { return text*n }
+same(list(int) a, list(int) b) { return a==b }
+print(make(5), Score(10).adjusted(3), sum2(7), wide("abc"), parse("42"), repeat("ab",2), same([1],[1]))
+""")
+        report = self.command("lower", "--inference").stdout
+        for signature in (b"make: algebraic result Box(int)", b"adjusted: algebraic result int",
+                          b"lambda: algebraic result int", b"sum2: algebraic result int",
+                          b"wide: algebraic result utf16", b"parse: algebraic result int",
+                          b"repeat: algebraic result str", b"same: algebraic result bool"):
+            self.assertIn(signature, report)
+        self.assertEqual(self.command("run").stdout, b"Box(value=5) 13 10 abc 42 abab true\n")
+        self.command("build", "--no-type-seed")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+
+    def test_inference_report_labels_explicit_disabled_fallback(self):
+        self.source("int declared(int n) { return n }\ninferred(n) { return declared(n) }\nprint(inferred(1))")
+        report = self.command("lower", "--inference", "--no-type-seed").stdout
+        self.assertIn(b"explicitly declared result, not inferred", report)
+        self.assertIn(b"disabled by --no-type-seed", report)
+
     def test_default_nonreturning_statement_and_forwarding(self):
         self.source("""
 stop() { panic("stop") }

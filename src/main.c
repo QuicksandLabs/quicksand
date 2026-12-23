@@ -237,6 +237,7 @@ static int compile(Program *program, int argc, char **argv) {
             program->skip_type_seed = true;
         } else if (equal(command, "lower") && equal(arg, "--inference")) {
             inference_report = true;
+            program->explain_type_seed = true;
         } else if ((build || check || equal(command, "run")) && equal(arg, "--check-principal")) {
             if (principal_check || ++i == argc || !*argv[i] || argv[i][0] == '-')
                 fatal("expected one function name after --check-principal");
@@ -510,6 +511,8 @@ static int compile(Program *program, int argc, char **argv) {
                     continue;
                 printf("%s: %s result %s\n", i->function->name->text,
                        i->seed_result ? (i->recursive ? "recursive seed" : "algebraic") : "checked", type_string(i->result));
+                if (!i->seed_result && i->principal_gap)
+                    printf("  inference gap: %s\n", i->principal_gap);
             }
         } else if (hint) hints(program, topic);
         else if (layout) layout_report(program);

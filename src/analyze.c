@@ -86,11 +86,18 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     Type declared = declared_result(instance);
     Node *body = function_body(program, f);
     instance->seed_result = UNKNOWN;
-    if (declared) instance->result = declared;
-    else if (!program->skip_type_seed && !f->implicit && !f->owner && !f->receiver && !f->test) {
+    instance->principal_gap = NULL;
+    if (declared) {
+        instance->result = declared;
+        if (program->explain_type_seed) instance->principal_gap = "explicitly declared result, not inferred";
+    } else if (!f->implicit && !f->test &&
+               (!program->skip_type_seed || program->explain_type_seed)) {
         bool recursive = false;
-        instance->seed_result = principal_result_seed(program, f, instance->args, type_arguments(instance), &recursive);
-        if (recursive && instance->seed_result) instance->result = instance->seed_result;
+        instance->seed_result = principal_result_seed(program, f, instance->args, type_arguments(instance), &recursive,
+            program->explain_type_seed ? &instance->principal_gap : NULL);
+        if (instance->seed_result) instance->result = instance->seed_result;
+    } else if (program->explain_type_seed) {
+        instance->principal_gap = "declaration outside the current principal result inference";
     }
     instance->first = instance->last = NULL;
     instance->resources = NULL;
@@ -198,7 +205,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
             (instance->seed_result ^ checked) == INDEX_POINTER)
             instance->seed_result = checked;
         if (instance->seed_result && instance->seed_result != checked)
-            error(f->name, "checked return representation %s disagrees with the algebraic result %s",
+            error(f->name, "lowered return representation %s does not match the algebraic result %s",
                   type_string(checked), type_string(instance->seed_result));
         instance->result = instance->seed_result ? instance->seed_result : checked;
     } else if (pointer_type(declared)) {
@@ -332,7 +339,8 @@ Instance *specialize_layout(Program *program, Function *f, Type *args, int depth
             i->recursive = true;
             if (!i->result && !program->skip_type_seed) {
                 bool recursive = false;
-                Type seed = principal_result_seed(program, f, i->args, type_arguments(i), &recursive);
+                Type seed = principal_result_seed(program, f, i->args, type_arguments(i), &recursive,
+                    program->explain_type_seed ? &i->principal_gap : NULL);
                 if (recursive) i->result = i->seed_result = seed;
             }
             if (!i->result) error(f->name, "recursive result is unresolved, annotate '%s'", f->name->text);

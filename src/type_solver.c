@@ -162,6 +162,30 @@ void type_add_lower_bound(TypeBounds *bounds, Type lower, Token *site) {
     bounds->representation = type_concrete_join(bounds->representation, lower, site);
 }
 
+/* A successfully solved principal result is the representation choice,
+ * not another candidate for the lowering pass to join. Validate each
+ * lowered return against that choice. Only physical indexed-pointer
+ * addressing is resolved from the checked borrow origins. */
+Type type_validate_principal_return(Type principal, Type actual, Type previous, Token *site) {
+    if (pointer_type(principal) && pointer_type(actual)) {
+        if (previous && ((previous ^ actual) & INDEX_POINTER))
+            error(site, "cannot combine indexed and direct pointer results");
+        principal = (principal & ~INDEX_POINTER) | (actual & INDEX_POINTER);
+    }
+    Record *refined = record(actual);
+    if (refined && refined->refinement && record(principal) != refined)
+        actual = refined->fields[0].type | (actual & TAINT);
+    bool fits;
+    if (string(principal) && string(actual)) {
+        fits = (!text_view_type(actual) || text_view_type(principal)) &&
+               type_concrete_subtype(whole_text_type(actual), whole_text_type(principal));
+    } else fits = type_concrete_subtype(actual, principal);
+    if (!fits)
+        error(site, "lowered return %s does not fit the algebraic result %s",
+              type_string(actual), type_string(principal));
+    return principal;
+}
+
 static TypeTermId shape(TypeSolver *s, TypeTermKind kind, Token *site) {
     if (s->node_count == SOLVER_TYPES) error(site, "type solver term limit reached");
     if (s->node_count == s->node_capacity) {
@@ -693,6 +717,13 @@ TypeTermId type_format_operation(TypeSolver *s, TypeTermId value, Type target, M
     return result;
 }
 
+TypeTermId type_text_conversion(TypeSolver *s, TypeTermId value, Type target, Module *module, Token *site) {
+    TypeTermId result = type_operator(s, POS, value, 0, false, module, site);
+    s->last_operation->text_conversion = true;
+    s->last_operation->cast_target = target;
+    return result;
+}
+
 TypeTermId type_address_operation(TypeSolver *s, TypeTermId value, bool read_only, Module *module, Token *site) {
     return type_project_address(s, value, 0, false, read_only, module, site);
 }
@@ -1065,6 +1096,12 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
             error(op->site, "range endpoints must be untainted integers");
         return type_concrete_join(left, right, op->site);
     }
+    if (op->text_conversion) {
+        if (!string(left)) error(op->site, "expected a string");
+        Type result = op->cast_target | (left & TAINT);
+        return text_view_type(left) && text_width(left) == text_width(result) ?
+               immutable_text_type(result) : result;
+    }
     if (op->formatting) {
         left = refined_value((Ref){.type = left}).type;
         Type formatted = UNKNOWN;
@@ -1109,6 +1146,27 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
         Ref a = quantity_operand(s, op->left, left, right_literal ? UNKNOWN : right);
         Ref b = op->binary ? quantity_operand(s, op->right, right, left_literal ? UNKNOWN : left) : (Ref){0};
         return quantity_principal_operation(op->site, op->op, a, b);
+    }
+    if (op->binary && op->op == MUL && (string(left) || string(right))) {
+        Type text = string(left) ? left : right;
+        Type count = string(left) ? right : left;
+        if (!integer(count)) error(op->site, "string repetition requires an integer count");
+        return text | (count & TAINT);
+    }
+    if (op->binary && (op->op == EQ || op->op == NE)) {
+        if (type_plain_list(left) && type_plain_list(right)) {
+            Type comparable = type_concrete_join(left, right, op->site);
+            return BOOL | (comparable & TAINT);
+        }
+        if (table_type(left) && table_type(right)) {
+            if ((unqualified(left) & ~FLAT_TABLE) != (unqualified(right) & ~FLAT_TABLE))
+                error(op->site, "incompatible table comparison");
+            return BOOL | table_taint(left) | table_taint(right);
+        }
+        if (pointer_type(left) && pointer_type(right)) {
+            if (pointee(left) != pointee(right)) error(op->site, "incompatible pointer comparison");
+            return BOOL;
+        }
     }
     bool left_scalar = integer(left) || floating(left) || unqualified(left) == BOOL;
     bool right_scalar = integer(right) || floating(right) || unqualified(right) == BOOL;
@@ -1339,6 +1397,19 @@ static bool solve_operations(TypeSolver *s, bool provisional) {
         }
         if (op->generator_sum && integer(result) && !(result & WRAP))
             type_reason_add(s, op->evaluation, 1u << P_OVERFLOW);
+        if (op->text_conversion && op->has_evaluation) {
+            Type source = type_single_atom(s, op->left);
+            if (text_width(source) != text_width(result)) {
+                unsigned reasons = 1u << E_MEMORY;
+                if (unqualified(result) == ASCII || unqualified(source) == STR) reasons |= 1u << E_ENCODING;
+                type_reason_defer(s, op->evaluation, reasons);
+                type_effect_add(s, op->evaluation, 0, true);
+            } else if (!type_concrete_subtype(source, result)) {
+                type_reason_defer(s, op->evaluation, 1u << E_ENCODING);
+            }
+        }
+        if (op->binary && op->op == MUL && string(result) && op->has_evaluation)
+            type_reason_defer(s, op->evaluation, 1u << E_MEMORY);
         TypeTermId bound = type_atom(s, result, op->site);
         type_require_subtype(s, bound, op->result, op->site);
         op->representation = result;
@@ -2865,6 +2936,14 @@ static Type concrete_lower_bound(const TypeSolver *s, TypeTermId id, unsigned de
         slot->term.kind == RECORD_SHAPE || slot->term.kind == SIZE_SHAPE ||
         slot->term.kind == TEXT_CAPACITY_SHAPE || slot->term.kind == FUNCTION_SHAPE)
         return slot->term.atom;
+    if (slot->term.kind == APPLICATION_SHAPE) {
+        Type args[MAX_ARGS];
+        for (unsigned j = 0; j < slot->term.count; ++j) {
+            args[j] = concrete_lower_bound(s, type_arguments_of(&slot->term)[j], depth + 1);
+            if (!args[j] || args[j] == VOID || args[j] == NEVER || open_type(args[j])) return UNKNOWN;
+        }
+        return apply_type(slot->term.field, record(slot->term.atom), args, slot->term.count);
+    }
     if (slot->term.kind == TUPLE_SHAPE) {
         Field fields[MAX_ARGS];
         for (unsigned j = 0; j < slot->term.count; ++j) {

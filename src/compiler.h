@@ -677,6 +677,7 @@ struct Instance {
     uint64_t text_result_aliases;
     bool result_text_view;
     Type result, receiver_result, seed_result;
+    const char *principal_gap;
     unsigned outcomes, reason_mask;
     OutcomeRow outcome_result, outcome_active;
     unsigned typed_return_mask, legacy_custom_mask;
@@ -831,7 +832,7 @@ typedef struct {
     struct TrialSuite *trials;
     Instance *instances, *main, *lemmas;
     Function *principal_function;
-    bool skip_type_seed;
+    bool skip_type_seed, explain_type_seed;
     struct InstanceChunk *instance_chunk;
     Dispatch *dispatches, *cpu_dispatches;
     struct CodeSections *sections;

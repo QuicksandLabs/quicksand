@@ -75,7 +75,7 @@ typedef struct TypeOperation {
     union { const Function *requirement; struct Unit *quantity_unit; };
     const TypeTermId *arguments;
     unsigned count;
-    bool binary, formatting, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved, quantity_conversion, indexed_address, structural_method, contextual_join;
+    bool binary, formatting, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved, quantity_conversion, indexed_address, structural_method, contextual_join, text_conversion;
     uint8_t unit_mode;
     struct TypeOperation *next;
 } TypeOperation;
@@ -114,6 +114,7 @@ bool type_concrete_subtype(Type from, Type to);
 Type type_concrete_join(Type a, Type b, Token *site);
 Type type_scalar_result(Operator op, Type operands);
 void type_add_lower_bound(TypeBounds *bounds, Type lower, Token *site);
+Type type_validate_principal_return(Type principal, Type actual, Type previous, Token *site);
 
 TypeSolver *type_solver(void);
 TypeSolver *type_solver_reserved(unsigned terms, unsigned edges);
@@ -217,6 +218,7 @@ TypeTermId type_method_operation(TypeSolver *s, TypeTermId receiver, const TypeT
                                  unsigned count, Module *module, Token *method, Token *site);
 TypeTermId type_cast_operation(TypeSolver *s, TypeTermId value, Type target, Module *module, Token *site);
 TypeTermId type_format_operation(TypeSolver *s, TypeTermId value, Type target, Module *module, Token *site);
+TypeTermId type_text_conversion(TypeSolver *s, TypeTermId value, Type target, Module *module, Token *site);
 TypeTermId type_address_operation(TypeSolver *s, TypeTermId value, bool read_only, Module *module, Token *site);
 TypeTermId type_project_address(TypeSolver *s, TypeTermId value, TypeTermId pointer, bool indexed,
                                 bool read_only, Module *module, Token *site);
