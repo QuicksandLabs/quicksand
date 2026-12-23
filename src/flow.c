@@ -504,7 +504,12 @@ static void enqueue(Work *w, int pc, int a, int b, Token *t) {
     pending_fact(w, pc, a < b ? a : b, a < b ? b : a, t);
 }
 
-static void ownership(Graph *g) {
+static bool table_key_read(Instruction *i) {
+    Type type = i->imm >> 32;
+    return i->op == TABLE_READ && !(i->imm & 1) && string(type) && !text_view_type(type);
+}
+
+static void ownership(Graph *g, Work *loans) {
     Work w = {0};
     int length = g->blocks[g->count - 1].end;
     for (int pc = 0; pc < length; ++pc) {
@@ -522,6 +527,11 @@ static void ownership(Graph *g) {
         for (int pc = f->pc; pc < length; ++pc) {
             Instruction *i = g->code[pc];
             if (++steps > 50000000) error(i->token, "ownership analysis limit reached, simplify the function");
+            // A read through either live table alias also depends on the
+            // other alias not removing an entry. Rebinding that other
+            // name alone does not destroy the actual source of the loan.
+            if (a != b && !i->inactive && table_key_read(i) && (a == i->a || b == i->a))
+                pending_fact(loans, pc + 1, (i->a == a ? b : a) * 2 + 1, i->dst, i->token);
             if (i->op == READ_BINDING && a == b && a == i->a && i->imm == RESTRICT_USE)
                 error(i->token, "another access overlaps the live restrict pointer, use distinct storage or copy");
             if (i->op == READ_BINDING && a == b && a == i->a && i->imm == INDEXED_USE)
@@ -560,6 +570,66 @@ static void ownership(Graph *g) {
             if (i->target && i->op != LABEL)
                 enqueue(&w, g->blocks[i->target->block].begin, a, b, i->token);
             if (!falls_through(i->op)) break;
+        }
+    }
+}
+
+/*
+ * A table element read is a directed loan, not a second owner.  Unlike
+ * assignment aliases, mutating an unrelated scalar value in the table
+ * does not invalidate a key's separately allocated string storage.
+ * Keep the loan on each CFG path, following ordinary handle assignments
+ * and killing it when the binding is replaced.  An invalidated loan is
+ * represented only inside this analysis (negative encoded origin).
+ * The low origin bit marks another table alias: its mutation invalidates
+ * the loan, but replacing that alias alone does not invalidate the source.
+ */
+static void table_key_loans(Graph *g, Work *w) {
+    int length = g->blocks[g->count - 1].end;
+    for (int pc = 0; pc < length; ++pc) {
+        Instruction *i = g->code[pc];
+        if (!i->inactive && table_key_read(i))
+            pending_fact(w, pc + 1, i->a * 2, i->dst, i->token);
+    }
+    size_t steps = 0;
+    while (w->queue) {
+        Fact *f = w->queue;
+        w->queue = f->next;
+        int origin = f->first, loan = f->second;
+        int owner = (origin < 0 ? -origin : origin) / 2;
+        bool alternate = (origin < 0 ? -origin : origin) & 1;
+        for (int pc = f->pc; pc < length; ++pc) {
+            Instruction *i = g->code[pc];
+            if (++steps > 50000000) error(i->token, "table key lifetime analysis limit reached");
+            if (i->inactive) continue;
+            if (origin < 0 && ((i->op == READ_BINDING || i->op == COPY) && i->a == loan))
+                error(i->token, "borrowed table key may outlive its source, use copy(key) before changing the table");
+            if (i->op == MUTATE_BINDING && i->dst == loan)
+                error(i->token, "cannot modify a borrowed table key, use copy(key)");
+            if (i->op == FINISH && i->a && i->a <= loan &&
+                loan - i->a < value_slots(i->imm))
+                error(i->token, "cannot return a borrowed table key as an owned value, use copy(key)");
+            if (i->op == COPY && i->a == loan && i->dst != loan && string(i->imm))
+                pending_fact(w, pc + 1, origin, i->dst, i->token);
+            if (origin > 0 && i->op == COPY && i->a == owner && i->dst != owner && table_type(i->imm))
+                pending_fact(w, pc + 1, i->dst * 2 + 1, loan, i->token);
+            if (origin > 0 &&
+                ((i->dst == owner && i->op == TABLE_CLEAR) ||
+                 (i->op == TABLE_REMOVE && i->a == owner)))
+                origin = -origin;
+            if (origin > 0 && i->dst == owner &&
+                (i->op == TABLE_NEW || i->op == END_BINDING || i->op == MOVE_BINDING ||
+                 (i->op == COPY && i->a != owner))) {
+                if (alternate) break;
+                origin = -origin;
+            }
+            if (i->dst == loan &&
+                ((i->op == COPY && i->a != loan) || i->op == END_BINDING ||
+                 i->op == TABLE_READ || i->op == TEXT || i->op == TEXT16 ||
+                 i->op == CLONE)) break;
+            if (i->target && i->op != LABEL && i->direction != ONLY_NEXT)
+                pending_fact(w, g->blocks[i->target->block].begin, origin, loan, i->token);
+            if (!falls_through(i->op) || i->direction == ONLY_JUMP) break;
         }
     }
 }
@@ -1261,7 +1331,9 @@ void check_flow(Instance *fn) {
     }
     if (labels) mark_paths(&g, false);
     if (decisions) mark_paths(&g, true);
-    ownership(&g);
+    Work key_loans = {0};
+    ownership(&g, &key_loans);
+    table_key_loans(&g, &key_loans);
     if (g.addresses && fn->resources) atomic_lifetimes(&g, fn);
     if (fn->resources) {
         for (Instruction *op = fn->first; op; op = op->next)

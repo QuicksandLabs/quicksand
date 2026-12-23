@@ -226,9 +226,8 @@ print(d["1"],d.len())
         self.assertTrue(b"<rt_read_static_text_table>" in asm)
         self.assertTrue(b"<rt_get_static_text_table_nullable>" in asm)
         self.assertTrue(b"<rt_table_" not in asm)
-        # A key kept across destruction may not be lowered as a native loan.
-        # The old checker still accepts this case through its retained Value.
-        self.source("""
+        # A key kept across destruction requires an explicit independent copy.
+        invalid = """
 dict(str,int) d={}
 n=read_int(stdin)
 d[str(n)]=1
@@ -236,10 +235,43 @@ saved=""
 for k in d { saved=k }
 d.clear()
 print(saved)
-""")
+"""
+        (self.work / "main").unlink(missing_ok=True)
+        self.reject(invalid, "borrowed table key may outlive its source")
+        self.source(invalid.replace("saved=k", "saved=copy(k)"))
         self.assertEqual(self.command("run",stdin=b"5\n").stdout,b"5\n")
-        asm=self.command("build","--asm","--no-cache").stdout
-        self.assertTrue(b"<rt_read_static_text_table>" not in asm)
+        self.source(invalid.replace("d.clear()\nprint(saved)", "print(saved)\nd.clear()"))
+        self.assertEqual(self.command("run",stdin=b"5\n").stdout,b"5\n")
+
+    def test_table_key_loans_flow_through_branches_aliases_and_scope(self):
+        prefix = 'dict(str,int) d={}\nn=read_int(stdin)\nd[str(n)]=1\nsaved=""\n'
+        read = 'for k in d {saved=k}\n'
+        for body in (
+            read + 'if n>0 {d.clear()}\nprint(saved)',
+            read + 'd.pop(str(n))??0\nprint(saved)',
+            read + 'd={}\nprint(saved)',
+            'other=d\n' + read + 'other.clear()\nprint(saved)',
+            read + 'other=d\nother.clear()\nprint(saved)',
+        ):
+            with self.subTest(body=body):
+                self.reject(prefix + body, "borrowed table key may outlive its source")
+        self.reject(prefix + read + 'saved+="x"\nprint(saved)', "cannot modify a borrowed table key")
+        self.reject('saved=""\nif true {dict(str,int) d={}\nn=read_int(stdin)\n'
+                    'd[str(n)]=1\nfor k in d {saved=k}}\nprint(saved)',
+                    "borrowed table key may outlive its source")
+        self.reject('get(int n) {dict(str,int) d={}\nd[str(n)]=1\n'
+                    'for k in d {return k}\nreturn ""}\nprint(get(3))',
+                    "cannot return a borrowed table key")
+        for body, expected in (
+            (read + 'd.clear()\nsaved="new"\nprint(saved)', b"new\n"),
+            ('other=d\n' + read + 'other={}\nprint(saved)', b"5\n"),
+            (read + 'print(saved)\nd.clear()', b"5\n"),
+        ):
+            with self.subTest(body=body):
+                self.source(prefix + body)
+                self.assertEqual(self.command("run", stdin=b"5\n").stdout, expected)
+        self.output('get(int n) {dict(str,int) d={}\nd[str(n)]=1\n'
+                    'for k in d {return copy(k)}\nreturn ""}\nprint(get(3))', "3\n")
 
     def test_native_owned_key_heap_ceiling_accounts_for_key_and_copy(self):
         source="""
