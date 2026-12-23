@@ -762,7 +762,7 @@ static unsigned principal_aggregate(Inference *s, const PrincipalScope *scope, N
     bool generic = generic_record(result);
     if (!shape || (!generic && result->application && result->application->open) ||
         result->constructor || result->capability || result->view_of || result->pool || result->links ||
-        result->base || result->invariants || result->destroyers || (result->tag_type && variant < 0) ||
+        result->base || result->invariants || (result->tag_type && variant < 0) ||
         shape->count > MAX_ARGS)
         unsupported(call->token, "this aggregate constructor in principal inference");
     TypeTermId formals[MAX_ARGS];
@@ -966,7 +966,7 @@ static const FlowBinding *principal_iteration_bindings(Inference *s, const Princ
 }
 
 static unsigned principal_generator(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth,
-                                    bool sum) {
+                                    bool allow_chain) {
     PrincipalScope body = *scope;
     body.effects = type_effect_row(s->solver, n->token);
     body.early_return = NULL;
@@ -980,8 +980,8 @@ static unsigned principal_generator(Inference *s, const PrincipalScope *scope, N
             type_require_subtype(s->solver, filter, type_boolean(), clause->c->token);
         }
         if (clause->a->kind != FOR_CLAUSE) break;
-        if (n->kind != COMPREHENSION && !sum)
-            unsupported(clause->a->token, "more than one for clause outside a comprehension or sum");
+        if (n->kind != COMPREHENSION && !allow_chain)
+            unsupported(clause->a->token, "more than one for clause outside a comprehension, sum or consuming loop");
         clause = clause->a;
         ++depth;
     }
@@ -1443,6 +1443,23 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             ((n->token->kind == NUMBER || n->token->kind == REAL) && (!n->name || quantity(n->type))))
             return type_literal(s->solver, n);
         unsupported(n->token, "this literal in principal inference");
+    case DESTRUCT: {
+        Node operand = {.kind = IDENT, .token = n->name};
+        Type type = type_single_atom(s->solver, expression_type(s, scope, &operand, depth + 1));
+        Record *r = record(type);
+        if (!r) unsupported(n->name, "an unresolved destruct operand in principal inference");
+        bool allowed = false;
+        for (Destroyer *d = r->destroyers; d; d = d->next)
+            if (d->function == scope->function) allowed = true;
+        if (!allowed) error(n->name, "destruct is only allowed in a listed destroyer of this type");
+        if (!r->count) return type_atom(s->solver, VOID, n->name);
+        if (r->count == 1) return concrete_shape(s, r->fields[0].type, scope->function->module, n->name, depth + 1);
+        if (r->count > MAX_ARGS) unsupported(n->name, "this destruct result in principal inference");
+        TypeTermId fields[MAX_ARGS];
+        for (int j = 0; j < r->count; ++j)
+            fields[j] = concrete_shape(s, r->fields[j].type, scope->function->module, n->name, depth + 1);
+        return type_tuple_shape(s->solver, fields, r->count, n->name);
+    }
     case LAMBDA: return principal_lambda(s, scope, n, depth);
     case INTERPOLATE: {
         unsigned result = type_variable(s->solver, n->token);
@@ -2453,14 +2470,15 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
         } else if (loops && (n->kind == BREAK || n->kind == CONTINUE)) {
             flow.complete = true;
         } else if (n->kind == IF && !n->mode && n->b->kind == BLOCK && !n->b->mode &&
-                   (!n->c || (n->c->kind == BLOCK && !n->c->mode))) {
+                   (!n->c || n->c->kind == IF || (n->c->kind == BLOCK && !n->c->mode))) {
             unsigned cond = driver->expression(driver_state, bindings, n->a, depth, false);
             if (cond == flow_unknown || !driver->test(driver_state, cond, n->a->token))
                 return (ResultFlow){0};
             ResultFlow yes = collect_flow(driver, driver_state, function, bindings, n->b->a, depth + 1, loops);
             if (!yes.valid) return (ResultFlow){0};
             flow_set_outputs(driver, driver_state, flow.assigned);
-            ResultFlow no = n->c ? collect_flow(driver, driver_state, function, bindings, n->c->a, depth + 1, loops) :
+            ResultFlow no = n->c ? collect_flow(driver, driver_state, function, bindings,
+                                                  n->c->kind == IF ? n->c : n->c->a, depth + 1, loops) :
                                    (ResultFlow){.valid = true, .assigned = flow.assigned};
             if (!no.valid) return (ResultFlow){0};
             if (yes.returned) merge_result(driver, driver_state, &flow, yes.result, n->b->token);
@@ -2590,6 +2608,14 @@ static unsigned symbolic_iterate(void *state, const FlowBinding *bindings, Node 
     SymbolicDriver *s = state;
     PrincipalScope scope = s->scope;
     scope.locals = bindings;
+    if (source->kind == GENERATOR) {
+        TypeSolver *solver = s->inference->solver;
+        TypeTermId generator = principal_generator(s->inference, &scope, source, depth + 1, true);
+        TypeTermId item = type_variable(solver, source->token);
+        TypeTermId required = type_iterable_shape(solver, item, scope.effects, false, source->token);
+        type_require_subtype(solver, generator, required, source->token);
+        return item;
+    }
     return principal_element(s->inference, &scope, source, extra, depth);
 }
 
@@ -3399,7 +3425,8 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
     }
     for (int j = 0; j < f->count; ++j) {
         Param *a = &f->params[j];
-        if ((a->type && !a->atomic && !principal_atom(a->type) && !callable_view_rule(list_leaf(a->type))) ||
+        if ((a->type && !a->atomic && !principal_atom(a->type) && !callable_view_rule(list_leaf(a->type)) &&
+             !(record(a->type) && record(a->type)->callable)) ||
             (a->reference && !(a->captured && captures && !capture_writable)))
             unsupported(a->name, "this parameter in principal inference");
         const TypePattern pattern = f->scheme ? f->scheme->parameters[j] : (TypePattern){0};
@@ -3477,9 +3504,11 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
         flow.complete = true;
     }
     if (!flow.complete) {
-        if (flow.returned || (f->result && f->result != VOID) || (f->scheme && f->scheme->result))
+        if ((f->result && f->result != VOID) || (f->scheme && f->scheme->result))
             unsupported(f->name, "a missing return path in principal inference");
-        flow.result = type_atom(s->solver, VOID, f->name);
+        TypeTermId empty = type_atom(s->solver, VOID, f->name);
+        if (flow.returned) type_require_subtype(s->solver, flow.result, empty, f->name);
+        flow.result = empty;
     } else if (!flow.returned) {
         flow.result = type_atom(s->solver, NEVER, f->name);
     }
@@ -3773,8 +3802,14 @@ static Type call_shape(Program *p, Function *f, const Type *args, const Type *si
     Type bindings[MAX_ARGS] = {0};
     for (unsigned j = 0; j < scheme.count; ++j) {
         Token *site = f->params[j].name;
-        TypeTermId actual = f->params[j].atomic && args[j] == ATOMIC_REF ? type_atom(s.solver, ATOMIC_REF, site) :
-                                                                            concrete_shape(&s, args[j], f->module, site, 0);
+        Type actual_type = args[j];
+        // A dispatched method receives a view packet, then opens the
+        // concrete receiver. Infer its body against that receiver, not the
+        // interface contract of the caller's packet.
+        if (!j && instance_method(f) && record(actual_type) && record(actual_type)->view_of)
+            actual_type = generic_record(f->receiver) ? record(actual_type)->view_of->type : f->receiver->type;
+        TypeTermId actual = f->params[j].atomic && actual_type == ATOMIC_REF ? type_atom(s.solver, ATOMIC_REF, site) :
+                                                                            concrete_shape(&s, actual_type, f->module, site, 0);
         unsigned bound = type_arguments_of(&scheme)[j];
         if (f->params[j].shape) {
             uint32_t length = f->params[j].shape;

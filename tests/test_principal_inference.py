@@ -53,6 +53,44 @@ print(make(5), Score(10).adjusted(3), sum2(7), wide("abc"), parse("42"), repeat(
         self.command("build", "--no-cache")
         self.assertEqual(reference, (self.work / "main").read_bytes())
 
+    def test_default_inference_for_linear_destruct_dispatch_and_consuming_loops(self):
+        self.source("""
+linear(close) struct Lease { int id }
+close(Lease lease) { id = destruct lease; print(id) }
+use(int id) { reservation = Lease(id); close(reservation) }
+interface Sensor { int read() }
+class Gauge { int level; read() { return this.level } }
+read_sensor(dyn Sensor sensor) { return sensor.read() }
+class Fixed { read() { return 7 } }
+choose(int n) {
+    if n<0 { print("low"); return }
+    else if n>0 { print("high") }
+    else { print("zero") }
+}
+pairs(list(int) xs) {
+    for a,b in ((x,y) for x in xs for y in xs if x<y) { return a+b }
+    return -1
+}
+replace(str text) { return text.replace("a","z") }
+union Op { Push(int value); Add() }
+count(list(Op) ops) {
+    n=0
+    for op in ops { match op { Push(_) => n+=1; Add() => continue } }
+    return n
+}
+use(3)
+print(read_sensor(Gauge(4)), read_sensor(Fixed()), pairs([1,2]), replace("ab"), count([Push(3),Add()]))
+choose(-1); choose(0); choose(1)
+""")
+        report = self.command("lower", "--inference").stdout
+        for signature in (b"read: algebraic result int", b"read_sensor: algebraic result int",
+                          b"count: algebraic result int", b"replace: algebraic result str",
+                          b"pairs: algebraic result int", b"choose: algebraic result void",
+                          b"use: algebraic result void", b"close: algebraic result void"):
+            self.assertIn(signature, report)
+        self.assertNotIn(b"inference gap:", report)
+        self.assertEqual(self.command("run").stdout, b"3\n4 7 3 zb 1\nlow\nzero\nhigh\n")
+
     def test_inference_report_labels_explicit_disabled_fallback(self):
         self.source("int declared(int n) { return n }\ninferred(n) { return declared(n) }\nprint(inferred(1))")
         report = self.command("lower", "--inference", "--no-type-seed").stdout

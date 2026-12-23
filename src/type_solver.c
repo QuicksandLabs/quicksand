@@ -849,6 +849,24 @@ static Type text_method_representation(TypeSolver *s, const TypeOperation *op, T
     bool edge = is(op->method, "startswith") || is(op->method, "endswith");
     bool trim = is(op->method, "strip") || is(op->method, "lstrip") || is(op->method, "rstrip");
     bool case_mapping = is(op->method, "upper") || is(op->method, "lower") || is(op->method, "reversed");
+    bool replace = is(op->method, "replace"), split = is(op->method, "split"), lines = is(op->method, "lines");
+    if (replace || split || lines) {
+        if ((replace && op->count != 2) || (split && (op->count < 1 || op->count > 2)) ||
+            (lines && op->count))
+            error(op->site, "invalid arguments to '%s'", op->method->text);
+        if (constrain) {
+            TypeTermId text = type_atom(s, receiver, op->site);
+            if (!lines) type_require_subtype(s, op->arguments[0], text, op->site);
+            if (replace) type_require_subtype(s, op->arguments[1], text, op->site);
+            else if (split && op->count == 2)
+                type_require_subtype(s, op->arguments[1], type_atom(s, I32, op->site), op->site);
+            if (op->has_evaluation) {
+                type_reason_add(s, op->evaluation, (1u << E_MEMORY) | (lines ? 0 : 1u << E_SEPARATOR));
+                type_effect_add(s, op->evaluation, 1u << EFFECT_ALLOC, false);
+            }
+        }
+        return replace ? whole_text_type(receiver) : LIST | immutable_text_type(receiver);
+    }
     if (!edge && !trim && !case_mapping) return UNKNOWN;
     if (edge && op->count != 1) error(op->site, "expected one positional argument");
     if (trim && op->count > 1) error(op->site, "expected at most one positional argument");
@@ -2464,7 +2482,7 @@ TypeTermId type_field(TypeSolver *s, Token *name, Module *scope, TypeTermId resu
 
 static bool principal_record_item(Type type) {
     Record *r = record(type);
-    return r && r->type == type && !r->view_of && !r->tag_type && !r->capability &&
+    return r && r->type == type && !r->view_of && !r->capability &&
            !r->callable && !r->borrows && !r->destroyers && !r->links && !r->pool &&
            !r->view_capture && !(r->application && r->application->open);
 }
@@ -2904,6 +2922,7 @@ TypeTermId type_application(TypeSolver *s, Type model, const TypeTermId *args, u
                             TypeTermId fields, Token *site) {
     TypeTermId id = shape(s, APPLICATION_SHAPE, site);
     TypeTerm *term = &s->nodes[id].term;
+    term->field = site;
     term->atom = model;
     term->result = fields;
     shape_arguments(term, args, count);
