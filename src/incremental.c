@@ -1130,6 +1130,7 @@ static void instance_shape(Program *p, Instance *i) {
             hash_bytes(&h, &i->typed_table_result, sizeof(i->typed_table_result));
     }
     hash_bytes(&h, &i->typed_list_result, sizeof(i->typed_list_result));
+    if (i->typed_list_unique_result) hash_string(&h, "unique-packed-list-result");
     hash_bytes(&h, &i->compact_frame, sizeof(i->compact_frame));
     hash_bytes(&h, &i->call_stack_bytes, sizeof(i->call_stack_bytes));
     bool writes_receiver = i->receiver_result != UNKNOWN;

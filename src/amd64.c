@@ -3292,6 +3292,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (op->a && (e->function->typed_list_result || e->function->typed_table_result)) {
             Storage source = e->function->storage[op->a];
             if (!source.list_home || source.borrowed_list || source.slice_home) fatal("invalid packed collection result");
+            if (e->function->typed_list_unique_result && !source.unique_owner)
+                fatal("native scalar list result is not a unique owner");
             if (e->function->typed_table_result && !table_result_matches(e->function, source))
                 fatal("native table result is not a unique owner");
             if (op->pins) preserve_pins(e, op->pins, false);
@@ -3305,7 +3307,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 load_constant(e, DX, e->function->result);
                 helper(e, native_table_owned_keys(source) ? rt_move_native_owned_text_table :
                                                           rt_move_native_owned_item_table);
-            } else helper(e, e->function->typed_table_result ? rt_move_unique_packed : rt_move_packed);
+            } else helper(e, (e->function->typed_table_result || e->function->typed_list_unique_result) ?
+                              rt_move_unique_packed : rt_move_packed);
             mark(e, discard);
             if (op->pins) preserve_pins(e, op->pins, true);
         } else if (op->a && e->function->typed_text_result) {

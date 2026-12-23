@@ -4380,6 +4380,11 @@ static void view_list_source_kinds(Instance *fn, unsigned char *kinds, int *root
     }
 }
 
+static bool unique_list_result_edge(Instruction *op) {
+    return direct_argument_edge(op) && op->callee->typed_list_unique_result &&
+           !op->pins && !op->resource && !inline_call(op);
+}
+
 static bool local_packed_owner(Storage slot) {
     return slot.list_home && !slot.borrowed_list && !slot.slice_home && slot.packed && !native_table_home(slot);
 }
@@ -4989,14 +4994,17 @@ static PackedLoan *scalar_packed_loans(Instance *fn, TextOrigin *groups) {
             }
             continue;
         }
-        if ((op->op == NEW_LIST && dst && !op->c) || (op->op == CLONE && a && dst && !op->c)) {
+        if ((op->op == NEW_LIST && dst && !op->c) || (op->op == CLONE && a && dst && !op->c) ||
+            (unique_list_result_edge(op) && dst)) {
             if (loans[op->dst].born || (op->op == CLONE && loans[op->a].alias)) {
                 loans[op->dst].blocked = true;
                 if (a && loans[op->a].alias) loans[op->a].blocked = true;
                 continue;
             }
+            if (unique_list_result_edge(op))
+                for (int j = 0; j < argument_inputs(op); ++j) packed_loan_use(loans, op->a + j, pc);
             loans[op->dst] = (PackedLoan){.owner = op->dst, .born = pc,
-                .width = element_bytes(element(instruction_type(op->imm)))};
+                .width = element_bytes(element(unique_list_result_edge(op) ? op->callee->result : instruction_type(op->imm)))};
             continue;
         }
         int mutated = packed_mutation_list(op);
@@ -5010,6 +5018,8 @@ static PackedLoan *scalar_packed_loans(Instance *fn, TextOrigin *groups) {
         if ((op->op == ITER_BEGIN || op->op == ITER_END || op->op == ITER_LOAD || op->op == ITER_NEXT) &&
             a && loans[op->a].alias) loans[op->a].blocked = true;
         packed_loan_use(loans, op->a, pc);
+        if (direct_argument_edge(op) && op->callee->typed_arguments)
+            for (int j = 1; j < argument_inputs(op); ++j) packed_loan_use(loans, op->a + j, pc);
         packed_loan_use(loans, op->b, pc);
         packed_loan_use(loans, op->c, pc);
     }
@@ -5027,11 +5037,11 @@ static PackedLoan *scalar_packed_loans(Instance *fn, TextOrigin *groups) {
     return loans;
 }
 
-static void unique_scalar_list_homes(Instance *fn) {
+static void unique_scalar_list_homes(Instance *fn, Range *ranges, bool dry) {
     if (fn->needs_cleanup || fn->resources || (fn->pointers && !fn->native_cell_pointers) || fn->has_handlers) return;
     bool any = false;
     for (int j = fn->arguments + 1; j < fn->slots; ++j) any |= local_packed_owner(fn->storage[j]);
-    if (!any || native_frame(fn) != FULL_FRAME) return;
+    if (!any || (!dry && native_frame(fn) != FULL_FRAME)) return;
     for (Instruction *op = fn->first; op; op = op->next)
         if (op->pins || op->resource || op->op == ACQUIRE || op->op == ENTER_SCOPE || op->op == EXIT_SCOPE ||
             op->op == SCHED_OPEN || op->op == GROUP_ENTER || op->op == OPEN_NODES) return;
@@ -5053,7 +5063,9 @@ static void unique_scalar_list_homes(Instance *fn) {
                 groups[op->dst].blocked = true;
             continue;
         }
-        if (op->op == COPY && op->cell_read_alias && a && fn->storage[op->dst].borrowed_list) continue;
+        if (op->op == COPY && (op->cell_read_alias || ranges[op->dst].list_projection) &&
+            a && fn->storage[op->dst].borrowed_list) continue;
+        if (op->op == FINISH && a && fn->typed_list_unique_result) continue;
         if (op->op == VIEW && op->slice_plan == SLICE_BORROW && a && fn->storage[op->dst].borrowed_list) continue;
         if ((op->op == NEW_LIST && dst && !op->c) || (op->op == CLONE && a && dst && !op->c) ||
             (op->op == TABLE_COLLECT && dst && native_table_operation(fn->storage, op)) ||
@@ -5071,6 +5083,17 @@ static void unique_scalar_list_homes(Instance *fn) {
                         packed_mutation_list(op));
         bool extension = packed_extension(op) && dst && a;
         if ((read && !dst) || mutation || extension) continue;
+        if (direct_argument_edge(op) && op->callee->typed_arguments) {
+            if (dst && unique_list_result_edge(op))
+                groups[op->dst].defined = groups[op->dst].whole = true;
+            else fixed_block_range(groups, fn->slots, op->dst, argument_outputs(op));
+            for (int j = 0; j < argument_inputs(op); ++j)
+                if (local_packed_owner(fn->storage[op->a + j]) && !typed_list_argument(op->callee, j))
+                    groups[op->a + j].blocked = true;
+            if (op->b && local_packed_owner(fn->storage[op->b])) groups[op->b].blocked = true;
+            if (op->c && local_packed_owner(fn->storage[op->c])) groups[op->c].blocked = true;
+            continue;
+        }
         int second = op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
                      op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
         int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
@@ -7621,6 +7644,100 @@ void select_native_unique_text_results(Program *p) {
     }
 }
 
+/* Keep the existing two-word typed list ABI, but choose its destruction
+ * semantics once for the closed set of direct call edges. Use the same
+ * local packed layout and ownership analysis before and after selection,
+ * rather than introducing a runtime ownership flag on either word. */
+static bool unique_list_result_signature(const Instance *i) {
+    return i->typed_arguments && i->typed_list_result && !i->resources && !i->needs_cleanup &&
+           !i->pointers && !i->has_handlers && !i->directives && !i->tail_slots && !i->tail_loop &&
+           !i->recursive && !i->external_variant && !i->exported && !i->entry_dispatch &&
+           !i->thread_entry && !typed_outcome_body(i);
+}
+
+bool native_unique_list_result_candidates(Program *p) {
+    if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library || p->has_tasks ||
+        p->contexts || p->cpu_regions) return false;
+    for (Instance *i = p->instances; i; i = i->next)
+        if (unique_list_result_signature(i)) return true;
+    return false;
+}
+
+static Storage *unique_list_result_layout(Instance *i) {
+    if (i->resources || i->needs_cleanup || i->pointers || i->has_handlers || i->directives ||
+        i->tail_slots || i->tail_loop || typed_outcome_body(i)) return NULL;
+    for (Instruction *op = i->first; op; op = op->next)
+        if (op->pins || op->resource || op->tail || inline_call(op) || op->op == PIN ||
+            op->op == UNPIN || op->op == ACQUIRE || op->op == ENTER_SCOPE || op->op == EXIT_SCOPE ||
+            op->op == SCHED_OPEN || op->op == GROUP_ENTER || op->op == OPEN_NODES ||
+            (op->op == LABEL && expand_loop(op->target))) return NULL;
+    Storage *old = i->storage;
+    Storage *layout = allocate((size_t)i->slots * sizeof(*layout));
+    Range *ranges = allocate((size_t)i->slots * sizeof(*ranges));
+    i->storage = layout;
+    for (int j = 1; j <= i->arguments; ++j)
+        if (typed_list_argument(i, j - 1)) borrowed_list_layout(&layout[j], typed_list_width(i, j - 1));
+    // usage() computes this identical instruction property before planning
+    // packed homes. It is a function of the instruction, not frame storage.
+    for (Instruction *op = i->first; op; op = op->next) op->native = direct(op);
+    project_borrowed_packets(i, ranges, true, false);
+    packed_list_homes(i, ranges);
+    for (int j = i->arguments + 1; j < i->slots; ++j)
+        if (layout[j].list_home) layout[j].packed = true;
+    unique_scalar_list_homes(i, ranges, true);
+    i->storage = old;
+    return layout;
+}
+
+static bool unique_list_result_home(const Storage *layout, int slot) {
+    return layout && local_packed_owner(layout[slot]) && layout[slot].unique_owner;
+}
+
+void select_native_unique_list_results(Program *p) {
+    enum { RESULT_SEEN = 1, RESULT_BLOCKED = 2 };
+    for (Instance *i = p->instances; i; i = i->next)
+        i->typed_list_unique_result = unique_list_result_signature(i);
+    for (unsigned pass = 0; pass < 8; ++pass) {
+        for (Instance *i = p->instances; i; i = i->next)
+            if (i->typed_list_unique_result) i->compact_visit = 0;
+        for (Instance *i = p->instances; i; i = i->next) {
+            bool inspect = i->typed_list_unique_result;
+            for (Resource *r = i->resources; r; r = r->next)
+                if (r->cleanup && r->cleanup->typed_list_unique_result) r->cleanup->compact_visit |= RESULT_BLOCKED;
+            for (Instruction *op = i->first; op; op = op->next) {
+                if (unique_list_result_edge(op)) inspect = true;
+                else for (size_t j = 0; j < target_count(op); ++j) {
+                    Instance *target = target_at(op, j);
+                    if (target->typed_list_unique_result) target->compact_visit |= RESULT_BLOCKED;
+                }
+            }
+            if (!inspect) continue;
+            Storage *layout = unique_list_result_layout(i);
+            bool returned = false;
+            for (Instruction *op = i->first; op; op = op->next) {
+                if (i->typed_list_unique_result && op->op == FINISH && op->a) {
+                    returned = true;
+                    if (!unique_list_result_home(layout, op->a)) i->compact_visit |= RESULT_BLOCKED;
+                }
+                if (!unique_list_result_edge(op)) continue;
+                op->callee->compact_visit |= RESULT_SEEN;
+                if (op->dst && !unique_list_result_home(layout, op->dst))
+                    op->callee->compact_visit |= RESULT_BLOCKED;
+            }
+            if (i->typed_list_unique_result && !returned) i->compact_visit |= RESULT_BLOCKED;
+            reset_argument_storage(i);
+        }
+        bool changed = false;
+        for (Instance *i = p->instances; i; i = i->next) {
+            if (!i->typed_list_unique_result || i->compact_visit == RESULT_SEEN) continue;
+            i->typed_list_unique_result = false;
+            changed = true;
+        }
+        if (!changed) return;
+    }
+    for (Instance *i = p->instances; i; i = i->next) i->typed_list_unique_result = false;
+}
+
 void assign_storage(Instance *fn, Program *program) {
     fn->typed_text_borrowed = false;
     fn->outcome_leaf = typed_outcome_leaf(fn, program);
@@ -7659,7 +7776,7 @@ void assign_storage(Instance *fn, Program *program) {
     bool vectors = usage(fn, ranges, &loops, &leaf, &drops, program->arch == ARCH_AMD64 && !program->coverage);
     select_fixed_arrays(fn, ranges, program);
     select_raw_task_handles(fn, ranges, program);
-    if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing) unique_scalar_list_homes(fn);
+    if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing) unique_scalar_list_homes(fn, ranges, false);
     if (view_lists) {
         for (int j = fn->arguments + 1; j < fn->slots; ++j)
             if (fn->storage[j].view_list_home && (ranges[j].scalar || ranges[j].group || ranges[j].compact_word ||
@@ -7710,6 +7827,9 @@ void assign_storage(Instance *fn, Program *program) {
         int slot = fn->typed_list_result && op->op == FINISH ? op->a : list_result_call(op) ? op->dst : 0;
         if (slot && (!fn->storage[slot].list_home || fn->storage[slot].borrowed_list || fn->storage[slot].slice_home))
             fatal("packed list result escaped its owned layout");
+        if (slot && (fn->typed_list_result && op->op == FINISH ? fn->typed_list_unique_result :
+                     op->callee->typed_list_unique_result) && !fn->storage[slot].unique_owner)
+            fatal("packed list result escaped its statically unique owner");
         bool returning = fn->typed_table_result && op->op == FINISH;
         slot = returning ? op->a : table_result_call(op) ? op->dst : 0;
         if (slot && !table_result_matches(returning ? fn : op->callee, fn->storage[slot]))

@@ -2531,6 +2531,47 @@ run(3)
         self.assertIn(b"<rt_move_packed>", listing)
         self.assertEqual(self.command("run").stdout, b"[3, 4, 5, 9] [3, 4, 5] 12\n")
 
+    def test_unique_packed_list_results_transfer_across_calls(self):
+        self.source("""
+noinline make(int n) { return [n,n+1,n+2] }
+noinline relay(int n) { return make(n) }
+noinline measure(list(int) values) { return values.sum() }
+noinline again(list(int) values) { return [values[0], values[2]] }
+noinline maybe(int n) {
+    if n == 0 { return none }
+    return [n,n+1]
+}
+run(int n) {
+    xs = relay(n)
+    print(xs.sum(), measure(xs), again(xs).sum())
+    xs = relay(n+1)
+    xs.append(9)
+    print(xs.sum())
+    relay(n)
+    print(maybe(n).sum())
+}
+consume(int n) {
+    wrap int total = 0
+    for i in 1..1000 { total += (wrap int)measure(relay(n)) }
+    print(total)
+}
+run(3)
+consume(2)
+""")
+        report = self.command("lower").stdout
+        for name in (b"make", b"relay", b"maybe"):
+            self.assertIn(b"noinline " + name + b", typed argument frame ABI, packed list result, statically unique result owner", report)
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        for name in (b"rt_move_unique_packed", b"rt_new_unique_packed", b"rt_drop_unique_packed"):
+            self.assertIn(b"<" + name + b">", listing)
+        for name in (b"rt_move_packed", b"rt_copy_packed", b"rt_drop_packed", b"rt_new_packed"):
+            self.assertNotIn(b"<" + name + b">", listing)
+        self.assertIn(b"noinline again, typed argument frame ABI, packed list arguments, packed list result, statically unique result owner", report)
+        self.assertEqual(self.command("run").stdout, b"12 12 8\n24\n7\n9000\n")
+        first = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache", "-j4")
+        self.assertEqual((self.work / "main").read_bytes(), first)
+
     def test_owned_packed_list_result_absence_and_heap_failure(self):
         self.source("""
 noinline make(int n) {
