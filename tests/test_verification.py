@@ -340,7 +340,7 @@ class Verification(unittest.TestCase):
             table_origins = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/table_origin_mask.c"]
             self.assertEqual(len(table_origins), 1)
             self.assertIn("--unsigned-overflow-check", table_origins[0])
-            relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, formats, *views, search, wide_search, scalar_search, comparison, mutation, divide, relation, encoding, spread, outputs, effects, points, rounding, units, borrow_pointer, copy_snapshot, task_layout, task_reason, validation, trim8, trim16, replace, repeat, ownership, lifetime = [cmd for cmd in all_commands if cmd[-1] not in ("tests/verification/direct_array.c", "tests/verification/text_reverse.c", "tests/verification/text_view_types.c", "tests/verification/text_edit.c", "tests/verification/text_view_list_layout.c", "tests/verification/text_view_list_ownership.c", "tests/verification/unique_packed_ownership.c", "tests/verification/unique_text_ownership.c", "tests/verification/work_budget.c", "tests/verification/header_list_ownership.c", "tests/verification/outcome_layout.c", "tests/verification/snapshot_lifetime.c", "tests/verification/snapshot_graph.c", "tests/verification/pointer_ranges.c", "tests/verification/native_table_layout.c", "tests/verification/native_table_update.c", "tests/verification/native_table_loan.c", "tests/verification/native_table_result_mode.c", "tests/verification/native_text_header_transfer.c", "tests/verification/table_origin_mask.c")]
+            relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, owner_flow, formats, *views, search, wide_search, scalar_search, comparison, mutation, divide, relation, encoding, spread, outputs, effects, points, rounding, units, borrow_pointer, copy_snapshot, task_layout, task_reason, validation, trim8, trim16, replace, repeat, ownership, lifetime = [cmd for cmd in all_commands if cmd[-1] not in ("tests/verification/direct_array.c", "tests/verification/text_reverse.c", "tests/verification/text_view_types.c", "tests/verification/text_edit.c", "tests/verification/text_view_list_layout.c", "tests/verification/text_view_list_ownership.c", "tests/verification/unique_packed_ownership.c", "tests/verification/unique_text_ownership.c", "tests/verification/work_budget.c", "tests/verification/header_list_ownership.c", "tests/verification/outcome_layout.c", "tests/verification/snapshot_lifetime.c", "tests/verification/snapshot_graph.c", "tests/verification/pointer_ranges.c", "tests/verification/native_table_layout.c", "tests/verification/native_table_update.c", "tests/verification/native_table_loan.c", "tests/verification/native_table_result_mode.c", "tests/verification/native_text_header_transfer.c", "tests/verification/table_origin_mask.c")]
             size = int(relocation[relocation.index("-D") + 1].split("=")[1])
             self.assertEqual(size, 32 if large else 8)
             self.assertGreater(int(relocation[relocation.index("--unwind") + 1]), size)
@@ -367,6 +367,8 @@ class Verification(unittest.TestCase):
             self.assertIn(f"FORMAT_PART_LIMIT={16 if large else 8}", formats)
             self.assertEqual(text_loans[-1], "tests/verification/text_loans.c")
             self.assertIn(f"LOAN_OPS={7 if large else 5}", text_loans)
+            self.assertEqual(owner_flow[-1], "tests/verification/text_owner_flow.c")
+            self.assertIn(f"LOAN_OPS={7 if large else 5}", owner_flow)
             self.assertEqual(repeat[-1], "tests/verification/text_repeat.c")
             self.assertIn("--unsigned-overflow-check", repeat)
             self.assertEqual(ownership[-1], "tests/verification/text_ownership.c")
@@ -416,9 +418,9 @@ class Verification(unittest.TestCase):
             for width, cmd in zip((0, 1, 2, 4, 8), slices):
                 self.assertEqual(cmd[-1], "tests/verification/slices.c")
                 self.assertIn(f"SLICE_WIDTH={width}", cmd)
-            for cmd in (relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, formats, *views, search, scalar_search, comparison, mutation):
+            for cmd in (relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, owner_flow, formats, *views, search, scalar_search, comparison, mutation):
                 self.assertIn("--unsigned-overflow-check", cmd)
-            for cmd in (relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, formats, *views, search, scalar_search, comparison, mutation, divide):
+            for cmd in (relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, owner_flow, formats, *views, search, scalar_search, comparison, mutation, divide):
                 self.assertIn("--overflow-check", cmd)
                 self.assertNotIn("--no-unwinding-assertions", cmd)
 
