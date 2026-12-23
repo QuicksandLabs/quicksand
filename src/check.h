@@ -131,6 +131,7 @@ struct Check {
     Receivers *capture_owners;
     Ref *clause_result;
     Instruction *clause_make;
+    Ref *clause_remaining;
     bool clause_loop;
     Node *sort_key;
     bool sort_reverse;

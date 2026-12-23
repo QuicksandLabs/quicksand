@@ -2,7 +2,7 @@
 // EXPECT: first_pair: no alloc
 
 first_pair(list(int) prices, int budget) {
-    for i, j in ((a, b) for a in 0..prices.len() - 1 for b in 0..prices.len() - 1 if a < b) {
+    for i, j in ((a, b) for a in 0..prices.len() - 1 for b in 0..prices.len() - 1 if a < b) bound(10000) {
         if prices[i] + prices[j] == budget {
             return (i, j)
         }
