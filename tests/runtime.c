@@ -2066,9 +2066,9 @@ static void unique_whole_strings(State *s) {
     unsigned char *a = NULL, *b = NULL, *wide = NULL;
     assert(!rt_unique_clone_native_text(s, &a, (const unsigned char *)"abc", 3));
     Allocation *owner = whole_text_owner(a);
-    assert(reference_count(owner) == 1);
+    owner->references = 23; // This word is not part of the unique owner contract.
     rt_move_unique_whole_text(&b, &a);
-    assert(!a && whole_text_owner(b) == owner && reference_count(owner) == 1);
+    assert(!a && whole_text_owner(b) == owner && owner->references == 23);
     assert(!rt_unique_extend_whole(s, &b, b));
     assert(whole_text_length(b) == 6 && !memcmp(whole_text_chars(b), "abcabc", 6));
     assert(!rt_unique_concat_whole(s, &a, b, b));
@@ -2114,7 +2114,9 @@ static void unique_scalar_lists(State *s) {
     PackedList list = {0}, clone = {0};
     assert(!rt_new_unique_packed(s, &list, type));
     for (uint64_t i = 1; i <= 4; ++i) assert(!rt_push_unique_packed(s, &list, i, type));
+    list.allocation->references = 41;
     assert(!rt_reverse_unique_packed(s, &list, type));
+    assert(list.allocation->references == 41);
     assert(!rt_insert_unique_packed(s, &list, 0, 7, type));
     assert(rt_pop_unique_packed(s, &list, type).bits == 1);
     assert(rt_remove_unique_packed(s, &list, 1, type).bits == 4);

@@ -32,7 +32,7 @@ static inline __attribute__((always_inline)) int transcode_native_selected(State
     if (length == SIZE_MAX) return failure(s, E_ENCODING);
     size_t bytes;
     if (!checked_text_storage(length, wide ? 2 : 1, &bytes)) return failure(s, E_MEMORY);
-    Allocation *fresh = acquire(s, bytes);
+    Allocation *fresh = unique ? acquire_unique(s, bytes) : acquire(s, bytes);
     if (!fresh) return failure(s, E_MEMORY);
     unsigned char *out = fresh->data + TEXT_PREFIX;
     __builtin_memcpy(fresh->data, &length, TEXT_PREFIX);

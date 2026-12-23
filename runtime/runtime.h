@@ -429,6 +429,7 @@ Value rt_reason_view(unsigned problem, const ReasonPayload *payload);
 
 unsigned quota_bound(const char *quota, const char *period, unsigned limit);
 long linux_call(long id, long a, long b, long c, long d, long e, long f);
+Allocation *acquire_unique(State *s, size_t size);
 Allocation *acquire(State *s, size_t size);
 Allocation *grow_direct(State *s, Allocation *p, size_t size);
 Allocation *grow_unique_direct(State *s, Allocation *p, size_t size);

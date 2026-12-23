@@ -123,7 +123,7 @@ int rt_new_packed(State *s, PackedList *dst, unsigned info) {
 int rt_new_unique_packed(State *s, PackedList *dst, unsigned info) {
     size_t capacity = list_reserve(info), width = element_bytes(element(instruction_type(info)));
     if (capacity > MAX_LENGTH) return failure(s, E_MEMORY);
-    Allocation *owner = capacity ? acquire(s, capacity * width) : NULL;
+    Allocation *owner = capacity ? acquire_unique(s, capacity * width) : NULL;
     if (capacity && !owner) return failure(s, E_MEMORY);
     release_unique_packed(*dst);
     *dst = (PackedList){.allocation = owner};
@@ -132,7 +132,7 @@ int rt_new_unique_packed(State *s, PackedList *dst, unsigned info) {
 
 int rt_clone_unique_packed(State *s, PackedList *dst, const PackedList *src, Type type) {
     size_t length = src->length, width = element_bytes(element(type));
-    Allocation *owner = length ? acquire(s, length * width) : NULL;
+    Allocation *owner = length ? acquire_unique(s, length * width) : NULL;
     if (length && !owner) return failure(s, E_MEMORY);
     if (length) move_bytes(owner->data, packed_data(src), length * width);
     release_unique_packed(*dst);
@@ -210,7 +210,7 @@ static int unique_packed_room(State *s, PackedList *list, size_t extra, size_t w
         list->allocation = grown;
         return OK;
     }
-    Allocation *fresh = acquire(s, capacity * width);
+    Allocation *fresh = acquire_unique(s, capacity * width);
     if (!fresh) return failure(s, E_MEMORY);
     if (list->length) move_bytes(fresh->data, owner->data, list->length * width);
     release_unique_packed(*list);

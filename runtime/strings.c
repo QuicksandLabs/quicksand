@@ -24,9 +24,9 @@ static Allocation *reserve_text_storage(State *s, Allocation *old, size_t length
     bool remap = exclusive && direct_block(old);
     size_t available = available_heap(s) + (remap ? allocated_bytes(old) : 0);
     if (capacity < required || block_bytes(capacity) > available) capacity = required;
-    Allocation *fresh = remap ? grow_unique_direct(s, old, capacity) : acquire(s, capacity);
+    Allocation *fresh = remap ? grow_unique_direct(s, old, capacity) : acquire_unique(s, capacity);
     if (!fresh && capacity > required)
-        fresh = remap ? grow_unique_direct(s, old, required) : acquire(s, required);
+        fresh = remap ? grow_unique_direct(s, old, required) : acquire_unique(s, required);
     *reused = remap;
     return fresh;
 }
@@ -40,6 +40,7 @@ bool reserve_units(State *s, Value *text, size_t needed, size_t max, size_t widt
     Allocation *fresh = reserve_text_storage(s, old, (size_t)text->length, needed, max, width, exclusive, &reused);
     if (!fresh) return false;
     if (!reused) {
+        fresh->references = 1;
         copy_elements(fresh->data + TEXT_PREFIX, *text, width);
         release(*text);
     }
@@ -59,6 +60,7 @@ static inline __attribute__((always_inline)) bool reserve_whole_selected(State *
     Allocation *fresh = reserve_text_storage(s, old, length, needed, max, width, exclusive, &reused);
     if (!fresh) return false;
     if (!reused) {
+        if (!unique) fresh->references = 1;
         move_bytes(fresh->data + TEXT_PREFIX, whole_text_chars(*header), length * width);
         release_whole_text_selected(*header, unique);
     }
@@ -609,7 +611,7 @@ static inline __attribute__((always_inline)) int native_case(State *s, unsigned 
     TextSpan input = {data, (int64_t)length, width};
     size_t count = encoding == STR ? length : case_convert_span(input, upper, width == 2, NULL);
     if (count > MAX_LENGTH) return failure(s, E_MEMORY);
-    Allocation *fresh = acquire(s, TEXT_PREFIX + (count + 1) * width);
+    Allocation *fresh = unique ? acquire_unique(s, TEXT_PREFIX + (count + 1) * width) : acquire(s, TEXT_PREFIX + (count + 1) * width);
     if (!fresh) return failure(s, E_MEMORY);
     unsigned char *out = fresh->data + TEXT_PREFIX;
     if (encoding == STR) {
@@ -667,7 +669,7 @@ int rt_reversed(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
 static inline __attribute__((always_inline)) int native_text_copy(State *s, unsigned char **dst,
                                                                   const unsigned char *data, size_t length, unsigned width, bool unique) {
     if (length > MAX_LENGTH) return failure(s, E_MEMORY);
-    Allocation *fresh = acquire(s, TEXT_PREFIX + (length + 1) * width);
+    Allocation *fresh = unique ? acquire_unique(s, TEXT_PREFIX + (length + 1) * width) : acquire(s, TEXT_PREFIX + (length + 1) * width);
     if (!fresh) return failure(s, E_MEMORY);
     unsigned char *out = fresh->data + TEXT_PREFIX;
     move_bytes(out, data, length * width);
@@ -699,7 +701,7 @@ static inline __attribute__((always_inline)) int native_reverse(State *s, unsign
                                                                  const unsigned char *data, size_t length, Type encoding, bool unique) {
     size_t width = text_width(encoding);
     if (length > MAX_LENGTH) return failure(s, E_MEMORY);
-    Allocation *fresh = acquire(s, TEXT_PREFIX + (length + 1) * width);
+    Allocation *fresh = unique ? acquire_unique(s, TEXT_PREFIX + (length + 1) * width) : acquire(s, TEXT_PREFIX + (length + 1) * width);
     if (!fresh) return failure(s, E_MEMORY);
     unsigned char *out = fresh->data + TEXT_PREFIX;
     reverse_text(out, data, length, encoding);

@@ -1,7 +1,7 @@
 #include "runtime.h"
 
 static inline __attribute__((always_inline)) int formatted_whole(State *s, unsigned char **dst, const char *text, size_t length, bool unique) {
-    Allocation *fresh = acquire(s, TEXT_PREFIX + length + 1);
+    Allocation *fresh = unique ? acquire_unique(s, TEXT_PREFIX + length + 1) : acquire(s, TEXT_PREFIX + length + 1);
     if (!fresh) return failure(s, E_MEMORY);
     unsigned char *header = fresh->data;
     __builtin_memcpy(header, &length, TEXT_PREFIX);

@@ -155,7 +155,6 @@ static Allocation *take_region(State *s, size_t payload) {
     r->allocator.used += bytes;
     ++r->count;
     Allocation *p = (Allocation *)(void *)(base + sizeof(Region *));
-    p->references = 1;
     p->extent = (uint32_t)(bytes - ALLOCATION_ALIGNMENT) | SCOPED_ALLOCATION;
     return p;
 }

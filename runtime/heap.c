@@ -179,7 +179,7 @@ static Allocation *direct(State *s, unsigned char *base, size_t size) {
     return p;
 }
 
-Allocation *acquire(State *s, size_t bytes) {
+Allocation *acquire_unique(State *s, size_t bytes) {
     if (bytes > MAX_HEAP) return NULL;
     if (s->region) return s->region->take(s, bytes);
     size_t size = block_bytes(bytes);
@@ -219,8 +219,15 @@ Allocation *acquire(State *s, size_t bytes) {
         if (!p) return NULL;
         p->extent = (uint32_t)(size - sizeof(Allocation));
     }
-    p->references = 1;
     s->heap += size;
+    return p;
+}
+
+/* Only the legacy shared-allocation boundary initializes reference state.
+ * Native statically owned callers neither read nor write that word. */
+Allocation *acquire(State *s, size_t bytes) {
+    Allocation *p = acquire_unique(s, bytes);
+    if (p) p->references = 1;
     return p;
 }
 

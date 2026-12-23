@@ -16,7 +16,7 @@ static inline __attribute__((always_inline)) int join_whole_selected16(State *s,
                         reserve_whole_text16(s, dst, length, MAX_LENGTH))) return failure(s, E_MEMORY);
         header = *dst;
     } else {
-        Allocation *fresh = acquire(s, TEXT_PREFIX + (length + 1) * 2);
+        Allocation *fresh = unique ? acquire_unique(s, TEXT_PREFIX + (length + 1) * 2) : acquire(s, TEXT_PREFIX + (length + 1) * 2);
         if (!fresh) return failure(s, E_MEMORY);
         header = fresh->data;
     }
@@ -47,7 +47,7 @@ static inline __attribute__((always_inline)) int concat_whole_selected16(State *
     size_t first = whole_text_length(a), second = whole_text_length(b);
     size_t length;
     if (!checked_text_length(first, second, &length)) return failure(s, E_MEMORY);
-    Allocation *fresh = acquire(s, TEXT_PREFIX + (length + 1) * 2);
+    Allocation *fresh = unique ? acquire_unique(s, TEXT_PREFIX + (length + 1) * 2) : acquire(s, TEXT_PREFIX + (length + 1) * 2);
     if (!fresh) return failure(s, E_MEMORY);
     unsigned char *header = fresh->data;
     __builtin_memcpy(header, &length, TEXT_PREFIX);

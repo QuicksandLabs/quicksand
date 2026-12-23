@@ -80,6 +80,7 @@ int rt_input_whole(State *s, unsigned char **dst, unsigned max) {
     unsigned char *line = NULL;
     Reason problem = read_whole_line(s, &line, max);
     if (problem != R_OK) return failure(s, problem);
+    if (line) whole_text_owner(line)->references = 1;
     release_whole_text(*dst);
     *dst = line;
     return OK;
@@ -100,6 +101,7 @@ int rt_input(State *s, Value *dst, Value *unused, Value *other, unsigned max) {
     unsigned char *line = NULL;
     Reason problem = read_whole_line(s, &line, max);
     if (problem != R_OK) return failure(s, problem);
+    if (line) whole_text_owner(line)->references = 1;
     Value value = line ? (Value){.bits = (uintptr_t)whole_text_chars(line), .owner = whole_text_owner(line),
                                 .length = (int64_t)whole_text_length(line), .stride = 1} : bytes("", 0);
     replace(dst, value);

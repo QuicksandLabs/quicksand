@@ -46,10 +46,10 @@ print(joined,joined.len())
             for helper in (b"<rt_unique_input_whole>", b"<rt_unique_format_whole_integer>",
                            b"<rt_unique_join_whole>", b"<rt_unique_extend_whole>",
                            b"<rt_move_unique_whole_text>", b"<rt_drop_unique_whole_text>",
-                           b"<rt_leave_unique_owned>"):
+                           b"<rt_leave_unique_owned>", b"<acquire_unique>"):
                 self.assertIn(helper, asm)
             for helper in (b"<rt_input_whole>", b"<rt_copy_whole_text>", b"<rt_move_whole_text>",
-                           b"<rt_drop_whole_text>", b"<rt_leave_owned>"):
+                           b"<rt_drop_whole_text>", b"<rt_leave_owned>", b"<acquire>"):
                 self.assertNotIn(helper, asm)
 
     def test_unique_scalar_list_aliases_keep_one_owner(self):

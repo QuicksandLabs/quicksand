@@ -24,7 +24,7 @@ static bool append_borrowed_part(State *s, PackedList *out, TextSpan source, int
             block_bytes(borrowed_view_list_payload(capacity)) > available)
             capacity = needed;
         size_t bytes = borrowed_view_list_payload(capacity);
-        Allocation *fresh = remap ? grow_unique_direct(s, array, bytes) : acquire(s, bytes);
+        Allocation *fresh = remap ? grow_unique_direct(s, array, bytes) : acquire_unique(s, bytes);
         if (!fresh) goto failed;
         if (!remap && array) {
             move_bytes(fresh->data, array->data, borrowed_view_list_payload(out->length));
@@ -69,6 +69,7 @@ int rt_split_borrowed_view_list_header##suffix(State *s, PackedList *dst, const 
     PackedList out; \
     int status = split_borrowed_views(s, &out, header_span(header, wide), &pattern, limit); \
     if (status) return status; \
+    if (out.allocation) out.allocation->references = 1; \
     release_packed(*dst); \
     *dst = out; \
     return OK; \
@@ -107,6 +108,7 @@ int rt_lines_borrowed_view_list_header##suffix(State *s, PackedList *dst, const 
     PackedList out; \
     int status = lines_borrowed_views(s, &out, header_span(header, wide), wide, find); \
     if (status) return status; \
+    if (out.allocation) out.allocation->references = 1; \
     release_packed(*dst); \
     *dst = out; \
     return OK; \
