@@ -896,6 +896,77 @@ static void straight_text_anchors(Graph *g, Instance *fn) {
     g->array_anchors = array_anchors;
 }
 
+static bool packed_scalar_loan_type(Type type) {
+    Type item = element(type);
+    return (type & LIST) && (integer(item) || floating(item) || unqualified(item) == BOOL);
+}
+
+/* Keep the sole owning slot alive across read-only scalar aliases. The
+ * subsequent native storage pass independently verifies the actual inserted
+ * drop/move intervals. Restrict this initial analysis to single definitions,
+ * local producers and straight-line operations with known operand shapes. */
+static void straight_scalar_anchors(Graph *g, Instance *fn) {
+    if (fn->resources || fn->pointers || fn->tail_loop || fn->tail_slots || fn->has_handlers) return;
+    bool copies = false;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->target || op->resource || op->tail || op->contract || path_indices(op)) return;
+        if (op->op >= KEEP_ALIVE) continue;
+        if (op->op == COPY && packed_scalar_loan_type(op->imm)) copies = true;
+        switch (op->op) {
+        case CONSTANT: case TEXT: case TEXT16: case COPY: case CONVERT: case MATH:
+        case NEW_LIST: case APPEND: case SET: case GET: case LENGTH: case CLONE:
+        case PRINT: case DISPLAY: case COMPARE: case FIND: case COUNT: case REDUCE:
+        case REVERSE: case SORT: case INSERT: case REMOVE: case POP: case EXTEND:
+        case INPUT: case INPUT_INT: case CHECK_INDEX: case CHECK_SCOPE: case FINISH:
+            break;
+        default: return;
+        }
+    }
+    if (!copies) return;
+    size_t slots = (size_t)fn->slots;
+    int *last = allocate(slots * sizeof(*last));
+    int *roots = allocate(slots * sizeof(*roots));
+    int *anchors = allocate(slots * sizeof(*anchors));
+    int *mutation = allocate(slots * sizeof(*mutation));
+    int *first = allocate(slots * sizeof(*first));
+    unsigned char *defs = allocate(slots);
+    int pc = 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        if (op->op >= KEEP_ALIVE) continue;
+        if (op->op == FINISH && op->a && owned_type(op->imm)) return;
+        if (op->op == COPY && value_slots(op->imm) != 1) return;
+        last[op->a] = last[op->b] = last[op->c] = pc;
+        int changed = packed_mutation_list(op);
+        if (op->op == APPEND || op->op == SET || op->op == EXTEND) changed = op->dst;
+        if (changed) mutation[changed] = last[changed] = pc;
+        if (op->dst && changed != op->dst && defs[op->dst] < 2) ++defs[op->dst];
+    }
+    pc = 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        if (op->op >= KEEP_ALIVE || !op->dst || defs[op->dst] != 1 || !g->index[op->dst]) continue;
+        if ((op->op == NEW_LIST || op->op == CLONE) && packed_scalar_loan_type(instruction_type(op->imm))) {
+            roots[op->dst] = op->dst;
+        } else if (op->op == COPY && packed_scalar_loan_type(op->imm) && roots[op->a] && defs[op->a] == 1) {
+            if (anchors[op->a] || last[op->a] > pc) {
+                int owner = roots[op->a];
+                roots[op->dst] = anchors[op->dst] = owner;
+                if (!first[owner]) first[owner] = pc;
+            } else roots[op->dst] = op->dst;
+        }
+    }
+    for (int j = 1; j < fn->slots; ++j)
+        if (anchors[j] && mutation[j] >= first[anchors[j]])
+            mutation[anchors[j]] = mutation[j] > mutation[anchors[j]] ? mutation[j] : mutation[anchors[j]];
+    for (int j = 1; j < fn->slots; ++j) {
+        int owner = anchors[j];
+        if (!owner || mutation[owner] >= first[owner]) continue;
+        if (!g->array_anchors) g->array_anchors = allocate(slots * sizeof(*g->array_anchors));
+        g->array_anchors[j] = owner;
+    }
+}
+
 static void visit(int slot, Graph *g, uint64_t *live, bool write, Instruction *after) {
     if (!write && g->text_anchors && g->text_anchors[slot])
         visit(g->text_anchors[slot], g, live, false, after);
@@ -1169,6 +1240,7 @@ void check_flow(Instance *fn) {
     }
     if (owners(&g, fn, false)) {
         straight_text_anchors(&g, fn);
+        straight_scalar_anchors(&g, fn);
         lifetimes(&g, fn);
     }
     Instruction **tail = &fn->first;

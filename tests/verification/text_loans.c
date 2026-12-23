@@ -33,5 +33,12 @@ int main(void) {
         if (drop)
             for (int k = 0; k <= last; ++k) assert(edge[k] < drop);
     }
+    int mutation = (int)(nondet_unsigned() % (LOAN_OPS + 1));
+    int use = (int)(nondet_unsigned() % (LOAN_OPS + 1));
+    if (packed_loan_interval(first, last, write, drop, mutation) && use >= first && use <= last) {
+        assert(write < use);
+        assert(!drop || use < drop);
+        assert(mutation < use);
+    }
     return 0;
 }

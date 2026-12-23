@@ -52,6 +52,18 @@ text=utf16(read_line(stdin,max={6*text_chunks}))
 parts=text.lines()
 print(parts.len(),utf8(parts[0]),utf8(parts[-1]))
 """, f"{2*text_chunks} a b\n".encode(), "a\u0085b\u0085".encode()*text_chunks+b"\n"),
+        "unique-scalar-alias-calls": Case("""
+noinline work(int n) {
+    xs=[n,2,3]
+    ys=xs
+    zs=ys
+    return xs[0]+ys[1]+zs.sum()
+}
+n=read_int(stdin)
+int64 total=0
+for i in 1..n { total+=work(i) }
+print(total)
+""", f"{size*(size+8)}\n".encode(), f"{size}\n".encode()),
         "unique-scalar-mutation": Case("""
 n=read_int(stdin)
 list(int64) values=[]

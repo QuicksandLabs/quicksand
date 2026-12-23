@@ -4155,6 +4155,105 @@ static bool packed_owner_transfer(Instruction *op) {
            !op->inactive && !drop->inactive && !op->pins && !drop->pins && owned_type(op->imm));
 }
 
+/* A read-only scalar list assignment may borrow an existing owner instead
+ * of retaining it. This first plan deliberately accepts only straight-line,
+ * single-definition alias chains. Ownership can move before the first loan;
+ * after that the original owner's storage must survive every alias read.
+ * All decisions are compiler metadata, never a runtime mode. */
+typedef struct {
+    int owner, born, end, first_loan, last_loan, mutation;
+    unsigned width;
+    bool alias, blocked;
+} PackedLoan;
+
+static void packed_loan_use(PackedLoan *loans, int slot, int pc) {
+    PackedLoan *loan = &loans[slot];
+    if (!loan->alias) return;
+    PackedLoan *owner = &loans[loan->owner];
+    if (!owner->first_loan) owner->first_loan = pc;
+    owner->last_loan = pc;
+}
+
+static PackedLoan *scalar_packed_loans(Instance *fn, TextOrigin *groups) {
+    bool aliases = false;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->target || op->inactive || op->op == LABEL || op->op == JUMP ||
+            op->op == IF_TAG || op->op == IF_REASON || op->tail) return NULL;
+        if (op->op == COPY && local_packed_owner(fn->storage[op->a]) &&
+            local_packed_owner(fn->storage[op->dst]) && !packed_owner_transfer(op)) aliases = true;
+    }
+    if (!aliases) return NULL;
+    PackedLoan *loans = allocate((size_t)fn->slots * sizeof(*loans));
+    bool *attempted = allocate((size_t)fn->slots * sizeof(*attempted));
+    for (Instruction *op = fn->first; op; op = op->next)
+        if (op->op == COPY && local_packed_owner(fn->storage[op->a]) &&
+            local_packed_owner(fn->storage[op->dst]) && !packed_owner_transfer(op))
+            attempted[text_origin_root(groups, op->dst)] = true;
+    int pc = 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        bool a = local_packed_owner(fn->storage[op->a]), dst = local_packed_owner(fn->storage[op->dst]);
+        if (op->op == DROP) {
+            if (dst && !loans[op->dst].alias && !loans[op->dst].end) loans[op->dst].end = pc;
+            continue;
+        }
+        if (op->op == COPY && a && dst && (op->imm & LIST)) {
+            if (op->a == op->dst) continue;
+            PackedLoan *source = &loans[op->a], *destination = &loans[op->dst];
+            if (destination->born || !source->born || source->end) {
+                loans[op->dst].blocked = true;
+                continue;
+            }
+            destination->born = pc;
+            destination->width = source->width;
+            if (source->alias || !packed_owner_transfer(op)) {
+                destination->alias = true;
+                destination->owner = source->alias ? source->owner : op->a;
+                packed_loan_use(loans, op->dst, pc);
+            } else {
+                destination->owner = op->dst;
+                source->end = pc;
+            }
+            continue;
+        }
+        if ((op->op == NEW_LIST && dst && !op->c) || (op->op == CLONE && a && dst && !op->c)) {
+            if (loans[op->dst].born || (op->op == CLONE && loans[op->a].alias)) {
+                loans[op->dst].blocked = true;
+                if (a && loans[op->a].alias) loans[op->a].blocked = true;
+                continue;
+            }
+            loans[op->dst] = (PackedLoan){.owner = op->dst, .born = pc,
+                .width = element_bytes(element(instruction_type(op->imm)))};
+            continue;
+        }
+        int mutated = packed_mutation_list(op);
+        if (op->op == APPEND || op->op == SET || op->op == EXTEND) mutated = op->dst;
+        if (mutated && local_packed_owner(fn->storage[mutated])) {
+            PackedLoan *loan = &loans[mutated];
+            if (loan->alias || !loan->born || loan->end) loans[mutated].blocked = true;
+            else loan->mutation = pc;
+        }
+        if (packed_extension(op) && a && loans[op->a].alias) loans[op->a].blocked = true;
+        if ((op->op == ITER_BEGIN || op->op == ITER_END || op->op == ITER_LOAD || op->op == ITER_NEXT) &&
+            a && loans[op->a].alias) loans[op->a].blocked = true;
+        packed_loan_use(loans, op->a, pc);
+        packed_loan_use(loans, op->b, pc);
+        packed_loan_use(loans, op->c, pc);
+    }
+    for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+        PackedLoan *loan = &loans[j];
+        if (!loan->alias) continue;
+        PackedLoan *owner = &loans[loan->owner];
+        if (!loan->width ||
+            !packed_loan_interval(owner->first_loan, owner->last_loan, owner->born, owner->end, owner->mutation))
+            loan->blocked = true;
+    }
+    for (int j = 1; j < fn->slots; ++j)
+        if (attempted[text_origin_root(groups, j)] && loans[j].blocked)
+            groups[j].blocked = true;
+    return loans;
+}
+
 static void unique_scalar_list_homes(Instance *fn) {
     if (fn->needs_cleanup || fn->resources || fn->pointers || fn->has_handlers) return;
     bool any = false;
@@ -4171,12 +4270,14 @@ static void unique_scalar_list_homes(Instance *fn) {
     for (Instruction *op = fn->first; op; op = op->next)
         if (op->op == COPY && local_packed_owner(fn->storage[op->a]) && local_packed_owner(fn->storage[op->dst]))
             text_origin_link(groups, op->a, op->dst);
+    PackedLoan *loans = scalar_packed_loans(fn, groups);
     for (Instruction *op = fn->first; op; op = op->next) {
         if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
         bool a = local_packed_owner(fn->storage[op->a]), dst = local_packed_owner(fn->storage[op->dst]);
         if (op->op == COPY && a && dst && (op->imm & LIST)) {
             groups[op->dst].defined = true;
-            if (!packed_owner_transfer(op)) groups[op->dst].blocked = true;
+            if (!packed_owner_transfer(op) && (!loans || !loans[op->dst].alias))
+                groups[op->dst].blocked = true;
             continue;
         }
         if ((op->op == NEW_LIST && dst && !op->c) || (op->op == CLONE && a && dst && !op->c)) {
@@ -4203,7 +4304,10 @@ static void unique_scalar_list_homes(Instance *fn) {
     }
     text_origin_finish(groups, fn->slots);
     for (int j = fn->arguments + 1; j < fn->slots; ++j)
-        if (local_packed_owner(fn->storage[j]) && text_origin_whole(groups, j)) fn->storage[j].unique_owner = true;
+        if (local_packed_owner(fn->storage[j]) && text_origin_whole(groups, j)) {
+            if (loans && loans[j].alias) borrowed_list_layout(&fn->storage[j], loans[j].width);
+            else fn->storage[j].unique_owner = true;
+        }
 }
 
 static void unique_view_list_homes(Instance *fn) {

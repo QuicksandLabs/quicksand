@@ -17,4 +17,10 @@ static inline bool text_loan_interval(int first, int last, int write, int drop,
            (!drop || rewind_use < drop);
 }
 
+/* A packed scalar alias also rules out backing-store mutation, including
+ * operations that may reallocate the cells, while its address is live. */
+static inline bool packed_loan_interval(int first, int last, int write, int drop, int mutation) {
+    return text_loan_interval(first, last, write, drop, 0, 0) && mutation < first;
+}
+
 #endif

@@ -30,6 +30,38 @@ class ScalarCallingConvention(CompilerCase):
         self.assertEqual(struct.unpack_from("<H", file, 56)[0], 2)
         return code
 
+    def test_unique_scalar_list_aliases_keep_one_owner(self):
+        self.source("""
+n=read_int(stdin)
+xs=[n,2,3]
+ys=xs
+zs=ys
+print(xs.len(),ys[1],zs.sum(),zs)
+""")
+        for target in ("v1", "v3"):
+            self.assertEqual(self.command("run", "--target="+target, stdin=b"4\n").stdout,
+                             b"3 2 9 [4, 2, 3]\n")
+            asm=self.command("build","--no-cache","--asm","--target="+target).stdout
+            for helper in (b"<rt_new_unique_packed>", b"<rt_move_unique_packed>",
+                           b"<rt_drop_unique_packed>", b"<rt_release_unique_packed_frame>"):
+                self.assertIn(helper, asm)
+            for helper in (b"<rt_copy_packed>", b"<rt_drop_packed>", b"<rt_move_packed>"):
+                self.assertNotIn(helper, asm)
+        (self.work / "main").unlink()
+        self.reject("""
+n=read_int(stdin)
+xs=[n,2,3]
+ys=xs
+xs.append(4)
+print(ys,xs)
+""", "use of moved value")
+        self.output("""
+xs=[1,2,3]
+ys=copy(xs)
+xs.append(4)
+print(ys,xs)
+""", "[1, 2, 3] [1, 2, 3, 4]\n")
+
     def test_compact_split_view_lists(self):
         self.source("""
 text=read_line(stdin)
