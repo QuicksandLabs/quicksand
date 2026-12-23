@@ -411,6 +411,9 @@ static inline bool plain_scalar_table_type(Type t) {
            (!v || integer(v) || floating(v) || unqualified(v) == BOOL);
 }
 
+
+
+
 static inline bool byte_string(Type t) {
     return unqualified(t) >= ASCII && unqualified(t) <= STR;
 }
@@ -421,6 +424,15 @@ static inline bool wide_string(Type t) {
 
 static inline bool string(Type t) {
     return byte_string(t) || wide_string(t);
+}
+
+/* Only keys of proven immutable static lifetime use this native layout.
+ * The compiler must prove the lifetime; this predicate checks the shape. */
+static inline bool static_text_key_table_type(Type t) {
+    if (!table_type(t)) return false;
+    Type k = table_key(t), v = table_item(t);
+    return string(k) && !text_view_type(k) &&
+           (!v || integer(v) || floating(v) || unqualified(v) == BOOL);
 }
 
 static inline size_t text_width(Type t) {

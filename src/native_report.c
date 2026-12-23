@@ -436,8 +436,10 @@ void native_report(Program *p, Instance *i) {
             if (op->op == TABLE_NEW || op->op == TABLE_CLEAR)
                 name = "16-byte statically owned Swiss table, no managed prefix";
             else if (op->op == CLONE) name = "explicit independent native scalar table copy";
-            else if (op->op == PRINT) name = "print native scalar table without retain";
-            else if (name) name = format("%s, native scalar cells", name);
+            else if (op->op == PRINT) name = static_text_key_table_type(native_table_operation(i->storage, op)) ?
+                "print native static text key table without retain" : "print native scalar table without retain";
+            else if (name) name = format("%s, %s", name, static_text_key_table_type(native_table_operation(i->storage, op)) ?
+                                        "native static text key cells" : "native scalar cells");
         }
         if (i->storage && unique_row_home(i->storage[op->dst])) {
             if (op->op == ROW_NEW) name = "16-byte statically owned row list, no managed prefix";

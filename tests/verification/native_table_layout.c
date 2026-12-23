@@ -7,7 +7,7 @@ int main(void) {
     Type key = nondet_uint32_t(), value = nondet_uint32_t();
     uint32_t power = nondet_uint32_t(), pos = nondet_uint32_t();
     __ESBMC_assume(key >= BOOL && key <= F64 && (value == UNKNOWN || (value >= BOOL && value <= F64)));
-    __ESBMC_assume(power >= 3 && power <= 28);
+    __ESBMC_assume(power >= 3 && power <= 29);
     uint32_t capacity = UINT32_C(1) << power;
     __ESBMC_assume(pos < capacity);
     bool flat = nondet_uint32_t() & 1;
@@ -27,4 +27,14 @@ int main(void) {
         assert(capacity < UINT32_MAX / 2);
     }
     assert(table_limit(capacity) < capacity);
+    Type text_type = table_layout((nondet_uint32_t() & 1) ? STR : UTF16, value, flat);
+    TableStorage text = static_text_table_storage(text_type, capacity);
+    assert(!text.header);
+    assert(text.keys == layout.keys);
+    assert(text.keys % 8 == 0 && text.values % 8 == 0);
+    assert(text.keys + ((size_t)pos + 1) * sizeof(uint64_t) <= text.values);
+    assert(text.values == text.keys + (size_t)capacity * sizeof(uint64_t));
+    assert(text.values + ((size_t)pos + 1) * vw <= text.bytes);
+    assert(text.bytes == text.values + (size_t)capacity * vw);
+    if (text.bytes <= MAX_HEAP) assert(text.values <= UINT32_MAX);
 }

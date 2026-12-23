@@ -377,6 +377,50 @@ int rt_print_native_real_table(State *s, const PackedList *v, Type type) {
     return print_native_table(s, v, type, format_real);
 }
 
+/* All keys are immutable headers; printing traverses native cells directly.
+ * Wide and real variants are selected by the compiler so byte-only tables
+ * do not link Unicode transcoding or floating formatting. */
+static inline __attribute__((always_inline)) int print_static_text_table(State *s, const PackedList *v,
+                                                                         Type type, bool wide, RealText real) {
+    unsigned char buffer[PRINT_BYTES];
+    Writer output = {.out = buffer, .capacity = sizeof(buffer), .print = true, .real = real};
+    start_output(s);
+    Type item = table_item(type);
+    if (!v->length) return print_result(s, add_print_bytes(&output, item ? "{}" : "set()", item ? 2 : 5)
+                                             && flush(&output));
+    Swiss *t = native_swiss(v);
+    bool ok = add_print_bytes(&output, "{", 1), first = true;
+    for (uint32_t i = native_table_next(t, type, 0); ok && i < t->used; i = native_table_next(t, type, i + 1)) {
+        if (!first) ok = add_print_bytes(&output, ", ", 2);
+        first = false;
+        unsigned char *header;
+        __builtin_memcpy(&header, (unsigned char *)t + t->keys + (size_t)i * sizeof(header), sizeof(header));
+        size_t n = whole_text_length(header);
+        if (ok && n) {
+            if (wide) {
+                if (!flush(&output)) return print_result(s, false);
+                if (rt_print_native16(s, whole_text_chars(header), n) != OK) return ERROR;
+            } else ok = add_print_bytes(&output, (const char *)whole_text_chars(header), n);
+        }
+        if (item) ok = ok && add_print_bytes(&output, ": ", 2) &&
+                            print_native_cell(&output, item, native_table_read(t, type, i, true));
+    }
+    return print_result(s, ok && add_print_bytes(&output, "}", 1) && flush(&output));
+}
+
+int rt_print_static_text_table(State *s, const PackedList *v, Type type) {
+    return print_static_text_table(s, v, type, false, NULL);
+}
+int rt_print_static_text_real_table(State *s, const PackedList *v, Type type) {
+    return print_static_text_table(s, v, type, false, format_real);
+}
+int rt_print_static_wide_table(State *s, const PackedList *v, Type type) {
+    return print_static_text_table(s, v, type, true, NULL);
+}
+int rt_print_static_wide_real_table(State *s, const PackedList *v, Type type) {
+    return print_static_text_table(s, v, type, true, format_real);
+}
+
 static bool render_cell(Writer *w, Value cell, Type type) {
     if (!wide_string(list_leaf(type))) return render(w, cell, type);
     if (w->print) return flush(w) && print_wide(cell, type);

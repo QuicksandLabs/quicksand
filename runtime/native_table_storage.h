@@ -4,7 +4,7 @@
 #include "native_swiss.h"
 
 static int allocate_native_table(State *s, PackedList *dst, Type type, uint32_t capacity, uint64_t seed) {
-    TableStorage layout = table_storage(type, capacity);
+    TableStorage layout = native_table_layout(type, capacity);
     if (layout.header || layout.bytes > MAX_HEAP) return failure(s, E_MEMORY);
     Allocation *owner = acquire_unique(s, layout.bytes);
     if (!owner) return failure(s, E_MEMORY);
@@ -34,10 +34,10 @@ static void move_native_cell(unsigned char *to, unsigned char *from, unsigned wi
 static void move_native_entry(Swiss *dst, uint32_t i, Swiss *src, uint32_t j, Type type, bool swap) {
     Type key = table_key(type), value = table_item(type);
     move_native_cell(native_table_cell(dst, key, i, false), native_table_cell(src, key, j, false),
-                     element_bytes(key), swap);
+                     native_table_width(key), swap);
     if (value)
         move_native_cell(native_table_cell(dst, value, i, true), native_table_cell(src, value, j, true),
-                         element_bytes(value), swap);
+                         native_table_width(value), swap);
 }
 
 #endif

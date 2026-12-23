@@ -6,6 +6,60 @@ from support import CompilerCase
 
 
 class TableTests(CompilerCase):
+    def test_native_static_text_table_layout_print_and_algebra(self):
+        source = """
+noinline use() heap(256,static) {
+    d = {"alpha": 1, "beta": 2}
+    return d["alpha"] ?? -1
+}
+print(use())
+mut d = {"alpha": 1, "beta": 2}
+d["alpha"]=4
+d.update({"gamma":3,"beta":5})
+print(d)
+print(d.len(),d.pop("beta")??-1,d["alpha"]??-1,d.get("gamma")??-1,d.get("beta")??-1)
+print(d=={"alpha":4,"gamma":3},d.values())
+let a={"cat","dog"}
+let b={"dog","fox"}
+let c=a.union(b)
+print(c.len(), "fox" in c, "dog" in a.intersection(b), "cat" in a.difference(b))
+"""
+        self.source(source)
+        expected=b"1\n{alpha: 4, beta: 5, gamma: 3}\n3 5 4 3 -1\ntrue [4, 3]\n3 true true true\n"
+        for target in ("v1","v3"):
+            self.assertEqual(self.command("run","--target="+target).stdout,expected)
+            asm=self.command("build","--asm","--no-cache","--target="+target).stdout
+            for helper in (b"<rt_new_static_text_table>",b"<rt_put_static_text_table>",
+                           b"<rt_get_static_text_table>",b"<rt_remove_static_text_table>",
+                           b"<rt_update_static_text_table>",b"<rt_equal_static_text_table>",
+                           b"<rt_combine_static_text_table>",b"<rt_print_static_text_table>"):
+                self.assertTrue(helper in asm, helper)
+            self.assertTrue(b"<rt_table_" not in asm)
+            self.assertTrue(b"<rt_copy_packed>" not in asm)
+        (self.work / "main").unlink()
+        self.reject(source.replace("256,static","255,static"),"exceeds heap")
+
+    def test_native_static_wide_keys_and_nonstatic_key_guard(self):
+        self.source("""
+dict(utf16,int) d={}
+d[utf16("hé😀")]=1
+d[utf16("hé😀")]=2
+d[utf16("x")]=3
+print(d)
+print(d.len(),d[utf16("hé😀")]??-1,d.pop(utf16("x"))??-1,utf16("x") in d)
+""")
+        self.assertEqual(self.command("run").stdout,"{hé😀: 2, x: 3}\n2 2 3 false\n".encode())
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertTrue(b"<rt_print_static_wide_table>" in asm)
+        self.assertTrue(b"<rt_get_static_text_table>" in asm)
+        self.assertTrue(b"<rt_table_" not in asm)
+        # A run-time allocated key is not an immutable static header.
+        self.source('dict(str,int) d={}\nn=read_int(stdin)\nd[str(n)]=7\nprint(d[str(n)])')
+        self.assertEqual(self.command("run",stdin=b"42\n").stdout,b"7\n")
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertTrue(b"<rt_put_static_text_table>" not in asm)
+        self.assertTrue(b"<rt_table_put>" in asm)
+
     def test_native_scalar_table_core_operations(self):
         for table in ("dict", "FlatDict"):
             with self.subTest(table=table):
@@ -500,17 +554,17 @@ print(d[40],d.len())
             target = f"--target=v{level}"
             asm = self.command("build", "--asm", target).stdout
             if level == 4:
-                self.assertIn(b"rt_probe64:", asm)
+                self.assertIn(b"rt_native_text_probe64:", asm)
                 self.assertIn(b"zmm", asm)
                 self.assertIn(b"cpuid", asm)
-                self.assertNotIn(b"rt_probe32:", asm)
+                self.assertNotIn(b"rt_native_text_probe32:", asm)
             elif level == 3:
-                self.assertIn(b"rt_probe32:", asm)
+                self.assertIn(b"rt_native_text_probe32:", asm)
                 self.assertIn(b"vpcmpeqb", asm)
                 self.assertIn(b"cpuid", asm)
             else:
-                self.assertIn(b"rt_probe16:", asm)
-                self.assertNotIn(b"rt_probe32:", asm)
+                self.assertIn(b"rt_native_text_probe16:", asm)
+                self.assertNotIn(b"rt_native_text_probe32:", asm)
                 self.assertNotIn(b"cpuid", asm)
             if os.getenv("QS_QEMU"):
                 run = subprocess.run([os.environ["QS_QEMU"], "-cpu", "qemu64", self.work / "main"],
@@ -531,9 +585,10 @@ print(d[40],d.len())
             self.source(f"d = {value}\nprint(d)")
             for level in (1, 3, 4):
                 asm = self.command("build", "--asm", f"--target=v{level}").stdout
-                self.assertIn(b"rt_new_unique_table:" if value == "{3}" else b"rt_table_first:", asm)
+                self.assertIn(b"rt_new_unique_table:" if value == "{3}" else b"rt_new_static_text_table:", asm)
                 self.assertNotIn(b"rt_probe", asm)
                 self.assertNotIn(b"rt_native_probe", asm)
+                self.assertNotIn(b"rt_native_text_probe", asm)
                 self.assertNotIn(b"cpuid", asm)
                 self.assertNotIn(b"xgetbv", asm)
                 run = subprocess.run([self.work / "main"], capture_output=True, timeout=5)

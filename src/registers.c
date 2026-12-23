@@ -2766,13 +2766,19 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             else if (native_table_operation(fn->storage, op)) {
                 int home = native_table_slot(op);
                 ranges[home].pinned = ranges[home].length_mutated = true;
+                Type type = native_table_home(fn->storage[home]);
+                bool static_key = static_text_key_table_type(type);
                 if (home == op->dst) {
-                    if (op->a && native_table_home(fn->storage[op->a])) ranges[op->a].pinned = true;
+                    if (static_key && (op->op == TABLE_NEW || op->op == TABLE_PUT))
+                        ranges[op->a].text_use = true;
+                    else if (op->a && native_table_home(fn->storage[op->a])) ranges[op->a].pinned = true;
                     else if (op->a) touch(&ranges[op->a], pc, block, weight, false);
                     if (op->b && native_table_home(fn->storage[op->b])) ranges[op->b].pinned = true;
                     else if (op->b) touch(&ranges[op->b], pc, block, weight, false);
                 } else {
-                    if (op->b && native_table_home(fn->storage[op->b])) ranges[op->b].pinned = true;
+                    if (static_key && (op->op == TABLE_GET || op->op == TABLE_REMOVE))
+                        ranges[op->b].text_use = true;
+                    else if (op->b && native_table_home(fn->storage[op->b])) ranges[op->b].pinned = true;
                     else if (op->b) touch(&ranges[op->b], pc, block, weight, op->op == TABLE_STEP);
                     if (op->op == TABLE_COLLECT) ranges[op->dst].pinned = ranges[op->dst].length_mutated = true;
                     else if (op->dst) touch(&ranges[op->dst], pc, block + 1, weight, true);
@@ -6319,20 +6325,57 @@ static bool native_table_read_loan(Instance *fn, Instruction *copy, bool *loans,
     return true;
 }
 
+static bool local_native_table_type(Type type) {
+    return plain_scalar_table_type(type) || static_text_key_table_type(type);
+}
+
+/* A direct text literal has static storage independent of the unique
+ * table allocation. All its uses must be accounted for before selecting
+ * the header-pointer key representation, rather than acquiring a lease. */
+static bool static_table_key(Instance *fn, const HeaderUse *uses, int slot, Type type) {
+    if (!uses || slot <= fn->arguments || slot >= fn->slots) return false;
+    const HeaderUse *u = uses + slot;
+    if (u->definitions != 1 || u->uses != 1 || !u->definition || u->definition->inactive ||
+        u->definition->target || u->definition->reasons) return false;
+    return u->definition->op == (wide_string(table_key(type)) ? TEXT16 : TEXT);
+}
+
 static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
     if (fn->resources || fn->needs_cleanup || fn->receiver_result || fn->pin_slots ||
         fn->external_imports || fn->external_variant || fn->function->inlining == INLINE_CALL ||
         fn->has_handlers || fn->directives) return;
-    bool found = false;
+    bool found = false, text_keys = false;
     size_t instructions = 0;
     for (Instruction *op = fn->first; op; op = op->next) {
         ++instructions;
         if (op->pins || op->resource || op->tail || inline_call(op) ||
             op->op == PIN || op->op == UNPIN || op->op == ACQUIRE ||
             (op->op == LABEL && loop_directive(op->target))) return;
-        found |= (op->op == TABLE_NEW || op->op == TABLE_CLEAR) && plain_scalar_table_type((Type)op->imm);
+        if (op->op == TABLE_NEW || op->op == TABLE_CLEAR) {
+            found |= local_native_table_type((Type)op->imm);
+            text_keys |= static_text_key_table_type((Type)op->imm);
+        }
     }
     if (!found) return;
+    HeaderUse *keys = text_keys ? allocate((size_t)fn->slots * sizeof(*keys)) : NULL;
+    if (keys) {
+        int pc = 0;
+        for (Instruction *op = fn->first; op; op = op->next) {
+            ++pc;
+            if (op->op == DROP || op->op >= KEEP_ALIVE || op->op == IF_TAG || op->op == IF_REASON) continue;
+            int outputs = argument_outputs(op);
+            for (int j = op->dst; j && j < fn->slots && j - op->dst < outputs; ++j) {
+                ++keys[j].definitions;
+                keys[j].definition = op;
+            }
+            int second = op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
+                         op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+            int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+            header_use_range(keys, fn->slots, op->a, argument_inputs(op), false, pc);
+            header_use_range(keys, fn->slots, op->b, second, false, pc);
+            header_use_range(keys, fn->slots, op->c, third, false, pc);
+        }
+    }
     TextOrigin *groups = allocate((size_t)fn->slots * sizeof(*groups));
     Type *types = allocate((size_t)fn->slots * sizeof(*types));
     int *parents = allocate((size_t)fn->slots * sizeof(*parents));
@@ -6350,7 +6393,7 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
         Type type = op->op == TABLE_COMBINE ? (Type)(op->imm >> 32) :
                     op->op == TABLE_COLLECT ? instruction_type(op->imm) : (Type)op->imm;
         int root = text_origin_root(groups, op->dst);
-        if (!(op->op == TABLE_COLLECT ? scalar_list_type(type) : plain_scalar_table_type(type))) {
+        if (!(op->op == TABLE_COLLECT ? scalar_list_type(type) : local_native_table_type(type))) {
             groups[root].blocked = true;
             continue;
         }
@@ -6373,7 +6416,7 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
             int dr = op->dst ? text_origin_root(groups, op->dst) : 0;
             int ar = op->a ? text_origin_root(groups, op->a) : 0;
             int br = op->b ? text_origin_root(groups, op->b) : 0;
-            if (op->op == TABLE_COLLECT && dst && a && !b && plain_scalar_table_type(types[ar]) &&
+            if (op->op == TABLE_COLLECT && dst && a && !b && local_native_table_type(types[ar]) &&
                 scalar_list_type(types[dr]) && element(types[dr]) ==
                 ((op->imm & TABLE_VALUES) ? table_item(types[ar]) : table_key(types[ar]))) {
                 link_dependency(parents, dr, ar);
@@ -6416,7 +6459,7 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
                         groups[op->dst].defined = true;
                         continue;
                     }
-                    if (plain_scalar_table_type(types[dr])) {
+                    if (local_native_table_type(types[dr])) {
                         if (native_table_read_loan(fn, op, loans, anchors, ends, instructions, &budget)) {
                             groups[op->dst].defined = true;
                             continue;
@@ -6451,8 +6494,18 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
                     }
                 }
                 int home = native_table_slot(op);
-                if (home && plain_scalar_table_type(types[text_origin_root(groups, home)])) {
+                if (home && local_native_table_type(types[text_origin_root(groups, home)])) {
                     Type type = types[text_origin_root(groups, home)];
+                    if (static_text_key_table_type(type)) {
+                        int key = op->op == TABLE_NEW || op->op == TABLE_PUT ? op->a :
+                                  op->op == TABLE_GET || op->op == TABLE_REMOVE ? op->b : 0;
+                        if ((key && !static_table_key(fn, keys, key, type)) ||
+                            (op->op == TABLE_READ && !(uint32_t)op->imm) ||
+                            (op->op == TABLE_REMOVE && !table_item(type))) {
+                            groups[text_origin_root(groups, home)].blocked = true;
+                            continue;
+                        }
+                    }
                     if (home == op->dst && dst && !a && (Type)op->imm == type &&
                         op->op != TABLE_UPDATE && op->op != TABLE_COMBINE && op->op != CLONE) continue;
                     if (home == op->a && a && !dst && op->op != TABLE_EQUAL && op->op != TABLE_COLLECT) continue;
@@ -6485,7 +6538,7 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
         if (!text_origin_whole(groups, j) || blocked[dependency_root(parents, root)]) continue;
         fn->storage[j] = (Storage){.list_home = true, .unique_owner = !loans[j], .packed = true,
                                   .borrowed_list = loans[j]};
-        if (plain_scalar_table_type(types[root])) {
+        if (local_native_table_type(types[root])) {
             fn->storage[j].table_kind = types[root];
             fn->storage[j].table_anchor = (uint32_t)anchors[j];
         }

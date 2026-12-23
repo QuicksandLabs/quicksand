@@ -1,0 +1,21 @@
+#ifndef QS_NATIVE_TEXT_TABLE_NAMES_H
+#define QS_NATIVE_TEXT_TABLE_NAMES_H
+/* The payload owns no individual key: each immutable header has static
+   lifetime, proved by the compiler before this layout is selected. */
+#define native_table_hash native_text_table_hash
+#define rt_native_probe8 rt_native_text_probe8
+#define rt_native_probe16 rt_native_text_probe16
+#define rt_native_probe32 rt_native_text_probe32
+#define rt_native_probe64 rt_native_text_probe64
+#define rt_new_unique_table rt_new_static_text_table
+#define rt_put_unique_table rt_put_static_text_table
+#define rt_get_unique_table rt_get_static_text_table
+#define rt_remove_unique_table rt_remove_static_text_table
+#define rt_step_unique_table rt_step_static_text_table
+#define rt_read_unique_table rt_read_static_text_table
+#define rt_replace_unique_table rt_replace_static_text_table
+#define rt_update_unique_table rt_update_static_text_table
+#define rt_combine_unique_table rt_combine_static_text_table
+#define rt_equal_unique_table rt_equal_static_text_table
+#define rt_clone_unique_table rt_clone_static_text_table
+#endif

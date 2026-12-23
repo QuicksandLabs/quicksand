@@ -1035,6 +1035,12 @@ theorem nativeTableValueCellFits (header capacity pos keyWidth valueWidth : Nat)
   rw [Nat.add_mul, Nat.one_mul] at h
   omega
 
+-- The text key's header pointer occupies exactly eight bytes. No
+-- descriptor is needed in the key column, regardless of text length.
+theorem staticTextTableKeyCellFits (header capacity pos : Nat)
+    (inside : pos < capacity) :
+    header + 8 * pos + 8 ≤ header + 8 * capacity := by omega
+
 -- A preflighted table update needs no growth during its insertion phase.
 theorem nativeTableReservedInsert (length additions index limit : Nat)
     (reserve : length + additions ≤ limit) (next : index < additions) :

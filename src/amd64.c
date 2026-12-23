@@ -1378,10 +1378,14 @@ static void typed_outcome_exit(Encoder *e, Instance *i) {
     mark(e, done);
 }
 
-static void native_probe_pointer(Encoder *e, Instruction *op, unsigned reg) {
+static void native_probe_pointer(Encoder *e, Instruction *op, unsigned reg, Type type) {
     unsigned width = table_group(e->cpu, e->profile, op->inactive || op->narrow, capped_vector(op->encoding));
-    unsigned probe = width == 64 ? rt_native_probe64 : width == 32 ? rt_native_probe32 :
-                     width == 16 ? rt_native_probe16 : rt_native_probe8;
+    bool text_keys = static_text_key_table_type(type);
+    unsigned probe = text_keys ?
+        (width == 64 ? rt_native_text_probe64 : width == 32 ? rt_native_text_probe32 :
+         width == 16 ? rt_native_text_probe16 : rt_native_text_probe8) :
+        (width == 64 ? rt_native_probe64 : width == 32 ? rt_native_probe32 :
+         width == 16 ? rt_native_probe16 : rt_native_probe8);
     if (width == 64) e->features |= ISA_AVX512F | ISA_AVX512BW;
     else if (width == 32) e->features |= ISA_AVX2;
     encode(e, 0x4c, 0x8d, 5 + (reg - 8) * 8);
@@ -1392,6 +1396,7 @@ static void native_probe_pointer(Encoder *e, Instruction *op, unsigned reg) {
 
 static void emit_native_table(Encoder *e, Instruction *op, Type type) {
     int home = native_table_slot(op);
+    bool static_key = static_text_key_table_type(type);
     if (op->op == TABLE_COLLECT) {
         if (!e->function->storage[op->dst].list_home || !e->function->storage[op->dst].unique_owner ||
             native_table_home(e->function->storage[op->dst])) fatal("native table column escaped packed layout");
@@ -1411,8 +1416,8 @@ static void emit_native_table(Encoder *e, Instruction *op, Type type) {
         load_constant(e, DX, type);
         load_constant(e, CX, native_table_home(e->function->storage[op->b]));
         load_constant(e, 8, op->imm);
-        native_probe_pointer(e, op, 9);
-        invoke_helper(e, op, rt_equal_unique_table);
+        native_probe_pointer(e, op, 9, type);
+        invoke_helper(e, op, static_key ? rt_equal_static_text_table : rt_equal_unique_table);
         store_scalar(e, op->dst, AX);
         return;
     }
@@ -1423,22 +1428,25 @@ static void emit_native_table(Encoder *e, Instruction *op, Type type) {
         address(e, SI, home);
         if (op->op == PRINT) {
             load_constant(e, DX, type);
-            size_t helper_id = floating(table_key(type)) || floating(table_item(type)) ?
-                               rt_print_native_real_table : rt_print_native_table;
+            bool real = floating(table_key(type)) || floating(table_item(type));
+            size_t helper_id = static_key ?
+                (wide_string(table_key(type)) ? (real ? rt_print_static_wide_real_table : rt_print_static_wide_table) :
+                 (real ? rt_print_static_text_real_table : rt_print_static_text_table)) :
+                (real ? rt_print_native_real_table : rt_print_native_table);
             invoke_helper(e, op, helper_id);
         } else {
             address(e, DX, op->a);
             if (op->op == TABLE_COMBINE) {
                 address(e, CX, op->b);
                 load_constant(e, 8, (uint64_t)(uint32_t)op->imm << 32 | type);
-                native_probe_pointer(e, op, 9);
-                invoke_helper(e, op, rt_combine_unique_table);
+                native_probe_pointer(e, op, 9, type);
+                invoke_helper(e, op, static_key ? rt_combine_static_text_table : rt_combine_unique_table);
             } else {
                 load_constant(e, CX, type);
                 if (op->op == TABLE_UPDATE) {
-                    native_probe_pointer(e, op, 8);
-                    invoke_helper(e, op, rt_update_unique_table);
-                } else invoke_helper(e, op, rt_clone_unique_table);
+                    native_probe_pointer(e, op, 8, type);
+                    invoke_helper(e, op, static_key ? rt_update_static_text_table : rt_update_unique_table);
+                } else invoke_helper(e, op, static_key ? rt_clone_static_text_table : rt_clone_unique_table);
             }
         }
         check(e, op->target);
@@ -1453,35 +1461,48 @@ static void emit_native_table(Encoder *e, Instruction *op, Type type) {
         load_scalar(e, SI, op->b);
         address(e, DI, home);
         load_constant(e, DX, type);
-        invoke_helper(e, op, rt_step_unique_table);
+        invoke_helper(e, op, static_key ? rt_step_static_text_table : rt_step_unique_table);
         store_scalar(e, op->b, AX);
         store_scalar(e, op->dst, DX);
         return;
     }
     if (op->reasons) location(e, op->token);
     if (home == op->dst) {
-        runtime_scalar_context(e, op, op->a, op->b);
+        if (static_key && (op->op == TABLE_NEW || op->op == TABLE_PUT)) {
+            if (e->function->storage[op->a].text_home != TEXT_HOME_LITERAL)
+                fatal("native static table key lacks immutable header");
+            if (op->b) load_scalar(e, CX, op->b);
+            whole_text_pointer(e, DX, op->a);
+            runtime_context(e, op);
+        } else runtime_scalar_context(e, op, op->a, op->b);
         if (!op->b) load_constant(e, CX, 0);
         address(e, SI, home);
         load_constant(e, 8, type);
         if (op->op == TABLE_NEW) {
             load_constant(e, 9, (uint32_t)(op->imm >> 32));
-            invoke_helper(e, op, rt_new_unique_table);
+            invoke_helper(e, op, static_key ? rt_new_static_text_table : rt_new_unique_table);
         } else if (op->op == TABLE_PUT) {
-            native_probe_pointer(e, op, 9);
-            invoke_helper(e, op, rt_put_unique_table);
-        } else if (op->op == TABLE_REPLACE) invoke_helper(e, op, rt_replace_unique_table);
+            native_probe_pointer(e, op, 9, type);
+            invoke_helper(e, op, static_key ? rt_put_static_text_table : rt_put_unique_table);
+        } else if (op->op == TABLE_REPLACE) invoke_helper(e, op, static_key ? rt_replace_static_text_table : rt_replace_unique_table);
         else fatal("invalid native table mutation");
         check(e, op->target);
         return;
     }
-    runtime_scalar_context(e, op, op->b, 0);
+    if (static_key && (op->op == TABLE_GET || op->op == TABLE_REMOVE)) {
+        if (e->function->storage[op->b].text_home != TEXT_HOME_LITERAL)
+            fatal("native static table lookup lacks immutable header");
+        whole_text_pointer(e, DX, op->b);
+        runtime_context(e, op);
+    } else runtime_scalar_context(e, op, op->b, 0);
     address(e, SI, home);
     load_constant(e, CX, (uint64_t)(uint32_t)op->imm << 32 | type);
     if (op->op == TABLE_GET || op->op == TABLE_REMOVE) {
-        native_probe_pointer(e, op, 8);
-        invoke_helper(e, op, op->op == TABLE_GET ? rt_get_unique_table : rt_remove_unique_table);
-    } else if (op->op == TABLE_READ) invoke_helper(e, op, rt_read_unique_table);
+        native_probe_pointer(e, op, 8, type);
+        invoke_helper(e, op, static_key ?
+            (op->op == TABLE_GET ? rt_get_static_text_table : rt_remove_static_text_table) :
+            (op->op == TABLE_GET ? rt_get_unique_table : rt_remove_unique_table));
+    } else if (op->op == TABLE_READ) invoke_helper(e, op, static_key ? rt_read_static_text_table : rt_read_unique_table);
     else fatal("invalid native table read");
     if (op->op != TABLE_GET || !(uint32_t)op->imm) check(e, op->target);
     store_scalar(e, op->dst, DX);

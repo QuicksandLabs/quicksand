@@ -287,6 +287,12 @@ static bool capacity_charge(Proof *p, Instruction *make, size_t count, uint32_t 
     return reservation(p, capacity * stride + prefix, charge, NULL);
 }
 
+static TableStorage proven_table_layout(Proof *p, const Slot *dst, Type type, uint32_t capacity) {
+    if (p->instance->storage && static_text_key_table_type(native_table_home(p->instance->storage[dst - p->slots])))
+        return static_text_table_storage(type, capacity);
+    return table_storage(type, capacity);
+}
+
 static bool collect(Proof *p, Slot *dst, Collection *loop) {
     Slot index = p->slots[loop->index], limit = p->slots[loop->limit];
     if (!index.extent || !limit.extent) return false;
@@ -300,11 +306,11 @@ static bool collect(Proof *p, Slot *dst, Collection *loop) {
         if (count) {
             uint32_t capacity = table_capacity(count);
             if (!capacity) return false;
-            size_t bytes = table_storage(type, capacity).bytes;
+            size_t bytes = proven_table_layout(p, dst, type, capacity).bytes;
             if (bytes > MAX_HEAP || !reservation(p, bytes, &current, NULL)) return false;
             previous = 0;
             if (capacity > TABLE_MINIMUM &&
-                !reservation(p, table_storage(type, capacity / 2).bytes, &previous, NULL)) return false;
+                !reservation(p, proven_table_layout(p, dst, type, capacity / 2).bytes, &previous, NULL)) return false;
             next.charge = current + previous;
             next.table = (uint32_t)bytes + 1;
         }
@@ -331,15 +337,15 @@ static bool grow(Proof *p, Slot *dst, size_t payload, uint32_t length) {
     return true;
 }
 
-static size_t table_bytes(Type type, size_t count) {
+static size_t table_bytes(Proof *p, Slot *dst, Type type, size_t count) {
     uint32_t capacity = table_capacity(count);
-    return capacity ? table_storage(type, capacity).bytes : SIZE_MAX;
+    return capacity ? proven_table_layout(p, dst, type, capacity).bytes : SIZE_MAX;
 }
 
 static bool new_table(Proof *p, Slot *dst, Type type, size_t reserve) {
     Slot next = {.extent = extent(reserve != 0), .table = 1};
     if (reserve) {
-        size_t payload = table_bytes(type, reserve);
+        size_t payload = table_bytes(p, dst, type, reserve);
         if (payload > MAX_HEAP || !reservation(p, payload, &next.charge, NULL)) return false;
         next.table = (uint32_t)payload + 1;
         next.spare = table_limit(table_capacity(reserve)) - 1;
@@ -357,7 +363,7 @@ static bool change_table(Proof *p, Slot *dst, Type type, bool insert) {
         return true;
     }
     if (dst->table == 1) return insert && new_table(p, dst, type, 1);
-    size_t bytes = insert ? table_bytes(type, count) : 0;
+    size_t bytes = insert ? table_bytes(p, dst, type, count) : 0;
     if (bytes < dst->table - 1) bytes = dst->table - 1;
     if (bytes > MAX_HEAP || !grow(p, dst, bytes, extent(count))) return false;
     dst->table = (uint32_t)bytes + 1;
@@ -368,13 +374,13 @@ static bool table_batch(Proof *p, Slot *dst, Type type, size_t count, size_t pre
     if (!count) return new_table(p, dst, type, 0);
     uint32_t capacity = table_capacity(count);
     if (!capacity) return false;
-    size_t bytes = table_storage(type, capacity).bytes;
+    size_t bytes = proven_table_layout(p, dst, type, capacity).bytes;
     if (bytes < previous) bytes = previous;
     Slot result = {.extent = extent(count)};
     if (bytes > MAX_HEAP || !reservation(p, bytes, &result.charge, NULL)) return false;
     result.table = (uint32_t)bytes + 1;
     if (capacity > TABLE_MINIMUM) {
-        size_t prior = table_storage(type, capacity / 2).bytes;
+        size_t prior = proven_table_layout(p, dst, type, capacity / 2).bytes;
         uint32_t charge;
         if (!reservation(p, prior, &charge, NULL) || !peak(p, (size_t)result.charge + charge)) return false;
     }

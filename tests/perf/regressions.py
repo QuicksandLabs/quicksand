@@ -268,6 +268,20 @@ int64 total=0
 for k in u {{total+=(int64)k}}
 print(u.len(),total,a.len(),b.len())
 """, f"{loops+loops//2} {(loops+loops//2)*(loops+loops//2+1)//2} {loops} {loops}\n".encode()),
+        "native-static-text-table": Case(f"""
+dict(str,int64) d={{"alpha":0,"beta":0}}
+for i in 1..{loops} {{d["alpha"]=(int64)i;d["beta"]=(int64)i*2}}
+int64 total=0
+for i in 1..{loops} {{total+=(d["alpha"] ?? 0)+(d["beta"] ?? 0)}}
+print(total,d.len(),d["alpha"],d["beta"])
+""", f"{3*loops*loops} 2 {loops} {2*loops}\n".encode()),
+        "native-static-wide-table": Case(f"""
+dict(utf16,int64) d={{utf16("hé😀"):0,utf16("βeta"):0}}
+for i in 1..{loops} {{d[utf16("hé😀")]=(int64)i;d[utf16("βeta")]=(int64)i*2}}
+int64 total=0
+for i in 1..{loops} {{total+=(d[utf16("hé😀")] ?? 0)+(d[utf16("βeta")] ?? 0)}}
+print(total,d.len(),d[utf16("hé😀")],d[utf16("βeta")])
+""", f"{3*loops*loops} 2 {loops} {2*loops}\n".encode()),
         "native-table-column-collect": Case(f"""
 dict(int64,int64) d={{}}
 for i in 1..{loops} {{d[(int64)i]=(int64)i*2}}
