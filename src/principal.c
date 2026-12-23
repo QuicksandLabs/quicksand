@@ -1055,7 +1055,7 @@ static unsigned principal_element(Inference *s, const PrincipalScope *scope, Nod
 }
 
 static const FlowBinding *principal_iteration_bindings(Inference *s, const PrincipalScope *scope,
-                                                       unsigned item, Token *first, Node *extra, bool write_value) {
+                                                       unsigned item, Token *first, Node *extra, bool write_value, bool copy_values) {
     TypeTermId types[MAX_ARGS];
     Token *names[MAX_ARGS] = {first};
     unsigned count = 1;
@@ -1076,9 +1076,10 @@ static const FlowBinding *principal_iteration_bindings(Inference *s, const Princ
         if (scope_parameter(scope->function, name) >= 0 || local_binding(locals, name))
             unsupported(name, "this iteration binding in principal inference");
         FlowBinding *binding = allocate(sizeof(*binding));
-        bool writable = write_value && j == 1;
+        bool table_value = write_value && j == 1;
+        bool writable = (table_value || copy_values) && !constant_name(name);
         *binding = (FlowBinding){.name = name, .type = types[j], .previous = locals,
-                                 .writable = writable, .table_value = writable};
+                                 .writable = writable, .table_value = table_value};
         locals = binding;
     }
     return locals;
@@ -1093,7 +1094,7 @@ static unsigned principal_generator(Inference *s, const PrincipalScope *scope, N
     for (;;) {
         if (depth >= PRINCIPAL_DEPTH) error(clause->token, "principal inference nesting limit reached");
         unsigned item = principal_element(s, &body, clause->b, clause->d, depth);
-        body.locals = principal_iteration_bindings(s, &body, item, clause->name, clause->d, false);
+        body.locals = principal_iteration_bindings(s, &body, item, clause->name, clause->d, false, false);
         if (clause->c) {
             unsigned filter = expression_type(s, &body, clause->c, depth + 1);
             type_require_subtype(s->solver, filter, type_boolean(), clause->c->token);
@@ -2789,7 +2790,13 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             if (!loop_clauses(driver, driver_state, bindings, n, depth)) return (ResultFlow){0};
             unsigned item = driver->iterate(driver_state, bindings, n->b, n->a, depth);
             if (item == flow_unknown) return (ResultFlow){0};
-            FlowBinding entry = {.name = name, .type = item, .previous = bindings};
+            // Ranges, consumed generator expressions and reverse iterators
+            // yield fresh lexical value bindings. Updating such a binding
+            // constrains its existing type, not the range/cursor or source.
+            bool copied = n->b->kind == RANGE || n->b->kind == GENERATOR ||
+                          reverse_iterator_expression(n->b);
+            FlowBinding entry = {.name = name, .type = item, .previous = bindings,
+                .writable = copied && !function->parallel && !constant_name(name)};
             const FlowBinding *scope = n->a ? driver->bind_iteration(driver_state, bindings, item, n) :
                                             is(name, "_") ? bindings : &entry;
             ResultFlow loop = driver->loop_body ? driver->loop_body(driver_state, scope, n->d->a, depth + 1, loops + 1) :
@@ -3001,7 +3008,9 @@ static const FlowBinding *symbolic_bind_iteration(void *state, const FlowBinding
         const FlowBinding *owner = local_binding(bindings, loop->b->a->token);
         write_value = owner && owner->writable && !owner->table_value;
     }
-    return principal_iteration_bindings(s->inference, &scope, item, loop->name, loop->a, write_value);
+    bool copied = !scope.function->parallel &&
+                  (loop->b->kind == GENERATOR || reverse_iterator_expression(loop->b));
+    return principal_iteration_bindings(s->inference, &scope, item, loop->name, loop->a, write_value, copied);
 }
 
 static bool symbolic_loop_bound(void *state, const FlowBinding *bindings, Node *n, unsigned depth) {

@@ -1476,6 +1476,41 @@ identity(bool x) { return x }
         invalid = self.report(parts + "bad() { let x = 3; return narrow(x) }", "bad", 1)
         self.assertIn(b"incompatible types in algebraic inference", invalid.stderr)
 
+    def test_iteration_value_bindings_keep_their_types_when_updated(self):
+        self.source("""
+noinline walk(int8 lo, int8 hi) {
+    int total = 0
+    for x in lo..hi {
+        x = 0
+        total += x
+    }
+    return total
+}
+noinline other(int high) {
+    total = 0
+    for x in (i for i in 1..high) {
+        if x == 2 { continue }
+        x += 10
+        total += x
+    }
+    for x in [1,2,3].reverse_iter() {
+        x += 100
+        total += x
+    }
+    return total
+}
+print(walk(-2,2),other(3))
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"0 330\n")
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        self.source("bad(int8 lo,int8 hi) { for x in lo..hi { x = 300 }; return 0 }\nprint(bad(1,2))")
+        self.assertIn(b"literal does not fit int8", self.command("run", "--require-algebraic-result", status=1).stderr)
+        self.source("bad() { for X in 1..2 { X = 0 }; return 0 }\nprint(bad())")
+        self.command("run", "--require-algebraic-result", status=1)
+
     def test_prefetch_and_split_reduction_are_principal_constraints(self):
         self.source("""
 noinline total(xs, int n) {
