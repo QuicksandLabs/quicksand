@@ -2633,9 +2633,11 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             };
             selected = lines[group][encoding];
         }
-    } else if (op->op == GET && e->function->storage[op->a].view_list_home)
-        selected = e->function->storage[op->dst].text_home == TEXT_HOME_SPAN ? rt_get_view_span : rt_get_view_list;
-    else if (op->op == STRING_OP && (op->imm & 255) == JOIN && e->function->storage[op->a].view_list_home) {
+    } else if (op->op == GET && e->function->storage[op->a].view_list_home) {
+        unsigned home = e->function->storage[op->dst].text_home;
+        selected = home == TEXT_HOME_SPAN ? rt_get_view_span :
+                   home == TEXT_HOME_SLICE ? rt_get_view_list_slice : rt_get_view_list;
+    } else if (op->op == STRING_OP && (op->imm & 255) == JOIN && e->function->storage[op->a].view_list_home) {
         bool wide = wide_string((op->imm >> 8) & ~LIST);
         bool header = e->function->storage[op->dst].text_home == TEXT_HOME_OWNED;
         selected = header ? (wide ? rt_join_view_list_header16 : rt_join_view_list_header) :
@@ -2659,6 +2661,18 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (op->op == STRING_OP || op->op == REDUCE || op->op == COUNT || op->op == TABLE_GET || row_operation(op))
         status = op->reasons != 0;
     if (status) location(e, op->token);
+    if (op->op == GET && e->function->storage[op->a].view_list_home) {
+        if (op->pins) preserve_pins(e, op->pins, false);
+        load_scalar(e, AX, op->b);
+        context(e);
+        address(e, SI, op->dst);
+        address(e, DX, op->a);
+        move_scalar(e, CX, AX, false);
+        load_constant(e, 8, (unsigned)op->imm);
+        invoke_helper(e, op, selected);
+        check(e, op->target);
+        return;
+    }
     unsigned depth = path_indices(op);
     bool output = op->op == POP || op->op == REMOVE;
     if (depth) {

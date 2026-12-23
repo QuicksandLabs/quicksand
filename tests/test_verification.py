@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from verification.run import claim_cache_command, native_claim_cache_available, commands, main, run_checked_command, run_command, verified
 from verification.proof_cache import ProofCache, local_sources
+from verification.value_inventory import inventory
 from verification.final_bytes import source_literal, source_arithmetic, source_identity, source_increment, source_binary_sum, source_binary_operation, source_choose, fixture, changed, model_environment, proof_batches, prove_batch, MODEL, LEAN_COMMIT
 
 
@@ -38,6 +39,20 @@ class Verification(unittest.TestCase):
         term=fixture(bytes([0,255,42]),(42,17),True,"minimum",source,("choose",))
         self.assertIn("ChooseProgramTheorem",term)
         self.assertIn("checkedChooseProgram minimum_checked",term)
+
+    def test_value_inventory_ignores_comments_and_literals(self):
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "src").mkdir()
+            (root / "runtime").mkdir()
+            (root / "src" / "layout.h").write_text('/* Value */ #define SIZE SLOT_SIZE\n')
+            (root / "runtime" / "types.c").write_text('Value x; const char *s="Value SLOT_SIZE"; // Value\n')
+            report = inventory(root)
+            self.assertEqual(report["totals"], {"Value": 1, "SLOT_SIZE": 1})
+            (root / "src" / "layout.h").write_text('#define SIZE 8\n')
+            (root / "runtime" / "types.c").write_text('uint64_t x;')
+            self.assertEqual(inventory(root)["totals"], {"Value": 0, "SLOT_SIZE": 0})
 
     def test_binary_sum_source_witness_and_certificate(self):
         source=b"noinline sum_two(int x, int y) { return x+y }\nmain() { return sum_two(40,2) }\n"
