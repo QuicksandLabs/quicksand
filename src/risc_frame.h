@@ -8,7 +8,9 @@ enum { R_REAL_FRAME = 496, R_TEXT_FRAME = 304, R_SEARCH_FRAME = 48 };
 typedef struct {
     uint64_t bits;
     unsigned offset, uses;
-    uint8_t reg, fp, real;
+    uint32_t array_count, array_root;
+    Type array_type;
+    uint8_t reg, fp, real, definitions;
     bool constant, written, pair, addressed;
 } RSlot;
 
@@ -39,6 +41,15 @@ static inline RFunction *r_callee(Risc *e, Instance *instance) {
     if (!instance || !instance->retained || instance->ordinal >= (unsigned)e->program->instance_count)
         fatal("invalid native call target");
     return e->functions + instance->ordinal;
+}
+
+/* Fixed scalar arrays occupy their payload directly in this native frame.
+ * Array slots are compiler layout facts, not runtime pointer/count cells. */
+static inline bool r_fixed_array_type(Type type) {
+    Type item = element(type);
+    return (type & LIST) && list_depth(type) == 1 &&
+           (integer(item) || floating(item) || unqualified(item) == BOOL) &&
+           element_bytes(item) <= 8;
 }
 
 static inline RRegister r_reg(RSlot slot, unsigned part) {

@@ -393,6 +393,14 @@ const char *native_decision(Program *p, Instruction *op) {
         switch (op->op) {
         case INVOKE: return inline_call(op) ? "inline" : p->arch == ARCH_AARCH64 ? "bl" : "jal or jalr";
         case MATH: case INTRINSIC: return risc_real_operation(p, op);
+        case ARRAY_STORAGE:
+            if (!op->contract && (stack_type(op) & LIST) && list_depth(stack_type(op)) == 1 &&
+                element_bytes(element(stack_type(op))) <= 8 && !(op->imm & PACK_OWNED))
+                return format("%zu-byte direct fixed-array stack payload, no descriptor",
+                              (size_t)(op->imm >> 32) * element_bytes(element(stack_type(op))));
+            return NULL;
+        case REDUCE:
+            return (instruction_type(op->imm) & LIST) ? "direct fixed-array integer reduction" : NULL;
         case VIEW:
             if (wide_string(instruction_type(op->imm))) return "UTF-16 view, check surrogate boundaries";
             if (unqualified(instruction_type(op->imm)) == UTF8) return "UTF-8 view, check code point boundaries";

@@ -102,19 +102,22 @@ static void advance(Risc *e, Instruction *op, RRegister dst, RRegister p, unsign
 
 static void cursor(Risc *e, RFunction *f, Instruction *op) {
     Type type = instruction_type(op->imm);
-    unsigned width = (unsigned)text_width(type);
-    if (!string(type) && op->op != ITER_BEGIN) r_unsupported(e, op->token, "this sequence");
+    RSlot source = f->slots[op->a];
+    bool fixed = source.array_count != 0;
+    if (fixed) type = source.array_type;
+    unsigned width = fixed ? element_bytes(element(type)) : (unsigned)text_width(type);
+    if (!fixed && !string(type) && op->op != ITER_BEGIN) r_unsupported(e, op->token, "this sequence");
     RRegister dst = r_destination(f, op->dst, RR_T2);
     switch (op->op) {
     case ITER_BEGIN:
         dst = r_read(e, f, op->a, 0, RR_T0);
-        if (!f->slots[op->a].pair) r_unsupported(e, op->token, "this sequence cursor");
+        if (!fixed && !source.pair) r_unsupported(e, op->token, "this sequence cursor");
         break;
     case ITER_END: {
         RRegister data = r_read(e, f, op->a, 0, RR_T0);
         RRegister len = r_length(e, f, op->a, RR_T1);
-        if (width == 2) {
-            r_shift(e, LEFT, RR_T1, len, 1);
+        if (width > 1) {
+            r_shift(e, LEFT, RR_T1, len, (unsigned)__builtin_ctz(width));
             len = RR_T1;
         }
         r_binary(e, ADD, dst, data, len);
@@ -126,11 +129,160 @@ static void cursor(Risc *e, RFunction *f, Instruction *op) {
     case ITER_LOAD: {
         RRegister p = r_read(e, f, op->b, 0, RR_T0);
         r_memory(e, true, width, dst, p, op->cursor_bytes);
+        Type item = element(type);
+        if (fixed && integer(item) && !unsigned_type(item) && width < 8)
+            r_extend(e, dst, dst, width * 8, false);
         break;
     }
     default: fatal("invalid cursor operation");
     }
     r_write(e, f, op->dst, 0, dst);
+}
+
+static void fixed_array_copy(Risc *e, RFunction *f, int dst, int src) {
+    RSlot out = f->slots[dst], in = f->slots[src];
+    unsigned width = element_bytes(element(out.array_type));
+    if (!out.array_count || out.array_count != in.array_count ||
+        out.array_type != in.array_type) fatal("incompatible fixed array homes");
+    if (out.array_root == in.array_root) return;
+    if (out.array_count <= 4) {
+        for (unsigned j = 0; j < out.array_count; ++j) {
+            r_memory(e, true, width, RR_T0, RR_SP, in.offset + j * width);
+            r_memory(e, false, width, RR_T0, RR_SP, out.offset + j * width);
+        }
+        return;
+    }
+    r_step(e, RR_T0, RR_SP, (int)in.offset);
+    r_step(e, RR_T1, RR_SP, (int)out.offset);
+    r_load(e, RR_T2, out.array_count);
+    Label *loop = r_label();
+    r_bind(e, loop);
+    r_memory(e, true, width, RR_T3, RR_T0, 0);
+    r_memory(e, false, width, RR_T3, RR_T1, 0);
+    r_step(e, RR_T0, RR_T0, (int)width);
+    r_step(e, RR_T1, RR_T1, (int)width);
+    r_step(e, RR_T2, RR_T2, -1);
+    r_branch(e, RC_NE, RR_T2, RR_ZERO, loop);
+}
+
+static void fixed_array_storage(Risc *e, RFunction *f, Instruction *op) {
+    RSlot out = f->slots[op->dst];
+    unsigned width = element_bytes(element(out.array_type));
+    switch (array_mode(op->imm)) {
+    case ARRAY_VALUES:
+        for (unsigned j = 0; j < out.array_count; ++j) {
+            RRegister bits = r_read(e, f, op->a + (int)j, 0, RR_T0);
+            r_memory(e, false, width, bits, RR_SP, out.offset + j * width);
+        }
+        return;
+    case ARRAY_COPY:
+        fixed_array_copy(e, f, op->dst, op->a);
+        return;
+    case ARRAY_ZERO:
+        if (out.array_count <= 4) {
+            for (unsigned j = 0; j < out.array_count; ++j)
+                r_memory(e, false, width, RR_ZERO, RR_SP, out.offset + j * width);
+        } else {
+            r_step(e, RR_T0, RR_SP, (int)out.offset);
+            r_load(e, RR_T1, out.array_count);
+            Label *loop = r_label();
+            r_bind(e, loop);
+            r_memory(e, false, width, RR_ZERO, RR_T0, 0);
+            r_step(e, RR_T0, RR_T0, (int)width);
+            r_step(e, RR_T1, RR_T1, -1);
+            r_branch(e, RC_NE, RR_T1, RR_ZERO, loop);
+        }
+        return;
+    default: fatal("invalid fixed array storage");
+    }
+}
+
+static void fixed_array_index(Risc *e, RFunction *f, Instruction *op) {
+    bool store = op->op == SET;
+    int source = store ? op->dst : op->a;
+    RSlot array = f->slots[source];
+    Type item = element(array.array_type);
+    unsigned width = element_bytes(item);
+    RRegister index = r_read(e, f, op->b, 0, RR_T0);
+    if ((op->imm & RELATIVE) || (op->reasons & (1u << P_INDEX))) {
+        r_load(e, RR_T1, array.array_count);
+        if (op->imm & RELATIVE) {
+            r_binary(e, ADD, RR_T0, index, RR_T1);
+            index = RR_T0;
+        }
+        if (op->reasons & (1u << P_INDEX))
+            r_branch(e, RC_AT_LEAST, index, RR_T1, r_failure(e, op->token, P_INDEX));
+    }
+    if (op->op == CHECK_INDEX) return;
+    if (width > 1) {
+        r_shift(e, LEFT, RR_T0, index, (unsigned)__builtin_ctz(width));
+        index = RR_T0;
+    }
+    r_step(e, RR_T3, RR_SP, (int)array.offset);
+    r_binary(e, ADD, RR_T3, RR_T3, index);
+    if (store) {
+        r_memory(e, false, width, r_read(e, f, op->a, 0, RR_T2), RR_T3, 0);
+        return;
+    }
+    RRegister dst = r_destination(f, op->dst, RR_T2);
+    r_memory(e, true, width, dst, RR_T3, 0);
+    if (integer(item) && !unsigned_type(item) && width < 8) r_extend(e, dst, dst, width * 8, false);
+    r_write(e, f, op->dst, 0, dst);
+}
+
+static void fixed_array_reduce(Risc *e, RFunction *f, Instruction *op) {
+    RSlot array = f->slots[op->a];
+    Type item = element(array.array_type);
+    unsigned width = element_bytes(item), bits = width * 8;
+    unsigned method = (unsigned)(op->imm >> 8) & 255;
+    bool uns = unsigned_type(item), sum = method == SUM;
+    Label *loop = r_label(), *done = r_label();
+    Label *fail = sum && (op->reasons & (1u << P_OVERFLOW)) ?
+                  r_failure(e, op->token, P_OVERFLOW) : NULL;
+    r_step(e, RR_T0, RR_SP, (int)array.offset);
+    r_load(e, RR_T1, sum ? array.array_count : array.array_count - 1);
+    if (sum) r_load(e, RR_T2, 0);
+    else {
+        r_memory(e, true, width, RR_T2, RR_T0, 0);
+        if (!uns && width < 8) r_extend(e, RR_T2, RR_T2, bits, false);
+        r_step(e, RR_T0, RR_T0, (int)width);
+        r_branch(e, RC_EQ, RR_T1, RR_ZERO, done);
+    }
+    r_bind(e, loop);
+    r_memory(e, true, width, RR_T3, RR_T0, 0);
+    if (!uns && width < 8) r_extend(e, RR_T3, RR_T3, bits, false);
+    if (sum) {
+        if (fail && bits == 64 && e->arm) r_checked(e, ADD, RR_T4, RR_T2, RR_T3, uns, fail);
+        else {
+            r_binary(e, ADD, RR_T4, RR_T2, RR_T3);
+            if (bits < 64) {
+                r_extend(e, RR_T5, RR_T4, bits, uns);
+                if (fail) r_branch(e, RC_NE, RR_T4, RR_T5, fail);
+                r_move(e, RR_T4, RR_T5);
+            } else if (fail) {
+                if (uns) r_branch(e, RC_BELOW, RR_T4, RR_T2, fail);
+                else {
+                    r_binary(e, BIT_XOR, RR_T5, RR_T2, RR_T4);
+                    r_binary(e, BIT_XOR, RR_T3, RR_T3, RR_T4);
+                    r_binary(e, BIT_AND, RR_T5, RR_T5, RR_T3);
+                    r_branch(e, RC_LT, RR_T5, RR_ZERO, fail);
+                }
+            }
+        }
+        r_move(e, RR_T2, RR_T4);
+    } else {
+        Label *keep = r_label();
+        RCondition less = uns ? RC_BELOW : RC_LT;
+        if (method == MINIMUM) r_branch(e, less, RR_T2, RR_T3, keep);
+        else r_branch(e, less, RR_T3, RR_T2, keep);
+        r_move(e, RR_T2, RR_T3);
+        r_bind(e, keep);
+    }
+    r_step(e, RR_T0, RR_T0, (int)width);
+    r_step(e, RR_T1, RR_T1, -1);
+    r_branch(e, RC_NE, RR_T1, RR_ZERO, loop);
+    r_bind(e, done);
+    r_write(e, f, op->dst, 0, RR_T2);
 }
 
 static void index_text(Risc *e, RFunction *f, Instruction *op) {
@@ -215,8 +367,13 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
         }
         break;
     case TEXT: case TEXT16: literal(e, f, op); break;
+    case ARRAY_STORAGE: fixed_array_storage(e, f, op); break;
     case COPY:
         if (op->dst == op->a) return;
+        if (f->slots[op->dst].array_count) {
+            fixed_array_copy(e, f, op->dst, op->a);
+            break;
+        }
         for (unsigned k = 0; k <= (unsigned)string(op->imm); ++k) {
             RRegister value = r_read(e, f, op->a, k, RR_T0);
             r_write(e, f, op->dst, k, value);
@@ -232,7 +389,12 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
         break;
     case STRING_OP: r_text_method(e, f, op); break;
     case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT: cursor(e, f, op); break;
-    case GET: case CHECK_INDEX: index_text(e, f, op); break;
+    case GET: case CHECK_INDEX:
+        if (f->slots[op->a].array_count) fixed_array_index(e, f, op);
+        else index_text(e, f, op);
+        break;
+    case SET: fixed_array_index(e, f, op); break;
+    case REDUCE: fixed_array_reduce(e, f, op); break;
     case POINTER_ADDRESS: case POINTER_OFFSET: case POINTER_LOAD: case POINTER_STORE:
         pointer(e, f, op);
         break;

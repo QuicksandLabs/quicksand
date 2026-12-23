@@ -23,6 +23,79 @@ class CrossInteger(CrossCase):
     test_dynamic_floor_and_nearest_ties_to_even = test_units.Units.test_dynamic_floor_and_nearest_ties_to_even
     test_wide_exact_rational_rounding_against_python = test_units.Units.test_wide_exact_rational_rounding_against_python
 
+    def test_fixed_scalar_array_payloads_and_dynamic_indices(self):
+        self.source("""
+noinline indexed(int n,int x) {
+    int a[3]=[1,x,3]
+    a[n] += 2
+    return a[n]+a.len()
+}
+noinline copy_local(int n,int x) {
+    int8 a[5]=[-1,2,-3,4,5]
+    int8 b[5]=a
+    b[n]=(int8)x
+    return (int)a[n]*100 + (int)b[n]
+}
+noinline zero(int n) {
+    uint16 a[65]=0
+    a[n]=513
+    return (int)a[n]+(int)a[0]+a.len()
+}
+noinline real(int n,double x) {
+    double a[3]=[1.25,x,3.5]
+    a[n] += 2.0
+    return a[n]+a[0]
+}
+print(indexed(1,4),indexed(2,4),copy_local(2,7),zero(64),real(1,4.5))
+match indexed(3,4) { ok(v) => print(v) panic(e) => print(e) }
+match indexed(-1,4) { ok(v) => print(v) panic(e) => print(e) }
+""")
+        expected = b"9 8 -293 578 7.75\nOutOfBounds\nOutOfBounds\n"
+        self.assertEqual(self.command("run").stdout, expected)
+        for target in TARGETS:
+            with self.subTest(target=target):
+                image, _ = self.build(target, "--asm", "--no-cache", "-j1")
+                self.assertEqual(self.build(target, "-j4")[0], image)
+                self.expect(target, expected)
+                stack = self.command("stack", "--target=" + target).stdout
+                self.assertIn(b"zero: frame 144 bytes", stack)
+                lower = self.command("lower", "--target=" + target).stdout
+                self.assertIn(b"130-byte direct fixed-array stack payload, no descriptor", lower)
+
+    def test_fixed_scalar_array_iteration_and_checked_reductions(self):
+        self.source("""
+noinline measure(int n,int x) {
+    int8 a[5]=[-1,2,-3,4,5]
+    a[n]=(int8)x
+    total=0
+    for v in a { total += (int)v }
+    return total + (int)sum(a) + (int)(a.min() ?? 0) + (int)(a.max() ?? 0)
+}
+noinline overflow(int64 x) {
+    int64 a[2]=[x,1]
+    return sum(a)
+}
+noinline overflow8(int8 x) {
+    int8 a[2]=[x,10]
+    return sum(a)
+}
+noinline zero_large(int n) {
+    int a[4097]=0
+    a[n]=7
+    return a[n]+a[0]+a.len()
+}
+print(measure(2,7),measure(3,-4),zero_large(4096))
+match overflow(9223372036854775807) { ok(v) => print(v) panic(e) => print(e) }
+match overflow8(120) { ok(v) => print(v) panic(e) => print(e) }
+""")
+        expected = b"40 -1 4104\nIntegerOverflow\nIntegerOverflow\n"
+        self.assertEqual(self.command("run").stdout, expected)
+        for target in TARGETS:
+            with self.subTest(target=target):
+                image, _ = self.build(target, "--asm", "--no-cache")
+                self.assertEqual(self.build(target)[0], image)
+                self.expect(target, expected)
+
     def test_quantity_abi_and_shared_product_kernel(self):
         self.output("""
 int64(ms) panic relay(int64(ms) wait) { return wait + 1ms }

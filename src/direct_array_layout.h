@@ -18,4 +18,13 @@ static inline bool direct_array_bytes(size_t count, size_t width, size_t *bytes)
     *bytes = (count * width + 15) & ~(size_t)15;
     return true;
 }
+/* Native word-aligned stack frames may use the smaller eight-byte
+ * rounding without reserving any array descriptor. */
+static inline bool direct_array_words(size_t count, size_t width, size_t *words) {
+    size_t bytes;
+    if (!direct_array_bytes(count, width, &bytes)) return false;
+    *words = (count * width + 7) / 8;
+    return true;
+}
+
 #endif

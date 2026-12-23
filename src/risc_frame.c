@@ -1,4 +1,5 @@
 #include "risc_frame.h"
+#include "direct_array_layout.h"
 #include "generic.h"
 #include "risc_float.h"
 #include "native_ops.h"
@@ -87,6 +88,31 @@ static void note(RFunction *f, int slot) {
     if (slot) ++f->slots[slot].uses;
 }
 
+static void array_home(Risc *e, RFunction *f, Instruction *op, Type type, uint32_t count, unsigned root) {
+    size_t words;
+    if (!r_fixed_array_type(type) || !direct_array_words(count, element_bytes(element(type)), &words))
+        r_unsupported(e, op->token, "this fixed scalar array layout");
+    RSlot *slot = f->slots + op->dst;
+    if (slot->written && (!slot->array_count || slot->array_type != type ||
+                          slot->array_count != count || slot->array_root != root))
+        r_unsupported(e, op->token, "changing the native fixed array layout");
+    slot->array_count = count;
+    slot->array_type = type;
+    slot->array_root = root;
+    slot->addressed = slot->written = true;
+    slot->constant = false;
+    ++slot->uses;
+}
+
+static bool last_fixed_move(RFunction *f, Instruction *op) {
+    Instruction *drop = op->next;
+    return f->slots[op->a].definitions == 1 && f->slots[op->dst].definitions == 1 &&
+           op->a != op->dst && drop && drop->op == DROP && drop->dst == op->a &&
+           op->profile == drop->profile && !op->target && !drop->target &&
+           !op->reasons && !drop->reasons && !op->pins && !drop->pins &&
+           !op->inactive && !drop->inactive;
+}
+
 static void observe(Risc *e, RFunction *f, Instruction *op) {
     if (omitted_check(op) || op->op == DROP) return;
     if (op->dispatch && op->callee && op->callee->function->count && callable_view_rule(op->callee->args[0]))
@@ -144,7 +170,46 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
     case POINTER_LOAD: case POINTER_OFFSET: case POINTER_STORE:
         if (op->imm > INT32_MAX / 8) fatal("invalid pointer field offset");
         break;
+    case ARRAY_STORAGE: {
+        Type type = instruction_type(op->imm);
+        uint32_t count = (uint32_t)(op->imm >> 32);
+        unsigned mode = array_mode(op->imm);
+        if (op->contract || (op->imm & (PACK_OWNED | PACK_LAZY)) ||
+            (mode != ARRAY_VALUES && mode != ARRAY_ZERO && mode != ARRAY_COPY))
+            r_unsupported(e, op->token, "this fixed array storage");
+        array_home(e, f, op, type, count, (unsigned)op->dst);
+        if (mode == ARRAY_VALUES) {
+            if (!op->a || count > MAX_ARGS) fatal("invalid fixed array initializer");
+            for (unsigned j = 0; j < count; ++j) note(f, op->a + (int)j);
+        } else if (mode == ARRAY_COPY) {
+            RSlot source = f->slots[op->a];
+            if (source.array_count != count || source.array_type != type)
+                r_unsupported(e, op->token, "copying into a fixed scalar array");
+            note(f, op->a);
+        }
+        if (op->target) e->recover = f->calls = f->handlers = true;
+        return;
+    }
+    case SET:
+        if (!f->slots[op->dst].array_count || path_indices(op) ||
+            f->slots[op->dst].array_type != instruction_type(op->imm))
+            r_unsupported(e, op->token, "this mutable collection storage");
+        note(f, op->dst);
+        note(f, op->a);
+        note(f, op->b);
+        if (op->target) e->recover = f->calls = f->handlers = true;
+        return;
     case COPY:
+        if (f->slots[op->a].array_count) {
+            RSlot source = f->slots[op->a];
+            if (source.array_type != (Type)op->imm)
+                r_unsupported(e, op->token, "converting a fixed scalar array");
+            unsigned root = last_fixed_move(f, op) ? source.array_root : (unsigned)op->dst;
+            if (op->a == op->dst) return;
+            array_home(e, f, op, source.array_type, source.array_count, root);
+            note(f, op->a);
+            return;
+        }
         if (!basic(op->imm)) r_unsupported(e, op->token, "copying this value");
         pair = string(op->imm);
         break;
@@ -162,6 +227,14 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
             r_unsupported(e, op->token, "this string method");
         if (method >= STRIP && method <= RSTRIP && op->b) f->calls = true;
         pair = method != STARTS && method != ENDS;
+        break;
+    }
+    case REDUCE: {
+        RSlot source = f->slots[op->a];
+        unsigned method = (unsigned)(op->imm >> 8) & 255;
+        if (!source.array_count || !integer(element(source.array_type)) ||
+            (op->imm >> 16) || (method != SUM && method != MINIMUM && method != MAXIMUM))
+            r_unsupported(e, op->token, "this fixed array reduction");
         break;
     }
     case CONSTANT: case CONVERT: case MATH: case COMPARE: case INTRINSIC:
@@ -199,6 +272,7 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
     note(f, op->c);
     if (op->dst) {
         RSlot *slot = f->slots + op->dst;
+        if (slot->array_count) r_unsupported(e, op->token, "overwriting a fixed scalar array");
         if (!f->calls) {
             Type type = UNKNOWN;
             if (op->op == MATH || op->op == UNIT_SCALE) type = unqualified(op->imm & 255);
@@ -218,6 +292,11 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
 }
 
 static void assign(Risc *e, RFunction *f) {
+    // A move may share one payload only when both slot definitions are
+    // unique. A later reinitialization must not overwrite the moved value.
+    for (Instruction *op = f->first; op; op = op->next)
+        if ((op->op == ARRAY_STORAGE || op->op == COPY) && op->dst &&
+            f->slots[op->dst].definitions < 2) ++f->slots[op->dst].definitions;
     for (Instruction *op = f->first; op; op = op->next) observe(e, f, op);
     int n = native_body(f->instance)->slots;
     unsigned next = 0, limit = f->calls ? 10 : 8;
@@ -247,9 +326,24 @@ static void assign(Risc *e, RFunction *f) {
     for (int j = 1; j < n; ++j) {
         RSlot *slot = f->slots + j;
         if (slot->reg || slot->fp || slot->constant || (!slot->uses && !slot->written)) continue;
-        slot->offset = words * 8;
-        words += 1 + slot->pair;
+        if (slot->array_count) {
+            if (slot->array_root != (unsigned)j) continue;
+            size_t payload_words;
+            if (!direct_array_words(slot->array_count, element_bytes(element(slot->array_type)), &payload_words))
+                fatal("invalid fixed array payload");
+            if (words > (unsigned)(INT32_MAX / 8 - 2) || payload_words > (size_t)(INT32_MAX / 8 - 2) - words)
+                r_unsupported(e, f->instance->function->name, "this fixed array frame size");
+            slot->offset = words * 8;
+            words += (unsigned)payload_words;
+        } else {
+            if (words > (unsigned)(INT32_MAX / 8 - 4))
+                r_unsupported(e, f->instance->function->name, "this native frame size");
+            slot->offset = words * 8;
+            words += 1 + slot->pair;
+        }
     }
+    for (int j = 1; j < n; ++j)
+        if (f->slots[j].array_count) f->slots[j].offset = f->slots[f->slots[j].array_root].offset;
     f->frame = (words * 8 + 15) & ~15u;
     e->program->risc[f->instance->ordinal].frame = f->frame;
 }
@@ -325,6 +419,12 @@ void r_prepare(Risc *e) {
 RRegister r_read(Risc *e, RFunction *f, int slot, unsigned part, RRegister scratch) {
     if (!slot) fatal("missing native source");
     RSlot in = f->slots[slot];
+    if (in.array_count) {
+        if (part > 1 || !in.written) fatal("invalid fixed array source");
+        if (part) r_load(e, scratch, in.array_count);
+        else r_step(e, scratch, RR_SP, (int)in.offset);
+        return scratch;
+    }
     if (!in.written || part > in.pair) fatal("invalid native source");
     if (in.reg) return r_reg(in, part);
     if (in.fp) r_from_float(e, scratch, in.fp - 1, in.real == F32);
@@ -338,7 +438,7 @@ RRegister r_read(Risc *e, RFunction *f, int slot, unsigned part, RRegister scrat
 void r_write(Risc *e, RFunction *f, int slot, unsigned part, RRegister source) {
     if (!slot) fatal("missing native destination");
     RSlot out = f->slots[slot];
-    if (out.constant || !out.written || part > out.pair) fatal("invalid native destination");
+    if (out.array_count || out.constant || !out.written || part > out.pair) fatal("invalid native destination");
     if (out.fp) r_to_float(e, out.fp - 1, source, out.real == F32);
     else if (out.reg) r_move(e, r_reg(out, part), source);
     else r_memory(e, false, 8, source, RR_SP, out.offset + 8 * part);
