@@ -478,6 +478,7 @@ static void assignment(Check *s, Node *n) {
     if (declared && (declared != var->ref.type || shape != var->ref.shape ||
                      (string(declared) && n->text_access != var->ref.access)))
         error(name, "reassignment changes the binding type");
+    unsigned previous_write = var->written_at;
     writable(s, var, name, true);
     Ref old = var->ref;
     if (old.shape) {
@@ -485,7 +486,16 @@ static void assignment(Check *s, Node *n) {
         store_value(s, var, name, NULL, input);
         return;
     }
-    if (string(old.type) && !var->collection && !var->owner && text_update(s, n, var)) return;
+    if (string(old.type) && !var->collection && !var->owner) {
+        /* A growth operation first reads its operands, then mutates the
+           source. Permit a view's final read in those operands. Later reads
+           still see the new write epoch, including on the next iteration. */
+        unsigned write = var->written_at;
+        var->written_at = previous_write;
+        bool grew = text_update(s, n, var);
+        var->written_at = grew ? ++s->write_clock : write;
+        if (grew) return;
+    }
     if (update && var->collection) old = value(s, place, UNKNOWN);
     Instruction *before = s->instance->last;
     Ref v;

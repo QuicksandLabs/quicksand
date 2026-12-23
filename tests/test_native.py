@@ -989,6 +989,25 @@ grow(true)
         self.assertIn(b"<rt_clone_native_text16>", listing)
         self.assertEqual(self.command("run").stdout, "𐐨|a𐐨b𐐨|6\n𐐨|x𐐨y𐐨|6\n".encode())
 
+    def test_native_last_use_view_during_growth(self):
+        code = """
+noinline grow(str first, str second) {
+    mut growable(str) text = first + second
+    let view = text[1:3]
+    text += view
+    print(text)
+}
+grow("abc","de")
+"""
+        self.source(code)
+        self.assertEqual(self.command("run").stdout, b"abcdebc\n")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_extend_text_spans>", listing)
+        self.assertNotIn(b"<rt_clone_native_text>", listing)
+        (self.work / "main").unlink(missing_ok=True)
+        self.reject(code.replace("print(text)", "print(text, view)"),
+                    "cannot be used after its source")
+
     def test_native_wide_predicates_preserve_code_unit_semantics(self):
         self.source("""
 noinline inspect(tainted utf16 text, utf16 query) {
