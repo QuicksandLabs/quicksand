@@ -79,6 +79,22 @@ print(trigger(items[0],5),chain(items,5),tuple_chain(pair,5))
                 self.assertIn(b"int",out)
                 self.assertEqual(self.command("run","--check-principal",name).stdout,b"6 7 7\n")
 
+    def test_callable_fields_preserve_nested_argument_and_result_arrows(self):
+        source = """
+dataclass Ops { fn(fn(int) -> int panic, int) -> int panic run }
+dataclass Factory { fn() -> fn(int) -> int panic make }
+inc(int x) { return x+1 }
+call_with(fn(int) -> int panic f,int x) { return f(x) }
+fn(int) -> int panic make() { return inc }
+execute(Ops ops,int x) { return ops.run(inc,x) }
+factory_call(Factory f,int x) { return f.make()(x) }
+print(execute(Ops(call_with),4),factory_call(Factory(make),8))
+"""
+        for name in ("execute","factory_call"):
+            with self.subTest(name=name):
+                self.assertIn(b"int",self.report(source,name).stdout)
+                self.assertEqual(self.command("run","--check-principal",name).stdout,b"5 9\n")
+
     def test_callable_field_constraints_reject_invalid_application(self):
         prefix = "dataclass Item { fn(int) -> int panic action }\n"
         self.assertIn(b"expects 1 arguments",
