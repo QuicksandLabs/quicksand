@@ -2362,6 +2362,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     case TASK_SPAWN: {
         Instance *worker = op->callee;
         unsigned layout = (unsigned)worker->arguments | ((unsigned)worker->results << 16);
+        if (worker->task_word_packet && worker->task_reason_values) layout |= TASK_LAYOUT_REASON_VALUES;
         if (owned_type(worker->result) || (record(worker->result) && !worker->task_word_packet) ||
             worker->needs_cleanup || has_pending_tasks(worker) ||
             (worker->reason_mask & ((1u << E_CUSTOM) | (1u << P_CUSTOM)))) layout |= TASK_STATE;

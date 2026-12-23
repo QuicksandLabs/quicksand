@@ -670,4 +670,12 @@ theorem taskWordArgumentOffset (arguments results argumentIndex : Nat)
     (inBounds : argumentIndex < arguments) :
     argumentIndex * 8 + 8 ≤ arguments * 8 ∧ arguments * 8 ≤ (arguments + results) * 8 := by omega
 
+theorem compactTaskDiagnosticSavings (arguments : Nat) :
+    2 * 48 + (arguments + 1) * 8 = 2 * 16 + (arguments + 1) * 8 + 64 := by omega
+
+theorem taskReasonPayloadAfterResult (arguments results wordBytes : Nat)
+    (index : Nat) (inBounds : index < results) :
+    (arguments + index + 1) * wordBytes ≤ (arguments + results) * wordBytes :=
+  Nat.mul_le_mul_right wordBytes (by omega)
+
 end Quicksand

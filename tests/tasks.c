@@ -7,6 +7,7 @@
 #include <time.h>
 
 void rt_catch(State *s, Value *dst);
+int rt_fail(State *s, Value *unused, Value *reason, Value *other, unsigned problem);
 
 enum { VALUE_TASK = (1u << 16) | 1, TOTAL = 16001 };
 static atomic_uint calls;
@@ -121,6 +122,68 @@ static void check_remote_word(State *s, bool word_only) {
     atomic_store_explicit(&remote_release, 1, memory_order_release);
     TaskWord result = (word_only ? rt_task_await_words_only : rt_task_await_word)(s, &handle);
     assert(!result.status && result.bits == 42 && !handle.bits);
+}
+
+static int word_custom(State *s, Value *out, Value *args) {
+    (void)out;
+    (void)args;
+    Value message = literal("task detail");
+    return rt_fail(s, NULL, &message, NULL, P_CUSTOM);
+}
+
+static int word_owned_custom(State *s, Value *out, Value *args) {
+    (void)out;
+    (void)args;
+    static const char message[] = "owned task detail";
+    Value reason = {0};
+    if (allocate_value(s, &reason, sizeof(message)-1, STR)) return ERROR;
+    reason.length = sizeof(message)-1;
+    for (unsigned j = 0; j < sizeof(message)-1; ++j) data(reason)[j] = (unsigned char)message[j];
+    int status = rt_fail(s, NULL, &reason, NULL, E_CUSTOM);
+    release(reason);
+    return status;
+}
+
+static void check_compact_diagnostics(State *s, bool word_only) {
+    int (*spawn)(State *, uint64_t *, const uint64_t *, Entry, unsigned) =
+        word_only ? rt_task_spawn_words_raw : rt_task_spawn_word_raw;
+    TaskWord (*await)(State *, uint64_t *) =
+        word_only ? rt_task_await_words_raw : rt_task_await_word_raw;
+    enum { COUNT = 513, PAIR = (1u << 16) | 2 };
+    uint64_t handles[COUNT] = {0}, input[2] = {5, 8};
+    size_t charged[2] = {0};
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        drain_heap(s);
+        size_t before = s->heap;
+        unsigned layout = PAIR | (pass ? TASK_LAYOUT_REASON_VALUES : 0);
+        for (unsigned j = 0; j < COUNT; ++j) assert(!spawn(s, handles+j, input, word_pair, layout));
+        charged[pass] = s->heap - before;
+        for (unsigned j = COUNT; j; --j) {
+            TaskWord result = await(s, handles+j-1);
+            assert(!result.status && result.bits == 13 && !handles[j-1]);
+        }
+    }
+    assert(charged[0] < charged[1]);
+    Value reason = {0};
+    assert(!spawn(s, handles, input, word_custom, VALUE_TASK | TASK_LAYOUT_REASON_VALUES));
+    TaskWord result = await(s, handles);
+    assert(result.status == PANIC && s->problem == P_CUSTOM && !handles[0]);
+    rt_catch(s, &reason);
+    assert(reason.length == 11);
+    for (unsigned j = 0; j < 11; ++j) assert(data(reason)[j] == (unsigned char)"task detail"[j]);
+    release(reason);
+    reason = (Value){0};
+    assert(!spawn(s, handles, input, word_custom, VALUE_TASK));
+    result = await(s, handles);
+    assert(result.status == ERROR && s->problem == E_DENIED && !handles[0]);
+    rt_catch(s, NULL);
+    assert(!spawn(s, handles, input, word_owned_custom, VALUE_TASK | TASK_STATE | TASK_LAYOUT_REASON_VALUES));
+    result = await(s, handles);
+    assert(result.status == ERROR && s->problem == E_CUSTOM && !handles[0]);
+    rt_catch(s, &reason);
+    assert(reason.length == 17);
+    for (unsigned j = 0; j < 17; ++j) assert(data(reason)[j] == (unsigned char)"owned task detail"[j]);
+    release(reason);
 }
 
 static void check_word_jobs(State *s) {
@@ -244,6 +307,7 @@ void task_tests(State *s, unsigned workers) {
     s->work = INT64_MAX;
     check_word_jobs(s);
     if (workers > 1) check_remote_word(s, false);
+    check_compact_diagnostics(s, false);
     uint64_t pair[2] = {7, 9}, error_line = 93;
     Value mixed[2] = {number(14), number(28)};
     assert(!rt_task_spawn_word(s, &child, pair, word_pair, (1u << 16) | 2));
@@ -256,6 +320,7 @@ void task_tests(State *s, unsigned workers) {
     assert(!frame.duties && !s->tasks && !s->heap && !s->stack);
     assert(!rt_scheduler_open_words_only(s, &handle, &count, &node, MAX_STACK));
     if (workers > 1) check_remote_word(s, true);
+    check_compact_diagnostics(s, true);
     uint64_t guarded[3] = {UINT64_C(0x1122334455667788), 0, UINT64_C(0xfedcba9876543210)};
     assert(!rt_task_spawn_words_raw(s, guarded + 1, pair, word_pair, (1u << 16) | 2));
     assert(guarded[0] == UINT64_C(0x1122334455667788) && guarded[1] &&

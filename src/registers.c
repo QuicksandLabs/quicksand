@@ -1550,6 +1550,26 @@ static void reset_task_storage(Instance *i) {
     i->reads_cpu = 0;
 }
 
+static bool task_custom_reasons(Instance *i, unsigned depth) {
+    enum { VISITING = 1, NO_CUSTOM, CUSTOM };
+    unsigned custom = (1u << E_CUSTOM) | (1u << P_CUSTOM);
+    if (!i || depth >= MAX_DEPTH || i->compact_visit == VISITING) return true;
+    if (i->compact_visit) return i->compact_visit == CUSTOM;
+    i->compact_visit = VISITING;
+    bool needed = ((i->reason_mask | i->function->reason_mask) & custom) ||
+                  i->external_imports || i->external_variant || i->entry_dispatch;
+    for (Resource *r = i->resources; r && !needed; r = r->next)
+        if (r->cleanup) needed = task_custom_reasons(r->cleanup, depth + 1);
+    for (Instruction *op = i->first; op && !needed; op = op->next) {
+        if ((op->reasons & custom) || (op->op == FAIL && (op->imm == E_CUSTOM || op->imm == P_CUSTOM)))
+            needed = true;
+        for (size_t j = 0; j < target_count(op) && !needed; ++j)
+            needed = task_custom_reasons(target_at(op, j), depth + 1);
+    }
+    i->compact_visit = needed ? CUSTOM : NO_CUSTOM;
+    return needed;
+}
+
 static void select_word_task_packets(Program *p) {
     for (Instance *i = p->instances; i; i = i->next) i->compact_visit = scalar_task_worker(i);
     for (Instance *i = p->instances; i; i = i->next) {
@@ -1575,6 +1595,9 @@ static void select_word_task_packets(Program *p) {
         }
         i->compact_visit = 0;
     }
+    for (Instance *i = p->instances; i; i = i->next)
+        if (i->task_word_packet) i->task_reason_values = task_custom_reasons(i, 0);
+    for (Instance *i = p->instances; i; i = i->next) i->compact_visit = 0;
     for (Instance *i = p->instances; i; i = i->next) {
         bool real = sim_threads(i) == 0, typed = false;
         for (Instruction *op = i->first; op; op = op->next) {

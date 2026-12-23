@@ -93,7 +93,8 @@ apply (sched=Scheduler(threads=WORKERS)) {
             self.assertTrue(b"<rt_task_spawn_mixed>" in listing, "managed task did not use the mixed scheduler")
             self.assertNotIn(b"<rt_task_spawn>",listing)
             lower=self.command("lower").stdout
-            self.assertIn(b"spawn task, scalar word packet",lower)
+            self.assertIn(b"spawn task, scalar word packet, reason codes",lower)
+            self.assertIn(b"spawn task, scalar word packet, custom reason storage",lower)
             self.assertIn(b"await task, scalar word result",lower)
             self.assertEqual(self.command("run", "--numa", "--no-cache").stdout,b"7 value! 15\nbad\n7\n")
         self.source("""
@@ -108,6 +109,55 @@ apply (sched=Scheduler()) {
         self.assertEqual(self.command("run").stdout,b"3\n7 15\n")
         asm=self.command("build","--asm","--no-cache").stdout
         self.assertNotIn(b"<rt_task_spawn_word_raw>",asm)
+
+    def test_scalar_task_reason_payload_is_selected_per_worker(self):
+        program = """
+noinline divide(int n,int d) { return floordiv(n,d) }
+noinline inner(int n) { if n<0 {panic("worker detail")}; return n }
+noinline relay(int n) { return inner(n) }
+apply (sched=Scheduler(threads=WORKERS)) {
+    a=spawn divide(1,0)
+    b=spawn relay(-1)
+    match await a { panic(e)=>print(e) }
+    match await b { panic(e)=>print(e) }
+}
+"""
+        for count in (1,3):
+            self.source(program.replace("WORKERS",str(count)))
+            expected=b"DivisionByZero\nworker detail\n"
+            self.assertEqual(self.command("run","--no-cache").stdout,expected)
+            listing=self.command("lower","--no-cache").stdout
+            self.assertIn(b"spawn task, scalar word packet, reason codes",listing)
+            self.assertIn(b"spawn task, scalar word packet, custom reason storage",listing)
+            self.assertEqual(self.command("run","--numa","--no-cache").stdout,expected)
+
+    def test_scalar_task_reason_layout_cache_transition(self):
+        source = """
+noinline detail(int n) { BODY }
+noinline relay(int n) { return detail(n) }
+apply (sched=Scheduler(threads=3)) {
+    a=spawn relay(-1)
+    b=spawn relay(7)
+    match await a { panic(e)=>print(e); ok(v)=>print(v) }
+    print(await b)
+}
+"""
+        plain = source.replace("BODY", "return n")
+        custom = source.replace("BODY", 'if n<0 {panic("worker detail")}; return n')
+        self.source(plain)
+        self.assertEqual(self.command("run").stdout,b"-1\n7\n")
+        self.command("build")
+        before=(self.work / "main").read_bytes()
+        self.source(custom)
+        self.assertEqual(self.command("run").stdout,b"worker detail\n7\n")
+        self.command("build")
+        warm=(self.work / "main").read_bytes()
+        self.command("build","--no-cache")
+        self.assertEqual((self.work / "main").read_bytes(),warm)
+        self.source(plain)
+        self.assertEqual(self.command("run").stdout,b"-1\n7\n")
+        self.command("build")
+        self.assertEqual((self.work / "main").read_bytes(),before)
 
     def test_scalar_only_scheduler_does_not_link_mixed_payloads(self):
         program = """
