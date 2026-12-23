@@ -783,6 +783,35 @@ print(lookup(a),lookup(c),count(a),sumkeys(a),itemlen(b,1),sumitems(b),count(c),
                     self.assertNotIn(b"<rt_table_",asm)
                     self.assertNotIn(b"<rt_copy>",asm)
 
+    def test_native_table_text_query_parameter_and_forwarding(self):
+        for kind in ("str","utf16"):
+            number = "str(read_int(stdin))" if kind=="str" else "utf16(str(read_int(stdin)))"
+            self.source(f"""
+noinline lookup(dict({kind},int) d,{kind} key) {{return d[key]??-1}}
+noinline forward(dict({kind},int) d,{kind} key) {{return lookup(d,key)+d.len()}}
+dict({kind},int) d={{}}
+d[{number}]=7
+print(lookup(d,{number}),forward(d,{number}),lookup(d,""),d)
+""")
+            for target in ("v1","v3"):
+                self.assertEqual(self.command("run","--target="+target,stdin=b"123\n123\n123\n").stdout,
+                                 b"7 8 -1 {123: 7}\n")
+                self.assertGreaterEqual(self.command("lower","--target="+target).stdout.count(
+                    b"borrowed native table arguments (one pointer)"),4)
+                asm=self.command("build","--asm","--no-cache","--target="+target).stdout
+                self.assertIn(b"<rt_get_native_owned_text_table>",asm)
+                for helper in (b"<rt_table_",b"<rt_copy>",b"<rt_drop>"):
+                    self.assertNotIn(helper,asm)
+        # A string parameter stored into a table is not a read-only lookup
+        # and may not be treated as an immortal literal.
+        self.source("""
+noinline use(dict(str,int) d,str key) {d[key]=9;return d[key]}
+d={"a":2}
+print(use(d,"a"),d)
+""")
+        self.assertEqual(self.command("run").stdout,b"9 {a: 2}\n")
+        self.assertNotIn(b"borrowed native table arguments",self.command("lower").stdout)
+
     def test_native_text_table_borrow_empty_columns(self):
         self.source("""
 noinline lookup(dict(str,int) d) {return d[""]??-1}

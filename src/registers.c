@@ -734,6 +734,8 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
         if (c && !(whole_owner && native_replace(i, op) && a && b)) return false;
         if (!a && !b) continue;
         if (whole_owner && native_replace(i, op) && a && b && c) continue;
+        if (!a && b && !c && op->op == TABLE_GET && i->typed_table_arguments && i->storage &&
+            native_text_key_table_type(native_table_operation(i->storage, op))) continue;
         if (i->typed_text_result && op->op == FINISH && a && !b && argument_inputs(op) == 1) continue;
         if (whole_owner && a && !b && op->op == FAIL && (op->imm == E_CUSTOM || op->imm == P_CUSTOM) &&
             kinds[text_origin_root(aliases, op->a)] == 2 && argument_inputs(op) == 1 &&
@@ -6594,8 +6596,51 @@ static bool direct_whole_key_source(Instance *fn, const HeaderUse *uses, int slo
     return false;
 }
 
+static bool borrowed_query_header(Instance *fn, const HeaderUse *uses, int slot,
+                                  unsigned width, unsigned depth) {
+    if (slot <= 0 || slot >= fn->slots || depth >= 12) return false;
+    if (slot <= fn->arguments)
+        return typed_text_argument(fn, slot - 1) &&
+               text_width(packet_argument_type(fn, slot - 1)) == width;
+    if (!uses || uses[slot].definitions != 1 || uses[slot].uses != 1) return false;
+    Instruction *def = uses[slot].definition;
+    if (!def || def->inactive || def->target || def->reasons) return false;
+    if (def->op == TEXT || def->op == TEXT16) return (def->op == TEXT16 ? 2u : 1u) == width;
+    return def->op == COPY && whole_copy(fn, def) && !text_view_type((Type)def->imm) &&
+           text_width((Type)def->imm) == width &&
+           borrowed_query_header(fn, uses, def->a, width, depth + 1);
+}
+
 static bool direct_table_query(Instance *fn, const HeaderUse *uses, int slot, Type type, bool whole) {
-    return whole && direct_whole_key_source(fn, uses, slot, text_width(table_key(type)), false, 0);
+    unsigned width = text_width(table_key(type));
+    return whole && (borrowed_query_header(fn, uses, slot, width, 0) ||
+                     direct_whole_key_source(fn, uses, slot, width, false, 0));
+}
+
+static HeaderUse *table_header_uses(Instance *fn) {
+    HeaderUse *keys = allocate((size_t)fn->slots * sizeof(*keys));
+    {
+        int pc = 0;
+        for (Instruction *op = fn->first; op; op = op->next) {
+            ++pc;
+            if (op->op == DROP || op->op >= KEEP_ALIVE || op->op == IF_TAG || op->op == IF_REASON) continue;
+            int outputs = argument_outputs(op);
+            for (int j = op->dst; j && j < fn->slots && j - op->dst < outputs; ++j) {
+                ++keys[j].definitions;
+                keys[j].definition = op;
+            }
+            int second = op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
+                         op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+            int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+            bool simple_read = op->op == LENGTH || (op->op == PRINT &&
+                (string(instruction_type(op->imm)) || header_list_type(instruction_type(op->imm)))) ||
+                (op->op == STRING_OP && (op->imm & 255) == JOIN);
+            header_use_range(keys, fn->slots, op->a, argument_inputs(op), simple_read, pc);
+            header_use_range(keys, fn->slots, op->b, second, false, pc);
+            header_use_range(keys, fn->slots, op->c, third, false, pc);
+        }
+    }
+    return keys;
 }
 
 static void unique_table_homes(Instance *fn, Range *ranges, size_t budget, bool plan_only) {
@@ -6623,28 +6668,7 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget, bool 
         }
     }
     if (!found) return;
-    HeaderUse *keys = text_keys ? allocate((size_t)fn->slots * sizeof(*keys)) : NULL;
-    if (keys) {
-        int pc = 0;
-        for (Instruction *op = fn->first; op; op = op->next) {
-            ++pc;
-            if (op->op == DROP || op->op >= KEEP_ALIVE || op->op == IF_TAG || op->op == IF_REASON) continue;
-            int outputs = argument_outputs(op);
-            for (int j = op->dst; j && j < fn->slots && j - op->dst < outputs; ++j) {
-                ++keys[j].definitions;
-                keys[j].definition = op;
-            }
-            int second = op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
-                         op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
-            int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
-            bool simple_read = op->op == LENGTH || (op->op == PRINT &&
-                (string(instruction_type(op->imm)) || header_list_type(instruction_type(op->imm)))) ||
-                (op->op == STRING_OP && (op->imm & 255) == JOIN);
-            header_use_range(keys, fn->slots, op->a, argument_inputs(op), simple_read, pc);
-            header_use_range(keys, fn->slots, op->b, second, false, pc);
-            header_use_range(keys, fn->slots, op->c, third, false, pc);
-        }
-    }
+    HeaderUse *keys = text_keys ? table_header_uses(fn) : NULL;
     TextOrigin *groups = allocate((size_t)fn->slots * sizeof(*groups));
     Type *types = allocate((size_t)fn->slots * sizeof(*types));
     int *parents = allocate((size_t)fn->slots * sizeof(*parents));
@@ -7023,7 +7047,7 @@ block_table:
  * argument copies and failure-edge drops are known. Reuse the same native
  * table proof for both ends of every call. Pruning a callee may invalidate
  * a caller's forwarding loan, so close the set before committing layouts. */
-static bool scalar_table_signature(Program *p, Instance *i, uint64_t *parameters, bool *result) {
+static bool candidate_table_call_signature(Program *p, Instance *i, uint64_t *parameters, uint64_t *text, bool *result) {
     Function *f = i->function;
     if (i == p->main || !i->retained || i->compact_call ||
         i->typed_text_arguments || i->typed_list_arguments || i->typed_text_result || i->typed_list_result ||
@@ -7033,24 +7057,27 @@ static bool scalar_table_signature(Program *p, Instance *i, uint64_t *parameters
         f->test || f->inlining == INLINE_CALL || i->arguments != f->count ||
         i->arguments > MAX_ARGS || i->arguments > 64 || typed_outcome_body(i) ||
         (i->result != VOID && i->result != NEVER && !abi_scalar(i->result) && !plain_scalar_table_type(i->result))) return false;
-    uint64_t mask = 0;
+    uint64_t mask = 0, whole = 0;
     for (int j = 0; j < f->count; ++j) {
         Type type = i->args[j];
         if (local_native_table_type(type)) mask |= UINT64_C(1) << j;
+        else if (string(type) && !text_view_type(type)) whole |= UINT64_C(1) << j;
         else if (!abi_scalar(type)) return false;
     }
+    if (whole && !mask) return false;
     *parameters = mask;
+    *text = whole;
     *result = plain_scalar_table_type(i->result);
     return mask || *result;
 }
 
-bool native_table_argument_candidates(Program *p) {
+bool native_table_call_candidates(Program *p) {
     if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library ||
         p->has_tasks || p->contexts || p->cpu_regions) return false;
     for (Instance *i = p->instances; i; i = i->next) {
-        uint64_t parameters;
+        uint64_t parameters, text;
         bool result;
-        if (scalar_table_signature(p, i, &parameters, &result)) return true;
+        if (candidate_table_call_signature(p, i, &parameters, &text, &result)) return true;
     }
     return false;
 }
@@ -7059,17 +7086,19 @@ static bool native_table_signature(const Instance *i) {
     return i->typed_table_arguments || i->typed_table_result;
 }
 
-static bool native_table_argument_edge(Instruction *op) {
+static bool native_table_call_edge(Instruction *op) {
     return direct_argument_edge(op) && !op->pins && !op->resource && !inline_call(op) &&
            native_table_signature(op->callee);
 }
 
-void select_native_table_arguments(Program *p) {
+void select_native_table_calls(Program *p) {
+    enum { CALL_SEEN = 1, CALL_BLOCKED = 2, PRIOR_TYPED = 4 };
     for (Instance *i = p->instances; i; i = i->next) {
-        uint64_t parameters = 0;
+        uint64_t parameters = 0, text = 0;
         bool result = false;
-        if (scalar_table_signature(p, i, &parameters, &result)) {
-            i->compact_visit = i->typed_arguments ? 4 : 0;
+        if (candidate_table_call_signature(p, i, &parameters, &text, &result)) {
+            i->compact_visit = i->typed_arguments ? PRIOR_TYPED : 0;
+            i->typed_text_arguments = text;
             i->typed_table_arguments = parameters;
             i->typed_table_result = result;
             i->typed_arguments = true;
@@ -7080,16 +7109,20 @@ void select_native_table_arguments(Program *p) {
     // unchecked edge in a very large call graph.
     for (unsigned pass = 0; pass < 8; ++pass) {
         for (Instance *i = p->instances; i; i = i->next)
-            if (native_table_signature(i)) i->compact_visit &= 4;
+            if (native_table_signature(i)) i->compact_visit &= PRIOR_TYPED;
         for (Instance *i = p->instances; i; i = i->next) {
             bool inspect = native_table_signature(i);
+            bool whole_headers = !i->tail_slots && !i->tail_loop && !i->resources;
             for (Resource *r = i->resources; r; r = r->next)
-                if (r->cleanup && native_table_signature(r->cleanup)) r->cleanup->compact_visit |= 2;
+                if (r->cleanup && native_table_signature(r->cleanup)) r->cleanup->compact_visit |= CALL_BLOCKED;
             for (Instruction *op = i->first; op; op = op->next) {
-                if (native_table_argument_edge(op)) inspect = true;
+                if (op->resource || op->tail || op->op == ENTER_SCOPE || op->op == EXIT_SCOPE ||
+                    op->op == ACQUIRE || op->op == GROUP_ENTER || op->op == SCHED_OPEN || op->op == UNWIND_DUTIES)
+                    whole_headers = false;
+                if (native_table_call_edge(op)) inspect = true;
                 else for (size_t j = 0; j < target_count(op); ++j) {
                     Instance *target = target_at(op, j);
-                    if (native_table_signature(target)) target->compact_visit |= 2;
+                    if (native_table_signature(target)) target->compact_visit |= CALL_BLOCKED;
                 }
             }
             if (!inspect) continue;
@@ -7097,50 +7130,60 @@ void select_native_table_arguments(Program *p) {
             i->storage = allocate((size_t)i->slots * sizeof(*i->storage));
             Range *ranges = allocate((size_t)i->slots * sizeof(*ranges));
             unique_table_homes(i, ranges, p->proof_budget, true);
+            if (native_table_signature(i) && i->typed_text_arguments &&
+                (!whole_headers || !read_whole_layout(i, NULL, false, false, false, NULL))) i->compact_visit |= CALL_BLOCKED;
+            HeaderUse *headers = NULL;
             for (int j = 1; j <= i->arguments; ++j)
                 if (typed_table_argument(i, j - 1) && !native_table_home(i->storage[j]))
-                    i->compact_visit |= 2;
+                    i->compact_visit |= CALL_BLOCKED;
             bool returned = false;
             for (Instruction *op = i->first; op; op = op->next) {
                 if (i->typed_table_result && op->op == FINISH && op->a) {
                     returned = true;
                     Storage source = i->storage[op->a];
-                    if (!source.unique_owner || native_table_home(source) != i->result) i->compact_visit |= 2;
+                    if (!source.unique_owner || native_table_home(source) != i->result) i->compact_visit |= CALL_BLOCKED;
                 }
-                if (!native_table_argument_edge(op)) continue;
+                if (!native_table_call_edge(op)) continue;
                 Instance *callee = op->callee;
-                callee->compact_visit |= 1;
+                callee->compact_visit |= CALL_SEEN;
                 if (callee->typed_table_result && op->dst) {
                     Storage dest = i->storage[op->dst];
-                    if (!dest.unique_owner || native_table_home(dest) != callee->result) callee->compact_visit |= 2;
+                    if (!dest.unique_owner || native_table_home(dest) != callee->result) callee->compact_visit |= CALL_BLOCKED;
                 }
                 for (int j = 0; j < callee->arguments; ++j) {
-                    if (!typed_table_argument(callee, j)) continue;
                     int slot = op->a + j;
-                    if (slot <= 0 || slot >= i->slots ||
-                        native_table_home(i->storage[slot]) != packet_argument_type(callee, j))
-                        callee->compact_visit |= 2;
+                    if (typed_table_argument(callee, j) &&
+                        (slot <= 0 || slot >= i->slots ||
+                         native_table_home(i->storage[slot]) != packet_argument_type(callee, j)))
+                        callee->compact_visit |= CALL_BLOCKED;
+                    if (typed_text_argument(callee, j)) {
+                        if (!headers) headers = table_header_uses(i);
+                        unsigned width = text_width(packet_argument_type(callee, j));
+                        if (!whole_headers || (!borrowed_query_header(i, headers, slot, width, 0) &&
+                            !direct_whole_key_source(i, headers, slot, width, false, 0)))
+                            callee->compact_visit |= CALL_BLOCKED;
+                    }
                 }
             }
-            if (i->typed_table_result && !returned) i->compact_visit |= 2;
+            if (i->typed_table_result && !returned) i->compact_visit |= CALL_BLOCKED;
             i->storage = old;
             reset_argument_storage(i);
         }
         bool changed = false;
         for (Instance *i = p->instances; i; i = i->next) {
-            if (!native_table_signature(i) || (i->compact_visit & 3) == 1) continue;
-            i->typed_table_arguments = 0;
+            if (!native_table_signature(i) || (i->compact_visit & (CALL_SEEN | CALL_BLOCKED)) == CALL_SEEN) continue;
+            i->typed_table_arguments = i->typed_text_arguments = 0;
             i->typed_table_result = false;
-            i->typed_arguments = (i->compact_visit & 4) != 0;
+            i->typed_arguments = (i->compact_visit & PRIOR_TYPED) != 0;
             changed = true;
         }
         if (!changed) return;
     }
     for (Instance *i = p->instances; i; i = i->next)
         if (native_table_signature(i)) {
-            i->typed_table_arguments = 0;
+            i->typed_table_arguments = i->typed_text_arguments = 0;
             i->typed_table_result = false;
-            i->typed_arguments = (i->compact_visit & 4) != 0;
+            i->typed_arguments = (i->compact_visit & PRIOR_TYPED) != 0;
         }
 }
 

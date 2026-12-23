@@ -389,9 +389,16 @@ dict(int,str) d={{}}
 d[1]=str(read_int(stdin))
 d[2]=str(read_int(stdin))
 int64 total=0
-for i in 1..{loops} {{total+=(int64)(itemlen(d,(i&1)+1)??0)}}
+for i in 1..{loops} {{total+=(int64)itemlen(d,(i&1)+1)}}
 print(total,d.len())
 """,f"{3*(loops//2)+5*((loops+1)//2)} 2\n".encode(),b"123\n12345\n"),
+        "native-table-text-query-call": Case(f"""
+noinline lookup(dict(str,int) d,str key) {{return d[key]??0}}
+d={{"1":2,"2":3}}
+int64 total=0
+for i in 1..{loops} {{total+=(int64)lookup(d,str((i&1)+1))}}
+print(total,d.len())
+""",f"{2*(loops//2)+3*((loops+1)//2)} 2\n".encode()),
         "native-table-static-alias": Case(f"""
 dict(int,int64) d={{}}
 for i in 1..{loops} {{d[i]=(int64)i*2}}

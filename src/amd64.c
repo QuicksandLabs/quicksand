@@ -903,6 +903,7 @@ static void typed_single_word(Encoder *e, Instance *callee, int index, int slot)
         if (typed_text_span_argument(callee, index)) fatal("multiword borrowed text argument");
         if (e->function->storage[slot].text_home) whole_text_pointer(e, AX, slot);
         else {
+            if (callee->typed_table_arguments) fatal("native table query escaped its proven whole-text header");
             frame_access(e, 0x8b, AX, displacement(e, slot) + 16);
             Label *empty = allocate(sizeof(Label));
             encode(e, 0x48, 0x85, 0xc0);

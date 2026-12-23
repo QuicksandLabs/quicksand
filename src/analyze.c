@@ -658,11 +658,11 @@ void analyze(Program *program) {
     if (compact_calls_allowed(program)) select_compact_calls(program);
     select_typed_arguments(program);
     bool cells = projected_cell_candidates(program);
-    bool tables = native_table_argument_candidates(program);
+    bool tables = native_table_call_candidates(program);
     if (cells || tables) {
         parallel(program, prepare_instance);
         if (cells) select_native_cells(program);
-        if (tables) select_native_table_arguments(program);
+        if (tables) select_native_table_calls(program);
         parallel(program, finish_instance);
     } else parallel(program, check_instance);
     if (program->has_tasks) connect_tasks(program);
