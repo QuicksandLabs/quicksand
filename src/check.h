@@ -431,6 +431,7 @@ void require_shape(Check *s, Token *site, Param param, Ref *value, Type *binding
 Type collection_hint(Check *s, Node *assignment);
 Ref table_literal(Check *s, Node *n, Type expected);
 Ref table_method(Check *s, Node *n, Ref table);
+Ref table_items(Check *s, Node *n, Ref source);
 Ref table_lookup(Check *s, Token *site, Ref table, Ref key, unsigned mode);
 Ref table_comparison(Check *s, Token *site, Operator op, Ref a, Ref b);
 Ref table_column_list(Check *s, Token *site, Ref table, bool values);
