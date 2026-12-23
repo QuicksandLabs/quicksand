@@ -765,7 +765,8 @@ run(42)
         report = self.command("lower").stdout
         self.assertNotIn(b"noinline escape, typed argument frame ABI", report)
         self.assertIn(b"noinline other, typed argument frame ABI", report)
-        self.assertIn(b"16-byte owned text slice", report)
+        self.assertIn(b"16-byte borrowed text subview", report)
+        self.assertNotIn(b"16-byte owned text slice", report)
         self.assertEqual(self.command("run").stdout, b"42\nfalse\n")
 
     def test_unique_whole_text_result_transfer_and_forwarding(self):
@@ -885,8 +886,9 @@ cut(str a, str b, int n) { print(join(a,b)[:n][1:]) }
 cut("abc","def",5)
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_move_view_text_owned_whole>", listing)
-        self.assertIn(b"<rt_move_view_text_owned_slice>", listing)
+        self.assertNotIn(b"<rt_move_view_text_owned_whole>", listing)
+        self.assertNotIn(b"<rt_move_view_text_owned_slice>", listing)
+        self.assertEqual(self.command("lower").stdout.count(b"16-byte borrowed text subview"), 2)
         self.assertEqual(self.command("run").stdout, b"bcde\n")
         self.source("""
 noinline join(utf8 a, utf8 b) { return a+b }

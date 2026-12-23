@@ -1531,6 +1531,13 @@ consume() {{
 }}
 consume()
 """, f"{(2 * loops) & 0x7fffffff}\n".encode()),
+        "native-call-result-subview-frames": Case(f"""
+noinline join(str a, str b) {{ return a+b }}
+noinline measure(str a, str b, int n) {{ return join(a,b)[:n][1:].len() }}
+int64 total = 0
+for i in 1..{loops} {{ total += measure("abc","def",(i & 3)+2) }}
+print(total)
+""", f"{(loops // 4)*10 + sum((i & 3)+1 for i in range(1, loops % 4+1))}\n".encode()),
         "borrowed-text-subview-frames": Case(f"""
 noinline parse_number(tainted str text) {{ return int.parse(text) }}
 noinline relay(tainted str text) {{ return parse_number(text[1:3]) }}

@@ -1205,9 +1205,18 @@ static bool straight_text_step(Instruction *op) {
     case TEXT: case TEXT16: case INPUT: case INPUT_INT: case CONSTANT: case COPY:
     case VIEW: case GET: case LENGTH: case PRINT: case DISPLAY: case COUNT:
     case FIND: case SUBSTRING: case COMPARE: case PARSE_INT: case CONVERT:
-    case CONCAT: case CLONE: case TEXT_FORMAT: case TEXT_JOIN: case TRANSCODE:
+    case CONCAT: case CLONE: case FORMAT: case TEXT_FORMAT: case TEXT_JOIN: case TRANSCODE:
     case MATH: case CHECK_INDEX: case CHECK_SCOPE: case FINISH:
         return true;
+    case INVOKE:
+        // A closed direct call producing a fresh whole string may anchor
+        // later local subviews just like concatenation or input. Calls that
+        // can return aliases, update receivers or carry pointer duties are
+        // not part of this straight-line proof.
+        return op->callee && !op->dispatch && !op->writes_receiver && !inline_call(op) &&
+               !op->callee->pointers && !op->callee->resources &&
+               string(op->callee->result) && !text_view_type(op->callee->result) &&
+               !op->callee->result_text_view && !op->callee->text_result_aliases;
     case STRING_OP:
         return straight_text_loan(op) || ((op->imm & 255) == JOIN) ||
                (string(op->imm >> 8) && ((op->imm & 255) == STARTS || (op->imm & 255) == ENDS));
@@ -1239,6 +1248,9 @@ static void straight_text_anchors(Graph *g, Instance *fn) {
         if (op->op >= KEEP_ALIVE) continue;
         if (op->op == FINISH && op->a)
             for (int j = 0; j < value_slots(op->imm); ++j)
+                if (anchors[op->a + j]) return;
+        if (op->op == INVOKE)
+            for (int j = 0; j < call_inputs(op); ++j)
                 if (anchors[op->a + j]) return;
         if (op->dst && defs[op->dst] != 1) {
             if (op->a && anchors[op->a]) return;
