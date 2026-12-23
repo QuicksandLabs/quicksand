@@ -816,6 +816,20 @@ consume() {{
 }}
 consume()
 """),
+        "native-text-index-frames": Case(f"""
+noinline at(tainted str text, int i) {{ return text[i] }}
+noinline wideat(tainted utf16 text, int i) {{ return text[i] }}
+consume() {{
+    line = read_line(stdin)
+    wide = utf16(line)
+    tainted wrap int total = 0
+    for i in 1..{size} {{
+        total += (tainted wrap int)at(line,1) + (tainted wrap int)wideat(wide,1)
+    }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(428 * size) & 0x7fffffff}\n".encode(), "hé𐐨\n".encode()),
         "native-case-frames": Case(f"""
 noinline title(tainted utf16 text) {{ return text.upper() }}
 noinline fold(tainted utf8 text) {{ return text.lower() }}

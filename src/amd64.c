@@ -386,7 +386,7 @@ static void whole_text_pointer(Encoder *e, unsigned reg, int slot) {
     else load_scalar(e, reg, slot);
 }
 
-static void text_span_words(Encoder *e, int slot, unsigned pointer, unsigned length) {
+void text_span_words(Encoder *e, int slot, unsigned pointer, unsigned length) {
     Storage source = e->function->storage[slot];
     if (source.text_home == TEXT_HOME_LITERAL) {
         literal_units(e, pointer, source.literal->text, source.literal->imm, source.literal->op == TEXT16 ? 2 : 1);

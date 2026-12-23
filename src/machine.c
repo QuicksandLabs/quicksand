@@ -876,6 +876,16 @@ static void slice_offset(Encoder *e, unsigned pointer, int slot) {
     encode(e, 0x01, operands(temporary, pointer));
 }
 
+static void text_position(Encoder *e, Instruction *op) {
+    text_span_words(e, op->a, DX, AX);
+    load_scalar(e, CX, op->b);
+    if (op->imm & RELATIVE) encode(e, 0x48, 0x01, 0xc1);
+    if (op->reasons & (1u << P_INDEX)) {
+        encode(e, 0x48, 0x39, 0xc1);
+        branch(e, 0x83, &slow_path(e, op, P_INDEX)->start);
+    }
+}
+
 static void position(Encoder *e, Instruction *op, unsigned base) {
     int slot = op->op == SET || op->op == ROW_SET || op->op == PAR_STORE ? op->dst : op->a;
     unsigned length = base + (compact_sequence(e, slot) ? 8 : 16);
@@ -909,6 +919,10 @@ static void position(Encoder *e, Instruction *op, unsigned base) {
 
 static int indexed_address(Encoder *e, Instruction *op) {
     Storage source = e->function->storage[op->a];
+    if (source.text_home) {
+        text_position(e, op);
+        return __builtin_ctz((unsigned)text_width(instruction_type(op->imm)));
+    }
     if (source.fixed_array) {
         position(e, op, 0);
         frame_access(e, 0x8d, DX, direct_array_offset(e, op->a));
@@ -968,7 +982,7 @@ static unsigned get(Encoder *e, Instruction *op) {
     unsigned offset = op->op == ITER_LOAD ? op->cursor_bytes : 0;
     if (op->op == GET) {
         scale = indexed_address(e, op);
-        offset = sequence_header(e, op->a);
+        offset = e->function->storage[op->a].text_home ? 0 : sequence_header(e, op->a);
     }
     else if (op->op == NODE_LOAD) {
         pointer = operand(e, CX, op->a, true);
@@ -1742,8 +1756,10 @@ static void emit_machine_op(Encoder *e, Instruction *op) {
         if (!out.memory_operand) store_scalar(e, op->dst, get(e, op));
         return;
     case CHECK_INDEX:
-        if (op->reasons & (1u << P_INDEX))
-            position(e, op, e->function->storage[op->a].fixed_array ? 0 : displacement(e, op->a));
+        if (op->reasons & (1u << P_INDEX)) {
+            if (e->function->storage[op->a].text_home) text_position(e, op);
+            else position(e, op, e->function->storage[op->a].fixed_array ? 0 : displacement(e, op->a));
+        }
         return;
     case PREFETCH: prefetch_data(e, op); return;
     case ITER_BEGIN: case ITER_END: case ITER_NEXT: store_scalar(e, op->dst, cursor(e, op)); return;

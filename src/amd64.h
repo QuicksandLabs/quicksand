@@ -143,6 +143,7 @@ void resolve_branches(Encoder *e);
 void mark(Encoder *e, Label *l);
 unsigned displacement(Encoder *e, int slot);
 void load_scalar(Encoder *e, unsigned reg, int slot);
+void text_span_words(Encoder *e, int slot, unsigned pointer, unsigned length);
 void move_scalar(Encoder *e, unsigned dst, unsigned src, bool narrow);
 void store_scalar(Encoder *e, int slot, unsigned reg);
 void vector_code(Encoder *e, Instruction *op);

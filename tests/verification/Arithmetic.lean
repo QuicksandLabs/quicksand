@@ -452,6 +452,18 @@ theorem borrowedContiguousSpanAccess (owner header offset first index count leng
     simp only [Nat.add_mul, Nat.one_mul] at scaled
     omega
 
+theorem nativeTextRelativeIndex (length index : Int)
+    (bounded : 0 ≤ length ∧ length ≤ 2147483647)
+    (literal : -9223372036854775808 ≤ index ∧ index < 0) :
+    -9223372036854775808 ≤ length + index ∧ length + index < 9223372036854775808 := by
+  omega
+
+theorem nativeTextUnsignedIndex (length index : Int)
+    (bounded : 0 ≤ length ∧ length ≤ 2147483647)
+    (signed : -9223372036854775808 ≤ index ∧ index < 9223372036854775808) :
+    index % 18446744073709551616 < length ↔ 0 ≤ index ∧ index < length := by
+  omega
+
 theorem nativeFormatPacketStep (words width parts : Nat)
     (previous : words ≤ 2 * parts) (partWidth : width ≤ 2) :
     words + width ≤ 2 * (parts + 1) := by

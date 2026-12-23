@@ -1061,6 +1061,41 @@ consume()
         self.assertIn(b"noinline widen, typed argument frame ABI, whole-text result", self.command("lower").stdout)
         self.assertEqual(self.command("run", stdin=b"abc\n").stdout, b"OutOfMemory\n")
 
+    def test_native_text_index_frames(self):
+        self.source("""
+noinline byte_at(tainted str text, int i) { return text[i] }
+noinline wide_at(tainted utf16 text, int i) { return text[i] }
+noinline last(tainted utf16 text) { return text[-1] }
+consume() {
+    text = read_line(stdin)
+    wide = utf16(text)
+    print(byte_at(text,1), wide_at(wide,1), last(wide))
+    saved = wide[1:]
+    print(wide_at(saved,0), saved[-1], text[0], text[-1])
+    match byte_at(text,-1) { panic(e) => print(e) ok(v) => print(v) }
+    match wide_at(wide,4) { panic(e) => print(e) ok(v) => print(v) }
+    match wide_at(wide[:0],0) { panic(e) => print(e) ok(v) => print(v) }
+}
+consume()
+""")
+        report = self.command("lower").stdout
+        self.assertIn(b"noinline byte_at, typed argument frame ABI", report)
+        self.assertIn(b"noinline wide_at, typed argument frame ABI", report)
+        self.assertIn(b"noinline last, typed argument frame ABI", report)
+        expected = b"195 233 56360\n233 56360 104 168\nOutOfBounds\nOutOfBounds\nOutOfBounds\n"
+        for target in ("--target=v1", "--target=v2", "--target=v3", "--target=v4"):
+            self.assertEqual(self.command("run", target, stdin="hé𐐨\n".encode()).stdout, expected)
+        self.assertEqual(self.command("run", stdin="hé𐐨\n".encode()).stdout, expected)
+
+    def test_native_text_index_literal_and_strided_fallback(self):
+        self.output("""
+noinline at(int i) { return "abc"[i] }
+noinline wide(int i) { return utf16("é𐐨")[i] }
+noinline reversed_at(str value, int i) { return value[::-1][i] }
+print(at(1), wide(2), reversed_at("abc",1))
+match at(3) { panic(e) => print(e) ok(v) => print(v) }
+""", "98 56360 98\nOutOfBounds\n")
+
     def test_native_wide_case_result(self):
         self.source("""
 noinline upper(tainted utf16 text) { return text.upper() }
