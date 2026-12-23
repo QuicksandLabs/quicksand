@@ -74,7 +74,7 @@ typedef struct TypeOperation {
     Token *method;
     union { const Function *requirement; struct Unit *quantity_unit; };
     const TypeTermId *arguments;
-    unsigned count;
+    unsigned count, label_count;
     TypeTermId expected_join; /* term ID plus one, zero means no explicit context */
     bool binary, formatting, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved, quantity_conversion, indexed_address, structural_method, contextual_join, text_conversion, intrinsic_call, vector_build, prefetch, list_sum, reassociate;
     uint8_t unit_mode;
@@ -224,6 +224,7 @@ void type_check_lists(TypeSolver *s, bool concrete);
 void type_check_stores(TypeSolver *s, bool concrete);
 void type_check_literals(TypeSolver *s, bool concrete);
 TypeTermId type_operator(TypeSolver *s, Operator op, TypeTermId left, TypeTermId right, bool binary, Module *module, Token *site);
+void type_goto_selector(TypeSolver *s, TypeTermId selector, unsigned labels, EffectRowId effects, Module *module, Token *site);
 TypeTermId type_method_requirement(TypeSolver *s, TypeTermId receiver, const TypeTermId *args,
                                    unsigned count, Module *module, const Function *signature, Token *site);
 TypeTermId type_method_operation(TypeSolver *s, TypeTermId receiver, const TypeTermId *args,

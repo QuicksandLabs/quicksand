@@ -6,6 +6,72 @@ class PrincipalInference(CompilerCase):
         self.source(source)
         return self.command("lower", "--principal", name, status=status)
 
+    def test_goto_selectors_and_label_flow_have_algebraic_constraints(self):
+        source = """
+generic T
+pick(T n) {
+    goto [one,two][n]
+one: return 11
+two: return 22
+}
+choose(int n) {
+    if n >= 0 && n < 3 {
+        goto [first, middle, last][n]
+    }
+    return 0
+first: return 11
+middle: return 22
+last: return 33
+}
+back(int n) {
+    total=0
+again:
+    if n <= 0 { goto done }
+    total += n
+    n--
+    goto again
+done:
+    return total
+}
+int64 union Op { Add() = -23; Sub() = 0; End() = 9223372036854775807 }
+step(Op op, int value) {
+    goto [add, sub, stop][op]
+add: return value + 1
+sub: return value - 1
+stop: return value
+}
+print(pick((uint64)1),choose(-1),choose(2),back(4))
+match pick(3) {ok(v)=>print(v) panic(e)=>print(e)}
+print(step(Add(),5),step(Sub(),7),step(End(),99))
+"""
+        self.source(source)
+        expected = b"22 0 33 10\nOutOfBounds\n6 6 99\n"
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, expected)
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        self.assertIn(b"goto selector", self.report(source, "pick").stdout)
+        self.assertIn(b"OutOfBounds", self.report(source, "choose").stdout)
+        union_report = self.report(source, "step").stdout
+        self.assertNotIn(b"OutOfBounds", union_report)
+        self.assertNotIn(b"OverBudget", union_report)
+        self.assertIn(b"OverBudget", self.report(source, "back").stdout)
+        for invalid, diagnostic in (
+            ("bad(bool n) { goto [one][n]\none: return 1 }", b"checked integer index"),
+            ("bad(wrap int n) { goto [one][n]\none: return 1 }", b"checked integer index"),
+            ("union Mode { A(); B() }\nbad(Mode op) { goto [one][op]\none: return 1 }", b"one label per variant"),
+            ("union Mode { A(int n); B() }\nbad(Mode op) { goto [one,two][op]\none: return 1\ntwo: return 2 }", b"payloads"),
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertIn(diagnostic, self.report(invalid, "bad", 1).stderr)
+
+    def test_large_label_table_uses_one_flat_return_join(self):
+        labels = [f"item{j}" for j in range(367)]
+        arms = "\n".join(f"{label}: return {j + 1234}" for j, label in enumerate(labels))
+        self.source(f"choose(uint64 n) {{ goto [{', '.join(labels)}][n]\n{arms}\n}}\nprint(choose(0),choose(366))")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"1234 1600\n")
+
     def test_vector_lane_types_arithmetic_masks_and_intrinsics_infer(self):
         self.source("""
 work(float4 a, float4 b) {

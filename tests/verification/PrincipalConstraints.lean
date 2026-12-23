@@ -13,6 +13,29 @@ def Satisfies {α : Type} (sub : α → α → Prop) (value : Nat → α)
     (edges : List Edge) : Prop :=
   ∀ e, e ∈ edges → sub (value e.lower) (value e.upper)
 
+/-- Flattening a private accumulator of return alternatives eliminates an
+intermediate existential variable without changing its possible upper bounds.
+This model uses only reflexivity and transitivity, not a concrete layout. -/
+def UpperBound {α : Type} (sub : α → α → Prop) (alternatives : List α) (result : α) : Prop :=
+  ∀ a, a ∈ alternatives → sub a result
+
+theorem flatReturnJoin {α : Type} {sub : α → α → Prop}
+    (refl : ∀ a, sub a a) (trans : ∀ a b c, sub a b → sub b c → sub a c)
+    (left right : List α) (result : α) :
+    (∃ intermediate, UpperBound sub left intermediate ∧ sub intermediate result ∧
+       UpperBound sub right result) ↔ UpperBound sub (left ++ right) result := by
+  constructor
+  · rintro ⟨intermediate, before, through, after⟩ a ha
+    rcases List.mem_append.mp ha with h | h
+    · exact trans a intermediate result (before a h) through
+    · exact after a h
+  · intro flat
+    refine ⟨result, ?_, refl result, ?_⟩
+    · intro a ha
+      exact flat a (List.mem_append.mpr (Or.inl ha))
+    · intro a ha
+      exact flat a (List.mem_append.mpr (Or.inr ha))
+
 /-- The two worklist propagation directions in solve_type_edges compose
 an incoming and outgoing edge only through a variable. -/
 inductive Derived (isVariable : Nat → Prop) (original : List Edge) : Edge → Prop

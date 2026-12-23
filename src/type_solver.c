@@ -666,6 +666,14 @@ TypeTermId type_operator(TypeSolver *s, Operator op, TypeTermId left, TypeTermId
     return operation->result;
 }
 
+void type_goto_selector(TypeSolver *s, TypeTermId selector, unsigned labels, EffectRowId effects,
+                        Module *module, Token *site) {
+    if (!labels) fatal("empty goto selector constraint");
+    (void)type_operator(s, POS, selector, 0, false, module, site);
+    s->last_operation->label_count = labels;
+    type_operator_effect_row(s, effects);
+}
+
 TypeTermId type_intrinsic_operation(TypeSolver *s, unsigned kind, const TypeTermId *args, unsigned count,
                                     Module *module, Token *site) {
     if (!count || count > 3) fatal("invalid intrinsic argument count");
@@ -890,7 +898,8 @@ void type_check_operators(TypeSolver *s, bool latent, EffectRowId row) {
             "this unresolved set operator [] in principal inference" : operation->method ?
             "this unresolved method in principal inference" : operation->cast_target ?
             "this unresolved cast in principal inference" : operation->formatting ?
-            "this unresolved text interpolation in principal inference" : "this unresolved operator in principal inference");
+            "this unresolved text interpolation in principal inference" : operation->label_count ?
+            "this unresolved goto selector in principal inference" : "this unresolved operator in principal inference");
 }
 
 static bool waits_for_operator(const TypeSolver *s, TypeTermId value) {
@@ -1300,6 +1309,22 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
     Type left = type_single_atom(s, op->left);
     Type right = op->binary ? type_single_atom(s, op->right) : UNKNOWN;
     if (!left || (op->binary && !right)) return UNKNOWN;
+    if (op->label_count) {
+        if (left == NEVER) return NEVER;
+        Record *r = record(left);
+        if (r && r->tag_type) {
+            if (op->label_count != (unsigned)r->count)
+                error(op->site, "goto requires one label per variant of %s", type_string(left));
+            for (int j = 0; j < r->count; ++j) {
+                Record *variant = record(r->fields[j].type);
+                if (!variant || variant->count) error(op->site, "goto index variants cannot have payloads");
+                if (op->module != r->module && (private_name(r->name) || private_name(r->fields[j].name)))
+                    error(op->site, "goto cannot dispatch private variants");
+            }
+        } else if (!integer(left) || (left & WRAP))
+            error(op->site, "goto requires a checked integer index or a payload-free union");
+        return BOOL; // validates a selector, not a value in the source language
+    }
     if (op->quantity_conversion)
         return quantity_principal_to(op->site, quantity_operand(s, op->left, left, UNKNOWN), op->quantity_unit, op->unit_mode);
     if (op->predicate_join) {
@@ -1497,7 +1522,7 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
 }
 
 static Function *body_operator_candidate(const TypeSolver *s, const TypeOperation *op, Type *arguments) {
-    if (op->method || op->index_read || op->index_write || op->cast_target || op->formatting || op->range || op->address || op->predicate_join || op->generator_sum || op->list_sum || op->prefetch || op->quantity_conversion || op->contextual_join || op->intrinsic_call) return NULL;
+    if (op->method || op->index_read || op->index_write || op->cast_target || op->formatting || op->range || op->address || op->predicate_join || op->generator_sum || op->list_sum || op->prefetch || op->label_count || op->quantity_conversion || op->contextual_join || op->intrinsic_call) return NULL;
     Type left = type_single_atom(s, op->left);
     Type right = op->binary ? type_single_atom(s, op->right) : UNKNOWN;
     left = refined_value((Ref){.type = left}).type;
@@ -1702,6 +1727,8 @@ static bool solve_operations(TypeSolver *s, bool provisional) {
         }
         if ((op->generator_sum || op->list_sum) && integer(result) && !(result & WRAP))
             type_reason_add(s, op->evaluation, 1u << P_OVERFLOW);
+        if (op->label_count && op->has_evaluation && integer(type_single_atom(s, op->left)))
+            type_reason_defer(s, op->evaluation, 1u << P_INDEX);
         if (op->prefetch && op->binary) {
             Type index = type_single_atom(s, op->right);
             type_reason_defer(s, op->evaluation, (1u << P_INDEX) |

@@ -2540,9 +2540,14 @@ static const unsigned flow_unknown = UINT32_MAX;
 
 typedef struct {
     unsigned result;
-    bool valid, returned, complete;
+    bool valid, returned, complete, joined;
     uint64_t assigned;
 } ResultFlow;
+
+typedef struct FlowLabelScope {
+    const struct FlowLabelScope *outer;
+    Node *body;
+} FlowLabelScope;
 
 typedef struct {
     unsigned (*expression)(void *, const FlowBinding *, Node *, unsigned, bool);
@@ -2556,7 +2561,7 @@ typedef struct {
     bool (*write_place)(void *, const FlowBinding *, Node *, unsigned);
     unsigned (*annotation)(void *, unsigned, Type, Node *, Token *);
     unsigned (*freeze)(void *, unsigned, Token *);
-    unsigned (*join)(void *, unsigned, unsigned, Token *);
+    unsigned (*join)(void *, unsigned, unsigned, bool, Token *);
     bool (*step)(void *, Token *, unsigned);
     void (*reject)(Token *, const char *);
     ResultFlow (*match_statement)(void *, const FlowBinding *, Node *, unsigned, unsigned);
@@ -2575,6 +2580,8 @@ typedef struct {
     ResultFlow (*apply_scope)(void *, const FlowBinding *, Node *, unsigned, unsigned);
     ResultFlow (*parallel_scope)(void *, const FlowBinding *, Node *, unsigned, unsigned);
     bool (*parameter_storage)(void *, Token *, FlowBinding *);
+    bool (*goto_statement)(void *, const FlowBinding *, Node *, unsigned);
+    const FlowLabelScope *(*set_label_scope)(void *, const FlowLabelScope *);
 } FlowDriver;
 
 static void flow_set_outputs(const FlowDriver *driver, void *state, uint64_t assigned) {
@@ -2588,9 +2595,13 @@ static uint64_t output_bit(const FlowBinding *binding) {
 
 static void merge_result(const FlowDriver *driver, void *driver_state, ResultFlow *flow,
                          unsigned type, Token *site) {
-    if (flow->returned && flow->result != type)
-        flow->result = driver->join(driver_state, flow->result, type, site);
-    else
+    if (flow->returned && flow->result != type) {
+        // The accumulator is private to this flow. Adding another lower
+        // bound to it is the same algebraic join, without constructing a
+        // chain of pairwise joins and quadratic transitive constraints.
+        flow->result = driver->join(driver_state, flow->result, type, flow->joined, site);
+        flow->joined = true;
+    } else
         flow->result = type;
     flow->returned = true;
 }
@@ -2610,19 +2621,55 @@ static bool loop_clauses(const FlowDriver *driver, void *state, const FlowBindin
     return true;
 }
 
+/* The parser records the number of labels in an ordinary block. Label
+ * namespaces and crossing declarations/handlers are checked by the shared
+ * control-flow checker; the principal pass still constrains every label
+ * body and selector without treating label names as lexical values. */
+static bool principal_block(Node *n) {
+    if (!n || n->kind != BLOCK) return false;
+    if (!n->mode) return true;
+    unsigned labels = 0;
+    for (Node *child = n->a; child; child = child->next) labels += child->kind == GOTO_LABEL;
+    return n->mode > 0 && labels == (unsigned)n->mode;
+}
+
+static ResultFlow collect_flow_inner(const FlowDriver *, void *, Function *,
+                                     const FlowBinding *, Node *, unsigned, unsigned);
+
 static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Function *function,
                                const FlowBinding *bindings, Node *body, unsigned depth, unsigned loops) {
+    FlowLabelScope scope = {.body = body};
+    if (driver->set_label_scope)
+        scope.outer = driver->set_label_scope(driver_state, &scope);
+    ResultFlow result = collect_flow_inner(driver, driver_state, function, bindings, body, depth, loops);
+    if (driver->set_label_scope)
+        driver->set_label_scope(driver_state, scope.outer);
+    return result;
+}
+
+static ResultFlow collect_flow_inner(const FlowDriver *driver, void *driver_state, Function *function,
+                                     const FlowBinding *bindings, Node *body, unsigned depth, unsigned loops) {
     FlowBinding locals[INLINE_LOCALS];
     unsigned count = 0;
     ResultFlow flow = {.valid = true, .assigned = driver->assigned_outputs ? driver->assigned_outputs(driver_state) : 0};
     for (Node *n = body; n; n = n->next) {
         flow_set_outputs(driver, driver_state, flow.assigned);
         if (!driver->step(driver_state, n->token, depth)) return (ResultFlow){0};
+        if (n->kind == GOTO_LABEL && driver->goto_statement) {
+            // A label is a new basic-block entry, so even a preceding
+            // unconditional transfer/return is not the end of this body.
+            if (!driver->goto_statement(driver_state, bindings, n, depth)) return (ResultFlow){0};
+            flow.complete = false;
+            continue;
+        }
         if (flow.complete) {
             driver->reject(n->token, "statements after a return in principal inference");
             return (ResultFlow){0};
         }
-        if (n->kind == ATOMIC_DECL && driver->atomic_declaration) {
+        if (n->kind == GOTO && driver->goto_statement) {
+            if (!driver->goto_statement(driver_state, bindings, n, depth)) return (ResultFlow){0};
+            flow.complete = true;
+        } else if (n->kind == ATOMIC_DECL && driver->atomic_declaration) {
             if (scope_parameter(function, n->name) >= 0 || local_binding(bindings, n->name) ||
                 global_atomic(function->module, n->name))
                 error(n->name, "an atomic declaration cannot shadow a binding");
@@ -2796,7 +2843,7 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             if (type == flow_unknown) return (ResultFlow){0};
             merge_result(driver, driver_state, &flow, type, n->token);
             flow.complete = true;
-        } else if ((n->kind == BLOCK && !n->mode) || n->kind == SELECTION_BLOCK || n->kind == ENCODING_BLOCK ||
+        } else if (principal_block(n) || n->kind == SELECTION_BLOCK || n->kind == ENCODING_BLOCK ||
                    (n->kind == CPU_DISPATCH && n->b->kind == BLOCK)) {
             Node *nested = n->kind == BLOCK ? n->a : n->kind == CPU_DISPATCH ? n->b->a : n->a->a;
             ResultFlow block = collect_flow(driver, driver_state, function, bindings, nested, depth + 1, loops);
@@ -2817,7 +2864,7 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             flow.complete = loop.complete;
             flow.assigned = loop.assigned;
         } else if (n->kind == EACH && (!n->a || driver->bind_iteration) &&
-                   n->d && n->d->kind == BLOCK && !n->d->mode && driver->iterate) {
+                   principal_block(n->d) && driver->iterate) {
             Token *name = n->name;
             if (scope_parameter(function, name) >= 0 || local_binding(bindings, name)) {
                 driver->reject(name, "this iteration binding in principal inference");
@@ -2839,7 +2886,7 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
                                                   collect_flow(driver, driver_state, function, scope, n->d->a, depth + 1, loops + 1);
             if (!loop.valid) return (ResultFlow){0};
             if (loop.returned) merge_result(driver, driver_state, &flow, loop.result, n->token);
-        } else if ((n->kind == WHILE || n->kind == FOR) && n->b && n->d && n->d->kind == BLOCK && !n->d->mode) {
+        } else if ((n->kind == WHILE || n->kind == FOR) && n->b && principal_block(n->d)) {
             FlowBinding initial;
             const FlowBinding *loop_scope = bindings;
             if (n->a) {
@@ -2876,8 +2923,8 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             // A loop can run zero times or exit through break; it is not itself a return.
         } else if (loops && (n->kind == BREAK || n->kind == CONTINUE)) {
             flow.complete = true;
-        } else if (n->kind == IF && !n->mode && n->b->kind == BLOCK && !n->b->mode &&
-                   (!n->c || n->c->kind == IF || (n->c->kind == BLOCK && !n->c->mode))) {
+        } else if (n->kind == IF && !n->mode && principal_block(n->b) &&
+                   (!n->c || n->c->kind == IF || principal_block(n->c))) {
             unsigned cond = driver->expression(driver_state, bindings, n->a, depth, false);
             if (cond == flow_unknown || !driver->test(driver_state, cond, n->a->token))
                 return (ResultFlow){0};
@@ -2904,6 +2951,7 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
 typedef struct {
     Inference *inference;
     PrincipalScope scope;
+    const FlowLabelScope *labels;
 } SymbolicDriver;
 
 static unsigned symbolic_expression(void *state, const FlowBinding *locals, Node *n, unsigned depth, bool binding) {
@@ -3381,10 +3429,10 @@ static bool symbolic_test(void *state, unsigned condition, Token *site) {
     return true;
 }
 
-static unsigned symbolic_join(void *state, unsigned left, unsigned right, Token *site) {
+static unsigned symbolic_join(void *state, unsigned left, unsigned right, bool append, Token *site) {
     SymbolicDriver *s = state;
-    unsigned join = type_variable(s->inference->solver, site);
-    type_require_subtype(s->inference->solver, left, join, site);
+    unsigned join = append ? left : type_variable(s->inference->solver, site);
+    if (!append) type_require_subtype(s->inference->solver, left, join, site);
     type_require_subtype(s->inference->solver, right, join, site);
     return join;
 }
@@ -3473,12 +3521,55 @@ static ResultFlow symbolic_loop_body(void *, const FlowBinding *, Node *, unsign
 static ResultFlow symbolic_apply_scope(void *, const FlowBinding *, Node *, unsigned, unsigned);
 static ResultFlow symbolic_parallel_scope(void *, const FlowBinding *, Node *, unsigned, unsigned);
 
+static const FlowLabelScope *symbolic_label_scope(void *state, const FlowLabelScope *scope) {
+    SymbolicDriver *s = state;
+    const FlowLabelScope *outer = s->labels;
+    s->labels = scope;
+    return outer;
+}
+
+static bool goto_back_edge(const FlowLabelScope *scope, Node *n) {
+    for (Node *name = n->b; name; name = name->next) {
+        for (const FlowLabelScope *block = scope; block; block = block->outer) {
+            Node *target = block->body;
+            while (target && (target->kind != GOTO_LABEL || !is(target->token, name->token->text)))
+                target = target->next;
+            if (!target) continue;
+            if (target->token->start < n->token->start) return true;
+            break;
+        }
+    }
+    return false;
+}
+
+static bool symbolic_goto(void *state, const FlowBinding *bindings, Node *n, unsigned depth) {
+    SymbolicDriver *s = state;
+    TypeSolver *solver = s->inference->solver;
+    // Named result definite assignment must eventually join across incoming
+    // goto edges, not inherit the previous lexical block's assigned bits.
+    if (s->scope.all_outputs)
+        unsupported(n->token, "goto with named result assignment in principal inference");
+    if (n->kind == GOTO_LABEL) return true;
+    if (n->a) {
+        unsigned labels = 0;
+        for (Node *name = n->b; name; name = name->next) ++labels;
+        unsigned selector = symbolic_expression(state, bindings, n->a, depth, false);
+        if (selector == flow_unknown) return false;
+        type_goto_selector(solver, selector, labels, s->scope.effects, s->scope.function->module, n->a->token);
+    }
+    // Only back edges inside metered contexts charge work. Let concrete
+    // control-flow checking discharge the potential budget error.
+    if (goto_back_edge(s->labels, n))
+        type_reason_defer(solver, s->scope.effects, 1u << E_BUDGET);
+    return true;
+}
+
 static const FlowDriver symbolic_driver = {
     symbolic_expression, symbolic_evaluate, symbolic_tuple_binding, symbolic_iterate, symbolic_loop_bound, symbolic_test, symbolic_store, symbolic_update, symbolic_write_place, symbolic_annotation, symbolic_freeze,
     symbolic_join, symbolic_step, symbolic_reject, symbolic_match_statement, symbolic_predicate_clause, symbolic_bare_result, symbolic_bind_iteration, symbolic_atomic_declaration,
     symbolic_tail_result, symbolic_precheck, symbolic_loop_body, symbolic_fixed_binding,
     symbolic_assigned_outputs, symbolic_set_outputs, symbolic_return_result, symbolic_redeclare,
-    symbolic_apply_scope, symbolic_parallel_scope, symbolic_parameter_storage
+    symbolic_apply_scope, symbolic_parallel_scope, symbolic_parameter_storage, symbolic_goto, symbolic_label_scope
 };
 
 static ResultFlow symbolic_loop_body(void *state, const FlowBinding *bindings, Node *body,
@@ -4022,7 +4113,7 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
     scope.locals = receiver_fields;
     PrincipalExit early_return = {0};
     scope.early_return = &early_return;
-    SymbolicDriver driver = {s, scope};
+    SymbolicDriver driver = {.inference = s, .scope = scope};
     for (Node *clause = f->contracts; clause; clause = clause->next)
         if (is(clause->token, "requires")) symbolic_predicate_clause(&driver, receiver_fields, clause, P_PRE, depth);
     ResultFlow flow = collect_flow(&symbolic_driver, &driver, f, receiver_fields, body, depth, 0);
@@ -4700,7 +4791,7 @@ void principal_type(Program *p, const char *name) {
         const char *kind = op->intrinsic_call ? "intrinsic" : op->method ? "method" : op->text_conversion ? "text conversion" : op->cast_target ? "cast" : op->formatting ? "format" :
                            op->range ? "range" : op->address ? "borrow" : op->predicate_join ? "predicate" :
                            op->contextual_join ? "contextual join" : (op->generator_sum || op->list_sum) ? "reduction" :
-                           op->prefetch ? "prefetch constraint" : op->quantity_conversion ? "unit conversion" : "operator";
+                           op->prefetch ? "prefetch constraint" : op->label_count ? "goto selector" : op->quantity_conversion ? "unit conversion" : "operator";
         const char *label_text = op->method ? op->method->text : op->cast_target ? type_string(op->cast_target) : op->quantity_conversion ? unit_name(op->quantity_unit) : op->site->text;
         printf("  %s %s (", kind, label_text);
         print_shape(s, op->left);
