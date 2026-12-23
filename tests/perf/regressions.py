@@ -761,6 +761,29 @@ consume() {{
 }}
 consume()
 """, f"{(11 * loops) & 0x7fffffff}\n".encode(), "hé𐐨é\n".encode()),
+        "reverse-iterator": Case(f"""
+noinline scan(list(int) xs, int repeats) heap(0) {{
+    int64 total = 0
+    for i in 1..repeats {{
+        for x in xs.reverse_iter() {{ total += x }}
+    }}
+    return total
+}}
+print(scan([1,2,3,4,5,6,7,8], {loops}))
+""", f"{36 * loops}\n".encode(), None, f"""
+noinline scan(list(int) xs, int repeats) heap(0) {{
+    int64 total = 0
+    for i in 1..repeats {{
+        offset = xs.len()
+        while offset > 0 {{
+            offset -= 1
+            total += xs[offset]
+        }}
+    }}
+    return total
+}}
+print(scan([1,2,3,4,5,6,7,8], {loops}))
+"""),
         "native-byte-reversal": Case(f"""
 noinline reverse(str text) {{ return text.reversed() }}
 consume() {{
