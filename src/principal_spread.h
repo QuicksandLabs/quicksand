@@ -19,4 +19,8 @@ static inline RestSlotAction rest_slot_action(unsigned position, unsigned count,
     return position == count && count < limit ? REST_APPEND : REST_LIMIT;
 }
 
+static inline bool rest_tuple_accepts(unsigned count, bool supplied_names, bool keyword_rest) {
+    return !count || supplied_names == keyword_rest;
+}
+
 #endif

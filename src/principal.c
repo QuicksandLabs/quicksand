@@ -1888,6 +1888,7 @@ static void print_shape(const Inference *s, unsigned id) {
     case CAPTURE_WRITE_SHAPE: printf("mutable scalar or plain record capture"); break;
     case COPY_EFFECT_SHAPE: printf("copyable representation"); break;
     case PRINTABLE_SHAPE: printf("printable representation"); break;
+    case REST_TUPLE_SHAPE: printf("%s rest tuple", t->member ? "keyword" : "positional"); break;
     case TEXT_CAPACITY_SHAPE:
         printf("%s[", type_string(t->atom));
         print_shape(s, type_arguments_of(t)[0]);
@@ -3206,6 +3207,9 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
         else if (a->atomic) scope.parameters[j] = type_atom(s->solver, ATOMIC_REF, a->name);
         else if (a->type) scope.parameters[j] = concrete_shape(s, a->type, f->module, a->name, depth + 1);
         else scope.parameters[j] = type_variable(s->solver, a->name);
+        if (a->rest == POSITIONAL_REST || a->rest == KEYWORD_REST)
+            type_require_subtype(s->solver, scope.parameters[j],
+                                 type_rest_tuple(s->solver, a->rest == KEYWORD_REST, a->name), a->name);
         if (a->shape) {
             TypeTermId dimension = a->shape & SHAPE_VARIABLE ? formals[a->shape & ~SHAPE_VARIABLE] :
                 type_size(s->solver, a->shape, a->name);
@@ -3895,7 +3899,9 @@ void principal_type(Program *p, const char *name) {
     type_check_same(s->solver, false);
     printf("%s(", f->name->text);
     for (int j = 0; j < f->count; ++j) {
-        printf("%s%s: ", j ? ", " : "", f->params[j].name->text);
+        printf("%s%s%s: ", j ? ", " : "",
+               f->params[j].rest == POSITIONAL_REST ? "..." : f->params[j].rest == KEYWORD_REST ? "..kw " : "",
+               f->params[j].name->text);
         if (f->params[j].atomic) printf("atomic %s *", type_string(f->params[j].atomic));
         else print_shape(s, type_arguments_of(type)[j]);
     }

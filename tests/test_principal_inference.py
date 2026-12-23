@@ -1945,6 +1945,22 @@ run(x) {
         expected=b"((5, tag), (5, true), 7, 5, ((5, text), true, (width=5, height=3)))\n"
         self.assertEqual(self.command("run","--check-principal","run").stdout,expected)
 
+    def test_principal_rest_parameters_keep_distinct_open_tuple_kinds(self):
+        source = """
+pack(...args) { return args }
+options(..kw opts) { return opts }
+both(...args,..kw opts) { return args,opts }
+"""
+        positional=self.report(source,"pack").stdout
+        self.assertIn(b"pack(...args: t0)",positional)
+        self.assertIn(b"t0 <: positional rest tuple",positional)
+        keywords=self.report(source,"options").stdout
+        self.assertIn(b"options(..kw opts: t0)",keywords)
+        self.assertIn(b"t0 <: keyword rest tuple",keywords)
+        both=self.report(source,"both").stdout
+        self.assertIn(b"t0 <: positional rest tuple",both)
+        self.assertIn(b"t1 <: keyword rest tuple",both)
+
     def test_untyped_rest_and_keyword_call_shapes_are_independent(self):
         source = """
 pack(...args) { return args }

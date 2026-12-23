@@ -708,4 +708,14 @@ theorem earlierKeywordWins (name value : Nat) (tail : List (Nat × Nat)) :
 theorem staticTaskReasonHeaderSavings (arguments : Nat) :
     2 * 32 + (arguments + 1) * 8 = 2 * 8 + (arguments + 1) * 8 + 48 := by omega
 
+def restTupleAccepts (count : Nat) (suppliedNames keywordRest : Bool) : Bool :=
+  count == 0 || suppliedNames == keywordRest
+
+theorem emptyRestTupleAccepts (names keywords : Bool) :
+    restTupleAccepts 0 names keywords = true := by simp [restTupleAccepts]
+
+theorem nonemptyRestTupleMatches (n : Nat) (positive : 0 < n) (names keywords : Bool) :
+    restTupleAccepts n names keywords = (names == keywords) := by
+  simp [restTupleAccepts, Nat.ne_of_gt positive]
+
 end Quicksand

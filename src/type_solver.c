@@ -1,6 +1,7 @@
 #include "type_solver.h"
 #include "type_relation_bits.h"
 #include "principal_effects.h"
+#include "principal_spread.h"
 #include "check.h"
 #include "effects.h"
 #include "quantity.h"
@@ -1593,6 +1594,17 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
             type_require_subtype(s, concrete, item, bound.site);
             continue;
         }
+        if (b->term.kind == REST_TUPLE_SHAPE) {
+            Record *tuple = tuple_atom(&a->term);
+            if (!tuple && a->term.kind != TUPLE_SHAPE)
+                error(bound.site, "a rest argument requires a tuple in principal inference");
+            unsigned count = tuple ? (unsigned)tuple->count : a->term.count;
+            bool names = count && tuple_label(&a->term, tuple, 0);
+            if (!rest_tuple_accepts(count, names, b->term.member))
+                error(bound.site, b->term.member ? "a keyword rest requires a named tuple" :
+                                                   "a positional rest requires an unnamed tuple");
+            continue;
+        }
         if (solve_tuple_access(s, &a->term, bound.upper, bound.site)) continue;
         if ((a->term.kind == TUPLE_SHAPE || tuple_atom(&a->term)) &&
             (b->term.kind == TUPLE_SHAPE || tuple_atom(&b->term))) {
@@ -1954,6 +1966,16 @@ TypeTermId type_named_tuple_shape(TypeSolver *s, const TypeTermId *fields, Token
             term->tuple_names = labels;
         }
     }
+    return id;
+}
+
+TypeTermId type_rest_tuple(TypeSolver *s, bool keywords, Token *site) {
+    for (TypeTermId id = 0; id < s->node_count; ++id) {
+        const TypeTerm *term = type_term(s, id);
+        if (term->kind == REST_TUPLE_SHAPE && term->member == keywords) return id;
+    }
+    TypeTermId id = shape(s, REST_TUPLE_SHAPE, site);
+    s->nodes[id].term.member = keywords;
     return id;
 }
 

@@ -28,5 +28,9 @@ int main(void) {
     assert((action == REST_APPEND) == (position == slots && slots < limit));
     if (action == REST_REPLACE) assert(position < limit);
     if (action == REST_APPEND) assert(position < limit && slots + 1 <= limit);
+    bool names = nondet_uint() != 0, keywords = nondet_uint() != 0;
+    unsigned tuple_count = nondet_uint();
+    assert(rest_tuple_accepts(0, names, keywords));
+    if (tuple_count) assert(rest_tuple_accepts(tuple_count, names, keywords) == (names == keywords));
     return 0;
 }
