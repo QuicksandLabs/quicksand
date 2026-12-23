@@ -855,7 +855,7 @@ static unsigned sequence_length_offset(Encoder *e, int slot) {
 
 static bool short_sequence_length(Encoder *e, int slot) {
     Storage source = e->function->storage[slot];
-    return source.slice_home || (source.borrowed_list && source.dynamic_slice);
+    return source.slice_home;
 }
 
 static void sequence_length(Encoder *e, unsigned reg, int slot) {
@@ -922,19 +922,6 @@ static void multiply_stride(Encoder *e, unsigned reg, int32_t stride) {
     }
 }
 
-static void dynamic_stride(Encoder *e, unsigned reg, int slot, bool multiply) {
-    unsigned temporary = reg == AX ? DX : AX;
-    stack_operand(e, 0x63, temporary, displacement(e, slot) +
-                  (e->function->storage[slot].borrowed_list ? 12 : 16), true);
-    if (multiply) {
-        rex(e, true, reg, temporary);
-        encode(e, 0x0f, 0xaf, operands(reg, temporary));
-    } else {
-        rex(e, true, temporary, reg);
-        encode(e, 0x01, operands(temporary, reg));
-    }
-}
-
 static int indexed_address(Encoder *e, Instruction *op) {
     Storage source = e->function->storage[op->a];
     if (source.fixed_array) {
@@ -947,9 +934,8 @@ static int indexed_address(Encoder *e, Instruction *op) {
     int scale = 0;
     if (source.packed)
         scale = __builtin_ctz(element_bytes(element(instruction_type(op->imm))));
-    else if (source.dynamic_slice) dynamic_stride(e, CX, op->a, true);
     else if (source.slice_home || source.borrowed_list) {
-        int32_t stride = source.slice_stride;
+        int32_t stride = source.slice_width;
         if (stride > 0 && stride <= 8 && !(stride & (stride - 1))) scale = __builtin_ctz((unsigned)stride);
         else multiply_stride(e, CX, stride);
     } else {
@@ -1061,10 +1047,8 @@ static unsigned cursor(Encoder *e, Instruction *op) {
         if (packed) {
             rex(e, true, reg, reg);
             encode(e, 0x6b, operands(reg, reg), stride);
-        } else if (e->function->storage[op->a].dynamic_slice)
-            dynamic_stride(e, reg, op->a, true);
-        else if (e->function->storage[op->a].slice_home || e->function->storage[op->a].borrowed_list)
-            multiply_stride(e, reg, e->function->storage[op->a].slice_stride);
+        } else if (e->function->storage[op->a].slice_home || e->function->storage[op->a].borrowed_list)
+            multiply_stride(e, reg, e->function->storage[op->a].slice_width);
         else {
             rex(e, true, reg, e->frame_base);
             encode(e, 0x0f, 0xaf);
@@ -1077,10 +1061,8 @@ static unsigned cursor(Encoder *e, Instruction *op) {
         load_scalar(e, reg, op->b);
         if (op->cursor_bytes) binary_immediate(e, reg, 0, op->cursor_bytes, true);
         else if (packed) binary_immediate(e, reg, 0, stride, true);
-        else if (e->function->storage[op->a].dynamic_slice)
-            dynamic_stride(e, reg, op->a, false);
         else if (e->function->storage[op->a].slice_home || e->function->storage[op->a].borrowed_list)
-            binary_immediate(e, reg, 0, (uint64_t)(int64_t)e->function->storage[op->a].slice_stride, true);
+            binary_immediate(e, reg, 0, (uint64_t)(int64_t)e->function->storage[op->a].slice_width, true);
         else memory(e, 0x03, reg, base + 24);
     }
     return reg;
@@ -1261,11 +1243,7 @@ static void write_element(Encoder *e, Instruction *op) {
         byte(e, 0);
         branch(e, 0x85, &c->start);
     }
-    if (list.dynamic_slice) {
-        stack_operand(e, 0x83, 7, base + 16, false);
-        byte(e, (unsigned char)size);
-        branch(e, 0x85, &c->start);
-    } else if (!list.packed) {
+    if (!list.packed) {
         if (list.slice_home) fatal("mutable static noncontiguous slice");
         frame_access(e, 0x83, 7, base + 24);
         byte(e, (unsigned char)size);

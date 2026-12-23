@@ -213,14 +213,7 @@ static const char *instruction(Program *p, Instruction *op) {
                           op->callee->function->name->text, aggregate ? "aggregate" : "scalar");
         }
         if (op->callee->typed_arguments) {
-            bool dynamic = false, strided = false;
-            for (int j = 0; j < op->callee->arguments; ++j) {
-                if (!typed_list_argument(op->callee, j)) continue;
-                int32_t stride = op->callee->typed_list_strides[j];
-                dynamic |= stride == DYNAMIC_BYTE_STRIDE;
-                strided |= stride != DYNAMIC_BYTE_STRIDE && stride != (int32_t)typed_list_width(op->callee, j);
-            }
-            return format("%s%s, typed argument frame ABI%s%s%s%s%s%s%s%s%s%s", op->callee->function->inlining == NOINLINE_CALL ? "noinline " : "call ",
+            return format("%s%s, typed argument frame ABI%s%s%s%s%s%s%s%s", op->callee->function->inlining == NOINLINE_CALL ? "noinline " : "call ",
                           op->callee->function->name->text, op->callee->typed_text_borrowed ? ", borrowed text leaf" : "",
                           op->callee->typed_list_arguments ? ", packed list arguments" : "",
                           op->callee->typed_fixed_arguments ? ", pointer-only fixed array arguments" : "",
@@ -228,8 +221,6 @@ static const char *instruction(Program *p, Instruction *op) {
                           op->callee->typed_text_result == TEXT_HOME_OWNED ? ", whole-text result" :
                           op->callee->typed_text_result == TEXT_HOME_SLICE ? ", 16-byte owned-text slice result" : "",
                           op->callee->typed_list_result ? ", packed list result" : "",
-                          strided ? ", static borrowed byte stride" : "",
-                          dynamic ? ", 16-byte borrowed span, packed dynamic length/stride" : "",
                           op->callee->typed_text_spans ? ", 16-byte borrowed text span" : "",
                           op->callee->typed_register_result ? ", register scalar result" : "",
                           op->callee->typed_register_arguments == 1 ? ", 1-word register arguments" :
@@ -480,12 +471,10 @@ void native_report(Program *p, Instance *i) {
             name = i->storage[op->dst].text_wide ? "16-byte owned UTF-16 slice, static two-byte stride" :
                    "16-byte owned text slice, static byte stride";
         else if (op->op == VIEW && i->storage && i->storage[op->dst].borrowed_list)
-            name = i->storage[op->dst].dynamic_slice ? "16-byte borrowed subview, packed dynamic length/stride" :
-                   format("16-byte borrowed subview, static byte stride %d", i->storage[op->dst].slice_stride);
+            name = format("16-byte borrowed subview, static byte stride %u", i->storage[op->dst].slice_width);
         else if (op->op == VIEW && i->storage && i->storage[op->dst].slice_home)
-            name = i->storage[op->dst].dynamic_slice ? "24-byte scalar slice, dynamic byte stride" :
-                   i->storage[op->dst].packed ? "16-byte contiguous scalar slice, static stride" :
-                   format("16-byte scalar slice, static byte stride %d", i->storage[op->dst].slice_stride);
+            name = i->storage[op->dst].packed ? "16-byte contiguous scalar slice, static stride" :
+                   format("16-byte scalar slice, static byte stride %u", i->storage[op->dst].slice_width);
         if (p->arch == ARCH_AMD64 && i->storage) {
             if (op->op == ARRAY_STORAGE && i->storage[op->dst].fixed_array)
                 name = i->storage[op->dst].fixed_origin == op ? format("%s, descriptor-free frame", name) :

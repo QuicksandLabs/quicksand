@@ -599,7 +599,6 @@ static void expand_instance(Program *program, Instance *instance) {
     body->typed_list_arguments = instance->typed_list_arguments;
     body->typed_fixed_arguments = instance->typed_fixed_arguments;
     body->sizes = instance->sizes;
-    body->typed_list_strides = instance->typed_list_strides;
     body->typed_list_result = instance->typed_list_result;
     body->profile = instance->profile;
     Expansion e = {.output = output};

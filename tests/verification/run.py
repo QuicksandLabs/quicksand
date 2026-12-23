@@ -115,7 +115,7 @@ def commands(tool, large):
         yield [*checked, "tests/verification/type_relation.c"]
         yield [*checked, "--multi-property", "tests/verification/unicode_encoding.c"]
         for encoding in (8, 16):
-            yield [*checked, "--multi-property", f"-D REVERSE_ENCODING={encoding}", "tests/verification/text_reverse.c"]
+            yield [*checked, f"-D REVERSE_ENCODING={encoding}", "tests/verification/text_reverse.c"]
         yield [*checked, "tests/verification/principal_spread.c"]
         yield [*checked, "tests/verification/principal_outputs.c"]
         yield [*checked, "tests/verification/principal_effects.c"]

@@ -941,15 +941,6 @@ static TextOrigin *packed_argument_origins(Instance *i) {
     return origins;
 }
 
-static void select_list_strides(Program *p) {
-    for (Instance *i = p->instances; i; i = i->next) {
-        if (!i->typed_list_arguments) continue;
-        i->typed_list_strides = allocate((size_t)i->arguments * sizeof(*i->typed_list_strides));
-        for (int j = 0; j < i->arguments; ++j)
-            if (typed_list_argument(i, j)) i->typed_list_strides[j] = (int32_t)typed_list_width(i, j);
-    }
-}
-
 // Only exact fixed-array parameters whose stride is statically known can
 // omit their length word. The checked call edge enforces their length before
 // entering this ABI. Subviews of the parameter's home still need a span.
@@ -959,8 +950,7 @@ static void select_fixed_parameters(Instance *i) {
     int slot = 0;
     for (int j = 0; j < i->function->count; ++j) {
         int width = value_slots(i->args[j]);
-        if (width == 1 && typed_list_argument(i, slot) && parameter_shape(i, j) &&
-            i->typed_list_strides[slot] && i->typed_list_strides[slot] != DYNAMIC_BYTE_STRIDE) {
+        if (width == 1 && typed_list_argument(i, slot) && parameter_shape(i, j)) {
             bool span = false;
             for (Instruction *op = i->first; op; op = op->next)
                 if (op->op == VIEW && op->a == slot + 1) {
@@ -1347,7 +1337,7 @@ static void reset_task_storage(Instance *i) {
     if (!i->storage) return;
     i->storage = NULL;
     i->saved = i->frame_bytes = i->full_slots = i->whole_slots = i->static_text_slots =
-        i->borrowed_span_words = i->packed_slots = i->dynamic_slice_slots = i->call_stack_bytes = 0;
+        i->borrowed_span_words = i->packed_slots = i->call_stack_bytes = 0;
     i->reads_cpu = 0;
 }
 
@@ -1532,7 +1522,6 @@ void select_typed_arguments(Program *p) {
             }
         }
     }
-    select_list_strides(p);
     for (Instance *i = p->instances; i; i = i->next) select_fixed_parameters(i);
     if (text_views) select_text_spans(p);
     for (Instance *i = p->instances; i; i = i->next) {
@@ -1542,7 +1531,7 @@ void select_typed_arguments(Program *p) {
         if ((i->typed_arguments || typed_result_used) && i->storage) {
             i->storage = NULL;
             i->saved = i->frame_bytes = i->full_slots = i->whole_slots = i->static_text_slots = i->borrowed_span_words =
-            i->packed_slots = i->dynamic_slice_slots = i->call_stack_bytes = 0;
+            i->packed_slots = i->call_stack_bytes = 0;
             i->reads_cpu = 0;
         }
     }
@@ -2100,10 +2089,10 @@ static void project_borrowed_packets(Instance *fn, Range *ranges, bool lists, bo
                     r->text_projection = r->pinned = true;
                     Storage *projected = &fn->storage[chain[k]->dst];
                     projected->text_home = TEXT_HOME_SPAN;
-                    projected->slice_home = projected->dynamic_slice = projected->list_home = projected->borrowed_list = false;
+                    projected->slice_home = projected->list_home = projected->borrowed_list = false;
                 } else {
                     r->list_projection = true;
-                    fn->storage[chain[k]->dst].slice_stride = call->callee->typed_list_strides[j];
+                    fn->storage[chain[k]->dst].slice_width = typed_list_width(call->callee, j);
                     fn->storage[chain[k]->dst].fixed_count = fixed_parameter_count(call->callee, j);
                 }
             }
@@ -2111,11 +2100,9 @@ static void project_borrowed_packets(Instance *fn, Range *ranges, bool lists, bo
     }
 }
 
-static void borrowed_list_layout(Storage *slot, int32_t stride, unsigned width) {
-    slot->list_home = slot->borrowed_list = true;
-    slot->dynamic_slice = stride == DYNAMIC_BYTE_STRIDE;
-    slot->packed = stride == (int32_t)width;
-    slot->slice_stride = stride;
+static void borrowed_list_layout(Storage *slot, unsigned width) {
+    slot->list_home = slot->borrowed_list = slot->packed = true;
+    slot->slice_width = width;
 }
 
 static void mark_borrowed_views(Instance *fn, Range *ranges) {
@@ -2341,17 +2328,17 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
         Range *root = &ranges[home];
         if (root->list_blocked || (parents && blocked[dependency_root(parents, home)])) continue;
         if (root->slice_create && root->list_borrowed) {
-            borrowed_list_layout(&fn->storage[j], root->list_width, root->list_width);
+            borrowed_list_layout(&fn->storage[j], root->list_width);
             r->pinned = true;
         } else if (root->slice_create) {
             fn->storage[j].slice_home = true;
-            fn->storage[j].slice_stride = root->list_width;
+            fn->storage[j].slice_width = root->list_width;
             fn->storage[j].packed = true;
             r->pinned = true;
         } else if (root->list_create) {
             fn->storage[j].list_home = true;
             if (root->list_borrowed)
-                borrowed_list_layout(&fn->storage[j], fn->storage[home].slice_stride, root->list_width);
+                borrowed_list_layout(&fn->storage[j], root->list_width);
             r->pinned = true;
         }
     }
@@ -3321,7 +3308,7 @@ static void persistent_registers(Instance *fn, Range *ranges, LoopWindow *loops,
         Range *r = &ranges[j];
         Storage slot = fn->storage[j];
         if (slot.reg >= LEAF_FIRST && slot.reg <= LOCAL_LAST) used |= 1u << slot.reg;
-        if (r->list_projection || r->text_projection || borrowed_fixed_count(slot) || slot.dynamic_slice || slot.slice_home || (slot.packed && r->length_mutated) || r->group || (r->pinned && !slot.packed) ||
+        if (r->list_projection || r->text_projection || borrowed_fixed_count(slot) || slot.slice_home || (slot.packed && r->length_mutated) || r->group || (r->pinned && !slot.packed) ||
             slot.reg || slot.memory_operand ||
             (r->weight < 3 && (!leaf || j > fn->arguments)) || !r->first) continue;
         if (count == sizeof(small) / sizeof(*small)) {
@@ -3862,7 +3849,6 @@ bool typed_argument_direct(Instance *i, Instruction *op) {
              (slot.text_home == TEXT_HOME_SPAN) != typed_text_span_argument(op->callee, j) ||
              slot.text_home == TEXT_HOME_SLICE)) ||
             (typed_list_argument(op->callee, j) && (!slot.list_home || !slot.borrowed_list || slot.slice_home ||
-              slot.dynamic_slice != (op->callee->typed_list_strides[j] == DYNAMIC_BYTE_STRIDE) ||
               borrowed_fixed_count(slot) != fixed_parameter_count(op->callee, j)))) return false;
     }
     return true;
@@ -3956,7 +3942,6 @@ static bool packet_word(Instance *fn, Range *ranges, Instruction *op, int index)
     Range *r = ranges + j;
     if (r->packet_home || r->group || r->compact_word || slot.reg || slot.memory_operand || slot.vector) return false;
     if (typed_list_argument(op->callee, index)) return slot.list_home && slot.borrowed_list && !slot.slice_home &&
-        slot.dynamic_slice == (op->callee->typed_list_strides[index] == DYNAMIC_BYTE_STRIDE) &&
         borrowed_fixed_count(slot) == fixed_parameter_count(op->callee, index);
     if (typed_text_span_argument(op->callee, index)) return slot.text_home == TEXT_HOME_SPAN;
     if (r->pinned || compact_list_storage(&slot)) return false;
@@ -3993,8 +3978,7 @@ void assign_storage(Instance *fn, Program *program) {
     for (int j = 1; j <= fn->arguments; ++j) {
         if (typed_text_argument(fn, j - 1)) fn->storage[j].text_home = TEXT_HOME_STATIC;
         if (typed_list_argument(fn, j - 1))
-            borrowed_list_layout(&fn->storage[j], fn->typed_list_strides[j - 1],
-                                 element_bytes(element(packet_argument_type(fn, j - 1))));
+            borrowed_list_layout(&fn->storage[j], typed_list_width(fn, j - 1));
     }
     fn->no_calls = !fn->resources && !program->has_tasks;
     LoopWindow *loops;
@@ -4011,7 +3995,7 @@ void assign_storage(Instance *fn, Program *program) {
     for (int j = 1; j <= fn->arguments; ++j)
         if (typed_list_argument(fn, j - 1) &&
             (!fn->storage[j].list_home || !fn->storage[j].borrowed_list || fn->storage[j].slice_home ||
-             fn->storage[j].slice_stride != fn->typed_list_strides[j - 1]))
+             fn->storage[j].slice_width != typed_list_width(fn, j - 1)))
             fatal("packed list argument escaped its borrowed layout");
     for (Instruction *op = fn->first; op; op = op->next) {
         bool returning = fn->typed_text_result && op->op == FINISH;
@@ -4051,17 +4035,11 @@ void assign_storage(Instance *fn, Program *program) {
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
-        if (!compact_list_storage(&fn->storage[j]) || fn->storage[j].dynamic_slice || fn->storage[j].borrowed_list) continue;
+        if (!compact_list_storage(&fn->storage[j]) || fn->storage[j].borrowed_list) continue;
         fn->storage[j].offset = (unsigned)packed_slot_offset(fn->full_slots, fn->whole_slots, fn->packed_slots++);
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
-    for (int j = fn->arguments + 1; j < fn->slots; ++j) {
-        if (!fn->storage[j].dynamic_slice || fn->storage[j].borrowed_list) continue;
-        fn->storage[j].offset = (unsigned)dynamic_slice_slot_offset(fn->full_slots, fn->whole_slots, fn->packed_slots,
-                                                                  fn->dynamic_slice_slots++);
-        fn->storage[j].zero_offset = !fn->storage[j].offset;
-    }
-    unsigned typed_words = fn->whole_slots + 2 * fn->packed_slots + 3 * fn->dynamic_slice_slots;
+    unsigned typed_words = fn->whole_slots + 2 * fn->packed_slots;
     fn->typed_text_borrowed = typed_text_leaf(fn);
     for (int j = fn->typed_arguments ? 1 : fn->arguments + 1; j < fn->slots; ++j) {
         if (fn->storage[j].text_home != TEXT_HOME_STATIC || ranges[j].packet_home ||

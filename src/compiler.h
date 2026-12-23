@@ -529,17 +529,16 @@ static inline TextKernel wide_text_kernel(Instruction *op) {
 }
 
 enum { TEXT_HOME_VALUE, TEXT_HOME_LITERAL, TEXT_HOME_OWNED, TEXT_HOME_STATIC, TEXT_HOME_SPAN, TEXT_HOME_SLICE };
-enum { DYNAMIC_BYTE_STRIDE = INT32_MIN };
 
 typedef struct {
     unsigned offset;
     uint8_t reg;
-    uint8_t length_reg : 4, raw_task : 1, list_home : 1, slice_home : 1, dynamic_slice : 1;
+    uint8_t length_reg : 4, raw_task : 1, list_home : 1, slice_home : 1;
     uint8_t vector_reg : 4, borrowed_list : 1, text_home : 3;
     bool narrow : 1, packed : 1, vector : 1, inherited_layout : 1, memory_operand : 1, zero_offset : 1, text_wide : 1, fixed_array : 1;
     union {
         uint64_t immediate;
-        struct { int32_t slice_stride; uint32_t fixed_count; };
+        struct { uint32_t slice_width; uint32_t fixed_count; };
         Instruction *literal, *fixed_origin;
         struct {
             int base;
@@ -629,12 +628,11 @@ struct Instance {
     uint16_t tail_slots;
     uint8_t reads_cpu, profile, suspension, compact_visit, typed_text_result, typed_register_arguments;
     uint64_t typed_text_arguments, typed_list_arguments, typed_text_spans, typed_fixed_arguments;
-    int32_t *typed_list_strides;
     Dispatch *entry_dispatch;
     Resource *resources;
     Storage *storage;
     uint16_t *pin_slots;
-    unsigned full_slots, whole_slots, static_text_slots, borrowed_span_words, packed_slots, dynamic_slice_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
+    unsigned full_slots, whole_slots, static_text_slots, borrowed_span_words, packed_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
     Graph *graph;
     ResultUse *result_uses;
     struct StackUse *stack_args;

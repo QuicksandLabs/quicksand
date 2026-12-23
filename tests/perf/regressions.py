@@ -1335,13 +1335,14 @@ def round_robin(compilers, repeat, trial):
             yield label, trial(label)
 
 
-def measure_case(compilers, case, root, repeat, timer, target):
+def measure_case(compilers, case, root, repeat, timer, target, alternative_reference=False):
     directories = {label: root / label for label, _ in compilers}
     paths, cold, warm, runtime, metrics = {}, {}, {}, {}, {}
     for label, compiler in compilers:
         work = directories[label]
         work.mkdir(parents=True)
-        (work / "main.q").write_text(case.reference_source if label == "reference" and case.reference_source is not None else case.source, encoding="utf-8")
+        source = case.reference_source if label == "reference" and alternative_reference and case.reference_source is not None else case.source
+        (work / "main.q").write_text(source, encoding="utf-8")
         paths[label] = work / "image"
         base = [compiler, "build", f"--target={target}", "-o", paths[label]]
         cold[label] = [*base, "--no-cache", "-j1"]
@@ -1400,6 +1401,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", type=Path, default=ROOT / "qs")
     parser.add_argument("--reference", type=Path)
+    parser.add_argument("--alternative-reference-source", action="store_true", help="use an independently equivalent program for new features unavailable in the reference compiler")
     parser.add_argument("--case", action="append", choices=workloads(2))
     parser.add_argument("--size", action="append", type=int)
     parser.add_argument("--repeat", type=int, default=7)
@@ -1424,7 +1426,8 @@ def main():
     timer = shutil.which("time")
     report = {"platform": platform.platform(), "machine": platform.machine(),
               "cpus": sorted(os.sched_getaffinity(0)), "target": args.target, "repeat": args.repeat,
-              "compilers": dict((label, str(path)) for label, path in compilers), "cases": {}}
+              "compilers": dict((label, str(path)) for label, path in compilers),
+              "alternative_reference_source": args.alternative_reference_source, "cases": {}}
     failed = False
     with tempfile.TemporaryDirectory() as scratch:
         for size in dict.fromkeys(sizes):
@@ -1432,7 +1435,7 @@ def main():
             for name in dict.fromkeys(args.case or selected):
                 key = f"{name}:{size}"
                 metrics = measure_case(compilers, selected[name], Path(scratch) / key,
-                                       args.repeat, timer, args.target)
+                                       args.repeat, timer, args.target, args.alternative_reference_source)
                 report["cases"][key] = metrics
                 for label, row in metrics.items():
                     print(f"{key:32} {label:9} {value(row, 'runtime_ms'):9.3f} ms run "

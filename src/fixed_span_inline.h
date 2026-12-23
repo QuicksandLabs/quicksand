@@ -8,7 +8,7 @@
 static inline uint32_t small_fixed_span_count(Instance *i, int slot) {
     Storage s = i->storage[slot];
     uint32_t count = s.fixed_array ? (uint32_t)(s.fixed_origin->imm >> 32) :
-                     s.packed && !s.dynamic_slice ? borrowed_fixed_count(s) : 0;
+                     s.packed ? borrowed_fixed_count(s) : 0;
     return count <= (i->function->optimize_size ? 4u : 8u) ? count : 0;
 }
 
