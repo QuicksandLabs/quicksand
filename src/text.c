@@ -101,6 +101,7 @@ static Ref concatenate(Check *s, Token *t, Ref *parts, int count, Type type, boo
     int base = arguments(s, t, parts + grow, count - grow);
     unsigned info = (unsigned)(count - grow) | (grow ? GROW_TEXT : 0);
     if (width == 2) info |= WIDE_TEXT;
+    if (grow) emit(s, t, MUTATE_BINDING, dst, 0, 0, 0);
     fallible(s, emit(s, t, TEXT_JOIN, dst, base, grow ? dst : 0, info), ERROR);
     return reference(dst, type);
 }
@@ -426,10 +427,13 @@ bool text_update(Check *s, Node *n, Variable *var) {
         if (v.type == NEVER) error(op->token, "compound assignment has no success value");
         v = convert(s, op->token, v, base.type, false);
         emit(s, op->token, COPY, base.slot, v.slot, 0, base.type);
-    } else if (op->mode == MUL) text_product(s, op->token, base, suffix, true);
-    else {
+    } else if (op->mode == MUL) {
+        emit(s, op->token, MUTATE_BINDING, base.slot, 0, 0, 0);
+        text_product(s, op->token, base, suffix, true);
+    } else {
         suffix = convert(s, op->token, suffix, base.type, false);
         unsigned info = wide_string(base.type) ? WIDE_TEXT : 0;
+        emit(s, op->token, MUTATE_BINDING, base.slot, 0, 0, 0);
         fallible(s, emit(s, op->token, TEXT_EXTEND, base.slot, base.slot, suffix.slot, info), ERROR);
     }
     emit(s, n->a->token, WRITE_BINDING, base.slot, 0, 0, 0);

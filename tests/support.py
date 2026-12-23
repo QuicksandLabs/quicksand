@@ -16,6 +16,32 @@ class CompilerCase(unittest.TestCase):
         self.work = Path(directory.name)
         self.path = self.work / "main.q"
 
+    def native_text_symbols(self, helper):
+        # Native whole-text kernels have distinct statically selected unique
+        # and legacy shared entry points. Tests of the typed ABI accept either;
+        # ownership tests assert the unique symbols directly.
+        if isinstance(helper, str):
+            helper = helper.encode()
+        mapping = {
+            b"rt_drop_whole_text": b"rt_drop_unique_whole_text",
+            b"rt_move_whole_text": b"rt_move_unique_whole_text",
+            b"rt_leave_owned": b"rt_leave_unique_owned",
+            b"rt_leave_whole_plain": b"rt_release_unique_whole_frame",
+        }
+        name = helper.lstrip(b"<").rstrip(b">")
+        variant = mapping.get(name, name.replace(b"rt_", b"rt_unique_", 1))
+        return (helper, helper.replace(name, variant, 1))
+
+    def assertTextHelper(self, helper, listing):
+        names = self.native_text_symbols(helper)
+        self.assertTrue(any(name in listing for name in names), f"missing native text helper {names!r}")
+        if b"rt_leave_whole_plain" in helper and names[0] not in listing:
+            self.assertIn(b"<rt_leave_plain>", listing)
+
+    def assertNoTextHelper(self, helper, listing):
+        self.assertFalse(any(name in listing for name in self.native_text_symbols(helper)),
+                         f"unexpected native text helper {helper!r}")
+
     def source(self, text):
         self.path.write_bytes(text if isinstance(text, bytes) else text.encode())
 

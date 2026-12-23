@@ -242,7 +242,7 @@ print(read(line))
         self.assertEqual(self.command("run",stdin=b"+250ms\n").stdout,b"250ms\n")
         asm=self.command("build","--asm","--no-cache","--target=x86-64-v3").stdout
         self.assertIn(b"<rt_unit_parse_whole>",asm)
-        self.assertIn(b"<rt_input_whole>",asm)
+        self.assertTextHelper(b"<rt_input_whole>",asm)
         self.assertNotIn(b"<rt_unit_parse>",asm)
         self.assertNotIn(b"<rt_copy>",asm)
         self.source("""

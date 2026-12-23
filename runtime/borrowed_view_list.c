@@ -24,7 +24,7 @@ static bool append_borrowed_part(State *s, PackedList *out, TextSpan source, int
             block_bytes(borrowed_view_list_payload(capacity)) > available)
             capacity = needed;
         size_t bytes = borrowed_view_list_payload(capacity);
-        Allocation *fresh = remap ? grow_direct(s, array, bytes) : acquire(s, bytes);
+        Allocation *fresh = remap ? grow_unique_direct(s, array, bytes) : acquire(s, bytes);
         if (!fresh) goto failed;
         if (!remap && array) {
             move_bytes(fresh->data, array->data, borrowed_view_list_payload(out->length));

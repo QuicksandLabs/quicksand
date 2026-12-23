@@ -8,8 +8,8 @@ static void transfer(unsigned char *out, Value text) {
     copy_elements(out, text, 1);
 }
 
-static Allocation *reserve_text_storage(State *s, Allocation *old, size_t length, size_t needed,
-                                        size_t max, size_t width, bool exclusive, bool *reused) {
+static inline __attribute__((always_inline)) Allocation *reserve_text_storage(State *s, Allocation *old,
+        size_t length, size_t needed, size_t max, size_t width, bool exclusive, bool unique, bool *reused) {
     if (needed > max || needed > MAX_LENGTH || needed < length) return NULL;
     size_t required = TEXT_PREFIX + (needed + 1) * width;
     if (exclusive && required <= payload_bytes(old)) {
@@ -21,9 +21,9 @@ static Allocation *reserve_text_storage(State *s, Allocation *old, size_t length
     bool remap = exclusive && direct_block(old);
     size_t available = available_heap(s) + (remap ? allocated_bytes(old) : 0);
     if (capacity < required || block_bytes(capacity) > available) capacity = required;
-    Allocation *fresh = remap ? grow_direct(s, old, capacity) : acquire(s, capacity);
+    Allocation *fresh = remap ? (unique ? grow_unique_direct(s, old, capacity) : grow_direct(s, old, capacity)) : acquire(s, capacity);
     if (!fresh && capacity > required)
-        fresh = remap ? grow_direct(s, old, required) : acquire(s, required);
+        fresh = remap ? (unique ? grow_unique_direct(s, old, required) : grow_direct(s, old, required)) : acquire(s, required);
     *reused = remap;
     return fresh;
 }
@@ -34,7 +34,7 @@ bool reserve_units(State *s, Value *text, size_t needed, size_t max, size_t widt
                      data(*text) == old->data + TEXT_PREFIX &&
                      ((old->extent & STACK_ALLOCATION) || allocation_region(old) == s->region);
     bool reused;
-    Allocation *fresh = reserve_text_storage(s, old, (size_t)text->length, needed, max, width, exclusive, &reused);
+    Allocation *fresh = reserve_text_storage(s, old, (size_t)text->length, needed, max, width, exclusive, false, &reused);
     if (!fresh) return false;
     if (!reused) {
         copy_elements(fresh->data + TEXT_PREFIX, *text, width);
@@ -46,40 +46,40 @@ bool reserve_units(State *s, Value *text, size_t needed, size_t max, size_t widt
     return true;
 }
 
-bool reserve_whole_text(State *s, unsigned char **header, size_t needed, size_t max) {
+static inline __attribute__((always_inline)) bool reserve_whole_selected(State *s, unsigned char **header,
+        size_t needed, size_t max, unsigned width, bool unique) {
     Allocation *old = whole_text_owner(*header);
     size_t length = whole_text_length(*header);
-    bool exclusive = old && exclusive_owner(old) &&
+    bool exclusive = old && (unique || exclusive_owner(old)) &&
                      ((old->extent & STACK_ALLOCATION) || allocation_region(old) == s->region);
     bool reused;
-    Allocation *fresh = reserve_text_storage(s, old, length, needed, max, 1, exclusive, &reused);
+    Allocation *fresh = reserve_text_storage(s, old, length, needed, max, width, exclusive, unique, &reused);
     if (!fresh) return false;
     if (!reused) {
-        move_bytes(fresh->data + TEXT_PREFIX, whole_text_chars(*header), length);
-        release_whole_text(*header);
+        move_bytes(fresh->data + TEXT_PREFIX, whole_text_chars(*header), length * width);
+        release_whole_text_selected(*header, unique);
     }
     __builtin_memcpy(fresh->data, &length, TEXT_PREFIX);
-    fresh->data[TEXT_PREFIX + length] = 0;
+    if (width == 2) store_unit16(fresh->data + TEXT_PREFIX + length * 2, 0);
+    else fresh->data[TEXT_PREFIX + length] = 0;
     *header = fresh->data;
     return true;
 }
 
+bool reserve_whole_text(State *s, unsigned char **header, size_t needed, size_t max) {
+    return reserve_whole_selected(s, header, needed, max, 1, false);
+}
+
 bool reserve_whole_text16(State *s, unsigned char **header, size_t needed, size_t max) {
-    Allocation *old = whole_text_owner(*header);
-    size_t length = whole_text_length(*header);
-    bool exclusive = old && exclusive_owner(old) &&
-                     ((old->extent & STACK_ALLOCATION) || allocation_region(old) == s->region);
-    bool reused;
-    Allocation *fresh = reserve_text_storage(s, old, length, needed, max, 2, exclusive, &reused);
-    if (!fresh) return false;
-    if (!reused) {
-        move_bytes(fresh->data + TEXT_PREFIX, whole_text_chars(*header), length * 2);
-        release_whole_text(*header);
-    }
-    __builtin_memcpy(fresh->data, &length, TEXT_PREFIX);
-    store_unit16(fresh->data + TEXT_PREFIX + length * 2, 0);
-    *header = fresh->data;
-    return true;
+    return reserve_whole_selected(s, header, needed, max, 2, false);
+}
+
+bool reserve_unique_whole_text(State *s, unsigned char **header, size_t needed, size_t max) {
+    return reserve_whole_selected(s, header, needed, max, 1, true);
+}
+
+bool reserve_unique_whole_text16(State *s, unsigned char **header, size_t needed, size_t max) {
+    return reserve_whole_selected(s, header, needed, max, 2, true);
 }
 
 bool reserve_text(State *s, Value *text, size_t needed, size_t max) {
@@ -600,7 +600,7 @@ int rt_case(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
 /* Native case results carry only the ordinary length header, never Value.
    Source encoding is selected by the compiler, and the source is a span. */
 static inline __attribute__((always_inline)) int native_case(State *s, unsigned char **dst, const unsigned char *data,
-                                                              size_t length, bool upper, unsigned encoding) {
+                                                              size_t length, bool upper, unsigned encoding, bool unique) {
     if (length > MAX_LENGTH) return failure(s, E_MEMORY);
     unsigned width = encoding == UTF16 ? 2 : 1;
     TextSpan input = {data, (int64_t)length, width};
@@ -619,23 +619,35 @@ static inline __attribute__((always_inline)) int native_case(State *s, unsigned 
     __builtin_memcpy(fresh->data, &count, TEXT_PREFIX);
     if (width == 2) store_unit16(out + count * 2, 0);
     else out[count] = 0;
-    release_whole_text(*dst);
+    release_whole_text_selected(*dst, unique);
     *dst = fresh->data;
     return OK;
 }
 
 int rt_case_native_byte(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper) {
-    return native_case(s, dst, data, length, upper, STR);
+    return native_case(s, dst, data, length, upper, STR, false);
 }
 
 int rt_case_native8(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper) {
-    return native_case(s, dst, data, length, upper, UTF8);
+    return native_case(s, dst, data, length, upper, UTF8, false);
 }
 
 int rt_case_native16(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper) {
-    return native_case(s, dst, data, length, upper, UTF16);
+    return native_case(s, dst, data, length, upper, UTF16, false);
 }
 
+
+int rt_unique_case_native_byte(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper) {
+    return native_case(s, dst, data, length, upper, STR, true);
+}
+
+int rt_unique_case_native8(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper) {
+    return native_case(s, dst, data, length, upper, UTF8, true);
+}
+
+int rt_unique_case_native16(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper) {
+    return native_case(s, dst, data, length, upper, UTF16, true);
+}
 int rt_reversed(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
     (void)arg;
     Type type = unqualified(info >> 8);
@@ -650,7 +662,7 @@ int rt_reversed(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
 }
 
 static inline __attribute__((always_inline)) int native_text_copy(State *s, unsigned char **dst,
-                                                                  const unsigned char *data, size_t length, unsigned width) {
+                                                                  const unsigned char *data, size_t length, unsigned width, bool unique) {
     if (length > MAX_LENGTH) return failure(s, E_MEMORY);
     Allocation *fresh = acquire(s, TEXT_PREFIX + (length + 1) * width);
     if (!fresh) return failure(s, E_MEMORY);
@@ -659,21 +671,29 @@ static inline __attribute__((always_inline)) int native_text_copy(State *s, unsi
     __builtin_memcpy(fresh->data, &length, TEXT_PREFIX);
     if (width == 2) store_unit16(out + length * 2, 0);
     else out[length] = 0;
-    release_whole_text(*dst);
+    release_whole_text_selected(*dst, unique);
     *dst = fresh->data;
     return OK;
 }
 
 int rt_clone_native_text(State *s, unsigned char **dst, const unsigned char *data, size_t length) {
-    return native_text_copy(s, dst, data, length, 1);
+    return native_text_copy(s, dst, data, length, 1, false);
 }
 
 int rt_clone_native_text16(State *s, unsigned char **dst, const unsigned char *data, size_t length) {
-    return native_text_copy(s, dst, data, length, 2);
+    return native_text_copy(s, dst, data, length, 2, false);
 }
 
+
+int rt_unique_clone_native_text(State *s, unsigned char **dst, const unsigned char *data, size_t length) {
+    return native_text_copy(s, dst, data, length, 1, true);
+}
+
+int rt_unique_clone_native_text16(State *s, unsigned char **dst, const unsigned char *data, size_t length) {
+    return native_text_copy(s, dst, data, length, 2, true);
+}
 static inline __attribute__((always_inline)) int native_reverse(State *s, unsigned char **dst,
-                                                                 const unsigned char *data, size_t length, Type encoding) {
+                                                                 const unsigned char *data, size_t length, Type encoding, bool unique) {
     size_t width = text_width(encoding);
     if (length > MAX_LENGTH) return failure(s, E_MEMORY);
     Allocation *fresh = acquire(s, TEXT_PREFIX + (length + 1) * width);
@@ -683,23 +703,35 @@ static inline __attribute__((always_inline)) int native_reverse(State *s, unsign
     __builtin_memcpy(fresh->data, &length, TEXT_PREFIX);
     if (width == 2) store_unit16(out + length * 2, 0);
     else out[length] = 0;
-    release_whole_text(*dst);
+    release_whole_text_selected(*dst, unique);
     *dst = fresh->data;
     return OK;
 }
 
 int rt_reverse_native_byte(State *s, unsigned char **dst, const unsigned char *data, size_t length) {
-    return native_reverse(s, dst, data, length, STR);
+    return native_reverse(s, dst, data, length, STR, false);
 }
 
 int rt_reverse_native8(State *s, unsigned char **dst, const unsigned char *data, size_t length) {
-    return native_reverse(s, dst, data, length, UTF8);
+    return native_reverse(s, dst, data, length, UTF8, false);
 }
 
 int rt_reverse_native16(State *s, unsigned char **dst, const unsigned char *data, size_t length) {
-    return native_reverse(s, dst, data, length, UTF16);
+    return native_reverse(s, dst, data, length, UTF16, false);
 }
 
+
+int rt_unique_reverse_native_byte(State *s, unsigned char **dst, const unsigned char *data, size_t length) {
+    return native_reverse(s, dst, data, length, STR, true);
+}
+
+int rt_unique_reverse_native8(State *s, unsigned char **dst, const unsigned char *data, size_t length) {
+    return native_reverse(s, dst, data, length, UTF8, true);
+}
+
+int rt_unique_reverse_native16(State *s, unsigned char **dst, const unsigned char *data, size_t length) {
+    return native_reverse(s, dst, data, length, UTF16, true);
+}
 int rt_strip(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
     (void)s;
     (void)arg;

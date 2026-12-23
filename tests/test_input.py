@@ -44,7 +44,7 @@ show()
                 listing = self.command("build", "--asm", "--no-cache", target).stdout
                 for helper in (b"rt_input_whole", b"rt_parse_whole_int", b"rt_leave_owned",
                                b"rt_drop_whole_text", b"rt_print_whole"):
-                    self.assertIn(b"<" + helper + b">", listing)
+                    self.assertTextHelper(b"<" + helper + b">", listing)
                 self.assertNotIn(b"\nrt_input:", listing)
                 if level <= 3:
                     self.assertEqual(self.command("run", target, stdin=b"label\nabc\n42\n").stdout,
@@ -73,8 +73,8 @@ show()
                 self.assertRegex(listing, rb"<rt_compare_whole(?:_target|_auto)?>")
                 self.assertRegex(listing, rb"<rt_affix_whole(?:_target|_auto)?>")
                 self.assertNotRegex(listing, rb"<rt_(?:compare_text|affix)(?:_target|_auto)?>")
-                self.assertIn(b"<rt_input_whole>", listing)
-                self.assertRegex(listing, rb"<rt_leave_(?:owned|whole_plain)>")
+                self.assertTextHelper(b"<rt_input_whole>", listing)
+                self.assertRegex(listing, rb"<rt_(?:leave_(?:owned|unique_owned|whole_plain)|release_unique_whole_frame)>")
                 if level < 4:
                     for a, b in pairs:
                         expected = " ".join(str(x).lower() for x in (a == b, a != b, a < b, a <= b, a > b, a >= b, a.startswith(b), a.endswith(b)))
@@ -140,8 +140,8 @@ show()
             with self.subTest(level=level):
                 target = f"--target=v{level}"
                 listing = self.command("build", "--asm", "--no-cache", target).stdout
-                self.assertIn(b"<rt_concat_whole>", listing)
-                self.assertIn(b"<rt_leave_owned>", listing)
+                self.assertTextHelper(b"<rt_concat_whole>", listing)
+                self.assertTextHelper(b"<rt_leave_owned>", listing)
                 self.assertNotRegex(listing, rb"<rt_(?:concat|input|copy|move)>")
                 if level <= 3:
                     self.assertEqual(self.command("run", target, stdin=b"alpha\nbeta\n").stdout,
@@ -150,7 +150,7 @@ show()
         self.source("""
 show() {
     text = read_line(stdin)
-    saved = text
+    saved = copy(text)
     text += "!"
     text += text
     print(saved, text, text.len())
@@ -158,7 +158,7 @@ show() {
 show()
 """)
         listing = self.command("build", "--asm").stdout
-        self.assertIn(b"<rt_extend_whole>", listing)
+        self.assertTextHelper(b"<rt_extend_whole>", listing)
         self.assertNotIn(b"<rt_text_extend>", listing)
         self.assertEqual(self.command("run", stdin=b"alpha\n").stdout, b"alpha alpha!alpha! 12\n")
         self.assertEqual(self.command("run", stdin=b"\n").stdout, b" !! 2\n")
@@ -167,7 +167,7 @@ show() heap(0) { a = read_line(stdin); b = read_line(stdin); print(a + b) }
 match show() { err(OutOfMemory _) => print("rejected") }
 """)
         self.assertEqual(self.command("run", stdin=b"\n\n").stdout, b"rejected\n")
-        self.assertIn(b"<rt_concat_whole>", self.command("build", "--asm").stdout)
+        self.assertTextHelper(b"<rt_concat_whole>", self.command("build", "--asm").stdout)
         self.source("""
 show() heap(0) { a = read_line(stdin); a += ""; print(a.len()) }
 show()
@@ -183,7 +183,7 @@ show() {
 show()
 """)
         self.assertEqual(self.command("run", stdin=b"abc\ndef\n").stdout, b'abcef\n')
-        self.assertIn(b"<rt_concat_text_spans>", self.command("build", "--asm").stdout)
+        self.assertTextHelper(b"<rt_concat_text_spans>", self.command("build", "--asm").stdout)
 
     def test_whole_text_large_self_append(self):
         self.source("""
@@ -197,7 +197,7 @@ show()
         line = (b"abcXYZ" * 25000)
         result = self.command("run", stdin=line + b"\n")
         self.assertTrue(result.stdout == b"300000 " + line * 2 + b"\n")
-        self.assertIn(b"<rt_extend_whole>", self.command("build", "--asm").stdout)
+        self.assertTextHelper(b"<rt_extend_whole>", self.command("build", "--asm").stdout)
 
     def test_static_whole_text_choices_and_copy(self):
         self.source("""
@@ -262,8 +262,8 @@ show() {
 show()
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_input_whole>", listing)
-        self.assertIn(b"<rt_leave_owned>", listing)
+        self.assertTextHelper(b"<rt_input_whole>", listing)
+        self.assertTextHelper(b"<rt_leave_owned>", listing)
         self.assertNotRegex(listing, rb"<rt_(?:text|copy|move)>")
         self.assertEqual(self.command("run", stdin=b"sample\n").stdout, b"present ok sample 6\n")
         self.assertEqual(self.command("run", stdin=b"\n").stdout, b"empty ok  0\n")
@@ -300,7 +300,7 @@ show()
                 listing = self.command("build", "--asm", "--no-cache", target).stdout
                 for helper in (b"rt_copy_whole_text", b"rt_move_whole_text", b"rt_input_whole",
                                b"rt_leave_owned"):
-                    self.assertIn(b"<" + helper + b">", listing)
+                    self.assertTextHelper(b"<" + helper + b">", listing)
                 self.assertNotRegex(listing, rb"<rt_(?:input|copy|move)>")
                 if level <= 3:
                     self.assertEqual(self.command("run", target, stdin=b"alpha\nbeta\n").stdout,
@@ -327,7 +327,7 @@ show() {
 show()
 """)
         self.assertEqual(self.command("run", stdin=b"abc\n").stdout, b'abc bc\n')
-        self.assertIn(b"<rt_input_whole>", self.command("build", "--asm").stdout)
+        self.assertTextHelper(b"<rt_input_whole>", self.command("build", "--asm").stdout)
 
     def test_owned_text_copy_paths_and_failed_replacement(self):
         self.source("""
@@ -375,7 +375,7 @@ relay() { become show() }
 relay()
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_leave_owned>", listing)
+        self.assertTextHelper(b"<rt_leave_owned>", listing)
         self.assertEqual(self.command("run", stdin=b"tail\n").stdout, b"tail\n")
         self.source("""
 take() { return read_int(stdin) }
@@ -405,7 +405,7 @@ outer()
         self.source(source.replace("LIMIT", str(budget)))
         listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertIn(b"<rt_leave_empty>", listing)
-        self.assertIn(b"<rt_leave_whole_plain>", listing)
+        self.assertTextHelper(b"<rt_leave_whole_plain>", listing)
         self.assertEqual(self.command("run", stdin=b"retained\n42\n").stdout, b"43\nretained\n")
         self.assertEqual(self.command("run", stdin=b"retained\nbad\n").stdout,
                          b"InvalidInteger\nretained\n")
@@ -450,7 +450,7 @@ match fail() { panic(e) => print(e) }
         self.assertEqual(self.command("run").stdout, b"handled\ncustom\n")
         listing = self.command("build", "--asm").stdout
         for helper in (b"rt_catch_discard", b"rt_catch", b"rt_fail_static_header"):
-            self.assertIn(b"<" + helper + b">", listing)
+            self.assertTextHelper(b"<" + helper + b">", listing)
         self.assertNotIn(b"<rt_fail>", listing)
         self.source("""
 noinline fail(int n) { panic("dynamic " + str(n)) }
@@ -498,7 +498,7 @@ print(read_line(stdin))
         self.assertEqual(self.command("run", stdin=b"one\n\nthree\nfour").stdout, b"one\n\nthree\nfour\n")
         self.source('print(read_line(stdin)[1:])')
         listing = self.command("build", "--asm").stdout
-        self.assertIn(b"<rt_input_whole>", listing)
+        self.assertTextHelper(b"<rt_input_whole>", listing)
         self.assertEqual(self.command("run", stdin=b"abc\n").stdout, b"bc\n")
 
     def test_whole_line_output_failure_releases_owned_storage(self):

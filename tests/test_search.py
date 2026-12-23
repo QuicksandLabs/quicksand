@@ -77,7 +77,7 @@ scan()
         for level in (1, 2, 3, 4):
             target = f"--target=v{level}"
             asm = self.command("build", "--asm", "--no-cache", target).stdout
-            self.assertIn(b"<rt_input_whole>", asm)
+            self.assertTextHelper(b"<rt_input_whole>", asm)
             self.assertNotIn(b"<rt_input>", asm)
             if level < 4:
                 self.assertEqual(self.command("run", target, stdin=stdin).stdout, output)

@@ -24,7 +24,7 @@ int rt_transcode(State *s, Value *dst, Value *src, Value *unused, Type type) {
 
 /* Header length is in code units; physical width is selected by the
    statically typed operation, not stored in a runtime Value. */
-int rt_transcode_native(State *s, unsigned char **dst, const unsigned char *src, size_t n, Type type) {
+static inline __attribute__((always_inline)) int transcode_native_selected(State *s, unsigned char **dst, const unsigned char *src, size_t n, Type type, bool unique) {
     if (n > MAX_LENGTH) return failure(s, E_MEMORY);
     bool wide = wide_string(type);
     bool ascii = unqualified(type) == ASCII;
@@ -43,9 +43,17 @@ int rt_transcode_native(State *s, unsigned char **dst, const unsigned char *src,
         from_utf16(out, src, n, ascii);
         out[length] = 0;
     }
-    release_whole_text(*dst);
+    release_whole_text_selected(*dst, unique);
     *dst = fresh->data;
     return OK;
+}
+
+int rt_transcode_native(State *s, unsigned char **dst, const unsigned char *src, size_t n, Type type) {
+    return transcode_native_selected(s, dst, src, n, type, false);
+}
+
+int rt_unique_transcode_native(State *s, unsigned char **dst, const unsigned char *src, size_t n, Type type) {
+    return transcode_native_selected(s, dst, src, n, type, true);
 }
 
 int rt_extend16(State *s, Value *dst, Value *src, Value *suffix) {

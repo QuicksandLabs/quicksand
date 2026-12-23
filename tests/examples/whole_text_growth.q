@@ -5,7 +5,7 @@ report(bool severe) {
     prefix = "note:"
     if severe { prefix = "alert:" }
     message = prefix + " ready"
-    saved = message
+    saved = copy(message)
     message += "!"
     print(saved, message)
 }

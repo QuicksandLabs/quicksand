@@ -52,6 +52,18 @@ text=utf16(read_line(stdin,max={6*text_chunks}))
 parts=text.lines()
 print(parts.len(),utf8(parts[0]),utf8(parts[-1]))
 """, f"{2*text_chunks} a b\n".encode(), "a\u0085b\u0085".encode()*text_chunks+b"\n"),
+        "unique-whole-text-calls": Case(f"""
+noinline work(int n) {{
+    text=str(n)
+    joined=text+":"+text
+    joined+=joined
+    return joined.len()
+}}
+n=read_int(stdin)
+int64 total=0
+for i in 1..n {{ total+=work(i) }}
+print(total)
+""", f"{sum((4*(j+1)+2)*max(0,min(size,10**(j+1)-1)-10**j+1) for j in range(len(str(size))))}\n".encode(), f"{size}\n".encode()),
         "unique-scalar-alias-calls": Case("""
 noinline work(int n) {
     xs=[n,2,3]
@@ -447,7 +459,7 @@ consume() {{
         a = read_line(stdin)
         b = read_line(stdin)
         combined = a + b
-        saved = combined
+        saved = copy(combined)
         combined += "!"
         combined += combined
         total += combined.len() + saved.len()
@@ -1258,7 +1270,7 @@ consume()
         "whole-text-join-frames": Case(f"""
 noinline measure(tainted str first, str middle, str last) {{
     text = first + middle + last
-    saved = text
+    saved = copy(text)
     text += ":" + first
     if text.startswith(saved) && text.endswith(first) {{ return 1 }}
     return 0

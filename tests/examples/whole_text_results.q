@@ -3,6 +3,6 @@
 noinline label(str first, str last) { return first + ":" + last }
 noinline relay(str first, str last) { return label(first, last) }
 text = relay("low", "high")
-saved = text
+saved = copy(text)
 text += "!"
 print(text, saved, sep="|")

@@ -30,6 +30,28 @@ class ScalarCallingConvention(CompilerCase):
         self.assertEqual(struct.unpack_from("<H", file, 56)[0], 2)
         return code
 
+    def test_unique_whole_strings_use_no_reference_count_helpers(self):
+        self.source("""
+n=read_int(stdin)
+text=read_line(stdin)
+number=str(n)
+joined=text+":"+number
+joined+=joined
+print(joined,joined.len())
+""")
+        for target in ("v1", "v3"):
+            self.assertEqual(self.command("run", "--target="+target, stdin=b"7\nhi\n").stdout,
+                             b"hi:7hi:7 8\n")
+            asm=self.command("build","--no-cache","--asm","--target="+target).stdout
+            for helper in (b"<rt_unique_input_whole>", b"<rt_unique_format_whole_integer>",
+                           b"<rt_unique_join_whole>", b"<rt_unique_extend_whole>",
+                           b"<rt_move_unique_whole_text>", b"<rt_drop_unique_whole_text>",
+                           b"<rt_leave_unique_owned>"):
+                self.assertIn(helper, asm)
+            for helper in (b"<rt_input_whole>", b"<rt_copy_whole_text>", b"<rt_move_whole_text>",
+                           b"<rt_drop_whole_text>", b"<rt_leave_owned>"):
+                self.assertNotIn(helper, asm)
+
     def test_unique_scalar_list_aliases_keep_one_owner(self):
         self.source("""
 n=read_int(stdin)
@@ -94,7 +116,7 @@ print(parts.len(),parts[0],parts[-1])
 """)
         self.assertEqual(self.command("run",stdin=b"a,b,c\n").stdout,b"3 a c\n")
         asm=self.command("build","--no-cache","--asm").stdout
-        self.assertIn(b"<rt_input_whole>",asm)
+        self.assertTextHelper(b"<rt_input_whole>",asm)
         self.assertIn(b"<rt_split_unique_view_list_header",asm)
         self.source("""
 text=read_line(stdin)
@@ -281,7 +303,7 @@ print(part)
         self.assertNotIn(b"<rt_copy_packed>", asm)
         self.assertNotIn(b"<rt_drop_packed>", asm)
         self.assertNotIn(b"<rt_leave_view_lists",asm)
-        self.assertLess(asm.index(b"<rt_print_text_span>"), asm.index(b"<rt_drop_whole_text>"))
+        self.assertLess(asm.index(b"<rt_print_text_span>"), min(asm.index(name) for name in self.native_text_symbols(b"<rt_drop_whole_text>") if name in asm))
 
     def test_compact_join_view_lists_and_general_fallback(self):
         self.source("""

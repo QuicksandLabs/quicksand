@@ -1094,6 +1094,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     unsigned text_home = (op->op == TEXT || op->op == TEXT16 || op->op == DROP || op->op == COPY || op->op == INPUT ||
                           op->op == CONCAT || op->op == TEXT_EXTEND || op->op == TEXT_JOIN || op->op == SET) ?
                          e->function->storage[op->dst].text_home : TEXT_HOME_VALUE;
+    bool unique_text = e->function->storage[op->dst].text_home == TEXT_HOME_OWNED &&
+                       e->function->storage[op->dst].unique_owner;
     if (((op->op == TEXT || op->op == TEXT16) && text_home == TEXT_HOME_LITERAL) ||
         (op->op == DROP && (text_home == TEXT_HOME_LITERAL || text_home == TEXT_HOME_STATIC || text_home == TEXT_HOME_SPAN))) return;
     e->encoding = op->encoding;
@@ -1246,7 +1248,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         runtime_context(e, op);
         address(e, SI, op->dst);
         text_span_words(e, op->a, DX, CX);
-        invoke_helper(e, op, wide_string((Type)op->imm) ? rt_clone_native_text16 : rt_clone_native_text);
+        invoke_helper(e, op, wide_string((Type)op->imm) ?
+                      (unique_text ? rt_unique_clone_native_text16 : rt_clone_native_text16) :
+                      (unique_text ? rt_unique_clone_native_text : rt_clone_native_text));
         check(e, op->target);
         return;
     }
@@ -1280,7 +1284,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (op->op == DROP && text_home == TEXT_HOME_OWNED) {
         if (op->pins) preserve_pins(e, op->pins, false);
         address(e, DI, op->dst);
-        invoke_helper(e, op, rt_drop_whole_text);
+        invoke_helper(e, op, unique_text ? rt_drop_unique_whole_text : rt_drop_whole_text);
         return;
     }
     if ((op->op == TEXT || op->op == TEXT16) && text_home == TEXT_HOME_SPAN) {
@@ -1308,7 +1312,11 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (op->pins) preserve_pins(e, op->pins, false);
         address(e, DI, op->dst);
         address(e, SI, op->a);
-        invoke_helper(e, op, transfer ? rt_move_whole_text : rt_copy_whole_text);
+        if (unique_text != e->function->storage[op->a].unique_owner ||
+            (unique_text && !transfer && op->a != op->dst && !op->inactive))
+            fatal("unique whole text copy must transfer ownership");
+        invoke_helper(e, op, unique_text ? rt_move_unique_whole_text :
+                                       transfer ? rt_move_whole_text : rt_copy_whole_text);
         return;
     }
     if (op->op == COPY || op->op == DROP) {
@@ -1431,7 +1439,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         runtime_context(e, op);
         address(e, SI, op->dst);
         text_span_words(e, op->a, DX, CX);
-        invoke_helper(e, op, type == UTF16 ? rt_reverse_native16 : type == UTF8 ? rt_reverse_native8 : rt_reverse_native_byte);
+        invoke_helper(e, op, type == UTF16 ? (unique_text ? rt_unique_reverse_native16 : rt_reverse_native16) :
+                            type == UTF8 ? (unique_text ? rt_unique_reverse_native8 : rt_reverse_native8) :
+                                           (unique_text ? rt_unique_reverse_native_byte : rt_reverse_native_byte));
         check(e, op->target);
         return;
     }
@@ -1444,7 +1454,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         address(e, SI, op->dst);
         text_span_words(e, op->a, DX, CX);
         load_constant(e, 8, (op->imm & 255) == UPPER);
-        invoke_helper(e, op, type == UTF16 ? rt_case_native16 : type == UTF8 ? rt_case_native8 : rt_case_native_byte);
+        invoke_helper(e, op, type == UTF16 ? (unique_text ? rt_unique_case_native16 : rt_case_native16) :
+                            type == UTF8 ? (unique_text ? rt_unique_case_native8 : rt_case_native8) :
+                                           (unique_text ? rt_unique_case_native_byte : rt_case_native_byte));
         check(e, op->target);
         return;
     }
@@ -1472,7 +1484,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         address(e, SI, op->dst);
         text_span_words(e, op->a, DX, CX);
         load_constant(e, 8, (unsigned)op->imm);
-        invoke_helper(e, op, rt_transcode_native);
+        invoke_helper(e, op, unique_text ? rt_unique_transcode_native : rt_transcode_native);
         check(e, op->target);
         return;
     }
@@ -1483,9 +1495,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         context(e);
         address(e, SI, op->dst);
         Type type = unqualified((Type)op->imm);
-        size_t routine = rt_format_whole_flag;
+        size_t routine = unique_text ? rt_unique_format_whole_flag : rt_format_whole_flag;
         if (integer(type) || floating(type)) {
-            routine = floating(type) ? rt_format_whole_float : rt_format_whole_integer;
+            routine = floating(type) ? (unique_text ? rt_unique_format_whole_float : rt_format_whole_float) :
+                                       (unique_text ? rt_unique_format_whole_integer : rt_format_whole_integer);
             load_constant(e, CX, floating(type) ? type == F32 : !unsigned_type(type));
         }
         invoke_helper(e, op, routine);
@@ -1497,7 +1510,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         runtime_context(e, op);
         address(e, SI, op->dst);
         load_constant(e, DX, (unsigned)op->imm);
-        invoke_helper(e, op, rt_input_whole);
+        invoke_helper(e, op, unique_text ? rt_unique_input_whole : rt_input_whole);
         check(e, op->target);
         return;
     }
@@ -1568,8 +1581,11 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         encode(e, 0x48, 0x89, 0xe2);
         bool grow = op->op == TEXT_EXTEND || (op->op == TEXT_JOIN && (op->imm & GROW_TEXT));
         load_constant(e, CX, span_parts);
-        invoke_helper(e, op, op->imm & WIDE_TEXT ? (grow ? rt_extend_wide_spans : rt_concat_wide_spans) :
-                                                     (grow ? rt_extend_text_spans : rt_concat_text_spans));
+        static const size_t span_joins[2][2][2] = {
+            {{rt_concat_text_spans, rt_extend_text_spans}, {rt_concat_wide_spans, rt_extend_wide_spans}},
+            {{rt_unique_concat_text_spans, rt_unique_extend_text_spans}, {rt_unique_concat_wide_spans, rt_unique_extend_wide_spans}}
+        };
+        invoke_helper(e, op, span_joins[unique_text][!!(op->imm & WIDE_TEXT)][grow]);
         adjust_frame(e, reserve, false);
         e->temporary_stack = 0;
         check(e, op->target);
@@ -1588,8 +1604,11 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             address(e, SI, op->dst);
             whole_text_pointer(e, DX, op->a);
             if (!grow) whole_text_pointer(e, CX, op->a + 1);
-            invoke_helper(e, op, grow ? (wide ? rt_extend_whole16 : rt_extend_whole) :
-                                      (wide ? rt_concat_whole16 : rt_concat_whole));
+            static const size_t joins[2][2][2] = {
+                {{rt_concat_whole, rt_extend_whole}, {rt_concat_whole16, rt_extend_whole16}},
+                {{rt_unique_concat_whole, rt_unique_extend_whole}, {rt_unique_concat_whole16, rt_unique_extend_whole16}}
+            };
+            invoke_helper(e, op, joins[unique_text][wide][grow]);
         } else {
             bool direct = whole_join_direct(e->function, op);
             unsigned reserve = direct ? 0 : (unsigned)typed_argument_bytes(count);
@@ -1608,7 +1627,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             if (direct) address(e, DX, op->a);
             else encode(e, 0x48, 0x89, 0xe2);
             load_constant(e, CX, (unsigned)op->imm);
-            invoke_helper(e, op, wide ? rt_join_whole16 : rt_join_whole);
+            invoke_helper(e, op, wide ? (unique_text ? rt_unique_join_whole16 : rt_join_whole16) :
+                                       (unique_text ? rt_unique_join_whole : rt_join_whole));
             adjust_frame(e, reserve, false);
             e->temporary_stack = 0;
         }
@@ -1624,10 +1644,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (op->op == CONCAT) {
             whole_text_pointer(e, DX, op->a);
             whole_text_pointer(e, CX, op->b);
-            invoke_helper(e, op, op->imm & WIDE_TEXT ? rt_concat_whole16 : rt_concat_whole);
+            invoke_helper(e, op, op->imm & WIDE_TEXT ? (unique_text ? rt_unique_concat_whole16 : rt_concat_whole16) :
+                                                      (unique_text ? rt_unique_concat_whole : rt_concat_whole));
         } else {
             whole_text_pointer(e, DX, op->b);
-            invoke_helper(e, op, op->imm & WIDE_TEXT ? rt_extend_whole16 : rt_extend_whole);
+            invoke_helper(e, op, op->imm & WIDE_TEXT ? (unique_text ? rt_unique_extend_whole16 : rt_extend_whole16) :
+                                                      (unique_text ? rt_unique_extend_whole : rt_extend_whole));
         }
         check(e, op->target);
         return;
@@ -3024,7 +3046,7 @@ static void function(Encoder *e, Instance *i) {
     if (!borrow && i->arguments && !i->typed_register_arguments) encode(e, 0x48, 0x89, 0xde);
     if (frame && e->frame_base == BX) encode(e, 0x48, 0x89, 0xe3);
     _Static_assert(SLOT_SIZE == 32, "two 16-byte stores per frame slot");
-    unsigned text_slots = i->whole_slots + i->static_text_slots + 2 * (i->packed_slots + i->view_list_slots + i->unique_packed_slots) + i->borrowed_span_words;
+    unsigned text_slots = i->whole_slots + i->unique_whole_slots + i->static_text_slots + 2 * (i->packed_slots + i->view_list_slots + i->unique_packed_slots) + i->borrowed_span_words;
     if (leaf) {
         if (!borrow && i->arguments && !i->typed_arguments) {
             frame_access(e, 0x8d, DI, SLOT_SIZE);
@@ -3115,6 +3137,16 @@ static void function(Encoder *e, Instance *i) {
             helper(e, rt_release_unique_packed_frame);
             context(e);
         }
+        bool unique_only = i->unique_whole_slots && !i->full_slots && !i->whole_slots &&
+                           !i->packed_slots && !i->view_list_slots;
+        unsigned unique_offset = (unsigned)whole_slot_offset(i->full_slots,
+            i->whole_slots + 2 * (i->packed_slots + i->view_list_slots + i->unique_packed_slots));
+        if (i->unique_whole_slots && !unique_only) {
+            frame_access(e, 0x8d, DI, unique_offset);
+            load_constant(e, SI, i->unique_whole_slots);
+            helper(e, rt_release_unique_whole_frame);
+            context(e);
+        }
         if (i->view_list_slots) {
             encode(e, 0x48, 0x89, e->frame_base == SP ? 0xe6 : 0xde);
             load_constant(e, DX, i->full_slots);
@@ -3148,7 +3180,11 @@ static void function(Encoder *e, Instance *i) {
             }
         } else if (!i->full_slots) {
             if (e->cleanup || (i->arguments && !i->typed_arguments)) fatal("invalid descriptor-free frame");
-            if (i->whole_slots) {
+            if (unique_only) {
+                frame_access(e, 0x8d, SI, unique_offset);
+                load_constant(e, DX, i->unique_whole_slots);
+                helper(e, rt_leave_unique_owned);
+            } else if (i->whole_slots) {
                 encode(e, 0x48, 0x89, e->frame_base == SP ? 0xe6 : 0xde);
                 load_constant(e, DX, i->whole_slots);
                 helper(e, rt_leave_owned);

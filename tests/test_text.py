@@ -171,11 +171,17 @@ main() {{ print(chain("{text}", "tail")) }}
             self.assertEqual((self.work / "direct").read_bytes(), (self.work / "main").read_bytes())
             self.assertEqual(self.command("run").stdout.decode(), f"{text}|tail|{text}|tail\n")
 
+    def test_owned_string_mutation_requires_independent_copy(self):
+        for mutation in ('text += "!"', 'text *= 2', 'text[0] = 65', 'text = text + "b"'):
+            self.reject('text = read_line(stdin)\nsaved = text\n' + mutation +
+                        '\nprint(saved,text)', "use of moved value")
+        self.output('text = "abc"\nsaved = copy(text)\ntext += "!"\nprint(saved,text)', "abc abc!\n")
+
     def test_repetition_and_growth(self):
         self.output("""
 print(3 * "ab", "ab" * 3, "ab" * 0, -1 * "no", sep=":")
 repeat(str x, int n) {
-    text = x
+    text = copy(x)
     text *= n
     print(text, x * n, n * x, sep=":")
     text += text
@@ -251,7 +257,7 @@ repeat_mixed("xy",1,true)
         self.output(r"""
 s = "a\0b"
 s *= 3
-other = s
+other = copy(s)
 backwards = copy(s[:])
 s += backwards
 print(s, backwards, other, sep="|")
@@ -288,10 +294,10 @@ match x * n { err(e) => print(e, x) }
 match n * "a" { err(e) => print(e) }
 """, "0\nOutOfMemory xyz\nOutOfMemory\n")
 
-    def test_raw_unit_updates_detach_views(self):
+    def test_raw_unit_updates_explicit_independent_copy(self):
         self.output(r"""
 s = "abc\0"
-t = s
+t = copy(s)
 s[-1] = 'q'
 s[1]++
 u = copy(s[:])
@@ -442,10 +448,10 @@ print(a, b, a.len(), b.len())
         self.reject('growable(ascii) a = "x"\na += "λ"', "not valid ascii")
         self.reject('s = "a"\ns *= read_line(stdin).len()', "tainted count")
 
-    def test_input_growth_and_detachment(self):
+    def test_input_growth_and_explicit_copy(self):
         self.source("""
 word = read_line(stdin)
-saved = word
+saved = copy(word)
 word += word
 word *= 2
 print(saved.len(), word.len(), word[0], word[-1])

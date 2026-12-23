@@ -1265,7 +1265,12 @@ Ref call(Check *s, Node *n, Type expected) {
     if (is(name, "read_int")) return input_call(s, n, I32);
     if (is(name, "panic") || is(name, "err")) {
         Ref msg = single_argument(s, n, STR);
-        if (msg.text_view || text_view_type(msg.type))
+        // The current RISC native subset has only static text storage and
+        // returns an unretained span. The legacy amd64 string diagnostic
+        // does not yet express failure-borrow lifetimes; do not retain a
+        // view to fake whole-string ownership.
+        if ((msg.text_view || text_view_type(msg.type)) &&
+            (msg.text_local_borrow || s->program->arch == ARCH_AMD64))
             error(name, "a string failure requires whole text; use copy(view) to transfer independent owned text");
         if (s->guards) check_escape(s, name, msg.type, msg.slot);
         unsigned outcome = is(name, "panic") ? PANIC : ERROR;

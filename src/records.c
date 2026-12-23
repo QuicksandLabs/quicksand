@@ -270,7 +270,8 @@ size_t layout_size(Type type, bool alignment) {
 
 bool large_value(Type type) {
     if (vector_type(type)) return false;
-    return (type & LIST) || table_type(type) || (record(type) && layout_size(type, false) > 16);
+    return (type & LIST) || table_type(type) || (string(type) && !text_view_type(type)) ||
+           (record(type) && layout_size(type, false) > 16);
 }
 
 const char *record_name(Record *r) {

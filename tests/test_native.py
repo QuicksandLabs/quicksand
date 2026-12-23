@@ -927,8 +927,8 @@ consume()
 """)
         self.assertIn(b"noinline decorate, typed argument frame ABI, whole-text result, 16-byte borrowed text span", self.command("lower").stdout)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_concat_text_spans>", listing)
-        self.assertIn(b"<rt_extend_text_spans>", listing)
+        self.assertTextHelper(b"<rt_concat_text_spans>", listing)
+        self.assertTextHelper(b"<rt_extend_text_spans>", listing)
         self.assertEqual(self.command("run", stdin=b"abcabc\n").stdout, b"[bca]bca [abcabc]abcabc\n")
 
     def test_native_wide_views_and_retained_results(self):
@@ -953,7 +953,7 @@ consume()
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertIn(b"<rt_view_text_span16>", listing)
-        self.assertIn(b"<rt_clone_native_text16>", listing)
+        self.assertTextHelper(b"<rt_clone_native_text16>", listing)
         self.assertIn(b"<rt_count_wide_span>", listing)
         self.assertNotIn(b"<rt_view_words>", listing)
         self.assertEqual(self.command("run", stdin="a𐐨b\n".encode()).stdout,
@@ -986,7 +986,7 @@ grow(false)
 grow(true)
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_clone_native_text16>", listing)
+        self.assertTextHelper(b"<rt_clone_native_text16>", listing)
         self.assertEqual(self.command("run").stdout, "𐐨|a𐐨b𐐨|6\n𐐨|x𐐨y𐐨|6\n".encode())
 
     def test_native_last_use_view_during_growth(self):
@@ -1002,8 +1002,8 @@ grow("abc","de")
         self.source(code)
         self.assertEqual(self.command("run").stdout, b"abcdebc\n")
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_extend_text_spans>", listing)
-        self.assertNotIn(b"<rt_clone_native_text>", listing)
+        self.assertTextHelper(b"<rt_extend_text_spans>", listing)
+        self.assertNoTextHelper(b"<rt_clone_native_text>", listing)
         (self.work / "main").unlink(missing_ok=True)
         self.reject(code.replace("print(text)", "print(text, view)"),
                     "cannot be used after its source")
@@ -1049,8 +1049,8 @@ consume()
         self.assertIn(b"noinline narrow, typed argument frame ABI, whole-text result", report)
         self.assertIn(b"noinline inspect, typed argument frame ABI", report)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_transcode_native>", listing)
-        self.assertIn(b"<rt_move_whole_text>", listing)
+        self.assertTextHelper(b"<rt_transcode_native>", listing)
+        self.assertTextHelper(b"<rt_move_whole_text>", listing)
         self.assertNotIn(b"<rt_transcode>", listing)
         self.assertNotIn(b"<rt_copy>", listing)
         self.assertEqual(self.command("run", stdin="hé𐐨\n".encode()).stdout,
@@ -1186,7 +1186,7 @@ consume()
         report = self.command("lower").stdout
         self.assertIn(b"noinline upper, typed argument frame ABI, whole-text result", report)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_case_native16>", listing)
+        self.assertTextHelper(b"<rt_case_native16>", listing)
         self.assertNotIn(b"<rt_case>", listing)
         self.assertEqual(self.command("run", stdin="hé𐐨\n".encode()).stdout, "HÉ𐐀\n".encode())
 
@@ -1285,7 +1285,7 @@ consume()
         listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertIn(b"<rt_trim_native16>", listing)
         self.assertIn(b"<rt_trim_set_native16>", listing)
-        self.assertIn(b"<rt_clone_native_text16>", listing)
+        self.assertTextHelper(b"<rt_clone_native_text16>", listing)
         self.assertNotIn(b"<rt_strip16>", listing)
         self.assertEqual(self.command("run", stdin="　x𐐨y \n".encode()).stdout,
                          "x𐐨y|4\n𐐨|2\nx𐐨y|4\n".encode())
@@ -1305,7 +1305,7 @@ consume(" ","hé ")
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertIn(b"<rt_trim_native8>", listing)
-        self.assertIn(b"<rt_clone_native_text>", listing)
+        self.assertTextHelper(b"<rt_clone_native_text>", listing)
         self.assertEqual(self.command("run").stdout,
                          "hé| hé !\n hé !\n".encode())
 
@@ -1327,7 +1327,7 @@ consume()
         listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertIn(b"<rt_validate_span", listing)
         self.assertNotIn(b"<rt_validate>", listing)
-        self.assertIn(b"<rt_case_native8>", listing)
+        self.assertTextHelper(b"<rt_case_native8>", listing)
         self.assertEqual(self.command("run", stdin="xhé𐐨\n".encode()).stdout, "HÉ𐐀|7\nxhé𐐨\n".encode())
 
     def test_native_validation_failure_preserves_prior_value(self):
@@ -1361,7 +1361,7 @@ convert("xΟΣß", "𐐨")
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
         for helper in (b"<rt_case_native8>", b"<rt_case_native16>", b"<rt_case_native_byte>"):
-            self.assertIn(helper, listing)
+            self.assertTextHelper(helper, listing)
         self.assertNotIn(b"<rt_case>", listing)
         self.assertEqual(self.command("run").stdout, "XΟΣSS𐐀|οσß𐐨|XΟΣß𐐨\n".encode())
         self.source("""
@@ -1389,7 +1389,7 @@ consume() {
 consume()
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_join_whole16>", listing)
+        self.assertTextHelper(b"<rt_join_whole16>", listing)
         self.assertNotIn(b"<rt_text_join>", listing)
         self.assertEqual(self.command("run", stdin="hé\n".encode()).stdout,
                          "hé𐐨hé|6\n".encode())
@@ -1399,7 +1399,7 @@ noinline grow(bool choose) {
     if choose { base = "東京" }
     let initial = utf16(base)
     mut growable(utf16) text = initial
-    let saved = text
+    let saved = copy(text)
     text += initial
     print(saved, text, text.len(), sep="|")
 }
@@ -1407,7 +1407,7 @@ grow(false)
 grow(true)
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_extend_whole16>", listing)
+        self.assertTextHelper(b"<rt_extend_whole16>", listing)
         self.assertNotIn(b"<rt_extend16>", listing)
         self.assertEqual(self.command("run").stdout, "é|éé|2\n東京|東京東京|4\n".encode())
 
@@ -1423,7 +1423,7 @@ noinline display() {
 display()
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_transcode_native>", listing)
+        self.assertTextHelper(b"<rt_transcode_native>", listing)
         self.assertIn(b"<rt_print_native16>", listing)
         self.assertNotIn(b"<rt_transcode>", listing)
         self.assertNotIn(b"<rt_print16>", listing)
@@ -1460,7 +1460,7 @@ consume() {
 consume()
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_transcode_native>", listing)
+        self.assertTextHelper(b"<rt_transcode_native>", listing)
         self.assertIn(b"<rt_parse_whole_int>", listing)
         self.assertEqual(self.command("run", stdin=b"12345\n").stdout, b"12345\n")
 
@@ -1474,7 +1474,7 @@ noinline consume() {
 match consume() { err(e) => print(e) ok(_) => print("ok") }
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_transcode_native>", listing)
+        self.assertTextHelper(b"<rt_transcode_native>", listing)
         self.assertEqual(self.command("run", stdin=b"\xff\n").stdout, b"InvalidEncoding\n")
         self.source("""
 noinline consume() {
@@ -1485,7 +1485,7 @@ noinline consume() {
 consume()
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_transcode_native>", listing)
+        self.assertTextHelper(b"<rt_transcode_native>", listing)
         self.assertIn(b"<rt_lines_unique_view_list_header16>", listing)
         self.assertNotIn(b"<rt_transcode>", listing)
         self.assertEqual(self.command("run", stdin=b"1\n").stdout, b"1\n")
@@ -1499,7 +1499,7 @@ consume()
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertIn(b"<rt_transcode>", listing)
-        self.assertNotIn(b"<rt_transcode_native>", listing)
+        self.assertNoTextHelper(b"<rt_transcode_native>", listing)
         self.assertEqual(self.command("run", stdin=b"1\n").stdout, b"[1]\n")
 
     def test_native_interpolation_packet_mixed_scalars_and_borrowed_text(self):
@@ -1554,7 +1554,7 @@ format_all(-9223372036854775808,18446744073709551615,1.25,true)
         self.assertEqual(report.count(b"scalar formatting into native whole-text header"), 6)
         listing = self.command("build", "--asm", "--no-cache").stdout
         for name in (b"integer", b"float", b"flag"):
-            self.assertIn(b"<rt_format_whole_" + name + b">", listing)
+            self.assertTextHelper(b"<rt_format_whole_" + name + b">", listing)
         self.assertNotIn(b"<rt_format_plain>", listing)
         self.assertEqual(self.command("run").stdout,
             b"-9223372036854775808 18446744073709551615 1.25 true\n[-9223372036854775808]\n-9223372036854775808\n")
@@ -1564,7 +1564,7 @@ format_all(-9223372036854775808,18446744073709551615,1.25,true)
 run(int n) { print(str(n)[1:4],n) }
 run(12345)
 """)
-        self.assertIn(b"<rt_format_whole_integer>", self.command("build", "--asm", "--no-cache").stdout)
+        self.assertTextHelper(b"<rt_format_whole_integer>", self.command("build", "--asm", "--no-cache").stdout)
         self.assertEqual(self.command("run").stdout, b"234 12345\n")
 
     def test_whole_text_leaf_borrows_native_argument_packet(self):
@@ -1672,7 +1672,7 @@ inspect("ab")
 """)
         self.assertIn(b"noinline inspect, typed argument frame ABI", self.command("lower").stdout)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_input_whole", listing)
+        self.assertTextHelper(b"<rt_input_whole", listing)
         self.assertEqual(self.command("run", stdin=b"abcab\n").stdout, b"true true 2 5\n")
         self.assertEqual(self.command("run", stdin=b"\n").stdout, b"false false 0 0\n")
 
@@ -1762,7 +1762,7 @@ print(outer("abc"))
         self.source("""
 noinline render(str prefix, str suffix, str middle) {
     text = prefix + middle + suffix
-    saved = text
+    saved = copy(text)
     text += text + ":" + suffix
     print(text, saved, text.startswith(prefix), sep="|")
 }
@@ -1772,14 +1772,14 @@ render("", "", "")
         report = self.command("lower").stdout
         self.assertIn(b"noinline render, typed argument frame ABI", report)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_join_whole", listing)
+        self.assertTextHelper(b"<rt_join_whole", listing)
         self.assertEqual(self.command("run").stdout, b"ab-cdab-cd:cd|ab-cd|true\n:||true\n")
 
     def test_whole_text_growing_join_self_alias_and_budget(self):
         source = """
 noinline grow(str a, str b) {
     text = a + b
-    saved = text
+    saved = copy(text)
     text = text + text + ":" + b
     print(text, saved, sep="|")
 }
@@ -1832,7 +1832,7 @@ join("")
                 target = f"--target=v{level}"
                 self.assertIn(b"noinline join, typed argument frame ABI", self.command("lower", target).stdout)
                 listing = self.command("build", "--asm", "--no-cache", target).stdout
-                self.assertIn(b"<rt_join_whole", listing)
+                self.assertTextHelper(b"<rt_join_whole", listing)
         self.assertEqual(self.command("run").stdout, b"179 true true\n59 true true\n")
 
     def test_whole_text_join_from_noncontiguous_views(self):
@@ -1866,17 +1866,17 @@ run()
             self.assertIn(b"noinline " + name + b", typed argument frame ABI, whole-text result", report)
         self.assertIn(b"noinline parse_number, typed argument frame ABI", report)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_move_whole_text>", listing)
+        self.assertTextHelper(b"<rt_move_whole_text>", listing)
         self.assertEqual(self.command("run", stdin=b"42\n").stdout, b"42 2 42\n")
 
-    def test_whole_text_owned_result_copy_on_write(self):
+    def test_whole_text_owned_result_explicit_copy(self):
         self.source("""
 noinline make(str a, str b) { return a + ":" + b }
 noinline relay(str a, str b) { return make(a, b) }
 run() {
     ebx int keep = 23
     text = relay("ab", "cd")
-    saved = text
+    saved = copy(text)
     text += "!"
     print(text, saved, text.len(), keep, sep="|")
 }
@@ -1912,7 +1912,7 @@ run(5)
         self.assertIn(b"noinline cut, typed argument frame ABI, whole-text result", report)
         self.assertIn(b"noinline inspect, typed argument frame ABI", report)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_clone_native_text>", listing)
+        self.assertTextHelper(b"<rt_clone_native_text>", listing)
         self.assertNotIn(b"<rt_view_words>", listing)
         self.assertEqual(self.command("run").stdout, b"bcde 4 1\nbcde\nbba 3 2\n")
 

@@ -28,3 +28,28 @@ void rt_release_unique_packed_frame(const void *slots, size_t count) {
         release_unique_packed((PackedList){.allocation = owner});
     }
 }
+
+void release_unique_whole_text(unsigned char *header) {
+    release_unique_packed((PackedList){.allocation = whole_text_owner(header)});
+}
+
+void rt_drop_unique_whole_text(unsigned char **header) {
+    release_unique_whole_text(*header);
+    *header = NULL;
+}
+
+void rt_move_unique_whole_text(unsigned char **dst, unsigned char **src) {
+    if (dst == src) return;
+    release_unique_whole_text(*dst);
+    *dst = *src;
+    *src = NULL;
+}
+
+void rt_release_unique_whole_frame(const void *slots, size_t count) {
+    const unsigned char *p = slots;
+    for (size_t i = 0; i < count; ++i, p += sizeof(unsigned char *)) {
+        unsigned char *header;
+        __builtin_memcpy(&header, p, sizeof(header));
+        release_unique_whole_text(header);
+    }
+}

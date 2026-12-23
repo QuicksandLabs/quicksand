@@ -205,7 +205,7 @@ static int unique_packed_room(State *s, PackedList *list, size_t extra, size_t w
     if (remap) available += allocated_bytes(owner);
     size_t capacity = packed_capacity(list->length, extra, width, available);
     if (remap) {
-        Allocation *grown = grow_direct(s, owner, capacity * width);
+        Allocation *grown = grow_unique_direct(s, owner, capacity * width);
         if (!grown) return failure(s, E_MEMORY);
         list->allocation = grown;
         return OK;

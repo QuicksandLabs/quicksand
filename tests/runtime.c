@@ -2061,6 +2061,53 @@ static void fixed_arrays(State *s) {
     assert(!s->heap);
 }
 
+static void unique_whole_strings(State *s) {
+    size_t baseline = s->heap, prior = *heap_limit(s);
+    unsigned char *a = NULL, *b = NULL, *wide = NULL;
+    assert(!rt_unique_clone_native_text(s, &a, (const unsigned char *)"abc", 3));
+    Allocation *owner = whole_text_owner(a);
+    assert(reference_count(owner) == 1);
+    rt_move_unique_whole_text(&b, &a);
+    assert(!a && whole_text_owner(b) == owner && reference_count(owner) == 1);
+    assert(!rt_unique_extend_whole(s, &b, b));
+    assert(whole_text_length(b) == 6 && !memcmp(whole_text_chars(b), "abcabc", 6));
+    assert(!rt_unique_concat_whole(s, &a, b, b));
+    assert(whole_text_length(a) == 12 && !memcmp(whole_text_chars(a), "abcabcabcabc", 12));
+    assert(!rt_unique_format_whole_integer(s, &a, 0, true));
+    assert(whole_text_length(a) == 1 && whole_text_chars(a)[0] == '0');
+    const unsigned char units[] = {0x41, 0, 0x3d, 0xd8, 0x00, 0xde};
+    assert(!rt_unique_clone_native_text16(s, &wide, units, 3));
+    assert(!rt_unique_extend_whole16(s, &wide, wide));
+    assert(whole_text_length(wide) == 6 && !memcmp(whole_text_chars(wide)+6, units, 6));
+    struct { size_t length; unsigned char text[4096]; } suffix = {.length = 4096};
+    unsigned char *old = b;
+    size_t used = s->heap;
+    *heap_limit(s) = used;
+    assert(rt_unique_extend_whole(s, &b, (unsigned char *)&suffix) == ERROR && s->problem == E_MEMORY);
+    assert(b == old && whole_text_length(b) == 6 && !memcmp(whole_text_chars(b), "abcabc", 6) && s->heap == used);
+    rt_catch(s, NULL);
+    *heap_limit(s) = prior;
+    rt_drop_unique_whole_text(&a);
+    unsigned char *frame[] = {b, wide};
+    rt_release_unique_whole_frame(frame, 2);
+    assert(s->heap == baseline);
+    // Direct growth does not consult a reference count for the compiler's
+    // unique lane, including when the allocator can remap in place.
+    unsigned char *direct_text = NULL;
+    size_t length = 160000;
+    assert(reserve_unique_whole_text(s, &direct_text, length, MAX_LENGTH));
+    memcpy(direct_text, &length, TEXT_PREFIX);
+    memset(whole_text_chars(direct_text), 'x', length);
+    whole_text_chars(direct_text)[length] = 0;
+    assert(direct_block(whole_text_owner(direct_text)));
+    whole_text_owner(direct_text)->references = 17;
+    assert(!rt_unique_extend_whole(s, &direct_text, direct_text));
+    assert(whole_text_length(direct_text) == 2 * length &&
+           whole_text_chars(direct_text)[2 * length - 1] == 'x');
+    rt_drop_unique_whole_text(&direct_text);
+    assert(s->heap == baseline);
+}
+
 static void unique_scalar_lists(State *s) {
     size_t baseline = s->heap, prior = *heap_limit(s);
     Type type = LIST | I32;
@@ -4058,6 +4105,7 @@ int main(void) {
     stack_packs(&s);
     fixed_arrays(&s);
     packed_lists(&s);
+    unique_whole_strings(&s);
     unique_scalar_lists(&s);
     packed_list_layout(&s);
     scalar_list_search();

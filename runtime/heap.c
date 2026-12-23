@@ -224,8 +224,8 @@ Allocation *acquire(State *s, size_t bytes) {
     return p;
 }
 
-Allocation *grow_direct(State *s, Allocation *p, size_t bytes) {
-    if (s->region || !direct_block(p) || !exclusive_owner(p) || direct_header(p)->owner != s) return NULL;
+Allocation *grow_unique_direct(State *s, Allocation *p, size_t bytes) {
+    if (s->region || !direct_block(p) || direct_header(p)->owner != s) return NULL;
     size_t old = allocated_bytes(p);
     size_t size = block_bytes(bytes);
     if (size <= old) return p;
@@ -253,6 +253,11 @@ Allocation *grow_direct(State *s, Allocation *p, size_t bytes) {
 #endif
     p->extent |= managed;
     return p;
+}
+
+Allocation *grow_direct(State *s, Allocation *p, size_t bytes) {
+    if (s->region || !direct_block(p) || !exclusive_owner(p)) return NULL;
+    return grow_unique_direct(s, p, bytes);
 }
 
 void reclaim(Allocation *p) {

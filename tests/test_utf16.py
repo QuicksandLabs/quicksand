@@ -177,7 +177,7 @@ edit(mutable(utf16) w, int i, uint16 value) {
     return w
 }
 growable(utf16) text = "A😀"
-saved = text
+saved = copy(text)
 text[0]++
 text[-1] = 56831
 part = copy(text[-2:])

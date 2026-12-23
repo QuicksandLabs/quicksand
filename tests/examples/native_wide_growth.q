@@ -6,7 +6,7 @@ noinline grow(bool choose) {
     if choose { base = "東京" }
     let initial = utf16(base)
     mut growable(utf16) text = initial
-    let saved = text
+    let saved = copy(text)
     text += initial
     print(saved, text, text.len(), sep="|")
 }

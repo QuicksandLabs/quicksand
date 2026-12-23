@@ -226,7 +226,7 @@ print(alias)
         self.assertNotIn(b"<rt_view_text_owned_whole>", listing)
         self.assertNotIn(b"<rt_move_view_text_owned_whole>", listing)
         self.assertNotIn(b"<rt_copy_slice>", listing)
-        self.assertLess(listing.index(b"<rt_print_text_span>"), listing.index(b"<rt_drop_whole_text>"))
+        self.assertLess(listing.index(b"<rt_print_text_span>"), min(listing.index(name) for name in self.native_text_symbols(b"<rt_drop_whole_text>") if name in listing))
 
     def test_split_slot_replacement_does_not_edit_the_view(self):
         self.output('''

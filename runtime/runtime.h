@@ -428,6 +428,7 @@ unsigned quota_bound(const char *quota, const char *period, unsigned limit);
 long linux_call(long id, long a, long b, long c, long d, long e, long f);
 Allocation *acquire(State *s, size_t size);
 Allocation *grow_direct(State *s, Allocation *p, size_t size);
+Allocation *grow_unique_direct(State *s, Allocation *p, size_t size);
 size_t block_bytes(size_t size);
 void reclaim(Allocation *p);
 void shutdown_heap(State *s);
@@ -538,6 +539,7 @@ int rt_tail_depth(State *s);
 int rt_leave_plain(State *s, Value *frame, size_t slots);
 int rt_leave_empty(State *s);
 int rt_leave_owned(State *s, unsigned char **owned, size_t whole);
+int rt_leave_unique_owned(State *s, const void *owned, size_t whole);
 int rt_leave_whole_plain(State *s, Value *frame, size_t slots, size_t whole);
 int rt_leave_whole(State *s, Value *frame, size_t slots, size_t whole);
 int rt_leave_packed_plain(State *s, Value *frame, size_t slots, size_t whole, size_t packed);
@@ -750,6 +752,16 @@ bool reserve_text(State *s, Value *text, size_t needed, size_t max);
 bool reserve_whole_text(State *s, unsigned char **header, size_t needed, size_t max);
 bool reserve_whole_text16(State *s, unsigned char **header, size_t needed, size_t max);
 void release_whole_text(unsigned char *header);
+void release_unique_whole_text(unsigned char *header);
+void rt_drop_unique_whole_text(unsigned char **header);
+void rt_move_unique_whole_text(unsigned char **dst, unsigned char **src);
+void rt_release_unique_whole_frame(const void *slots, size_t count);
+bool reserve_unique_whole_text(State *s, unsigned char **header, size_t needed, size_t max);
+bool reserve_unique_whole_text16(State *s, unsigned char **header, size_t needed, size_t max);
+static inline __attribute__((always_inline)) void release_whole_text_selected(unsigned char *header, bool unique) {
+    if (unique) release_unique_whole_text(header);
+    else release_whole_text(header);
+}
 void rt_drop_whole_text(unsigned char **header);
 void rt_copy_whole_text(unsigned char **dst, unsigned char **src);
 void rt_move_whole_text(unsigned char **dst, unsigned char **src);
@@ -762,9 +774,13 @@ int rt_format_native_parts_plain(State *s, unsigned char **dst, const uint64_t *
 int rt_format_native_parts(State *s, unsigned char **dst, const uint64_t *parts,
                            unsigned count, const unsigned char *types);
 int rt_format_whole_integer(State *s, unsigned char **dst, uint64_t bits, unsigned is_signed);
+int rt_unique_format_whole_integer(State *s, unsigned char **dst, uint64_t bits, unsigned is_signed);
 int rt_format_whole_flag(State *s, unsigned char **dst, uint64_t bits);
+int rt_unique_format_whole_flag(State *s, unsigned char **dst, uint64_t bits);
 int rt_format_whole_float(State *s, unsigned char **dst, uint64_t bits, unsigned single);
+int rt_unique_format_whole_float(State *s, unsigned char **dst, uint64_t bits, unsigned single);
 int rt_input_whole(State *s, unsigned char **dst, unsigned max);
+int rt_unique_input_whole(State *s, unsigned char **dst, unsigned max);
 ScalarNumber rt_parse_whole_int(State *s, unsigned char *header, Type type);
 #define DECLARE_TEXT_SPAN_KERNELS(suffix) \
 uint64_t rt_compare_text_span##suffix(State *, const unsigned char *, size_t, const unsigned char *, size_t, unsigned); \
@@ -792,10 +808,15 @@ ScalarNumber rt_find_whole_auto(State *s, unsigned char *text, unsigned char *ne
 uint64_t rt_count_whole_auto(State *s, unsigned char *text, unsigned char *needle);
 uint64_t rt_contains_whole_auto(State *s, unsigned char *needle, unsigned char *text, unsigned invert);
 int rt_join_whole(State *s, unsigned char **dst, unsigned char *const *parts, unsigned info);
+int rt_unique_join_whole(State *s, unsigned char **dst, unsigned char *const *parts, unsigned info);
 int rt_concat_text_spans(State *s, unsigned char **dst, const TextBytes *parts, unsigned count);
+int rt_unique_concat_text_spans(State *s, unsigned char **dst, const TextBytes *parts, unsigned count);
 int rt_concat_wide_spans(State *s, unsigned char **dst, const TextBytes *parts, unsigned count);
+int rt_unique_concat_wide_spans(State *s, unsigned char **dst, const TextBytes *parts, unsigned count);
 int rt_extend_wide_spans(State *s, unsigned char **dst, const TextBytes *parts, unsigned count);
+int rt_unique_extend_wide_spans(State *s, unsigned char **dst, const TextBytes *parts, unsigned count);
 int rt_extend_text_spans(State *s, unsigned char **dst, const TextBytes *parts, unsigned count);
+int rt_unique_extend_text_spans(State *s, unsigned char **dst, const TextBytes *parts, unsigned count);
 int rt_view_text_span(State *s, TextBytes *dst, const unsigned char *data, size_t length, const int64_t *bounds, unsigned flags);
 int rt_view_text_span16(State *s, TextBytes *dst, const unsigned char *data, size_t length, const int64_t *bounds, unsigned flags);
 int rt_view_text_owned_whole(State *s, PackedSlice *dst, unsigned char *header, const int64_t *bounds, unsigned flags);
@@ -807,7 +828,9 @@ int rt_view_text_owned_slice16(State *s, PackedSlice *dst, const PackedSlice *sr
 int rt_move_view_text_owned_slice(State *s, PackedSlice *dst, PackedSlice *src, const int64_t *bounds, unsigned flags);
 int rt_move_view_text_owned_slice16(State *s, PackedSlice *dst, PackedSlice *src, const int64_t *bounds, unsigned flags);
 int rt_concat_whole(State *s, unsigned char **dst, unsigned char *a, unsigned char *b);
+int rt_unique_concat_whole(State *s, unsigned char **dst, unsigned char *a, unsigned char *b);
 int rt_extend_whole(State *s, unsigned char **dst, unsigned char *suffix);
+int rt_unique_extend_whole(State *s, unsigned char **dst, unsigned char *suffix);
 int rt_text_extend(State *s, Value *dst, Value *source, Value *suffix);
 int rt_set_whole_text(State *, unsigned char **, uint64_t, uint64_t, unsigned);
 int rt_set_whole_ascii(State *, unsigned char **, uint64_t, uint64_t, unsigned);
@@ -871,15 +894,24 @@ int rt_validate_span(State *s, const unsigned char *data, size_t length, Type ty
 int rt_validate_span_target(State *s, const unsigned char *data, size_t length, Type type);
 int rt_validate_span_auto(State *s, const unsigned char *data, size_t length, Type type);
 int rt_clone_native_text(State *, unsigned char **, const unsigned char *, size_t);
+int rt_unique_clone_native_text(State *, unsigned char **, const unsigned char *, size_t);
 int rt_clone_native_text16(State *, unsigned char **, const unsigned char *, size_t);
+int rt_unique_clone_native_text16(State *, unsigned char **, const unsigned char *, size_t);
 int rt_reversed(State *s, Value *dst, Value *v, Value *arg, unsigned info);
 int rt_reverse_native_byte(State *s, unsigned char **dst, const unsigned char *data, size_t length);
+int rt_unique_reverse_native_byte(State *s, unsigned char **dst, const unsigned char *data, size_t length);
 int rt_reverse_native8(State *s, unsigned char **dst, const unsigned char *data, size_t length);
+int rt_unique_reverse_native8(State *s, unsigned char **dst, const unsigned char *data, size_t length);
 int rt_reverse_native16(State *s, unsigned char **dst, const unsigned char *data, size_t length);
+int rt_unique_reverse_native16(State *s, unsigned char **dst, const unsigned char *data, size_t length);
 int rt_case_native_byte(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper);
+int rt_unique_case_native_byte(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper);
 int rt_case_native8(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper);
+int rt_unique_case_native8(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper);
 int rt_case_native16(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper);
+int rt_unique_case_native16(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper);
 int rt_transcode_native(State *s, unsigned char **dst, const unsigned char *src, size_t n, Type type);
+int rt_unique_transcode_native(State *s, unsigned char **dst, const unsigned char *src, size_t n, Type type);
 uint64_t rt_compare_whole16(State *s, unsigned char *a, unsigned char *b, unsigned info);
 uint64_t rt_compare_wide_span(State *, const unsigned char *, size_t, const unsigned char *, size_t, unsigned);
 uint64_t rt_affix_wide_span(State *, const unsigned char *, size_t, const unsigned char *, size_t, unsigned);
@@ -892,8 +924,11 @@ ScalarNumber rt_find_whole16(State *s, unsigned char *text, unsigned char *needl
 uint64_t rt_count_whole16(State *s, unsigned char *text, unsigned char *needle);
 uint64_t rt_contains_whole16(State *s, unsigned char *needle, unsigned char *text, unsigned invert);
 int rt_extend_whole16(State *s, unsigned char **dst, unsigned char *suffix);
+int rt_unique_extend_whole16(State *s, unsigned char **dst, unsigned char *suffix);
 int rt_concat_whole16(State *s, unsigned char **dst, unsigned char *a, unsigned char *b);
+int rt_unique_concat_whole16(State *s, unsigned char **dst, unsigned char *a, unsigned char *b);
 int rt_join_whole16(State *s, unsigned char **dst, unsigned char *const *parts, unsigned info);
+int rt_unique_join_whole16(State *s, unsigned char **dst, unsigned char *const *parts, unsigned info);
 int rt_print_text_span(State *s, const unsigned char *text, size_t length);
 #ifdef QS_THREADS
 int rt_thread_print_whole_end(State *s, const unsigned char *header);

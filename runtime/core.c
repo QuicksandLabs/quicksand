@@ -351,6 +351,11 @@ int rt_leave_empty(State *s) {
     return leave_frame(s);
 }
 
+int rt_leave_unique_owned(State *s, const void *owned, size_t whole) {
+    rt_release_unique_whole_frame(owned, whole);
+    return leave_frame(s);
+}
+
 int rt_leave_owned(State *s, unsigned char **owned, size_t whole) {
     for (size_t i = 0; i < whole; ++i) release_whole_text(owned[i]);
     return leave_frame(s);

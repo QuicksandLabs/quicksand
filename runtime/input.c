@@ -18,7 +18,7 @@ static Reason append_line(State *s, unsigned char **line, bool carriage, const u
     size_t start = whole_text_length(*line);
     size_t needed = start + carriage + n;
     if (needed > max) return E_LONG;
-    if (!reserve_whole_text(s, line, needed, max)) return E_MEMORY;
+    if (!reserve_unique_whole_text(s, line, needed, max)) return E_MEMORY;
     unsigned char *out = whole_text_chars(*line);
     if (carriage) out[start++] = '\r';
     move_bytes(out + start, p, n);
@@ -71,7 +71,7 @@ static Reason read_whole_line(State *s, unsigned char **result, unsigned max) {
 #ifdef QS_THREADS
     stream_unlock(&input->input_lock);
 #endif
-    if (problem != R_OK) release_whole_text(line);
+    if (problem != R_OK) release_unique_whole_text(line);
     else *result = line;
     return problem;
 }
@@ -81,6 +81,15 @@ int rt_input_whole(State *s, unsigned char **dst, unsigned max) {
     Reason problem = read_whole_line(s, &line, max);
     if (problem != R_OK) return failure(s, problem);
     release_whole_text(*dst);
+    *dst = line;
+    return OK;
+}
+
+int rt_unique_input_whole(State *s, unsigned char **dst, unsigned max) {
+    unsigned char *line = NULL;
+    Reason problem = read_whole_line(s, &line, max);
+    if (problem != R_OK) return failure(s, problem);
+    release_unique_whole_text(*dst);
     *dst = line;
     return OK;
 }

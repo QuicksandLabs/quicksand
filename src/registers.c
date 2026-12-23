@@ -1354,7 +1354,7 @@ static bool scalar_task_worker(Instance *i) {
 static void reset_task_storage(Instance *i) {
     if (!i->storage) return;
     i->storage = NULL;
-    i->saved = i->frame_bytes = i->full_slots = i->whole_slots = i->static_text_slots =
+    i->saved = i->frame_bytes = i->full_slots = i->whole_slots = i->unique_whole_slots = i->static_text_slots =
         i->borrowed_span_words = i->packed_slots = i->view_list_slots = i->unique_packed_slots = i->call_stack_bytes = 0;
     i->reads_cpu = 0;
 }
@@ -1548,7 +1548,7 @@ void select_typed_arguments(Program *p) {
             for (Instruction *op = i->first; op; op = op->next) typed_result_used |= text_result_call(op) || list_result_call(op);
         if ((i->typed_arguments || typed_result_used) && i->storage) {
             i->storage = NULL;
-            i->saved = i->frame_bytes = i->full_slots = i->whole_slots = i->static_text_slots = i->borrowed_span_words =
+            i->saved = i->frame_bytes = i->full_slots = i->whole_slots = i->unique_whole_slots = i->static_text_slots = i->borrowed_span_words =
             i->packed_slots = i->view_list_slots = i->unique_packed_slots = i->call_stack_bytes = 0;
             i->reads_cpu = 0;
         }
@@ -4310,6 +4310,75 @@ static void unique_scalar_list_homes(Instance *fn) {
         }
 }
 
+static bool local_whole_owner(Instance *fn, int slot) {
+    return slot > fn->arguments && fn->storage[slot].text_home == TEXT_HOME_OWNED;
+}
+
+/* Select ordinary whole strings whose storage never needs a shared
+ * allocation reference. Writes use the unique kernel, copies are moves,
+ * and read-only native spans are borrowed for their statically checked
+ * lifetimes. Unsupported operations keep their explicit legacy lane. */
+static void unique_whole_text_homes(Instance *fn) {
+    if (fn->needs_cleanup || fn->resources || fn->pointers || fn->has_handlers ||
+        native_frame(fn) != FULL_FRAME) return;
+    bool any = false;
+    for (int j = fn->arguments + 1; j < fn->slots; ++j) any |= local_whole_owner(fn, j);
+    if (!any) return;
+    for (Instruction *op = fn->first; op; op = op->next)
+        if (op->pins || op->resource || op->op == ACQUIRE || op->op == ENTER_SCOPE || op->op == EXIT_SCOPE ||
+            op->op == SCHED_OPEN || op->op == GROUP_ENTER || op->op == OPEN_NODES) return;
+    TextOrigin local[32], *groups = local;
+    size_t bytes = (size_t)fn->slots * sizeof(*groups);
+    if (fn->slots > 32) groups = allocate(bytes);
+    else memset(groups, 0, bytes);
+    for (int j = 0; j < fn->slots; ++j) groups[j].parent = j;
+    for (Instruction *op = fn->first; op; op = op->next)
+        if (op->op == COPY && local_whole_owner(fn, op->a) && local_whole_owner(fn, op->dst))
+            text_origin_link(groups, op->a, op->dst);
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
+        bool a = local_whole_owner(fn, op->a), dst = local_whole_owner(fn, op->dst);
+        if (op->op == COPY && a && dst && string((Type)op->imm)) {
+            groups[op->dst].defined = true;
+            if (!packed_owner_transfer(op)) groups[op->dst].blocked = true;
+            continue;
+        }
+        bool producer = dst && (op->op == INPUT || typed_scalar_format(op) ||
+            whole_join_parts(fn, op) || whole_text_operation(fn, op) || native_text_transform(fn, op));
+        if (producer) {
+            groups[op->dst].defined = groups[op->dst].whole = true;
+            continue;
+        }
+        bool read = op->op == LENGTH || op->op == PRINT || op->op == PARSE_INT ||
+            (op->op == COUNT && !op->b && string(instruction_type(op->imm))) ||
+            (op->native && text_read_shape(op)) || whole_text_predicate(fn, op);
+        bool view = a && text_view_shape(op) && fn->storage[op->dst].text_home == TEXT_HOME_SPAN;
+        bool pieces = a && view_list_producer(fn, op) && fn->storage[op->dst].view_list_home &&
+                      fn->storage[op->dst].view_list_borrowed_source;
+        if ((read && !dst) || view || pieces) continue;
+        // A direct typed text argument is a borrowed header or span, not
+        // an owning descriptor. No result ownership is inferred here.
+        if (op->op == INVOKE && !op->dispatch && !op->tail && op->callee->typed_arguments) {
+            fixed_block_range(groups, fn->slots, op->dst, call_outputs(op));
+            for (int j = 0; j < call_inputs(op); ++j)
+                if (local_whole_owner(fn, op->a + j) && !typed_text_argument(op->callee, j))
+                    groups[op->a + j].blocked = true;
+            if (op->b && local_whole_owner(fn, op->b)) groups[op->b].blocked = true;
+            continue;
+        }
+        int second = op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
+                     op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+        int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+        fixed_block_range(groups, fn->slots, op->dst, argument_outputs(op));
+        fixed_block_range(groups, fn->slots, op->a, argument_inputs(op));
+        fixed_block_range(groups, fn->slots, op->b, second);
+        fixed_block_range(groups, fn->slots, op->c, third);
+    }
+    text_origin_finish(groups, fn->slots);
+    for (int j = fn->arguments + 1; j < fn->slots; ++j)
+        if (local_whole_owner(fn, j) && text_origin_whole(groups, j)) fn->storage[j].unique_owner = true;
+}
+
 static void unique_view_list_homes(Instance *fn) {
     if (fn->needs_cleanup || fn->resources || fn->pointers || fn->has_handlers) return;
     for (Instruction *op = fn->first; op; op = op->next)
@@ -4589,6 +4658,7 @@ void assign_storage(Instance *fn, Program *program) {
         view_list_spans(fn, ranges);
         unique_view_list_homes(fn);
     }
+    if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing) unique_whole_text_homes(fn);
     for (int j = 1; j <= fn->arguments; ++j)
         if (typed_fixed_argument(fn, j - 1)) fn->storage[j].fixed_count = fixed_parameter_count(fn, j - 1);
     for (int j = 1; j <= fn->arguments; ++j)
@@ -4633,7 +4703,7 @@ void assign_storage(Instance *fn, Program *program) {
             fn->storage[j].narrow = ranges[j].narrow;
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
-        if (fn->storage[j].text_home != TEXT_HOME_OWNED) continue;
+        if (fn->storage[j].text_home != TEXT_HOME_OWNED || fn->storage[j].unique_owner) continue;
         fn->storage[j].offset = (unsigned)whole_slot_offset(fn->full_slots, fn->whole_slots++);
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
@@ -4654,12 +4724,19 @@ void assign_storage(Instance *fn, Program *program) {
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
-        if (!fn->storage[j].unique_owner && (!fn->storage[j].view_list_home || !fn->storage[j].view_list_unique)) continue;
+        if (!(fn->storage[j].list_home && fn->storage[j].unique_owner) &&
+            (!fn->storage[j].view_list_home || !fn->storage[j].view_list_unique)) continue;
         fn->storage[j].offset = (unsigned)packed_slot_offset(fn->full_slots, fn->whole_slots,
                                                            fn->packed_slots + fn->view_list_slots + fn->unique_packed_slots++);
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
     unsigned typed_words = fn->whole_slots + 2 * (fn->packed_slots + fn->view_list_slots + fn->unique_packed_slots);
+    for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+        if (fn->storage[j].text_home != TEXT_HOME_OWNED || !fn->storage[j].unique_owner) continue;
+        fn->storage[j].offset = (unsigned)whole_slot_offset(fn->full_slots, typed_words + fn->unique_whole_slots++);
+        fn->storage[j].zero_offset = !fn->storage[j].offset;
+    }
+    typed_words += fn->unique_whole_slots;
     fn->typed_text_borrowed = typed_text_leaf(fn);
     for (int j = fn->typed_arguments ? 1 : fn->arguments + 1; j < fn->slots; ++j) {
         if (fn->storage[j].text_home != TEXT_HOME_STATIC || ranges[j].packet_home ||
