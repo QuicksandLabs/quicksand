@@ -31,7 +31,7 @@ static inline bool typed_integer_input(const Instruction *op) {
 }
 
 static inline bool typed_unit_scale(const Instruction *op) {
-    return op->op == UNIT_SCALE && !op->pins;
+    return op->op == UNIT_SCALE;
 }
 
 static inline bool typed_scalar_kernel(const Instruction *op) {

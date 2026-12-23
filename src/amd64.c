@@ -3058,23 +3058,31 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 whole_text_pointer(e, SI, op->a);
                 whole_text_pointer(e, DX, op->b);
                 load_constant(e, CX, (unsigned)op->imm);
-            } else if (whole_suffix || source.text_home) {
-                text_span_words(e, op->a, SI, DX);
-                if (source.text_wide) fatal("unit parser requires a byte string");
+            } else {
+                // Even legacy byte-string storage enters the parser as
+                // a typed pointer and count, never a universal slot.
+                if (source.text_wide || suffix.text_wide)
+                    fatal("unit parser requires a byte string");
+                if (source.text_home) text_span_words(e, op->a, SI, DX);
+                else {
+                    unsigned base = displacement(e, op->a);
+                    frame_access(e, 0x8b, SI, base);
+                    frame_access(e, 0x8b, DX, base + 16);
+                }
                 if (whole_suffix) {
                     whole_text_pointer(e, CX, op->b);
                     routine = rt_unit_parse_native;
+                    load_constant(e, 8, (unsigned)op->imm);
                 } else {
-                    if (suffix.text_home) fatal("unit suffix lacks a whole header");
-                    address(e, CX, op->b);
-                    routine = rt_unit_parse_source;
+                    if (suffix.text_home) text_span_words(e, op->b, CX, 8);
+                    else {
+                        unsigned base = displacement(e, op->b);
+                        frame_access(e, 0x8b, CX, base);
+                        frame_access(e, 0x8b, 8, base + 16);
+                    }
+                    routine = rt_unit_parse_spans;
+                    load_constant(e, 9, (unsigned)op->imm);
                 }
-                load_constant(e, 8, (unsigned)op->imm);
-            } else {
-                routine = rt_unit_parse;
-                address(e, SI, op->a);
-                address(e, DX, op->b);
-                load_constant(e, CX, (unsigned)op->imm);
             }
         } else if (text_range_home(e->function->storage[op->a]) ||
                    (e->function->storage[op->a].text_home && e->function->storage[op->a].text_wide)) {
@@ -3163,7 +3171,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         return;
     }
     static const size_t helpers[] = {
-        [TEXT] = rt_text, [CONVERT] = rt_convert, [UNIT_SCALE] = rt_unit_scale,
+        [TEXT] = rt_text, [CONVERT] = rt_convert,
         [MATH] = rt_math, [CONCAT] = rt_concat,
         [TEXT_EXTEND] = rt_text_extend, [TEXT_REPEAT] = rt_text_repeat,
         [TEXT_JOIN] = rt_text_join,

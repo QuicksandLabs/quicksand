@@ -224,6 +224,34 @@ for n in [1750ms, -1750ms, 2500ms, -2500ms] {
         for _ in range(3):
             self.assertEqual(self.command("run","--no-cache").stdout,expected)
 
+    def test_quantity_helpers_keep_pinned_scalars_and_take_byte_spans(self):
+        self.source("""
+noinline scale(int n,int other) {
+    edi int pinned=n
+    r8d int keep=other
+    int(ms) v=pinned*1ms
+    return (int)v.to(s,floor)+pinned+keep
+}
+noinline parse_at(list(str) items,int n) { return int(ms).parse(items[n]) }
+noinline work(int n) {
+    items=["250ms","1s","-1500ms"]
+    match parse_at(items,n) { ok(v)=>print(v) err(e)=>print(e) }
+}
+print(scale(1500,7),scale(-1500,7))
+work(0)
+work(1)
+work(2)
+""")
+        expected=b"1508 -1495\n250ms\nInvalidInteger\n-1500ms\n"
+        for target in ("v1", "v2", "v3"):
+            with self.subTest(target=target):
+                self.assertEqual(self.command("run", "--target="+target).stdout, expected)
+                listing=self.command("build", "--target="+target, "--asm", "--no-cache").stdout
+                self.assertIn(b"<rt_unit_scale_integer>", listing)
+                self.assertIn(b"<rt_unit_parse_spans>", listing)
+                for obsolete in (b"<rt_unit_scale>", b"<rt_unit_parse>", b"<rt_unit_parse_source>"):
+                    self.assertNotIn(obsolete, listing)
+
     def test_native_quantity_parsing_whole_and_borrowed_strings(self):
         self.source("""
 noinline read(tainted str input) { return int(ms).parse(input) }

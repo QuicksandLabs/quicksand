@@ -751,11 +751,11 @@ static void integer_input(State *s) {
     result = rt_parse_int(s, digits, 3, I32);
     assert(result.reason == E_INTEGER && s->problem == E_INTEGER && !s->heap);
     rt_catch(s, NULL);
-    Value quantity = literal("9kg"), suffix = literal("kg");
-    result = rt_unit_parse(s, &quantity, &suffix, I32);
+    result = rt_unit_parse_spans(s, (const unsigned char *)"9kg", 3,
+                                (const unsigned char *)"kg", 2, I32);
     assert(result.reason == R_OK && result.bits == 9 && !s->heap);
-    suffix = literal("ms");
-    result = rt_unit_parse(s, &quantity, &suffix, I32);
+    result = rt_unit_parse_spans(s, (const unsigned char *)"9kg", 3,
+                                (const unsigned char *)"ms", 2, I32);
     assert(result.reason == E_INTEGER && s->problem == E_INTEGER && !s->heap);
     rt_catch(s, NULL);
     struct { size_t length; unsigned char chars[4]; } whole_quantity = {3, {'9','k','g',0}},
