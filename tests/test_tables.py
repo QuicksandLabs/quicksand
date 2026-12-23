@@ -208,6 +208,62 @@ print(s.len())
         asm=self.command("build","--asm","--no-cache").stdout
         self.assertTrue(b"<rt_get_static_text_table_nullable>" in asm)
 
+    def test_native_owned_key_read_lifetime_and_scalar_value_mutation(self):
+        self.source("""
+dict(str,int) d={}
+n=read_int(stdin)
+for i in 1..n {d[str(i)]=i*2}
+static_keys={"1","3"}
+for k,v in d.items() {
+    d[k]+=1
+    print(k,k.len(),v,k in static_keys)
+}
+print(d["1"],d.len())
+""")
+        self.assertEqual(self.command("run",stdin=b"3\n").stdout,b"1 1 3 true\n2 1 5 false\n3 1 7 true\n3 3\n")
+        self.assertIn(b"borrow native table key header, statically bounded lifetime",self.command("lower").stdout)
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertTrue(b"<rt_read_static_text_table>" in asm)
+        self.assertTrue(b"<rt_get_static_text_table_nullable>" in asm)
+        self.assertTrue(b"<rt_table_" not in asm)
+        # A key kept across destruction may not be lowered as a native loan.
+        # The old checker still accepts this case through its retained Value.
+        self.source("""
+dict(str,int) d={}
+n=read_int(stdin)
+d[str(n)]=1
+saved=""
+for k in d { saved=k }
+d.clear()
+print(saved)
+""")
+        self.assertEqual(self.command("run",stdin=b"5\n").stdout,b"5\n")
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertTrue(b"<rt_read_static_text_table>" not in asm)
+
+    def test_native_owned_key_heap_ceiling_accounts_for_key_and_copy(self):
+        source="""
+noinline use(int n) heap(320,static) {
+    dict(str,int) d={}
+    d[str(n)]=n
+    return d[str(n)]??0
+}
+print(use(42))
+"""
+        self.output(source,"42\n")
+        self.reject(source.replace("320,static","319,static"),"exceeds heap")
+        copy="""
+noinline use(int n) heap(608,static) {
+    dict(str,int) d={}
+    d[str(n)]=n
+    e=copy(d)
+    return (d[str(n)]??0)+(e[str(n)]??0)
+}
+print(use(42))
+"""
+        self.output(copy,"84\n")
+        self.reject(copy.replace("608,static","607,static"),"exceeds heap")
+
     def test_native_scalar_table_core_operations(self):
         for table in ("dict", "FlatDict"):
             with self.subTest(table=table):

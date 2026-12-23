@@ -1511,6 +1511,7 @@ static void emit_native_table(Encoder *e, Instruction *op, Type type) {
     if (text_key && (op->op == TABLE_GET || op->op == TABLE_REMOVE)) {
         Storage key = e->function->storage[op->b];
         if (key.text_home != TEXT_HOME_LITERAL && key.text_home != TEXT_HOME_STATIC &&
+            key.text_home != TEXT_HOME_BORROWED_HEADER &&
             !(key.text_home == TEXT_HOME_OWNED && key.unique_owner))
             fatal("native static table lookup lacks a statically live header");
         whole_text_pointer(e, DX, op->b);
@@ -1520,7 +1521,8 @@ static void emit_native_table(Encoder *e, Instruction *op, Type type) {
     load_constant(e, CX, (uint64_t)(uint32_t)op->imm << 32 | type);
     if (op->op == TABLE_GET || op->op == TABLE_REMOVE) {
         native_probe_pointer(e, op, 8, type, owns_keys);
-        bool query_owned = text_key && e->function->storage[op->b].text_home == TEXT_HOME_OWNED;
+        unsigned key_home = e->function->storage[op->b].text_home;
+        bool query_owned = text_key && (key_home == TEXT_HOME_OWNED || key_home == TEXT_HOME_BORROWED_HEADER);
         invoke_helper(e, op, owns_keys ?
             (op->op == TABLE_GET ? rt_get_native_owned_text_table : rt_remove_native_owned_text_table) :
             text_key ? (op->op == TABLE_GET ?
@@ -1545,7 +1547,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     bool unique_text = e->function->storage[op->dst].text_home == TEXT_HOME_OWNED &&
                        e->function->storage[op->dst].unique_owner;
     if (((op->op == TEXT || op->op == TEXT16) && text_home == TEXT_HOME_LITERAL) ||
-        (op->op == DROP && (text_home == TEXT_HOME_LITERAL || text_home == TEXT_HOME_STATIC || text_home == TEXT_HOME_SPAN))) return;
+        (op->op == DROP && (text_home == TEXT_HOME_LITERAL || text_home == TEXT_HOME_STATIC ||
+                            text_home == TEXT_HOME_BORROWED_HEADER || text_home == TEXT_HOME_SPAN))) return;
     e->encoding = op->encoding;
     bool boundary = (!op->native && (op->op != LABEL || branch_label(op->target))) ||
                     op->op == APPEND || op->op == SET || op->op == ROW_SET || op->op == IF_TRUE ||
@@ -2090,7 +2093,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     if (op->op == COPY && (text_home || e->function->storage[op->a].text_home)) {
         unsigned source_home = e->function->storage[op->a].text_home;
-        if (text_home == TEXT_HOME_STATIC && (source_home == TEXT_HOME_STATIC || source_home == TEXT_HOME_LITERAL)) {
+        if ((text_home == TEXT_HOME_STATIC && (source_home == TEXT_HOME_STATIC || source_home == TEXT_HOME_LITERAL)) ||
+            (text_home == TEXT_HOME_BORROWED_HEADER && source_home == TEXT_HOME_BORROWED_HEADER)) {
             whole_text_pointer(e, AX, op->a);
             store_scalar(e, op->dst, AX);
             return;

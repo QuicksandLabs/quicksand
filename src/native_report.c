@@ -445,6 +445,8 @@ void native_report(Program *p, Instance *i) {
             else if (op->op == PRINT) name = owns_keys ? "print native owning text key table without retain" :
                 native_text_key_table_type(native_table_operation(i->storage, op)) ?
                 "print native static text key table without retain" : "print native scalar table without retain";
+            else if (op->op == TABLE_READ && i->storage[op->dst].text_home == TEXT_HOME_BORROWED_HEADER)
+                name = "borrow native table key header, statically bounded lifetime";
             else if (name) name = format("%s, %s", name, owns_keys ? "native uniquely owned text key cells" :
                                         native_text_key_table_type(native_table_operation(i->storage, op)) ?
                                         "native static text key cells" : "native scalar cells");

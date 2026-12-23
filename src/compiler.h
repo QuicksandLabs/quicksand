@@ -559,7 +559,7 @@ static inline TextKernel wide_text_kernel(Instruction *op) {
     return NO_TEXT_KERNEL;
 }
 
-enum { TEXT_HOME_VALUE, TEXT_HOME_LITERAL, TEXT_HOME_OWNED, TEXT_HOME_STATIC, TEXT_HOME_SPAN, TEXT_HOME_SLICE };
+enum { TEXT_HOME_VALUE, TEXT_HOME_LITERAL, TEXT_HOME_OWNED, TEXT_HOME_STATIC, TEXT_HOME_SPAN, TEXT_HOME_SLICE, TEXT_HOME_BORROWED_HEADER };
 
 typedef struct {
     unsigned offset : 28, unique_owner : 1, header_list_home : 1, header_list_static : 1, header_list_alias : 1;

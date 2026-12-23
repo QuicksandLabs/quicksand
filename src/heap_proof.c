@@ -16,6 +16,7 @@ typedef struct HeapBound {
 
 typedef struct {
     uint32_t extent, charge, spare, lower, table;
+    uint32_t children, child_bound; // accounted key storage and its independent-copy upper bound
     bool stack, plain_row;
     const RowLayout *layout;
 } Slot;
@@ -119,6 +120,14 @@ static bool merge(Proof *p, Label *label, size_t extra) {
                 a->charge = b.charge;
                 changed = true;
             }
+            if (a->children > b.children) {
+                a->children = b.children;
+                changed = true;
+            }
+            if (a->child_bound < b.child_bound) {
+                a->child_bound = point->updates < 4 ? b.child_bound : UINT32_MAX;
+                changed = true;
+            }
             if (a->spare > b.spare) {
                 a->spare = b.spare;
                 changed = true;
@@ -176,20 +185,23 @@ static bool reservation(Proof *p, size_t payload, uint32_t *charge, size_t *usab
 
 static void forget(Slot *slot) {
     slot->charge = 0;
+    slot->children = 0;
     slot->spare = 0;
     slot->stack = false;
 }
 
 static bool discard(Proof *p, Slot *slot) {
-    if (slot->charge > p->live) return false;
-    p->live -= slot->charge;
+    size_t charge = (size_t)slot->charge + slot->children;
+    if (charge > p->live) return false;
+    p->live -= charge;
     *slot = (Slot){0};
     return true;
 }
 
 static bool replace_block(Proof *p, Slot *dst, Slot next) {
-    if (!peak(p, next.charge) || !discard(p, dst)) return false;
-    p->live += next.charge;
+    size_t charge = (size_t)next.charge + next.children;
+    if (!peak(p, charge) || !discard(p, dst)) return false;
+    p->live += charge;
     *dst = next;
     return true;
 }
@@ -535,8 +547,7 @@ static bool transfer(Proof *p, Instruction *op) {
         else if (op->dst) *dst = (Slot){0};
         return true;
     }
-    if (p->instance->storage && (op->op == TABLE_NEW || op->op == TABLE_PUT || op->op == CLONE) &&
-        native_table_owned_keys(p->instance->storage[op->dst])) return false;
+    bool owning_table = p->instance->storage && native_table_owned_keys(p->instance->storage[op->dst]);
     switch (op->op) {
     case CONSTANT:
         *dst = (Slot){.extent = extent(op->imm), .lower = (uint32_t)op->imm};
@@ -573,22 +584,51 @@ static bool transfer(Proof *p, Instruction *op) {
     case OPEN_VIEW:
         memset(dst, 0, sizeof(Slot) * (size_t)value_slots(op->imm));
         return true;
-    case TABLE_NEW:
+    case TABLE_NEW: {
+        uint32_t moved = a->charge, bound = 0;
+        if (owning_table && (!a->extent ||
+            !reservation(p, TEXT_PREFIX + (size_t)a->extent * text_width(table_key(op->imm)), &bound, NULL)))
+            return false;
         forget(a);
         if (op->b) forget(b);
-        return new_table(p, dst, (Type)op->imm, op->imm >> 32);
+        if (!new_table(p, dst, (Type)op->imm, op->imm >> 32)) return false;
+        if (owning_table) {
+            // The header was already accounted for when it was allocated.
+            // On successful first insertion its charge follows the owner.
+            dst->children = moved;
+            dst->child_bound = bound;
+        }
+        return true;
+    }
     case TABLE_CLEAR:
         if (p->collections[op->dst].make == op) return collect(p, dst, p->collections + op->dst);
         return new_table(p, dst, (Type)op->imm, 0);
-    case TABLE_PUT:
+    case TABLE_PUT: {
+        uint32_t moved = a->charge, bound = 0;
+        bool was_empty = dst->extent == 1;
+        if (owning_table && (!a->extent ||
+            !reservation(p, TEXT_PREFIX + (size_t)a->extent * text_width(table_key(op->imm)), &bound, NULL)))
+            return false;
         forget(a);
         if (op->b) forget(b);
-        if (p->collections[op->dst].append == op) return true;
-        return change_table(p, dst, (Type)op->imm, true);
+        if (p->collections[op->dst].append == op) return !owning_table;
+        if (!change_table(p, dst, (Type)op->imm, true)) return false;
+        if (owning_table) {
+            if (bound > MAX_HEAP || dst->child_bound > MAX_HEAP - bound) return false;
+            dst->child_bound += bound;
+            // If the key was a duplicate, the incoming charge was
+            // released rather than stored. Never subtract it without
+            // proving insertion; retaining an upper bound is safe.
+            if (was_empty) dst->children = moved;
+        }
+        return true;
+    }
     case TABLE_REPLACE:
         forget(a);
         return change_table(p, dst, (Type)op->imm, false);
     case TABLE_REMOVE:
+        if (p->instance->storage && native_table_owned_keys(p->instance->storage[op->a]))
+            a->children = 0; // which accounted key was removed is unknown
         if (!change_table(p, a, UNKNOWN, false)) return false;
         if (!(uint32_t)op->imm && a->extent > 1) --a->extent;
         break;
@@ -726,6 +766,10 @@ static bool transfer(Proof *p, Instruction *op) {
                 return false;
             Slot copy = *a;
             if (!reservation(p, a->table - 1, &copy.charge, NULL)) return false;
+            if (owning_table) {
+                if (copy.child_bound > MAX_HEAP) return false;
+                copy.children = copy.child_bound;
+            }
             return replace_block(p, dst, copy);
         }
         if (type & LIST) return make_list(p, dst, a->extent - 1,
