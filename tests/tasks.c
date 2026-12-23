@@ -459,6 +459,10 @@ void task_tests(State *s, unsigned workers) {
                                   VALUE_TASK | TASK_LAYOUT_REASON_VALUES) == ERROR);
     assert(s->problem == E_DENIED && !code_handle);
     rt_catch(s, NULL);
+    assert(rt_task_spawn_codes_raw(s, &code_handle, pair, word_header_custom,
+                                  VALUE_TASK | TASK_LAYOUT_REASON_HEADERS) == ERROR);
+    assert(s->problem == E_DENIED && !code_handle);
+    rt_catch(s, NULL);
     assert(!rt_task_spawn_codes_raw(s, &code_handle, &error_line, word_broken, VALUE_TASK));
     code_result = rt_task_await_codes_raw(s, &code_handle);
     assert(code_result.status == PANIC && s->problem == P_ZERO && s->line == 93 && !code_handle);

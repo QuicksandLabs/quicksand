@@ -464,7 +464,7 @@ int rt_task_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned la
     }
 #ifdef QS_TASK_WORD_PACKETS
 #ifdef QS_TASK_CODES_ONLY
-    if (layout & (TASK_LAYOUT_REASON_VALUES | TASK_LAYOUT_REASON_HEADERS)) return failure(s, E_DENIED);
+    if (layout & TASK_LAYOUT_REASON_VALUES) return failure(s, E_DENIED);
     const TaskReasonLayout reasons = TASK_REASON_CODES;
 #elif defined(QS_TASK_HEADERS_ONLY)
     if (layout & TASK_LAYOUT_REASON_VALUES) return failure(s, E_DENIED);
