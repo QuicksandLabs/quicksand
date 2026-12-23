@@ -632,6 +632,7 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     } else if (!range && stable && read_only_iteration(end->next, entry, base, index)) {
         begin->op = ITER_BEGIN;
         begin->a = base.slot;
+        if (string(base.type)) begin->imm = base.type;
         end->op = ITER_END;
         end->imm = base.type;
         entry->imm = I64 | (EQ << 8);

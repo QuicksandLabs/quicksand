@@ -1115,6 +1115,38 @@ print(at(1), wide(2), reversed_at("abc",1))
 match at(3) { panic(e) => print(e) ok(v) => print(v) }
 """, "98 56360 98\nOutOfBounds\n")
 
+    def test_native_text_cursor_frames(self):
+        self.source("""
+noinline sum_bytes(tainted str text) {
+    tainted wrap int total = 0
+    for c in text { total += (tainted wrap int)c }
+    return total
+}
+noinline sum_wide(tainted utf16 text) {
+    tainted wrap int total = 0
+    for c in text { total += (tainted wrap int)c }
+    return total
+}
+consume() {
+    text = read_line(stdin)
+    wide = utf16(text)
+    print(sum_bytes(text), sum_wide(wide), sum_bytes(text[1:]), sum_wide(wide[1:]))
+    print(sum_bytes(text[:0]), sum_wide(wide[:0]))
+}
+consume()
+""")
+        report = self.command("lower", "--no-cache").stdout
+        self.assertIn(b"sum_bytes, typed argument frame ABI", report)
+        self.assertIn(b"sum_wide, typed argument frame ABI", report)
+        # UTF-8 byte sum and UTF-16 code unit sum, not code point iteration.
+        sample = "hé𐐨"
+        raw = sample.encode()
+        wide = sample.encode("utf-16-le")
+        units = [int.from_bytes(wide[i:i+2], "little") for i in range(0, len(wide), 2)]
+        expected = f"{sum(raw)} {sum(units)} {sum(raw[1:])} {sum(units[1:])}\n0 0\n".encode()
+        for target in ("--target=v1", "--target=v2", "--target=v3", "--target=v4"):
+            self.assertEqual(self.command("run", target, stdin=raw+b"\n").stdout, expected)
+
     def test_native_text_unit_edit(self):
         self.source("""
 consume() {

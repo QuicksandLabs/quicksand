@@ -830,6 +830,28 @@ consume() {{
 }}
 consume()
 """, f"{(428 * size) & 0x7fffffff}\n".encode(), "hé𐐨\n".encode()),
+        "native-text-cursor": Case(f"""
+noinline bytesum(tainted str text) {{
+    tainted wrap int total = 0
+    for c in text {{ total += (tainted wrap int)c }}
+    return total
+}}
+noinline widesum(tainted utf16 text) {{
+    tainted wrap int total = 0
+    for c in text {{ total += (tainted wrap int)c }}
+    return total
+}}
+consume() {{
+    line = read_line(stdin)
+    wide = utf16(line)
+    tainted wrap int total = 0
+    for i in 1..{loops} {{
+        total += bytesum(line) + widesum(wide)
+    }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{((sum(b'abcdefghijklmnop') * 2) * loops) & 0x7fffffff}\n".encode(), b"abcdefghijklmnop\n"),
         "native-text-edit": Case(f"""
 noinline edit(str a, str b, int repeats) {{
     mutable(str) text = a + b

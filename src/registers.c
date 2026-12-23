@@ -362,9 +362,10 @@ static bool replace_shape(Instruction *op) {
            op->dst && op->a && op->b && op->c;
 }
 
-static bool text_index_shape(Instruction *op) {
-    return (op->op == GET || op->op == CHECK_INDEX) && string(instruction_type(op->imm)) &&
-           op->a && op->b && !op->c && !path_indices(op);
+static bool text_read_shape(Instruction *op) {
+    if (!string(instruction_type(op->imm)) || !op->a || op->c || path_indices(op)) return false;
+    if (op->op == ITER_BEGIN || op->op == ITER_END) return !op->b;
+    return (op->op == GET || op->op == CHECK_INDEX || op->op == ITER_LOAD || op->op == ITER_NEXT) && op->b;
 }
 
 static bool native_text_edit(Instance *i, Instruction *op) {
@@ -737,7 +738,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
         }
         if (op->op == PARSE_INT && op->b && a && !b && argument_inputs(op) == 1) continue;
         if (b || argument_inputs(op) != 1) return false;
-        if (op->op == LENGTH || text_index_shape(op) || (op->op == COUNT && !op->b && byte_string(instruction_type(op->imm))) ||
+        if (op->op == LENGTH || text_read_shape(op) || (op->op == COUNT && !op->b && byte_string(instruction_type(op->imm))) ||
             (op->op == PRINT && string((Type)op->imm)) || (op->op == PARSE_INT && !op->b)) continue;
         return false;
     }
@@ -2888,7 +2889,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             continue;
         }
         if (op->op == POINTER_ADDRESS) pin(ranges, op->a, value_slots(op->imm));
-        else if (whole_text && (op->op == LENGTH || text_index_shape(op) ||
+        else if (whole_text && (op->op == LENGTH || text_read_shape(op) ||
                                 (op->op == COUNT && !op->b && byte_string(instruction_type(op->imm)))))
             ranges[op->a].text_use = true;
         else if (op->op == LENGTH || op->op == COUNT || op->op == GET || op->op == ROW_GET || op->op == CHECK_INDEX || op->op == PREFETCH ||
@@ -3777,7 +3778,7 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (!packed_reduction(op) || (!compact_list_storage(&fn->storage[op->a]) && !fn->storage[op->a].fixed_array)) return false;
             break;
         case GET: case CHECK_INDEX: case PREFETCH: case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT:
-            if (text_index_shape(op) && op->native && whole_storage(fn, op->a)) break;
+            if (text_read_shape(op) && op->native && whole_storage(fn, op->a)) break;
             if ((!compact_list_storage(&fn->storage[op->a]) && !fn->storage[op->a].fixed_array) || !op->native) return false;
             break;
         case TEXT_REPEAT:

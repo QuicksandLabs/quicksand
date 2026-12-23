@@ -1021,6 +1021,22 @@ static unsigned get(Encoder *e, Instruction *op) {
 static unsigned cursor(Encoder *e, Instruction *op) {
     unsigned reg = e->function->storage[op->dst].reg;
     unsigned stride = element_bytes(element(instruction_type(op->imm)));
+    if (e->function->storage[op->a].text_home) {
+        unsigned width = (unsigned)text_width(instruction_type(op->imm));
+        if (op->op == ITER_NEXT) {
+            load_scalar(e, reg, op->b);
+            binary_immediate(e, reg, 0, op->cursor_bytes ? op->cursor_bytes : width, true);
+        } else {
+            text_span_words(e, op->a, DX, CX);
+            if (op->op == ITER_BEGIN) copy_register(e, reg, DX, true);
+            else {
+                rex(e, true, reg, DX);
+                byte(e, 0x8d);
+                element_address(e, reg, DX, __builtin_ctz(width), 0);
+            }
+        }
+        return reg;
+    }
     if (e->function->storage[op->a].fixed_array) {
         unsigned offset = direct_array_offset(e, op->a);
         if (op->op == ITER_BEGIN || op->op == ITER_END) {
