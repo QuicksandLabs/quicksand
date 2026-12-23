@@ -178,6 +178,10 @@ static void observe_text_origin(Check *s, Variable *view, Token *site, uint16_t 
         }
         return;
     }
+    for (TextViewOrigin *owner = s->expired_text_owners; owner; owner = owner->next)
+        if (owner->owner == source)
+            error(site, "string view '%s' cannot outlive its local source; copy(view) before the source ends",
+                  view->name->text);
 }
 
 void observe_text_view(Check *s, Variable *view, Token *site) {
@@ -276,6 +280,7 @@ void writable(Check *s, Variable *v, Token *t, bool resize) {
                                       v->path ? v->path->base : v->collection ? v->collection : v->ref.slot);
     if (resize && v->borrowed) error(t, "cannot resize or replace '%s' while borrowed for iteration", v->name->text);
     v->changed = true;
+    if (string(v->ref.type) && !v->ref.text_view) v->ref.text_persistent = false;
     v->written_at = ++s->write_clock;
     if (s->program->querying && is(t, v->name->text))
         query_local(s->instance, t, v->name, v->ref.type, v->ref.shape);
@@ -303,6 +308,11 @@ void leave(Check *s, Variable *outer) {
         if (v->pin) release_pin(s, v, v->name, false);
         if (s->instance->pointers && s->instance->pointers->links) drop_pool(s, v->name, v);
         v->expired = true;
+        if (!v->parameter && string(v->ref.type) && !v->ref.text_view && !v->ref.text_persistent) {
+            TextViewOrigin *owner = allocate(sizeof(*owner));
+            *owner = (TextViewOrigin){s->expired_text_owners, (uint16_t)v->ref.slot, s->write_clock};
+            s->expired_text_owners = owner;
+        }
         if (!v->payload) emit(s, v->name, END_BINDING, v->ref.slot, 0, 0, 0);
         if (s->loans && s->loans->view == v) s->loans = s->loans->next;
         s->vars = v->next;

@@ -701,7 +701,7 @@ scan()
         "owned-text-slice-result-frames": Case(f"""
 noinline cut(str a, str b, int hi) {{
     text = a+b
-    return text[1:hi]
+    return copy(text[1:hi])
 }}
 noinline relay(str a, str b, int hi) {{ return cut(a,b,hi) }}
 noinline measure(str text) {{ return text.len() }}

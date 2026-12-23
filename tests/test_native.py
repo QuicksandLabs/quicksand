@@ -938,7 +938,7 @@ noinline inspect(tainted utf16 text) {
 }
 noinline cut(tainted str line) {
     wide = utf16(line)
-    return wide[1:3]
+    return copy(wide[1:3])
 }
 consume() {
     line = read_line(stdin)
@@ -953,7 +953,7 @@ consume()
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertIn(b"<rt_view_text_span16>", listing)
-        self.assertIn(b"<rt_move_view_text_owned_whole16>", listing)
+        self.assertIn(b"<rt_clone_native_text16>", listing)
         self.assertIn(b"<rt_count_wide_span>", listing)
         self.assertNotIn(b"<rt_view_words>", listing)
         self.assertEqual(self.command("run", stdin="a𐐨b\n".encode()).stdout,
@@ -963,7 +963,7 @@ consume()
         self.source("""
 noinline cut(tainted str line) {
     wide = utf16(line)
-    return wide[2:3]
+    return copy(wide[2:3])
 }
 consume() {
     line = read_line(stdin)
@@ -1269,7 +1269,7 @@ ascii_only(ascii(" \\u{1c}x\\u{1f} "))
         self.source("""
 noinline cut(tainted str line) {
     wide = utf16(line)
-    return wide.strip()
+    return copy(wide.strip())
 }
 noinline show(tainted utf16 text) { print(text, text.len(), sep="|") }
 consume() {
@@ -1285,7 +1285,7 @@ consume()
         listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertIn(b"<rt_trim_native16>", listing)
         self.assertIn(b"<rt_trim_set_native16>", listing)
-        self.assertIn(b"<rt_keep_trimmed_whole>", listing)
+        self.assertIn(b"<rt_clone_native_text16>", listing)
         self.assertNotIn(b"<rt_strip16>", listing)
         self.assertEqual(self.command("run", stdin="　x𐐨y \n".encode()).stdout,
                          "x𐐨y|4\n𐐨|2\nx𐐨y|4\n".encode())
@@ -1891,11 +1891,11 @@ run()
         self.assertEqual((self.work / "main").read_bytes(), fresh)
         self.assertEqual(self.command("run").stdout, b"ab:cd!|ab:cd|6|23\n")
 
-    def test_owned_text_slice_result_forwarding_and_borrow(self):
+    def test_explicit_text_slice_copy_result_forwarding(self):
         self.source("""
 noinline cut(str a, str b, int hi) {
     text = a+b
-    return text[1:hi]
+    return copy(text[1:hi])
 }
 noinline relay(str a, str b, int hi) { return cut(a,b,hi) }
 noinline inspect(str value) { print(value,value.len(),value.count("b")) }
@@ -1908,19 +1908,19 @@ run(int n) {
 run(5)
 """)
         report = self.command("lower").stdout
-        self.assertIn(b"noinline relay, typed argument frame ABI, 16-byte owned-text slice result", report)
-        self.assertIn(b"noinline cut, typed argument frame ABI, 16-byte owned-text slice result", report)
-        self.assertIn(b"noinline inspect, typed argument frame ABI, 16-byte borrowed text span", report)
+        self.assertIn(b"noinline relay, typed argument frame ABI, whole-text result", report)
+        self.assertIn(b"noinline cut, typed argument frame ABI, whole-text result", report)
+        self.assertIn(b"noinline inspect, typed argument frame ABI", report)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_move_slice>", listing)
+        self.assertIn(b"<rt_clone_native_text>", listing)
         self.assertNotIn(b"<rt_view_words>", listing)
         self.assertEqual(self.command("run").stdout, b"bcde 4 1\nbcde\nbba 3 2\n")
 
-    def test_owned_text_slice_result_absence_and_unsupported_consumer(self):
+    def test_explicit_text_slice_copy_absence_preserves_previous_result(self):
         self.source("""
 noinline line() {
     text = read_line(stdin)
-    return text[1:4]
+    return copy(text[1:4])
 }
 run() {
     text = line()
@@ -1928,14 +1928,14 @@ run() {
 }
 run()
 """)
-        self.assertIn(b"noinline line, typed argument frame ABI, 16-byte owned-text slice result", self.command("lower").stdout)
+        self.assertIn(b"noinline line, typed argument frame ABI, whole-text result", self.command("lower").stdout)
         self.assertEqual(self.command("run", stdin=b"abcde\n").stdout, b"bcd\n")
         self.assertEqual(self.command("run", stdin=b"abcde\nfghij\n").stdout, b"ghi\n")
         self.assertEqual(self.command("run", stdin=b"abcde\n\n").stdout, b"\n")
         self.source("""
 noinline cut(str a,str b) {
     text = a+b
-    return text[1:4]
+    return copy(text[1:4])
 }
 print(cut("abc","def").lines().len())
 print(cut("xyz","abc"))

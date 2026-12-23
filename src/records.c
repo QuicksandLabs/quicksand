@@ -389,6 +389,8 @@ Ref snapshot(Check *s, Token *name, Ref input, bool clone) {
             copy.type = whole_text_type(copy.type);
             copy.access = TEXT_WRITE;
             copy.text_view = false;
+            copy.text_persistent = false;
+            copy.text_local_borrow = false;
             copy.text_owner = 0;
         }
         return copy;
@@ -417,6 +419,8 @@ Ref snapshot(Check *s, Token *name, Ref input, bool clone) {
         if (string(input.type)) {
             input.access = TEXT_GROW;
             input.text_view = false;
+            input.text_persistent = false;
+            input.text_local_borrow = false;
             input.text_owner = 0;
         }
     }

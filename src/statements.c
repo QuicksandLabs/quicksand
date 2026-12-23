@@ -107,9 +107,13 @@ void store_value(Check *s, Variable *var, Token *name, Node *source, Ref v) {
             error(name, "string views are immutable; use copy(view)");
         if (v.text_view && !text_view_type(var->ref.type))
             error(name, "string view cannot replace a whole string binding; use copy(view)");
-        if (!v.text_view) var->ref.text_owner = v.text_owner;
+        if (!v.text_view) {
+            var->ref.text_owner = v.text_owner;
+            var->ref.text_persistent &= v.text_persistent;
+        }
         if (v.text_view) {
             var->ref.text_view = true;
+            var->ref.text_local_borrow |= v.text_local_borrow;
             var->ref.text_owner = v.text_owner;
             var->ref.text_epoch = v.text_epoch;
             var->ref.text_origins = v.text_origins;
@@ -117,6 +121,7 @@ void store_value(Check *s, Variable *var, Token *name, Node *source, Ref v) {
     }
     if (v.contains_views || var->ref.contains_views) {
         var->ref.contains_views = v.contains_views;
+        var->ref.text_local_borrow |= v.text_local_borrow;
         var->ref.text_owner = v.text_owner;
         var->ref.text_epoch = v.text_epoch;
         var->ref.text_origins = v.text_origins;
@@ -565,6 +570,8 @@ static bool return_statement(Check *s, Node *n) {
         tail_transfer(s, n, result);
     }
     if (result.type == NEVER) return true;
+    if (result.text_local_borrow)
+        error(n->token, "a string view cannot escape its local owner; return copy(view) or borrow from a caller parameter");
     if (pointer_type(result.type) || borrowed_record(result.type)) pointer_return(s, n->token, result);
     if (record(result.type) && record(result.type)->scoped_worker)
         error(n->token, "a thread borrowing a stack atomic cannot escape its owner");

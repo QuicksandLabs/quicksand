@@ -131,7 +131,10 @@ static void lower_body(Program *program, Instance *instance, int depth) {
             Param param = f->params[i];
             instance->text_access[i] = param.copy ? TEXT_READ : param.text_access;
             var->ref.access = var->ref.text_view ? TEXT_READ : param.type ? param.text_access : param.copy ? TEXT_GROW : TEXT_FORWARD + i;
-            if (!param.copy) var->ref.text_owner = (uint16_t)slot;
+            if (!param.copy) {
+                var->ref.text_owner = (uint16_t)slot;
+                var->ref.text_persistent = true;
+            } else if (var->ref.text_view) var->ref.text_local_borrow = true;
         }
     }
     instance->arguments = instance->slots - 1;

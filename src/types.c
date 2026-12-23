@@ -122,7 +122,7 @@ Ref text_value(Check *s, Token *t, Type type, char *data, size_t size) {
     int dst = slots(s, t, 1);
     Instruction *op = emit(s, t, wide_string(type) ? TEXT16 : TEXT, dst, 0, 0, size);
     op->text = data;
-    return (Ref){dst, type, true, .text = op};
+    return (Ref){dst, type, true, .text_persistent = true, .text = op};
 }
 
 static char *numeric_text(Token *t) {

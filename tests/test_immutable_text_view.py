@@ -167,6 +167,41 @@ noinline run(str a, str b) heap(32) {
 run("abc","def")
 """, "bcd\nXbcdef\n")
 
+    def test_local_text_borrow_cannot_escape(self):
+        for expression in ("text[:]", "text.split(\",\")[0]", "text.lines()", "[text[:]]"):
+            with self.subTest(expression=expression):
+                self.reject(f"noinline f(int n) {{ text = str(n) + \",x\"; return {expression} }}\nprint(f(1))",
+                            "a string view cannot escape its local owner")
+        self.reject('noinline f(int n) { text = str(n); p = text[:]; return p }\nprint(f(1))',
+                    "a string view cannot escape its local owner")
+        self.reject('dataclass Piece { str_view part }\nnoinline f(int n) { text = str(n); return Piece(text[:]) }\nprint(f(1))',
+                    "a string view cannot escape its local owner")
+        self.output("""
+noinline f(int n) { text = str(n) + ",x"; return copy(text[:1]) }
+noinline g(str text) { return text[1:] }
+noinline h(int n) { return "abc"[n:] }
+noinline alias(str text) { value = text; return value[1:] }
+print(f(7), g("xyz"), h(1), alias("abc"))
+""", "7 yz bc bc\n")
+
+    def test_local_owner_scope_cannot_end_before_view_use(self):
+        self.reject("""
+str_view view = "a"[:]
+if read_int(stdin) > 0 {
+    text = str(read_int(stdin))
+    view = text[:]
+}
+print(view)
+""", "cannot outlive its local source")
+        self.output("""
+str_view view = "a"[:]
+if true {
+    text = str(42)
+    view = text[:]
+    print(view)
+}
+""", "42\n")
+
     def test_static_anchor_extends_owner_through_view_use(self):
         self.source("""
 text = read_line(stdin)

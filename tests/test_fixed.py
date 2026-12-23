@@ -926,8 +926,8 @@ print(work())
     def test_text_aliasing_operations_retain_result_owner(self):
         self.output("""
 repeat(int n) { str[8] text = "hello"; return text * n }
-strip_text() { str[8] text = " hello "; return text.strip() }
-parts() { str[16] text = "a,b,c"; return text.split(",") }
+strip_text() { str[8] text = " hello "; return copy(text.strip()) }
+parts() { str[16] text = "a,b,c"; return [copy(p) for p in text.split(",")] }
 print(repeat(1), repeat(2), repeat(1), strip_text(), strip_text(), parts(), parts())
 """, "hello hellohello hello hello hello [a, b, c] [a, b, c]\n")
         self.fails('fail() {str[8] msg = "bad"; panic(msg)}\nfail()', "bad")

@@ -1,8 +1,8 @@
 // TARGETS: x86-64
-// CHECK: <rt_move_view_text_owned_whole16>
+// CHECK: <rt_clone_native_text16>
 noinline cut(str prefix, str suffix) {
     text = utf16(prefix + suffix)
-    return text[1:4]
+    return copy(text[1:4])
 }
 noinline inspect(utf16 text) {
     print(text, text.len(), text.count(utf16("𐐨")), sep="|")

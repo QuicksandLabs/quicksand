@@ -47,7 +47,7 @@ print(a.label, b, c, d)
              "item 123 (left 123, right 123) forwarded 123 [id 1, id 2, id 3, id 4, id 5]\n")
 
     def test_escaping_formatted_text_does_not_become_a_stack_view(self):
-        for close in ["return label", "return label[:]", "return label.strip()",
+        for close in ["return label", "return copy(label[:])", "return copy(label.strip())",
                       "return label * 1", "return id(label)", "return (label, n)"]:
             with self.subTest(operation=close):
                 self.output(f"""

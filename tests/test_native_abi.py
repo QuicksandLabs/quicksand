@@ -175,7 +175,7 @@ match lookup(text,1) {ok(n)=>print(n) panic(e)=>print(e)}
 noinline piece(int n) {
     source=str(n)+",x"
     parts=source.split(",")
-    return parts[0]
+    return copy(parts[0])
 }
 first=piece(123)
 second=piece(456)

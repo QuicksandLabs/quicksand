@@ -22,7 +22,8 @@ typedef struct {
         uint8_t access;
         uint8_t merged;
     };
-    bool zero_literal : 1, unit_literal : 1, text_view : 1, contains_views : 1;
+    bool zero_literal : 1, unit_literal : 1, text_view : 1, contains_views : 1,
+         text_persistent : 1, text_local_borrow : 1;
     uint16_t text_owner;
     unsigned text_epoch;
     uint32_t shape;
@@ -141,6 +142,7 @@ struct Check {
     struct ContextPath *path;
     struct Guard *guards;
     Variable *vars, *parameters, *receiver;
+    TextViewOrigin *expired_text_owners;
     struct Exclusive *exclusive;
     struct IndexUse *indices;
     struct Separation *separate;

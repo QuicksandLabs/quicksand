@@ -362,6 +362,7 @@ static void add_text_origin(Ref *result, uint16_t owner, unsigned epoch) {
 void inherit_text_view_origins(Ref *result, Ref source) {
     if (!source.text_view && !source.contains_views) return;
     if (!result->text_view) result->contains_views = true;
+    result->text_local_borrow |= source.text_local_borrow;
     add_text_origin(result, source.text_owner, source.text_epoch);
     for (TextViewOrigin *at = source.text_origins; at; at = at->next)
         add_text_origin(result, at->owner, at->epoch);
@@ -374,6 +375,7 @@ Ref immutable_text_view(Check *s, Ref result, Ref source) {
     result.access = TEXT_READ;
     if (source.text_view) inherit_text_view_origins(&result, source);
     else {
+        result.text_local_borrow = !source.text_persistent;
         add_text_origin(&result, (uint16_t)source.slot, s->write_clock);
         add_text_origin(&result, source.text_owner, s->write_clock);
     }

@@ -124,44 +124,44 @@ int main(void) {
                                cwd=self.work, check=True, timeout=15)
                 subprocess.run([self.work / "guards"], check=True, timeout=5)
 
-    def test_native_owned_text_slice_result_entry(self):
+    def test_native_explicit_text_copy_result_entry(self):
         if not shutil.which("cc"):
             self.skipTest("a C compiler is unavailable")
         self.source("""
 noinline cut(str a, str b, int end) {
     text = a+b
-    return text[1:end]
+    return copy(text[1:end])
 }
 print(cut("abc","def",5))
 """)
-        self.assertIn(b"noinline cut, typed argument frame ABI, 16-byte owned-text slice result",
+        self.assertIn(b"noinline cut, typed argument frame ABI, whole-text result",
                       self.command("lower").stdout)
         listing = self.command("build", "--asm", "--no-cache").stdout.decode()
         entry = int(self.code("cut").split()[0], 16)
-        drop = int(re.search(r"call 0x([0-9a-f]+) <rt_drop_slice>", listing)[1], 16)
-        self.native_entries({"cut": entry, "drop_slice": drop})
+        drop = int(re.search(r"call 0x([0-9a-f]+) <rt_drop_whole_text>", listing)[1], 16)
+        self.native_entries({"cut": entry, "drop_text": drop})
         (self.work / "slice.c").write_text("""
 #include "runtime.h"
 #include <assert.h>
 #include <string.h>
-extern int cut(State *, PackedSlice *, const uint64_t *);
-extern void drop_slice(PackedSlice *);
+extern int cut(State *, unsigned char **, const uint64_t *);
+extern void drop_text(unsigned char **);
 int main(void) {
     struct { size_t length; unsigned char text[4]; } a = {3, "abc"}, b = {3, "def"};
     uint64_t args[] = {(uintptr_t)&a,(uintptr_t)&b,5};
     State state = {.limit = MAX_HEAP, .stack_limit = MAX_STACK};
-    PackedSlice out = {0};
+    unsigned char *out = NULL;
     assert(cut(&state, &out, args) == OK);
-    assert(out.allocation && out.length == 4 && out.offset == TEXT_PREFIX + 1);
-    assert(!memcmp(out.allocation->data + out.offset, "bcde", 4));
-    Allocation *held = out.allocation;
+    assert(out && whole_text_length(out) == 4);
+    assert(!memcmp(whole_text_chars(out), "bcde", 4));
+    unsigned char *held = out;
     size_t used = state.heap;
     args[2] = (uint64_t)-1;
     assert(cut(&state, &out, args) == PANIC && state.problem == P_INDEX);
-    assert(out.allocation == held && out.length == 4 && state.heap == used);
+    assert(out == held && whole_text_length(out) == 4 && state.heap == used);
     assert(!state.stack && !state.frame);
-    drop_slice(&out);
-    assert(!out.allocation && !state.heap);
+    drop_text(&out);
+    assert(!out && !state.heap);
     return 0;
 }
 """)
