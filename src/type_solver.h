@@ -7,6 +7,13 @@ enum { TYPE_INLINE_ARGUMENTS = 8 };
 
 typedef unsigned TypeTermId;
 typedef unsigned EffectRowId;
+typedef struct TypeOutcomeTerm {
+    TypeTermId payload;
+    unsigned family;
+    Token *site;
+    struct TypeOutcomeTerm *next;
+} TypeOutcomeTerm;
+
 typedef uint32_t TypeAtomSet;
 typedef enum { VARIABLE_SHAPE, ATOM_SHAPE, LITERAL_SHAPE, FUNCTION_SHAPE, FIELD_SHAPE, RECORD_SHAPE, LIST_SHAPE, TABLE_SHAPE, INDEX_SHAPE, TABLE_ITEMS_SHAPE, SLICE_SHAPE, DEREF_SHAPE, TUPLE_SHAPE, ITERABLE_SHAPE, GENERATOR_SHAPE, VARIANT_SHAPE, PATTERN_BIND_SHAPE, TYPE_LIST_SHAPE, APPLICATION_SHAPE, REST_SPREAD_SHAPE, SIZE_SHAPE, FIXED_GUARD_SHAPE, TEXT_CAPACITY_SHAPE, LAYOUT_SHAPE, CAPTURE_WRITE_SHAPE, TASK_SHAPE, COPY_EFFECT_SHAPE, KEYWORD_FIELD_SHAPE, PRINTABLE_SHAPE, REST_TUPLE_SHAPE } TypeTermKind;
 
@@ -183,6 +190,14 @@ void type_handle_reasons(TypeSolver *s, EffectRowId from, EffectRowId into, unsi
 void type_replace_reasons(TypeSolver *s, EffectRowId from, EffectRowId into,
                           unsigned replaced, unsigned replacement, Token *site);
 void type_reason_add(TypeSolver *s, EffectRowId row, unsigned reasons);
+void type_payload_add(TypeSolver *s, EffectRowId row, unsigned family, TypeTermId payload, Token *site);
+void type_payload_limit(TypeSolver *s, EffectRowId row, OutcomeRow allowed);
+void type_payload_family_binding(TypeSolver *s, EffectRowId row, unsigned family, Token *site);
+void type_handle_payloads(TypeSolver *s, EffectRowId from, EffectRowId into, unsigned handled,
+                          OutcomeRow payloads, Token *site);
+const TypeOutcomeTerm *type_payloads(const TypeSolver *s, EffectRowId row);
+unsigned type_payload_families(const TypeSolver *s, EffectRowId row);
+
 void type_reason_limit(TypeSolver *s, EffectRowId row, unsigned allowed, Token *site);
 unsigned type_reasons(const TypeSolver *s, EffectRowId row);
 void type_reason_defer(TypeSolver *s, EffectRowId row, unsigned reasons);

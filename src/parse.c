@@ -711,11 +711,16 @@ static Node *array(Parser *p, Token *t) {
     return n;
 }
 
-static Reason reason_type(Parser *p, unsigned outcome) {
+static OutcomeAlternative reason_alternative(Parser *p, unsigned outcome) {
     for (Reason reason = P_OVERFLOW; reason < R_ABSENT; ++reason) {
-        if ((family_mask(outcome) & (1u << reason)) && take(p, reason_name(reason))) return reason;
+        if ((family_mask(outcome) & (1u << reason)) && take(p, reason_name(reason)))
+            return (OutcomeAlternative){.builtin = reason, .family = outcome};
     }
-    unsupported(p->at, outcome == PANIC ? "custom panic types" : "custom error types");
+    Token *site = p->at;
+    Type payload = parse_type(p);
+    if (payload < 256 || !record(payload) || open_type(payload))
+        error(site, "a named outcome alternative requires a concrete record type");
+    return (OutcomeAlternative){.payload = payload, .family = outcome};
 }
 
 static Node *pattern(Parser *p) {
@@ -787,7 +792,7 @@ static Node *match(Parser *p, Token *t, bool statement) {
     p->group = 0;
     Node **tail = &m->b;
     unsigned seen = 0;
-    bool closed = false;
+    bool closed = false, saw_typed = false;
     while (!take(p, "}")) {
         if (closed) error(p->at, "unreachable arm after '_'");
         int8_t bias = preference(p);
@@ -805,8 +810,11 @@ static Node *match(Parser *p, Token *t, bool statement) {
             }
             if (arm->mode != NONE && !closed) {
                 expect(p, "(");
-                if (arm->mode && p->at->kind == NAME && ahead(p, 1)->kind == NAME)
-                    arm->type = reason_type(p, arm->mode);
+                if (arm->mode && p->at->kind == NAME &&
+                    (ahead(p, 1)->kind == NAME || is(ahead(p, 1), "("))) {
+                    OutcomeAlternative alternative = reason_alternative(p, arm->mode);
+                    arm->type = alternative.payload ? alternative.payload : alternative.builtin;
+                }
                 if (arm->mode == OK && take(p, "(")) {
                     arm->b = node(TUPLE, p->at);
                     Node **field = &arm->b->a;
@@ -819,12 +827,21 @@ static Node *match(Parser *p, Token *t, bool statement) {
                 } else arm->name = name(p, true);
                 expect(p, ")");
             }
-            unsigned mask = closed ? 1u | ERROR_MASK : arm->type ? 1u << arm->type :
-                            arm->mode ? family_mask(arm->mode) : 1u;
-            if (!(mask & ~seen)) error(arm->token, "duplicate outcome pattern");
-            seen |= mask;
+            if ((arm->type >= 256)) {
+                if ((seen & family_mask(arm->mode)) == family_mask(arm->mode))
+                    error(arm->token, "duplicate outcome pattern");
+                for (Node *prior = m->b; prior; prior = prior->next)
+                    if (prior->mode == arm->mode && prior->type == arm->type)
+                        error(arm->token, "duplicate outcome pattern");
+                saw_typed = true;
+            } else {
+                unsigned mask = closed ? 1u | ERROR_MASK : arm->type ? 1u << arm->type :
+                                arm->mode ? family_mask(arm->mode) : 1u;
+                if (!(mask & ~seen)) error(arm->token, "duplicate outcome pattern");
+                seen |= mask;
+            }
         } else {
-            if (seen || m->name) error(p->at, "expected an outcome pattern");
+            if (seen || saw_typed || m->name) error(p->at, "expected an outcome pattern");
             m->type = 1;
             Node **part = &arm->b;
             do {
@@ -2450,22 +2467,43 @@ static void result_type(Parser *p, Function *f) {
     f->result = binding_type(p, &f->result_access);
     p->result_start = NULL;
     if (take(p, "?")) f->outcomes = NONE;
+    OutcomeAlternative local_alternatives[R_COUNT], *alternatives = local_alternatives;
+    size_t count = 0, capacity = R_COUNT;
     while (one_of(p->at, "err panic")) {
         unsigned outcome = is(p->at, "err") ? ERROR : PANIC;
         if (f->outcomes & outcome) error(p->at, "duplicate outcome");
         f->outcomes |= outcome;
         ++p->at;
         if (take(p, "(")) {
-            unsigned order = 0;
+            unsigned family_count = 0;
             do {
                 Token *t = p->at;
-                Reason reason = reason_type(p, outcome);
-                if (f->reason_mask & (1u << reason)) error(t, "duplicate outcome type");
-                f->reason_mask |= 1u << reason;
-                f->reason_order[reason] = (uint8_t)order++;
+                if (family_count++ == OUTCOME_LIMIT)
+                    error(t, "outcome declaration exceeds the 14-bit alternative index");
+                OutcomeAlternative alternative = reason_alternative(p, outcome);
+                if (alternative.builtin) {
+                    if (f->reason_mask & (1u << alternative.builtin)) error(t, "duplicate outcome type");
+                    f->reason_mask |= 1u << alternative.builtin;
+                } else {
+                    uint16_t duplicate;
+                    if (outcome_row_tag((OutcomeRow){alternatives, count}, alternative, &duplicate))
+                        error(t, "duplicate outcome type");
+                }
+                if (count == capacity) {
+                    capacity *= 2;
+                    OutcomeAlternative *grown = allocate(capacity * sizeof(*grown));
+                    memcpy(grown, alternatives, count * sizeof(*grown));
+                    alternatives = grown;
+                }
+                alternatives[count++] = alternative;
             } while (take(p, "|"));
             expect(p, ")");
         }
+    }
+    if (count) {
+        OutcomeAlternative *items = allocate(count * sizeof(*items));
+        memcpy(items, alternatives, count * sizeof(*items));
+        f->outcome_row = (OutcomeRow){items, count};
     }
 }
 

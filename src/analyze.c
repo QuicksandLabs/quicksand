@@ -428,6 +428,9 @@ static void check_outcomes(Program *program) {
 }
 
 static void check_instance(Program *program, Instance *i) {
+    for (size_t j = 0; j < i->function->outcome_row.count; ++j)
+        if (i->function->outcome_row.items[j].payload)
+            unsupported(i->function->name, "native typed outcome return layout");
     uint64_t started = program->timings ? nanos() : 0;
     if (!i->restored) {
         if (program->incremental && !i->compact_raw_known) prepare_compact_body(i);

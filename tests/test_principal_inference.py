@@ -1344,6 +1344,44 @@ bool check_flag(bool flag) {
         self.source(source + "print(check_flag(true), check_flag(false))")
         self.assertEqual(self.command("run", "--check-principal", "check_flag").stdout, b"true false\n")
 
+    def test_typed_outcome_rows_keep_alternatives_and_filter_exact_matches(self):
+        source = """
+struct BadOffset { int offset }
+struct RetryLater { int delay }
+int err(BadOffset | RetryLater) produce(int n) {
+    if n < 0 { return err(BadOffset(n)) }
+    if n == 0 { return err(RetryLater(12)) }
+    return n
+}
+int? err(RetryLater | BadOffset) relay(int n) {
+    if n == 2 { return none }
+    return produce(n)
+}
+consume(int n) {
+    return match relay(n) {
+        ok(v) => v
+        none => -1
+        err(BadOffset e) => e.offset
+        err(RetryLater e) => e.delay
+    }
+}
+"""
+        produced = self.report(source, "produce").stdout
+        relayed = self.report(source, "relay").stdout
+        for name in (b"err(BadOffset)", b"err(RetryLater)"):
+            self.assertIn(name, produced)
+            self.assertIn(name, relayed)
+        self.assertIn(b"outcomes none err", relayed)
+        self.assertNotIn(b"  outcomes", self.report(source, "consume").stdout)
+        missing = self.report(source.replace("err(RetryLater | BadOffset)", "err(RetryLater)"), "relay", 1)
+        self.assertIn(b"an outcome exceeds the principal outcome bound: err(BadOffset)", missing.stderr)
+        partial = source.replace("        err(RetryLater e) => e.delay\n", "")
+        report = self.report(partial, "consume").stdout
+        self.assertIn(b"err(RetryLater)", report)
+        self.assertNotIn(b"err(BadOffset)", report)
+        duplicate = source.replace("err(BadOffset | RetryLater)", "err(BadOffset | BadOffset)")
+        self.assertIn(b"duplicate outcome type", self.report(duplicate, "produce", 1).stderr)
+
     def test_principal_optional_outcomes_preserve_the_success_type(self):
         source = """
 bool? maybe(flag) { return true if flag else none }

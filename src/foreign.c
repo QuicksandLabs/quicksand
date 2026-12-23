@@ -247,7 +247,7 @@ static void prepare(Instance *i, ForeignExport *code) {
     plan->outcomes = outcomes;
     plan->split = split;
     plan->checked = checked;
-    memcpy(plan->order, f->reason_order, sizeof(plan->order));
+    function_reason_order(f, plan->order);
     ForeignField *input = (ForeignField *)(void *)(plan->buffers + pointers);
     Signature s = {.code = code, .plan = plan, .inputs = input, .outputs = input + i->arguments,
                    .stack = FOREIGN_STACK};

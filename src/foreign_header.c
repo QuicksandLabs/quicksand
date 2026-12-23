@@ -148,7 +148,7 @@ static const char *outcome_type(Header *h, Function *f, const char *type, bool s
     for (Reason reason = P_OVERFLOW; reason < R_ABSENT; ++reason) {
         if (!(f->reason_mask & (1u << reason))) continue;
         bool panic = reason < P_COUNT;
-        unsigned tag = outcome_tag_index(panic ? PANIC : ERROR, f->reason_order[reason]);
+        unsigned tag = function_reason_tag(f, reason);
         const char *field = snake(reason);
         const char *macro = format("%s_%s_%s", prefix, panic ? "PANIC" : "ERR", upper(field));
         define(h, site, macro, format("0x%04X", tag));

@@ -892,7 +892,7 @@ static void failed(Encoder *e, Token *site, Reason reason, ScalarFrame layout) {
         else if (wide) encode(e, 0x31, 0xd2);
         load_constant(e, AX, f->outcomes == NONE ? 1 : 0x4000);
     } else {
-        unsigned tag = (reason < P_COUNT ? 0xc000 : 0x8000) | f->reason_order[reason];
+        unsigned tag = function_reason_tag(f, reason);
         if (wide) {
             load_constant(e, AX, tag);
             load_constant(e, DX, site->line);

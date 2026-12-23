@@ -1071,8 +1071,9 @@ static const FlowBinding *outcome_bindings(Inference *s, const PrincipalScope *s
         }
     }
     if (arm->name && !is(arm->name, "_")) {
-        // The ordinary outcome ABI exposes failure payloads as strings, including typed reasons.
-        unsigned payload = arm->mode == OK ? success : type_atom(s->solver, STR, arm->name);
+        unsigned payload = arm->mode == OK ? success : (arm->type >= 256) ?
+            concrete_shape(s, arm->type, scope->function->module, arm->name, 0) :
+            type_atom(s->solver, STR, arm->name);
         locals = outcome_binding(scope, locals, arm->name, payload);
     }
     return locals;
@@ -1084,16 +1085,29 @@ static unsigned outcome_subject(Inference *s, const PrincipalScope *scope, Node 
     unsigned success = expression_type(s, &subject, n->a, depth + 1);
     unsigned handled = 0;
     bool wildcard = false;
+    size_t count = 0;
     for (Node *arm = n->b; arm; arm = arm->next) {
         wildcard |= arm->mode == OTHERWISE;
-        handled |= arm->type ? 1u << arm->type : family_mask(arm->mode);
+        if (arm->type >= 256) ++count;
+        else {
+            handled |= arm->type ? 1u << arm->type : family_mask(arm->mode);
+            if (!arm->type && (arm->mode == ERROR || arm->mode == PANIC) && arm->name && !is(arm->name, "_"))
+                type_payload_family_binding(s->solver, subject.effects, (unsigned)arm->mode, arm->name);
+        }
     }
+    OutcomeAlternative *items = count ? allocate(count * sizeof(*items)) : NULL;
+    size_t at = 0;
+    for (Node *arm = n->b; arm; arm = arm->next)
+        if ((arm->type >= 256)) items[at++] = (OutcomeAlternative){.family = (unsigned)arm->mode, .payload = arm->type};
+    OutcomeRow payloads = {items, count};
     // A catch-all dispatches success and errors only. Absence and panic still need explicit arms.
     if (wildcard) {
         type_reason_limit(s->solver, subject.effects, ERROR_MASK | handled, n->token);
+        type_payload_limit(s->solver, subject.effects, payloads);
         handled |= ERROR_MASK;
     }
-    type_handle_reasons(s->solver, subject.effects, scope->effects, handled, n->token);
+    if (count) type_handle_payloads(s->solver, subject.effects, scope->effects, handled, payloads, n->token);
+    else type_handle_reasons(s->solver, subject.effects, scope->effects, handled, n->token);
     return success;
 }
 
@@ -1703,11 +1717,15 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             if (!arg || arg->next || arg->name || arg->mode || arg->a->kind == SPREAD)
                 unsupported(n->token, "these outcome arguments in principal inference");
             TypeTermId payload = expression_type(s, scope, arg->a, depth + 1);
-            TypeTermId text = type_atom(s->solver, STR, n->token);
-            type_require_subtype(s->solver, payload, text, arg->token);
-            if (s->program->arch == ARCH_AMD64)
-                type_require_storage(s->solver, payload, text, arg->token, STORE_REASON);
-            type_reason_add(s->solver, scope->effects, 1u << (panic ? P_CUSTOM : E_CUSTOM));
+            Type exact = type_single_atom(s->solver, payload);
+            if (string(exact) || arg->a->kind == INTERPOLATE ||
+                (arg->a->kind == LITERAL && arg->a->token->kind == STRING)) {
+                TypeTermId text = type_atom(s->solver, STR, n->token);
+                type_require_subtype(s->solver, payload, text, arg->token);
+                if (s->program->arch == ARCH_AMD64)
+                    type_require_storage(s->solver, payload, text, arg->token, STORE_REASON);
+                type_reason_add(s->solver, scope->effects, 1u << (panic ? P_CUSTOM : E_CUSTOM));
+            } else type_payload_add(s->solver, scope->effects, panic ? PANIC : ERROR, payload, arg->token);
             return type_atom(s->solver, NEVER, n->token);
         }
         if (builtin_named(scope->function, scope->locals, n, "list") ||
@@ -3041,6 +3059,7 @@ static void principal_method_bound(Inference *s, unsigned receiver, const TypeRu
     EffectRowId effects = type_effect_row(s->solver, site);
     type_effect_add(s->solver, effects, 0, true);
     type_reason_limit(s->solver, effects, declared_reasons(f), site);
+    type_payload_limit(s->solver, effects, f->outcome_row);
     if (f->constraint && f->constraint->effects)
         type_effect_limit(s->solver, effects, f->constraint->allowed, site);
     unsigned arrow = type_function(s->solver, params, (unsigned)f->count, result, effects, site);
@@ -3283,8 +3302,8 @@ static TypeTermId generic_application(Inference *s, Type pattern, const TypeTerm
 static unsigned declared_reasons(const Function *f) {
     unsigned reasons = f->reason_mask;
     if (f->outcomes & NONE) reasons |= ABSENT_MASK;
-    if ((f->outcomes & ERROR) && !(reasons & ERROR_MASK)) reasons |= ERROR_MASK;
-    if ((f->outcomes & PANIC) && !(reasons & PANIC_MASK)) reasons |= PANIC_MASK;
+    if ((f->outcomes & ERROR) && !outcome_row_family_count(f->outcome_row, ERROR)) reasons |= ERROR_MASK;
+    if ((f->outcomes & PANIC) && !outcome_row_family_count(f->outcome_row, PANIC)) reasons |= PANIC_MASK;
     return reasons;
 }
 
@@ -3306,8 +3325,10 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
                             .effects = type_effect_row(s->solver, f->name)};
     if (f->constraint && f->constraint->effects)
         type_effect_limit(s->solver, scope.effects, f->constraint->allowed, f->constraint->effects);
-    if (f->result || f->outcomes || (f->scheme && f->scheme->result))
+    if (f->result || f->outcomes || (f->scheme && f->scheme->result)) {
         type_reason_limit(s->solver, scope.effects, declared_reasons(f), f->name);
+        type_payload_limit(s->solver, scope.effects, f->outcome_row);
+    }
     // Resource ceilings are checked after specialization and final frame/heap
     // analysis. They contribute conditional outcomes, not unconditional ones;
     // a proved guard can disappear and a remaining guard must be checked by
@@ -3473,6 +3494,7 @@ static TypeTermId callable_shape_formals(Inference *s, const TypeRule *view, Mod
     EffectRowId effects = type_effect_row(s->solver, site);
     type_effect_add(s->solver, effects, 0, true);
     type_reason_limit(s->solver, effects, declared_reasons(signature), site);
+    type_payload_limit(s->solver, effects, signature->outcome_row);
     if (signature->constraint && signature->constraint->effects)
         type_effect_limit(s->solver, effects, signature->constraint->allowed, site);
     TypeTermId value = type_function(s->solver, params, (unsigned)signature->count, result, effects, site);
@@ -3862,7 +3884,7 @@ void principal_type(Program *p, const char *name) {
         printf("\n");
     }
     unsigned reasons = type_reasons(s->solver, type->effects);
-    unsigned outcomes = families(reasons);
+    unsigned outcomes = families(reasons) | type_payload_families(s->solver, type->effects);
     if (outcomes) {
         printf("  outcomes");
         if (outcomes & NONE) printf(" none");
@@ -3870,11 +3892,23 @@ void principal_type(Program *p, const char *name) {
         if (outcomes & PANIC) printf(" panic");
         printf("\n");
     }
-    if (reasons & (PANIC_MASK | ERROR_MASK)) {
+    const TypeOutcomeTerm *payloads = type_payloads(s->solver, type->effects);
+    if ((reasons & (PANIC_MASK | ERROR_MASK)) || payloads) {
         printf("  reasons");
         for (Reason code = P_OVERFLOW; code < R_ABSENT; ++code)
             if (reasons & (1u << code))
                 printf(" %s(%s)", code < P_COUNT ? "panic" : "err", reason_name(code));
+        for (const TypeOutcomeTerm *item = payloads; item; item = item->next) {
+            Type exact = type_single_atom(s->solver, item->payload);
+            bool duplicate = false;
+            if (exact) for (const TypeOutcomeTerm *prior = payloads; prior != item; prior = prior->next)
+                duplicate |= prior->family == item->family && type_single_atom(s->solver, prior->payload) == exact;
+            if (duplicate) continue;
+            printf(" %s(", item->family == PANIC ? "panic" : "err");
+            if (exact) printf("%s", type_string(exact));
+            else print_shape(s, item->payload);
+            printf(")");
+        }
         printf("\n");
     }
     unsigned deferred = type_deferred_reasons(s->solver, type->effects);

@@ -2,6 +2,7 @@
 #define QS_COMPILER_H
 
 #include "types.h"
+#include "outcome_layout.h"
 #include "digest.h"
 #include <stdio.h>
 #include <string.h>
@@ -229,7 +230,7 @@ struct Function {
     int count, captures;
     Type result;
     unsigned outcomes, reason_mask;
-    uint8_t reason_order[R_COUNT];
+    OutcomeRow outcome_row;
     bool test, implicit, explicit_locals, transaction, cpu_regions, all_variants, single_thread, waitfree, lemma;
     uint8_t inlining, result_access, rest, keywords, placement;
     bool optimize_size, host_fp, addresses, captures_resolved, moves_captures;
@@ -965,8 +966,31 @@ static inline unsigned export_outcomes(const Function *f) {
     return f->outcomes | (f->single_thread ? PANIC : 0);
 }
 
+static inline unsigned function_reason_tag(const Function *f, Reason reason) {
+    uint16_t tag;
+    OutcomeAlternative item = {.builtin = reason, .family = reason < P_COUNT ? PANIC : ERROR};
+    if (!outcome_row_tag(f->outcome_row, item, &tag)) fatal("builtin outcome absent from declared row");
+    return tag;
+}
+
+/* Only the current builtin-only foreign adapters need this compact lookup
+ * table. It is derived from the declaration row rather than separately
+ * tracked by the parser. */
+static inline void function_reason_order(const Function *f, uint8_t order[R_COUNT]) {
+    memset(order, 0, R_COUNT);
+    unsigned errors = 0, panics = 0;
+    for (size_t j = 0; j < f->outcome_row.count; ++j) {
+        OutcomeAlternative item = f->outcome_row.items[j];
+        unsigned ordinal = item.family == PANIC ? panics++ : errors++;
+        if (item.builtin != R_OK) {
+            if (ordinal > UINT8_MAX) fatal("builtin adapter cannot encode typed outcome rows");
+            order[item.builtin] = (uint8_t)ordinal;
+        }
+    }
+}
+
 static inline unsigned wrong_thread_tag(const Function *f) {
-    return 0xc000u + (unsigned)__builtin_popcount(f->reason_mask & PANIC_MASK);
+    return outcome_tag_index(PANIC, (unsigned)outcome_row_family_count(f->outcome_row, PANIC));
 }
 
 Buffer library_file(Program *program, bool shared);

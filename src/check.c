@@ -987,6 +987,7 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
     bool wildcard = false;
     Label *arms[R_COUNT + 8] = {0};
     for (Node *arm = n->b; arm; arm = arm->next) {
+        if ((arm->type >= 256)) unsupported(arm->token, "native matching of typed outcome payloads");
         if (arm->mode == OTHERWISE) wildcard = true;
         covered |= arm->type ? 1u << arm->type : family_mask(arm->mode);
         int key = arm->type ? 8 + (int)arm->type : arm->mode;

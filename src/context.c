@@ -263,6 +263,7 @@ static void validate_mock(Program *p, Module *module, Mock *m) {
     f->result = original->result;
     f->outcomes = original->outcomes;
     f->reason_mask = original->reason_mask;
+    f->outcome_row = original->outcome_row;
     Constraint *options = constraint(p, f);
     options->mock_original = original;
     if (original->constraint) {

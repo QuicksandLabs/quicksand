@@ -27,12 +27,20 @@ typedef struct {
 typedef struct EffectFlow {
     EffectRowId into;
     unsigned handled, replaced, replacement;
+    OutcomeRow handled_payloads;
     struct EffectFlow *next;
 } EffectFlow;
 
 typedef struct {
+    TypeOutcomeTerm *alternatives;
+    OutcomeRow allowed;
+    Token *error_binding, *panic_binding;
+} TypedEffect;
+
+typedef struct {
     EffectFlow *uses;
     Token *limit, *reason_limit;
+    TypedEffect *typed;
     unsigned mask, allowed, reasons, deferred_reasons, allowed_reasons;
     bool open;
 } EffectRow;
@@ -309,26 +317,77 @@ void type_defer_callable_effect(TypeSolver *s, TypeTermId callee, EffectRowId ro
 }
 
 static void effect_flow(TypeSolver *s, EffectRowId from, EffectRowId into, unsigned handled,
-                        unsigned replaced, unsigned replacement, Token *site) {
+                        unsigned replaced, unsigned replacement, OutcomeRow payloads, Token *site) {
     if (from == into) return;
     if (++s->work > SOLVER_WORK) error(site, "type solver work limit reached");
     EffectFlow *flow = allocate(sizeof(*flow));
-    *flow = (EffectFlow){.into = into, .handled = handled, .replaced = replaced, .replacement = replacement,
+    *flow = (EffectFlow){.into = into, .handled = handled, .replaced = replaced, .replacement = replacement, .handled_payloads = payloads,
                          .next = s->rows[from].uses};
     s->rows[from].uses = flow;
 }
 
 void type_handle_reasons(TypeSolver *s, EffectRowId from, EffectRowId into, unsigned handled, Token *site) {
-    effect_flow(s, from, into, handled, 0, 0, site);
+    effect_flow(s, from, into, handled, 0, 0, (OutcomeRow){0}, site);
 }
 
 void type_replace_reasons(TypeSolver *s, EffectRowId from, EffectRowId into,
                           unsigned replaced, unsigned replacement, Token *site) {
-    effect_flow(s, from, into, replaced, replaced, replacement, site);
+    effect_flow(s, from, into, replaced, replaced, replacement, (OutcomeRow){0}, site);
 }
 
 void type_effect_include(TypeSolver *s, EffectRowId from, EffectRowId into, Token *site) {
     type_handle_reasons(s, from, into, 0, site);
+}
+
+static TypedEffect *typed_effect(EffectRow *row) {
+    if (!row->typed) row->typed = allocate(sizeof(*row->typed));
+    return row->typed;
+}
+
+const TypeOutcomeTerm *type_payloads(const TypeSolver *s, EffectRowId row) {
+    return s->rows[row].typed ? s->rows[row].typed->alternatives : NULL;
+}
+
+unsigned type_payload_families(const TypeSolver *s, EffectRowId row) {
+    unsigned families = 0;
+    for (const TypeOutcomeTerm *a = type_payloads(s, row); a; a = a->next) families |= a->family;
+    return families;
+}
+
+static bool add_payload(TypeSolver *s, EffectRow *row, unsigned family, TypeTermId payload, Token *site) {
+    TypedEffect *typed = typed_effect(row);
+    for (const TypeOutcomeTerm *a = typed->alternatives; a; a = a->next)
+        if (a->family == family && a->payload == payload) return false;
+    if (++s->work > SOLVER_WORK) error(site, "typed outcome row work limit reached");
+    TypeOutcomeTerm *a = allocate(sizeof(*a));
+    *a = (TypeOutcomeTerm){payload, family, site, typed->alternatives};
+    typed->alternatives = a;
+    return true;
+}
+
+void type_payload_add(TypeSolver *s, EffectRowId row, unsigned family, TypeTermId payload, Token *site) {
+    if (family != ERROR && family != PANIC) fatal("invalid symbolic outcome family");
+    add_payload(s, &s->rows[row], family, payload, site);
+}
+
+void type_payload_limit(TypeSolver *s, EffectRowId row, OutcomeRow allowed) {
+    for (size_t j = 0; j < allowed.count; ++j) {
+        if (allowed.items[j].builtin == R_OK) {
+            typed_effect(&s->rows[row])->allowed = allowed;
+            break;
+        }
+    }
+}
+
+void type_payload_family_binding(TypeSolver *s, EffectRowId row, unsigned family, Token *site) {
+    TypedEffect *typed = typed_effect(&s->rows[row]);
+    if (family == ERROR) typed->error_binding = site;
+    else if (family == PANIC) typed->panic_binding = site;
+}
+
+void type_handle_payloads(TypeSolver *s, EffectRowId from, EffectRowId into, unsigned handled,
+                          OutcomeRow payloads, Token *site) {
+    effect_flow(s, from, into, handled, 0, 0, payloads, site);
 }
 
 void type_reason_add(TypeSolver *s, EffectRowId row, unsigned reasons) {
@@ -362,7 +421,7 @@ void type_effect_limit(TypeSolver *s, EffectRowId row, unsigned allowed, Token *
 unsigned type_effects(const TypeSolver *s, EffectRowId row, bool *open) {
     *open = s->rows[row].open || type_deferred_reasons(s, row);
     const EffectRow *r = &s->rows[row];
-    return r->mask | (r->reasons & PANIC_MASK ? 1u << EFFECT_PANIC : 0);
+    return r->mask | ((r->reasons & PANIC_MASK) || (type_payload_families(s, row) & PANIC) ? 1u << EFFECT_PANIC : 0);
 }
 
 // A variable-edge saturated graph includes every lower alternative, even
@@ -388,6 +447,104 @@ static void solve_callable_effects(TypeSolver *s) {
     }
 }
 
+static bool payload_matches(OutcomeRow row, unsigned family, Type payload) {
+    if (!payload) return false;
+    uint16_t tag;
+    return outcome_row_tag(row, (OutcomeAlternative){.payload = payload, .family = family}, &tag);
+}
+
+static bool forward_payload(TypeSolver *s, EffectRow *into, const EffectFlow *flow,
+                            const TypeOutcomeTerm *item) {
+    unsigned mask = family_mask(item->family);
+    if ((flow->handled & mask) == mask) {
+        if ((flow->replaced & mask) == mask && (flow->replacement & ~into->reasons)) {
+            into->reasons |= flow->replacement;
+            return true;
+        }
+        return false;
+    }
+    Type exact = type_single_atom(s, item->payload);
+    if (exact && payload_matches(flow->handled_payloads, item->family, exact)) return false;
+    return add_payload(s, into, item->family, item->payload, item->site);
+}
+
+static bool payload_allowed(const EffectRow *row, unsigned family, Type payload) {
+    unsigned mask = family_mask(family);
+    if ((row->allowed_reasons & mask) == mask) return true;
+    if (!row->typed) return false;
+    if (payload) return payload_matches(row->typed->allowed, family, payload);
+    // A principal scheme may retain an unresolved payload variable. The
+    // concrete instantiation must prove membership in the declared family.
+    return outcome_row_family_count(row->typed->allowed, family) != 0;
+}
+
+static void check_payload_limit(TypeSolver *s, const EffectRow *row, const TypeOutcomeTerm *item) {
+    Type exact = type_single_atom(s, item->payload);
+    if (exact && exact != NEVER && (exact < 256 || !record(exact)))
+        error(item->site, "a typed outcome payload must be a record type");
+    if (!row->reason_limit || exact == NEVER) return;
+    if (!exact && s->nodes[item->payload].term.kind == VARIABLE_SHAPE) {
+        // The saturated relation preserves all concrete lower alternatives,
+        // even when their join has no single representable nominal type.
+        const TypeSlot *slot = &s->nodes[item->payload];
+        for (unsigned edge = slot->incoming; edge; edge = s->edges[edge].next_in) {
+            TypeTermId lower = s->edges[edge].lower;
+            Type candidate = type_single_atom(s, lower);
+            if (candidate && candidate != NEVER && !payload_allowed(row, item->family, candidate))
+                error(row->reason_limit, "an outcome exceeds the principal outcome bound: %s(%s)",
+                      item->family == PANIC ? "panic" : "err", type_string(candidate));
+        }
+    }
+    if (!payload_allowed(row, item->family, exact))
+        error(row->reason_limit, "an outcome exceeds the principal outcome bound: %s(%s)",
+              item->family == PANIC ? "panic" : "err", exact ? type_string(exact) : "unresolved payload");
+}
+
+static void resolve_payload(TypeSolver *s, EffectRow *row, unsigned family, TypeTermId term, Token *site) {
+    Type exact = type_single_atom(s, term);
+    if (exact == NEVER) return;
+    if (string(exact)) {
+        // Preserve the existing native diagnostic string variant. The
+        // semantic custom-record row does not conflate it with a Type id.
+        if (text_view_type(exact)) error(site, "a string failure requires whole text; use copy(view)");
+        row->reasons |= 1u << (family == PANIC ? P_CUSTOM : E_CUSTOM);
+        return;
+    }
+    add_payload(s, row, family, term, site);
+}
+
+static void resolve_payload_rows(TypeSolver *s) {
+    for (EffectRowId id = 0; id < s->row_count; ++id) {
+        EffectRow *row = &s->rows[id];
+        if (!row->typed) continue;
+        TypeOutcomeTerm *items = row->typed->alternatives;
+        row->typed->alternatives = NULL;
+        for (const TypeOutcomeTerm *item = items; item; item = item->next) {
+            TypeTermId term = item->payload;
+            Type exact = type_single_atom(s, term);
+            if (exact || s->nodes[term].term.kind != VARIABLE_SHAPE) {
+                resolve_payload(s, row, item->family, term, item->site);
+                continue;
+            }
+            // Multiple concrete lower alternatives are separate effects,
+            // not an artificially joined storage representation.
+            bool concrete = false, residual = false;
+            const TypeSlot *slot = &s->nodes[term];
+            for (unsigned e = slot->incoming; e; e = s->edges[e].next_in) {
+                TypeTermId lower = s->edges[e].lower;
+                if (s->nodes[lower].term.kind == VARIABLE_SHAPE) continue;
+                Type candidate = type_single_atom(s, lower);
+                if (!candidate) residual = true;
+                else {
+                    concrete = true;
+                    resolve_payload(s, row, item->family, lower, item->site);
+                }
+            }
+            if (!concrete || residual) resolve_payload(s, row, item->family, term, item->site);
+        }
+    }
+}
+
 static void solve_effect_rows(TypeSolver *s) {
     if (!s->row_count) return;
     /* Inclusion only adds known labels, deferred reason labels or an open tail. Cycles converge without
@@ -396,7 +553,8 @@ static void solve_effect_rows(TypeSolver *s) {
     bool pending[SOLVER_TYPES] = {0};
     unsigned head = 0, length = 0;
     for (EffectRowId id = 0; id < s->row_count; ++id) {
-        if (!s->rows[id].mask && !s->rows[id].reasons && !s->rows[id].deferred_reasons && !s->rows[id].open) continue;
+        if (!s->rows[id].mask && !s->rows[id].reasons && !s->rows[id].deferred_reasons && !s->rows[id].open &&
+            !type_payloads(s, id)) continue;
         queue[length++] = id;
         pending[id] = true;
     }
@@ -411,7 +569,10 @@ static void solve_effect_rows(TypeSolver *s) {
             PrincipalReasons reasons = principal_forward_reason_pair((PrincipalReasons){from->reasons, from->deferred_reasons},
                                                 flow->handled, flow->replaced, flow->replacement);
             unsigned mask = from->mask;
-            if (!(mask & ~into->mask) && !(reasons.known & ~into->reasons) &&
+            bool payload_changed = false;
+            if (from->typed) for (const TypeOutcomeTerm *item = from->typed->alternatives; item; item = item->next)
+                payload_changed |= forward_payload(s, into, flow, item);
+            if (!payload_changed && !(mask & ~into->mask) && !(reasons.known & ~into->reasons) &&
                 !(reasons.deferred & ~into->deferred_reasons) && (!from->open || into->open)) continue;
             into->mask |= mask;
             into->reasons |= reasons.known;
@@ -429,6 +590,11 @@ static void solve_effect_rows(TypeSolver *s) {
         if (row->limit && violation)
             error(row->limit, "effect '%s' exceeds the principal effect bound",
                   effect_name((unsigned)__builtin_ctz(violation)));
+        if (row->typed) for (const TypeOutcomeTerm *item = row->typed->alternatives; item; item = item->next) {
+            Token *binding = item->family == PANIC ? row->typed->panic_binding : row->typed->error_binding;
+            if (binding) unsupported(binding, "an untyped family binding over typed outcome alternatives; name the payload type");
+            check_payload_limit(s, row, item);
+        }
         unsigned unhandled = row->reasons & ~row->allowed_reasons;
         if (row->reason_limit && unhandled) {
             Reason reason = (Reason)__builtin_ctz(unhandled);
@@ -2097,6 +2263,7 @@ void type_solve(TypeSolver *s) {
         if ((s->nodes[id].term.kind == COPY_EFFECT_SHAPE || s->nodes[id].term.kind == KEYWORD_FIELD_SHAPE) &&
             !s->nodes[id].term.indexed)
             type_effect_add(s, s->nodes[id].term.effects, 0, true);
+    resolve_payload_rows(s);
     solve_effect_rows(s);
 }
 

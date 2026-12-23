@@ -4092,7 +4092,9 @@ static void wrapper(Encoder *e, Instance *instance, ForeignExport *code, Buffer 
     if (instance->reads_cpu) encode(e, 0x48, 0x8d, 0x74, 0x24, 8, 0xba);
     else encode(e, 0x48, 0x89, 0xe6, 0xba);
     word(e, (unsigned)f->count);
-    literal_address(e, 1, (const char *)f->reason_order, P_COUNT);
+    uint8_t order[R_COUNT];
+    function_reason_order(f, order);
+    literal_address(e, 1, (const char *)order, P_COUNT);
     encode(e, 0x41, 0xb8);
     word(e, export_outcomes(f));
     if (instance->reads_cpu) {

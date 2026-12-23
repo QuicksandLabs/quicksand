@@ -52,6 +52,31 @@ static inline unsigned outcome_tag_family(unsigned tag) {
            (tag & OUTCOME_FAMILY_MASK) == OUTCOME_PANIC_TAG ? PANIC : OTHERWISE;
 }
 
+static inline size_t outcome_row_family_count(OutcomeRow row, unsigned family) {
+    size_t count = 0;
+    for (size_t j = 0; j < row.count; ++j) count += row.items[j].family == family;
+    return count;
+}
+
+/* Family order determines the tag; the spelling order of the two family
+ * clauses themselves does not change the signature or ABI. */
+static inline bool outcome_row_same(OutcomeRow a, OutcomeRow b) {
+    if (a.count != b.count) return false;
+    for (unsigned family = ERROR; family <= PANIC; family *= 2) {
+        size_t i = 0, j = 0;
+        for (;;) {
+            while (i < a.count && a.items[i].family != family) ++i;
+            while (j < b.count && b.items[j].family != family) ++j;
+            if (i == a.count || j == b.count) {
+                if (i != a.count || j != b.count) return false;
+                break;
+            }
+            if (!outcome_identity(a.items[i++], b.items[j++])) return false;
+        }
+    }
+    return true;
+}
+
 static inline bool outcome_row_tag(OutcomeRow row, OutcomeAlternative item, uint16_t *tag) {
     unsigned ordinal = 0;
     if (!outcome_alternative_valid(item)) return false;
