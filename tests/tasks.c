@@ -124,6 +124,64 @@ static void check_remote_word(State *s, bool word_only) {
     assert(!result.status && result.bits == 42 && !handle.bits);
 }
 
+static int remote_budget_word(State *s, Value *out, Value *args) {
+    assert(s != remote_origin && s->budget);
+    Frame frame = {.parent = s->frame};
+    s->frame = &frame;
+    Value node = {0}, meta = {0}, credit = number(100);
+    assert(!rt_enter_scope(s, &node, &credit, &meta, SCOPE_FUEL));
+    assert(!rt_charge_work(s));
+    atomic_store_explicit(&remote_entered, 1, memory_order_release);
+    while (!atomic_load_explicit(&remote_release, memory_order_acquire)) {}
+    assert(!rt_charge_work(s));
+    rt_exit_scope(s, &node);
+    assert(credit.bits == 98 && !frame.duties);
+    s->frame = frame.parent;
+    return word_pair(s, out, args);
+}
+
+static int charged_word(State *s, Value *out, Value *args) {
+    if (rt_charge_work(s)) return ERROR;
+    return word_pair(s, out, args);
+}
+
+static void check_shared_work_budget(State *s) {
+    Value node = {0}, meta = {0}, credit = number(3), handle = {0};
+    uint64_t input[] = {31,11};
+    remote_origin = s;
+    atomic_store(&remote_entered, 0);
+    atomic_store(&remote_release, 0);
+    assert(!rt_enter_scope(s, &node, &credit, &meta, SCOPE_FUEL));
+    assert(!rt_task_spawn_word(s, &handle, input, remote_budget_word, (1u << 16) | 2));
+    struct timespec begin, now;
+    assert(!clock_gettime(CLOCK_MONOTONIC, &begin));
+    while (!atomic_load_explicit(&remote_entered, memory_order_acquire)) {
+        assert(!clock_gettime(CLOCK_MONOTONIC, &now));
+        assert(now.tv_sec - begin.tv_sec < 10);
+        sched_yield();
+    }
+    // Parent and remote lane both debit the same balance. A worker's
+    // independently declared inner cap cannot manufacture extra credit.
+    assert(!rt_charge_work(s));
+    atomic_store_explicit(&remote_release, 1, memory_order_release);
+    TaskWord result = rt_task_await_word(s, &handle);
+    assert(!result.status && result.bits == 42 && !handle.bits);
+    assert(rt_charge_work(s) == ERROR && s->problem == E_BUDGET);
+    rt_catch(s, NULL);
+    rt_exit_scope(s, &node);
+    assert(!credit.bits && !s->budget && s->work == INT64_MAX);
+
+    // The lexical budget may end inside an outer scheduler. Its tasks
+    // must finish borrowing it before the scope record is reclaimed.
+    credit = number(1);
+    assert(!rt_enter_scope(s, &node, &credit, &meta, SCOPE_FUEL));
+    assert(!rt_task_spawn_word(s, &handle, input, charged_word, (1u << 16) | 2));
+    rt_exit_scope(s, &node);
+    assert(!s->budget && !credit.bits && handle.bits);
+    result = rt_task_await_word(s, &handle);
+    assert(!result.status && result.bits == 42 && !handle.bits);
+}
+
 static int word_custom(State *s, Value *out, Value *args) {
     (void)out;
     (void)args;
@@ -438,7 +496,10 @@ void task_tests(State *s, unsigned workers) {
     uint64_t saved_work = s->work;
     s->work = INT64_MAX;
     check_word_jobs(s);
-    if (workers > 1) check_remote_word(s, false);
+    if (workers > 1) {
+        check_remote_word(s, false);
+        check_shared_work_budget(s);
+    }
     check_compact_diagnostics(s, false);
     if (workers > 1) check_static_reason_transfer(s, false);
     uint64_t pair[2] = {7, 9}, error_line = 93;

@@ -16,6 +16,7 @@ typedef struct Segment Segment;
 typedef struct Page Page;
 typedef struct Frame Frame;
 typedef struct Region Region;
+#include "work_budget.h"
 typedef struct State State;
 typedef struct Direct Direct;
 
@@ -181,7 +182,10 @@ struct State {
     size_t team_mapped, thread_bytes;
     unsigned pool_lock, input_lock, output_lock, parallelism;
     bool writing;
+    unsigned work_lock;
+    void (*finish_budget_tasks)(State *, WorkBudget *);
 #endif
+    WorkBudget *budget;
 };
 
 struct Region {

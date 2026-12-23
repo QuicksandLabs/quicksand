@@ -13,6 +13,7 @@ typedef struct SimTask SimTask;
 typedef struct {
     size_t stack, limit, stack_limit;
     uint64_t work;
+    WorkBudget *budget;
     Frame *frame;
     Region *region;
     PageCache *placement;
@@ -54,7 +55,7 @@ struct Simulation {
 
 static void sim_save(State *s, Activation *context) {
     *context = (Activation){
-        .stack = s->stack, .limit = s->limit, .stack_limit = s->stack_limit, .work = s->work,
+        .stack = s->stack, .limit = s->limit, .stack_limit = s->stack_limit, .work = s->work, .budget = s->budget,
         .frame = s->frame, .region = s->region, .placement = s->placement, .authority = s->authority,
         .request = s->request, .error = {s->tag, s->line, s->problem, false, s->reason}, .secondary = s->secondary
     };
@@ -65,6 +66,7 @@ static void sim_load(State *s, Activation *context) {
     s->limit = context->limit;
     s->stack_limit = context->stack_limit;
     s->work = context->work;
+    s->budget = context->budget;
     s->frame = context->frame;
     s->region = context->region;
     s->placement = context->placement;
@@ -280,7 +282,7 @@ int rt_sim_close(State *s, Value *handle, Value *node) {
 int rt_sim_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned layout, unsigned stack) {
     Simulation *pool = s->simulation;
     unsigned count = layout & UINT16_MAX, results = (layout & ~TASK_STATE) >> 16;
-    if (!pool || s->region || s->authority || s->request || !entry || pool->created == UINT32_MAX ||
+    if (!pool || s->region || s->authority || s->request || s->budget || !entry || pool->created == UINT32_MAX ||
         count > MAX_STACK / sizeof(Value) || results > MAX_STACK / sizeof(Value))
         return failure(s, E_DENIED);
     if (!sim_reserve(pool)) return failure(s, E_MEMORY);
