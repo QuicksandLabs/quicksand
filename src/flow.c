@@ -5,6 +5,7 @@
 #include "proof.h"
 #include "parallel_loop.h"
 #include "rows.h"
+#include "table_origin_mask.h"
 #include "sample_layout.h"
 #include "trial.h"
 #include "context.h"
@@ -28,11 +29,14 @@ typedef struct {
     uint64_t safe, slots[];
 } Outputs;
 
+typedef struct Incoming Incoming;
+
 struct Graph {
     Instruction **code;
     Block *blocks;
     int count, words, *index, *slots, *text_anchors, *array_anchors;
     Outputs *outputs;
+    Incoming **table_inputs;
     bool addresses, row_addresses;
 };
 
@@ -436,10 +440,10 @@ static void pending_fact(Work *w, int pc, int first, int second, Token *t) {
     w->queue = w->buckets[key] = f;
 }
 
-typedef struct Incoming {
+struct Incoming {
     int predecessor;
-    struct Incoming *next;
-} Incoming;
+    Incoming *next;
+};
 
 static bool row_result(Instruction *op, int slot) {
     if (!op->dst || slot < op->dst || op->op >= KEEP_ALIVE || row_mutation(op->op) ||
@@ -528,6 +532,108 @@ static int table_parameter(Instance *fn, int slot) {
     return -1;
 }
 
+static int table_parameter_slot(Instance *fn, unsigned parameter) {
+    int slot = 1;
+    for (unsigned j = 0; j < parameter; ++j) slot += value_slots(fn->args[j]);
+    return slot;
+}
+
+/* Prove that every reaching definition of a table alias is a caller
+ * parameter. Follow actual typed COPYs, not assignment syntax. An
+ * allocation, clone, mutation or unresolved definition prevents this
+ * proof. Several possible caller parameters are represented by a union
+ * of lifetime requirements, never a run-time origin tag. */
+static uint64_t table_parameter_origins(Graph *g, Instance *fn, int pc, int slot) {
+    int parameter = table_parameter(fn, slot);
+    if (parameter >= 0) return table_origin_bit((unsigned)parameter);
+    bool possible = false;
+    for (int j = 0; j < fn->function->count; ++j)
+        possible |= table_type(fn->args[j]) && !fn->function->params[j].copy;
+    if (!possible || slot <= fn->arguments) return 0;
+    if (!g->table_inputs) {
+        g->table_inputs = allocate((size_t)g->count * sizeof(*g->table_inputs));
+        bool *reached = allocate((size_t)g->count);
+        int *queue = allocate((size_t)g->count * sizeof(*queue));
+        int count = 1;
+        queue[0] = 0;
+        reached[0] = true;
+        for (int k = 0; k < count; ++k) {
+            int j = queue[k];
+            Block *b = g->blocks + j;
+            Instruction *last = g->code[b->end - 1];
+            for (int edge = 0; edge < 2; ++edge) {
+                int target = b->next[edge];
+                if (target < 0 || reached[target] || last->direction == (edge ? ONLY_NEXT : ONLY_JUMP)) continue;
+                reached[target] = true;
+                queue[count++] = target;
+            }
+        }
+        for (int j = 0; j < g->count; ++j) {
+            if (!reached[j]) continue;
+            Block *b = g->blocks + j;
+            Instruction *last = g->code[b->end - 1];
+            for (int edge = 0; edge < 2; ++edge) {
+                int target = b->next[edge];
+                if (target < 0 || last->direction == (edge ? ONLY_NEXT : ONLY_JUMP)) continue;
+                Incoming *link = allocate(sizeof(*link));
+                *link = (Incoming){j, g->table_inputs[target]};
+                g->table_inputs[target] = link;
+            }
+        }
+    }
+    int low = 0, high = g->count;
+    while (low + 1 < high) {
+        int middle = low + (high - low) / 2;
+        if (g->blocks[middle].begin <= pc) low = middle;
+        else high = middle;
+    }
+    Work work = {0};
+    Token *site = g->code[pc]->token;
+    pending_fact(&work, low, slot, pc, site);
+    uint64_t result = 0;
+    size_t steps = 0;
+    while (work.queue) {
+        Fact *fact = work.queue;
+        work.queue = fact->next;
+        int block = fact->pc, source = fact->first;
+        bool resolved = false;
+        for (int before = fact->second; before > g->blocks[block].begin; ) {
+            Instruction *i = g->code[--before];
+            if (++steps > 200000) return 0;
+            if (i->inactive || i->op >= KEEP_ALIVE) continue;
+            if ((i->op == TABLE_REMOVE && i->a == source) ||
+                (i->op == COPY && i->dst == source && !table_type(i->imm))) return 0;
+            if (!row_result(i, source)) continue;
+            if (i->op != COPY || !table_type(i->imm) || i->dst != source) return 0;
+            source = i->a;
+            parameter = table_parameter(fn, source);
+            if (parameter >= 0) {
+                result = table_origin_join(result, table_origin_bit((unsigned)parameter));
+                resolved = true;
+                break;
+            }
+        }
+        if (resolved) continue;
+        if (!block || !g->table_inputs[block]) return 0;
+        for (Incoming *link = g->table_inputs[block]; link; link = link->next)
+            pending_fact(&work, link->predecessor, source, g->blocks[link->predecessor].end, site);
+    }
+    return result;
+}
+
+static void seed_table_origin_loan(Graph *g, Instance *fn, int pc, int source, int loan, Work *w) {
+    uint64_t origins = table_parameter_origins(g, fn, pc, source);
+    // If a local table binding is only an alias of a caller owner,
+    // ending/rebinding that alias does not end the caller's lifetime.
+    bool alternate = source > fn->arguments && origins;
+    pending_fact(w, pc + 1, source * 2 + alternate, loan, g->code[pc]->token);
+    if (alternate) while (origins) {
+        unsigned parameter = (unsigned)__builtin_ctzll(origins);
+        origins &= origins - 1;
+        pending_fact(w, pc + 1, table_parameter_slot(fn, parameter) * 2, loan, g->code[pc]->token);
+    }
+}
+
 static bool copied_table_parameter(Instance *fn, int slot) {
     int at = 1;
     for (int j = 0; j < fn->function->count; ++j) {
@@ -565,23 +671,25 @@ static int table_call_source(Graph *g, int pc, int arg) {
     return arg;
 }
 
-static void seed_table_call_loans(Graph *g, int pc, Work *keys, Work *values,
+static void seed_table_call_loans(Graph *g, Instance *fn, int pc, Work *keys, Work *values,
                                   int first, int second) {
     Instruction *i = g->code[pc];
     uint64_t key_mask = table_call_mask(i, true), value_mask = table_call_mask(i, false);
     if (!(key_mask | value_mask) || i->inactive) return;
     int arg = i->a;
     for (int j = 0; j < i->callee->function->count; ++j) {
-        uint64_t bit = UINT64_C(1) << j;
+        uint64_t bit = table_origin_bit((unsigned)j);
         if ((key_mask | value_mask) & bit) {
             int source = table_call_source(g, pc, arg);
-            int origin = source * 2;
-            if (first) {
+            if (!first) {
+                if (key_mask & bit) seed_table_origin_loan(g, fn, pc, source, i->dst, keys);
+                if (value_mask & bit) seed_table_origin_loan(g, fn, pc, source, i->dst, values);
+            } else {
                 if (source != first && source != second) goto next;
-                origin = (source == first ? second : first) * 2 + 1;
+                int origin = (source == first ? second : first) * 2 + 1;
+                if (key_mask & bit) pending_fact(keys, pc + 1, origin, i->dst, i->token);
+                if (value_mask & bit) pending_fact(values, pc + 1, origin, i->dst, i->token);
             }
-            if (key_mask & bit) pending_fact(keys, pc + 1, origin, i->dst, i->token);
-            if (value_mask & bit) pending_fact(values, pc + 1, origin, i->dst, i->token);
         }
     next:
         arg += value_slots(i->callee->args[j]);
@@ -595,16 +703,24 @@ static uint64_t table_return_summary(Graph *g, Instance *fn, bool keys) {
         Instruction *i = g->code[pc];
         if (i->inactive) continue;
         if (keys ? table_key_read(i) : table_value_read(i)) {
-            int parameter = table_parameter(fn, i->a);
-            if (parameter >= 0) pending_fact(&loans, pc + 1, parameter + 1, i->dst, i->token);
+            uint64_t origins = table_parameter_origins(g, fn, pc, i->a);
+            while (origins) {
+                int parameter = __builtin_ctzll(origins);
+                origins &= origins - 1;
+                pending_fact(&loans, pc + 1, parameter + 1, i->dst, i->token);
+            }
         }
         uint64_t mask = table_call_mask(i, keys);
         if (!mask) continue;
         int arg = i->a;
         for (int j = 0; j < i->callee->function->count; ++j) {
-            if (mask & (UINT64_C(1) << j)) {
-                int parameter = table_parameter(fn, table_call_source(g, pc, arg));
-                if (parameter >= 0) pending_fact(&loans, pc + 1, parameter + 1, i->dst, i->token);
+            if (table_origin_has(mask, (unsigned)j)) {
+                uint64_t origins = table_parameter_origins(g, fn, pc, table_call_source(g, pc, arg));
+                while (origins) {
+                    int parameter = __builtin_ctzll(origins);
+                    origins &= origins - 1;
+                    pending_fact(&loans, pc + 1, parameter + 1, i->dst, i->token);
+                }
             }
             arg += value_slots(i->callee->args[j]);
         }
@@ -620,7 +736,7 @@ static uint64_t table_return_summary(Graph *g, Instance *fn, bool keys) {
             if (++steps > 50000000) error(i->token, "table result lifetime analysis limit reached");
             if (i->inactive) continue;
             if (i->op == FINISH && i->a == loan)
-                result |= UINT64_C(1) << (parameter - 1);
+                result = table_origin_join(result, table_origin_bit((unsigned)(parameter - 1)));
             if (i->op == COPY && i->a == loan && i->dst != loan && owned_type(i->imm))
                 pending_fact(&loans, pc + 1, parameter, i->dst, i->token);
             if (i->dst == loan &&
@@ -659,8 +775,8 @@ void infer_table_result_loans(Program *program) {
         changed = false;
         for (SummaryBody *body = bodies; body; body = body->next) {
             Instance *fn = body->fn;
-            uint64_t keys = fn->table_key_result_loans | table_return_summary(&body->graph, fn, true);
-            uint64_t values = fn->table_value_result_loans | table_return_summary(&body->graph, fn, false);
+            uint64_t keys = table_origin_join(fn->table_key_result_loans, table_return_summary(&body->graph, fn, true));
+            uint64_t values = table_origin_join(fn->table_value_result_loans, table_return_summary(&body->graph, fn, false));
             changed |= keys != fn->table_key_result_loans || values != fn->table_value_result_loans;
             fn->table_key_result_loans = keys;
             fn->table_value_result_loans = values;
@@ -670,7 +786,7 @@ void infer_table_result_loans(Program *program) {
     } while (changed);
 }
 
-static void ownership(Graph *g, Work *key_loans, Work *value_loans) {
+static void ownership(Graph *g, Instance *fn, Work *key_loans, Work *value_loans) {
     Work w = {0};
     int length = g->blocks[g->count - 1].end;
     for (int pc = 0; pc < length; ++pc) {
@@ -681,8 +797,8 @@ static void ownership(Graph *g, Work *key_loans, Work *value_loans) {
             enqueue(&w, pc + 1, i->dst, i->dst, i->token);
         if (!i->inactive) {
             Work *loans = table_key_read(i) ? key_loans : table_value_read(i) ? value_loans : NULL;
-            if (loans) pending_fact(loans, pc + 1, i->a * 2, i->dst, i->token);
-            if (i->op == INVOKE) seed_table_call_loans(g, pc, key_loans, value_loans, 0, 0);
+            if (loans) seed_table_origin_loan(g, fn, pc, i->a, i->dst, loans);
+            if (i->op == INVOKE) seed_table_call_loans(g, fn, pc, key_loans, value_loans, 0, 0);
         }
     }
     size_t steps = 0;
@@ -696,7 +812,7 @@ static void ownership(Graph *g, Work *key_loans, Work *value_loans) {
             // A read through either live table alias also depends on the
             // other alias not removing an entry. Rebinding that other
             // name alone does not destroy the actual source of the loan.
-            if (a != b && i->op == INVOKE) seed_table_call_loans(g, pc, key_loans, value_loans, a, b);
+            if (a != b && i->op == INVOKE) seed_table_call_loans(g, fn, pc, key_loans, value_loans, a, b);
             if (a != b && !i->inactive && (a == i->a || b == i->a)) {
                 Work *loans = table_key_read(i) ? key_loans : table_value_read(i) ? value_loans : NULL;
                 if (loans) pending_fact(loans, pc + 1, (i->a == a ? b : a) * 2 + 1, i->dst, i->token);
@@ -1508,7 +1624,7 @@ void check_flow(Instance *fn) {
     if (labels) mark_paths(&g, false);
     if (decisions) mark_paths(&g, true);
     Work key_loans = {0}, value_loans = {0};
-    ownership(&g, &key_loans, &value_loans);
+    ownership(&g, fn, &key_loans, &value_loans);
     table_element_loans(&g, fn, &key_loans, true);
     table_element_loans(&g, fn, &value_loans, false);
     if (g.addresses && fn->resources) atomic_lifetimes(&g, fn);

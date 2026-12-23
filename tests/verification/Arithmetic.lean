@@ -1061,6 +1061,19 @@ theorem uniqueTextHeaderExchange (preflight : Bool) :
     previousDest + previousRelease = (1 : Nat) := by
   cases preflight <;> decide
 
+-- A result borrowed on either control-flow path requires every
+-- possible originating caller owner to outlive the result.
+theorem tableOriginJoin (left right live : Nat → Prop) :
+    (∀ p, left p ∨ right p → live p) ↔
+    ((∀ p, left p → live p) ∧ (∀ p, right p → live p)) := by
+  constructor
+  · intro h
+    exact ⟨fun p hp => h p (Or.inl hp), fun p hp => h p (Or.inr hp)⟩
+  · intro h p hp
+    cases hp with
+    | inl hl => exact h.1 p hl
+    | inr hr => exact h.2 p hr
+
 -- A preflighted table update needs no growth during its insertion phase.
 theorem nativeTableReservedInsert (length additions index limit : Nat)
     (reserve : length + additions ≤ limit) (next : index < additions) :

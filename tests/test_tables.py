@@ -470,6 +470,32 @@ print(saved)
         (self.work / "main").unlink(missing_ok=True)
         self.reject(invalid, "borrowed table value may outlive its source")
 
+    def test_table_result_loans_follow_callee_aliases_across_cfg(self):
+        source=('get(dict(int,str) a,dict(int,str) b,bool left) {d=a;if left {d=b};return d[1]}\n'
+                'n=read_int(stdin)\na={1:str(n)}\nb={1:str(n+1)}\nsaved=get(a,b,n>0)\n')
+        self.reject(source+'a.clear()\nprint(saved)',"borrowed table value may outlive its source")
+        self.reject(source+'b.clear()\nprint(saved)',"borrowed table value may outlive its source")
+        self.source(source+'print(saved)\na.clear()\nb.clear()')
+        self.assertEqual(self.command("run",stdin=b"5\n").stdout,b"6\n")
+        (self.work / "main").unlink(missing_ok=True)
+        self.reject('get(dict(int,str) d) {return d[1]}\n'
+                    'forward(dict(int,str) d) {other=d;return get(other)}\n'
+                    'n=read_int(stdin)\nd={1:str(n)}\nsaved=forward(d)\nd.clear()\nprint(saved)',
+                    "borrowed table value may outlive its source")
+        self.reject('get(dict(str,int) d) {other=d;for k in other {return k};return ""}\n'
+                    'n=read_int(stdin)\nd={str(n):1}\nsaved=get(d)\nd.clear()\nprint(saved)',
+                    "borrowed table key may outlive its source")
+        self.reject('get(dict(int,str) a,int n) {d=a;if n>0 {d={1:str(n)}};return d[1]}\n'
+                    'n=read_int(stdin)\na={1:"x"}\nprint(get(a,n))',
+                    "cannot return a borrowed local table value")
+        transitive=('get(dict(int,str) d) {return copy(d[1])}\n'
+                    'forward(dict(int,str) d) {return get(d)}\n'
+                    'n=read_int(stdin)\nd={1:str(n)}\nsaved=forward(d)\nd.clear()\nprint(saved)')
+        self.source(transitive)
+        self.assertEqual(self.command("run",stdin=b"5\n").stdout,b"5\n")
+        (self.work / "main").unlink(missing_ok=True)
+        self.reject(transitive.replace("copy(d[1])","d[1]"),"borrowed table value may outlive its source")
+
     def test_native_owned_key_heap_ceiling_accounts_for_key_and_copy(self):
         source="""
 noinline use(int n) heap(320,static) {
