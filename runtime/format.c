@@ -1,4 +1,5 @@
 #include "swiss.h"
+#include "native_swiss.h"
 
 typedef size_t (*RealText)(char *, double, bool);
 
@@ -333,6 +334,48 @@ STRIDED_PRINTER(u64, U64, NULL)
 STRIDED_PRINTER(f32, F32, format_real)
 STRIDED_PRINTER(f64, F64, format_real)
 #undef STRIDED_PRINTER
+
+static bool print_native_cell(Writer *w, Type type, uint64_t bits) {
+    type = unqualified(type) & ~WRAP;
+    if (type == BOOL) return add_print_bytes(w, bits ? "true" : "false", bits ? 4 : 5);
+    char text[48];
+    size_t length;
+    if (floating(type)) {
+        if (!w->real) return false;
+        length = w->real(text, real_bits(bits), type == F32);
+    } else {
+        bool sign = negative(type, bits);
+        length = decimal(text, sign ? -bits : bits, sign);
+    }
+    return add_print_bytes(w, text, length);
+}
+
+static int print_native_table(State *s, const PackedList *v, Type type, RealText real) {
+    unsigned char buffer[PRINT_BYTES];
+    Writer output = {.out = buffer, .capacity = sizeof(buffer), .print = true, .real = real};
+    start_output(s);
+    Type key = table_key(type), item = table_item(type);
+    if (!v->length) return print_result(s, add_print_bytes(&output, item ? "{}" : "set()", item ? 2 : 5)
+                                             && flush(&output));
+    Swiss *t = native_swiss(v);
+    bool ok = add_print_bytes(&output, "{", 1), first = true;
+    for (uint32_t i = native_table_next(t, type, 0); ok && i < t->used; i = native_table_next(t, type, i + 1)) {
+        if (!first) ok = add_print_bytes(&output, ", ", 2);
+        first = false;
+        ok = ok && print_native_cell(&output, key, native_table_read(t, type, i, false));
+        if (item) ok = ok && add_print_bytes(&output, ": ", 2) &&
+                            print_native_cell(&output, item, native_table_read(t, type, i, true));
+    }
+    return print_result(s, ok && add_print_bytes(&output, "}", 1) && flush(&output));
+}
+
+int rt_print_native_table(State *s, const PackedList *v, Type type) {
+    return print_native_table(s, v, type, NULL);
+}
+
+int rt_print_native_real_table(State *s, const PackedList *v, Type type) {
+    return print_native_table(s, v, type, format_real);
+}
 
 static bool render_cell(Writer *w, Value cell, Type type) {
     if (!wide_string(list_leaf(type))) return render(w, cell, type);

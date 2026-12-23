@@ -342,3 +342,18 @@ int rt_table_combine(State *s, Value *dst, Value *left, Value *right, unsigned m
     replace(dst, out);
     return OK;
 }
+
+/* Scalar table copy is explicitly independent even in the remaining
+ * legacy calling convention. The native lowering uses a unique owner. */
+int rt_clone_scalar_table(State *s, Value *dst, const Value *src, Type type) {
+    if (!src->length) {
+        replace(dst, (Value){0});
+        return OK;
+    }
+    TableStorage layout = table_storage(type, swiss(*src)->mask + 1);
+    Allocation *fresh = acquire(s, layout.bytes);
+    if (!fresh) return failure(s, E_MEMORY);
+    move_bytes(fresh->data, src->owner->data, layout.bytes);
+    replace(dst, (Value){.bits = (uintptr_t)fresh->data, .owner = fresh, .length = src->length});
+    return OK;
+}

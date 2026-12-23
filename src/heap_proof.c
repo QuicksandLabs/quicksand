@@ -693,6 +693,13 @@ static bool transfer(Proof *p, Instruction *op) {
         return true;
     case CLONE:
         if (!a->extent) return false;
+        if (table_type((Type)op->imm)) {
+            if (!a->table) return false;
+            if (a->extent == 1) return replace_block(p, dst, (Slot){.extent = 1, .table = 1});
+            Slot copy = *a;
+            if (!reservation(p, a->table - 1, &copy.charge, NULL)) return false;
+            return replace_block(p, dst, copy);
+        }
         if (type & LIST) return make_list(p, dst, a->extent - 1, element_bytes(element(type)), true);
         return make_text(p, dst, a->extent - 1, text_width(type), false);
     case INPUT: {

@@ -1034,3 +1034,9 @@ theorem nativeTableValueCellFits (header capacity pos keyWidth valueWidth : Nat)
     Nat.mul_le_mul_right valueWidth (by omega)
   rw [Nat.add_mul, Nat.one_mul] at h
   omega
+
+-- A preflighted table update needs no growth during its insertion phase.
+theorem nativeTableReservedInsert (length additions index limit : Nat)
+    (reserve : length + additions ≤ limit) (next : index < additions) :
+    length + index < limit := by omega
+

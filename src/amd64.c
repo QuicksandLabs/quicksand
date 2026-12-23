@@ -1392,6 +1392,45 @@ static void native_probe_pointer(Encoder *e, Instruction *op, unsigned reg) {
 
 static void emit_native_table(Encoder *e, Instruction *op, Type type) {
     int home = native_table_slot(op);
+    if (op->op == TABLE_EQUAL) {
+        address(e, DI, op->a);
+        address(e, SI, op->b);
+        load_constant(e, DX, type);
+        load_constant(e, CX, native_table_home(e->function->storage[op->b]));
+        load_constant(e, 8, op->imm);
+        native_probe_pointer(e, op, 9);
+        invoke_helper(e, op, rt_equal_unique_table);
+        store_scalar(e, op->dst, AX);
+        return;
+    }
+    if (op->op == TABLE_UPDATE || op->op == TABLE_COMBINE || op->op == CLONE || op->op == PRINT) {
+        if (op->op == TABLE_UPDATE && op->dst == op->a) return;
+        if (op->reasons) location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, home);
+        if (op->op == PRINT) {
+            load_constant(e, DX, type);
+            size_t helper_id = floating(table_key(type)) || floating(table_item(type)) ?
+                               rt_print_native_real_table : rt_print_native_table;
+            invoke_helper(e, op, helper_id);
+        } else {
+            address(e, DX, op->a);
+            if (op->op == TABLE_COMBINE) {
+                address(e, CX, op->b);
+                load_constant(e, 8, (uint64_t)(uint32_t)op->imm << 32 | type);
+                native_probe_pointer(e, op, 9);
+                invoke_helper(e, op, rt_combine_unique_table);
+            } else {
+                load_constant(e, CX, type);
+                if (op->op == TABLE_UPDATE) {
+                    native_probe_pointer(e, op, 8);
+                    invoke_helper(e, op, rt_update_unique_table);
+                } else invoke_helper(e, op, rt_clone_unique_table);
+            }
+        }
+        check(e, op->target);
+        return;
+    }
     if (op->op == TABLE_CLEAR) {
         address(e, DI, home);
         invoke_helper(e, op, rt_drop_unique_packed);
@@ -1477,6 +1516,26 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     Type native_table = native_table_operation(e->function->storage, op);
     if (native_table) {
         emit_native_table(e, op, native_table);
+        return;
+    }
+    if (op->op == COPY && native_table_home(e->function->storage[op->dst]) &&
+        e->function->storage[op->dst].borrowed_list) {
+        if (!native_table_home(e->function->storage[op->a])) fatal("mixed borrowed table home");
+        unsigned src = displacement(e, op->a), dst = displacement(e, op->dst);
+        frame_access(e, 0x8b, AX, src);
+        frame_access(e, 0x8b, DX, src + 8);
+        frame_access(e, 0x89, AX, dst);
+        frame_access(e, 0x89, DX, dst + 8);
+        return;
+    }
+    if (op->op == CLONE && plain_scalar_table_type((Type)op->imm)) {
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        address(e, DX, op->a);
+        load_constant(e, CX, op->imm);
+        invoke_helper(e, op, rt_clone_scalar_table);
+        check(e, op->target);
         return;
     }
     if (op->op == ACQUIRE || op->op == GROUP_ENTER || op->op == SCHED_OPEN ||

@@ -367,6 +367,55 @@ static void native_allocation_failures(State *s, bool flat) {
     rt_drop_unique_packed(&v);
 }
 
+static void native_copy_update_algebra(State *s, bool flat) {
+    Type type = table_layout(U16, U64, flat);
+    PackedList a = {0}, b = {0}, copy = {0};
+    for (unsigned i = 1; i <= 7; ++i)
+        assert(rt_put_unique_table(s, &a, i, i * 2, type, rt_native_probe16) == OK);
+    assert(rt_put_unique_table(s, &b, 3, 999, type, rt_native_probe16) == OK);
+    Allocation *owner = a.allocation;
+    size_t limit = s->limit;
+    s->limit = s->heap;
+    // Updating a present key in a full table cannot allocate or detach.
+    assert(rt_update_unique_table(s, &a, &b, type, rt_native_probe16) == OK && a.allocation == owner);
+    NativeTableResult read = rt_get_unique_table(s, &a, 3, type, rt_native_probe8);
+    assert(read.status == OK && read.bits == 999);
+    s->limit = limit;
+    assert(rt_put_unique_table(s, &b, 8, 16, type, rt_native_probe16) == OK);
+    s->limit = s->heap;
+    assert(rt_update_unique_table(s, &a, &b, type, rt_native_probe16) == ERROR);
+    rt_catch(s, NULL);
+    assert(a.length == 7 && a.allocation == owner);
+    read = rt_get_unique_table(s, &a, 3, type, rt_native_probe16);
+    assert(read.status == OK && read.bits == 999);
+    assert(rt_clone_unique_table(s, &copy, &a, type) == ERROR && !copy.allocation);
+    rt_catch(s, NULL);
+    s->limit = limit;
+    assert(rt_clone_unique_table(s, &copy, &a, type) == OK && copy.allocation != a.allocation);
+    assert(rt_equal_unique_table(&a, &copy, type, type, 0, rt_native_probe16));
+    assert(rt_update_unique_table(s, &a, &b, type, rt_native_probe16) == OK && a.length == 8);
+    assert(!rt_equal_unique_table(&a, &copy, type, type, 0, rt_native_probe16));
+    assert(rt_update_unique_table(s, &a, &a, type, rt_native_probe16) == OK && a.length == 8);
+    rt_drop_unique_packed(&a);
+    rt_drop_unique_packed(&b);
+    rt_drop_unique_packed(&copy);
+    type = table_layout(U16, UNKNOWN, flat);
+    for (unsigned i = 0; i < 100; ++i) assert(rt_put_unique_table(s, &a, i, 0, type, rt_native_probe16) == OK);
+    for (unsigned i = 50; i < 150; ++i) assert(rt_put_unique_table(s, &b, i, 0, type, rt_native_probe16) == OK);
+    for (unsigned mode = TABLE_UNION; mode <= TABLE_DIFFERENCE; ++mode) {
+        assert(rt_combine_unique_table(s, &copy, &a, &b, type | ((uint64_t)mode << 32), rt_native_probe16) == OK);
+        assert(copy.length == (mode == TABLE_UNION ? 150 : 50));
+        for (unsigned i = 0; i < 150; ++i) {
+            bool expected = mode == TABLE_UNION || (mode == TABLE_INTERSECTION ? i >= 50 && i < 100 : i < 50);
+            read = rt_get_unique_table(s, &copy, i, type | ((uint64_t)LOOKUP_MEMBER << 32), rt_native_probe8);
+            assert(read.status == OK && read.bits == expected);
+        }
+    }
+    rt_drop_unique_packed(&a);
+    rt_drop_unique_packed(&b);
+    rt_drop_unique_packed(&copy);
+}
+
 void table_tests(State *s) {
     size_t initial = s->heap;
     unsigned features = cpu_facilities();
@@ -383,6 +432,7 @@ void table_tests(State *s) {
         native_differential(s, i, false);
         native_differential(s, i, true);
         native_allocation_failures(s, i);
+        native_copy_update_algebra(s, i);
     }
     assert(s->heap == initial);
 }

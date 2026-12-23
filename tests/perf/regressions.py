@@ -245,6 +245,29 @@ for i in 1..{loops} {{if i in s {{total+=(int64)i}}}}
 print(total,s.len())
 """, f"{loops*(loops+1)//2} {loops}\n".encode())
            for kind in ("set","FlatSet")},
+        "native-table-copy-update": Case(f"""
+dict(int,int64) a={{}}
+dict(int,int64) b={{}}
+for i in 1..{loops} {{a[i]=(int64)i}}
+for i in {loops//2+1}..{loops+loops//2} {{b[i]=(int64)i*2}}
+old=copy(a)
+a.update(b)
+int64 total=0
+int64 before=0
+for k,v in a.items() {{total+=v}}
+for k,v in old.items() {{before+=v}}
+print(total,before,a.len(),old.len())
+""", f"{(loops+loops//2)*(loops+loops//2+1)-(loops//2)*(loops//2+1)//2} {loops*(loops+1)//2} {loops+loops//2} {loops}\n".encode()),
+        "native-set-union": Case(f"""
+set(int) a=set()
+set(int) b=set()
+for i in 1..{loops} {{a.add(i)}}
+for i in {loops//2+1}..{loops+loops//2} {{b.add(i)}}
+u=a.union(b)
+int64 total=0
+for k in u {{total+=(int64)k}}
+print(u.len(),total,a.len(),b.len())
+""", f"{loops+loops//2} {(loops+loops//2)*(loops+loops//2+1)//2} {loops} {loops}\n".encode()),
         "native-typed-outcomes": Case(f"""
 struct BadOffset {{ int offset }}
 struct RetryLater {{ int delay }}

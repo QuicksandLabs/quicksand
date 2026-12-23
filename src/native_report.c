@@ -432,6 +432,8 @@ void native_report(Program *p, Instance *i) {
         if (i->storage && native_table_operation(i->storage, op)) {
             if (op->op == TABLE_NEW || op->op == TABLE_CLEAR)
                 name = "16-byte statically owned Swiss table, no managed prefix";
+            else if (op->op == CLONE) name = "explicit independent native scalar table copy";
+            else if (op->op == PRINT) name = "print native scalar table without retain";
             else if (name) name = format("%s, native scalar cells", name);
         }
         if (i->storage && unique_row_home(i->storage[op->dst])) {

@@ -586,14 +586,16 @@ typedef struct {
  * home, but their payload layouts and operations are distinct. The type
  * exists only in compiler storage metadata. */
 static inline Type native_table_home(Storage slot) {
-    return slot.list_home && slot.unique_owner && slot.packed && table_type(slot.table_kind) ?
+    return slot.list_home && (slot.unique_owner || slot.borrowed_list) && slot.packed && table_type(slot.table_kind) ?
         slot.table_kind : UNKNOWN;
 }
 
 static inline int native_table_slot(const Instruction *op) {
     switch (op->op) {
-    case TABLE_NEW: case TABLE_PUT: case TABLE_CLEAR: case TABLE_REPLACE: return op->dst;
-    case TABLE_GET: case TABLE_REMOVE: case TABLE_STEP: case TABLE_READ: return op->a;
+    case TABLE_NEW: case TABLE_PUT: case TABLE_CLEAR: case TABLE_REPLACE:
+    case TABLE_UPDATE: case TABLE_COMBINE: case CLONE: return op->dst;
+    case TABLE_GET: case TABLE_REMOVE: case TABLE_STEP: case TABLE_READ:
+    case TABLE_EQUAL: case PRINT: return op->a;
     default: return 0;
     }
 }

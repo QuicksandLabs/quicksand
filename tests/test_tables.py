@@ -68,6 +68,49 @@ print(d.len(),d[neg],d[pos],d.pop(pos),d.len())
         self.assertNotIn(b"<rt_table_",asm)
         self.assertIn(b"<rt_put_unique_table>",asm)
 
+    def test_native_table_copy_update_algebra_and_print_loans(self):
+        self.source("""
+a={1,2,3}
+b={2,4}
+c=copy(a)
+print(a,b,a.union(b),a.intersection(b),a.difference(b),a==c,a==b)
+a.update(b)
+print(a,b,c,a==c)
+a={5,6}
+q=copy(a)
+print(a,q,a==q)
+""")
+        expected=(b"{1, 2, 3} {2, 4} {1, 2, 3, 4} {2} {1, 3} true false\n"
+                  b"{1, 2, 3, 4} {2, 4} {1, 2, 3} false\n"
+                  b"{5, 6} {5, 6} true\n")
+        for target in ("v1","v3"):
+            self.assertEqual(self.command("run","--target="+target).stdout,expected)
+            asm=self.command("build","--asm","--no-cache","--target="+target).stdout
+            for helper in (b"<rt_clone_unique_table>",b"<rt_update_unique_table>",b"<rt_combine_unique_table>",
+                           b"<rt_equal_unique_table>",b"<rt_print_native_table>"):
+                self.assertIn(helper,asm)
+            self.assertNotIn(b"<rt_table_",asm)
+            self.assertNotIn(b"<rt_copy_packed>",asm)
+
+    def test_native_scalar_copy_heap_bound_and_cross_call_fallback(self):
+        source="""
+noinline calculate() heap(448,static) {
+    d={1:2}
+    e=copy(d)
+    return (d[1] ?? 0)+(e[1] ?? 0)
+}
+print(calculate())
+"""
+        self.output(source,"4\n")
+        self.reject(source.replace("448,static","447,static"),"exceeds heap")
+        self.output("""
+noinline copy_out(dict(int,int) d) {return copy(d)}
+a={1:2}
+b=copy_out(a)
+b[1]=3
+print(a,b)
+""","{1: 2} {1: 3}\n")
+
     def test_literal_order_overwrite_pop_and_reinsert(self):
         self.output("""d = {
     "red": 1, "blue": 2,
@@ -419,8 +462,9 @@ print(d[40],d.len())
             self.source(f"d = {value}\nprint(d)")
             for level in (1, 3, 4):
                 asm = self.command("build", "--asm", f"--target=v{level}").stdout
-                self.assertIn(b"rt_table_first:", asm)
+                self.assertIn(b"rt_new_unique_table:" if value == "{3}" else b"rt_table_first:", asm)
                 self.assertNotIn(b"rt_probe", asm)
+                self.assertNotIn(b"rt_native_probe", asm)
                 self.assertNotIn(b"cpuid", asm)
                 self.assertNotIn(b"xgetbv", asm)
                 run = subprocess.run([self.work / "main"], capture_output=True, timeout=5)
@@ -436,6 +480,8 @@ print(d == other, 20 in d, d.get(8) ?? -1, d.pop(4) ?? 2)""")
             asm = self.command("build", "--asm", f"--target=v{level}").stdout
             self.assertNotIn(b"rt_probe32:", asm)
             self.assertNotIn(b"rt_probe64:", asm)
+            self.assertNotIn(b"rt_native_probe32:", asm)
+            self.assertNotIn(b"rt_native_probe64:", asm)
             self.assertNotIn(b"cpuid", asm)
             self.assertNotIn(b"xgetbv", asm)
             result = subprocess.run([self.work / "main"], capture_output=True, timeout=5)

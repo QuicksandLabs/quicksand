@@ -421,6 +421,11 @@ Ref snapshot(Check *s, Token *name, Ref input, bool clone) {
     if (clone && record(input.type) && record(input.type)->capability)
         error(name, "cannot clone an opaque capability");
     if (clone && linear(input.type)) error(name, "cannot copy a linear value");
+    if (clone && plain_scalar_table_type(input.type)) {
+        int dst = slots(s, name, 1);
+        fallible(s, emit(s, name, CLONE, dst, input.slot, 0, input.type), ERROR);
+        return reference(dst, input.type);
+    }
     if (clone && string(input.type)) {
         int dst = slots(s, name, 1);
         Type whole = whole_text_type(input.type);

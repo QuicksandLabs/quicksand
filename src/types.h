@@ -404,6 +404,13 @@ static inline bool floating(Type t) {
     return unqualified(t) == F32 || unqualified(t) == F64;
 }
 
+static inline bool plain_scalar_table_type(Type t) {
+    if (!table_type(t)) return false;
+    Type k = table_key(t), v = table_item(t);
+    return (integer(k) || floating(k) || unqualified(k) == BOOL) &&
+           (!v || integer(v) || floating(v) || unqualified(v) == BOOL);
+}
+
 static inline bool byte_string(Type t) {
     return unqualified(t) >= ASCII && unqualified(t) <= STR;
 }

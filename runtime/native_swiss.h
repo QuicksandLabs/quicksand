@@ -49,4 +49,9 @@ NativeTableStep rt_step_unique_table(const PackedList *, uint64_t, Type);
 NativeTableResult rt_read_unique_table(State *, const PackedList *, uint64_t, uint64_t);
 int rt_replace_unique_table(State *, PackedList *, uint64_t, uint64_t, Type);
 
+int rt_update_unique_table(State *, PackedList *, const PackedList *, Type, NativeProbe);
+int rt_combine_unique_table(State *, PackedList *, const PackedList *, const PackedList *, uint64_t, NativeProbe);
+uint64_t rt_equal_unique_table(const PackedList *, const PackedList *, Type, Type, unsigned, NativeProbe);
+int rt_clone_unique_table(State *, PackedList *, const PackedList *, Type);
+
 #endif
