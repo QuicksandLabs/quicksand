@@ -464,6 +464,16 @@ theorem nativeTextUnsignedIndex (length index : Int)
     index % 18446744073709551616 < length ↔ 0 ≤ index ∧ index < length := by
   omega
 
+theorem nativeTextCursorStep (base units index width : Nat)
+    (encoding : width = 1 ∨ width = 2)
+    (inside : index < units)
+    (addressBound : base + units * width < 18446744073709551616) :
+    base + index * width < base + units * width ∧
+    base + index * width + width ≤ base + units * width ∧
+    base + index * width + width < 18446744073709551616 ∧
+    base + index * width + width = base + (index + 1) * width := by
+  rcases encoding with h | h <;> subst width <;> omega
+
 theorem nativeFormatPacketStep (words width parts : Nat)
     (previous : words ≤ 2 * parts) (partWidth : width ≤ 2) :
     words + width ≤ 2 * (parts + 1) := by
