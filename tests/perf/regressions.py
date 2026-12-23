@@ -399,6 +399,26 @@ int64 total=0
 for i in 1..{loops} {{total+=(int64)lookup(d,str((i&1)+1))}}
 print(total,d.len())
 """,f"{2*(loops//2)+3*((loops+1)//2)} 2\n".encode()),
+        "native-text-key-table-result-call": Case(f"""
+noinline make(int n) {{dict(str,int) d={{}};d[str(n)]=n+1;return d}}
+noinline forward(int n) {{return make(n)}}
+int64 total=0
+for i in 1..{loops} {{
+    d=forward(i)
+    total+=(int64)(d[str(i)]??0)
+}}
+print(total)
+""",f"{loops*(loops+3)//2}\n".encode()),
+        "native-text-item-table-result-call": Case(f"""
+noinline make(int n) {{dict(int,str) d={{}};d[1]=str(n);return d}}
+noinline forward(int n) {{return make(n)}}
+int64 total=0
+for i in 1..{loops} {{
+    d=forward(i)
+    total+=(int64)d[1].len()
+}}
+print(total)
+""",f"{sum(len(str(i)) for i in range(1,loops+1))}\n".encode()),
         "native-table-static-alias": Case(f"""
 dict(int,int64) d={{}}
 for i in 1..{loops} {{d[i]=(int64)i*2}}

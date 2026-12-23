@@ -783,6 +783,78 @@ print(lookup(a),lookup(c),count(a),sumkeys(a),itemlen(b,1),sumitems(b),count(c),
                     self.assertNotIn(b"<rt_table_",asm)
                     self.assertNotIn(b"<rt_copy>",asm)
 
+    def test_native_text_table_result_modes_and_forwarding(self):
+        for kind in ("str","utf16"):
+            number="str(n)" if kind=="str" else "utf16(str(n))"
+            input_value="str(read_int(stdin))" if kind=="str" else "utf16(str(read_int(stdin)))"
+            self.source(f"""
+noinline static_keys(int n) {{dict({kind},int) d={{"alpha":n,"beta":n+1}};return d}}
+noinline static_items() {{dict(int,{kind}) d={{1:"one",2:"two"}};return d}}
+noinline owned_keys(int n) {{dict({kind},int) d={{}};d[{number}]=n+1;return d}}
+noinline owned_items(int n) {{dict(int,{kind}) d={{}};d[1]={number};return d}}
+noinline forward_keys(int n) {{return owned_keys(n)}}
+noinline forward_items(int n) {{return owned_items(n)}}
+s=static_keys(3)
+t=static_items()
+s["alpha"]=7
+t[2]="three"
+a=forward_keys(10)
+a[{input_value}]=99
+b=forward_items(123)
+b[2]={input_value}
+c=copy(a)
+e=copy(b)
+a.clear()
+b.clear()
+_=owned_keys(80)
+_=owned_items(90)
+print(s,t,c,e,a,b)
+""")
+            for target in ("v1","v3"):
+                self.assertEqual(self.command("run","--target="+target,stdin=b"11\n456\n").stdout,
+                    b"{alpha: 7, beta: 4} {1: one, 2: three} {10: 11, 11: 99} {1: 123, 2: 456} {} {}\n")
+                report=self.command("lower","--target="+target).stdout
+                self.assertGreaterEqual(report.count(b"unique native table result (static text)"),2)
+                self.assertGreaterEqual(report.count(b"unique native table result (owned text)"),6)
+                asm=self.command("build","--asm","--no-cache","--target="+target).stdout
+                for helper in (b"<rt_move_native_owned_text_table>", b"<rt_move_native_owned_item_table>",
+                               b"<rt_move_unique_packed>"):
+                    self.assertIn(helper,asm)
+                for helper in (b"<rt_table_",b"<rt_move_packed>",b"<rt_copy>",b"<rt_drop>"):
+                    self.assertNotIn(helper,asm)
+
+    def test_text_table_result_conflicting_ownership_modes(self):
+        self.source("""
+noinline choose(int n) {
+    if n==0 {return {"alpha":1}}
+    dict(str,int) d={}
+    d[str(n)]=2
+    return d
+}
+print(choose(0),choose(1))
+""")
+        self.assertEqual(self.command("run").stdout,b"{alpha: 1} {1: 2}\n")
+        self.assertNotIn(b"unique native table result",self.command("lower").stdout)
+        # Caller overwrites a returned table with a different column
+        # ownership mode; do not silently insert a dynamic ownership tag.
+        self.source("""
+noinline make() {return {"alpha":1}}
+d=make()
+d[str(read_int(stdin))]=2
+print(d)
+""")
+        self.assertEqual(self.command("run",stdin=b"7\n").stdout,b"{alpha: 1, 7: 2}\n")
+        self.assertNotIn(b"unique native table result",self.command("lower").stdout)
+        # The cached call site keeps the same result type but the mode
+        # changes. The compiler must reselect it from the new body.
+        src='noinline make(int n) {return {"alpha":n}}\nd=make(7)\nprint(d)'
+        self.source(src)
+        self.assertEqual(self.command("run").stdout,b"{alpha: 7}\n")
+        self.assertIn(b"unique native table result (static text)",self.command("lower").stdout)
+        self.source(src.replace('return {"alpha":n}', 'dict(str,int) d={};d[str(n)]=n;return d'))
+        self.assertEqual(self.command("run").stdout,b"{7: 7}\n")
+        self.assertIn(b"unique native table result (owned text)",self.command("lower").stdout)
+
     def test_native_table_text_query_parameter_and_forwarding(self):
         for kind in ("str","utf16"):
             number = "str(read_int(stdin))" if kind=="str" else "utf16(str(read_int(stdin)))"

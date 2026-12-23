@@ -562,6 +562,7 @@ static inline TextKernel wide_text_kernel(Instruction *op) {
 }
 
 enum { TEXT_HOME_VALUE, TEXT_HOME_LITERAL, TEXT_HOME_OWNED, TEXT_HOME_STATIC, TEXT_HOME_SPAN, TEXT_HOME_SLICE, TEXT_HOME_BORROWED_HEADER };
+#include "table_result_mode.h"
 
 typedef struct {
     unsigned offset : 28, unique_owner : 1, header_list_home : 1, header_list_static : 1, header_list_alias : 1;
@@ -713,9 +714,9 @@ struct Instance {
     int slots, arguments, results;
     bool active, recursive, reachable, retained, used, exported, external_variant;
     bool needs_cleanup, preserve_ymm, has_cold, has_handlers, has_precheck, packed_result;
-    bool directives, thread_entry, tail_loop, compact_call, typed_arguments, typed_text_borrowed, typed_list_result, typed_table_result, compact_raw_known, compact_raw_safe, accounted_calls, static_stack, typed_register_result, task_word_packet, task_reason_values, task_reason_owned;
+    bool directives, thread_entry, tail_loop, compact_call, typed_arguments, typed_text_borrowed, typed_list_result, compact_raw_known, compact_raw_safe, accounted_calls, static_stack, typed_register_result, task_word_packet, task_reason_values, task_reason_owned;
     uint16_t tail_slots;
-    uint8_t reads_cpu, profile, suspension, compact_visit, typed_text_result, typed_register_arguments;
+    uint8_t reads_cpu, profile, suspension, compact_visit, typed_text_result, typed_table_result, typed_register_arguments;
     uint64_t typed_text_arguments, typed_list_arguments, typed_text_spans, typed_fixed_arguments, typed_table_arguments;
     Dispatch *entry_dispatch;
     Resource *resources;
@@ -771,6 +772,13 @@ static inline uint64_t typed_pair_arguments(Instance *i) {
 static inline bool typed_list_argument(Instance *i, int index) {
     return i->typed_arguments && (unsigned)index < 64 &&
            (i->typed_list_arguments & (UINT64_C(1) << index));
+}
+
+static inline bool table_result_matches(const Instance *i, Storage slot) {
+    if (!slot.unique_owner || slot.borrowed_list || native_table_home(slot) != i->result) return false;
+    bool text = native_text_key_table_type(i->result) || native_text_item_table_type(i->result);
+    if (!text && !plain_scalar_table_type(i->result)) return false;
+    return table_result_mode_accepts(i->typed_table_result, text, native_table_owns_text(slot));
 }
 
 static inline bool typed_table_argument(const Instance *i, int index) {

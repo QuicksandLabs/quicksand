@@ -6661,7 +6661,10 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget, bool 
             (op->op == LABEL && loop_directive(op->target))) return;
         if (op->op == ENTER_SCOPE || op->op == EXIT_SCOPE || op->op == GROUP_ENTER ||
             op->op == SCHED_OPEN || op->op == UNWIND_DUTIES || op->op == OPEN_NODES) whole_keys = false;
-        found |= table_result_call(op);
+        if (table_result_call(op)) {
+            found = true;
+            text_keys |= native_text_key_table_type(op->callee->result) || native_text_item_table_type(op->callee->result);
+        }
         if (op->op == TABLE_NEW || op->op == TABLE_CLEAR) {
             found |= local_native_table_type((Type)op->imm);
             text_keys |= native_text_key_table_type((Type)op->imm) || native_text_item_table_type((Type)op->imm);
@@ -6723,6 +6726,15 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget, bool 
             key_modes[root] = KEY_OWNED;
     }
     if (key_modes) for (Instruction *op = fn->first; op; op = op->next) {
+        if (!table_result_call(op)) continue;
+        int root = text_origin_root(groups, op->dst);
+        if (!native_text_key_table_type(types[root]) && !native_text_item_table_type(types[root])) continue;
+        unsigned mode = op->callee->typed_table_result;
+        if (mode == TABLE_RESULT_STATIC_TEXT) key_modes[root] |= KEY_STATIC;
+        else if (mode == TABLE_RESULT_OWNED_TEXT) key_modes[root] |= KEY_OWNED;
+        else groups[root].blocked = true;
+    }
+    if (key_modes) for (Instruction *op = fn->first; op; op = op->next) {
         if (op->op != TABLE_NEW && op->op != TABLE_PUT && op->op != TABLE_REPLACE) continue;
         int root = text_origin_root(groups, op->dst);
         Type type = types[root];
@@ -6738,6 +6750,8 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget, bool 
         else groups[root].blocked = true;
         if (key_modes[root] == (KEY_STATIC | KEY_OWNED)) groups[root].blocked = true;
     }
+    if (key_modes) for (int j = 1; j < fn->slots; ++j)
+        if (key_modes[j] == (KEY_STATIC | KEY_OWNED)) groups[j].blocked = true;
     if (key_modes) for (Instruction *op = fn->first; op; op = op->next) {
         if (!op->dst || !op->a || key_modes[text_origin_root(groups, op->a)] != KEY_OWNED) continue;
         Type type = types[text_origin_root(groups, op->a)];
@@ -7056,7 +7070,7 @@ static bool candidate_table_call_signature(Program *p, Instance *i, uint64_t *pa
         i->recursive || i->tail_loop || i->tail_slots || i->receiver_result || f->receiver ||
         f->test || f->inlining == INLINE_CALL || i->arguments != f->count ||
         i->arguments > MAX_ARGS || i->arguments > 64 || typed_outcome_body(i) ||
-        (i->result != VOID && i->result != NEVER && !abi_scalar(i->result) && !plain_scalar_table_type(i->result))) return false;
+        (i->result != VOID && i->result != NEVER && !abi_scalar(i->result) && !local_native_table_type(i->result))) return false;
     uint64_t mask = 0, whole = 0;
     for (int j = 0; j < f->count; ++j) {
         Type type = i->args[j];
@@ -7067,7 +7081,7 @@ static bool candidate_table_call_signature(Program *p, Instance *i, uint64_t *pa
     if (whole && !mask) return false;
     *parameters = mask;
     *text = whole;
-    *result = plain_scalar_table_type(i->result);
+    *result = local_native_table_type(i->result);
     return mask || *result;
 }
 
@@ -7100,9 +7114,43 @@ void select_native_table_calls(Program *p) {
             i->compact_visit = i->typed_arguments ? PRIOR_TYPED : 0;
             i->typed_text_arguments = text;
             i->typed_table_arguments = parameters;
-            i->typed_table_result = result;
+            i->typed_table_result = !result ? TABLE_RESULT_NONE :
+                plain_scalar_table_type(i->result) ? TABLE_RESULT_SCALAR : TABLE_RESULT_PENDING;
             i->typed_arguments = true;
         }
+    }
+    // A text result must have one proven destruction mode along every
+    // successful return. Infer the mode from native local owners, never
+    // from borrowed parameters. Forwarding functions become eligible only
+    // after the originating callee's exact result mode is known.
+    for (unsigned pass = 0; pass < 8; ++pass) {
+        bool changed = false;
+        for (Instance *i = p->instances; i; i = i->next) {
+            if (i->typed_table_result != TABLE_RESULT_PENDING) continue;
+            Storage *old = i->storage;
+            i->storage = allocate((size_t)i->slots * sizeof(*i->storage));
+            Range *ranges = allocate((size_t)i->slots * sizeof(*ranges));
+            unique_table_homes(i, ranges, p->proof_budget, true);
+            unsigned mode = TABLE_RESULT_NONE;
+            bool valid = true;
+            for (Instruction *op = i->first; op; op = op->next) {
+                if (op->op != FINISH || !op->a) continue;
+                Storage source = i->storage[op->a];
+                if (!source.unique_owner || source.borrowed_list || native_table_home(source) != i->result) {
+                    valid = false;
+                    break;
+                }
+                unsigned next = native_table_owns_text(source) ? TABLE_RESULT_OWNED_TEXT : TABLE_RESULT_STATIC_TEXT;
+                mode = table_result_mode_join(mode, next);
+                if (mode == TABLE_RESULT_PENDING) { valid = false; break; }
+            }
+            i->storage = old;
+            if (valid && mode) {
+                i->typed_table_result = (uint8_t)mode;
+                changed = true;
+            }
+        }
+        if (!changed) break;
     }
     // Start with every eligible signature. Removing candidates is
     // monotonic; use a bounded proof budget rather than retaining an
@@ -7141,14 +7189,14 @@ void select_native_table_calls(Program *p) {
                 if (i->typed_table_result && op->op == FINISH && op->a) {
                     returned = true;
                     Storage source = i->storage[op->a];
-                    if (!source.unique_owner || native_table_home(source) != i->result) i->compact_visit |= CALL_BLOCKED;
+                    if (!table_result_matches(i, source)) i->compact_visit |= CALL_BLOCKED;
                 }
                 if (!native_table_call_edge(op)) continue;
                 Instance *callee = op->callee;
                 callee->compact_visit |= CALL_SEEN;
                 if (callee->typed_table_result && op->dst) {
                     Storage dest = i->storage[op->dst];
-                    if (!dest.unique_owner || native_table_home(dest) != callee->result) callee->compact_visit |= CALL_BLOCKED;
+                    if (!table_result_matches(callee, dest)) callee->compact_visit |= CALL_BLOCKED;
                 }
                 for (int j = 0; j < callee->arguments; ++j) {
                     int slot = op->a + j;
@@ -7173,7 +7221,7 @@ void select_native_table_calls(Program *p) {
         for (Instance *i = p->instances; i; i = i->next) {
             if (!native_table_signature(i) || (i->compact_visit & (CALL_SEEN | CALL_BLOCKED)) == CALL_SEEN) continue;
             i->typed_table_arguments = i->typed_text_arguments = 0;
-            i->typed_table_result = false;
+            i->typed_table_result = TABLE_RESULT_NONE;
             i->typed_arguments = (i->compact_visit & PRIOR_TYPED) != 0;
             changed = true;
         }
@@ -7182,7 +7230,7 @@ void select_native_table_calls(Program *p) {
     for (Instance *i = p->instances; i; i = i->next)
         if (native_table_signature(i)) {
             i->typed_table_arguments = i->typed_text_arguments = 0;
-            i->typed_table_result = false;
+            i->typed_table_result = TABLE_RESULT_NONE;
             i->typed_arguments = (i->compact_visit & PRIOR_TYPED) != 0;
         }
 }
@@ -7273,8 +7321,7 @@ void assign_storage(Instance *fn, Program *program) {
             fatal("packed list result escaped its owned layout");
         bool returning = fn->typed_table_result && op->op == FINISH;
         slot = returning ? op->a : table_result_call(op) ? op->dst : 0;
-        if (slot && (!fn->storage[slot].unique_owner ||
-            native_table_home(fn->storage[slot]) != (returning ? fn->result : op->callee->result)))
+        if (slot && !table_result_matches(returning ? fn : op->callee, fn->storage[slot]))
             fatal("native table result escaped its owned layout");
     }
     if (leaf && drops) leaf = !program->testing && !program->coverage && native_frame(fn) != FULL_FRAME;

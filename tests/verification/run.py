@@ -114,6 +114,7 @@ def commands(tool, large):
         yield [*checked, "tests/verification/native_table_layout.c"]
         yield [*checked, "tests/verification/native_table_update.c"]
         yield [*checked, "tests/verification/native_table_loan.c"]
+        yield [*checked, "tests/verification/native_table_result_mode.c"]
         yield [*checked, "tests/verification/native_text_header_transfer.c"]
         yield [*checked, "tests/verification/table_origin_mask.c"]
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
