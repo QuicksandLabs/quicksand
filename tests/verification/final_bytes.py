@@ -2,8 +2,8 @@
 
 This is not full C16 evidence. It kernel-checks a conditional model program
 theorem for literal and closed checked arithmetic exits, canonical positive-int
-noinline identity, checked increment and binary sum calls, and signed-int
-conditional minimum calls. The theorems assume a valid loaded state, one or
+noinline identity and checked increment calls, and signed-int binary sum
+and conditional minimum calls. The theorems assume a valid loaded state, one or
 three mapped private stack words, passed syscalls and a passive world.
 Compiler correctness and other executions/source constructs remain open.
 """
@@ -23,7 +23,7 @@ LEAN_COMMIT = "819816b2e0a3bf405af45ae5c7af2491d8f5bee6"
 TARGETS = ("x86-64-v1", "x86-64-v2", "x86-64-v3", "x86-64-v4")
 PROOF_MODULES = ("RattleFinal", "RattleExecution", "RattleExitPlan", "RattleArithmetic",
                  "RattleCallRules", "RattleCallPlan", "RattleIdentity", "RattleUnaryPlan",
-                 "RattleIncrementRules", "RattleIncrement", "RattleBinarySum", "RattleBranchRules", "RattleChoose")
+                 "RattleIncrementRules", "RattleIncrement", "RattleBinarySum", "RattleBranchRules", "RattleChoose", "RattleSignedSum")
 SOURCE = re.compile(rb"main\(\) \{ return (-?(?:0|[1-9][0-9]*)) \}\n?")
 
 
@@ -75,7 +75,7 @@ def source_increment(source):
     return n
 
 
-BINARY_SUM_SOURCE = re.compile(rb"noinline sum_two\(int x, int y\) \{ return x\+y \}\nmain\(\) \{ return sum_two\(([1-9][0-9]{0,9}),([1-9][0-9]{0,9})\) \}\n?")
+BINARY_SUM_SOURCE = re.compile(rb"noinline sum_two\(int x, int y\) \{ return x\+y \}\nmain\(\) \{ return sum_two\((0|-?[1-9][0-9]{0,9}),(0|-?[1-9][0-9]{0,9})\) \}\n?")
 
 
 def source_binary_sum(source):
@@ -83,7 +83,7 @@ def source_binary_sum(source):
     if not match:
         raise ValueError("unsupported binary sum call source")
     a, b = int(match[1]), int(match[2])
-    if not 0 < a or not 0 < b or a + b >= (1 << 31):
+    if not all(-(1 << 31) <= n < (1 << 31) for n in (a, b, a+b)):
         raise ValueError("binary sum outside checked int range")
     return a, b
 
@@ -211,11 +211,11 @@ def fixture(bytes_, literal, accepted, name, source=None, expression=None):
             raise ValueError("binary sum witness requires source bytes")
         a, b = literal
         source_values = ", ".join(f"{byte}#8" for byte in source)
-        predicate = f"checkBinarySum [{source_values}] {name} ({a}) ({b})"
+        predicate = f"checkSignedBinarySum [{source_values}] {name} ({a}) ({b})"
         if accepted:
             return term + (f"theorem {name}_checked : {predicate} = true := by decide +kernel\n"
-                           f"theorem {name}_execution : BinarySumProgramTheorem [{source_values}] "
-                           f"{name} ({a}) ({b}) := checkedBinarySumProgram {name}_checked\n"
+                           f"theorem {name}_execution : SignedBinarySumProgramTheorem [{source_values}] "
+                           f"{name} ({a}) ({b})  := checkedSignedBinarySumProgram {name}_checked\n"
                            f"#print axioms {name}_execution\n")
         return term + f"example : {predicate} = false := by decide +kernel\n"
     if expression == ("increment",):
@@ -384,9 +384,12 @@ def cases(compiler, work):
                     (data[:204], n, False, "reject_increment_truncated", source, ("increment",)),
                 ])
     for target in TARGETS:
-        for a, b in ((1, 1), (40, 2), (127, 129), (255, 256), (2147483646, 1)):
+        for a, b in ((1, 1), (40, 2), (127, 129), (255, 256), (2147483646, 1),
+                     (-1, 2), (2, -1), (-2, -1), (-2147483648, 2147483647),
+                     (2147483647, -2147483648), (-2147483648, 0), (0, 2147483647),
+                     (0, 1), (1, 0), (0, 0), (-1, 0), (0, -1), (-2147483647, -1)):
             source = f"noinline sum_two(int x, int y) {{ return x+y }}\nmain() {{ return sum_two({a},{b}) }}\n".encode()
-            name = f"binary_sum_{target[-2:]}_{a}_{b}"
+            name = f"binary_sum_{target[-2:]}_{str(a).replace('-','neg')}_{str(b).replace('-','neg')}"
             q = work / f"{name}.q"
             q.write_bytes(source)
             image = work / name
@@ -409,6 +412,18 @@ def cases(compiler, work):
                      source.replace(b"sum_two(40,2)", b"sum_two(2147483647,1)"), ("binary_sum",)),
                     (data[:223], (a, b), False, "reject_binary_sum_truncated", source, ("binary_sum",)),
                 ])
+            if target == "x86-64-v3" and (a, b) == (-1, 2):
+                result.extend([
+                    (changed(data, 180, 0xfe), (a,b), False, "reject_signed_sum_negative_argument", source, ("binary_sum",)),
+                    (changed(data, 218, 0x29), (a,b), False, "reject_signed_sum_substitution", source, ("binary_sum",)),
+                    (data, (-2147483648,-1), False, "reject_signed_sum_underflow",
+                     source.replace(b"sum_two(-1,2)", b"sum_two(-2147483648,-1)"), ("binary_sum",)),
+                    (data, (-2147483649,2), False, "reject_signed_sum_operand_range",
+                     source.replace(b"sum_two(-1,2)", b"sum_two(-2147483649,2)"), ("binary_sum",)),
+                ])
+            if target == "x86-64-v3" and (a,b) == (0,0):
+                result.append((changed(data, 178, 0xf6), (a,b), False,
+                               "reject_signed_sum_zero_register", source, ("binary_sum",)))
     for target in TARGETS:
         for a, b in ((1, 2), (2, 1), (42, 42), (2147483647, 1), (1, 2147483647),
                      (-1, 2), (2, -1), (-2, -1), (-1, -2), (-2147483648, 2147483647),
@@ -495,7 +510,7 @@ def prove_batch(trials, lean, work, env, certificate=None, profile=None, replay=
         reports.append(f"PASS {name}: {'valid' if accepted else 'rejected'} sha256={digest(data)}")
     path = work / f"{trials[0][3]}.lean"
     contents = ((profile_header(profile) if profile is not None else "") +
-                "import RattleArithmetic\nimport RattleIdentity\nimport RattleIncrement\nimport RattleBinarySum\nimport RattleChoose\nopen Quicksand.FinalImage\n"
+                "import RattleArithmetic\nimport RattleIdentity\nimport RattleIncrement\nimport RattleBinarySum\nimport RattleChoose\nimport RattleSignedSum\nopen Quicksand.FinalImage\n"
                 "set_option maxRecDepth 4096\nset_option maxHeartbeats 4000000\n" + "".join(terms)).encode("utf-8")
     if replay is not None and replay.read_bytes() != contents:
         raise ValueError("stale or mismatched certificate: exact source, image, profile and checker must match")

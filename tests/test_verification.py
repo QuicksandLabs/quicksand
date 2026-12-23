@@ -42,13 +42,15 @@ class Verification(unittest.TestCase):
     def test_binary_sum_source_witness_and_certificate(self):
         source=b"noinline sum_two(int x, int y) { return x+y }\nmain() { return sum_two(40,2) }\n"
         self.assertEqual(source_binary_sum(source),(40,2))
+        self.assertEqual(source_binary_sum(source.replace(b"40,2",b"0,-1")),(0,-1))
+        self.assertEqual(source_binary_sum(source.replace(b"40,2",b"-2147483648,2147483647")),(-2147483648,2147483647))
         for invalid in (source.replace(b"40,2",b"2147483647,1"),source.replace(b"x+y",b"x-y"),
-                        source.replace(b"40,2",b"0,2"),source+b"print(1)\n"):
+                        source.replace(b"40,2",b"-2147483648,-1"),source.replace(b"40,2",b"-0,2"),source+b"print(1)\n"):
             with self.assertRaises(ValueError):
                 source_binary_sum(invalid)
         term=fixture(bytes([0,255,42]),(40,2),True,"binary_sum",source,("binary_sum",))
-        self.assertIn("BinarySumProgramTheorem",term)
-        self.assertIn("checkedBinarySumProgram binary_sum_checked",term)
+        self.assertIn("SignedBinarySumProgramTheorem",term)
+        self.assertIn("checkedSignedBinarySumProgram binary_sum_checked",term)
 
     def test_increment_source_witness_and_certificate(self):
         source = b"noinline inc(int x) { return x+1 }\nmain() { return inc(41) }\n"
