@@ -7,6 +7,7 @@ typedef struct StoredGenerator {
     Ref index, end, active, source;
     Token *source_name;
     Variable *upstream;
+    uint8_t table;
     Token *names[MAX_ARGS];
     Ref captures[MAX_ARGS];
     unsigned count;
@@ -151,6 +152,46 @@ void bind_range_generator(Check *s, Node *assignment) {
         (assignment->mode && assignment->mode != 1))
         unsupported(name, "an annotated or reassignable stored generator binding");
     Node *range = generator->b;
+    Node *keyed = range->kind == METHOD && !range->b && range->a->kind == IDENT &&
+                  (is(range->name, "items") || is(range->name, "values") || is(range->name, "keys")) ? range->a : range;
+    Variable *dictionary = keyed->kind == IDENT ? lookup(s, keyed->token, false) : NULL;
+    if (dictionary && (!table_type(dictionary->ref.type) || dictionary->generator || dictionary->owner ||
+                       dictionary->collection || (keyed != range && !table_item(dictionary->ref.type) &&
+                                                  !is(range->name, "keys"))))
+        dictionary = NULL;
+    if (dictionary) {
+        bool pairs = keyed != range && is(range->name, "items");
+        bool values = keyed != range && is(range->name, "values");
+        Type key = table_key(dictionary->ref.type) | table_taint(dictionary->ref.type);
+        Type item = table_item(dictionary->ref.type) | table_taint(dictionary->ref.type);
+        if (!plain_yield(key) || ((pairs || values) && !plain_yield(item)))
+            unsupported(generator->token, "a stored generator over a dictionary whose keys or values are not numbers, bools or strings");
+        if (pairs != (generator->d != NULL) || (generator->d && generator->d->next))
+            error(generator->token, "dictionary items() requires a key and a value binding");
+        if (lookup(s, generator->name, false)) error(generator->name, "cannot shadow '%s'", generator->name->text);
+        StoredGenerator *state = allocate(sizeof(*state));
+        state->expression = generator;
+        state->table = pairs ? 3 : values ? 2 : 1;
+        if (pairs) {
+            if (lookup(s, generator->d->token, false))
+                error(generator->d->token, "cannot shadow '%s'", generator->d->token->text);
+            Field fields[2] = {{.type = key}, {.type = item}};
+            state->item = tuple_type(generator->token, fields, 2);
+        } else state->item = values ? item : key;
+        check_closed(s, state, generator->a, generator->name, 0);
+        check_closed(s, state, generator->c, generator->name, 0);
+        dictionary->generator_capture = true;
+        dictionary->used = true;
+        state->source = dictionary->ref;
+        state->source_name = keyed->token;
+        state->result = result_type(s, state, generator, state->item);
+        state->index = local_slot(s, name, constant(s, name, I64, 0));
+        state->active = local_slot(s, name, constant(s, name, BOOL, 1));
+        Variable *variable = declare(s, name, reference(state->index.slot, UNKNOWN), true);
+        variable->generator = state;
+        emit(s, name, WRITE_BINDING, variable->ref.slot, 0, 0, 0);
+        return;
+    }
     Variable *list = range->kind == IDENT ? lookup(s, range->token, false) : NULL;
     Variable *upstream = list && list->generator ? list : NULL;
     Type element_type = list ? list->ref.type & ~(Type)TAINT : 0;
@@ -228,7 +269,25 @@ static Ref pull_generator(Check *s, Token *site, Variable *variable, Label *empt
     jump(s, site, IF_FALSE, state->active.slot, empty);
     charge_work(s, site);
     Ref item, more;
-    if (state->upstream) {
+    if (state->table) {
+        Ref found = reference(slots(s, site, 1), BOOL);
+        emit(s, state->source_name, READ_BINDING, 0, state->source.slot, 0, 0);
+        emit(s, site, TABLE_STEP, found.slot, state->source.slot, state->index.slot, 0);
+        Label *present = label();
+        jump(s, site, IF_TRUE, found.slot, present);
+        emit(s, site, CONSTANT, state->active.slot, 0, 0, 0);
+        jump(s, site, JUMP, 0, empty);
+        bind_label(s, present);
+        if (state->table == 3) {
+            Ref key = table_projection(s, site, state->source, state->index.slot, false);
+            Ref value = table_projection(s, site, state->source, state->index.slot, true);
+            Record *pair = record(state->item);
+            item = reference(slots(s, site, pair->slots), state->item);
+            emit(s, site, COPY, item.slot + pair->fields[0].offset, key.slot, 0, key.type);
+            emit(s, site, COPY, item.slot + pair->fields[1].offset, value.slot, 0, value.type);
+        } else item = table_projection(s, site, state->source, state->index.slot, state->table == 2);
+        more = constant(s, site, BOOL, 1);
+    } else if (state->upstream) {
         if (state->upstream->borrowed) error(site, "a stored generator is already borrowed for iteration");
         Label *drained = label();
         item = local_slot(s, site, pull_generator(s, site, state->upstream, drained));

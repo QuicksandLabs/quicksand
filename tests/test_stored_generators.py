@@ -210,6 +210,27 @@ report(["a", "", "bc"], [Item("x", 3), Item("y", 9), Item("z", 1)], [("p", 1), (
         self.reject("xs = [(1, 2)]\ng = (a for a, b, c in xs)", "expected 2 generator variables for this tuple")
         self.reject("xs = [\"a\"]\ng = (x for x in xs)\nxs.append(\"b\")", "cannot change 'xs' after a stored generator captured it")
 
+    def test_dictionaries_and_sets(self):
+        self.output("""
+stock(dict(str, int) d, set(str) tags) {
+    let low = (name for name, n in d.items() if n < 3)
+    for x in low { print("low", x) }
+    let names = (k.upper() for k in d)
+    print(names.next() ?? "", names.next() ?? "", names.next() ?? "", names.next() ?? "end")
+    let doubled = (v * 2 for v in d.values())
+    for v in doubled { print(v) }
+    let shown = ("#" + t for t in tags)
+    for t in shown { print(t) }
+    let pairs = ((k, v) for k, v in d.items())
+    print(pairs.next() ?? ("", 0))
+}
+
+stock({"tea": 1, "rice": 5, "salt": 0}, {"a", "b"})
+""", "low tea\nlow salt\nTEA RICE SALT end\n2\n10\n0\n#a\n#b\n(tea, 1)\n")
+        self.reject("mut d = {\"a\": 1}\nlet g = (k for k in d)\nd[\"b\"] = 2", "cannot change 'd' after a stored generator captured it")
+        self.reject("mut d = {\"a\": [1]}\nlet g = (v for v in d.values())", "keys or values are not numbers, bools or strings")
+        self.reject("let d = {\"a\": 1}\nlet g = (k for k in d.items())", "dictionary items() requires a key and a value binding")
+
     def test_for_continues_from_the_stored_cursor(self):
         source = """
 scan() heap(0, static) {
