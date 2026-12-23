@@ -673,8 +673,7 @@ DECLARE_PACKED_COMPARE(f32)
 DECLARE_PACKED_COMPARE(f64)
 #undef DECLARE_PACKED_COMPARE
 #define DECLARE_SPAN_COMPARE(name) \
-uint64_t rt_compare_cc_##name(const unsigned char *, size_t, const unsigned char *, size_t, unsigned); \
-uint64_t rt_compare_ss_##name(const unsigned char *, uint64_t, const unsigned char *, uint64_t, unsigned);
+uint64_t rt_compare_cc_##name(const unsigned char *, size_t, const unsigned char *, size_t, unsigned);
 DECLARE_SPAN_COMPARE(bool)
 DECLARE_SPAN_COMPARE(i8)
 DECLARE_SPAN_COMPARE(u8)

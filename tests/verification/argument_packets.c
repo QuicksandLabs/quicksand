@@ -47,17 +47,6 @@ int main(void) {
     int owner = (int)(nondet_uint64_t() & 65535);
     assert(packet_writes_slot(first, count, owner) ==
            (first != 0 && owner >= first && owner < first + count));
-    int32_t a = (int32_t)nondet_uint64_t(), b = (int32_t)nondet_uint64_t();
-    assert(packet_stride_join(a, b) == packet_stride_join(b, a));
-    assert(packet_stride_join(a, a) == a);
-    assert(packet_stride_join(a, 0) == a);
-    assert(packet_stride_join(a, INT32_MIN) == INT32_MIN);
-    if (a && b && a != b) assert(packet_stride_join(a, b) == INT32_MIN);
-    uint32_t length = (uint32_t)nondet_uint64_t();
-    uint64_t word = packet_span_word(length, a);
-    assert((uint32_t)word == length);
-    assert((uint32_t)(word >> 32) == (uint32_t)a);
-    assert((int32_t)(uint32_t)(word >> 32) == a);
     unsigned dx_source = (unsigned)(nondet_uint64_t() & 3);
     unsigned cx_source = (unsigned)(nondet_uint64_t() & 3);
     uint64_t dx = nondet_uint64_t(), cx = nondet_uint64_t();

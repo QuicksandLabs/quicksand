@@ -8,11 +8,6 @@ uint64_t rt_compare_cc_##name(const unsigned char *a, size_t na, \
                               const unsigned char *b, size_t nb, unsigned op) { \
     int32_t width = (int32_t)element_bytes(item); \
     return relation((Operator)op, scalar_span_order(a, na, width, b, nb, width, item)); \
-} \
-uint64_t rt_compare_ss_##name(const unsigned char *a, uint64_t left, \
-                              const unsigned char *b, uint64_t right, unsigned op) { \
-    return relation((Operator)op, scalar_span_order(a, (uint32_t)left, (int32_t)(left >> 32), \
-                                                   b, (uint32_t)right, (int32_t)(right >> 32), item)); \
 }
 
 SPAN_COMPARE(bool, BOOL)
