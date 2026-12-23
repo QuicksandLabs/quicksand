@@ -399,20 +399,31 @@ int rt_set16(State *s, Value *base, Value *value, Value *index, unsigned flags) 
     return OK;
 }
 
-int rt_set_whole_text(State *s, unsigned char **header, uint64_t value, uint64_t index, unsigned flags) {
+static inline __attribute__((always_inline)) int set_whole_byte(State *s, unsigned char **header, uint64_t value, uint64_t index, unsigned flags, Type type) {
     size_t length = whole_text_length(*header);
     int64_t pos = signed_bits(index + (flags & RELATIVE ? length : 0));
     if (pos < 0 || (uint64_t)pos >= length) return failure(s, P_INDEX);
     unsigned char *chars = whole_text_chars(*header);
     unsigned char byte = (unsigned char)value;
     if (chars[pos] == byte) return OK;
-    Type type = unqualified(flags & 255);
     if ((type == ASCII && byte >= 128) ||
         (type == UTF8 && !utf8_edit_span(chars, (int64_t)length, 1, pos, byte)))
         return failure(s, E_ENCODING);
     if (!reserve_whole_text(s, header, length, length)) return failure(s, E_MEMORY);
     whole_text_chars(*header)[pos] = byte;
     return OK;
+}
+
+int rt_set_whole_text(State *s, unsigned char **header, uint64_t value, uint64_t index, unsigned flags) {
+    return set_whole_byte(s, header, value, index, flags, STR);
+}
+
+int rt_set_whole_ascii(State *s, unsigned char **header, uint64_t value, uint64_t index, unsigned flags) {
+    return set_whole_byte(s, header, value, index, flags, ASCII);
+}
+
+int rt_set_whole_utf8(State *s, unsigned char **header, uint64_t value, uint64_t index, unsigned flags) {
+    return set_whole_byte(s, header, value, index, flags, UTF8);
 }
 
 int rt_set_whole_text16(State *s, unsigned char **header, uint64_t value, uint64_t index, unsigned flags) {

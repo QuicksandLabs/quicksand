@@ -1273,13 +1273,22 @@ static void native_text_copies(State *s) {
 }
 
 static void native_text_edits(State *s) {
+    unsigned char *ascii = NULL;
+    assert(rt_clone_native_text(s, &ascii, (const unsigned char *)"abc", 3) == OK);
+    assert(rt_set_whole_ascii(s, &ascii, 128, 1, 0) == ERROR && s->problem == E_ENCODING);
+    rt_catch(s, NULL);
+    assert(whole_text_chars(ascii)[1] == 'b');
+    assert(rt_set_whole_text(s, &ascii, 128, 1, 0) == OK);
+    assert(whole_text_chars(ascii)[1] == 128);
+    rt_drop_whole_text(&ascii);
+    assert(!s->heap);
     static const unsigned char raw[] = {'a', 0xc3, 0xa9, 'z'};
     static const uint16_t wide[] = {'a', 0xd83d, 0xde00, 'z'};
     for (unsigned width = 1; width <= 2; ++width) {
         int (*copy)(State *, unsigned char **, const unsigned char *, size_t) =
             width == 1 ? rt_clone_native_text : rt_clone_native_text16;
         int (*edit)(State *, unsigned char **, uint64_t, uint64_t, unsigned) =
-            width == 1 ? rt_set_whole_text : rt_set_whole_text16;
+            width == 1 ? rt_set_whole_utf8 : rt_set_whole_text16;
         unsigned flags = width == 1 ? UTF8 : UTF16;
         const unsigned char *input = width == 1 ? raw : (const unsigned char *)wide;
         unsigned char *header = NULL, *alias = NULL;

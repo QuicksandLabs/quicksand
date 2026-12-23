@@ -1186,8 +1186,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         location(e, op->token);
         runtime_scalar_context(e, op, op->a, op->b);
         address(e, SI, op->dst);
-        load_constant(e, 8, (unsigned)op->imm);
-        invoke_helper(e, op, wide_string(instruction_type(op->imm)) ? rt_set_whole_text16 : rt_set_whole_text);
+        load_constant(e, 8, (unsigned)op->imm & RELATIVE);
+        Type type = unqualified(instruction_type(op->imm));
+        invoke_helper(e, op, type == UTF16 ? rt_set_whole_text16 : type == UTF8 ? rt_set_whole_utf8 :
+                             type == ASCII ? rt_set_whole_ascii : rt_set_whole_text);
         check(e, op->target);
         return;
     }
