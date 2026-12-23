@@ -10,8 +10,7 @@ static inline bool decimal_digit(uint64_t *value, uint64_t limit, unsigned byte)
     return true;
 }
 
-static inline bool parse_decimal_integer(const unsigned char *data, int64_t length, int64_t stride,
-                                         Type type, uint64_t *bits) {
+static inline bool parse_decimal_integer(const unsigned char *data, int64_t length, Type type, uint64_t *bits) {
     if (length <= 0) return false;
     unsigned char first = data[0];
     bool minus = first == '-';
@@ -19,7 +18,7 @@ static inline bool parse_decimal_integer(const unsigned char *data, int64_t leng
     if (i == length || (minus && unsigned_type(type))) return false;
     uint64_t limit = minus ? negative_limit(type) : maximum(type), value = 0;
     for (; i < length; ++i)
-        if (!decimal_digit(&value, limit, data[i * stride])) return false;
+        if (!decimal_digit(&value, limit, data[i])) return false;
     *bits = minus ? -value : value;
     return true;
 }

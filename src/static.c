@@ -45,7 +45,7 @@ static bool evaluate(Instruction *op, StaticValue *slots, size_t *budget) {
         break;
     case PARSE_INT:
         if (op->b || a.kind != TEXT_VALUE || a.value > *budget ||
-            !parse_decimal_integer(a.text, a.value, 1, type, &bits)) return false;
+            !parse_decimal_integer(a.text, a.value, type, &bits)) return false;
         *budget -= a.value;
         break;
     case MATH:

@@ -2992,17 +2992,16 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 load_constant(e, CX, (unsigned)op->imm);
             } else if (whole_suffix || source.text_home) {
                 text_span_words(e, op->a, SI, DX);
-                if (source.text_home) load_constant(e, CX, source.text_wide ? 2 : 1);
-                else frame_access(e, 0x8b, CX, displacement(e, op->a) + 24);
+                if (source.text_wide) fatal("unit parser requires a byte string");
                 if (whole_suffix) {
-                    whole_text_pointer(e, 8, op->b);
+                    whole_text_pointer(e, CX, op->b);
                     routine = rt_unit_parse_native;
                 } else {
                     if (suffix.text_home) fatal("unit suffix lacks a whole header");
-                    address(e, 8, op->b);
+                    address(e, CX, op->b);
                     routine = rt_unit_parse_source;
                 }
-                load_constant(e, 9, (unsigned)op->imm);
+                load_constant(e, 8, (unsigned)op->imm);
             } else {
                 routine = rt_unit_parse;
                 address(e, SI, op->a);
@@ -3013,8 +3012,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                    (e->function->storage[op->a].text_home && e->function->storage[op->a].text_wide)) {
             routine = rt_parse_int;
             text_span_words(e, op->a, SI, DX);
-            load_constant(e, CX, e->function->storage[op->a].text_wide ? 2 : 1);
-            load_constant(e, 8, (unsigned)op->imm);
+            if (e->function->storage[op->a].text_wide) fatal("integer parser requires a byte string");
+            load_constant(e, CX, (unsigned)op->imm);
         } else if (e->function->storage[op->a].text_home) {
             routine = rt_parse_whole_int;
             whole_text_pointer(e, SI, op->a);
@@ -3024,8 +3023,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             unsigned src = displacement(e, op->a);
             frame_access(e, 0x8b, SI, src);
             frame_access(e, 0x8b, DX, src + 16);
-            frame_access(e, 0x8b, CX, src + 24);
-            load_constant(e, 8, (unsigned)op->imm);
+            load_constant(e, CX, (unsigned)op->imm);
         }
         invoke_helper(e, op, routine);
         encode(e, 0x85, 0xd2);

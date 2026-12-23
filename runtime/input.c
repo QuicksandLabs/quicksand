@@ -108,9 +108,9 @@ int rt_input(State *s, Value *dst, Value *unused, Value *other, unsigned max) {
     return OK;
 }
 
-ScalarNumber rt_parse_int(State *s, const unsigned char *text, int64_t length, int64_t stride, Type type) {
+ScalarNumber rt_parse_int(State *s, const unsigned char *text, int64_t length, Type type) {
     ScalarNumber result = {0};
-    if (!parse_decimal_integer(text, length, stride, type, &result.bits)) {
+    if (!parse_decimal_integer(text, length, type, &result.bits)) {
         result.reason = E_INTEGER;
         failure(s, result.reason);
     }
@@ -118,7 +118,7 @@ ScalarNumber rt_parse_int(State *s, const unsigned char *text, int64_t length, i
 }
 
 ScalarNumber rt_parse_whole_int(State *s, unsigned char *header, Type type) {
-    return rt_parse_int(s, whole_text_chars(header), (int64_t)whole_text_length(header), 1, type);
+    return rt_parse_int(s, whole_text_chars(header), (int64_t)whole_text_length(header), type);
 }
 
 typedef struct {

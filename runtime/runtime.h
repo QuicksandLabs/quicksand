@@ -979,14 +979,14 @@ int rt_thread_print_whole_end(State *s, const unsigned char *header);
 int rt_thread_print_span_end(State *s, const unsigned char *text, size_t length);
 #endif
 ScalarNumber rt_input_int(State *s, unsigned info);
-ScalarNumber rt_parse_int(State *s, const unsigned char *text, int64_t length, int64_t stride, Type type);
+ScalarNumber rt_parse_int(State *s, const unsigned char *text, int64_t length, Type type);
 ScalarNumber rt_unit_parse(State *s, const Value *source, const Value *suffix, Type scalar);
-ScalarNumber rt_unit_parse_native(State *s, const unsigned char *source, int64_t length, int64_t stride,
+ScalarNumber rt_unit_parse_native(State *s, const unsigned char *source, int64_t length,
                                    unsigned char *suffix, Type scalar);
 ScalarNumber rt_unit_parse_whole(State *s, unsigned char *source, unsigned char *suffix, Type scalar);
 ScalarNumber rt_unit_scale_integer(State *s, uint64_t bits, uint64_t numerator, uint64_t denominator, unsigned info);
 ScalarNumber rt_unit_scale_real(State *s, uint64_t bits, uint64_t numerator, uint64_t denominator, unsigned info);
-ScalarNumber rt_unit_parse_source(State *s, const unsigned char *source, int64_t length, int64_t stride,
+ScalarNumber rt_unit_parse_source(State *s, const unsigned char *source, int64_t length,
                                    const Value *suffix, Type scalar);
 int rt_print_flag(State *s, uint64_t bits);
 int rt_print_word(State *s, uint64_t bits, unsigned is_signed);
