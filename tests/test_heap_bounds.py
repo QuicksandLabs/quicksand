@@ -14,7 +14,8 @@ class HeapBounds(CompilerCase):
     def test_table_storage_growth_and_retention(self):
         for body, size, expected in (
             ('return {1:2,3:4}', 224, "{1: 2, 3: 4}"),
-            ('return {"a":1,"b":2}', 512, "{a: 1, b: 2}"),
+            # Static text keys now return in the native header-pointer column.
+            ('return {"a":1,"b":2}', 256, "{a: 1, b: 2}"),
             ('return {1,2,3}', 192, "{1, 2, 3}"),
             ('d = FlatDict(int,int)(); d[1]=9; return d.len()', 192, "1"),
             ('d = {1:2,2:3,3:4,4:5,5:6,6:7,7:8}; d[8]=9; return d.len()', 544, "8"),
@@ -31,6 +32,24 @@ class HeapBounds(CompilerCase):
         ):
             with self.subTest(body=body):
                 self.check_boundary(f"sample() heap() {{ {body} }}\nprint(sample())", size, expected + "\n")
+
+    def test_native_owned_text_table_result_heap_bounds(self):
+        self.check_boundary("""
+noinline sample(int n) heap() {
+    dict(str,int) d={}
+    d[str(n)]=1
+    return d
+}
+print(sample(7))
+""",288,"{7: 1}\n")
+        self.check_boundary("""
+noinline sample(int n) heap() {
+    dict(int,str) d={}
+    d[1]=str(n)
+    return d
+}
+print(sample(7))
+""",288,"{1: 7}\n")
 
     def test_forward_outcome_joins_keep_table_bounds(self):
         operations = "print(d.pop(2) ?? 0); d[2]=7; " * 4
