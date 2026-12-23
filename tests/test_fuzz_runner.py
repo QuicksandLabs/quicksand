@@ -2,7 +2,7 @@ import unittest
 from pathlib import Path
 import tempfile
 
-from fuzz import ForkCompiler, cases, check, mutate, run_cases
+from fuzz import ForkCompiler, cached_run_cases, cases, check, mutate, run_cases
 
 
 class FuzzWindows(unittest.TestCase):
@@ -32,6 +32,39 @@ class FuzzWindows(unittest.TestCase):
         inputs = [(i, b"accept" if i % 3 == 0 else b"reject") for i in range(521)]
         self.assertEqual(run_cases(inputs, 3, compile_case),
                          [int(i % 3 != 0) for i in range(521)])
+
+    def test_exact_cache_reuses_only_self_contained_cases_and_rejects_corruption(self):
+        calls=[]
+        def compile_case(folder):
+            code=(Path(folder)/"main.q").read_bytes()
+            calls.append(code)
+            if code == b"accept":
+                (Path(folder)/"main").write_bytes(b"image")
+                return 0,b""
+            return 1,b"expected rejection"
+        inputs=[(0,b"accept"),(1,b'read_file("/tmp/a")'),(2,b"reject"),("depth",b"reject")]
+        with tempfile.TemporaryDirectory() as folder:
+            results,reused,key=cached_run_cases(inputs,1,compile_case,folder,b"artifact A")
+            self.assertEqual((results,reused),([0,1,1,1],0))
+            self.assertEqual(len(calls),4)
+            calls.clear()
+            results,reused,same=cached_run_cases(inputs,1,compile_case,folder,b"artifact A")
+            self.assertEqual((results,reused,same),([0,1,1,1],2,key))
+            self.assertEqual(calls,[b'read_file("/tmp/a")',b"reject"])
+            calls.clear()
+            self.assertEqual(cached_run_cases(inputs,1,compile_case,folder,b"artifact B")[1],0)
+            self.assertEqual(len(calls),4)
+            calls.clear()
+            (Path(folder)/(key+".bin")).write_bytes(b"damaged")
+            self.assertEqual(cached_run_cases(inputs,1,compile_case,folder,b"artifact A")[1],0)
+            self.assertEqual(len(calls),4)
+            calls.clear()
+            changed=inputs[:2]+[(2,b"changed")]+inputs[3:]
+            self.assertEqual(cached_run_cases(changed,1,compile_case,folder,b"artifact A")[1],0)
+            self.assertEqual(len(calls),4)
+            calls.clear()
+            self.assertEqual(cached_run_cases([],1,compile_case,folder,b"artifact A")[:2],([],0))
+            self.assertEqual(calls,[])
 
     def test_fork_driver_checks_publication_and_compiler_failures(self):
         with tempfile.TemporaryDirectory() as directory:

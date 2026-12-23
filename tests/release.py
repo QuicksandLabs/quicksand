@@ -173,6 +173,8 @@ def balanced_checks(args, gcc, gcc_cc, make, logs, env, proof=None):
     fuzz = [sys.executable, "-B", "tests/fuzz.py", "--jobs", "1"]
     if args.fuzz_mode == "fork":
         fuzz.extend(["--fork-driver", "build/qs-fuzz-fork"])
+    if args.fuzz_cache:
+        fuzz.extend(["--cache-dir", str(args.output.resolve() / "fuzz-evidence-v1")])
     fuzz_env = {"QS": "build/qs-sanitize"}
     for start, length in windows:
         name = f"fuzz-{start}"
@@ -191,6 +193,14 @@ def balanced_checks(args, gcc, gcc_cc, make, logs, env, proof=None):
         ran, skipped = collect_shards(logs, lane, manifest)
         print(f"{lane}: {ran} tests, {skipped} skipped, exact assigned manifest", flush=True)
     fuzzed = collect_fuzz_windows(logs, windows, plan["depth"])
+    if args.fuzz_cache:
+        import re
+        evidence = re.findall(r"fuzz evidence [0-9a-f]{64}: ([0-9]+) exact cached, ([0-9]+) fresh cases",
+                              (logs / "fuzz.log").read_text(encoding="utf-8"))
+        reused, fresh = (sum(int(row[j]) for row in evidence) for j in (0, 1))
+        if len(evidence) != len(windows) + 1 or reused + fresh != fuzzed:
+            raise ValueError("incomplete fuzz evidence report")
+        print(f"fuzz evidence: {reused} exact cached, {fresh} fresh cases", flush=True)
     print(f"fuzz: {fuzzed} cases, exact ordered status vector", flush=True)
     print(f"balanced validation: {time.monotonic() - start:.2f} s", flush=True)
     return True
@@ -234,9 +244,12 @@ def main():
     parser.add_argument("--build-only", action="store_true", help="prepare cached objects; do not run tests")
     parser.add_argument("--smoke", action="store_true", help="only 256 mutations; not a release pass")
     parser.add_argument("--fuzz-mode", choices=("fork", "exec"), default="fork", help="fresh child per case; exec also repeats process startup")
+    parser.add_argument("--fuzz-cache", action="store_true", help="reuse exact same-artifact self-contained evidence on balanced fuzz windows")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("jobs must be positive")
+    if args.fuzz_cache and not args.balanced:
+        parser.error("--fuzz-cache requires the balanced release runner")
     if (args.verify_cache or args.verify_claims) and not (args.verify or args.verify_large):
         parser.error("proof caches require --verify or --verify-large")
     if args.audit_verify_claims and (not args.verify_claims or args.verify_cache):

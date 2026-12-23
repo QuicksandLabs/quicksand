@@ -1,13 +1,17 @@
 import argparse
 import concurrent.futures
 import itertools
+import hashlib
 import json
 import os
+import platform
+import resource
 import random
 import select
 import signal
 import threading
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -235,6 +239,109 @@ def run_cases(inputs, jobs, compiler=exec_compiler):
         pool.shutdown(wait=True, cancel_futures=True)
 
 
+FUZZ_CACHE_TAG = b"QSFUZZ1"
+
+
+def hash_file(path):
+    with Path(path).open("rb") as source:
+        h = hashlib.sha256()
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            h.update(chunk)
+        return h.hexdigest()
+
+
+def fuzz_cache_identity(driver=None):
+    # Only the executable actually running each fresh compiler process counts.
+    # Keep the cache local and sensitive to its sanitizer/host environment;
+    # per-case scratch directories are deliberately fresh, not cache inputs.
+    artifact = Path(driver).resolve() if driver else QS
+    names = ("ASAN_OPTIONS", "UBSAN_OPTIONS", "LSAN_OPTIONS", "LD_LIBRARY_PATH", "LD_PRELOAD", "PATH",
+             "LANG", "LC_ALL", "LC_CTYPE", "HOME", "PYTHONHASHSEED")
+    limits = (resource.RLIMIT_STACK, resource.RLIMIT_AS, resource.RLIMIT_DATA, resource.RLIMIT_NOFILE)
+    cpuinfo = Path("/proc/cpuinfo")
+    cpu = cpuinfo.read_text(errors="replace").splitlines() if cpuinfo.is_file() else []
+    cpu = sorted(set(line for line in cpu if line.startswith(("flags", "model name", "Features", "CPU architecture"))))
+    # Hash the actual linked DSOs, not only the version label of libc.  The
+    # cache is for locally built release artifacts; do not inspect unrelated
+    # executable files.
+    linked = subprocess.check_output(["ldd", str(artifact)], text=True)
+    libraries = {}
+    for line in linked.splitlines():
+        target = line.split("=>", 1)[-1].strip().split(" ", 1)[0]
+        if target.startswith("/"):
+            libraries[target] = hash_file(target)
+        elif "not found" in line:
+            raise RuntimeError("missing linked fuzz driver dependency")
+    identity = {"mode": "fork" if driver else "exec", "artifact": hash_file(artifact),
+                "libraries": libraries,
+                "harness": hash_file(__file__), "python": sys.version, "host": tuple(os.uname()),
+                "libc": platform.libc_ver(), "cpu": cpu, "affinity": sorted(os.sched_getaffinity(0)),
+                "limits": [resource.getrlimit(limit) for limit in limits],
+                "environment": {name: os.environ.get(name) for name in names}}
+    return json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
+
+
+def cacheable_fuzz_case(index, code):
+    # Depth cases and any case which even looks like it could read external
+    # source, use an external interface or evaluate outside the fresh folder
+    # are always rerun. The usual full gate omits this optional cache.
+    outside = (b"#", b"import", b"extern", b"include", b"comptime", b"trial", b"notebook",
+               b"context", b"file", b"process", b"load", b"open", b"env", b"system", b"@",
+               b"../", b"/tmp/", b"/home/")
+    lower = code.lower()
+    return isinstance(index, int) and not any(word in lower for word in outside)
+
+
+def fuzz_cache_key(inputs, identity):
+    h = hashlib.sha256(FUZZ_CACHE_TAG + len(identity).to_bytes(8, "little") + identity)
+    for index, code in inputs:
+        name = repr(index).encode()
+        h.update(len(name).to_bytes(8, "little")); h.update(name)
+        h.update(len(code).to_bytes(8, "little")); h.update(code)
+    return h.hexdigest()
+
+
+def read_cached_outcomes(path, key, count):
+    try:
+        entry = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    prefix = FUZZ_CACHE_TAG + bytes.fromhex(key)
+    vector = entry[len(prefix) + 32:]
+    if (not entry.startswith(prefix) or len(vector) != count or any(status not in (0, 1) for status in vector)
+            or entry[len(prefix):len(prefix) + 32] != hashlib.sha256(vector).digest()):
+        return None
+    return vector
+
+
+def cached_run_cases(inputs, jobs, compiler, cache_dir, identity):
+    # Check exact mutated bytes, not just seed indices. An interrupted or
+    # failed batch never becomes reusable; write only after the ordinary
+    # process-isolated safety checks and complete ordered status vector pass.
+    inputs = list(inputs)
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    key = fuzz_cache_key(inputs, identity)
+    entry = cache_dir / (key + ".bin")
+    previous = read_cached_outcomes(entry, key, len(inputs))
+    reuse = [previous is not None and cacheable_fuzz_case(index, code) for index, code in inputs]
+    if previous is not None and all(reuse):
+        return list(previous), len(reuse), key
+    pending = (case for case, cached in zip(inputs, reuse) if not cached)
+    fresh = iter(run_cases(pending, jobs, compiler))
+    results = [previous[j] if cached else next(fresh) for j, cached in enumerate(reuse)]
+    vector = bytes(results)
+    payload = FUZZ_CACHE_TAG + bytes.fromhex(key) + hashlib.sha256(vector).digest() + vector
+    with tempfile.NamedTemporaryFile(dir=cache_dir, prefix=".fuzz-evidence-", delete=False) as output:
+        tmp = Path(output.name)
+        output.write(payload)
+    try:
+        os.replace(tmp, entry)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return results, sum(reuse), key
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--cases", type=int, default=2000)
@@ -244,6 +351,7 @@ if __name__ == "__main__":
     parser.add_argument("--plan", action="store_true", help="report exact mutation and depth fixture counts without compiling")
     parser.add_argument("--fork-driver", type=Path, help="sanitizer test driver; each case still forks a clean compiler")
     parser.add_argument("--results", type=Path, help="write per-case exit statuses in deterministic order")
+    parser.add_argument("--cache-dir", type=Path, help="optionally reuse exact same-artifact self-contained fuzz evidence; external-looking and depth cases rerun")
     args = parser.parse_args()
     if args.start < 0 or args.cases < 0 or args.jobs < 1:
         parser.error("start and case count must be nonnegative; jobs must be positive")
@@ -251,11 +359,18 @@ if __name__ == "__main__":
         print(json.dumps({"mutations": args.cases, "depth": 0 if args.mutations_only else sum(1 for _ in cases(0))}))
         raise SystemExit(0)
     inputs = cases(args.cases, args.start, not args.mutations_only)
+    def execute(compiler):
+        if args.cache_dir is None:
+            return run_cases(inputs, args.jobs, compiler)
+        results, reused, key = cached_run_cases(inputs, args.jobs, compiler, args.cache_dir,
+                                               fuzz_cache_identity(args.fork_driver))
+        print(f"fuzz evidence {key}: {reused} exact cached, {len(results)-reused} fresh cases")
+        return results
     if args.fork_driver:
         with ForkCompiler(args.fork_driver) as compiler:
-            results = run_cases(inputs, args.jobs, compiler)
+            results = execute(compiler)
     else:
-        results = run_cases(inputs, args.jobs)
+        results = execute(exec_compiler)
     if args.results:
         args.results.write_bytes(bytes(results))
     print(f"{len(results)} mutation and depth cases, {sum(results)} safely rejected")
