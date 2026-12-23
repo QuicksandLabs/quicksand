@@ -86,6 +86,11 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     Node *body = function_body(program, f);
     instance->seed_result = UNKNOWN;
     if (declared) instance->result = declared;
+    else if (!program->skip_type_seed && !f->implicit && !f->owner && !f->receiver && !f->test) {
+        bool recursive = false;
+        instance->seed_result = principal_result_seed(program, f, instance->args, type_arguments(instance), &recursive);
+        if (recursive && instance->seed_result) instance->result = instance->seed_result;
+    }
     instance->first = instance->last = NULL;
     instance->resources = NULL;
     instance->fold_work = 0;
@@ -180,10 +185,17 @@ static void lower_body(Program *program, Instance *instance, int depth) {
         emit(&state, f->name, FINISH, 0, 0, 0, VOID);
     }
     if (!declared) {
-        instance->result = state.return_bounds.representation ? state.return_bounds.representation :
+        Type checked = state.return_bounds.representation ? state.return_bounds.representation :
             state.bare_return || !complete ? VOID : NEVER;
-        if (instance->seed_result && instance->seed_result != instance->result)
-            error(f->name, "checked return bounds disagree with the recursive result seed");
+        // Index-pointer representation is still chosen by the native borrow
+        // checker; it is not a difference in the source-level pointee type.
+        if (pointer_type(instance->seed_result) && pointer_type(checked) &&
+            (instance->seed_result ^ checked) == INDEX_POINTER)
+            instance->seed_result = checked;
+        if (instance->seed_result && instance->seed_result != checked)
+            error(f->name, "checked return representation %s disagrees with the algebraic result %s",
+                  type_string(checked), type_string(instance->seed_result));
+        instance->result = instance->seed_result ? instance->seed_result : checked;
     } else if (pointer_type(declared)) {
         instance->result |= state.return_bounds.representation & INDEX_POINTER;
     }
@@ -315,9 +327,8 @@ Instance *specialize_layout(Program *program, Function *f, Type *args, int depth
             i->recursive = true;
             if (!i->result && !program->skip_type_seed) {
                 bool recursive = false;
-                Type seed = principal_result_seed(program, f, function_body(program, f), i->args, &recursive);
+                Type seed = principal_result_seed(program, f, i->args, type_arguments(i), &recursive);
                 if (recursive) i->result = i->seed_result = seed;
-                if (!i->result) i->result = i->seed_result = principal_recursive_seed(program, f, i->args);
             }
             if (!i->result) error(f->name, "recursive result is unresolved, annotate '%s'", f->name->text);
         }

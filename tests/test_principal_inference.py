@@ -6,6 +6,33 @@ class PrincipalInference(CompilerCase):
         self.source(source)
         return self.command("lower", "--principal", name, status=status)
 
+    def test_default_contextual_choice_preserves_native_width(self):
+        self.source("""
+uint8? maybe(bool present) { return (uint8)7 if present else none }
+read(bool present) { return maybe(present) ?? 0 }
+choose(bool flag, uint8 n) { return n if flag else 0 }
+print(read(true), read(false), choose(true, 9), choose(false, 9))
+""")
+        report = self.command("lower", "--inference").stdout
+        for name in (b"read", b"choose"):
+            self.assertIn(name + b": algebraic result uint8", report)
+        self.assertEqual(self.command("run").stdout, b"7 0 9 0\n")
+        self.command("build", "--no-type-seed")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+
+    def test_default_nonreturning_statement_and_forwarding(self):
+        self.source("""
+stop() { panic("stop") }
+relay() { stop() }
+match relay() { panic(reason) => print(reason) }
+""")
+        report = self.command("lower", "--inference").stdout
+        for name in (b"stop", b"relay"):
+            self.assertIn(name + b": algebraic result never", report)
+        self.assertEqual(self.command("run").stdout, b"stop\n")
+
     def test_range_membership_uses_two_comparison_constraints(self):
         source = """
 between(x,lo,hi) { return x in lo..hi }
@@ -478,7 +505,7 @@ loop(flag, value) {
 }
 print(loop(false, 6))
 """)
-        self.assertIn(b"loop: seedable result int", self.command("lower", "--inference").stdout)
+        self.assertIn(b"loop: recursive seed result int", self.command("lower", "--inference").stdout)
         self.assertEqual(self.command("run").stdout, b"6\n")
 
     def test_recursive_operation_can_use_an_independent_return_anchor(self):
@@ -593,10 +620,10 @@ flag = int.parse(read_line(stdin)) == 0
 print(identity(7), identity(true), pick(flag, 8, 9))
 """)
         report = self.command("lower", "--inference").stdout
-        self.assertIn(b"identity: seedable result int\n", report)
-        self.assertIn(b"identity: seedable result bool\n", report)
-        self.assertIn(b"pick: seedable result int\n", report)
-        self.assertNotIn(b"seedable result", self.command("lower", "--inference", "--no-type-seed").stdout)
+        self.assertIn(b"identity: algebraic result int\n", report)
+        self.assertIn(b"identity: algebraic result bool\n", report)
+        self.assertIn(b"pick: algebraic result int\n", report)
+        self.assertNotIn(b"algebraic result", self.command("lower", "--inference", "--no-type-seed").stdout)
         self.command("build", "--no-type-seed")
         reference = (self.work / "main").read_bytes()
         for flags in (("--no-cache", "-j1"), ("-j4",), ("-j4",)):
@@ -640,8 +667,8 @@ relay(row, other) { return choose(row, other) }
 print(relay(Row(true, Reading(17)), 8), relay(Row(false, Reading(17)), 9))
 """)
         report = self.command("lower", "--inference").stdout
-        self.assertIn(b"choose: seedable result int\n", report)
-        self.assertIn(b"relay: seedable result int\n", report)
+        self.assertIn(b"choose: algebraic result int\n", report)
+        self.assertIn(b"relay: algebraic result int\n", report)
         self.command("build", "--no-type-seed")
         reference = (self.work / "main").read_bytes()
         self.command("build", "--no-cache", "-j4")
@@ -655,8 +682,8 @@ relay(flag, value) { return id(value) if id(flag) else id(value) }
 print(relay(true, 15), relay(false, false))
 """)
         report = self.command("lower", "--inference").stdout
-        self.assertIn(b"relay: seedable result int\n", report)
-        self.assertIn(b"relay: seedable result bool\n", report)
+        self.assertIn(b"relay: algebraic result int\n", report)
+        self.assertIn(b"relay: algebraic result bool\n", report)
         self.assertEqual(self.command("run").stdout, b"15 false\n")
 
     def test_effectful_callees_and_unresolved_recursion_keep_effect_checks(self):
@@ -666,7 +693,7 @@ relay(value) { return observe(value) }
 print(relay(4))
 """)
         report = self.command("lower", "--inference").stdout
-        self.assertIn(b"relay: seedable result int\n", report)
+        self.assertIn(b"relay: algebraic result int\n", report)
         self.assertEqual(self.command("run").stdout, b"4\n4\n")
         self.source("left(x) { return right(x) }\nright(x) { return left(x) }\nprint(left(1))")
         old = self.command("check", "--no-type-seed", status=1)
@@ -694,7 +721,7 @@ pick(flag, row, other) {
 flag = int.parse(read_line(stdin)) == 0
 print(pick(flag, Reading(17), 8))
 """)
-        self.assertIn(b"pick: seedable result int", self.command("lower", "--inference").stdout)
+        self.assertIn(b"pick: algebraic result int", self.command("lower", "--inference").stdout)
         self.command("build", "--no-type-seed")
         reference = (self.work / "main").read_bytes()
         self.command("build", "--no-cache", "-j4")
@@ -718,7 +745,7 @@ print(pick(flag, Reading(17), 8))
         self.source("\n".join(source))
         report = self.command("lower", "--inference").stdout
         for i, kind in enumerate(kinds):
-            self.assertIn(f"pick{i}: seedable result {kind}\n".encode(), report)
+            self.assertIn(f"pick{i}: algebraic result {kind}\n".encode(), report)
         for data in (b"0\n", b"1\n"):
             before = self.command("run", "--no-type-seed", "--no-cache", stdin=data)
             after = self.command("run", "--no-cache", stdin=data)
@@ -740,8 +767,8 @@ flag = int.parse(read_line(stdin)) == 0
 print(change(flag, 5, 8), change(flag, false, true))
 """)
         report = self.command("lower", "--inference").stdout
-        self.assertIn(b"change: seedable result int", report)
-        self.assertIn(b"change: seedable result bool", report)
+        self.assertIn(b"change: algebraic result int", report)
+        self.assertIn(b"change: algebraic result bool", report)
         self.command("build", "--no-type-seed")
         reference = (self.work / "main").read_bytes()
         self.command("build", "--no-cache", "-j4")
@@ -760,7 +787,7 @@ print(change(flag, 5, 8), change(flag, false, true))
 
         self.source(source + "\nprint(change((int64) 7, (int8) 3))")
         self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"3\n")
-        self.assertIn(b"change: checked result int64", self.command("lower", "--inference").stdout)
+        self.assertIn(b"change: algebraic result int64", self.command("lower", "--inference").stdout)
 
     def test_explicit_scalar_parameter_types_constrain_the_result(self):
         source = """
@@ -778,8 +805,8 @@ relay(flag, left, right) { return change(flag, left, right) }
 print(relay(true, (int64) 7, (int64) 8), relay(false, (int64) 3, (int64) 4))
 """)
         report = self.command("lower", "--inference").stdout
-        self.assertIn(b"change: seedable result int64", report)
-        self.assertIn(b"relay: seedable result int64", report)
+        self.assertIn(b"change: algebraic result int64", report)
+        self.assertIn(b"relay: algebraic result int64", report)
         self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"8 3\n")
 
     def test_scalar_annotations_fix_local_storage_before_subsequent_writes(self):
@@ -789,10 +816,10 @@ print(relay(true, (int64) 7, (int64) 8), relay(false, (int64) 3, (int64) 4))
         self.assertIn(b"store t0 into int64", out)
         self.assertIn(b"store t1 into int64", out)
         self.source(source + "\nprint(change((int64) 9, (int64) 3))")
-        self.assertIn(b"change: seedable result int64", self.command("lower", "--inference").stdout)
+        self.assertIn(b"change: algebraic result int64", self.command("lower", "--inference").stdout)
         self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"3\n")
         self.source(source + "\nprint(change((int8) 9, (int8) 3))")
-        self.assertIn(b"change: checked result int64", self.command("lower", "--inference").stdout)
+        self.assertIn(b"change: algebraic result int64", self.command("lower", "--inference").stdout)
         self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"3\n")
 
     def test_implicit_call_conversion_stays_with_ordinary_argument_rules(self):
@@ -801,7 +828,7 @@ view(bool flag, int64 v) { return v if flag else v }
 relay(flag, v) { return view(flag, v) }
 print(relay(true, (int8) 4))
 """)
-        self.assertIn(b"relay: checked result int64", self.command("lower", "--inference").stdout)
+        self.assertIn(b"relay: algebraic result int64", self.command("lower", "--inference").stdout)
         self.assertEqual(self.command("run").stdout, b"4\n")
 
     def test_compound_writes_share_operator_and_store_constraints(self):
@@ -809,7 +836,7 @@ print(relay(true, (int8) 4))
 change(x, y) { mut value = x; value |= y; return value }
 print(change(5, 8))
 """)
-        self.assertIn(b"change: seedable result int", self.command("lower", "--inference").stdout)
+        self.assertIn(b"change: algebraic result int", self.command("lower", "--inference").stdout)
         self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"13\n")
 
     def test_duplicate_or_immutable_reassignment_preserves_diagnostics(self):
@@ -842,7 +869,7 @@ select(flag, nested, left, center, right) {
 flag = int.parse(read_line(stdin)) == 0
 print(select(flag, true, 1, 3, 5), select(flag, false, 2, 4, 6))
 """)
-        self.assertIn(b"select: seedable result int", self.command("lower", "--inference").stdout)
+        self.assertIn(b"select: algebraic result int", self.command("lower", "--inference").stdout)
         self.command("build", "--no-type-seed")
         reference = (self.work / "main").read_bytes()
         self.command("build", "--no-cache", "-j4")
@@ -855,7 +882,7 @@ print(select(flag, true, 1, 3, 5), select(flag, false, 2, 4, 6))
 select(flag, a, b) { if flag { return a } else { return b } }
 print(select(int.parse(read_line(stdin)) == 0, 7, 8.5))
 """)
-        self.assertIn(b"select: checked result double", self.command("lower", "--inference").stdout)
+        self.assertIn(b"select: algebraic result double", self.command("lower", "--inference").stdout)
         self.assertEqual(self.command("run", stdin=b"0\n").stdout, b"7.0\n")
         self.source("select(flag, a) { if flag { return a } }\nprint(select(true, 7))")
         before = self.command("check", "--no-type-seed", status=1)
@@ -882,8 +909,8 @@ flag = int.parse(read_line(stdin)) == 0
 print(qualified(flag, 7, 8), direct(flag, false, true))
 """)
         report = self.command("lower", "--inference").stdout
-        self.assertIn(b"qualified: seedable result int", report)
-        self.assertIn(b"direct: seedable result bool", report)
+        self.assertIn(b"qualified: algebraic result int", report)
+        self.assertIn(b"direct: algebraic result bool", report)
         out = self.command("lower", "--principal", "qualified").stdout
         self.assertIn(b"t0 <: bool", out)
         self.command("build", "--no-type-seed")
@@ -924,9 +951,9 @@ print(listout(flag, [3, 4], [5, 6]))
 print(wordout(flag, "aa", "bb"))
 """)
         report = self.command("lower", "--inference").stdout
-        self.assertIn(b"recordout: checked result Pair", report)
-        self.assertIn(b"listout: checked result list(int)", report)
-        self.assertIn(b"wordout: checked result", report)
+        self.assertIn(b"recordout: algebraic result Pair", report)
+        self.assertIn(b"listout: algebraic result list(int)", report)
+        self.assertIn(b"wordout: algebraic result", report)
         for data, expected in ((b"0\n", b"1\n[3, 4]\naa\n"),
                                (b"1\n", b"false\n2\n[5, 6]\nbb\n")):
             self.assertEqual(self.command("run", stdin=data).stdout, expected)
@@ -939,8 +966,8 @@ print(choose(flag, (int8) -12, (uint8) 250))
 print(choose(flag, (int16) -1000, (uint16) 57000))
 """)
         report = self.command("lower", "--inference").stdout
-        self.assertIn(b"choose: checked result int16", report)
-        self.assertIn(b"choose: checked result int", report)
+        self.assertIn(b"choose: algebraic result int16", report)
+        self.assertIn(b"choose: algebraic result int", report)
         self.assertEqual(self.command("run", stdin=b"0\n").stdout, b"-12\n-1000\n")
         self.assertEqual(self.command("run", stdin=b"1\n").stdout, b"250\n57000\n")
 
@@ -2176,7 +2203,7 @@ print(reduce(9, 2, 1), reduce(0, 1, 0))
 """)
         self.assertEqual(self.command("run", "--check-principal", "reduce").stdout, b"1 0\n")
         report = self.command("lower", "--inference").stdout
-        self.assertIn(b"reduce: seedable result int", report)
+        self.assertIn(b"reduce: algebraic result int", report)
 
     def test_generic_record_projections_keep_concrete_field_types(self):
         self.source("""

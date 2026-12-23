@@ -508,11 +508,8 @@ static int compile(Program *program, int argc, char **argv) {
             for (Instance *i = program->instances; i; i = i->next) {
                 if (!i->retained || i->function->implicit || i->function->name->source != &program->root->source)
                     continue;
-                bool recursive = false;
-                Type seed = principal_result_seed(program, i->function, function_body(program, i->function),
-                                                     i->args, &recursive);
                 printf("%s: %s result %s\n", i->function->name->text,
-                       i->seed_result ? "recursive seed" : seed ? "seedable" : "checked", type_string(i->result));
+                       i->seed_result ? (i->recursive ? "recursive seed" : "algebraic") : "checked", type_string(i->result));
             }
         } else if (hint) hints(program, topic);
         else if (layout) layout_report(program);

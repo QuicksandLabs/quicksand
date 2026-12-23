@@ -1771,7 +1771,9 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         }
         const TypeTerm *callee_signature = type_term(s->solver, callee);
         unsigned result = n->kind == METHOD && !named ? 0 :
-            callee_signature->kind == FUNCTION_SHAPE && known_callable(s, callee_signature->result) ?
+            callee_signature->kind == FUNCTION_SHAPE &&
+            (known_callable(s, callee_signature->result) ||
+             type_single_atom(s->solver, callee_signature->result) == NEVER) ?
             callee_signature->result : type_variable(s->solver, n->token);
         TypeTermId args[MAX_ARGS];
         TypeCallArgument metadata[MAX_ARGS];
@@ -1895,6 +1897,9 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             return left;
         }
         unsigned right = expression_type(s, scope, fallback, depth + 1);
+        if (type_term(s->solver, left)->kind == LITERAL_SHAPE ||
+            type_term(s->solver, right)->kind == LITERAL_SHAPE)
+            return type_contextual_join(s->solver, left, right, scope->function->module, n->token);
         unsigned result = type_variable(s->solver, n->token);
         type_require_subtype(s->solver, left, result, n->a->token);
         type_require_subtype(s->solver, right, result, fallback->token);
@@ -1906,6 +1911,9 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         unsigned yes = expression_type(s, scope, n->a, depth + 1);
         unsigned no = expression_type(s, scope, n->c, depth + 1);
         if (yes == no) return yes;
+        if (type_term(s->solver, yes)->kind == LITERAL_SHAPE ||
+            type_term(s->solver, no)->kind == LITERAL_SHAPE)
+            return type_contextual_join(s->solver, yes, no, scope->function->module, n->token);
         unsigned result = type_variable(s->solver, n->token);
         type_require_subtype(s->solver, yes, result, n->a->token);
         type_require_subtype(s->solver, no, result, n->c->token);
@@ -2077,9 +2085,7 @@ static void print_shape(const Inference *s, unsigned id) {
 }
 
 /*
- * Both modes collect the same lexical storage and control-flow constraints.
- * A symbolic driver records graph edges; the concrete driver discharges the
- * edges for a native specialization without allocating a graph.
+ * Collect lexical storage and control-flow constraints in the symbolic graph.
  */
 static const unsigned flow_unknown = UINT32_MAX;
 
@@ -2091,7 +2097,7 @@ typedef struct {
 
 typedef struct {
     unsigned (*expression)(void *, const FlowBinding *, Node *, unsigned, bool);
-    bool (*evaluate)(void *, const FlowBinding *, Node *, unsigned);
+    bool (*evaluate)(void *, const FlowBinding *, Node *, unsigned, bool *);
     bool (*tuple_binding)(void *, unsigned, Node *, TypeTermId *);
     unsigned (*iterate)(void *, const FlowBinding *, Node *, Node *, unsigned);
     bool (*loop_bound)(void *, const FlowBinding *, Node *, unsigned);
@@ -2298,7 +2304,7 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             flow.complete = matched.complete;
             flow.assigned = matched.assigned;
         } else if (n->kind == EVAL && driver->evaluate) {
-            if (!driver->evaluate(driver_state, bindings, n->a, depth)) return (ResultFlow){0};
+            if (!driver->evaluate(driver_state, bindings, n->a, depth, &flow.complete)) return (ResultFlow){0};
         } else if (n->kind == ASSERT && driver->predicate_clause) {
             driver->predicate_clause(driver_state, bindings, n, P_ASSERT, depth);
         } else if (n->kind == PRECHECK && driver->precheck) {
@@ -2463,12 +2469,14 @@ static bool principal_output_arguments(Inference *s, const TypeTermId *args, con
     return true;
 }
 
-static bool symbolic_evaluate(void *state, const FlowBinding *locals, Node *n, unsigned depth) {
+static bool symbolic_evaluate(void *state, const FlowBinding *locals, Node *n, unsigned depth, bool *complete) {
     SymbolicDriver *s = state;
     PrincipalScope scope = s->scope;
     scope.locals = locals;
     if (!builtin_named(scope.function, locals, n, "print")) {
-        (void)expression_type(s->inference, &scope, n, depth + 1);
+        TypeTermId term = expression_type(s->inference, &scope, n, depth + 1);
+        const TypeTerm *shape = type_term(s->inference->solver, term);
+        *complete = shape->kind == ATOM_SHAPE && shape->atom == NEVER;
         return true;
     }
     Inference *inference = s->inference;
@@ -3721,316 +3729,28 @@ static Type call_shape(Program *p, Function *f, const Type *args, const Type *si
     type_check_stores(s.solver, true);
     type_check_same(s.solver, true);
     if (recursive) *recursive = s.cyclic;
-    return type_single_atom(s.solver, scheme.result);
+    return type_result_representation(s.solver, scheme.result, f->name);
 }
 
 void principal_check_call(Program *p, Function *f, const Type *args, const Type *bindings) {
     (void)call_shape(p, f, args, bindings, type_solver(), NULL);
 }
 
-Type principal_recursive_seed(Program *p, Function *f, const Type *args) {
-    if (p->skip_type_seed || p->contexts || p->library || p->cpu_regions) return UNKNOWN;
+Type principal_result_seed(Program *p, Function *f, const Type *args, const Type *size_inputs, bool *recursive) {
+    *recursive = false;
+    if (p->skip_type_seed || p->contexts || p->library || p->cpu_regions ||
+        f->implicit || f->test || f->result || (f->scheme && f->scheme->result)) return UNKNOWN;
     Failure *failure = allocate(sizeof(*failure));
     Failure *previous = catch_errors(failure);
     if (setjmp(failure->resume)) {
         catch_errors(previous);
         if (!failure->location.source) fatal("%s", failure->message);
+        *recursive = false;
         return UNKNOWN;
     }
-    bool recursive = false;
-    Type result = call_shape(p, f, args, NULL, type_solver_reserved(32, 64), &recursive);
+    Type result = call_shape(p, f, args, size_inputs, type_solver_reserved(8, 8), recursive);
     catch_errors(previous);
-    return recursive ? result : UNKNOWN;
-}
-
-/*
- * An active specialization contributes bottom until a finite, nonrecursive
- * return supplies a lower bound. Unknown is different: it invalidates the proof.
- */
-static const TypeAtomSet exact_bottom = UINT32_C(1) << 31;
-static const Type exact_pending_local = UINT32_MAX - 1;
-
-typedef struct {
-    unsigned remaining;
-    Type trial_result;
-    bool recursive, deferred;
-} ExactBudget;
-
-typedef struct ExactScope {
-    Function *function;
-    const Type *args;
-    const struct ExactScope *parent;
-    const FlowBinding *locals;
-} ExactScope;
-
-static Record *exact_record(Module *module, Type type) {
-    Record *r = record(type);
-    if (!r || r->type != type || r->module != module || r->count > MAX_ARGS ||
-        r->tuple || r->properties || r->inherited || r->base || r->dynamic || r->application ||
-        r->pool || r->links || r->tag_type || r->callable || r->constrained || r->destroyers ||
-        r->capability || r->view || r->view_of || r->borrow_count) return NULL;
-    return r;
-}
-
-static Type exact_leaf(const ExactScope *scope, Node *n, ExactBudget *budget) {
-    if (!budget->remaining) return UNKNOWN;
-    --budget->remaining;
-    if (n->kind == LITERAL && (is(n->token, "true") || is(n->token, "false"))) return BOOL;
-    if (n->kind == IDENT) {
-        const FlowBinding *local = local_binding(scope->locals, n->token);
-        if (local) return local->type;
-        int at = scope_parameter(scope->function, n->token);
-        return at < 0 ? UNKNOWN : scope->args[at];
-    }
-    if (n->kind == FIELD) {
-        Module *module = scope->function->module;
-        Type receiver = exact_leaf(scope, n->a, budget);
-        if (receiver == exact_pending_local) return receiver;
-        Record *r = exact_record(module, receiver);
-        if (!r) return UNKNOWN;
-        for (int j = 0; j < r->count; ++j) {
-            const Field *field = &r->fields[j];
-            if (!field->name || !is(n->name, field->name->text)) continue;
-            if (field->shape || field->merged || (private_name(field->name) && field->scope != module))
-                return UNKNOWN;
-            return field->type;
-        }
-    }
-    return UNKNOWN;
-}
-
-static Node *exact_body(Function *f, Node *body, const Type *args) {
-    if (!f->module || f->receiver || f->implicit || f->test || f->lemma ||
-        f->scheme || f->constraint || f->result || f->outcomes || f->contracts ||
-        f->targets || f->heap || f->stack || f->recursion || f->owner ||
-        f->count > MAX_ARGS || !body || !body->a)
-        return NULL;
-    for (int j = 0; j < f->count; ++j) {
-        const Param *param = &f->params[j];
-        if ((!type_atom_set(args[j]) && !exact_record(f->module, args[j])) ||
-            (param->type && (!type_atom_set(param->type) || param->type != args[j])) ||
-            param->value || (param->copy && !type_atom_set(args[j])) || param->reference || param->rest || param->atomic)
-            return NULL;
-    }
-    return body->a;
-}
-
-static TypeAtomSet exact_alternatives(Program *p, const ExactScope *scope, Node *n, ExactBudget *budget);
-
-static bool exact_operator_node(Node *n) {
-    return n->kind == UNARY || n->kind == BINARY || (n->kind == CHAIN && !n->b->next && n->b->mode != CONTAINS);
-}
-
-static Type exact_operand(Program *p, const ExactScope *scope, Node *n, ExactBudget *budget, bool *deferred) {
-    if (n->kind == CONDITIONAL || n->kind == CALL || n->kind == METHOD || exact_operator_node(n)) {
-        TypeAtomSet bounds = exact_alternatives(p, scope, n, budget);
-        *deferred = (bounds & exact_bottom) != 0;
-        return *deferred ? UNKNOWN : type_atom_singleton(bounds);
-    }
-    Type leaf = exact_leaf(scope, n, budget);
-    *deferred = leaf == exact_pending_local;
-    return *deferred ? UNKNOWN : leaf;
-}
-
-static Type exact_expression(Program *p, const ExactScope *scope, Node *n, ExactBudget *budget) {
-    bool deferred;
-    return exact_operand(p, scope, n, budget, &deferred);
-}
-
-typedef struct {
-    Program *program;
-    ExactScope scope;
-    ExactBudget *budget;
-} ConcreteDriver;
-
-static unsigned concrete_expression(void *state, const FlowBinding *locals, Node *n, unsigned depth, bool binding) {
-    ConcreteDriver *s = state;
-    ExactScope scope = s->scope;
-    scope.locals = locals;
-    (void)depth;
-    if (!binding) {
-        TypeAtomSet t = exact_alternatives(s->program, &scope, n, s->budget);
-        return t ? t : flow_unknown;
-    }
-    bool pending;
-    Type t = exact_operand(s->program, &scope, n, s->budget, &pending);
-    if (pending) {
-        s->budget->deferred = true;
-        return exact_pending_local;
-    }
-    return type_atom_set(t) ? t : flow_unknown;
-}
-
-static bool concrete_evaluate(void *state, const FlowBinding *locals, Node *n, unsigned depth) {
-    ConcreteDriver *s = state;
-    (void)depth;
-    if (!builtin_named(s->scope.function, locals, n, "print")) return false;
-    ExactScope scope = s->scope;
-    scope.locals = locals;
-    for (Node *arg = n->b; arg; arg = arg->next) {
-        if (arg->name || arg->mode || arg->a->kind == SPREAD) return false;
-        if (!type_atom_set(exact_expression(s->program, &scope, arg->a, s->budget))) return false;
-    }
-    return true;
-}
-
-static bool concrete_test(void *state, unsigned condition, Token *site) {
-    (void)state;
-    (void)site;
-    return type_atom_singleton(condition) == BOOL;
-}
-
-static bool concrete_store(void *state, unsigned src, const FlowBinding *storage, Token *site) {
-    (void)state;
-    (void)site;
-    return src == storage->type;
-}
-
-static bool concrete_update(void *state, const FlowBinding *locals, Node *n, unsigned depth, unsigned storage) {
-    ConcreteDriver *s = state;
-    ExactScope scope = s->scope;
-    scope.locals = locals;
-    (void)depth;
-    Type right = n->b ? exact_expression(s->program, &scope, n->b, s->budget) : storage;
-    return right == storage && type_scalar_result(n->mode, storage) == storage;
-}
-
-static unsigned concrete_annotation(void *state, unsigned src, Type declared, Token *site) {
-    (void)state;
-    (void)site;
-    return src == declared ? declared : flow_unknown;
-}
-
-static bool concrete_redeclare(void *state, const FlowBinding *storage, Type declared, Token *site) {
-    (void)state;
-    (void)site;
-    return storage->type == declared;
-}
-
-static unsigned concrete_freeze(void *state, unsigned type, Token *site) {
-    (void)state;
-    (void)site;
-    return type;
-}
-
-static unsigned concrete_join(void *state, unsigned left, unsigned right, Token *site) {
-    (void)state;
-    (void)site;
-    return left | right;
-}
-
-static bool concrete_step(void *state, Token *site, unsigned depth) {
-    ConcreteDriver *s = state;
-    (void)site;
-    (void)depth;
-    if (!s->budget->remaining) return false;
-    --s->budget->remaining;
-    return true;
-}
-
-static void concrete_reject(Token *site, const char *what) {
-    (void)site;
-    (void)what;
-}
-
-static const FlowDriver concrete_driver = {
-    concrete_expression, concrete_evaluate, NULL, NULL, NULL, concrete_test, concrete_store, concrete_update, NULL, concrete_annotation, concrete_freeze,
-    concrete_join, concrete_step, concrete_reject, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-    NULL, NULL, NULL, concrete_redeclare
-};
-
-static TypeAtomSet exact_statements(Program *p, ExactScope frame, Node *body, ExactBudget *budget) {
-    if (body && body->kind == RETURN && !body->next && body->a)
-        return exact_alternatives(p, &frame, body->a, budget);
-    ConcreteDriver driver = {p, frame, budget};
-    ResultFlow flow = collect_flow(&concrete_driver, &driver, frame.function, frame.locals, body, 0, 0);
-    return flow.valid && flow.complete ? flow.result : 0;
-}
-
-static TypeAtomSet exact_alternatives(Program *p, const ExactScope *scope, Node *n, ExactBudget *budget) {
-    if (!budget->remaining) return 0;
-    if (exact_operator_node(n)) {
-        --budget->remaining;
-        bool unary = n->kind == UNARY;
-        bool pending_left, pending_right = false;
-        Type left = exact_operand(p, scope, n->a, budget, &pending_left);
-        if (!pending_left && !type_atom_set(left)) return 0;
-        Node *right_node = unary ? NULL : n->kind == CHAIN ? n->b->a : n->b;
-        Type right = right_node ? exact_operand(p, scope, right_node, budget, &pending_right) : UNKNOWN;
-        if (right_node && !pending_right && !type_atom_set(right)) return 0;
-        if (pending_left || pending_right) {
-            budget->deferred = true;
-            return exact_bottom;
-        }
-        if (right_node && right != left) return 0;
-        if (n->kind == BINARY && (is(n->token, "&&") || is(n->token, "||")))
-            return left == BOOL ? type_atom_set(BOOL) : 0;
-        Operator op = n->kind == CHAIN ? n->b->mode : n->mode;
-        return type_atom_set(type_scalar_result(op, left));
-    }
-    if (n->kind != CONDITIONAL && n->kind != CALL && n->kind != METHOD) {
-        Type atom = exact_leaf(scope, n, budget);
-        return atom == exact_pending_local ? exact_bottom : type_atom_set(atom);
-    }
-    --budget->remaining;
-    if (n->kind == CONDITIONAL) {
-        if (type_atom_singleton(exact_alternatives(p, scope, n->b, budget)) != BOOL) return 0;
-        TypeAtomSet yes = exact_alternatives(p, scope, n->a, budget);
-        TypeAtomSet no = exact_alternatives(p, scope, n->c, budget);
-        return yes && no ? yes | no : 0;
-    }
-    Function *callee = plain_call(scope->function, scope->locals, n);
-    if (!callee || callee->count > MAX_ARGS) return 0;
-    Type args[MAX_ARGS];
-    int count = 0;
-    bool deferred = false;
-    for (Node *arg = n->b; arg; arg = arg->next) {
-        if (count == callee->count || arg->name || arg->mode || arg->a->kind == SPREAD) return 0;
-        bool pending;
-        Type type = exact_operand(p, scope, arg->a, budget, &pending);
-        if (!type && !pending) return 0;
-        deferred |= pending;
-        args[count++] = type;
-    }
-    if (count != callee->count) return 0;
-    if (deferred) {
-        budget->deferred = true;
-        return exact_bottom;
-    }
-    for (const ExactScope *parent = scope; parent; parent = parent->parent) {
-        if (parent->function != callee) continue;
-        bool same = true;
-        for (int j = 0; j < count; ++j) same &= parent->args[j] == args[j];
-        if (!same) continue;
-        budget->recursive = true;
-        if (budget->trial_result && !parent->parent) return type_atom_set(budget->trial_result);
-        return exact_bottom;
-    }
-    Node *result = exact_body(callee, function_body(p, callee), args);
-    if (!result) return 0;
-    ExactScope child = {.function = callee, .args = args, .parent = scope};
-    return exact_statements(p, child, result, budget);
-}
-
-Type principal_result_seed(Program *p, Function *f, Node *body, const Type *args, bool *recursive) {
-    if (p->skip_type_seed || p->contexts || p->library || p->cpu_regions) return UNKNOWN;
-    Node *result = exact_body(f, body, args);
-    if (!result) return UNKNOWN;
-    ExactBudget budget = {.remaining = 32};
-    ExactScope scope = {.function = f, .args = args};
-    TypeAtomSet bounds = exact_statements(p, scope, result, &budget);
-    Type inferred = type_atom_singleton(bounds & ~exact_bottom);
-    if (inferred && budget.deferred) {
-        // Pick a representation only from an independent result, then replay
-        // every deferred use with that representation at the root back edge.
-        // Another unresolved specialization or any conflicting return fails closed.
-        ExactBudget trial = {.remaining = 32, .trial_result = inferred};
-        if (!budget.recursive || exact_statements(p, scope, result, &trial) != type_atom_set(inferred) ||
-            !trial.recursive || trial.deferred)
-            inferred = UNKNOWN;
-    }
-    *recursive = inferred && budget.recursive;
-    return inferred;
+    return result;
 }
 
 static void print_dimension(const Inference *s, const DimensionExpression *expr) {
@@ -4110,7 +3830,7 @@ void principal_type(Program *p, const char *name) {
         if (op->solved) continue;
         const char *kind = op->method ? "method" : op->cast_target ? "cast" : op->formatting ? "format" :
                            op->range ? "range" : op->address ? "borrow" : op->predicate_join ? "predicate" :
-                           op->generator_sum ? "reduction" : op->quantity_conversion ? "unit conversion" : "operator";
+                           op->contextual_join ? "contextual join" : op->generator_sum ? "reduction" : op->quantity_conversion ? "unit conversion" : "operator";
         const char *label_text = op->method ? op->method->text : op->cast_target ? type_string(op->cast_target) : op->quantity_conversion ? unit_name(op->quantity_unit) : op->site->text;
         printf("  %s %s (", kind, label_text);
         print_shape(s, op->left);

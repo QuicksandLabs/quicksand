@@ -68,7 +68,7 @@ typedef struct TypeOperation {
     union { const Function *requirement; struct Unit *quantity_unit; };
     const TypeTermId *arguments;
     unsigned count;
-    bool binary, formatting, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved, quantity_conversion, indexed_address, structural_method;
+    bool binary, formatting, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved, quantity_conversion, indexed_address, structural_method, contextual_join;
     uint8_t unit_mode;
     struct TypeOperation *next;
 } TypeOperation;
@@ -151,6 +151,7 @@ TypeTermId type_fixed_initializer(TypeSolver *s, TypeTermId formal, EffectRowId 
 TypeTermId type_fixed_text(TypeSolver *s, Type type, TypeTermId capacity, Token *site);
 TypeTermId type_iterable_shape(TypeSolver *s, TypeTermId element, EffectRowId effects, bool generator, Token *site);
 TypeTermId type_task_shape(TypeSolver *s, TypeTermId result, EffectRowId effects, Token *site);
+TypeTermId type_contextual_join(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site);
 TypeTermId type_predicate_join(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site);
 TypeTermId type_generator_sum(TypeSolver *s, TypeTermId item, EffectRowId effects, Module *module, Token *site);
 TypeTermId type_range_operation(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site);
@@ -215,6 +216,7 @@ void type_infer_keyword_fallbacks(TypeSolver *s, TypeKeywordFallbackInference in
 void type_check_operators(TypeSolver *s);
 const TypeStore *type_stores(const TypeSolver *s);
 bool type_result_seeded(const TypeSolver *s, TypeTermId result, const TypeTermId *inputs, unsigned count);
+Type type_result_representation(const TypeSolver *s, TypeTermId id, Token *site);
 Type type_single_atom(const TypeSolver *s, TypeTermId id);
 TypeAtomSet type_atom_set(Type atom);
 Type type_atom_singleton(TypeAtomSet atoms);

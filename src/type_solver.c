@@ -460,6 +460,12 @@ TypeTermId type_quantity_to(TypeSolver *s, TypeTermId receiver, Unit *unit, unsi
     return result;
 }
 
+TypeTermId type_contextual_join(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site) {
+    TypeTermId result = type_operator(s, POS, left, right, true, module, site);
+    s->last_operation->contextual_join = true;
+    return result;
+}
+
 TypeTermId type_predicate_join(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site) {
     TypeTermId allowed = type_atom(s, BOOL | TAINT, site);
     type_require_subtype(s, left, allowed, site);
@@ -854,6 +860,16 @@ static Ref quantity_operand(const TypeSolver *s, TypeTermId term, Type type, Typ
 }
 
 static Type operator_representation(const TypeSolver *s, const TypeOperation *op) {
+    if (op->contextual_join) {
+        const TypeTerm *a = type_term(s, op->left), *b = type_term(s, op->right);
+        bool a_literal = a->kind == LITERAL_SHAPE, b_literal = b->kind == LITERAL_SHAPE;
+        Type left = type_result_representation(s, op->left, op->site);
+        Type right = type_result_representation(s, op->right, op->site);
+        if (!left || !right) return UNKNOWN;
+        if (a_literal && !b_literal) left = parse_literal(a->literal, UNKNOWN, right).type;
+        if (b_literal && !a_literal) right = parse_literal(b->literal, UNKNOWN, left).type;
+        return type_concrete_join(left, right, op->site);
+    }
     Type left = type_single_atom(s, op->left);
     Type right = op->binary ? type_single_atom(s, op->right) : UNKNOWN;
     if (!left || (op->binary && !right)) return UNKNOWN;
@@ -962,7 +978,7 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
 }
 
 static Function *body_operator_candidate(const TypeSolver *s, const TypeOperation *op, Type *arguments) {
-    if (op->method || op->index_read || op->index_write || op->cast_target || op->formatting || op->range || op->address || op->predicate_join || op->generator_sum || op->quantity_conversion) return NULL;
+    if (op->method || op->index_read || op->index_write || op->cast_target || op->formatting || op->range || op->address || op->predicate_join || op->generator_sum || op->quantity_conversion || op->contextual_join) return NULL;
     Type left = type_single_atom(s, op->left);
     Type right = op->binary ? type_single_atom(s, op->right) : UNKNOWN;
     left = refined_value((Ref){.type = left}).type;
@@ -1124,7 +1140,7 @@ static bool solve_callable_field_method(TypeSolver *s, TypeOperation *op) {
     Field *field = &r->fields[index];
     TypeRule *view = callable_view_rule(field->type);
     if (!view || view->open) return false;
-    if (field->scope != op->module && private_name(field->name))
+    if (field->name && field->scope != op->module && private_name(field->name))
         error(op->site, "cannot access a private field in principal inference");
     TypeTermId signature = projected_type(s, field->type, field->scope, op->site);
     const TypeTerm *arrow = type_term(s, signature);
@@ -2703,6 +2719,22 @@ static Type concrete_lower_bound(const TypeSolver *s, TypeTermId id, unsigned de
         result = concrete;
     }
     return result ? result : bottom ? NEVER : UNKNOWN;
+}
+
+Type type_result_representation(const TypeSolver *s, TypeTermId id, Token *site) {
+    const TypeSlot *slot = &s->nodes[id];
+    if (slot->term.kind != VARIABLE_SHAPE) return concrete_lower_bound(s, id, 0);
+    TypeBounds bounds = {0};
+    bool bottom = false;
+    for (unsigned edge = slot->incoming; edge; edge = s->edges[edge].next_in) {
+        TypeTermId lower = s->edges[edge].lower;
+        if (s->nodes[lower].term.kind == VARIABLE_SHAPE) continue;
+        Type concrete = concrete_lower_bound(s, lower, 0);
+        if (!concrete) return UNKNOWN;
+        if (concrete == NEVER) bottom = true;
+        else type_add_lower_bound(&bounds, concrete, site);
+    }
+    return bounds.representation ? bounds.representation : bottom ? NEVER : UNKNOWN;
 }
 
 Type type_single_atom(const TypeSolver *s, TypeTermId id) {
