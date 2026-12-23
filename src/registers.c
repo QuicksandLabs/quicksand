@@ -4263,13 +4263,21 @@ static bool packed_owner_transfer(Instruction *op) {
  * and the borrow checker has already proved no structural invalidation.
  * Prove that no shared snapshot/escaping alias can cause an implicit
  * allocation move while a raw address is live. */
+static bool snapshot_platform(Program *p) {
+    return p->arch == ARCH_AMD64 && !p->coverage && !p->testing && !p->library &&
+           !p->has_tasks && !p->threaded && !p->contexts && !p->cpu_regions;
+}
+
 bool projected_cell_candidates(Program *p) {
-    if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library ||
-        p->has_tasks || p->threaded || p->contexts || p->cpu_regions) return false;
-    for (Instance *i = p->instances; i; i = i->next)
-        if (i->pointers)
+    bool native = snapshot_platform(p);
+    for (Instance *i = p->instances; i; i = i->next) {
+        // A restored IR may contain a native local snapshot decision.
+        // Re-prove or clear it for the current build configuration.
+        if (i->has_scalar_slices && (native || i->restored)) return true;
+        if (native && i->pointers)
             for (Instruction *op = i->first; op; op = op->next)
                 if (op->op == POINTER_VIEW) return true;
+    }
     return false;
 }
 
@@ -4414,12 +4422,18 @@ static CellSlice *plan_cell_slices(Instance *fn, TextOrigin *groups, bool *valid
     return plans;
 }
 
-static bool cell_sources_stable(Instance *fn) {
+static bool cell_sources_stable(Instance *fn, bool slices_only) {
     bool found = false;
     for (Instruction *op = fn->first; op; op = op->next) {
-        if (op->op != POINTER_VIEW) continue;
-        if (projected_width(op->imm) || op->contract || !scalar_list_type((Type)(op->imm & 65535u)) ||
-            op->a <= fn->arguments || op->pins || op->resource) return false;
+        if (slices_only) {
+            if (op->op != VIEW || !scalar_list_type(instruction_type(op->imm))) continue;
+            if (op->contract || op->a <= fn->arguments || op->dst <= fn->arguments ||
+                op->pins || op->resource) return false;
+        } else {
+            if (op->op != POINTER_VIEW) continue;
+            if (projected_width(op->imm) || op->contract || !scalar_list_type((Type)(op->imm & 65535u)) ||
+                op->a <= fn->arguments || op->pins || op->resource) return false;
+        }
         found = true;
     }
     if (!found) return true;
@@ -4430,7 +4444,9 @@ static bool cell_sources_stable(Instance *fn) {
     for (Instruction *op = fn->first; op; op = op->next)
         if (cell_source_copy(op)) text_origin_link(groups, op->a, op->dst);
     for (Instruction *op = fn->first; op; op = op->next)
-        if (op->op == POINTER_VIEW) text_origin_mark(groups, op->a);
+        if (slices_only ? (op->op == VIEW && scalar_list_type(instruction_type(op->imm))) :
+                          op->op == POINTER_VIEW)
+            text_origin_mark(groups, op->a);
     for (int j = 1; j <= fn->arguments; ++j)
         if (text_origin_marked(groups, j)) return false;
     bool valid = true;
@@ -4498,11 +4514,11 @@ static bool cell_sources_stable(Instance *fn) {
     return true;
 }
 
-void select_native_cells(Program *p) {
+static void select_pointer_cells(Program *p) {
     bool found = false;
     for (Instance *i = p->instances; i; i = i->next) {
         if (i->pointers && (i->external_imports || i->external_variant || i->exported)) goto reject;
-        if (!cell_sources_stable(i)) goto reject;
+        if (!cell_sources_stable(i, false)) goto reject;
         for (Instruction *op = i->first; op; op = op->next) {
             if (op->op == OPEN_NODES || op->op == CLOSE_NODES || op->op == POOL_NEW ||
                 op->op == ARENA_RESET || (op->op >= NODE_NEW && op->op <= NODE_WRITE_VALUE)) goto reject;
@@ -4574,6 +4590,48 @@ reject:
             op->slice_plan = SLICE_LEGACY;
             op->cell_read_alias = false;
         }
+}
+
+static void clear_snapshot_plan(Instance *i) {
+    unsigned kept = 0;
+    bool removed = false;
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (op->slice_plan == SLICE_COPY) {
+            removed |= (op->reasons & (1u << E_MEMORY)) != 0;
+            op->reasons &= ~(1u << E_MEMORY);
+        }
+        op->slice_plan = SLICE_LEGACY;
+        op->cell_read_alias = false;
+        kept |= op->reasons & ~op->handled;
+    }
+    if (removed && !(kept & (1u << E_MEMORY)) && !i->resources && !i->needs_cleanup)
+        i->reason_mask &= ~(1u << E_MEMORY);
+}
+
+void select_native_cells(Program *p) {
+    for (Instance *i = p->instances; i; i = i->next)
+        if (i->restored && i->has_scalar_slices) clear_snapshot_plan(i);
+    if (!snapshot_platform(p)) return;
+    bool pointers = false;
+    for (Instance *i = p->instances; i && !pointers; i = i->next)
+        if (i->pointers)
+            for (Instruction *op = i->first; op; op = op->next)
+                if (op->op == POINTER_VIEW) { pointers = true; break; }
+    if (pointers) select_pointer_cells(p);
+    // A slice does not need a pointer-taking program to benefit. The
+    // same source/def-use proof is independently applied to local scalar
+    // owners without projected pointers; one unrelated row/legacy
+    // pointer elsewhere cannot suppress this safe layout decision.
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (i->pointers || !i->has_scalar_slices || i->resources || i->needs_cleanup ||
+            i->external_imports || i->external_variant || i->exported) continue;
+        if (!cell_sources_stable(i, true)) { clear_snapshot_plan(i); continue; }
+        for (Instruction *op = i->first; op; op = op->next)
+            if (op->slice_plan == SLICE_COPY) {
+                op->reasons |= 1u << E_MEMORY;
+                i->reason_mask |= op->reasons & ~op->handled;
+            }
+    }
 }
 
 /* A read-only scalar list assignment may borrow an existing owner instead

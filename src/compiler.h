@@ -653,7 +653,7 @@ struct Instance {
     OutcomeRow outcome_result, outcome_active;
     unsigned typed_return_mask, legacy_custom_mask;
     unsigned outcome_tag_offset, outcome_payload_offset;
-    bool outcome_register, outcome_leaf, native_cell_pointers;
+    bool outcome_register, outcome_leaf, native_cell_pointers, has_scalar_slices;
     unsigned direct_effects, effects;
     Context *context;
     ContextUse *uses;

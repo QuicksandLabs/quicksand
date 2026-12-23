@@ -916,13 +916,17 @@ static void straight_scalar_anchors(Graph *g, Instance *fn) {
     for (Instruction *op = fn->first; op; op = op->next) {
         if (op->target || op->resource || op->tail || op->contract || path_indices(op)) return;
         if (op->op >= KEEP_ALIVE) continue;
-        if (op->op == COPY && packed_scalar_loan_type(op->imm)) copies = true;
+        if ((op->op == COPY && packed_scalar_loan_type(op->imm)) ||
+            (op->op == VIEW && packed_scalar_loan_type(instruction_type(op->imm)))) copies = true;
         switch (op->op) {
         case CONSTANT: case TEXT: case TEXT16: case COPY: case CONVERT: case MATH:
         case NEW_LIST: case APPEND: case SET: case GET: case LENGTH: case CLONE:
         case PRINT: case DISPLAY: case COMPARE: case FIND: case COUNT: case REDUCE:
         case REVERSE: case SORT: case INSERT: case REMOVE: case POP: case EXTEND:
         case INPUT: case INPUT_INT: case CHECK_INDEX: case CHECK_SCOPE: case FINISH:
+            break;
+        case VIEW:
+            if (!packed_scalar_loan_type(instruction_type(op->imm))) return;
             break;
         default: return;
         }
@@ -934,10 +938,13 @@ static void straight_scalar_anchors(Graph *g, Instance *fn) {
     int *anchors = allocate(slots * sizeof(*anchors));
     int *mutation = allocate(slots * sizeof(*mutation));
     int *first = allocate(slots * sizeof(*first));
+    int *end = allocate(slots * sizeof(*end));
+    int *last_loan = allocate(slots * sizeof(*last_loan));
     unsigned char *defs = allocate(slots);
     int pc = 0;
     for (Instruction *op = fn->first; op; op = op->next) {
         ++pc;
+        if (op->op == END_BINDING && !end[op->dst]) end[op->dst] = pc;
         if (op->op >= KEEP_ALIVE) continue;
         if (op->op == FINISH && op->a && owned_type(op->imm)) return;
         if (op->op == COPY && value_slots(op->imm) != 1) return;
@@ -953,6 +960,13 @@ static void straight_scalar_anchors(Graph *g, Instance *fn) {
         if (op->op >= KEEP_ALIVE || !op->dst || defs[op->dst] != 1 || !g->index[op->dst]) continue;
         if ((op->op == NEW_LIST || op->op == CLONE) && packed_scalar_loan_type(instruction_type(op->imm))) {
             roots[op->dst] = op->dst;
+        } else if (op->op == VIEW && packed_scalar_loan_type(instruction_type(op->imm)) &&
+                   roots[op->a] && defs[op->a] == 1) {
+            // A view may keep the existing lexical owner alive, not
+            // retain the allocation dynamically or survive its scope.
+            int owner = roots[op->a];
+            roots[op->dst] = anchors[op->dst] = owner;
+            if (!first[owner]) first[owner] = pc;
         } else if (op->op == COPY && packed_scalar_loan_type(op->imm) && roots[op->a] && defs[op->a] == 1) {
             if (anchors[op->a] || last[op->a] > pc) {
                 int owner = roots[op->a];
@@ -961,12 +975,16 @@ static void straight_scalar_anchors(Graph *g, Instance *fn) {
             } else roots[op->dst] = op->dst;
         }
     }
-    for (int j = 1; j < fn->slots; ++j)
-        if (anchors[j] && mutation[j] >= first[anchors[j]])
-            mutation[anchors[j]] = mutation[j] > mutation[anchors[j]] ? mutation[j] : mutation[anchors[j]];
     for (int j = 1; j < fn->slots; ++j) {
         int owner = anchors[j];
-        if (!owner || mutation[owner] >= first[owner]) continue;
+        if (!owner) continue;
+        if (mutation[j] >= first[owner])
+            mutation[owner] = mutation[j] > mutation[owner] ? mutation[j] : mutation[owner];
+        if (last[j] > last_loan[owner]) last_loan[owner] = last[j];
+    }
+    for (int j = 1; j < fn->slots; ++j) {
+        int owner = anchors[j];
+        if (!owner || mutation[owner] >= first[owner] || (end[owner] && end[owner] < last_loan[owner])) continue;
         if (!g->array_anchors) g->array_anchors = allocate(slots * sizeof(*g->array_anchors));
         g->array_anchors[j] = owner;
     }

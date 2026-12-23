@@ -728,14 +728,16 @@ static bool decode_ir(Incremental *inc, Instance *i, Reuse *saved, unsigned cpu)
         arguments != expected) return false;
     Label **labels = allocate((count + 1) * sizeof(*labels));
     Instruction *ops = allocate(count * sizeof(*ops));
-    bool single_path = false, arrays = false, stable = true, formats = false;
+    bool single_path = false, arrays = false, stable = true, formats = false, scalar_slices = false;
     for (size_t pc = 0; pc < count; ++pc) {
         Instruction *op = ops + pc;
         _Static_assert(KEEP_ALIVE <= 256, "cached opcode width");
-        unsigned code = (unsigned)read_number(&r, 0xfff);
+        unsigned code = (unsigned)read_number(&r, 0x7fff);
         op->op = (Opcode)(code & 255);
         op->encoding = (uint8_t)((code >> 8) & 7);
         op->owned_text_elements = (code >> 11) & 1;
+        op->slice_plan = (uint8_t)((code >> 12) & 3);
+        op->cell_read_alias = (code >> 14) & 1;
         if (op->op == STACK_ARGS || op->op >= THREAD_START ||
             (op->encoding && !valid_encoding(op->encoding, cpu))) return false;
         op->token = read_token(&r, i->function);
@@ -746,6 +748,14 @@ static bool decode_ir(Incremental *inc, Instance *i, Reuse *saved, unsigned cpu)
         op->c = (int)read_number(&r, slots - 1);
         op->imm = read_number(&r, UINT64_MAX);
         if (typed_outcome_payload(op)) return false;
+        Type slice_type = instruction_type(op->imm);
+        Type slice_item = element(slice_type);
+        bool flat_scalar = (slice_type & LIST) && list_depth(slice_type) == 1 &&
+                           (integer(slice_item) || floating(slice_item) || unqualified(slice_item) == BOOL);
+        if ((op->op == VIEW && flat_scalar) || op->slice_plan || op->cell_read_alias)
+            scalar_slices = true; // Every cached layout decision must be re-proved.
+        if (op->slice_plan > SLICE_COPY || (op->slice_plan && (op->op != VIEW || !flat_scalar)) ||
+            (op->cell_read_alias && (op->op != COPY || !flat_scalar))) return false;
         if (op->owned_text_elements && ((op->op != NEW_LIST && op->op != APPEND) ||
             !(instruction_type(op->imm) & LIST) || !string(element(instruction_type(op->imm))))) return false;
         if (op->op == IF_COMPARE && (op->imm >> 16) > 2) return false;
@@ -766,6 +776,8 @@ static bool decode_ir(Incremental *inc, Instance *i, Reuse *saved, unsigned cpu)
         }
         op->handled = (unsigned)read_number(&r, UINT_MAX);
         op->reasons = (unsigned)read_number(&r, UINT_MAX);
+        if (op->slice_plan &&
+            ((op->slice_plan == SLICE_COPY) != ((op->reasons & (1u << E_MEMORY)) != 0))) return false;
         op->required = (unsigned)read_number(&r, UINT_MAX);
         if (op->op == INVOKE || (op->reasons & PANIC_MASK)) op->discarded = read_number(&r, 1);
         size_t target = read_number(&r, count);
@@ -929,6 +941,7 @@ static bool decode_ir(Incremental *inc, Instance *i, Reuse *saved, unsigned cpu)
     i->text_result_aliases = text_result_aliases;
     i->arrays = arrays;
     i->format_bounds = formats;
+    i->has_scalar_slices = scalar_slices;
     if (!restore_leaf_layout(i, registers)) {
         i->result = declared;
         return false;
@@ -995,7 +1008,8 @@ void save_checks(Program *p, Instance *i) {
     put_number(&b, i->text_result_aliases);
     put_number(&b, count);
     for (Instruction *op = i->first; op; op = op->next) {
-        put_number(&b, op->op | (op->encoding << 8) | (op->owned_text_elements << 11));
+        put_number(&b, op->op | (op->encoding << 8) | (op->owned_text_elements << 11) |
+                   (op->slice_plan << 12) | (op->cell_read_alias << 14));
         if (!token_ref(&b, i->function, op->token)) return;
         put_number(&b, op->dst);
         put_number(&b, op->a);
@@ -1128,6 +1142,10 @@ static void instance_key(Program *p, Instance *i) {
     unsigned index = 0;
     for (Instruction *op = i->first; op; op = op->next, ++index) {
         if (!op->native || op->reasons || op->inactive || op->target || op->callee) unlocated = false;
+        if (op->slice_plan || op->cell_read_alias || op->native_cell) {
+            unsigned layout[] = {index, op->op, op->slice_plan, op->cell_read_alias, op->native_cell, op->cell_type};
+            hash_bytes(&h, layout, sizeof(layout));
+        }
         if (op->op == TEXT_FORMAT) {
             uint64_t placement[] = {index, op->op, op->imm, op->scratch};
             hash_bytes(&h, placement, sizeof(placement));
@@ -1185,7 +1203,9 @@ static void instance_key(Program *p, Instance *i) {
                 op->op | ((uint64_t)op->profile << 8) | ((uint64_t)op->narrow << 16) |
                 ((uint64_t)op->pins << 17) | ((uint64_t)op->form << 33) | ((uint64_t)op->encoding << 41) |
                 ((uint64_t)op->tail << 44) | ((uint64_t)op->split_result << 46) |
-                ((uint64_t)op->fixed_condition << 47) | ((uint64_t)op->owned_text_elements << 48),
+                ((uint64_t)op->fixed_condition << 47) | ((uint64_t)op->owned_text_elements << 48) |
+                ((uint64_t)op->slice_plan << 49) | ((uint64_t)op->cell_read_alias << 51) |
+                ((uint64_t)op->native_cell << 52) | ((uint64_t)op->cell_type << 53),
                 op->imm, op->discharged, op->target ? op->target->position : 0,
                 (uint64_t)op->dst | ((uint64_t)op->a << 16) | ((uint64_t)op->b << 32) | ((uint64_t)op->c << 48)
             };

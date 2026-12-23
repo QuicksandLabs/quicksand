@@ -38,6 +38,27 @@ def workloads(size):
     typed_total = sum(j * (2 if j & 3 == 0 else 3 if j & 3 == 1 else 1)
                       for j in range(1, loops + 1))
     return {
+        "native-local-snapshot-copy": Case(f"""
+noinline snapshot(int n) {{
+    xs=[1,2,3]
+    old=xs[:]
+    xs[1]=n
+    return (int64)old[1]+(int64)xs[1]
+}}
+int64 total=0
+for i in 1..{loops} {{ total+=snapshot(i) }}
+print(total)
+""", f"{2*loops+loops*(loops+1)//2}\n".encode()),
+        "native-local-snapshot-borrow": Case(f"""
+noinline snapshot(int n) {{
+    xs=[1,n,3]
+    view=xs[1:]
+    return (int64)view[0]+(int64)view[1]
+}}
+int64 total=0
+for i in 1..{loops} {{ total+=snapshot(i) }}
+print(total)
+""", f"{3*loops+loops*(loops+1)//2}\n".encode()),
         "native-snapshot-copy": Case(f"""
 noinline snapshot(int n) {{
     xs=[1,2,3]

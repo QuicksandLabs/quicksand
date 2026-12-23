@@ -102,7 +102,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->outcome_result = f->outcome_row;
     instance->outcome_active = (OutcomeRow){0};
     instance->typed_return_mask = instance->legacy_custom_mask = 0;
-    instance->outcome_register = instance->outcome_leaf = false;
+    instance->outcome_register = instance->outcome_leaf = instance->native_cell_pointers = instance->has_scalar_slices = false;
     instance->active = true;
     instance->slots = 1;
     Check state = {.program = program, .module = f->module, .instance = instance, .usage = instance,

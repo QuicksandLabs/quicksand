@@ -2785,6 +2785,42 @@ scan(0, 3)
         asm = self.command("build", "--asm", "--no-cache").stdout
         self.assertRegex(asm, rb"<rt_(?:move_)?view_packed>")
 
+    def test_local_scalar_snapshot_lifetime_and_cached_layout(self):
+        self.source("""
+n=read_int(stdin)
+xs=[1,2,3,4]
+v=xs[n:]
+print(v)
+""")
+        for target in ("v1", "v3"):
+            self.assertEqual(self.command("run", "--target="+target, stdin=b"1\n").stdout, b"[2, 3, 4]\n")
+            asm = self.command("build", "--asm", "--no-cache", "--target="+target).stdout
+            self.assertIn(b"<rt_view_borrowed_words>", asm)
+            for legacy in (b"<rt_snapshot_unique_span>", b"<rt_view_packed>", b"<rt_copy_packed>", b"<rt_drop_slice>"):
+                self.assertNotIn(legacy, asm)
+        self.source("""
+noinline pick(int n) {
+    xs=[1,2,3,4]
+    v=xs[n:]
+    xs[1]=6
+    return v[0]+xs[1]
+}
+n=read_int(stdin)
+print(pick(n))
+""")
+        self.command("build")
+        self.assertEqual(self.command("run", stdin=b"1\n").stdout, b"8\n")
+        asm = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_snapshot_unique_span>", asm)
+        self.assertNotIn(b"<rt_view_packed>", asm)
+        source = self.path.read_text().replace("print(pick(n))", "print(pick(n)+1)")
+        self.source(source)
+        self.command("build")
+        cached = (self.work / "main").read_bytes()
+        self.command("build", "--no-cache")
+        self.assertEqual((self.work / "main").read_bytes(), cached)
+        self.assertEqual(self.command("run", stdin=b"1\n").stdout, b"9\n")
+
     def test_dynamic_slice_mutation_preserves_snapshot(self):
         self.output("""
 scan(int n, int step) {
