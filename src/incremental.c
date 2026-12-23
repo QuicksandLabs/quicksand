@@ -1,3 +1,4 @@
+#include "task_layout.h"
 #include "incremental.h"
 #include "native_ops.h"
 #include "native_pins.h"
@@ -1136,7 +1137,7 @@ static void instance_key(Program *p, Instance *i) {
         }
         if (p->task_word_packets && (op->op == SCHED_OPEN || op->op == SCHED_CLOSE ||
                                     op->op == TASK_SPAWN || op->op == TASK_AWAIT))
-            hash_string(&h, "mixed-task-runtime");
+            hash_string(&h, p->task_word_packets == TASK_RUNTIME_WORDS ? "word-only-task-runtime" : "mixed-task-runtime");
         size_t count = target_count(op);
         if (!count && !op->discharged && !op->narrow) continue;
         if (op->op == THREAD_START || op->op == PAR_FOR)

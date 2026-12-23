@@ -435,6 +435,11 @@ int rt_task_spawn_word(State *s, Value *handle, const uint64_t *args, Entry entr
 typedef struct { uint64_t bits; unsigned status; } TaskWord;
 _Static_assert(sizeof(TaskWord) == 16 && offsetof(TaskWord, status) == 8, "scalar task result registers");
 TaskWord rt_task_await_word(State *s, Value *handle);
+int rt_scheduler_open_words_only(State *s, Value *handle, Value *count, Value *node, unsigned stack);
+int rt_scheduler_close_words_only(State *s, Value *handle, Value *node);
+int rt_task_spawn_words_only(State *s, Value *handle, const uint64_t *args, Entry entry, unsigned layout);
+TaskWord rt_task_await_words_only(State *s, Value *handle);
+int rt_task_await_words_discard(State *s, Value *out, Value *handle);
 int rt_task_await(State *s, Value *out, Value *handle);
 #ifdef QS_THREADS
 int rt_thread_parallel(State *s, Value *dst, Value *args, Entry fn, uint64_t layout, uint64_t plan);

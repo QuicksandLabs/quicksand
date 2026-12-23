@@ -28,7 +28,10 @@ struct Task {
     TaskScope *scope;
     Entry entry;
     Diagnostic error, secondary;
-    unsigned line, arguments, results;
+    unsigned line, arguments;
+#ifndef QS_TASK_WORD_ONLY
+    unsigned results;
+#endif
 #ifdef QS_NUMA
     unsigned policy;
 #endif
@@ -43,11 +46,29 @@ struct Task {
 
 #ifdef QS_TASK_WORD_PACKETS
 static inline bool task_words(const Task *task) {
+#ifdef QS_TASK_WORD_ONLY
+    (void)task;
+    return true;
+#else
     return (task->arguments & TASK_WORDS) != 0;
+#endif
+}
+
+static inline unsigned task_results(const Task *task) {
+#ifdef QS_TASK_WORD_ONLY
+    (void)task;
+    return 1;
+#else
+    return task->results;
+#endif
 }
 
 static inline Value *task_result_address(Task *task) {
+#ifdef QS_TASK_WORD_ONLY
+    return (Value *)(void *)((unsigned char *)task->values + task->arguments);
+#else
     return (Value *)(void *)((unsigned char *)task->values + task_argument_bytes(task->arguments));
+#endif
 }
 
 static inline uint64_t *task_result_word(Task *task) {
@@ -106,7 +127,7 @@ static void task_call(State *s, Task *task, unsigned lane) {
 static void task_discard(Task *task) {
 #ifdef QS_TASK_WORD_PACKETS
     if (!task_words(task))
-        for (unsigned i = 0; i < task->results; ++i) release(task_result_address(task)[i]);
+        for (unsigned i = 0; i < task_results(task); ++i) release(task_result_address(task)[i]);
     release(task->error.reason);
 #else
     for (unsigned i = 0; i < task->results; ++i) release(task->values[task->arguments + i]);
@@ -207,7 +228,7 @@ static void task_remote(State *s, TaskLane *lane, Task *task) {
         bool owned = task->error.reason.owner || task->secondary.reason.owner;
 #ifdef QS_TASK_WORD_PACKETS
         if (!task_words(task))
-            for (unsigned i = 0; i < task->results; ++i) owned |= task_result_address(task)[i].owner != NULL;
+            for (unsigned i = 0; i < task_results(task); ++i) owned |= task_result_address(task)[i].owner != NULL;
 #else
         for (unsigned i = 0; i < task->results; ++i)
             owned |= task->values[task->arguments + i].owner != NULL;
@@ -216,7 +237,7 @@ static void task_remote(State *s, TaskLane *lane, Task *task) {
             task_discard(task);
 #ifdef QS_TASK_WORD_PACKETS
             if (task_words(task)) *task_result_word(task) = 0;
-            else for (unsigned i = 0; i < task->results; ++i) task_result_address(task)[i] = (Value){0};
+            else for (unsigned i = 0; i < task_results(task); ++i) task_result_address(task)[i] = (Value){0};
 #else
             for (unsigned i = 0; i < task->results; ++i) task->values[task->arguments + i] = (Value){0};
 #endif
@@ -374,7 +395,11 @@ int rt_task_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned la
     Task *task = (Task *)(void *)storage->data;
     *task = (Task){.storage = storage, .scope = group, .entry = entry, .previous = group->last,
 #ifdef QS_TASK_WORD_PACKETS
+#ifdef QS_TASK_WORD_ONLY
+                   .line = s->line, .arguments = (unsigned)task_payload_bytes(count, 0, true)};
+#else
                    .line = s->line, .arguments = task_argument_layout(count, words), .results = results};
+#endif
 #else
                    .line = s->line, .arguments = count, .results = results};
 #endif
@@ -415,15 +440,20 @@ int rt_task_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned la
 }
 
 #ifdef QS_TASK_WORD_PACKETS
+#ifndef QS_TASK_WORD_ONLY
 int rt_task_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned layout) {
     return spawn_task(s, handle, args, entry, layout, false);
 }
+#endif
 
 int rt_task_spawn_word(State *s, Value *handle, const uint64_t *args, Entry entry, unsigned layout) {
     return spawn_task(s, handle, args, entry, layout, true);
 }
 
 static int task_result(State *s, Task *task, void *out, bool word_out) {
+#ifdef QS_TASK_WORD_ONLY
+    (void)word_out;
+#endif
 #else
 static int task_result(State *s, Task *task, Value *out) {
 #endif
@@ -437,7 +467,7 @@ static int task_result(State *s, Task *task, Value *out) {
     if (task->error.tag) {
 #ifdef QS_TASK_WORD_PACKETS
         if (!task_words(task))
-            for (unsigned i = 0; i < task->results; ++i) release(task_result_address(task)[i]);
+            for (unsigned i = 0; i < task_results(task); ++i) release(task_result_address(task)[i]);
 #else
         for (unsigned i = 0; i < task->results; ++i) release(task->values[task->arguments + i]);
 #endif
@@ -450,14 +480,16 @@ static int task_result(State *s, Task *task, Value *out) {
         return (int)s->tag;
     }
     if (out) {
-#ifdef QS_TASK_WORD_PACKETS
+#ifdef QS_TASK_WORD_ONLY
+        *(uint64_t *)out = *task_result_word(task);
+#elif defined(QS_TASK_WORD_PACKETS)
         if (task_words(task)) {
             uint64_t bits = *task_result_word(task);
             if (word_out) *(uint64_t *)out = bits;
             else replace(out, number(bits));
         } else {
             Value *dest = out;
-            for (unsigned i = 0; i < task->results; ++i) replace(dest + i, task_result_address(task)[i]);
+            for (unsigned i = 0; i < task_results(task); ++i) replace(dest + i, task_result_address(task)[i]);
         }
 #else
         for (unsigned i = 0; i < task->results; ++i) replace(out + i, task->values[task->arguments + i]);
@@ -502,7 +534,12 @@ int rt_task_await(State *s, Value *out, Value *handle) {
 
 #ifdef QS_TASK_WORD_PACKETS
 int rt_task_await(State *s, Value *out, Value *handle) {
+#ifdef QS_TASK_WORD_ONLY
+    (void)out;
+    return task_await(s, NULL, handle, true);
+#else
     return task_await(s, out, handle, false);
+#endif
 }
 
 TaskWord rt_task_await_word(State *s, Value *handle) {

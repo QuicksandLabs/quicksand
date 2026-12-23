@@ -2336,7 +2336,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         location(e, op->token);
         runtime_context(e, op);
         address(e, SI, op->a);
-        invoke_helper(e, op, rt_task_await_word);
+        invoke_helper(e, op, e->word_tasks == TASK_RUNTIME_WORDS ? rt_task_await_words_only : rt_task_await_word);
         encode(e, 0x85, 0xd2);
         branch(e, 0x85, op->target);
         store_scalar(e, op->dst, AX);
@@ -2375,8 +2375,11 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             load_constant(e, 9, stack);
         }
         if (simulated && worker->task_word_packet) fatal("typed task in simulation");
-        invoke_helper(e, op, simulated ? rt_sim_spawn : worker->task_word_packet ? rt_task_spawn_word :
-                                      e->word_tasks ? rt_task_spawn_mixed : rt_task_spawn);
+        if (e->word_tasks == TASK_RUNTIME_WORDS && !simulated && !worker->task_word_packet)
+            fatal("managed task in scalar-only scheduler");
+        invoke_helper(e, op, simulated ? rt_sim_spawn : worker->task_word_packet ?
+                      (e->word_tasks == TASK_RUNTIME_WORDS ? rt_task_spawn_words_only : rt_task_spawn_word) :
+                      e->word_tasks ? rt_task_spawn_mixed : rt_task_spawn);
         if (worker->task_word_packet) {
             adjust_frame(e, packet_reserve, false);
             e->temporary_stack = 0;
@@ -2514,9 +2517,15 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (op->op == POOL_NEW && op->node_layout) selected = rt_pool_new_owned;
     if (op->op == NODE_FREE && op->imm) selected = rt_node_free_owned;
     if (e->word_tasks) {
-        if (op->op == SCHED_OPEN) selected = rt_scheduler_open_words;
-        else if (op->op == SCHED_CLOSE) selected = rt_scheduler_close_words;
-        else if (op->op == TASK_AWAIT) selected = rt_task_await_mixed;
+        if (op->op == SCHED_OPEN) selected = e->word_tasks == TASK_RUNTIME_WORDS ?
+            rt_scheduler_open_words_only : rt_scheduler_open_words;
+        else if (op->op == SCHED_CLOSE) selected = e->word_tasks == TASK_RUNTIME_WORDS ?
+            rt_scheduler_close_words_only : rt_scheduler_close_words;
+        else if (op->op == TASK_AWAIT) {
+            if (e->word_tasks == TASK_RUNTIME_WORDS && !sim_threads(e->function))
+                fatal("managed await in scalar-only scheduler");
+            selected = rt_task_await_mixed;
+        }
     }
     if (op->op == SCHED_OPEN && sim_threads(e->function)) selected = rt_sim_open;
     if (op->op == SCHED_CLOSE && sim_threads(e->function)) selected = rt_sim_close;

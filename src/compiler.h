@@ -760,7 +760,8 @@ typedef struct {
     struct InterfaceSlot *pending_slots;
     struct TypeRule *callable_views;
     struct HeapBound *heap_bounds;
-    bool has_context, has_views, has_invariants, has_tasks, task_word_packets;
+    bool has_context, has_views, has_invariants, has_tasks;
+    uint8_t task_word_packets;
     unsigned global_bytes, scalar_input_offset;
     int module_count, instance_count, analysis_depth, record_depth;
     bool has_models;

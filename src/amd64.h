@@ -47,7 +47,8 @@ struct Encoder {
     struct RowLiteral *rows;
     Dispatch *dispatches;
     unsigned cpu, features, alignment, scalar_input_offset;
-    bool scalar, upper_dirty, auto_text, reporting, threaded, numa, cleanup, tagged, compact_call, word_tasks;
+    bool scalar, upper_dirty, auto_text, reporting, threaded, numa, cleanup, tagged, compact_call;
+    uint8_t word_tasks;
     uint8_t reads_cpu, profile, frame_base, encoding, vl;
     FrameMode frame_mode;
     Label *resolve_cpu;

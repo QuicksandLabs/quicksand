@@ -102,13 +102,14 @@ static int remote_word(State *s, Value *out, Value *args) {
     return word_pair(s, out, args);
 }
 
-static void check_remote_word(State *s) {
+static void check_remote_word(State *s, bool word_only) {
     Value handle = {0};
     uint64_t input[2] = {31, 11};
     remote_origin = s;
     atomic_store(&remote_entered, 0);
     atomic_store(&remote_release, 0);
-    assert(!rt_task_spawn_word(s, &handle, input, remote_word, (1u << 16) | 2));
+    assert(!(word_only ? rt_task_spawn_words_only : rt_task_spawn_word)(s, &handle, input,
+                                                                remote_word, (1u << 16) | 2));
     struct timespec begin, now;
     assert(!clock_gettime(CLOCK_MONOTONIC, &begin));
     while (!atomic_load_explicit(&remote_entered, memory_order_acquire)) {
@@ -118,7 +119,7 @@ static void check_remote_word(State *s) {
     }
     input[0] = input[1] = 0;
     atomic_store_explicit(&remote_release, 1, memory_order_release);
-    TaskWord result = rt_task_await_word(s, &handle);
+    TaskWord result = (word_only ? rt_task_await_words_only : rt_task_await_word)(s, &handle);
     assert(!result.status && result.bits == 42 && !handle.bits);
 }
 
@@ -231,13 +232,31 @@ void task_tests(State *s, unsigned workers) {
     uint64_t saved_work = s->work;
     s->work = INT64_MAX;
     check_word_jobs(s);
-    if (workers > 1) check_remote_word(s);
+    if (workers > 1) check_remote_word(s, false);
     uint64_t pair[2] = {7, 9}, error_line = 93;
     Value mixed[2] = {number(14), number(28)};
     assert(!rt_task_spawn_word(s, &child, pair, word_pair, (1u << 16) | 2));
     assert(!rt_task_spawn_word(s, &child, &error_line, word_broken, VALUE_TASK));
     assert(!rt_task_spawn_mixed(s, &child, mixed, value_pair, (1u << 16) | 2));
     assert(rt_scheduler_close_words(s, &handle, &node) == PANIC);
+    assert(s->problem == P_ZERO && s->line == 93);
+    rt_catch(s, NULL);
+    drain_heap(s);
+    assert(!frame.duties && !s->tasks && !s->heap && !s->stack);
+    assert(!rt_scheduler_open_words_only(s, &handle, &count, &node, MAX_STACK));
+    if (workers > 1) check_remote_word(s, true);
+    Value scalar_handles[513] = {0};
+    for (unsigned i = 0; i < 513; ++i) {
+        uint64_t inputs[2] = {i, 2u*i};
+        assert(!rt_task_spawn_words_only(s, &scalar_handles[i], inputs, word_pair, (1u << 16) | 2));
+    }
+    for (unsigned i = 513; i; --i) {
+        TaskWord result = rt_task_await_words_only(s, &scalar_handles[i-1]);
+        assert(!result.status && result.bits == 3u*(i-1) && !scalar_handles[i-1].bits);
+    }
+    assert(!rt_task_spawn_words_only(s, &child, pair, word_pair, (1u << 16) | 2));
+    assert(!rt_task_spawn_words_only(s, &child, &error_line, word_broken, VALUE_TASK));
+    assert(rt_scheduler_close_words_only(s, &handle, &node) == PANIC);
     assert(s->problem == P_ZERO && s->line == 93);
     rt_catch(s, NULL);
     s->work = saved_work;

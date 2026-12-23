@@ -1570,18 +1570,19 @@ static void select_word_task_packets(Program *p) {
     for (Instance *i = p->instances; i; i = i->next) {
         if (i->compact_visit == 2) {
             i->task_word_packet = i->typed_arguments = true;
-            p->task_word_packets = true;
+            p->task_word_packets = TASK_RUNTIME_WORDS;
             reset_task_storage(i);
         }
         i->compact_visit = 0;
     }
     for (Instance *i = p->instances; i; i = i->next) {
+        bool real = sim_threads(i) == 0, typed = false;
         for (Instruction *op = i->first; op; op = op->next) {
-            if ((op->op == TASK_SPAWN || op->op == TASK_AWAIT) && op->callee->task_word_packet) {
-                reset_task_storage(i);
-                break;
-            }
+            if (op->op != TASK_SPAWN && op->op != TASK_AWAIT) continue;
+            if (op->callee->task_word_packet) typed = true;
+            else if (p->task_word_packets && real) p->task_word_packets = TASK_RUNTIME_MIXED;
         }
+        if (typed) reset_task_storage(i);
     }
 }
 

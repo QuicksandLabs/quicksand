@@ -5,6 +5,8 @@
 
 #define TASK_WORDS UINT32_C(0x80000000)
 
+enum { TASK_RUNTIME_GENERIC, TASK_RUNTIME_MIXED, TASK_RUNTIME_WORDS };
+
 static inline unsigned task_argument_count(unsigned layout) {
     return layout & UINT16_MAX;
 }

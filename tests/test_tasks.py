@@ -109,6 +109,28 @@ apply (sched=Scheduler()) {
         asm=self.command("build","--asm","--no-cache").stdout
         self.assertNotIn(b"<rt_task_spawn_word>",asm)
 
+    def test_scalar_only_scheduler_does_not_link_mixed_payloads(self):
+        program = """
+noinline sum(int a,int b) { return a+b }
+noinline decimal(double a,double b) { return a+b }
+noinline flag(bool value) { return !value }
+apply (sched=Scheduler(threads=WORKERS)) {
+    a=spawn sum(19,23)
+    b=spawn decimal(1.5,2.25)
+    c=spawn flag(false)
+    print(await b,await a,await c)
+}
+"""
+        for count in (1,3):
+            self.source(program.replace("WORKERS",str(count)))
+            self.assertEqual(self.command("run","--no-cache").stdout,b"3.75 42 true\n")
+            asm=self.command("build","--asm","--no-cache").stdout
+            self.assertTrue(b"<rt_task_spawn_words_only>" in asm)
+            self.assertTrue(b"<rt_task_await_words_only>" in asm)
+            self.assertNotIn(b"<rt_task_spawn_mixed>",asm)
+            self.assertNotIn(b"<rt_task_await_mixed>",asm)
+            self.assertEqual(self.command("run","--numa","--no-cache").stdout,b"3.75 42 true\n")
+
     def test_scalar_task_packet_cache_transition(self):
         source = """
 noinline managed(str text) { return text + "!" }
