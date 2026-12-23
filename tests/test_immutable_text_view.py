@@ -166,3 +166,11 @@ noinline run(str a, str b) heap(32) {
 }
 run("abc","def")
 """, "bcd\nXbcdef\n")
+
+    def test_split_slot_replacement_does_not_edit_the_view(self):
+        self.output('''
+s = "a,b"
+parts = s.split(",")
+parts[0] = "other"
+print(parts.join("|"), s)
+''', "other|b a,b\n")
