@@ -1355,7 +1355,7 @@ static void reset_task_storage(Instance *i) {
     if (!i->storage) return;
     i->storage = NULL;
     i->saved = i->frame_bytes = i->full_slots = i->whole_slots = i->static_text_slots =
-        i->borrowed_span_words = i->packed_slots = i->view_list_slots = i->unique_view_list_slots = i->call_stack_bytes = 0;
+        i->borrowed_span_words = i->packed_slots = i->view_list_slots = i->unique_packed_slots = i->call_stack_bytes = 0;
     i->reads_cpu = 0;
 }
 
@@ -1549,7 +1549,7 @@ void select_typed_arguments(Program *p) {
         if ((i->typed_arguments || typed_result_used) && i->storage) {
             i->storage = NULL;
             i->saved = i->frame_bytes = i->full_slots = i->whole_slots = i->static_text_slots = i->borrowed_span_words =
-            i->packed_slots = i->view_list_slots = i->unique_view_list_slots = i->call_stack_bytes = 0;
+            i->packed_slots = i->view_list_slots = i->unique_packed_slots = i->call_stack_bytes = 0;
             i->reads_cpu = 0;
         }
     }
@@ -4144,6 +4144,68 @@ static void view_list_source_kinds(Instance *fn, unsigned char *kinds, int *root
     }
 }
 
+static bool local_packed_owner(Storage slot) {
+    return slot.list_home && !slot.borrowed_list && !slot.slice_home && slot.packed;
+}
+
+static bool packed_owner_transfer(Instruction *op) {
+    Instruction *drop = op->next;
+    return op->a == op->dst || (!op->native && drop && drop->op == DROP && drop->dst == op->a &&
+           op->profile == drop->profile && !op->target && !drop->target && !op->reasons && !drop->reasons &&
+           !op->inactive && !drop->inactive && !op->pins && !drop->pins && owned_type(op->imm));
+}
+
+static void unique_scalar_list_homes(Instance *fn) {
+    if (fn->needs_cleanup || fn->resources || fn->pointers || fn->has_handlers) return;
+    bool any = false;
+    for (int j = fn->arguments + 1; j < fn->slots; ++j) any |= local_packed_owner(fn->storage[j]);
+    if (!any || native_frame(fn) != FULL_FRAME) return;
+    for (Instruction *op = fn->first; op; op = op->next)
+        if (op->pins || op->resource || op->op == ACQUIRE || op->op == ENTER_SCOPE || op->op == EXIT_SCOPE ||
+            op->op == SCHED_OPEN || op->op == GROUP_ENTER || op->op == OPEN_NODES) return;
+    TextOrigin local[32], *groups = local;
+    size_t size = (size_t)fn->slots * sizeof(*groups);
+    if (fn->slots > 32) groups = allocate(size);
+    else memset(groups, 0, size);
+    for (int j = 0; j < fn->slots; ++j) groups[j].parent = j;
+    for (Instruction *op = fn->first; op; op = op->next)
+        if (op->op == COPY && local_packed_owner(fn->storage[op->a]) && local_packed_owner(fn->storage[op->dst]))
+            text_origin_link(groups, op->a, op->dst);
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
+        bool a = local_packed_owner(fn->storage[op->a]), dst = local_packed_owner(fn->storage[op->dst]);
+        if (op->op == COPY && a && dst && (op->imm & LIST)) {
+            groups[op->dst].defined = true;
+            if (!packed_owner_transfer(op)) groups[op->dst].blocked = true;
+            continue;
+        }
+        if ((op->op == NEW_LIST && dst && !op->c) || (op->op == CLONE && a && dst && !op->c)) {
+            groups[op->dst].defined = groups[op->dst].whole = true;
+            continue;
+        }
+        Type type = instruction_type(op->imm);
+        bool plain = scalar_list_type(type);
+        bool read = op->op == LENGTH || op->op == CHECK_INDEX || op->op == PREFETCH ||
+                    op->op == ITER_BEGIN || op->op == ITER_END || op->op == ITER_LOAD || op->op == ITER_NEXT ||
+                    op->op == GET || op->op == PRINT || op->op == FIND || op->op == COUNT ||
+                    op->op == REDUCE || op->op == COMPARE;
+        bool mutation = plain && !op->c && ((op->native && (op->op == APPEND || op->op == SET)) ||
+                        packed_mutation_list(op));
+        bool extension = packed_extension(op) && dst && a;
+        if ((read && !dst) || mutation || extension) continue;
+        int second = op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
+                     op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+        int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+        fixed_block_range(groups, fn->slots, op->dst, argument_outputs(op));
+        fixed_block_range(groups, fn->slots, op->a, argument_inputs(op));
+        fixed_block_range(groups, fn->slots, op->b, second);
+        fixed_block_range(groups, fn->slots, op->c, third);
+    }
+    text_origin_finish(groups, fn->slots);
+    for (int j = fn->arguments + 1; j < fn->slots; ++j)
+        if (local_packed_owner(fn->storage[j]) && text_origin_whole(groups, j)) fn->storage[j].unique_owner = true;
+}
+
 static void unique_view_list_homes(Instance *fn) {
     if (fn->needs_cleanup || fn->resources || fn->pointers || fn->has_handlers) return;
     for (Instruction *op = fn->first; op; op = op->next)
@@ -4414,6 +4476,7 @@ void assign_storage(Instance *fn, Program *program) {
     bool vectors = usage(fn, ranges, &loops, &leaf, &drops, program->arch == ARCH_AMD64 && !program->coverage);
     select_fixed_arrays(fn, ranges, program);
     select_raw_task_handles(fn, ranges, program);
+    if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing) unique_scalar_list_homes(fn);
     if (view_lists) {
         for (int j = fn->arguments + 1; j < fn->slots; ++j)
             if (fn->storage[j].view_list_home && (ranges[j].scalar || ranges[j].group || ranges[j].compact_word ||
@@ -4471,7 +4534,7 @@ void assign_storage(Instance *fn, Program *program) {
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
-        if (!compact_list_storage(&fn->storage[j]) || fn->storage[j].borrowed_list) continue;
+        if (!compact_list_storage(&fn->storage[j]) || fn->storage[j].borrowed_list || fn->storage[j].unique_owner) continue;
         fn->storage[j].offset = (unsigned)packed_slot_offset(fn->full_slots, fn->whole_slots, fn->packed_slots++);
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
@@ -4487,12 +4550,12 @@ void assign_storage(Instance *fn, Program *program) {
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
-        if (!fn->storage[j].view_list_home || !fn->storage[j].view_list_unique) continue;
+        if (!fn->storage[j].unique_owner && (!fn->storage[j].view_list_home || !fn->storage[j].view_list_unique)) continue;
         fn->storage[j].offset = (unsigned)packed_slot_offset(fn->full_slots, fn->whole_slots,
-                                                           fn->packed_slots + fn->view_list_slots + fn->unique_view_list_slots++);
+                                                           fn->packed_slots + fn->view_list_slots + fn->unique_packed_slots++);
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
-    unsigned typed_words = fn->whole_slots + 2 * (fn->packed_slots + fn->view_list_slots + fn->unique_view_list_slots);
+    unsigned typed_words = fn->whole_slots + 2 * (fn->packed_slots + fn->view_list_slots + fn->unique_packed_slots);
     fn->typed_text_borrowed = typed_text_leaf(fn);
     for (int j = fn->typed_arguments ? 1 : fn->arguments + 1; j < fn->slots; ++j) {
         if (fn->storage[j].text_home != TEXT_HOME_STATIC || ranges[j].packet_home ||

@@ -545,7 +545,7 @@ static inline TextKernel wide_text_kernel(Instruction *op) {
 enum { TEXT_HOME_VALUE, TEXT_HOME_LITERAL, TEXT_HOME_OWNED, TEXT_HOME_STATIC, TEXT_HOME_SPAN, TEXT_HOME_SLICE };
 
 typedef struct {
-    unsigned offset;
+    unsigned offset : 31, unique_owner : 1;
     uint8_t reg;
     uint8_t length_reg : 4, raw_task : 1, list_home : 1, slice_home : 1, view_list_home : 1;
     uint8_t vector_reg : 4, borrowed_list : 1, text_home : 3;
@@ -649,7 +649,7 @@ struct Instance {
     Resource *resources;
     Storage *storage;
     uint16_t *pin_slots;
-    unsigned full_slots, whole_slots, static_text_slots, borrowed_span_words, packed_slots, view_list_slots, unique_view_list_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
+    unsigned full_slots, whole_slots, static_text_slots, borrowed_span_words, packed_slots, view_list_slots, unique_packed_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
     Graph *graph;
     ResultUse *result_uses;
     struct StackUse *stack_args;

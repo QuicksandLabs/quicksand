@@ -613,25 +613,31 @@ ScalarNumber rt_pop_##name(State *, Home *, Type); \
 int rt_reverse_##name(State *, Home *, Type);
 DECLARE_PACKED_MUTATIONS(packed, PackedList)
 DECLARE_PACKED_MUTATIONS(slice, PackedSlice)
+DECLARE_PACKED_MUTATIONS(unique_packed, PackedList)
 #undef DECLARE_PACKED_MUTATIONS
 #define DECLARE_PACKED_EXTRA(name, Home) \
 int rt_extend_##name##_list(State *, Home *, const PackedList *, Type); \
 int rt_extend_##name##_view(State *, Home *, const void *, Type, int32_t);
 DECLARE_PACKED_EXTRA(packed, PackedList)
 DECLARE_PACKED_EXTRA(slice, PackedSlice)
+int rt_extend_unique_packed_list(State *, PackedList *, const PackedList *, Type);
 #undef DECLARE_PACKED_EXTRA
 void sort_cells8(State *, unsigned char *, size_t, Type);
 int rt_sort_packed8(State *, PackedList *, Type);
 int rt_sort_slice8(State *, PackedSlice *, Type);
+int rt_sort_unique_packed8(State *, PackedList *, Type);
 void sort_cells16(State *, unsigned char *, size_t, Type);
 int rt_sort_packed16(State *, PackedList *, Type);
 int rt_sort_slice16(State *, PackedSlice *, Type);
+int rt_sort_unique_packed16(State *, PackedList *, Type);
 void sort_cells32(State *, unsigned char *, size_t, Type);
 int rt_sort_packed32(State *, PackedList *, Type);
 int rt_sort_slice32(State *, PackedSlice *, Type);
+int rt_sort_unique_packed32(State *, PackedList *, Type);
 void sort_cells64(State *, unsigned char *, size_t, Type);
 int rt_sort_packed64(State *, PackedList *, Type);
 int rt_sort_slice64(State *, PackedSlice *, Type);
+int rt_sort_unique_packed64(State *, PackedList *, Type);
 
 
 #define DECLARE_PACKED_COMPARE(name) \
@@ -732,6 +738,9 @@ void rt_drop_packed(PackedList *list);
 void rt_copy_packed(PackedList *dst, const PackedList *src);
 void rt_move_packed(PackedList *dst, PackedList *src);
 int rt_new_packed(State *s, PackedList *dst, unsigned info);
+int rt_new_unique_packed(State *s, PackedList *dst, unsigned info);
+int rt_clone_unique_packed(State *s, PackedList *dst, const PackedList *src, Type type);
+int rt_push_unique_packed(State *s, PackedList *list, uint64_t bits, Type type);
 int rt_clone_packed(State *s, PackedList *dst, const PackedList *src, Type type);
 int rt_push_packed(State *s, PackedList *list, uint64_t bits, Type type);
 int rt_set_packed(State *s, PackedList *list, uint64_t bits, uint64_t index, unsigned flags);

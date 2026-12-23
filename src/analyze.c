@@ -64,7 +64,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->restored = false;
     instance->reuse = NULL;
     instance->storage = NULL;
-    instance->full_slots = instance->whole_slots = instance->static_text_slots = instance->borrowed_span_words = instance->packed_slots = instance->view_list_slots = instance->unique_view_list_slots = instance->frame_bytes = instance->saved = instance->compact_frame = instance->call_stack_bytes = 0;
+    instance->full_slots = instance->whole_slots = instance->static_text_slots = instance->borrowed_span_words = instance->packed_slots = instance->view_list_slots = instance->unique_packed_slots = instance->frame_bytes = instance->saved = instance->compact_frame = instance->call_stack_bytes = 0;
     instance->no_calls = false;
     instance->query_facts = NULL;
     instance->projections = NULL;
@@ -429,12 +429,12 @@ static void check_instance(Program *program, Instance *i) {
     else {
         Instance expected = *i;
         expected.storage = NULL;
-        expected.saved = expected.frame_bytes = expected.full_slots = expected.whole_slots = expected.static_text_slots = expected.borrowed_span_words = expected.packed_slots = expected.view_list_slots = expected.unique_view_list_slots = expected.call_stack_bytes = 0;
+        expected.saved = expected.frame_bytes = expected.full_slots = expected.whole_slots = expected.static_text_slots = expected.borrowed_span_words = expected.packed_slots = expected.view_list_slots = expected.unique_packed_slots = expected.call_stack_bytes = 0;
         expected.reads_cpu = 0;
         assign_storage(&expected, program);
         if (expected.saved != i->saved || expected.frame_bytes != i->frame_bytes ||
             expected.full_slots != i->full_slots || expected.whole_slots != i->whole_slots ||
-            expected.static_text_slots != i->static_text_slots || expected.borrowed_span_words != i->borrowed_span_words || expected.packed_slots != i->packed_slots || expected.view_list_slots != i->view_list_slots || expected.unique_view_list_slots != i->unique_view_list_slots || expected.call_stack_bytes != i->call_stack_bytes || expected.reads_cpu != i->reads_cpu ||
+            expected.static_text_slots != i->static_text_slots || expected.borrowed_span_words != i->borrowed_span_words || expected.packed_slots != i->packed_slots || expected.view_list_slots != i->view_list_slots || expected.unique_packed_slots != i->unique_packed_slots || expected.call_stack_bytes != i->call_stack_bytes || expected.reads_cpu != i->reads_cpu ||
             memcmp(expected.storage, i->storage, (size_t)i->slots * sizeof(Storage)))
             fatal("restored register layout differs from fresh allocation");
     }

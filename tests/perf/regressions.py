@@ -35,6 +35,30 @@ def workloads(size):
     checksum = (index_total * 1664525 + selected * 1013904223) & 0x7fffffff
     text_chunks = max(1, size // 4)
     return {
+        "native-borrowed-input-split": Case(f"""
+text=read_line(stdin,max={4*text_chunks})
+parts=text.split(",")
+alias=parts
+print(parts.len(),alias[0],alias[-2])
+""", f"{2*text_chunks+1} a b\n".encode(), b"a,b,"*text_chunks+b"\n"),
+        "native-borrowed-input-join": Case(f"""
+text=read_line(stdin,max={4*text_chunks})
+parts=text.split(",")
+result=parts.join("/")
+print(result.len(),result[0],result[-1])
+""", f"{4*text_chunks} 97 47\n".encode(), b"a,b,"*text_chunks+b"\n"),
+        "native-borrowed-input-lines16": Case(f"""
+text=utf16(read_line(stdin,max={6*text_chunks}))
+parts=text.lines()
+print(parts.len(),utf8(parts[0]),utf8(parts[-1]))
+""", f"{2*text_chunks} a b\n".encode(), "a\u0085b\u0085".encode()*text_chunks+b"\n"),
+        "unique-scalar-mutation": Case("""
+n=read_int(stdin)
+list(int64) values=[]
+for i in 1..n { values.append((int64)i) }
+for i in 0..values.len()-1 { values[i]+=1 }
+print(values.len(),values.sum())
+""", f"{size} {size*(size+3)//2}\n".encode(), f"{size}\n".encode()),
         "native-view-list-iteration": Case("""
 n=read_int(stdin)
 text="12,34,"*n+"56"
@@ -772,7 +796,7 @@ consume() {{
 consume()
 """, f"{(7 * loops) & 0x7fffffff}\n".encode(), "a𐐨b𐐨\n".encode()),
         "native-trim-frames": Case(f"""
-noinline clean(tainted str line) {{ return utf16(line).strip() }}
+noinline clean(tainted str line) {{ return copy(utf16(line).strip()) }}
 noinline measure(tainted utf16 text) {{ return text.strip(utf16("xy")).len() }}
 consume() {{
     line = read_line(stdin)
@@ -939,7 +963,7 @@ consume()
 """, f"{(5 * loops) & 0x7fffffff}\n".encode(), "é𐐨é𐐨é\n".encode()),
         "native-wide-slice-frames": Case(f"""
 noinline cut(tainted str line) {{
-    return utf16(line)[1:4]
+    return copy(utf16(line)[1:4])
 }}
 noinline measure(tainted utf16 text) {{
     return text.len() + text.count(utf16("𐐨"))

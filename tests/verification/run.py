@@ -119,6 +119,7 @@ def commands(tool, large):
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
                "--unwind", str(10 if large else 8), "--quiet",
                "-D", f"VIEW_OWNERSHIP_STEPS={8 if large else 6}", "tests/verification/text_view_list_ownership.c"]
+        yield [*checked, "tests/verification/unique_packed_ownership.c"]
         yield [*checked, "tests/verification/principal_spread.c"]
         yield [*checked, "tests/verification/principal_outputs.c"]
         yield [*checked, "tests/verification/principal_effects.c"]

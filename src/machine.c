@@ -1244,6 +1244,14 @@ static void write_element(Encoder *e, Instruction *op) {
         write_numeric(e, op->a, type, __builtin_ctz(element_bytes(type)), 0, false);
         return;
     }
+    if (op->op == SET && e->function->storage[op->dst].unique_owner) {
+        Type type = element(instruction_type(op->imm));
+        position(e, op, base);
+        memory(e, 0x8b, DX, base);
+        write_numeric(e, op->a, type, (int)__builtin_ctz(element_bytes(type)), ALLOCATION_HEADER,
+                      (op->imm & STREAM_STORE) != 0);
+        return;
+    }
     Cold *c = slow_path(e, op, R_OK);
     if (op->op == ROW_SET) {
         position(e, op, base);
@@ -1262,8 +1270,10 @@ static void write_element(Encoder *e, Instruction *op) {
     memory(e, 0x8b, DX, base + (list.list_home || list.slice_home ? 0 : 8));
     encode(e, 0x48, 0x85, 0xd2);
     branch(e, 0x84, &c->start);
-    encode(e, 0x83, 0x3a, 1);
-    branch(e, 0x85, &c->start);
+    if (!list.unique_owner) {
+        encode(e, 0x83, 0x3a, 1);
+        branch(e, 0x85, &c->start);
+    }
     if (list.slice_home) {
         stack_operand(e, 0x83, 7, base + 12, false);
         byte(e, 0);

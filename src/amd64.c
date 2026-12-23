@@ -1212,7 +1212,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (op->op == DROP && e->function->storage[op->dst].list_home) {
         if (op->pins) preserve_pins(e, op->pins, false);
         address(e, DI, op->dst);
-        invoke_helper(e, op, rt_drop_packed);
+        invoke_helper(e, op, e->function->storage[op->dst].unique_owner ? rt_drop_unique_packed : rt_drop_packed);
         return;
     }
     if (op->op == COPY && (e->function->storage[op->dst].list_home || e->function->storage[op->a].list_home)) {
@@ -1222,7 +1222,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (op->pins) preserve_pins(e, op->pins, false);
         address(e, DI, op->dst);
         address(e, SI, op->a);
-        invoke_helper(e, op, transfer ? rt_move_packed : rt_copy_packed);
+        if (destination.unique_owner != source.unique_owner || (destination.unique_owner && !transfer && op->a != op->dst))
+            fatal("unique scalar list copy must transfer ownership");
+        invoke_helper(e, op, destination.unique_owner ? rt_move_unique_packed : (transfer ? rt_move_packed : rt_copy_packed));
         unsigned length = e->function->storage[op->dst].length_reg;
         if (length) frame_access(e, 0x8b, length, displacement(e, op->dst) + 8);
         return;
@@ -1257,7 +1259,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         address(e, SI, op->dst);
         address(e, DX, op->a);
         load_constant(e, CX, (unsigned)op->imm);
-        invoke_helper(e, op, destination.slice_home ? rt_clone_slice : rt_clone_packed);
+        invoke_helper(e, op, destination.slice_home ? rt_clone_slice : destination.unique_owner ? rt_clone_unique_packed : rt_clone_packed);
         check(e, op->target);
         unsigned length = e->function->storage[op->dst].length_reg;
         if (length) frame_access(e, 0x8b, length, displacement(e, op->dst) + 8);
@@ -1269,7 +1271,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         runtime_context(e, op);
         address(e, SI, op->dst);
         load_constant(e, DX, (unsigned)op->imm);
-        invoke_helper(e, op, destination.slice_home ? rt_new_slice : rt_new_packed);
+        invoke_helper(e, op, destination.slice_home ? rt_new_slice : destination.unique_owner ? rt_new_unique_packed : rt_new_packed);
         check(e, op->target);
         unsigned length = e->function->storage[op->dst].length_reg;
         if (length) frame_access(e, 0x8b, length, displacement(e, op->dst) + 8);
@@ -1724,17 +1726,17 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     int mutated = packed_mutation_list(op);
     if (mutated && (e->function->storage[mutated].list_home || e->function->storage[mutated].slice_home)) {
         Storage home = e->function->storage[mutated];
-        unsigned layout = home.slice_home ? 1 : 0;
+        unsigned layout = home.slice_home ? 1 : home.unique_owner ? 2 : 0;
         if (home.slice_home && !home.packed) fatal("invalid static slice mutation");
-        static const size_t inserts[] = {rt_insert_packed, rt_insert_slice};
-        static const size_t removes[] = {rt_remove_packed, rt_remove_slice};
-        static const size_t pops[] = {rt_pop_packed, rt_pop_slice};
-        static const size_t reverses[] = {rt_reverse_packed, rt_reverse_slice};
-        static const size_t sorts[][2] = {
-            {rt_sort_packed8, rt_sort_slice8},
-            {rt_sort_packed16, rt_sort_slice16},
-            {rt_sort_packed32, rt_sort_slice32},
-            {rt_sort_packed64, rt_sort_slice64}
+        static const size_t inserts[] = {rt_insert_packed, rt_insert_slice, rt_insert_unique_packed};
+        static const size_t removes[] = {rt_remove_packed, rt_remove_slice, rt_remove_unique_packed};
+        static const size_t pops[] = {rt_pop_packed, rt_pop_slice, rt_pop_unique_packed};
+        static const size_t reverses[] = {rt_reverse_packed, rt_reverse_slice, rt_reverse_unique_packed};
+        static const size_t sorts[][3] = {
+            {rt_sort_packed8, rt_sort_slice8, rt_sort_unique_packed8},
+            {rt_sort_packed16, rt_sort_slice16, rt_sort_unique_packed16},
+            {rt_sort_packed32, rt_sort_slice32, rt_sort_unique_packed32},
+            {rt_sort_packed64, rt_sort_slice64, rt_sort_unique_packed64}
         };
         if (op->op == INSERT) runtime_scalar_context(e, op, op->a, op->b);
         else if (op->op == REMOVE) runtime_scalar_context(e, op, op->b, 0);
@@ -1767,17 +1769,20 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (packed_extension(op)) {
         Storage destination = e->function->storage[op->dst], source = e->function->storage[op->a];
         if ((destination.list_home || destination.slice_home) && (source.list_home || source.slice_home)) {
-            unsigned layout = destination.slice_home ? 1 : 0;
+            unsigned layout = destination.slice_home ? 1 : destination.unique_owner ? 2 : 0;
             if (destination.slice_home && !destination.packed)
                 fatal("invalid static slice extension");
-            static const size_t lists[] = {rt_extend_packed_list, rt_extend_slice_list};
+            static const size_t lists[] = {rt_extend_packed_list, rt_extend_slice_list, rt_extend_unique_packed_list};
             static const size_t views[] = {rt_extend_packed_view, rt_extend_slice_view};
             location(e, op->token);
             runtime_context(e, op);
             address(e, SI, op->dst);
             address(e, DX, op->a);
             load_constant(e, CX, (unsigned)op->imm);
-            if (source.slice_home) load_slice_width(e, 8, op->a);
+            if (source.slice_home) {
+                if (destination.unique_owner) fatal("unique list extension from an unresolved slice");
+                load_slice_width(e, 8, op->a);
+            }
             invoke_helper(e, op, source.slice_home ? views[layout] : lists[layout]);
             check(e, op->target);
             return;
@@ -2847,6 +2852,7 @@ static void cold_paths(Encoder *e) {
                 runtime_context(e, op);
                 load_constant(e, CX, (unsigned)op->imm);
                 invoke_helper(e, op, e->function->storage[op->dst].slice_home ? rt_push_slice :
+                                      e->function->storage[op->dst].unique_owner ? rt_push_unique_packed :
                                       e->function->storage[op->dst].list_home ? rt_push_packed : rt_push_bits);
             }
             check(e, op->target);
@@ -3013,7 +3019,7 @@ static void function(Encoder *e, Instance *i) {
     if (!borrow && i->arguments && !i->typed_register_arguments) encode(e, 0x48, 0x89, 0xde);
     if (frame && e->frame_base == BX) encode(e, 0x48, 0x89, 0xe3);
     _Static_assert(SLOT_SIZE == 32, "two 16-byte stores per frame slot");
-    unsigned text_slots = i->whole_slots + i->static_text_slots + 2 * (i->packed_slots + i->view_list_slots + i->unique_view_list_slots) + i->borrowed_span_words;
+    unsigned text_slots = i->whole_slots + i->static_text_slots + 2 * (i->packed_slots + i->view_list_slots + i->unique_packed_slots) + i->borrowed_span_words;
     if (leaf) {
         if (!borrow && i->arguments && !i->typed_arguments) {
             frame_access(e, 0x8d, DI, SLOT_SIZE);
@@ -3097,10 +3103,10 @@ static void function(Encoder *e, Instance *i) {
     } else {
         context(e);
         e->encoding = f->optimize_size ? ENCODE_SHORT : 0;
-        if (i->unique_view_list_slots) {
+        if (i->unique_packed_slots) {
             unsigned offset = (unsigned)packed_slot_offset(i->full_slots, i->whole_slots, i->packed_slots + i->view_list_slots);
             frame_access(e, 0x8d, DI, offset);
-            load_constant(e, SI, i->unique_view_list_slots);
+            load_constant(e, SI, i->unique_packed_slots);
             helper(e, rt_release_unique_packed_frame);
             context(e);
         }

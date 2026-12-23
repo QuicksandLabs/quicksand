@@ -120,6 +120,26 @@ int rt_new_packed(State *s, PackedList *dst, unsigned info) {
     return OK;
 }
 
+int rt_new_unique_packed(State *s, PackedList *dst, unsigned info) {
+    size_t capacity = list_reserve(info), width = element_bytes(element(instruction_type(info)));
+    if (capacity > MAX_LENGTH) return failure(s, E_MEMORY);
+    Allocation *owner = capacity ? acquire(s, capacity * width) : NULL;
+    if (capacity && !owner) return failure(s, E_MEMORY);
+    release_unique_packed(*dst);
+    *dst = (PackedList){.allocation = owner};
+    return OK;
+}
+
+int rt_clone_unique_packed(State *s, PackedList *dst, const PackedList *src, Type type) {
+    size_t length = src->length, width = element_bytes(element(type));
+    Allocation *owner = length ? acquire(s, length * width) : NULL;
+    if (length && !owner) return failure(s, E_MEMORY);
+    if (length) move_bytes(owner->data, packed_data(src), length * width);
+    release_unique_packed(*dst);
+    *dst = (PackedList){owner, length};
+    return OK;
+}
+
 int rt_new_slice(State *s, PackedSlice *dst, unsigned info) {
     size_t capacity = list_reserve(info), width = element_bytes(element(instruction_type(info)));
     if (capacity > MAX_LENGTH) return failure(s, E_MEMORY);
@@ -171,6 +191,39 @@ static int packed_room(State *s, Allocation **home, size_t length, size_t offset
     if (length) move_bytes(fresh->data, owner->data + offset, length * width);
     release_packed_owner(owner);
     *home = fresh;
+    return OK;
+}
+
+static int unique_packed_room(State *s, PackedList *list, size_t extra, size_t width) {
+    if (!extra) return OK;
+    size_t needed = list->length + extra;
+    if (needed > MAX_LENGTH) return failure(s, E_MEMORY);
+    Allocation *owner = list->allocation;
+    if (owner && needed * width <= payload_bytes(owner)) return OK;
+    size_t available = available_heap(s);
+    bool remap = !s->region && owner && direct_block(owner);
+    if (remap) available += allocated_bytes(owner);
+    size_t capacity = packed_capacity(list->length, extra, width, available);
+    if (remap) {
+        Allocation *grown = grow_direct(s, owner, capacity * width);
+        if (!grown) return failure(s, E_MEMORY);
+        list->allocation = grown;
+        return OK;
+    }
+    Allocation *fresh = acquire(s, capacity * width);
+    if (!fresh) return failure(s, E_MEMORY);
+    if (list->length) move_bytes(fresh->data, owner->data, list->length * width);
+    release_unique_packed(*list);
+    list->allocation = fresh;
+    return OK;
+}
+
+int rt_push_unique_packed(State *s, PackedList *list, uint64_t bits, Type type) {
+    Type item = element(type);
+    size_t width = element_bytes(item);
+    if (unique_packed_room(s, list, 1, width)) return ERROR;
+    store_scalar_cell(list->allocation->data + list->length * width, bits, item);
+    ++list->length;
     return OK;
 }
 
@@ -370,6 +423,7 @@ int rt_reverse_##name(State *s, Home *home, Type type) { \
 
 PACKED_MUTATIONS(packed, PackedList, packed_mutation_room)
 PACKED_MUTATIONS(slice, PackedSlice, slice_mutation_room)
+PACKED_MUTATIONS(unique_packed, PackedList, unique_packed_room)
 
 #define PACKED_EXTRA(name, Home, room) \
 int rt_extend_##name##_list(State *s, Home *home, const PackedList *source, Type type) { \
@@ -401,6 +455,16 @@ int rt_extend_##name##_view(State *s, Home *home, const void *source, Type type,
 PACKED_EXTRA(packed, PackedList, packed_mutation_room)
 PACKED_EXTRA(slice, PackedSlice, slice_mutation_room)
 
+int rt_extend_unique_packed_list(State *s, PackedList *home, const PackedList *source, Type type) {
+    size_t count = source->length;
+    if (!count) return OK;
+    size_t width = element_bytes(element(type));
+    if (unique_packed_room(s, home, count, width)) return ERROR;
+    move_bytes(home->allocation->data + home->length * width, source->allocation->data, count * width);
+    home->length += count;
+    return OK;
+}
+
 #define PACKED_SORT(name, Home, room, lane, width) \
 int rt_sort_##name##lane(State *s, Home *home, Type type) { \
     if (home->length < 2) return OK; \
@@ -417,6 +481,7 @@ PACKED_SORT(name, Home, room, 64, 8)
 
 PACKED_SORT_WIDTHS(packed, PackedList, packed_mutation_room)
 PACKED_SORT_WIDTHS(slice, PackedSlice, slice_mutation_room)
+PACKED_SORT_WIDTHS(unique_packed, PackedList, unique_packed_room)
 
 typedef struct {
     const unsigned char *data;

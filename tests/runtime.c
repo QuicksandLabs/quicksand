@@ -2053,6 +2053,41 @@ static void fixed_arrays(State *s) {
     assert(!s->heap);
 }
 
+static void unique_scalar_lists(State *s) {
+    size_t baseline = s->heap, prior = *heap_limit(s);
+    Type type = LIST | I32;
+    PackedList list = {0}, clone = {0};
+    assert(!rt_new_unique_packed(s, &list, type));
+    for (uint64_t i = 1; i <= 4; ++i) assert(!rt_push_unique_packed(s, &list, i, type));
+    assert(!rt_reverse_unique_packed(s, &list, type));
+    assert(!rt_insert_unique_packed(s, &list, 0, 7, type));
+    assert(rt_pop_unique_packed(s, &list, type).bits == 1);
+    assert(rt_remove_unique_packed(s, &list, 1, type).bits == 4);
+    assert(!rt_sort_unique_packed32(s, &list, type));
+    assert(list.length == 3 && scalar_cell_bits(list.allocation->data, I32) == 2 &&
+           scalar_cell_bits(list.allocation->data + 8, I32) == 7);
+    assert(!rt_extend_unique_packed_list(s, &list, &list, type));
+    assert(list.length == 6 && scalar_cell_bits(list.allocation->data + 12, I32) == 2);
+    assert(!rt_clone_unique_packed(s, &clone, &list, type));
+    assert(clone.allocation != list.allocation && clone.length == list.length);
+    size_t capacity = payload_bytes(list.allocation) / 4;
+    while (list.length < capacity) assert(!rt_push_unique_packed(s, &list, 8, type));
+    size_t used = s->heap, length = list.length;
+    Allocation *owner = list.allocation;
+    *heap_limit(s) = used;
+    assert(rt_push_unique_packed(s, &list, 8, type) == ERROR && s->problem == E_MEMORY);
+    assert(list.allocation == owner && list.length == length && s->heap == used);
+    rt_catch(s, NULL);
+    assert(!rt_reverse_unique_packed(s, &list, type));
+    assert(rt_pop_unique_packed(s, &list, type).reason == R_OK);
+    assert(rt_remove_unique_packed(s, &list, list.length, type).reason == P_INDEX);
+    rt_catch(s, NULL);
+    *heap_limit(s) = prior;
+    rt_drop_unique_packed(&clone);
+    rt_drop_unique_packed(&list);
+    assert(s->heap == baseline);
+}
+
 static void packed_lists(State *s) {
     for (Type t = BOOL; t <= F64; ++t) {
         Type list = t | LIST;
@@ -4015,6 +4050,7 @@ int main(void) {
     stack_packs(&s);
     fixed_arrays(&s);
     packed_lists(&s);
+    unique_scalar_lists(&s);
     packed_list_layout(&s);
     scalar_list_search();
     scalar_list_mutations();

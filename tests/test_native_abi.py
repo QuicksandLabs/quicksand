@@ -210,6 +210,28 @@ print(parts[0],parts[1])
         asm=self.command("build", "--no-cache", "--asm").stdout
         self.assertNotIn(b"<rt_split_view_list", asm)
 
+    def test_unique_scalar_array_has_no_reference_check(self):
+        self.source("""
+n=read_int(stdin)
+list(int) values=[]
+for i in 1..n { values.append(i) }
+values[0]=9
+values.reverse()
+values.insert(0,7)
+print(values.pop(),values)
+""")
+        self.assertEqual(self.command("run", stdin=b"4\n").stdout, b"9 [7, 4, 3, 2]\n")
+        self.assertIn(b"OutOfBounds", self.command("run", stdin=b"0\n",status=1).stderr)
+        listing = self.command("build", "--no-cache", "--asm").stdout
+        for helper in (b"rt_new_unique_packed", b"rt_push_unique_packed", b"rt_reverse_unique_packed",
+                       b"rt_insert_unique_packed", b"rt_pop_unique_packed", b"rt_drop_unique_packed",
+                       b"rt_release_unique_packed_frame"):
+            self.assertIn(b"<" + helper + b">", listing)
+        self.assertNotIn(b"<rt_set_packed>", listing)
+        self.assertNotIn(b"<rt_copy_packed>", listing)
+        main = re.split(rb"\n[A-Za-z_][A-Za-z_0-9]*:\n", listing.split(b"main:\n",1)[1],maxsplit=1)[0]
+        self.assertNotIn(b"833a01", main)
+
     def test_empty_input_split_view(self):
         self.source("""
 text=read_line(stdin)
