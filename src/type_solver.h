@@ -75,7 +75,7 @@ typedef struct TypeOperation {
     union { const Function *requirement; struct Unit *quantity_unit; };
     const TypeTermId *arguments;
     unsigned count;
-    bool binary, formatting, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved, quantity_conversion, indexed_address, structural_method, contextual_join, text_conversion;
+    bool binary, formatting, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved, quantity_conversion, indexed_address, structural_method, contextual_join, text_conversion, intrinsic_call;
     uint8_t unit_mode;
     struct TypeOperation *next;
 } TypeOperation;
@@ -223,6 +223,8 @@ TypeTermId type_method_requirement(TypeSolver *s, TypeTermId receiver, const Typ
 TypeTermId type_method_operation(TypeSolver *s, TypeTermId receiver, const TypeTermId *args,
                                  unsigned count, Module *module, Token *method, Token *site);
 TypeTermId type_cast_operation(TypeSolver *s, TypeTermId value, Type target, Module *module, Token *site);
+TypeTermId type_intrinsic_operation(TypeSolver *s, unsigned kind, const TypeTermId *args, unsigned count,
+                                    Module *module, Token *site);
 TypeTermId type_format_operation(TypeSolver *s, TypeTermId value, Type target, Module *module, Token *site);
 TypeTermId type_text_conversion(TypeSolver *s, TypeTermId value, Type target, Module *module, Token *site);
 TypeTermId type_address_operation(TypeSolver *s, TypeTermId value, bool read_only, Module *module, Token *site);

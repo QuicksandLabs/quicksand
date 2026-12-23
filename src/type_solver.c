@@ -1,5 +1,6 @@
 #include "type_solver.h"
 #include "context_db.h"
+#include "native_ops.h"
 #include "type_relation_bits.h"
 #include "principal_effects.h"
 #include "principal_spread.h"
@@ -646,6 +647,19 @@ TypeTermId type_operator(TypeSolver *s, Operator op, TypeTermId left, TypeTermId
     return operation->result;
 }
 
+TypeTermId type_intrinsic_operation(TypeSolver *s, unsigned kind, const TypeTermId *args, unsigned count,
+                                    Module *module, Token *site) {
+    if (!count || count > 3) fatal("invalid intrinsic argument count");
+    TypeTermId result = type_operator(s, POS, args[0], count > 1 ? args[1] : 0, count > 1, module, site);
+    TypeTermId *operands = allocate(count * sizeof(*operands));
+    memcpy(operands, args, count * sizeof(*operands));
+    s->last_operation->arguments = operands;
+    s->last_operation->count = count;
+    s->last_operation->intrinsic_call = true;
+    s->last_operation->unit_mode = (uint8_t)kind;
+    return result;
+}
+
 TypeTermId type_quantity_to(TypeSolver *s, TypeTermId receiver, Unit *unit, unsigned mode, Module *module, Token *site) {
     TypeTermId result = type_operator(s, POS, receiver, 0, false, module, site);
     s->last_operation->quantity_conversion = true;
@@ -783,7 +797,8 @@ const TypeOperation *type_operations(const TypeSolver *s) {
 
 void type_check_operators(TypeSolver *s, bool latent, EffectRowId row) {
     for (const TypeOperation *operation = s->operations; operation; operation = operation->next)
-        if (!operation->solved && !(latent && operation->has_evaluation && operation->evaluation == row)) unsupported(operation->site, operation->index_read ?
+        if (!operation->solved && !(latent && operation->has_evaluation && operation->evaluation == row)) unsupported(operation->site, operation->intrinsic_call ?
+            "this unresolved math intrinsic in principal inference" : operation->index_read ?
             "this unresolved get operator [] in principal inference" : operation->index_write ?
             "this unresolved set operator [] in principal inference" : operation->method ?
             "this unresolved method in principal inference" : operation->cast_target ?
@@ -1079,7 +1094,38 @@ static Ref quantity_operand(const TypeSolver *s, TypeTermId term, Type type, Typ
     return value;
 }
 
+static Type intrinsic_representation(const TypeSolver *s, const TypeOperation *op, Type *operand_type) {
+    Intrinsic kind = (Intrinsic)op->unit_mode;
+    unsigned first = kind == SELECT_VALUE;
+    Type condition = first ? type_single_atom(s, op->arguments[0]) : UNKNOWN;
+    if (first && (!condition || mask_type(condition))) return UNKNOWN;
+    Type type = UNKNOWN;
+    bool real = kind == SQUARE_ROOT || kind == FUSED_MULTIPLY_ADD;
+    for (unsigned j = first; j < op->count; ++j) {
+        const TypeTerm *term = type_term(s, op->arguments[j]);
+        if (term->kind == LITERAL_SHAPE) continue;
+        Type actual = type_single_atom(s, op->arguments[j]);
+        if (!actual || vector_type(actual) || mask_type(actual)) return UNKNOWN;
+        if (actual == NEVER) return NEVER;
+        type = type_concrete_join(type, actual, op->site);
+    }
+    for (unsigned j = first; j < op->count; ++j) {
+        const TypeTerm *term = type_term(s, op->arguments[j]);
+        if (term->kind != LITERAL_SHAPE) continue;
+        Type context = type ? type : real ? F64 : UNKNOWN;
+        Node *literal = term->literal;
+        Token *number = literal->kind == UNARY ? literal->a->token : literal->token;
+        if (number->kind == REAL && integer(context)) context = UNKNOWN;
+        Type actual = parse_literal(literal, context, UNKNOWN).type;
+        type = type_concrete_join(type, actual, op->site);
+    }
+    if (!type) return UNKNOWN;
+    if (operand_type) *operand_type = type;
+    return math_scalar_type(op->site, kind, type, condition);
+}
+
 static Type operator_representation(const TypeSolver *s, const TypeOperation *op) {
+    if (op->intrinsic_call) return intrinsic_representation(s, op, NULL);
     if (op->contextual_join) {
         const TypeTerm *a = type_term(s, op->left), *b = type_term(s, op->right);
         bool a_literal = a->kind == LITERAL_SHAPE, b_literal = b->kind == LITERAL_SHAPE;
@@ -1226,7 +1272,7 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
 }
 
 static Function *body_operator_candidate(const TypeSolver *s, const TypeOperation *op, Type *arguments) {
-    if (op->method || op->index_read || op->index_write || op->cast_target || op->formatting || op->range || op->address || op->predicate_join || op->generator_sum || op->quantity_conversion || op->contextual_join) return NULL;
+    if (op->method || op->index_read || op->index_write || op->cast_target || op->formatting || op->range || op->address || op->predicate_join || op->generator_sum || op->quantity_conversion || op->contextual_join || op->intrinsic_call) return NULL;
     Type left = type_single_atom(s, op->left);
     Type right = op->binary ? type_single_atom(s, op->right) : UNKNOWN;
     left = refined_value((Ref){.type = left}).type;
@@ -1417,6 +1463,11 @@ static bool solve_operations(TypeSolver *s, bool provisional) {
         if (!result) {
             if (solve_operator_body(s, op)) return true;
             continue;
+        }
+        if (op->intrinsic_call && op->has_evaluation && result != NEVER) {
+            Type operands = UNKNOWN;
+            (void)intrinsic_representation(s, op, &operands);
+            type_reason_defer(s, op->evaluation, math_scalar_reasons((Intrinsic)op->unit_mode, operands));
         }
         if (op->generator_sum && integer(result) && !(result & WRAP))
             type_reason_add(s, op->evaluation, 1u << P_OVERFLOW);
@@ -2415,6 +2466,8 @@ void type_solve(TypeSolver *s) {
     // change the representation assumed when its operators were discharged.
     for (const TypeOperation *op = s->operations; op; op = op->next) {
         if (!op->solved) {
+            if (op->intrinsic_call && op->has_evaluation)
+                type_effect_add(s, op->evaluation, 0, true);
             Type receiver = op->method && op->requirement ? type_single_atom(s, op->left) : UNKNOWN;
             if (receiver && receiver != NEVER)
                 error(op->site, "%s does not satisfy the method bound '%s'", type_string(receiver), op->method->text);

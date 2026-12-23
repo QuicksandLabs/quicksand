@@ -6,6 +6,49 @@ class PrincipalInference(CompilerCase):
         self.source(source)
         return self.command("lower", "--principal", name, status=status)
 
+    def test_cpu_profile_specializations_and_internal_library_functions_infer_results(self):
+        self.source("""
+bits(int n) { return popcount(n) }
+scaled(int n) { return target.vector.bytes + (uint64)bits(n) }
+leaf(int n) target(v4, v3, v2, default) { return scaled(n) }
+identity() { return target.arch == "x86_64" && target.os == "linux" }
+print(dispatch(v4, v3, v2, default) { scaled(1) }, leaf(3), identity())
+""")
+        for level, expected in ((1, b"17 18 true\n"), (3, b"33 34 true\n")):
+            with self.subTest(level=level):
+                target = f"--target=x86-64-v{level}"
+                self.assertEqual(self.command("run", target, "--require-algebraic-result").stdout, expected)
+                self.command("build", target, "--no-type-seed", "--no-cache")
+                reference = (self.work / "main").read_bytes()
+                self.command("build", target, "--require-algebraic-result", "--no-cache")
+                self.assertEqual(reference, (self.work / "main").read_bytes())
+        self.source("""
+private identity(int x) { return x }
+int api(int x) { return identity(x) }
+""")
+        self.command("build", "--lib", "shared", "main.q", "-o", "libapi.so", "--require-algebraic-result")
+        self.assertIn(b"identity: algebraic result int", self.command(
+            "build", "--lib", "shared", "main.q", "-o", "libapi.so", "--inference-all").stdout)
+
+    def test_scalar_math_intrinsics_constrain_width_and_outcomes(self):
+        self.source("""
+#import <math>
+counts(uint64 x) { return popcount(x), math.lzcnt(x), tzcnt(x) }
+arithmetic(int8 x) { return saturating_add(x, 3), wrapping_add(x, 2), checked_add(x, 3) ?? (int8)0 }
+roots(double x) { return sqrt(x), isqrt(x) ?? 0 }
+choose(bool flag, uint16 x) { return select(flag, x, 0) }
+product(uint64 x, uint64 y) { return mulhi(x, y) }
+print(counts(16), arithmetic(126), roots(9.0), choose(false, 17), product(4294967296, 4294967296))
+""")
+        expected = b"(1, 59, 4) (127, -128, 0) (3.0, 3) 0 1\n"
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, expected)
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        report = self.report("try_add(int8 x) { return checked_add(x, 1) }", "try_add").stdout
+        self.assertIn(b"deferred reasons none", report)
+
     def test_closed_scalar_summaries_preserve_typed_and_builtin_outcomes(self):
         self.source("""
 struct Bad { int code }

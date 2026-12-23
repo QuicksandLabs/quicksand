@@ -366,6 +366,7 @@ Ref field_value(Check *s, Ref base, Token *name);
 Type stored_type(Check *s, Node *n);
 Ref measure_value(Check *s, Node *n);
 Ref machine_field(Check *s, Node *n);
+Type machine_field_type(Node *n);
 Ref system_comparison(Check *s, Node *n);
 void comptime_step(Check *s, Node *n);
 Ref comptime_value(Check *s, Node *n, Type expected);

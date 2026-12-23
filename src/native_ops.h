@@ -16,6 +16,10 @@ typedef enum {
 } Intrinsic;
 
 Reason scalar_intrinsic(Intrinsic kind, Type type, uint64_t x, uint64_t y, uint64_t z, uint64_t *out);
+Intrinsic math_intrinsic_kind(Token *name);
+unsigned math_intrinsic_arity(Intrinsic kind);
+Type math_scalar_type(Token *name, Intrinsic kind, Type operands, Type condition);
+unsigned math_scalar_reasons(Intrinsic kind, Type operands);
 
 enum { VECTOR_SUM, VECTOR_ANY, VECTOR_ALL };
 

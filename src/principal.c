@@ -9,6 +9,7 @@
 #include "members.h"
 #include "parallel_loop.h"
 #include "native_pins.h"
+#include "native_ops.h"
 #include <string.h>
 
 #include "type_solver.h"
@@ -380,6 +381,21 @@ static bool builtin_named(Function *f, const FlowBinding *locals, Node *n, const
     for (Import *it = module->imports; it; it = it->next)
         if (!it->qualified && is(it->alias, name_text)) return false;
     return true;
+}
+
+static Token *principal_math_member(const PrincipalScope *scope, Node *n) {
+    if ((n->kind != CALL && n->kind != METHOD) || n->a->kind != IDENT || n->a->type) return NULL;
+    Token *receiver = n->a->token;
+    Token *name = n->kind == METHOD ? n->name : receiver;
+    if (!math_member(name) || scope_parameter(scope->function, receiver) >= 0 ||
+        local_binding(scope->locals, receiver)) return NULL;
+    if (builtin_named(scope->function, scope->locals, n, name->text)) return name;
+    if (n->kind == CALL && (resolve(scope->function->module, receiver) || type_call_name(scope->function, receiver) ||
+                           find_record(scope->function->module, receiver))) return NULL;
+    for (Import *import = scope->function->module->imports; import; import = import->next)
+        if (import->qualified == (n->kind == METHOD) && import->standard &&
+            is(import->standard, "math") && is(import->alias, receiver->text)) return name;
+    return NULL;
 }
 
 static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth);
@@ -1790,6 +1806,10 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         type_effect_add(s->solver, scope->effects, 0, true);
         return result;
     }
+    case CPU_DISPATCH:
+        // One lexical expression is checked on every selected profile.
+        // Hardware facilities affect instruction selection, not its type.
+        return expression_type(s, scope, n->b, depth + 1);
     case ISEL: case HOIST:
         // Requested encoding or placement does not alter the source type.
         // Concrete lowering still verifies applicability and safe motion.
@@ -1805,6 +1825,13 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         return value;
     }
     case FIELD: {
+        Node *root = n;
+        while (root->kind == FIELD) root = root->a;
+        if (root->kind == IDENT && scope_parameter(scope->function, root->token) < 0 &&
+            !local_binding(scope->locals, root->token)) {
+            Type machine = machine_field_type(n);
+            if (machine) return type_atom(s->solver, machine, n->token);
+        }
         bool indirect = n->a->kind == DEREFERENCE;
         unsigned receiver = expression_type(s, scope, indirect ? n->a->a : n->a, depth + 1);
         unsigned result = type_variable(s->solver, n->token);
@@ -1836,6 +1863,21 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         }
         TypeTermId database_result;
         if (principal_database_call(s, scope, n, depth, &database_result)) return database_result;
+        Token *math = principal_math_member(scope, n);
+        if (math) {
+            Intrinsic kind = math_intrinsic_kind(math);
+            unsigned arity = math_intrinsic_arity(kind), count = 0;
+            TypeTermId args[3];
+            for (Node *arg = n->b; arg; arg = arg->next) {
+                if (arg->name || arg->mode || count >= arity)
+                    error(math, "%s requires %u positional arguments", math->text, arity);
+                args[count++] = expression_type(s, scope, arg->a, depth + 1);
+            }
+            if (count != arity) error(math, "%s requires %u positional arguments", math->text, arity);
+            TypeTermId result = type_intrinsic_operation(s->solver, kind, args, count, scope->function->module, math);
+            type_operator_effect_row(s->solver, scope->effects);
+            return result;
+        }
         if (n->kind == METHOD && reverse_iterator_expression(n)) {
             if (n->b) error(n->name, "reverse_iter expects no arguments");
             TypeTermId item = principal_element(s, scope, n->a, NULL, depth + 1);
@@ -2628,8 +2670,9 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             if (type == flow_unknown) return (ResultFlow){0};
             merge_result(driver, driver_state, &flow, type, n->token);
             flow.complete = true;
-        } else if ((n->kind == BLOCK && !n->mode) || n->kind == SELECTION_BLOCK || n->kind == ENCODING_BLOCK) {
-            Node *nested = n->kind == BLOCK ? n->a : n->a->a;
+        } else if ((n->kind == BLOCK && !n->mode) || n->kind == SELECTION_BLOCK || n->kind == ENCODING_BLOCK ||
+                   (n->kind == CPU_DISPATCH && n->b->kind == BLOCK)) {
+            Node *nested = n->kind == BLOCK ? n->a : n->kind == CPU_DISPATCH ? n->b->a : n->a->a;
             ResultFlow block = collect_flow(driver, driver_state, function, bindings, nested, depth + 1, loops);
             if (!block.valid) return (ResultFlow){0};
             if (block.returned) merge_result(driver, driver_state, &flow, block.result, n->token);
@@ -3673,7 +3716,7 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
     uint64_t dimensions;
     if (!supported_principal_scheme(f, &dimensions) ||
         (f->result && f->result != VOID && !principal_atom(f->result) && !callable_view_rule(f->result)) ||
-        (!captures && f->captures) || (f->result_names && !outputs) || f->targets ||
+        (!captures && f->captures) || (f->result_names && !outputs) ||
         (f->constraint && (f->constraint->settings || f->constraint->mocks)) ||
         f->count > MAX_ARGS)
         unsupported(f->name, "this declaration in principal inference");
@@ -4352,12 +4395,10 @@ Type principal_result_seed(Program *p, Function *f, const Type *args, const Type
                            Context *context, bool *recursive, const char **gap) {
     *recursive = false;
     if (gap) *gap = NULL;
-    if (p->skip_type_seed || context_has_mocks(context) || p->library || p->cpu_regions ||
+    if (p->skip_type_seed || context_has_mocks(context) ||
         f->implicit || f->test || f->result || (f->scheme && f->scheme->result)) {
         if (gap) *gap = p->skip_type_seed ? "disabled by --no-type-seed" :
             context_has_mocks(context) ? "mocked call replacement is not inferred by the principal pass" :
-            p->library ? "library specialization is not inferred by the principal pass" :
-            p->cpu_regions ? "CPU-region specialization is not inferred by the principal pass" :
             "declaration outside the current principal result inference";
         return UNKNOWN;
     }
@@ -4462,7 +4503,7 @@ void principal_type(Program *p, const char *name) {
     }
     for (const TypeOperation *op = type_operations(s->solver); op; op = op->next) {
         if (op->solved) continue;
-        const char *kind = op->method ? "method" : op->text_conversion ? "text conversion" : op->cast_target ? "cast" : op->formatting ? "format" :
+        const char *kind = op->intrinsic_call ? "intrinsic" : op->method ? "method" : op->text_conversion ? "text conversion" : op->cast_target ? "cast" : op->formatting ? "format" :
                            op->range ? "range" : op->address ? "borrow" : op->predicate_join ? "predicate" :
                            op->contextual_join ? "contextual join" : op->generator_sum ? "reduction" : op->quantity_conversion ? "unit conversion" : "operator";
         const char *label_text = op->method ? op->method->text : op->cast_target ? type_string(op->cast_target) : op->quantity_conversion ? unit_name(op->quantity_unit) : op->site->text;
