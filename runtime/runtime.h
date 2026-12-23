@@ -826,6 +826,10 @@ NATIVE_REPLACE_PROTO(16)
 int rt_validate_span(State *s, const unsigned char *data, size_t length, Type type);
 int rt_validate_span_target(State *s, const unsigned char *data, size_t length, Type type);
 int rt_validate_span_auto(State *s, const unsigned char *data, size_t length, Type type);
+int rt_reversed(State *s, Value *dst, Value *v, Value *arg, unsigned info);
+int rt_reverse_native_byte(State *s, unsigned char **dst, const unsigned char *data, size_t length);
+int rt_reverse_native8(State *s, unsigned char **dst, const unsigned char *data, size_t length);
+int rt_reverse_native16(State *s, unsigned char **dst, const unsigned char *data, size_t length);
 int rt_case_native_byte(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper);
 int rt_case_native8(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper);
 int rt_case_native16(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper);

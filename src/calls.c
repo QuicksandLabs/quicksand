@@ -9,6 +9,7 @@
 #include "context_db.h"
 #include "usage.h"
 #include "copy_snapshot.h"
+#include "text_reverse.h"
 #include <string.h>
 
 static Type aggregate_context(Check *s, Function *f, Node *arg, int first, int at, int position) {
@@ -1222,6 +1223,19 @@ Ref call(Check *s, Node *n, Type expected) {
 
 static Ref string_method(Check *s, Node *n, Ref v) {
     Token *t = n->name;
+    if (is(t, "reversed") && string(v.type)) {
+        if (n->b) error(t, "expected no arguments");
+        if (v.known && !s->unevaluated) {
+            size_t length = v.text->imm, width = text_width(v.type);
+            constant_work(s, t, length * width);
+            unsigned char *data = allocate(length * width + width);
+            reverse_text(data, (const unsigned char *)v.text->text, length, v.type);
+            return text_value(s, t, v.type, (char *)data, length);
+        }
+        int dst = slots(s, t, 1);
+        fallible(s, emit(s, t, STRING_OP, dst, v.slot, 0, TEXT_REVERSED | (v.type << 8)), ERROR);
+        return reference(dst, v.type);
+    }
     static const char *const names[] = {
         "upper", "lower", "strip", "lstrip", "rstrip", "startswith", "endswith",
         "split", "join", "replace", "lines"
@@ -1533,6 +1547,19 @@ Ref method(Check *s, Node *n, Type expected) {
     int dst = slots(s, t, 1);
     if (list_depth(v.type) > 1 && is(t, "sort"))
         error(t, "ordering is not defined for %s", type_string(element(v.type)));
+    if (is(t, "reversed") && (v.type & LIST)) {
+        if (n->b) error(t, "expected no arguments");
+        Record *row = row_record(v.type);
+        Ref result = reference(dst, v.type);
+        if (row) {
+            fallible(s, row_instruction(s, t, row, ROW_CLONE, dst, v.slot, 0, 0), ERROR);
+            fallible(s, row_update(s, t, result, REVERSE, 0, 0, 0), ERROR);
+        } else {
+            fallible(s, emit(s, t, CLONE, dst, v.slot, 0, v.type), ERROR);
+            fallible(s, emit(s, t, REVERSE, dst, 0, 0, v.type), ERROR);
+        }
+        return result;
+    }
     if (is(t, "sorted")) {
         sort_options(s, t, n->b, v.type);
         Record *row = row_record(v.type);

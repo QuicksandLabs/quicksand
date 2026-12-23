@@ -698,6 +698,10 @@ static bool transfer(Proof *p, Instruction *op) {
         return make_text(p, dst, (size_t)(a->extent - 1) * (wide_string(type) ? 1 : 3),
                          text_width(type), false);
     case STRING_OP:
+        if (type == TEXT_REVERSED) {
+            Type encoding = (Type)(op->imm >> 8);
+            return a->extent && make_text(p, dst, a->extent - 1, text_width(encoding), false);
+        }
         if (type == UPPER || type == LOWER) {
             size_t count = a->extent ? a->extent - 1 : 0;
             Type encoding = (Type)(op->imm >> 8);

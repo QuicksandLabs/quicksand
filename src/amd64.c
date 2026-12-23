@@ -818,6 +818,7 @@ static size_t select_helper(Encoder *e, Instruction *op, size_t fallback) {
         default: return wide_string(item) ? rt_sort_wide : rt_sort_text;
         }
     case STRING_OP: {
+        if (type == TEXT_REVERSED) return rt_reversed;
         if (type >= STRIP && type <= RSTRIP) {
             if (op->b) return rt_strip_set;
             Type text = unqualified(op->imm >> 8);
@@ -1381,6 +1382,18 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         copy.reasons = 0;
         copy.native = false;
         emit_operation(e, &copy, false);
+        return;
+    }
+    if (op->op == STRING_OP && (op->imm & 255) == TEXT_REVERSED && !op->b && !op->c &&
+        e->function->storage[op->dst].text_home == TEXT_HOME_OWNED) {
+        if (!e->function->storage[op->a].text_home) fatal("invalid native reverse source");
+        Type type = unqualified((Type)(op->imm >> 8));
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        text_span_words(e, op->a, DX, CX);
+        invoke_helper(e, op, type == UTF16 ? rt_reverse_native16 : type == UTF8 ? rt_reverse_native8 : rt_reverse_native_byte);
+        check(e, op->target);
         return;
     }
     if (op->op == STRING_OP && (op->imm & 255) <= LOWER && !op->b && !op->c &&

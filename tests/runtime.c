@@ -1240,6 +1240,56 @@ static void native_cases(State *s) {
     }
 }
 
+static void native_reversals(State *s) {
+    static const uint32_t alphabet[] = {'a', 0, 0x7ff, 0x800, 0x301, 0x1f600, 0x10ffff};
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        Type type = mode == 0 ? STR : mode == 1 ? UTF8 : UTF16;
+        size_t width = mode == 2 ? 2 : 1;
+        int (*reverse)(State *, unsigned char **, const unsigned char *, size_t) =
+            mode == 0 ? rt_reverse_native_byte : mode == 1 ? rt_reverse_native8 : rt_reverse_native16;
+        unsigned char *native = NULL;
+        for (size_t trial = 0; trial <= sizeof(alphabet) / sizeof(*alphabet); ++trial) {
+            unsigned char input[32] = {0}, expected[32] = {0};
+            size_t n = 0, m = 0;
+            for (size_t j = 0; j < trial; ++j) {
+                uint32_t scalar = alphabet[j], rev = alphabet[trial - 1 - j];
+                if (mode == 0) {
+                    input[n++] = (unsigned char)scalar;
+                    expected[m++] = (unsigned char)rev;
+                } else if (mode == 1) {
+                    n += encode_utf8(input + n, scalar);
+                    m += encode_utf8(expected + m, rev);
+                } else {
+                    n += encode_utf16(input + n * 2, scalar);
+                    m += encode_utf16(expected + m * 2, rev);
+                }
+            }
+            assert(n == m && reverse(s, &native, input, n) == OK);
+            assert(whole_text_length(native) == n);
+            assert(!memcmp(whole_text_chars(native), expected, (n + 1) * width));
+            Value source = {.bits = (uintptr_t)input, .length = (int64_t)n, .stride = (int64_t)width}, generic = {0};
+            assert(rt_reversed(s, &generic, &source, NULL, (type << 8) | TEXT_REVERSED) == OK);
+            assert(generic.length == (int64_t)n && !memcmp(data(generic), expected, (n + 1) * width));
+            release(generic);
+            unsigned char *saved = native;
+            size_t limit = *heap_limit(s), used = s->heap;
+            *heap_limit(s) = used;
+            assert(reverse(s, &native, whole_text_chars(native), n) == ERROR);
+            assert(native == saved && s->heap == used && s->problem == E_MEMORY);
+            rt_catch(s, NULL);
+            *heap_limit(s) = limit;
+            unsigned char *alias = NULL;
+            rt_copy_whole_text(&alias, &native);
+            assert(reverse(s, &native, whole_text_chars(native), n) == OK);
+            assert(!memcmp(whole_text_chars(native), input, (n + 1) * width));
+            assert(!memcmp(whole_text_chars(alias), expected, (n + 1) * width));
+            rt_drop_whole_text(&alias);
+        }
+        rt_drop_whole_text(&native);
+        assert(!s->heap);
+    }
+}
+
 static void native_wide_views(State *s) {
     unsigned char *header = NULL;
     static const unsigned char input[] = {'a', 0xf0, 0x90, 0x90, 0xa8, 'b'};
@@ -3793,6 +3843,7 @@ int main(void) {
     native_wide_predicates(&s);
     native_wide_views(&s);
     native_cases(&s);
+    native_reversals(&s);
     native_validation(&s);
     native_trims(&s);
     native_replacements(&s);

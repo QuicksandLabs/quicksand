@@ -1,6 +1,7 @@
 #include "runtime.h"
 #include "case_tables.h"
 #include "unicode_space.h"
+#include "text_reverse.h"
 #include <emmintrin.h>
 
 static void transfer(unsigned char *out, Value text) {
@@ -704,6 +705,47 @@ int rt_case_native8(State *s, unsigned char **dst, const unsigned char *data, si
 
 int rt_case_native16(State *s, unsigned char **dst, const unsigned char *data, size_t length, bool upper) {
     return native_case(s, dst, data, length, upper, UTF16);
+}
+
+int rt_reversed(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
+    (void)arg;
+    Type type = unqualified(info >> 8);
+    Value out = {0};
+    size_t length = (size_t)v->length;
+    if (allocate_value(s, &out, length, wide_string(type) ? UTF16 : STR)) return ERROR;
+    reverse_text(data(out), data(*v), length, type);
+    out.length = v->length;
+    terminate_units(out, text_width(type));
+    replace(dst, out);
+    return OK;
+}
+
+static inline __attribute__((always_inline)) int native_reverse(State *s, unsigned char **dst,
+                                                                 const unsigned char *data, size_t length, Type encoding) {
+    size_t width = text_width(encoding);
+    if (length > MAX_LENGTH) return failure(s, E_MEMORY);
+    Allocation *fresh = acquire(s, TEXT_PREFIX + (length + 1) * width);
+    if (!fresh) return failure(s, E_MEMORY);
+    unsigned char *out = fresh->data + TEXT_PREFIX;
+    reverse_text(out, data, length, encoding);
+    __builtin_memcpy(fresh->data, &length, TEXT_PREFIX);
+    if (width == 2) store_unit16(out + length * 2, 0);
+    else out[length] = 0;
+    release_whole_text(*dst);
+    *dst = fresh->data;
+    return OK;
+}
+
+int rt_reverse_native_byte(State *s, unsigned char **dst, const unsigned char *data, size_t length) {
+    return native_reverse(s, dst, data, length, STR);
+}
+
+int rt_reverse_native8(State *s, unsigned char **dst, const unsigned char *data, size_t length) {
+    return native_reverse(s, dst, data, length, UTF8);
+}
+
+int rt_reverse_native16(State *s, unsigned char **dst, const unsigned char *data, size_t length) {
+    return native_reverse(s, dst, data, length, UTF16);
 }
 
 int rt_strip(State *s, Value *dst, Value *v, Value *arg, unsigned info) {

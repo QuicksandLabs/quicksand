@@ -20,6 +20,7 @@ class Case:
     source: str
     expected: bytes
     stdin: bytes | None = None
+    reference_source: str | None = None
 
 
 def workloads(size):
@@ -760,6 +761,38 @@ consume() {{
 }}
 consume()
 """, f"{(11 * loops) & 0x7fffffff}\n".encode(), "hé𐐨é\n".encode()),
+        "native-byte-reversal": Case(f"""
+noinline reverse(str text) {{ return text.reversed() }}
+consume() {{
+    line = "abcabcxy"
+    wrap int total = 0
+    for i in 1..{loops} {{
+        part = reverse(line)
+        total += (wrap int)(part.len() + part.count("a"))
+    }}
+    print(total & 2147483647)
+}}
+consume()
+""", f"{(10 * loops) & 0x7fffffff}\n".encode(), None, f"""
+noinline reverse(str text) {{
+    growable(str) result = ""
+    for i in 1..text.len() {{
+        start = text.len() - i
+        result += text[start:start+1]
+    }}
+    return result
+}}
+consume() {{
+    line = "abcabcxy"
+    wrap int total = 0
+    for i in 1..{loops} {{
+        part = reverse(line)
+        total += (wrap int)(part.len() + part.count("a"))
+    }}
+    print(total & 2147483647)
+}}
+consume()
+"""),
         "native-case-frames": Case(f"""
 noinline title(tainted utf16 text) {{ return text.upper() }}
 noinline fold(tainted utf8 text) {{ return text.lower() }}
@@ -1308,7 +1341,7 @@ def measure_case(compilers, case, root, repeat, timer, target):
     for label, compiler in compilers:
         work = directories[label]
         work.mkdir(parents=True)
-        (work / "main.q").write_text(case.source, encoding="utf-8")
+        (work / "main.q").write_text(case.reference_source if label == "reference" and case.reference_source is not None else case.source, encoding="utf-8")
         paths[label] = work / "image"
         base = [compiler, "build", f"--target={target}", "-o", paths[label]]
         cold[label] = [*base, "--no-cache", "-j1"]

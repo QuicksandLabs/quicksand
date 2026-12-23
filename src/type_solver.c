@@ -611,7 +611,7 @@ static Function *method_signature(const TypeOperation *op, Type receiver, unsign
 static Type text_method_representation(TypeSolver *s, const TypeOperation *op, Type receiver, bool constrain) {
     bool edge = is(op->method, "startswith") || is(op->method, "endswith");
     bool trim = is(op->method, "strip") || is(op->method, "lstrip") || is(op->method, "rstrip");
-    bool case_mapping = is(op->method, "upper") || is(op->method, "lower");
+    bool case_mapping = is(op->method, "upper") || is(op->method, "lower") || is(op->method, "reversed");
     if (!edge && !trim && !case_mapping) return UNKNOWN;
     if (edge && op->count != 1) error(op->site, "expected one positional argument");
     if (trim && op->count > 1) error(op->site, "expected at most one positional argument");
@@ -760,6 +760,14 @@ static Type method_representation(TypeSolver *s, const TypeOperation *op, bool c
         }
     }
     if (!op->requirement && type_plain_list(receiver)) {
+        if (is(op->method, "reversed")) {
+            if (op->count) error(op->site, "expected no arguments");
+            if (constrain && op->has_evaluation) {
+                type_reason_add(s, op->evaluation, 1u << E_MEMORY);
+                type_effect_add(s, op->evaluation, 1u << EFFECT_ALLOC, false);
+            }
+            return receiver;
+        }
         Type changed = list_mutation_representation(s, op, receiver, constrain);
         if (changed) return changed;
     }

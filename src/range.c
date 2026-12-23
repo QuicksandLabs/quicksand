@@ -361,7 +361,7 @@ static unsigned transfer(Analysis *a, Instruction *op) {
     }
     case STRING_OP: {
         unsigned method = op->imm & 255;
-        if (method == VALIDATE) dst = length_of(values[op->a]);
+        if (method == VALIDATE || method == TEXT_REVERSED) dst = length_of(values[op->a]);
         else if ((method == UPPER || method == LOWER) && unqualified((Type)(op->imm >> 8)) == UTF8) {
             RangeFact input = length_of(values[op->a]);
             dst = length_of(interval((input.lo + 3) / 4,

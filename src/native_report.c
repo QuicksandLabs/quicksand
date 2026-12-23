@@ -461,6 +461,9 @@ void native_report(Program *p, Instance *i) {
                 "trim into 16-byte borrowed text span" : "trim into 16-byte retained text slice";
         else if (text_kernel(op) == TEXT_VALIDATE && i->storage && i->storage[op->dst].text_home)
             name = "validate native text span without allocation";
+        else if (op->op == STRING_OP && (op->imm & 255) == TEXT_REVERSED && i->storage &&
+                 i->storage[op->dst].text_home == TEXT_HOME_OWNED)
+            name = "reverse into native whole-text header";
         else if (op->op == STRING_OP && (op->imm & 255) <= LOWER && i->storage &&
                  i->storage[op->dst].text_home == TEXT_HOME_OWNED)
             name = "case conversion into native whole-text header";
