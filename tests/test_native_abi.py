@@ -42,7 +42,7 @@ print(parts.len(),alias[0],parts[-1],alias[1].len())
             asm = self.command("build", "--no-cache", "--asm", "--target=" + target).stdout.decode()
             self.assertIn("<rt_split_view_list", asm)
             self.assertIn("<rt_get_view_list>", asm)
-            self.assertIn("<rt_leave_view_lists>", asm)
+            self.assertIn("<rt_leave_view_lists", asm)
         self.assertIn(b"OutOfBounds", self.command("run", stdin=b"single\n", status=1).stderr)
 
     def test_compact_unicode_line_view_lists(self):
@@ -77,7 +77,7 @@ match measure(text,0) { ok(n)=>print(n) panic(e)=>print(e) }
         self.assertEqual(result.stdout, b"OutOfBounds\n7\n")
         asm = self.command("build", "--no-cache", "--asm").stdout
         self.assertIn(b"<rt_get_view_list>", asm)
-        self.assertIn(b"<rt_leave_view_lists>", asm)
+        self.assertIn(b"<rt_leave_view_lists", asm)
 
     def test_compact_join_view_lists_and_general_fallback(self):
         self.source("""

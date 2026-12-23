@@ -543,6 +543,8 @@ int rt_leave_packed_plain(State *s, Value *frame, size_t slots, size_t whole, si
 int rt_leave_packed(State *s, Value *frame, size_t slots, size_t whole, size_t packed);
 int rt_leave_packed_only(State *s, unsigned char **frame, size_t whole, size_t packed);
 int rt_leave_view_lists(State *s, Value *frame, size_t slots, size_t whole, size_t packed, size_t views);
+int rt_leave_view_lists_plain(State *s, Value *frame, size_t slots, size_t views);
+int rt_leave_view_lists_whole(State *s, Value *frame, size_t slots, size_t whole, size_t views);
 int rt_tail_begin(State *s, Value *dst, Value *args, TailEntry fn, unsigned slots);
 int rt_tail_leave(State *s, Value *frame, size_t slots, Value *exchange, Value *args, unsigned count);
 void cleanup_entry(State *s, Entry run, Value *value);

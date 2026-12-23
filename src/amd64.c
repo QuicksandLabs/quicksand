@@ -3018,10 +3018,21 @@ static void function(Encoder *e, Instance *i) {
         if (i->view_list_slots) {
             encode(e, 0x48, 0x89, e->frame_base == SP ? 0xe6 : 0xde);
             load_constant(e, DX, i->full_slots);
-            load_constant(e, CX, i->whole_slots);
-            load_constant(e, 8, i->packed_slots);
-            load_constant(e, 9, i->view_list_slots);
-            helper(e, rt_leave_view_lists);
+            if (!e->cleanup && !i->packed_slots) {
+                if (i->whole_slots) {
+                    load_constant(e, CX, i->whole_slots);
+                    load_constant(e, 8, i->view_list_slots);
+                    helper(e, rt_leave_view_lists_whole);
+                } else {
+                    load_constant(e, CX, i->view_list_slots);
+                    helper(e, rt_leave_view_lists_plain);
+                }
+            } else {
+                load_constant(e, CX, i->whole_slots);
+                load_constant(e, 8, i->packed_slots);
+                load_constant(e, 9, i->view_list_slots);
+                helper(e, rt_leave_view_lists);
+            }
         } else if (i->packed_slots) {
             encode(e, 0x48, 0x89, e->frame_base == SP ? 0xe6 : 0xde);
             if (!i->full_slots) {

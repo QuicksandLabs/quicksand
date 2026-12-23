@@ -384,13 +384,6 @@ int rt_leave_packed(State *s, Value *frame, size_t slots, size_t whole, size_t p
     return rt_leave_packed_plain(s, frame, slots, whole, packed);
 }
 
-int rt_leave_view_lists(State *s, Value *frame, size_t slots, size_t whole, size_t packed, size_t views) {
-    if (s->tag && s->frame->duties) cleanup(s, 0);
-    const void *lists = (const void *)(uintptr_t)((uintptr_t)frame + packed_slot_offset(slots, whole, packed));
-    release_view_list_frame(lists, views);
-    return rt_leave_packed_plain(s, frame, slots, whole, packed);
-}
-
 int rt_leave_packed_only(State *s, unsigned char **frame, size_t whole, size_t packed) {
     const void *lists = (const void *)(uintptr_t)((uintptr_t)frame + packed_slot_offset(0, whole, 0));
     release_packed_frame(lists, packed);
