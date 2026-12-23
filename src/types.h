@@ -435,6 +435,14 @@ static inline bool native_text_key_table_type(Type t) {
            (!v || integer(v) || floating(v) || unqualified(v) == BOOL);
 }
 
+/* Native scalar-key table with statically immortal text items. */
+static inline bool native_text_item_table_type(Type t) {
+    if (!table_type(t)) return false;
+    Type k = table_key(t), v = table_item(t);
+    return (integer(k) || floating(k) || unqualified(k) == BOOL) &&
+           string(v) && !text_view_type(v);
+}
+
 static inline size_t text_width(Type t) {
     return wide_string(t) ? 2 : 1;
 }

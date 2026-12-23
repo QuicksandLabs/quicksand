@@ -16,7 +16,7 @@ static inline Swiss *native_swiss(const PackedList *table) {
 }
 
 static inline unsigned native_table_width(Type type) {
-#ifdef QS_NATIVE_TEXT_KEYS
+#if defined(QS_NATIVE_TEXT_KEYS) || defined(QS_NATIVE_TEXT_ITEMS)
     if (string(type)) return sizeof(uint64_t);
 #endif
     return element_bytes(type);
@@ -25,6 +25,8 @@ static inline unsigned native_table_width(Type type) {
 static inline TableStorage native_table_layout(Type type, uint32_t capacity) {
 #ifdef QS_NATIVE_TEXT_KEYS
     return native_text_table_storage(type, capacity);
+#elif defined(QS_NATIVE_TEXT_ITEMS)
+    return native_text_item_table_storage(type, capacity);
 #else
     return table_storage(type, capacity);
 #endif
@@ -42,6 +44,12 @@ static inline uint64_t native_table_read(Swiss *t, Type type, uint32_t pos, bool
         __builtin_memcpy(&pointer, native_table_cell(t, cell, pos, false), sizeof(pointer));
         return pointer;
     }
+#elif defined(QS_NATIVE_TEXT_ITEMS)
+    if (value) {
+        uint64_t pointer;
+        __builtin_memcpy(&pointer, native_table_cell(t, cell, pos, true), sizeof(pointer));
+        return pointer;
+    }
 #endif
     return scalar_cell_bits(native_table_cell(t, cell, pos, value), cell);
 }
@@ -51,6 +59,11 @@ static inline void native_table_write(Swiss *t, Type type, uint32_t pos, uint64_
 #ifdef QS_NATIVE_TEXT_KEYS
     if (!value) {
         __builtin_memcpy(native_table_cell(t, cell, pos, false), &bits, sizeof(bits));
+        return;
+    }
+#elif defined(QS_NATIVE_TEXT_ITEMS)
+    if (value) {
+        __builtin_memcpy(native_table_cell(t, cell, pos, true), &bits, sizeof(bits));
         return;
     }
 #endif

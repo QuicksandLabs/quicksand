@@ -39,6 +39,72 @@ print(c.len(), "fox" in c, "dog" in a.intersection(b), "cat" in a.difference(b))
         (self.work / "main").unlink()
         self.reject(source.replace("256,static","255,static"),"exceeds heap")
 
+    def test_native_static_text_item_columns(self):
+        for kind, first, second, expected in (
+            ("str", "one", "two", b"{1: one, 2: two} one 3\n"),
+            ("utf16", "hé😀", "ça", "{1: hé😀, 2: ça} hé😀 2\n".encode()),
+        ):
+            with self.subTest(kind=kind):
+                self.source(f'dict(int,{kind}) d={{1:"{first}",2:"{second}"}}\nprint(d,d[1],d[2].len())')
+                self.assertEqual(self.command("run").stdout, expected)
+                asm = self.command("build", "--asm", "--no-cache").stdout
+                self.assertIn(b"<rt_new_static_item_table>", asm)
+                self.assertIn(b"<rt_get_static_item_table>", asm)
+                self.assertNotIn(b"<rt_table_", asm)
+        self.source('d={1:"one",2:"two"}\ne=copy(d)\ne[1]="new"\nprint(d,e,d==e)\ne.update(d)\nprint(d==e)')
+        self.assertEqual(self.command("run").stdout, b"{1: one, 2: two} {1: new, 2: two} false\ntrue\n")
+        asm = self.command("build", "--asm", "--no-cache").stdout
+        for name in ("clone", "equal", "update"):
+            self.assertIn(f"<rt_{name}_static_item_table>".encode(), asm)
+        self.assertNotIn(b"<rt_table_", asm)
+        self.source('d={1:"one",2:"two"}\nfor k,v in d.items(){print(k,v)}\nfor k,v in d.items(){v="x"}\nprint(d)')
+        self.assertEqual(self.command("run").stdout, b"1 one\n2 two\n{1: x, 2: x}\n")
+        asm = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_read_static_item_table>", asm)
+        self.assertIn(b"<rt_replace_static_item_table>", asm)
+        self.assertNotIn(b"<rt_table_", asm)
+        self.source('d={1:"one",2:"two"}\na=d.values()\nprint(a,a.join(","),d.keys())')
+        self.assertEqual(self.command("run").stdout, b"[one, two] one,two [1, 2]\n")
+        asm = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_collect_static_text_items>", asm)
+        self.assertNotIn(b"<rt_table_", asm)
+        self.source('d={1:"one",2:"two"}\nprint(d.pop(2))\nprint(d[9]??"missing")')
+        self.assertEqual(self.command("run").stdout, b"two\nmissing\n")
+        asm = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_remove_static_item_table>", asm)
+        self.assertNotIn(b"<rt_table_", asm)
+
+    def test_static_text_item_table_differential_and_heap_bound(self):
+        rng = random.Random(6031)
+        strings = ["", "a", "beta", "hé😀", "four"]
+        for kind in ("str", "utf16"):
+            for flat in (False, True):
+                for trial in range(20):
+                    source = [f'{"FlatDict" if flat else "dict"}(int,{kind}) d=' +
+                              ("FlatDict()" if flat else "{}")]
+                    model = {}
+                    for _ in range(30):
+                        key = rng.randrange(8)
+                        if rng.randrange(3):
+                            value = rng.choice(strings)
+                            source.append(f'd[{key}]="{value}"')
+                            model[key] = value
+                        else:
+                            source.append(f'_ = d.pop({key})??""')
+                            model.pop(key, None)
+                    source.append('print(d.len())')
+                    for key in range(8):
+                        source.append(f'print(d[{key}]??"missing")')
+                    self.source("\n".join(source))
+                    expected = f"{len(model)}\n" + "".join(model.get(key, "missing")+"\n" for key in range(8))
+                    self.assertEqual(self.command("run").stdout, expected.encode())
+                    asm = self.command("build", "--asm", "--no-cache").stdout
+                    self.assertNotIn(b"<rt_table_", asm)
+        source = 'noinline count() heap(256,static) {d={1:"one",2:"two"};return d[1].len()}\nprint(count())'
+        self.output(source, "3\n")
+        (self.work / "main").unlink(missing_ok=True)
+        self.reject(source.replace("256,static", "255,static"), "exceeds heap")
+
     def test_native_static_wide_keys_and_nonstatic_key_guard(self):
         self.source("""
 dict(utf16,int) d={}

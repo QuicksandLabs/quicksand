@@ -37,4 +37,14 @@ int main(void) {
     assert(text.values + ((size_t)pos + 1) * vw <= text.bytes);
     assert(text.bytes == text.values + (size_t)capacity * vw);
     if (text.bytes <= MAX_HEAP) assert(text.values <= UINT32_MAX);
+    Type item_type = table_layout(key, (nondet_uint32_t() & 1) ? STR : UTF16, flat);
+    TableStorage item = native_text_item_table_storage(item_type, capacity);
+    assert(!item.header);
+    assert(item.keys == layout.keys && item.values == layout.values);
+    assert(item.keys % 8 == 0 && item.values % 8 == 0);
+    assert(item.keys + ((size_t)pos + 1) * kw <= item.values);
+    assert(item.values == item.keys + (size_t)capacity * kw);
+    assert(item.values + ((size_t)pos + 1) * sizeof(uint64_t) <= item.bytes);
+    assert(item.bytes == item.values + (size_t)capacity * sizeof(uint64_t));
+    if (item.bytes <= MAX_HEAP) assert(item.values <= UINT32_MAX);
 }

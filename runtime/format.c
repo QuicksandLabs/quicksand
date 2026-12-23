@@ -1,22 +1,14 @@
 #include "swiss.h"
 #include "native_swiss.h"
+#include "native_print_buffer.h"
 
-typedef size_t (*RealText)(char *, double, bool);
-
-typedef struct {
-    unsigned char *out;
-    size_t length, capacity;
-    bool print;
-    RealText real;
-} Writer;
+NATIVE_PRINT_WRITER
 
 typedef bool (*Render)(Writer *, Value, Type);
 
 enum { PRINT_BYTES = 1024 };
 
-static size_t format_real(char *dest, double value, bool single) {
-    return real_text(dest, value, single);
-}
+NATIVE_PRINT_REAL
 
 int rt_print_integer(uint64_t bits, unsigned is_signed) {
     bool sign = is_signed && bits >> 63;
@@ -36,11 +28,7 @@ int rt_print_bool(uint64_t value) {
     return rt_output_zf(1, (const unsigned char *)text, value ? 4 : 5);
 }
 
-static bool flush(Writer *w) {
-    bool ok = !w->length || rt_output_zf(1, w->out, w->length) > 0;
-    w->length = 0;
-    return ok;
-}
+NATIVE_PRINT_FLUSH
 
 static bool add(Writer *w, Value text) {
     if (w->print && (size_t)text.length > w->capacity - w->length) {
@@ -256,13 +244,7 @@ int rt_print_reals(State *s, Value *dst, Value *v, Value *unused, Type type) {
     return print_list(s, *v, type, format_real);
 }
 
-static bool add_print_bytes(Writer *w, const char *p, size_t length) {
-    if (!span_fits(w->capacity, w->length, length) && !flush(w)) return false;
-    if (length > w->capacity) return rt_output_zf(1, (const unsigned char *)p, length) > 0;
-    move_bytes(w->out + w->length, p, length);
-    w->length += length;
-    return true;
-}
+NATIVE_PRINT_APPEND
 
 int rt_print_header_list(State *s, const PackedList *list) {
     unsigned char buffer[PRINT_BYTES];
@@ -335,20 +317,7 @@ STRIDED_PRINTER(f32, F32, format_real)
 STRIDED_PRINTER(f64, F64, format_real)
 #undef STRIDED_PRINTER
 
-static bool print_native_cell(Writer *w, Type type, uint64_t bits) {
-    type = unqualified(type) & ~WRAP;
-    if (type == BOOL) return add_print_bytes(w, bits ? "true" : "false", bits ? 4 : 5);
-    char text[48];
-    size_t length;
-    if (floating(type)) {
-        if (!w->real) return false;
-        length = w->real(text, real_bits(bits), type == F32);
-    } else {
-        bool sign = negative(type, bits);
-        length = decimal(text, sign ? -bits : bits, sign);
-    }
-    return add_print_bytes(w, text, length);
-}
+NATIVE_PRINT_CELL
 
 static int print_native_table(State *s, const PackedList *v, Type type, RealText real) {
     unsigned char buffer[PRINT_BYTES];

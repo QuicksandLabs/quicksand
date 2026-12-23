@@ -1,6 +1,7 @@
 #include "swiss.h"
 #include "native_swiss.h"
 #include "native_text_table_api.h"
+#include "native_text_item_table_api.h"
 #include "native_owned_text_table_api.h"
 #include "cpu.h"
 #include <assert.h>
@@ -711,6 +712,88 @@ static void owned_text_table_differential(State *s, bool flat, bool wide, bool s
     assert(s->heap == initial);
 }
 
+static void static_text_item_differential(State *s, bool flat, bool wide) {
+    enum { COUNT = 100 };
+    size_t initial = s->heap;
+    StaticKey texts[COUNT] = {0}, equivalent[COUNT] = {0};
+    uintptr_t expected[COUNT] = {0};
+    Type type = table_layout(I32, wide ? UTF16 : STR, flat);
+    uint64_t rng = UINT64_C(0x5546b7ca01) + flat + 2 * wide;
+    for (unsigned j = 0; j < COUNT; ++j) {
+        texts[j].length = j % 35;
+        for (size_t k = 0; k < texts[j].length * (wide ? 2 : 1); ++k)
+            texts[j].data[k] = (unsigned char)(j ^ (13 * k));
+        equivalent[j] = texts[j];
+    }
+    PackedList table = {0}, clone = {0}, column = {0};
+    for (unsigned step = 0; step < 20000; ++step) {
+        unsigned key = roll(&rng) % COUNT, item = roll(&rng) % COUNT;
+        uintptr_t header = (uintptr_t)&texts[item];
+        NativeProbe probe = native_probes[step % variants];
+        unsigned action = roll(&rng) % 10;
+        if (action < 5) {
+            assert(rt_put_static_item_table(s, &table, key, header, type, probe) == OK);
+            expected[key] = header;
+        } else if (action < 7) {
+            NativeTableResult result = rt_remove_static_item_table(s, &table, key,
+                type | ((uint64_t)!expected[key] << 32), probe);
+            assert(result.status == OK);
+            assert(!expected[key] || result.bits == expected[key]);
+            expected[key] = 0;
+        } else {
+            NativeTableResult result = rt_get_static_item_table(s, &table, key, type, probe);
+            assert(result.status == (expected[key] ? OK : NONE));
+            if (expected[key]) assert(result.bits == expected[key]);
+            else rt_catch(s, NULL);
+        }
+        if (step % 257 == 0) {
+            size_t count = 0;
+            for (unsigned j = 0; j < COUNT; ++j) {
+                NativeTableResult result = rt_get_static_item_table(s, &table, j, type, probe);
+                if (expected[j]) {
+                    assert(result.status == OK && result.bits == expected[j]);
+                    ++count;
+                } else {
+                    assert(result.status == NONE);
+                    rt_catch(s, NULL);
+                }
+            }
+            assert(count == table.length);
+            if (count) {
+                Swiss *t = native_swiss(&table);
+                TableStorage storage = native_text_item_table_storage(type, t->mask + 1);
+                assert(storage.keys == t->keys && storage.values == t->values && !storage.header);
+            }
+        }
+    }
+    assert(rt_clone_static_item_table(s, &clone, &table, type) == OK);
+    assert(rt_equal_static_item_table(&table, &clone, type, type, 0, native_probes[0]));
+    for (unsigned j = 0; j < COUNT; ++j) if (expected[j]) {
+        size_t index = ((StaticKey *)expected[j]) - texts;
+        assert(rt_put_static_item_table(s, &clone, j, (uintptr_t)&equivalent[index], type, native_probes[0]) == OK);
+    }
+    assert(rt_equal_static_item_table(&table, &clone, type, type, 0, native_probes[0]));
+    assert(rt_update_static_item_table(s, &table, &clone, type, native_probes[0]) == OK);
+    assert(rt_collect_static_text_items(s, &column, &table, type, 1) == OK);
+    assert(column.length == table.length);
+    if (column.length) {
+        Swiss *t = native_swiss(&table);
+        size_t n = 0;
+        for (uint32_t j = native_table_next(t, type, 0); j < t->used; j = native_table_next(t, type, j + 1)) {
+            uintptr_t header;
+            __builtin_memcpy(&header, column.allocation->data + n * sizeof(header), sizeof(header));
+            NativeTableResult result = rt_read_static_item_table(s, &table, j + 1, type | (UINT64_C(1) << 32));
+            assert(result.status == OK && result.bits == header);
+            ++n;
+        }
+        assert(n == column.length);
+    }
+    rt_drop_unique_packed(&clone);
+    rt_drop_unique_packed(&table);
+    rt_drop_unique_packed(&column);
+    assert(s->heap == initial);
+}
+
 void table_tests(State *s) {
     size_t initial = s->heap;
     unsigned features = cpu_facilities();
@@ -731,6 +814,7 @@ void table_tests(State *s) {
         native_copy_update_algebra(s, i);
         native_collect_columns(s, i);
         for (unsigned wide = 0; wide < 2; ++wide) {
+            static_text_item_differential(s, i, wide);
             static_text_differential(s, i, wide, false);
             static_text_differential(s, i, wide, true);
             owned_text_table_differential(s, i, wide, false);

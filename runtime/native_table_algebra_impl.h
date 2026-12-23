@@ -102,6 +102,18 @@ fail:
     return ERROR;
 }
 
+#ifdef QS_NATIVE_TEXT_ITEMS
+static bool different_native_item(Type type, uint64_t left, uint64_t right) {
+    const unsigned char *a = (const unsigned char *)(uintptr_t)left;
+    const unsigned char *b = (const unsigned char *)(uintptr_t)right;
+    size_t n = whole_text_length(a);
+    return n != whole_text_length(b) ||
+           (n && compare_bytes(a + TEXT_PREFIX, b + TEXT_PREFIX, n * text_width(type)));
+}
+#else
+#define different_native_item compare_numbers
+#endif
+
 uint64_t rt_equal_unique_table(const PackedList *left, const PackedList *right, Type a_type, Type b_type,
                                unsigned negate, NativeProbe probe) {
     bool same = left->length == right->length;
@@ -111,7 +123,7 @@ uint64_t rt_equal_unique_table(const PackedList *left, const PackedList *right, 
         for (uint32_t i = native_table_next(a, a_type, 0); i < a->used; i = native_table_next(a, a_type, i + 1)) {
             uint64_t key = native_table_read(a, a_type, i, false);
             uint32_t at = native_lookup_position(right, b_type, key, probe);
-            if (at == UINT32_MAX || (item && compare_numbers(item, native_table_read(a, a_type, i, true),
+            if (at == UINT32_MAX || (item && different_native_item(item, native_table_read(a, a_type, i, true),
                                                             native_table_read(b, b_type, at, true)))) {
                 same = false;
                 break;

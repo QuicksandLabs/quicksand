@@ -300,8 +300,11 @@ static bool capacity_charge(Proof *p, Instruction *make, size_t count, uint32_t 
 }
 
 static TableStorage proven_table_layout(Proof *p, const Slot *dst, Type type, uint32_t capacity) {
-    if (p->instance->storage && native_text_key_table_type(native_table_home(p->instance->storage[dst - p->slots])))
-        return native_text_table_storage(type, capacity);
+    if (p->instance->storage) {
+        Type native = native_table_home(p->instance->storage[dst - p->slots]);
+        if (native_text_key_table_type(native)) return native_text_table_storage(type, capacity);
+        if (native_text_item_table_type(native)) return native_text_item_table_storage(type, capacity);
+    }
     return table_storage(type, capacity);
 }
 
@@ -762,7 +765,8 @@ static bool transfer(Proof *p, Instruction *op) {
             // The legacy managed copy recursively allocates children.
             // Do not certify a static ceiling from only the table's bytes.
             if (!plain_scalar_table_type((Type)op->imm) &&
-                !(p->instance->storage && native_text_key_table_type(native_table_home(p->instance->storage[op->dst]))))
+                !(p->instance->storage && (native_text_key_table_type(native_table_home(p->instance->storage[op->dst])) ||
+                    native_text_item_table_type(native_table_home(p->instance->storage[op->dst])))))
                 return false;
             Slot copy = *a;
             if (!reservation(p, a->table - 1, &copy.charge, NULL)) return false;

@@ -290,6 +290,20 @@ for i in 1..{loops} {{total+=d[{key}] ?? -1}}
 print(total,d.len())
 """, f"{loops*(loops+1)} {loops}\n".encode())
            for kind,key in (("str","str(i)"),("utf16","utf16(str(i))"))},
+        **{f"native-static-text-item-table-{kind}": Case(f"""
+dict(int,{kind}) d={{1:"one",2:"two"}}
+for i in 1..{loops} {{d[1]="three";d[2]="four"}}
+int64 total=0
+for i in 1..{loops} {{total+=d[1].len()+d[2].len()}}
+print(total,d.len(),d[1],d[2])
+""", f"{9*loops} 2 three four\n".encode())
+           for kind in ("str","utf16")},
+        "native-static-item-collect": Case(f"""
+d={{1:"alpha",2:"beta",3:"gamma"}}
+int64 total=0
+for i in 1..{loops} {{total+=d.values().join("|").len()}}
+print(total,d.len())
+""", f"{16*loops} 3\n".encode()),
         "native-static-table-copy": Case(f"""
 d={{"alpha":1,"beta":2,"gamma":3}}
 int64 total=0

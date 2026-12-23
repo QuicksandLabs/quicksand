@@ -2768,12 +2768,16 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 ranges[home].pinned = ranges[home].length_mutated = true;
                 Type type = native_table_home(fn->storage[home]);
                 bool text_key = native_text_key_table_type(type);
+                bool text_item = native_text_item_table_type(type);
                 if (home == op->dst) {
-                    if (text_key && (op->op == TABLE_NEW || op->op == TABLE_PUT))
+                    if ((text_key && (op->op == TABLE_NEW || op->op == TABLE_PUT)) ||
+                        (text_item && op->op == TABLE_REPLACE))
                         ranges[op->a].text_use = true;
                     else if (op->a && native_table_home(fn->storage[op->a])) ranges[op->a].pinned = true;
                     else if (op->a) touch(&ranges[op->a], pc, block, weight, false);
-                    if (op->b && native_table_home(fn->storage[op->b])) ranges[op->b].pinned = true;
+                    if (text_item && (op->op == TABLE_NEW || op->op == TABLE_PUT))
+                        ranges[op->b].text_use = true;
+                    else if (op->b && native_table_home(fn->storage[op->b])) ranges[op->b].pinned = true;
                     else if (op->b) touch(&ranges[op->b], pc, block, weight, false);
                 } else {
                     if (text_key && (op->op == TABLE_GET || op->op == TABLE_REMOVE))
@@ -2781,10 +2785,12 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                     else if (op->b && native_table_home(fn->storage[op->b])) ranges[op->b].pinned = true;
                     else if (op->b) touch(&ranges[op->b], pc, block, weight, op->op == TABLE_STEP);
                     if (op->op == TABLE_COLLECT) ranges[op->dst].pinned = ranges[op->dst].length_mutated = true;
-                    else if (text_key && ((op->op == TABLE_READ && !(uint32_t)op->imm) ||
-                                            (op->op == TABLE_REMOVE && !table_item(type)))) {
+                    else if ((text_key && ((op->op == TABLE_READ && !(uint32_t)op->imm) ||
+                                            (op->op == TABLE_REMOVE && !table_item(type)))) ||
+                             (text_item && ((op->op == TABLE_READ && (uint32_t)op->imm) ||
+                                           (op->op == TABLE_GET && !(uint32_t)op->imm) || op->op == TABLE_REMOVE))) {
                         Range *r = &ranges[op->dst];
-                        text_slot_width(fn, ranges, op->dst, text_width(table_key(type)));
+                        text_slot_width(fn, ranges, op->dst, text_width(text_item ? table_item(type) : table_key(type)));
                         r->text_use = r->text_literal = true;
                         if (fn->storage[op->dst].text_home != TEXT_HOME_BORROWED_HEADER)
                             fn->storage[op->dst].text_home = TEXT_HOME_STATIC;
@@ -6342,7 +6348,7 @@ static bool native_table_read_loan(Instance *fn, Instruction *copy, bool *loans,
 }
 
 static bool local_native_table_type(Type type) {
-    return plain_scalar_table_type(type) || native_text_key_table_type(type);
+    return plain_scalar_table_type(type) || native_text_key_table_type(type) || native_text_item_table_type(type);
 }
 
 /* Static header origins may flow through any number of local copies and
@@ -6359,6 +6365,16 @@ typedef struct {
 static int table_key_operand(Instruction *op) {
     return op->op == TABLE_NEW || op->op == TABLE_PUT ? op->a :
            op->op == TABLE_GET || op->op == TABLE_REMOVE ? op->b : 0;
+}
+
+static int table_item_operand(Instruction *op) {
+    return op->op == TABLE_NEW || op->op == TABLE_PUT ? op->b :
+           op->op == TABLE_REPLACE ? op->a : 0;
+}
+
+static bool table_item_output(Instruction *op) {
+    return (op->op == TABLE_READ && (uint32_t)op->imm) ||
+           (op->op == TABLE_GET && !(uint32_t)op->imm) || op->op == TABLE_REMOVE;
 }
 
 static void table_key_width(StaticTableKeys plan, int slot, unsigned width) {
@@ -6398,18 +6414,22 @@ static StaticTableKeys static_table_keys(Instance *fn, TextOrigin *tables, Type 
         if (table && !op->inactive) {
             int root = text_origin_root(tables, table);
             Type type = types[root];
-            if (native_text_key_table_type(type)) {
+            bool items = native_text_item_table_type(type);
+            if (native_text_key_table_type(type) || items) {
+                Type header_type = items ? table_item(type) : table_key(type);
+                if (items) key = table_item_operand(op);
                 if (key > fn->arguments) {
                     int origin = text_origin_root(origins, key);
-                    table_key_width(plan, key, text_width(table_key(type)));
+                    table_key_width(plan, key, text_width(header_type));
                     if (plan.table[origin]) link_dependency(parents, root, plan.table[origin]);
                     else plan.table[origin] = root;
                     key_read = true;
                 }
-                if (op->dst > fn->arguments && ((op->op == TABLE_READ && !(uint32_t)op->imm) ||
-                                                (op->op == TABLE_REMOVE && !table_item(type)))) {
+                if (op->dst > fn->arguments && (items ? table_item_output(op) :
+                    ((op->op == TABLE_READ && !(uint32_t)op->imm) ||
+                     (op->op == TABLE_REMOVE && !table_item(type))))) {
                     int origin = text_origin_root(origins, op->dst);
-                    table_key_width(plan, op->dst, text_width(table_key(type)));
+                    table_key_width(plan, op->dst, text_width(header_type));
                     if (plan.table[origin]) link_dependency(parents, root, plan.table[origin]);
                     else plan.table[origin] = root;
                     origins[op->dst].defined = origins[op->dst].whole = key_output = true;
@@ -6542,7 +6562,7 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
             op->op == SCHED_OPEN || op->op == UNWIND_DUTIES || op->op == OPEN_NODES) whole_keys = false;
         if (op->op == TABLE_NEW || op->op == TABLE_CLEAR) {
             found |= local_native_table_type((Type)op->imm);
-            text_keys |= native_text_key_table_type((Type)op->imm);
+            text_keys |= native_text_key_table_type((Type)op->imm) || native_text_item_table_type((Type)op->imm);
         }
     }
     if (!found) return;
@@ -6634,7 +6654,8 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
             int br = op->b ? text_origin_root(groups, op->b) : 0;
             if (op->op == TABLE_COLLECT && dst && a && !b && local_native_table_type(types[ar]) &&
                 (scalar_list_type(types[dr]) || (header_list_type(types[dr]) &&
-                 native_text_key_table_type(types[ar]) && !(op->imm & TABLE_VALUES))) &&
+                 ((native_text_key_table_type(types[ar]) && !(op->imm & TABLE_VALUES)) ||
+                  (native_text_item_table_type(types[ar]) && (op->imm & TABLE_VALUES))))) &&
                 element(types[dr]) == ((op->imm & TABLE_VALUES) ? table_item(types[ar]) : table_key(types[ar]))) {
                 link_dependency(parents, dr, ar);
                 if (key_modes && key_modes[ar] == KEY_OWNED && !(op->imm & TABLE_VALUES))
@@ -6737,6 +6758,15 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
                             (key_output && (!static_keys.origins || !text_origin_whole(static_keys.origins, op->dst))) ||
                             (key_borrow && (op->op == TABLE_NEW || op->op == TABLE_PUT)) ||
                             (owned && op->op == TABLE_REMOVE && !table_item(type) && keys[op->dst].uses)) {
+                            groups[text_origin_root(groups, home)].blocked = true;
+                            continue;
+                        }
+                    }
+                    if (native_text_item_table_type(type)) {
+                        int item = table_item_operand(op);
+                        if ((item && (!static_keys.origins || !text_origin_whole(static_keys.origins, item))) ||
+                            (table_item_output(op) && (!static_keys.origins ||
+                                !text_origin_whole(static_keys.origins, op->dst)))) {
                             groups[text_origin_root(groups, home)].blocked = true;
                             continue;
                         }
