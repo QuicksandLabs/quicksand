@@ -432,10 +432,18 @@ void native_report(Program *p, Instance *i) {
         if (i->storage && unique_row_home(i->storage[op->dst])) {
             if (op->op == ROW_NEW) name = "16-byte statically owned row list, no managed prefix";
             else if (op->op == ROW_APPEND) name = "append from native scalar row packet";
-            else if (op->op == ROW_SET) name = "native indexed field store, statically unique row owner";
+            else if (op->op == ROW_SET) name = op->native ? "native indexed field store, statically unique row owner" :
+                "write plain aggregate through native scalar row packet";
             else if (op->op == ROW_REVERSE) name = "reverse plain row list, statically unique owner";
+            else if (op->op == ROW_INSERT) name = "insert from native scalar row packet";
+            else if (op->op == ROW_CLONE) name = "explicit independent native row copy";
+            else if (op->op == ROW_EXTEND) name = "extend native unique rows";
         }
 
+        if (i->storage && unique_row_home(i->storage[op->a])) {
+            if (op->op == ROW_GET && !op->native) name = "read plain aggregate through native scalar row packet";
+            else if (op->op == ROW_REMOVE) name = "remove into native scalar row packet";
+        }
         if (op->op == FAIL && op->a && i->storage && (op->imm == P_CUSTOM || op->imm == E_CUSTOM) &&
             (i->storage[op->a].text_home == TEXT_HOME_STATIC || i->storage[op->a].text_home == TEXT_HOME_LITERAL))
             name = "static failure reason header";

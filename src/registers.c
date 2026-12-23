@@ -2869,12 +2869,21 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             } else if (op->op == GET && fn->storage[op->a].view_list_home) {
                 ranges[op->dst].pinned = ranges[op->a].pinned = true;
                 touch(&ranges[op->b], pc, block, weight, false);
-            } else if (op->op == ROW_APPEND && unique_row_home(fn->storage[op->dst])) {
+            } else if ((op->op == ROW_APPEND || op->op == ROW_SET || op->op == ROW_INSERT) && unique_row_home(fn->storage[op->dst])) {
                 ranges[op->dst].pinned = true;
-                const RowLayout *layout = (const RowLayout *)fn->storage[op->dst].row_layout;
-                for (unsigned j = 0; j < layout->slots; ++j)
+                unsigned count = (unsigned)row_slots(op, 1);
+                for (unsigned j = 0; j < count; ++j)
                     touch(&ranges[op->a + (int)j], pc, block, weight, false);
-                unsigned outgoing = (unsigned)typed_argument_bytes(layout->slots);
+                if (op->b) touch(&ranges[op->b], pc, block, weight, false);
+                unsigned outgoing = (unsigned)typed_argument_bytes(count);
+                if (fn->call_stack_bytes < outgoing) fn->call_stack_bytes = outgoing;
+            } else if ((op->op == ROW_GET || op->op == ROW_REMOVE) && unique_row_home(fn->storage[op->a])) {
+                ranges[op->a].pinned = true;
+                if (op->b) touch(&ranges[op->b], pc, block, weight, false);
+                unsigned count = (unsigned)row_slots(op, 0);
+                for (unsigned j = 0; j < count; ++j)
+                    touch(&ranges[op->dst + (int)j], pc, block + 1, weight, true);
+                unsigned outgoing = (unsigned)typed_argument_bytes(count);
                 if (fn->call_stack_bytes < outgoing) fn->call_stack_bytes = outgoing;
             } else if (whole_owner && op->op == APPEND && fn->storage[op->dst].header_list_home) {
                 ranges[op->dst].pinned = true;
@@ -3891,11 +3900,14 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
         case ARRAY_STORAGE:
             if (!fn->storage[op->dst].fixed_array) return false;
             break;
-        case ROW_NEW: case ROW_APPEND: case ROW_CLEAR: case ROW_REVERSE: case ROW_SET:
+        case ROW_NEW: case ROW_APPEND: case ROW_CLEAR: case ROW_REVERSE: case ROW_SET: case ROW_INSERT:
             if (!unique_row_home(fn->storage[op->dst])) return false;
             break;
-        case ROW_GET:
-            if (!unique_row_home(fn->storage[op->a]) || !op->native) return false;
+        case ROW_GET: case ROW_REMOVE:
+            if (!unique_row_home(fn->storage[op->a])) return false;
+            break;
+        case ROW_CLONE: case ROW_EXTEND:
+            if (!unique_row_home(fn->storage[op->dst]) || !unique_row_home(fn->storage[op->a])) return false;
             break;
         case NEW_LIST:
             if (!compact_list_storage(&fn->storage[op->dst]) && !fn->storage[op->dst].header_list_home) return false;
@@ -4127,8 +4139,10 @@ static void outgoing_frames(Instance *fn) {
                                       text_range_home(fn->storage[op->dst])) && !op->scratch) bytes = 16;
         else if (op->op == TEXT_JOIN && fn->storage[op->dst].text_home == TEXT_HOME_OWNED && !whole_join_direct(fn, op))
             bytes = whole_join_stack(fn, op);
-        else if (op->op == ROW_APPEND && unique_row_home(fn->storage[op->dst]))
-            bytes = (unsigned)typed_argument_bytes(((const RowLayout *)fn->storage[op->dst].row_layout)->slots);
+        else if ((op->op == ROW_APPEND || op->op == ROW_INSERT || (op->op == ROW_SET && !op->native)) && unique_row_home(fn->storage[op->dst]))
+            bytes = (unsigned)typed_argument_bytes((unsigned)row_slots(op, 1));
+        else if ((op->op == ROW_REMOVE || (op->op == ROW_GET && !op->native)) && unique_row_home(fn->storage[op->a]))
+            bytes = (unsigned)typed_argument_bytes((unsigned)row_slots(op, 0));
         else if (op->op == TASK_SPAWN && op->callee->task_word_packet)
             bytes = (unsigned)typed_argument_packet_bytes(0, (size_t)op->callee->arguments);
         else if (op->op == INVOKE && op->callee->compact_call) bytes = scalar_call_stack(op->callee);
@@ -5499,6 +5513,25 @@ static bool row_owner_copy(Instruction *op) {
     return op->op == COPY && row_record((Type)op->imm) && op->a && op->dst && !op->b && !op->c;
 }
 
+/* Lower the explicit copy(x) temporary directly from the original
+ * source. That temporary has no independently observable owner before
+ * its immediately adjacent clone. No alias packet or retain is needed. */
+static bool adjacent_row_clone(Instance *fn, Instruction *copy) {
+    Instruction *clone = copy->next;
+    if (fn->has_handlers || copy->dst <= fn->arguments || copy->dst == copy->a ||
+        copy->target || copy->reasons || copy->pins || copy->resource || copy->inactive ||
+        !clone || clone->op != ROW_CLONE || clone->dst != copy->dst || clone->a != copy->dst ||
+        clone->pins || clone->resource || clone->inactive) return false;
+    Instruction *after = clone->next;
+    // The compiler-created result is immediately transferred; no old
+    // owning generation can survive a loop backedge into this temporary.
+    if (!after || !row_owner_copy(after) || after->a != copy->dst || !packed_owner_transfer(after)) return false;
+    for (Instruction *op = fn->first; op; op = op->next)
+        if (op != copy && op != clone && op->op != DROP &&
+            op->dst <= copy->dst && op->dst && copy->dst - op->dst < argument_outputs(op)) return false;
+    return true;
+}
+
 static void unique_row_homes(Instance *fn, Range *ranges) {
     if (fn->resources || fn->needs_cleanup || fn->receiver_result || fn->pin_slots ||
         fn->external_imports || fn->external_variant || fn->function->inlining == INLINE_CALL) return;
@@ -5513,7 +5546,7 @@ static void unique_row_homes(Instance *fn, Range *ranges) {
     const RowLayout **layouts = allocate((size_t)fn->slots * sizeof(*layouts));
     for (int j = 0; j < fn->slots; ++j) groups[j].parent = j;
     for (Instruction *op = fn->first; op; op = op->next)
-        if (row_owner_copy(op)) text_origin_link(groups, op->a, op->dst);
+        if (row_owner_copy(op) || op->op == ROW_CLONE) text_origin_link(groups, op->a, op->dst);
     for (Instruction *op = fn->first; op; op = op->next) {
         if (op->op != ROW_NEW) continue;
         const RowLayout *layout = (const RowLayout *)row_bytes(op);
@@ -5537,22 +5570,40 @@ static void unique_row_homes(Instance *fn, Range *ranges) {
                                  op->c && vector_op(op) ? vector_slots(op, 3) : 1);
         if (!dst && !a && !b && !c) continue;
         if (op->pins || op->resource || b || c || path_indices(op)) return;
-        if (dst && a && row_owner_copy(op) && packed_owner_transfer(op)) continue;
+        if (dst && a && row_owner_copy(op) && (packed_owner_transfer(op) || adjacent_row_clone(fn, op))) continue;
+        if (dst && a && op->op == ROW_CLONE) continue;
+        if (dst && a && op->op == ROW_EXTEND) {
+            const RowLayout *out = layouts[text_origin_root(groups, op->dst)], *in = layouts[text_origin_root(groups, op->a)];
+            if (out->count != in->count || out->slots != in->slots ||
+                (out->block == 1 && in->block == 1 && out->pitch != in->pitch)) return;
+            for (unsigned j = 0; j < out->count; ++j)
+                if (out->columns[j].width != in->columns[j].width ||
+                    out->columns[j].first != in->columns[j].first || out->columns[j].slots != in->columns[j].slots) return;
+            if (memcmp(row_leaves(out), row_leaves(in), out->slots * sizeof(RowLeaf))) return;
+            continue;
+        }
         if (dst && !a) {
             switch (op->op) {
-            case ROW_NEW: case ROW_APPEND: case ROW_CLEAR: case ROW_REVERSE: case DROP: continue;
-            case ROW_SET: if (row_column(op) >= 0 && scalar(row_operand(op))) continue; break;
+            case ROW_NEW: case ROW_APPEND: case ROW_CLEAR: case ROW_REVERSE: case ROW_INSERT: case ROW_SET: case DROP: continue;
             default: break;
             }
         } else if (a && !dst) {
             switch (op->op) {
             case LENGTH: case CHECK_INDEX: continue;
-            case ROW_GET: if (row_column(op) >= 0 && scalar(row_operand(op))) continue; break;
+            case ROW_GET: case ROW_REMOVE: continue;
             case POINTER_VIEW: if (op->native_cell && projected_width(op->imm) == 1) continue; break;
             default: break;
             }
         }
         return;
+    }
+    for (Instruction **link = &fn->first; *link;) {
+        Instruction *op = *link;
+        if (row_owner_copy(op) && text_origin_marked(groups, op->dst) &&
+            !packed_owner_transfer(op) && adjacent_row_clone(fn, op)) {
+            op->next->a = op->a;
+            *link = op->next;
+        } else link = &op->next;
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
         if (!text_origin_marked(groups, j)) continue;

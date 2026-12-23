@@ -1441,11 +1441,80 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         store_view(e, op->dst);
         return;
     }
+    bool row_read = (op->op == ROW_GET || op->op == ROW_REMOVE) && unique_row_home(e->function->storage[op->a]);
+    bool row_write = (op->op == ROW_SET || op->op == ROW_INSERT) && unique_row_home(e->function->storage[op->dst]);
+    if (row_read || row_write) {
+        int owner = row_read ? op->a : op->dst;
+        const char *layout = e->function->storage[owner].row_layout;
+        unsigned count = (unsigned)row_slots(op, row_read ? 0 : 1);
+        unsigned reserve = (unsigned)typed_argument_bytes(count);
+        if (reserve > e->function->call_stack_bytes || e->temporary_stack)
+            fatal("invalid native row field packet");
+        adjust_frame(e, reserve, true);
+        e->temporary_stack = reserve;
+        if (row_write) for (unsigned j = 0; j < count; ++j) {
+            load_scalar(e, AX, op->a + (int)j);
+            encode(e, 0x48, 0x89);
+            address_bytes(e, SP, AX, j * sizeof(uint64_t));
+        }
+        if (op->b) load_scalar(e, AX, op->b);
+        else encode(e, 0x31, 0xc0);
+        if (op->reasons) location(e, op->token);
+        runtime_context(e, op);
+        row_literal_data(e, layout);
+        move_scalar(e, 8, DX, false);
+        move_scalar(e, CX, AX, false);
+        if (row_read) {
+            encode(e, 0x48, 0x89, 0xe6);
+            address(e, DX, owner);
+        } else {
+            address(e, SI, owner);
+            encode(e, 0x48, 0x89, 0xe2);
+        }
+        load_constant(e, 9, (unsigned)op->imm);
+        invoke_helper(e, op, row_read ? (op->op == ROW_REMOVE ? rt_remove_unique_row : rt_read_unique_row) :
+                                       (op->op == ROW_INSERT ? rt_insert_unique_row : rt_write_unique_row));
+        if (row_read) {
+            if (op->reasons) {
+                Label *ok = allocate(sizeof(Label));
+                encode(e, 0x85, 0xc0);
+                branch(e, 0x84, ok);
+                adjust_frame(e, reserve, false);
+                branch(e, 0, op->target);
+                mark(e, ok);
+            }
+            for (unsigned j = 0; j < count; ++j) {
+                encode(e, 0x48, 0x8b);
+                address_bytes(e, SP, AX, j * sizeof(uint64_t));
+                store_scalar(e, op->dst + (int)j, AX);
+            }
+        }
+        adjust_frame(e, reserve, false);
+        e->temporary_stack = 0;
+        if (row_write && op->reasons) check(e, op->target);
+        return;
+    }
+    if ((op->op == ROW_CLONE || op->op == ROW_EXTEND) && unique_row_home(e->function->storage[op->dst])) {
+        if (!unique_row_home(e->function->storage[op->a])) fatal("mixed native row owner");
+        if (op->reasons) location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        if (op->op == ROW_EXTEND) {
+            row_literal_data(e, e->function->storage[op->a].row_layout);
+            move_scalar(e, 8, DX, false);
+        }
+        row_literal_data(e, e->function->storage[op->dst].row_layout);
+        move_scalar(e, CX, DX, false);
+        address(e, DX, op->a);
+        invoke_helper(e, op, op->op == ROW_CLONE ? rt_clone_unique_rows : rt_extend_unique_rows);
+        if (op->reasons) check(e, op->target);
+        return;
+    }
     if (unique_row_home(e->function->storage[op->dst]) &&
         (op->op == ROW_NEW || op->op == ROW_APPEND || op->op == ROW_CLEAR || op->op == ROW_REVERSE)) {
         const char *raw = e->function->storage[op->dst].row_layout;
         const RowLayout *layout = (const RowLayout *)raw;
-        unsigned reserve = op->op == ROW_APPEND ? (unsigned)typed_argument_bytes(layout->slots) : 0;
+        unsigned reserve = op->op == ROW_APPEND ? (unsigned)typed_argument_bytes((unsigned)row_slots(op, 1)) : 0;
         if (reserve > e->function->call_stack_bytes || e->temporary_stack)
             fatal("invalid native row argument packet");
         if (op->op == ROW_CLEAR) {

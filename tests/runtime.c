@@ -3833,6 +3833,26 @@ static void unique_plain_rows(State *s, unsigned block) {
         assert(scalar_cell_bits(data + plain_row_column(layout, capacity, j, 2), U16) == k + 3);
     }
     uint64_t end[] = {77, bits_real(9.5), 12};
+    uint64_t out[3] = {0};
+    assert(!rt_read_unique_row(s, out, &list, 0, layout, 0));
+    assert(out[0] == 5999 && out[1] == bits_real(5999.5) && out[2] == 6002);
+    assert(!rt_write_unique_row(s, &list, end, 0, layout, 0));
+    assert(!rt_read_unique_row(s, out, &list, 0, layout, 0) && !memcmp(out, end, sizeof(out)));
+    assert(!rt_insert_unique_row(s, &list, end, 4, layout, 0));
+    assert(!rt_remove_unique_row(s, out, &list, 4, layout, 0) && !memcmp(out, end, sizeof(out)));
+    assert(!rt_write_unique_row(s, &list, (uint64_t[]){5999,bits_real(5999.5),6002}, 0, layout, 0));
+    assert(rt_read_unique_row(s, out, &list, list.length, layout, 0) == PANIC && s->problem == P_INDEX);
+    assert(!memcmp(out, end, sizeof(out)));
+    rt_catch(s, NULL);
+    PackedList other = {0};
+    assert(!rt_clone_unique_rows(s, &other, &list, layout));
+    assert(other.allocation != list.allocation && other.length == list.length);
+    assert(!rt_extend_unique_rows(s, &other, &other, layout, layout));
+    assert(other.length == 12000);
+    assert(!rt_read_unique_row(s, out, &other, 6000, layout, 0) && out[0] == 5999);
+    assert(!rt_read_unique_row(s, out, &other, 11999, layout, 0) && out[0] == 0);
+    rt_drop_unique_packed(&other);
+    capacity = plain_row_capacity(layout, payload_bytes(list.allocation));
     while (list.length < capacity) assert(!rt_push_unique_rows(s, &list, layout, end));
     Allocation *before = list.allocation;
     size_t used = s->heap;

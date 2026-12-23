@@ -947,3 +947,15 @@ theorem nativeBlockedRowColumnFits (units groups lane block offset width pitch l
     Nat.mul_le_mul_right pitch (by omega)
   rw [Nat.add_mul, Nat.one_mul] at h1 h2
   omega
+
+-- During a SoA remap, process columns in descending order. The new
+-- destination of a later column cannot overlap any unread earlier one.
+theorem nativeSoABackwardsGrowth (used oldCapacity newCapacity earlier width later : Nat)
+    (usedBound : used ≤ oldCapacity) (growth : oldCapacity ≤ newCapacity)
+    (separated : earlier + width ≤ later) :
+    oldCapacity * earlier + used * width ≤ newCapacity * later := by
+  have h1 := Nat.mul_le_mul_right width usedBound
+  have h2 := Nat.mul_le_mul_left oldCapacity separated
+  have h3 := Nat.mul_le_mul_right later growth
+  rw [Nat.mul_add] at h2
+  omega

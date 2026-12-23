@@ -244,6 +244,89 @@ print(xs[0].x, xs[0].y, xs[1].x, xs[1].y)
                 self.assertNotIn(b"rt_rows_get", report)
                 self.assertNotIn(b"copy on write", report)
 
+    def test_native_soa_growth_preserves_overlapping_columns_in_emitted_binary(self):
+        self.source("""
+struct Row { uint8 id; double v; int x }
+n=read_int(stdin)
+soa xs=[Row(0,0.25,0)]
+for i in 1..n { xs.append(Row((uint8)(i&255),(double)i+0.25,i)) }
+int64 ids=0
+int64 values=0
+int64 xsums=0
+for i in 0..n {
+    ids+=(int64)xs[i].id
+    values+=(int64)(xs[i].v*4.0)
+    xsums+=(int64)xs[i].x
+}
+print(ids,values,xsums,xs.len())
+""")
+        for target in ("v1", "v3"):
+            self.assertEqual(self.command("run", "--target="+target, stdin=b"25000\n").stdout,
+                             b"3180276 1250075001 312512500 25001\n")
+            self.assertIn(b"<rt_new_unique_rows>", self.command("build", "--asm", "--no-cache", "--target="+target).stdout)
+
+    def test_native_plain_aggregate_row_get_set_and_nested_columns(self):
+        source = """
+struct Pair { int x; double y }
+struct Outer { int8 id; Pair pos; uint16 check }
+n=read_int(stdin)
+LAYOUT xs=[Outer(1,Pair(2,3.5),6),Outer(7,Pair(8,9.5),11)]
+r=xs[n]
+xs[n]=Outer(5,Pair(17,-4.25),9)
+xs[0].pos=Pair(19,81.75)
+print(r,xs[n],xs[0],xs[1])
+"""
+        expected = (b"Outer(id=7, pos=Pair(x=8, y=9.5), check=11) "
+                    b"Outer(id=5, pos=Pair(x=17, y=-4.25), check=9) "
+                    b"Outer(id=1, pos=Pair(x=19, y=81.75), check=6) "
+                    b"Outer(id=5, pos=Pair(x=17, y=-4.25), check=9)\n")
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.source(source.replace("LAYOUT", layout))
+                self.assertEqual(self.command("run", stdin=b"1\n").stdout, expected)
+                for bad in (b"-1\n", b"2\n"):
+                    self.assertIn(b"OutOfBounds", self.command("run", stdin=bad, status=1).stderr)
+                listing = self.command("build", "--asm", "--no-cache").stdout
+                self.assertIn(b"<rt_read_unique_row>", listing)
+                self.assertIn(b"<rt_write_unique_row>", listing)
+                self.assertNotIn(b"<rt_rows_", listing)
+
+    def test_native_plain_row_insert_remove_clone_and_extension(self):
+        source = """
+struct Pair { int x; double y }
+n=read_int(stdin)
+LAYOUT xs=[Pair(1,2.5),Pair(3,4.5)]
+xs.insert(n,Pair(7,8.25))
+r=xs.remove(-1)
+q=xs.pop()
+ys=copy(xs)
+ys.append(Pair(11,12.25))
+xs.extend(ys)
+xs.extend(xs)
+print(r,q,xs[0],xs[-1],xs.len(),ys.len())
+"""
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.source(source.replace("LAYOUT", layout))
+                self.assertEqual(self.command("run", stdin=b"1\n").stdout,
+                                 b"Pair(x=3, y=4.5) Pair(x=7, y=8.25) Pair(x=1, y=2.5) Pair(x=11, y=12.25) 6 2\n")
+                self.assertIn(b"OutOfBounds", self.command("run", stdin=b"3\n", status=1).stderr)
+                listing=self.command("build", "--asm", "--no-cache").stdout
+                for helper in (b"<rt_insert_unique_row>", b"<rt_remove_unique_row>", b"<rt_clone_unique_rows>", b"<rt_extend_unique_rows>"):
+                    self.assertIn(helper, listing)
+                self.assertNotIn(b"<rt_rows_", listing)
+        self.source("""
+struct Row { int x; double y; uint16 z }
+aos xs=[Row(1,2.5,3)]
+soa ys=[Row(4,5.5,6),Row(7,8.5,9)]
+xs.extend(ys)
+ys.extend(xs)
+print(xs[0],xs[1],xs[2],ys[-1],xs.len(),ys.len())
+""")
+        self.assertEqual(self.command("run").stdout,
+                         b"Row(x=1, y=2.5, z=3) Row(x=4, y=5.5, z=6) Row(x=7, y=8.5, z=9) Row(x=7, y=8.5, z=9) 3 5\n")
+        self.assertIn(b"<rt_extend_unique_rows>", self.command("build", "--asm", "--no-cache").stdout)
+
     def test_tuple_updates_nested_row_constraints_once(self):
         prefix = """
 struct Span { int start; int end; invariant start < end }

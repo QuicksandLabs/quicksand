@@ -118,6 +118,23 @@ int64 total=0
 for i in 1..{loops} {{ total+=(int64)inc(p) }}
 print(*p,total,xs[2])
 """, f"{loops+2} {2*loops+loops*(loops+1)//2} {loops+2}\n".encode()),
+        **{f"native-row-mutation-{layout}": Case(f"""
+struct Pair {{ int x; int y }}
+noinline change(int n) {{
+    {layout} xs=[Pair(1,2),Pair(3,4)]
+    xs.insert(1,Pair(n,6))
+    a=xs.remove(0)
+    b=xs.pop()
+    ys=copy(xs)
+    ys.append(Pair(n+1,7))
+    xs.extend(ys)
+    return (int64)xs[0].x+(int64)xs[-1].x+(int64)a.x+(int64)b.x+(int64)ys.len()
+}}
+int64 total=0
+for i in 1..{loops} {{ total+=change(i) }}
+print(total)
+""", f"{loops*(loops+1)+7*loops}\n".encode())
+           for layout in ("aos", "soa", "aosoa(4)")},
         **{f"native-row-owner-{layout}": Case(f"""
 struct Row {{ int x; int y; uint16 z }}
 {layout} xs=[Row(0,1,0)]
