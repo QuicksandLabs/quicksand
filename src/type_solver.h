@@ -37,10 +37,13 @@ typedef struct {
     TypeTermId lower, upper;
 } TypeEdge;
 
+typedef enum { STORE_CONVERTIBLE, STORE_ASSIGN, STORE_INITIALIZE, STORE_ELEMENT } TypeStoreKind;
+
 typedef struct TypeStore {
     TypeEdge edge;
     Token *site;
     struct TypeStore *next;
+    TypeStoreKind kind;
 } TypeStore;
 
 typedef struct TypeEquality {
@@ -184,6 +187,7 @@ void type_effect_limit(TypeSolver *s, EffectRowId row, unsigned allowed, Token *
 unsigned type_effects(const TypeSolver *s, EffectRowId row, bool *open);
 void type_solve(TypeSolver *s);
 void type_require_store(TypeSolver *s, TypeTermId value, TypeTermId storage, Token *site);
+void type_require_storage(TypeSolver *s, TypeTermId value, TypeTermId storage, Token *site, TypeStoreKind kind);
 void type_require_type_list(TypeSolver *s, TypeTermId value, const struct TypeRule *rule, Token *site);
 void type_check_lists(TypeSolver *s, bool concrete);
 void type_check_stores(TypeSolver *s, bool concrete);

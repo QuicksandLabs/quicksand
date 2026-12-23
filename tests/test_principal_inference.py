@@ -32,6 +32,27 @@ infer(value) { local=value; int local=3; return local }
         bad="wrong() { int64 total=1; int total=2; return total }"
         self.assertIn(b"incompatible types",self.report(bad,"wrong",1).stderr)
 
+    def test_immutable_string_view_storage_and_readonly_argument(self):
+        bad = """
+bad(str source) {
+    mut str result = ""
+    result = source[:]
+    return result
+}
+"""
+        self.assertIn(b"string view cannot replace a whole string binding",
+                      self.report(bad,"bad",1).stderr)
+        self.assertIn(b"-> str", self.report(bad.replace("source[:]", "copy(source[:])"), "bad").stdout)
+        readonly = """
+read(str value) { return value.len() }
+pass_view(str source) { return read(source[:]) }
+"""
+        report = self.report(readonly,"pass_view").stdout
+        self.assertIn(b"str_view <:", report)
+        self.assertIn(b"int <: t1", report)
+        self.source(readonly + 'print(pass_view("abc"))')
+        self.assertEqual(self.command("run", "--check-principal", "pass_view").stdout, b"3\n")
+
     def test_readonly_members_of_one_parameter_are_combined(self):
         out = self.report("choose(flag, row) { return row.id if flag else row.code }", "choose").stdout
         self.assertIn(b"t1 <: {id: t2}\n", out)

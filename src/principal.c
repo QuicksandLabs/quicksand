@@ -2652,7 +2652,7 @@ static bool symbolic_store(void *state, unsigned src, const FlowBinding *storage
     } else if (type->kind == FUNCTION_SHAPE || (type->kind == LIST_SHAPE &&
                type_term(solver, type->result)->kind == FUNCTION_SHAPE))
         type_require_subtype(solver, src, storage->type, site);
-    else type_require_store(solver, src, storage->type, site);
+    else type_require_storage(solver, src, storage->type, site, STORE_ASSIGN);
     return true;
 }
 
@@ -2737,7 +2737,7 @@ static bool symbolic_write_place(void *state, const FlowBinding *locals, Node *n
     unsigned value = n->b ? expression_type(s->inference, &scope, n->b, depth + 1) : storage;
     if (n->kind == UPDATE)
         value = symbolic_operation(s->inference, &scope, n->mode, storage, value, true, n->token);
-    type_require_store(solver, value, storage, n->token);
+    type_require_storage(solver, value, storage, n->token, STORE_ELEMENT);
     type_effect_add(solver, scope.effects, 0, true);
     return true;
 }
@@ -2765,7 +2765,7 @@ static unsigned symbolic_annotation(void *state, unsigned src, Type declared, To
         (kind == TABLE_SHAPE && table_type(declared)) || target == FUNCTION_SHAPE)
         type_require_subtype(solver, src, storage, site);
     else
-        type_require_store(solver, src, storage, site);
+        type_require_storage(solver, src, storage, site, STORE_INITIALIZE);
     return storage;
 }
 

@@ -228,15 +228,19 @@ void type_check_lists(TypeSolver *s, bool concrete) {
     }
 }
 
-void type_require_store(TypeSolver *s, TypeTermId value, TypeTermId storage, Token *site) {
+void type_require_storage(TypeSolver *s, TypeTermId value, TypeTermId storage, Token *site, TypeStoreKind kind) {
     if (++s->work > SOLVER_WORK) error(site, "type solver work limit reached");
     if (s->store_count == SOLVER_EDGES) error(site, "type solver store limit reached");
     ++s->store_count;
     TypeStore *bound = allocate(sizeof(*bound));
-    *bound = (TypeStore){.edge = {value, storage}, .site = site};
+    *bound = (TypeStore){.edge = {value, storage}, .site = site, .kind = kind};
     if (s->last_store) s->last_store->next = bound;
     else s->stores = bound;
     s->last_store = bound;
+}
+
+void type_require_store(TypeSolver *s, TypeTermId value, TypeTermId storage, Token *site) {
+    type_require_storage(s, value, storage, site, STORE_CONVERTIBLE);
 }
 
 const TypeStore *type_stores(const TypeSolver *s) {
@@ -264,6 +268,12 @@ void type_check_stores(TypeSolver *s, bool concrete) {
          */
         if (!value || !storage) {
             if (concrete) unsupported(bound->site, "unresolved mutable storage type in principal inference");
+        } else if (bound->kind != STORE_CONVERTIBLE && text_view_type(value) && string(storage) &&
+                   !text_view_type(storage)) {
+            const char *message = bound->kind == STORE_ASSIGN ? "string view cannot replace a whole string binding" :
+                                  bound->kind == STORE_INITIALIZE ? "string view cannot initialize a whole string binding" :
+                                  "string view cannot be stored in whole string storage";
+            error(bound->site, "%s; string views are immutable; use copy(view)", message);
         } else if (!principal_subtype(value, storage, bound->site)) {
             error(bound->site, "incompatible store type in algebraic inference");
         }
@@ -652,7 +662,7 @@ static Type list_mutation_representation(TypeSolver *s, const TypeOperation *op,
     if (constrain) {
         if (append || insert) {
             TypeTermId target = type_atom(s, item, op->site);
-            type_require_store(s, op->arguments[insert ? 1 : 0], target, op->site);
+            type_require_storage(s, op->arguments[insert ? 1 : 0], target, op->site, STORE_ELEMENT);
         } else if (extend) {
             TypeTermId target = type_atom(s, receiver, op->site);
             type_require_store(s, op->arguments[0], target, op->site);
@@ -1265,14 +1275,14 @@ static bool solve_index(TypeSolver *s, const TypeTerm *receiver, TypeTermId id, 
         type_require_store(s, key, table.key, site);
         if (!member && !writable) type_reason_add(s, effects, ABSENT_MASK);
         TypeTermId item = member ? type_boolean() : table.item;
-        if (write_value) type_require_store(s, input, item, site);
+        if (write_value) type_require_storage(s, input, item, site, STORE_ELEMENT);
         type_require_subtype(s, item, result, site);
         return true;
     }
     if (!member && (receiver->kind == ATOM_SHAPE || receiver->kind == LITERAL_SHAPE) && string(receiver->atom)) {
         index->indexed = index->integer_index = true;
         TypeTermId item = type_atom(s, element(receiver->atom), site);
-        if (write_value) type_require_store(s, input, item, site);
+        if (write_value) type_require_storage(s, input, item, site, STORE_ELEMENT);
         type_require_subtype(s, item, result, site);
         return true;
     }
@@ -1285,7 +1295,7 @@ static bool solve_index(TypeSolver *s, const TypeTerm *receiver, TypeTermId id, 
             type_require_store(s, key, item, site);
             type_require_subtype(s, type_boolean(), result, site);
         } else {
-            if (write_value) type_require_store(s, input, item, site);
+            if (write_value) type_require_storage(s, input, item, site, STORE_ELEMENT);
             type_require_subtype(s, item, result, site);
         }
         return true;
