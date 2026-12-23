@@ -79,10 +79,10 @@ h = (10 / (n - 2) for n in 1..3 if n != 2)
 print(h.next(), h.next())
 """, "created\n-10.0\nDivisionByZero\ndone\n-10.0 10.0\n")
         self.reject("factor = 2\ng = (n * factor for n in 1..3)\nfactor = 3", "cannot change 'factor' after a stored generator captured it")
-        self.reject("xs = [1]\ng = (n + xs.len() for n in 1..3)", "non-scalar expression")
+        self.reject("xs = [1]\ng = (n + xs.len() for n in 1..3)", "a value other than numbers, bools and plain records or tuples of them")
         self.reject("t = \"a\"\ng = (t == \"a\" for n in 1..3)", "capturing a name other than a number or bool variable")
         self.reject("g = (n for n in 1..3 if n)", "condition requires bool")
-        self.reject('g = ("text" for n in 1..3)', "non-scalar expression")
+        self.reject('g = ("text" for n in 1..3)', "a value other than numbers, bools and plain records or tuples of them")
 
 
     def test_captures_and_computed_bounds(self):
@@ -116,6 +116,24 @@ print(h.next(), h.next(), h.next() ?? 0.0)
         self.reject("xs = [1, 2]\ng = (x for x in xs)\nxs.append(3)", "cannot change 'xs' after a stored generator captured it")
         self.reject("xs = [1, 2]\ng = (x for x in xs)\nxs[0] = 3", "cannot change 'xs' after a stored generator captured it")
         self.reject("xs = [1, 2]\ng = (x for x in xs)\nys = xs\nys[0] = 7\nprint(g.next() ?? 0)", "use of moved value 'xs'")
+
+    def test_tuple_and_record_yields(self):
+        self.output("""
+dataclass Pt { int x; int y }
+
+grid(int w, int k) heap(0, static) {
+    cells = (((i, i * k), Pt(i, -i)) for i in 0..w if i != 1)
+    match cells.next() { ok(c) => print(c.0.1, c.1.y) none => print("none") }
+    for pair, pt in cells { print(pair.0 + pair.1, pt.x * pt.y) }
+}
+
+grid(3, 10)
+flags = ((i, i % 2 == 0) for i in 1..2)
+print(flags.next() ?? (0, false), flags.next() ?? (0, false), flags.next() ?? (-1, false))
+""", "0 0\n22 -4\n33 -9\n(1, false) (2, true) (-1, false)\n")
+        self.reject("g = (i for i in 1..2)\nfor a, b in g { print(a) }", "multiple loop variables require a generator of tuples")
+        self.reject("g = ((i, i) for i in 1..2)\nfor a, b, c in g { print(a) }", "expected 2 loop variables for this tuple")
+        self.reject("g = ((x = i, y = i) for i in 1..2)\nprint(g.next() ?? (x = 0, y = 0))", "plain records or tuples of them")
 
     def test_for_continues_from_the_stored_cursor(self):
         source = """
