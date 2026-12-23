@@ -117,6 +117,8 @@ Type type_concrete_join(Type a, Type b, Token *where) {
     if ((a | b) & TAINT) return type_concrete_join(unqualified(a), unqualified(b), where) | TAINT;
     if (type_concrete_subtype(a, b)) return b;
     if (type_concrete_subtype(b, a)) return a;
+    if (record(a) && record(a)->refinement) return type_concrete_join(record(a)->fields[0].type, b, where);
+    if (record(b) && record(b)->refinement) return type_concrete_join(a, record(b)->fields[0].type, where);
     if (integer(a) && integer(b)) {
         for (Type t = I8; t <= U64; ++t) {
             Type candidate = t | (a & WRAP);

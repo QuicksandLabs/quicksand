@@ -37,3 +37,12 @@ connect(Host host, Port port) {
 
 connect("example.org", 443)
 connect((Host) "db.internal", parse_port(5432))
+
+checked_listen(int n) {
+    if n >= 1 && n <= 65535 {
+        return listen(n, 0.0)
+    }
+    return 0
+}
+
+print(checked_listen(9000), checked_listen(0))

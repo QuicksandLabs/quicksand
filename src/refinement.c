@@ -39,9 +39,7 @@ Ref refine_value(Check *s, Token *site, Ref v, Type target, bool cast) {
         convert_bits(value.type, base, value.bits, &bits) == VALID)
         value = constant(s, site, base, bits);
     else value = convert(s, site, value, base, cast);
-    if (!cast && !value.known)
-        error(site, "converting %s to %s requires a checked cast, such as (%s) value", type_string(v.type),
-              r->name->text, r->name->text);
+    bool proven = !cast && !value.known;
     Check scope = *s;
     scope.module = r->module;
     scope.bindings = (TypeBindings){0};
@@ -63,8 +61,17 @@ Ref refine_value(Check *s, Token *site, Ref v, Type target, bool cast) {
                               .next = count ? bound + count - 1 : NULL};
     bound[count].ref.type = target;
     scope.vars = scope.parameters = bound + count;
-    if (r->refinement->a)
-        check_refinement(&scope, r->refinement, site, value.known, value.known ? violation(value, r) : NULL);
+    Node *clause = r->refinement;
+    if (proven && clause->a) {
+        clause = allocate(sizeof(Node));
+        *clause = *r->refinement;
+        clause->mode = 1;
+    }
+    const char *message = value.known ? violation(value, r) :
+                          proven ? format("cannot prove that this %s meets the condition of %s here, check it first "
+                                          "or use a checked cast such as (%s) value",
+                                          type_string(unqualified(base)), r->name->text, r->name->text) : NULL;
+    if (clause->a) check_refinement(&scope, clause, site, value.known, message);
     value.type = target;
     return value;
 }
