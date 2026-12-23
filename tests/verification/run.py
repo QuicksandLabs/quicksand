@@ -3,6 +3,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import inspect
 from pathlib import Path
 import re
+import socket
+import tempfile
 import subprocess
 import sys
 
@@ -196,6 +198,28 @@ def run_command(work, cache=None):
     return True, log
 
 
+def run_checked_command(work, cache=None):
+    tool, command, _ = work
+    if tool == "wp":
+        # Why3's external prover process uses an AF_UNIX server. A runner
+        # that cannot open/connect local sockets cannot run these proofs.
+        # Fail explicitly rather than timing out on every prover goal; do
+        # not skip the obligation or weaken verification of the report.
+        try:
+            with tempfile.TemporaryDirectory(prefix="qs-wp-") as folder:
+                address = str(Path(folder) / "socket")
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server, \
+                     socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                    server.bind(address)
+                    server.listen(1)
+                    client.connect(address)
+                    connection, _ = server.accept()
+                    connection.close()
+        except (AttributeError, OSError) as error:
+            return False, [" ".join(command), f"Verification incomplete for wp: Why3 local socket unavailable: {error}"]
+    return run_command(work, cache)
+
+
 def claim_cache_command(command, directory, audit=False):
     """ESBMC's native per-claim cache is supported only in multi-property mode."""
     if command[0] != "esbmc" or "--multi-property" not in command:
@@ -246,14 +270,14 @@ def main():
     with ThreadPoolExecutor(max_workers=min(args.jobs, len(work))) as pool:
         if args.progress:
             results = [None] * len(work)
-            pending = {pool.submit(run_command, item, cache): index for index, item in enumerate(work)}
+            pending = {pool.submit(run_checked_command, item, cache): index for index, item in enumerate(work)}
             for future in as_completed(pending):
                 index = pending[future]
                 ok, log = results[index] = future.result()
                 print(f"proof {index + 1}/{len(work)} {'PASS' if ok else 'FAIL'}: {log[0]}",
                       file=sys.stderr, flush=True)
         else:
-            results = list(pool.map(lambda item: run_command(item, cache), work))
+            results = list(pool.map(lambda item: run_checked_command(item, cache), work))
     for ok, log in results:
         print("\n".join(log), file=sys.stdout if ok else sys.stderr, flush=True)
     return int(not all(ok for ok, _ in results))

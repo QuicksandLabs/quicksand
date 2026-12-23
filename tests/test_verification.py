@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from verification.run import claim_cache_command, native_claim_cache_available, commands, main, run_command, verified
+from verification.run import claim_cache_command, native_claim_cache_available, commands, main, run_checked_command, run_command, verified
 from verification.proof_cache import ProofCache, local_sources
 from verification.final_bytes import source_literal, source_arithmetic, source_identity, source_increment, source_binary_sum, source_choose, fixture, changed, model_environment, proof_batches, prove_batch, MODEL, LEAN_COMMIT
 
@@ -397,6 +397,17 @@ class Verification(unittest.TestCase):
             self.assertEqual(cache.read(key), "VERIFICATION FAILED")
             tool.write_bytes(bytes(elf) + b"modified")
             self.assertIsNone(cache.key(command))
+
+    def test_wp_blocks_explicitly_if_local_solver_socket_is_unavailable(self):
+        work = ("wp", ["frama-c", "-wp", "relocation.c"], False)
+        with patch("verification.run.socket.socket", side_effect=PermissionError("blocked")), \
+             patch("verification.run.run_command") as runner:
+            ok, log = run_checked_command(work)
+            self.assertFalse(ok)
+            self.assertIn("Why3 local socket unavailable", "\n".join(log))
+            runner.assert_not_called()
+            # This is not a successful WP report.
+            self.assertFalse(verified("wp", "\n".join(log)))
 
     def test_runner_checks_status_and_report(self):
         for tool, status, text in [("lean", 1, ""), ("lean", 0, "warning: sorry"),
