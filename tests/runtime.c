@@ -2000,7 +2000,7 @@ static void borrowed_subviews(void) {
                 BorrowedSpan result = root;
                 Value old = {0};
                 int status = rt_view_words(&ref, &old, &generic, bounds, options);
-                assert(rt_view_borrowed_contiguous4(&state, &result, &result, bounds, options) == status);
+                assert(rt_view_borrowed_contiguous(&state, &result, &result, bounds, options, 4) == status);
                 if (status) {
                     assert(state.problem == ref.problem);
                     assert(result.data == root.data && result.length == root.length);

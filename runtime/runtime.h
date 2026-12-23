@@ -557,10 +557,7 @@ int rt_db_write(State *s, Value *key, Value *receiver, Value *values, unsigned c
 int allocate_value(State *s, Value *dst, size_t length, Type type);
 void release_packed(PackedList list);
 int rt_new_slice(State *s, PackedSlice *dst, unsigned info);
-int rt_view_borrowed_contiguous1(State *, BorrowedSpan *, const BorrowedSpan *, const int64_t *, unsigned);
-int rt_view_borrowed_contiguous2(State *, BorrowedSpan *, const BorrowedSpan *, const int64_t *, unsigned);
-int rt_view_borrowed_contiguous4(State *, BorrowedSpan *, const BorrowedSpan *, const int64_t *, unsigned);
-int rt_view_borrowed_contiguous8(State *, BorrowedSpan *, const BorrowedSpan *, const int64_t *, unsigned);
+int rt_view_borrowed_contiguous(State *, BorrowedSpan *, const BorrowedSpan *, const int64_t *, unsigned, int32_t);
 #define DECLARE_PACKED_SEARCH(name) \
 int64_t rt_index_packed_##name(State *, const unsigned char *, size_t, uint64_t); \
 int64_t rt_index_strided_##name(State *, const unsigned char *, size_t, uint64_t, int32_t); \

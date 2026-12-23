@@ -6,15 +6,16 @@
 #include "unicode.h"
 
 typedef struct {
-    size_t offset, length;
+    int64_t offset;
+    size_t length;
 } BorrowedWindow;
 
 static inline Reason borrowed_contiguous_window(uint32_t length, int64_t lo, int64_t hi,
-                                                unsigned flags, unsigned width, BorrowedWindow *out) {
+                                                unsigned flags, int32_t width, BorrowedWindow *out) {
     SliceWindow window;
     Reason reason = contiguous_window(length, lo, hi, 1, flags, &window);
     if (reason != R_OK) return reason;
-    *out = (BorrowedWindow){window.length ? (size_t)window.first * width : 0, window.length};
+    *out = (BorrowedWindow){window.length ? (int64_t)window.first * width : 0, window.length};
     return R_OK;
 }
 

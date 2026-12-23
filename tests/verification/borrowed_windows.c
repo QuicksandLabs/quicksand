@@ -15,8 +15,8 @@ int main(void) {
     if (lo < -WINDOW_LIMIT - 2 || lo > WINDOW_LIMIT + 2 ||
         hi < -WINDOW_LIMIT - 2 || hi > WINDOW_LIMIT + 2) return 0;
     unsigned flags = nondet_unsigned() & (OMIT_START | OMIT_END | RELATIVE | REL_END);
-    unsigned width = 1u << (nondet_unsigned() & 3);
-    BorrowedWindow initial = {SIZE_MAX, SIZE_MAX}, projected = initial;
+    int32_t width = (int32_t)(1u << (nondet_unsigned() & 3));
+    BorrowedWindow initial = {INT64_MAX, SIZE_MAX}, projected = initial;
     SliceWindow logical;
     Reason reason = contiguous_window(length, lo, hi, 1, flags, &logical);
     assert(borrowed_contiguous_window(length, lo, hi, flags, width, &projected) == reason);
@@ -25,12 +25,12 @@ int main(void) {
         return 0;
     }
     assert(projected.length == logical.length);
-    assert(projected.offset == (projected.length ? (size_t)logical.first * width : 0));
+    assert(projected.offset == (projected.length ? (int64_t)logical.first * width : 0));
     uint32_t index = nondet_uint32_t() & (2 * WINDOW_LIMIT - 1);
     if (index < projected.length) {
         uint32_t source = logical.first + index;
         assert(source < length);
-        assert(projected.offset + (size_t)index * width == (size_t)source * width);
+        assert(projected.offset + (int64_t)index * width == (int64_t)source * width);
     }
     return 0;
 }
