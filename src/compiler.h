@@ -715,7 +715,7 @@ struct Instance {
     bool directives, thread_entry, tail_loop, compact_call, typed_arguments, typed_text_borrowed, typed_list_result, compact_raw_known, compact_raw_safe, accounted_calls, static_stack, typed_register_result, task_word_packet, task_reason_values, task_reason_owned;
     uint16_t tail_slots;
     uint8_t reads_cpu, profile, suspension, compact_visit, typed_text_result, typed_register_arguments;
-    uint64_t typed_text_arguments, typed_list_arguments, typed_text_spans, typed_fixed_arguments;
+    uint64_t typed_text_arguments, typed_list_arguments, typed_text_spans, typed_fixed_arguments, typed_table_arguments;
     Dispatch *entry_dispatch;
     Resource *resources;
     Storage *storage, *row_plan;
@@ -770,6 +770,20 @@ static inline uint64_t typed_pair_arguments(Instance *i) {
 static inline bool typed_list_argument(Instance *i, int index) {
     return i->typed_arguments && (unsigned)index < 64 &&
            (i->typed_list_arguments & (UINT64_C(1) << index));
+}
+
+static inline bool typed_table_argument(const Instance *i, int index) {
+    return i->typed_arguments && (unsigned)index < 64 &&
+           (i->typed_table_arguments & (UINT64_C(1) << index));
+}
+
+/* A table argument borrows the caller's existing home. Local aliases of
+ * the argument share its pointer slot, not a new table or owner. */
+static inline bool indirect_table_home(const Instance *i, int index) {
+    Storage slot = i->storage[index];
+    return native_table_home(slot) && slot.borrowed_list &&
+        (!slot.table_anchor || (slot.table_anchor <= (unsigned)i->arguments &&
+                               typed_table_argument(i, (int)slot.table_anchor - 1)));
 }
 
 static inline bool typed_fixed_argument(Instance *i, int index) {
@@ -1042,6 +1056,8 @@ bool compact_calls_allowed(Program *program);
 void select_compact_calls(Program *program);
 void select_typed_arguments(Program *program);
 bool projected_cell_candidates(Program *program);
+bool native_table_argument_candidates(Program *program);
+void select_native_table_arguments(Program *program);
 void select_native_cells(Program *program);
 void select_accounted_frames(Program *program);
 void select_static_stack_guards(Program *program);

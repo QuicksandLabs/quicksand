@@ -864,6 +864,13 @@ static void sequence_length(Encoder *e, unsigned reg, int slot) {
         load_constant(e, reg, direct_array_count(e, slot));
         return;
     }
+    if (indirect_table_home(e->function, slot)) {
+        memory(e, 0x8b, reg, displacement(e, slot));
+        rex(e, true, reg, reg);
+        byte(e, 0x8b);
+        address_bytes(e, reg & 7, reg, 8);
+        return;
+    }
     uint32_t count = borrowed_fixed_count(e->function->storage[slot]);
     if (count) load_constant(e, reg, count);
     else stack_operand(e, 0x8b, reg, sequence_length_offset(e, slot), !short_sequence_length(e, slot));

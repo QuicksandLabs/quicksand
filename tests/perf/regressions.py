@@ -342,6 +342,22 @@ keys=d.keys()
 vals=d.values()
 print(keys.sum(),vals.sum(),d.len())
 """,f"{loops*(loops+1)//2} {loops*(loops+1)} {loops}\n".encode()),
+        "native-table-borrowed-call": Case(f"""
+noinline lookup(dict(int,int64) d,int key) {{return d[key]??-1}}
+dict(int,int64) d={{}}
+for i in 1..{loops} {{d[i]=(int64)i*2}}
+int64 total=0
+for i in 1..{loops} {{total+=lookup(d,i)}}
+print(total,d.len())
+""",f"{loops*(loops+1)} {loops}\n".encode()),
+        "native-table-forwarded-call": Case(f"""
+noinline lookup(dict(int,int) d,int key) {{return d[key]??0}}
+noinline forward(dict(int,int) d,int key) {{return lookup(d,key)+d.len()}}
+d={{0:2,1:3,2:4,3:5}}
+int64 total=0
+for i in 1..{loops} {{total+=(int64)forward(d,i & 3)}}
+print(total,d.len())
+""",f"{sum(2+(i&3)+4 for i in range(1,loops+1))} 4\n".encode()),
         "native-table-static-alias": Case(f"""
 dict(int,int64) d={{}}
 for i in 1..{loops} {{d[i]=(int64)i*2}}

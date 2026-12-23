@@ -551,7 +551,7 @@ void jump_instance(Encoder *e, Instance *i) {
 }
 
 static void address(Encoder *e, unsigned reg, int slot) {
-    frame_access(e, 0x8d, reg, displacement(e, slot));
+    frame_access(e, indirect_table_home(e->function, slot) ? 0x8b : 0x8d, reg, displacement(e, slot));
 }
 
 static bool leaf_state_in_di(const Instance *i) {
@@ -895,6 +895,10 @@ static void typed_single_word(Encoder *e, Instance *callee, int index, int slot)
     if (typed_list_argument(callee, index)) {
         if (!typed_fixed_argument(callee, index)) fatal("multiword borrowed list argument");
         borrowed_span_pointer(e, slot);
+    } else if (typed_table_argument(callee, index)) {
+        if (!native_table_home(e->function->storage[slot]))
+            fatal("table argument escaped its native home");
+        address(e, AX, slot);
     } else if (typed_text_argument(callee, index)) {
         if (typed_text_span_argument(callee, index)) fatal("multiword borrowed text argument");
         if (e->function->storage[slot].text_home) whole_text_pointer(e, AX, slot);
@@ -936,7 +940,8 @@ static bool typed_register_packet(Encoder *e, Instruction *op) {
         // Two scalar sources may live in each other's destination registers.
         // Whole-text header sources retain the ordinary packet staging path.
         if (callee->typed_text_arguments) return false;
-        bool first = typed_list_argument(callee, 0), second = typed_list_argument(callee, 1);
+        bool first = typed_list_argument(callee, 0) || typed_table_argument(callee, 0),
+             second = typed_list_argument(callee, 1) || typed_table_argument(callee, 1);
         if (!first && !second) {
             runtime_scalar_context(e, op, slot, slot + 1);
             return true;

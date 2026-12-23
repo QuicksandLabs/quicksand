@@ -213,9 +213,10 @@ static const char *instruction(Program *p, Instruction *op) {
                           op->callee->function->name->text, aggregate ? "aggregate" : "scalar");
         }
         if (op->callee->typed_arguments) {
-            return format("%s%s, typed argument frame ABI%s%s%s%s%s%s%s%s", op->callee->function->inlining == NOINLINE_CALL ? "noinline " : "call ",
+            return format("%s%s, typed argument frame ABI%s%s%s%s%s%s%s%s%s", op->callee->function->inlining == NOINLINE_CALL ? "noinline " : "call ",
                           op->callee->function->name->text, op->callee->typed_text_borrowed ? ", borrowed text leaf" : "",
                           op->callee->typed_list_arguments ? ", packed list arguments" : "",
+                          op->callee->typed_table_arguments ? ", borrowed native table arguments (one pointer)" : "",
                           op->callee->typed_fixed_arguments ? ", pointer-only fixed array arguments" : "",
                           op->callee->typed_text_result == TEXT_HOME_STATIC ? ", whole-text result (static)" :
                           op->callee->typed_text_result == TEXT_HOME_OWNED ? ", whole-text result" :

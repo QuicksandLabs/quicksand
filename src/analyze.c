@@ -76,7 +76,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->tail_slots = 0;
     instance->tail_loop = instance->compact_call = instance->typed_arguments = instance->typed_text_borrowed = instance->typed_list_result = instance->compact_raw_known = instance->compact_raw_safe = instance->accounted_calls = instance->static_stack = instance->typed_register_result = instance->task_word_packet = instance->task_reason_values = instance->task_reason_owned = false;
     instance->typed_register_arguments = 0;
-    instance->typed_text_arguments = instance->typed_list_arguments = instance->typed_text_spans = instance->typed_fixed_arguments = 0;
+    instance->typed_text_arguments = instance->typed_list_arguments = instance->typed_text_spans = instance->typed_fixed_arguments = instance->typed_table_arguments = 0;
     instance->typed_text_result = TEXT_HOME_VALUE;
     instance->escapes = NULL;
     instance->uses = NULL;
@@ -657,9 +657,12 @@ void analyze(Program *program) {
     infer_table_result_loans(program);
     if (compact_calls_allowed(program)) select_compact_calls(program);
     select_typed_arguments(program);
-    if (projected_cell_candidates(program)) {
+    bool cells = projected_cell_candidates(program);
+    bool tables = native_table_argument_candidates(program);
+    if (cells || tables) {
         parallel(program, prepare_instance);
-        select_native_cells(program);
+        if (cells) select_native_cells(program);
+        if (tables) select_native_table_arguments(program);
         parallel(program, finish_instance);
     } else parallel(program, check_instance);
     if (program->has_tasks) connect_tasks(program);

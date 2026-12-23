@@ -1115,6 +1115,10 @@ static void instance_shape(Program *p, Instance *i) {
     hash_bytes(&h, &i->typed_text_arguments, sizeof(i->typed_text_arguments));
     hash_bytes(&h, &i->typed_text_spans, sizeof(i->typed_text_spans));
     hash_bytes(&h, &i->typed_list_arguments, sizeof(i->typed_list_arguments));
+    if (i->typed_table_arguments) {
+        hash_string(&h, "borrowed-native-table-arguments");
+        hash_bytes(&h, &i->typed_table_arguments, sizeof(i->typed_table_arguments));
+    }
     if (i->typed_fixed_arguments) {
         hash_string(&h, "fixed-pointer-arguments");
         hash_bytes(&h, &i->typed_fixed_arguments, sizeof(i->typed_fixed_arguments));

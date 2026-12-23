@@ -654,6 +654,95 @@ print(a)
         (self.work / "main").unlink(missing_ok=True)
         self.reject("a={1:2}\nb=a\na[1]=3\nprint(b)", "use of moved value")
 
+    def test_native_table_read_only_call_abi(self):
+        self.source("""
+noinline length(dict(int,int) d) {return d.len()}
+noinline find(int k,dict(int,int) d) {return d[k] ?? -9}
+noinline both(dict(int,int) a,dict(int,int) b) {return (a[1]??0)+(b[2]??0)}
+noinline forward(dict(int,int) d,int k) {return find(k,d)+length(d)}
+noinline sumset(set(int) s) {
+    int64 total=0
+    for v in s {total+=(int64)v}
+    return total
+}
+noinline sumdict(dict(int,int) d) {
+    int64 total=0
+    for k,v in d.items() {total+=(int64)(k+v)}
+    return total
+}
+dict(int,int) d={1:2,2:30}
+dict(int,int) e={}
+s={1,2,3}
+print(length(d),length(e),find(1,d),find(7,e),both(d,d),forward(d,2),sumset(s),sumdict(d),d)
+""")
+        expected=b"2 0 2 -9 32 32 6 35 {1: 2, 2: 30}\n"
+        for target in ("v1","v3"):
+            for cache in (("--no-cache",), ()):
+                self.assertEqual(self.command("run","--target="+target,*cache).stdout,expected)
+            report=self.command("lower","--target="+target).stdout
+            self.assertGreaterEqual(report.count(b"borrowed native table arguments (one pointer)"),10)
+            asm=self.command("build","--asm","--no-cache","--target="+target).stdout
+            for helper in (b"<rt_get_unique_table>",b"<rt_step_unique_table>",b"<rt_read_unique_table>"):
+                self.assertIn(helper,asm)
+            for helper in (b"<rt_table_",b"<rt_copy>",b"<rt_drop>",b"<rt_copy_packed>"):
+                self.assertNotIn(helper,asm)
+
+    def test_native_flat_table_read_only_call_abi(self):
+        self.source("""
+noinline double get(FlatDict(float,double) d,float k) {return d[k]??-1.0}
+noinline bool contains(FlatSet(int8) s,int8 k) {return k in s}
+d=FlatDict(float,double)()
+d[1.5]=2.5
+s=FlatSet(int8)()
+s.add((int8)7)
+print(get(d,1.5),get(d,2.5),contains(s,(int8)7),contains(s,(int8)8),d.len(),s.len())
+""")
+        self.assertEqual(self.command("run").stdout,b"2.5 -1.0 true false 1 1\n")
+        self.assertEqual(self.command("lower").stdout.count(b"borrowed native table arguments (one pointer)"),4)
+        self.assertNotIn(b"<rt_table_",self.command("build","--asm","--no-cache").stdout)
+
+    def test_native_table_call_does_not_assume_mutating_or_escaping_parameters(self):
+        self.source("""
+noinline read(dict(int,int) d) {return d[1]??0}
+noinline change(dict(int,int) d) {d[1]=8;return read(d)}
+d={1:2}
+print(read(d),change(d),d)
+""")
+        self.assertEqual(self.command("run").stdout,b"2 8 {1: 2}\n")
+        report=self.command("lower").stdout
+        self.assertNotIn(b"borrowed native table arguments",report)
+        # A cached read-only signature must not be reused after its body
+        # starts mutating the table. The caller's value is unchanged.
+        source='noinline f(dict(int,int) d) {return d[1]??0}\nd={1:2}\nprint(f(d),d)'
+        self.source(source)
+        self.assertEqual(self.command("run").stdout,b"2 {1: 2}\n")
+        self.assertIn(b"borrowed native table arguments",self.command("lower").stdout)
+        self.source(source.replace("return d[1]??0","d[1]=7;return d[1]??0"))
+        self.assertEqual(self.command("run").stdout,b"7 {1: 2}\n")
+        self.assertNotIn(b"borrowed native table arguments",self.command("lower").stdout)
+
+    def test_native_scalar_table_call_randomized(self):
+        rng=random.Random(26319)
+        for trial in range(40):
+            source=["generic K,V", "noinline get(dict(K,V) d,K k,V fallback) {return d[k]??fallback}",
+                    "noinline count(dict(int,int) d) {return d.len()}", "dict(int,int) d={}"]
+            model={}
+            for _ in range(30):
+                key=rng.randrange(12)
+                if rng.randrange(3):
+                    value=rng.randrange(-500,500)
+                    source.append(f"d[{key}]={value}")
+                    model[key]=value
+                else:
+                    source.append(f"_=d.pop({key})??0")
+                    model.pop(key,None)
+            source.append("for key in 0..11 {print(get(d,key,-999))}")
+            source.append("print(count(d))")
+            self.source("\n".join(source))
+            expected="".join(f"{model.get(k,-999)}\n" for k in range(12))+f"{len(model)}\n"
+            self.assertEqual(self.command("run").stdout,expected.encode())
+            self.assertIn(b"borrowed native table arguments",self.command("lower").stdout)
+
     def test_native_table_columns_are_independently_owned_packed_lists(self):
         self.source("""
 d={1:10,2:20,3:30}

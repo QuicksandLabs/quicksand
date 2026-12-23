@@ -1372,7 +1372,7 @@ static bool scalar_task_worker(Instance *i) {
     return result;
 }
 
-static void reset_task_storage(Instance *i) {
+static void reset_argument_storage(Instance *i) {
     if (!i->storage) return;
     i->storage = NULL;
     i->saved = i->frame_bytes = i->full_slots = i->whole_slots = i->unique_whole_slots = i->static_text_slots =
@@ -1472,7 +1472,7 @@ static void select_word_task_packets(Program *p) {
         if (i->compact_visit == 2) {
             i->task_word_packet = i->typed_arguments = true;
             p->task_word_packets = TASK_RUNTIME_WORDS;
-            reset_task_storage(i);
+            reset_argument_storage(i);
         }
         i->compact_visit = 0;
     }
@@ -1494,7 +1494,7 @@ static void select_word_task_packets(Program *p) {
             if (op->callee->task_word_packet) typed = true;
             else if (p->task_word_packets && real) p->task_word_packets = TASK_RUNTIME_MIXED;
         }
-        if (typed) reset_task_storage(i);
+        if (typed) reset_argument_storage(i);
     }
     if (p->task_word_packets == TASK_RUNTIME_WORDS) {
         if (!owned) p->task_word_packets = custom ? TASK_RUNTIME_HEADERS : TASK_RUNTIME_CODES;
@@ -1761,7 +1761,7 @@ void select_typed_register_results(Program *p) {
             bool valid = i->typed_arguments && i->caller_count && i->arguments > 0 && i->arguments <= 2 &&
                          !body->directives && !i->pin_slots && !body->pin_slots &&
                          !(invalid_expanded && invalid_expanded[i->ordinal]) &&
-                         !i->typed_text_arguments && !i->typed_list_arguments;
+                         !i->typed_text_arguments && !i->typed_list_arguments && !i->typed_table_arguments;
             for (unsigned j = 0; j < i->caller_count && valid; ++j) {
                 Caller via = i->callers[j];
                 valid = via.op && direct_argument_edge(via.op) && !via.op->pins &&
@@ -2837,7 +2837,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                         ranges[op->a + j].text_use = true;
                         text_slot_width(fn, ranges, op->a + j, (unsigned)text_width(packet_argument_type(op->callee, j)));
                     }
-                    else if (typed_list_argument(op->callee, j)) ranges[op->a + j].pinned = true;
+                    else if (typed_list_argument(op->callee, j) || typed_table_argument(op->callee, j)) ranges[op->a + j].pinned = true;
                     else touch(&ranges[op->a + j], pc, block, weight, false);
                 }
                 if (op->dst && op->callee->typed_text_result) {
@@ -4113,7 +4113,7 @@ bool whole_join_direct(Instance *i, Instruction *op) {
 }
 
 bool typed_argument_direct(Instance *i, Instruction *op) {
-    if (!op->callee->typed_arguments || !op->a) return false;
+    if (!op->callee->typed_arguments || !op->a || op->callee->typed_table_arguments) return false;
     Storage *first = i->storage + op->a;
     for (int j = 0; j < op->callee->arguments; ++j) {
         Storage slot = first[j];
@@ -4220,7 +4220,8 @@ static bool packet_word(Instance *fn, Range *ranges, Instruction *op, int index)
     int j = op->a + index;
     Storage slot = fn->storage[j];
     Range *r = ranges + j;
-    if (r->packet_home || r->group || r->compact_word || slot.reg || slot.memory_operand || slot.vector) return false;
+    if (r->packet_home || r->group || r->compact_word || slot.reg || slot.memory_operand || slot.vector ||
+        typed_table_argument(op->callee, index)) return false;
     if (typed_list_argument(op->callee, index)) return slot.list_home && slot.borrowed_list && !slot.slice_home &&
         borrowed_fixed_count(slot) == fixed_parameter_count(op->callee, index);
     if (typed_text_span_argument(op->callee, index)) return slot.text_home == TEXT_HOME_SPAN;
@@ -6197,10 +6198,18 @@ static bool table_loan_live(const TableLoanMember *members, int slot, size_t pc)
  * alias's closed read-only interval (including nested aliases), prevent
  * incoming jumps past formation, and keep the owner live through the
  * last borrowed use. No alias packet is required at execution time. */
+static bool native_table_read_call(Instruction *op, int slot) {
+    return direct_argument_edge(op) && !op->pins && !op->resource && !inline_call(op) &&
+           slot >= op->a && slot - op->a < op->callee->arguments &&
+           typed_table_argument(op->callee, slot - op->a);
+}
+
 static bool native_table_read_loan(Instance *fn, Instruction *copy, bool *loans, int *anchors,
                                    TableLoanEnd *ends, size_t instructions, size_t *budget) {
     int source = copy->a, alias = copy->dst;
-    if (source <= fn->arguments || alias <= fn->arguments || alias == source || loans[source] ||
+    bool parameter = source <= fn->arguments && typed_table_argument(fn, source - 1);
+    if ((!parameter && (source <= fn->arguments || loans[source])) ||
+        alias <= fn->arguments || alias == source ||
         copy->target || copy->reasons || copy->pins || copy->resource || copy->inactive) return false;
     size_t slots = (size_t)fn->slots, cost = 2 * instructions + slots;
     if (cost > *budget) return false;
@@ -6289,6 +6298,15 @@ static bool native_table_read_loan(Instance *fn, Instruction *copy, bool *loans,
                 } else if (op->op == DROP && d && !a && !b && !c && members[op->dst].definition &&
                            members[op->dst].born < pc && pc <= members[op->dst].died) {
                     // End of this lexical alias interval.
+                } else if (!d && !b && !c && a && direct_argument_edge(op)) {
+                    if (op->a <= 0 || op->a >= fn->slots ||
+                        argument_inputs(op) > fn->slots - op->a) return false;
+                    for (int j = 0; j < argument_inputs(op); ++j) {
+                        int slot = op->a + j;
+                        if (members[slot].definition &&
+                            (!table_loan_live(members, slot, pc) || !native_table_read_call(op, slot))) return false;
+                    }
+                    read = true;
                 } else {
                     if (d || c || (a && (!members[op->a].definition || !table_loan_live(members, op->a, pc))) ||
                         (b && (!members[op->b].definition || !table_loan_live(members, op->b, pc)))) return false;
@@ -6307,6 +6325,7 @@ static bool native_table_read_loan(Instance *fn, Instruction *copy, bool *loans,
             inline_call(op) || (op->op == LABEL && loop_directive(op->target)) ||
             op->op == POINTER_SET || (op->callee && op->callee->pointers && op->callee->pointers->writes))
             return false;
+        if (parameter && op->op == DROP && op->dst == source) continue;
         if (op->op == DROP && op->dst == source) {
             Instruction *next = op->next;
             // Failure cleanup may destroy the owner on a terminating edge
@@ -6572,11 +6591,11 @@ static bool direct_table_query(Instance *fn, const HeaderUse *uses, int slot, Ty
     return whole && direct_whole_key_source(fn, uses, slot, text_width(table_key(type)), false, 0);
 }
 
-static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
+static void unique_table_homes(Instance *fn, Range *ranges, size_t budget, bool plan_only) {
     if (fn->resources || fn->needs_cleanup || fn->receiver_result || fn->pin_slots ||
         fn->external_imports || fn->external_variant || fn->function->inlining == INLINE_CALL ||
         fn->has_handlers || fn->directives) return;
-    bool found = false, text_keys = false;
+    bool found = fn->typed_table_arguments != 0, text_keys = false;
     bool whole_keys = !fn->tail_slots && !fn->tail_loop && !fn->pointers;
     size_t instructions = 0;
     for (Instruction *op = fn->first; op; op = op->next) {
@@ -6641,6 +6660,15 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
         groups[root].whole = true;
         groups[op->dst].defined = true;
     }
+    for (int j = 1; j <= fn->arguments; ++j) {
+        if (!typed_table_argument(fn, j - 1)) continue;
+        int root = text_origin_root(groups, j);
+        Type type = packet_argument_type(fn, j - 1);
+        if (types[root] && types[root] != type) groups[root].blocked = true;
+        types[root] = type;
+        groups[root].whole = groups[j].defined = true;
+        loans[j] = true;
+    }
     StaticTableKeys static_keys = text_keys ? static_table_keys(fn, groups, types, parents, whole_keys) :
                                                  (StaticTableKeys){0};
     enum { KEY_STATIC = 1, KEY_OWNED = 2 };
@@ -6683,9 +6711,29 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
         bool c = cell_group_range(groups, fn->slots, op->c, cn);
         if (!dst && !a && !b && !c) continue;
         if (!op->inactive && !c && !path_indices(op)) {
+            if (direct_argument_edge(op) && a && !dst && !b) {
+                if (op->a <= 0 || op->a >= fn->slots ||
+                    argument_inputs(op) > fn->slots - op->a) goto block_table;
+                bool read = true;
+                for (int j = 0; j < argument_inputs(op); ++j) {
+                    int slot = op->a + j;
+                    if (!text_origin_marked(groups, slot)) continue;
+                    int root = text_origin_root(groups, slot);
+                    if (!plain_scalar_table_type(types[root]) || !native_table_read_call(op, slot) ||
+                        packet_argument_type(op->callee, j) != types[root]) read = false;
+                }
+                if (read) continue;
+            }
             int dr = op->dst ? text_origin_root(groups, op->dst) : 0;
             int ar = op->a ? text_origin_root(groups, op->a) : 0;
             int br = op->b ? text_origin_root(groups, op->b) : 0;
+            bool parameter = (dr && typed_table_argument(fn, dr - 1)) ||
+                             (ar && typed_table_argument(fn, ar - 1)) ||
+                             (br && typed_table_argument(fn, br - 1));
+            if (parameter && op->op != COPY && op->op != DROP && op->op != LENGTH &&
+                op->op != TABLE_GET && op->op != TABLE_STEP && op->op != TABLE_READ &&
+                op->op != PRINT) goto block_table;
+            if (parameter && dst && op->op != COPY && op->op != DROP) goto block_table;
             if (op->op == TABLE_COLLECT && dst && a && !b && local_native_table_type(types[ar]) &&
                 (scalar_list_type(types[dr]) || (header_list_type(types[dr]) &&
                  ((native_text_key_table_type(types[ar]) && !(op->imm & TABLE_VALUES)) ||
@@ -6730,6 +6778,7 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
                 }
                 if (op->op == COPY && dst && a && types[dr] == types[ar] &&
                     (table_type((Type)op->imm) || scalar_list_type((Type)op->imm) || header_list_type((Type)op->imm))) {
+                    if (op->dst <= fn->arguments) goto block_table;
                     if (loans[op->dst]) {
                         groups[op->dst].defined = true;
                         continue;
@@ -6818,13 +6867,14 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
                 }
             }
         }
+block_table:
         fixed_block_range(groups, fn->slots, op->dst, argument_outputs(op));
         fixed_block_range(groups, fn->slots, op->a, argument_inputs(op));
         fixed_block_range(groups, fn->slots, op->b, bn);
         fixed_block_range(groups, fn->slots, op->c, cn);
     }
     for (Instruction *op = fn->first; op; op = op->next)
-        if (op->op == COPY && op->dst && loans[op->dst] && loans[op->a] &&
+        if (op->op == COPY && op->dst && loans[op->dst] && loans[op->a] && op->a > fn->arguments &&
             (!anchors[op->dst] || anchors[op->dst] != anchors[op->a]))
             groups[text_origin_root(groups, op->dst)].blocked = true;
     if (key_modes) for (int j = 1; j < fn->slots; ++j) {
@@ -6845,7 +6895,7 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
     }
     text_origin_finish(groups, fn->slots);
     for (int j = 1; j <= fn->arguments; ++j)
-        groups[text_origin_root(groups, j)].blocked = true;
+        if (!typed_table_argument(fn, j - 1)) groups[text_origin_root(groups, j)].blocked = true;
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
         if (!text_origin_whole(groups, j)) continue;
         if (fn->storage[j].list_home || fn->storage[j].text_home || fn->storage[j].view_list_home ||
@@ -6855,7 +6905,8 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
         int root = text_origin_root(groups, j);
         if (groups[root].blocked) blocked[dependency_root(parents, root)] = true;
     }
-    for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+    for (int j = 1; j < fn->slots; ++j) {
+        if (j <= fn->arguments && !typed_table_argument(fn, j - 1)) continue;
         int root = text_origin_root(groups, j);
         if (!text_origin_whole(groups, j) || blocked[dependency_root(parents, root)]) continue;
         if (header_list_type(types[root])) {
@@ -6883,6 +6934,7 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
             if (static_keys.taken[key_root]) fn->storage[j].unique_owner = true;
         }
     }
+    if (plan_only) return;
     for (Instruction *op = fn->first; op; op = op->next)
         if (op->op == COPY && scalar_list_type((Type)op->imm) && loans[op->dst] &&
             fn->storage[op->dst].borrowed_list && !native_table_home(fn->storage[op->dst]))
@@ -6929,6 +6981,102 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
 
 }
 
+/* Choose a dedicated one-pointer ABI only after flow analysis, when all
+ * argument copies and failure-edge drops are known. Reuse the same native
+ * table proof for both ends of every call. Pruning a callee may invalidate
+ * a caller's forwarding loan, so close the set before committing layouts. */
+static uint64_t scalar_table_parameters(Program *p, Instance *i) {
+    Function *f = i->function;
+    if (i == p->main || !i->retained || i->typed_arguments || i->compact_call ||
+        i->exported || i->external_variant || i->entry_dispatch || i->thread_entry ||
+        i->profile || i->resources || i->needs_cleanup || i->directives || i->pointers ||
+        i->recursive || i->tail_loop || i->tail_slots || i->receiver_result || f->receiver ||
+        f->test || f->inlining == INLINE_CALL || i->arguments != f->count ||
+        i->arguments > MAX_ARGS || i->arguments > 64 ||
+        (i->result != VOID && i->result != NEVER && !abi_scalar(i->result))) return 0;
+    uint64_t mask = 0;
+    for (int j = 0; j < f->count; ++j) {
+        Type type = i->args[j];
+        if (plain_scalar_table_type(type)) mask |= UINT64_C(1) << j;
+        else if (!abi_scalar(type)) return 0;
+    }
+    return mask;
+}
+
+bool native_table_argument_candidates(Program *p) {
+    if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library ||
+        p->has_tasks || p->contexts || p->cpu_regions) return false;
+    for (Instance *i = p->instances; i; i = i->next)
+        if (scalar_table_parameters(p, i)) return true;
+    return false;
+}
+
+static bool native_table_argument_edge(Instruction *op) {
+    return direct_argument_edge(op) && !op->pins && !op->resource && !inline_call(op) &&
+           op->callee->typed_table_arguments;
+}
+
+void select_native_table_arguments(Program *p) {
+    for (Instance *i = p->instances; i; i = i->next) {
+        i->typed_table_arguments = scalar_table_parameters(p, i);
+        if (i->typed_table_arguments) i->typed_arguments = true;
+    }
+    // Start with every eligible signature. Removing candidates is
+    // monotonic; use a bounded proof budget rather than retaining an
+    // unchecked edge in a very large call graph.
+    for (unsigned pass = 0; pass < 8; ++pass) {
+        for (Instance *i = p->instances; i; i = i->next)
+            if (i->typed_table_arguments) i->compact_visit = 0;
+        for (Instance *i = p->instances; i; i = i->next) {
+            bool inspect = i->typed_table_arguments != 0;
+            for (Resource *r = i->resources; r; r = r->next)
+                if (r->cleanup && r->cleanup->typed_table_arguments) r->cleanup->compact_visit |= 2;
+            for (Instruction *op = i->first; op; op = op->next) {
+                if (native_table_argument_edge(op)) inspect = true;
+                else for (size_t j = 0; j < target_count(op); ++j) {
+                    Instance *target = target_at(op, j);
+                    if (target->typed_table_arguments) target->compact_visit |= 2;
+                }
+            }
+            if (!inspect) continue;
+            Storage *old = i->storage;
+            i->storage = allocate((size_t)i->slots * sizeof(*i->storage));
+            Range *ranges = allocate((size_t)i->slots * sizeof(*ranges));
+            unique_table_homes(i, ranges, p->proof_budget, true);
+            for (int j = 1; j <= i->arguments; ++j)
+                if (typed_table_argument(i, j - 1) && !native_table_home(i->storage[j]))
+                    i->compact_visit |= 2;
+            for (Instruction *op = i->first; op; op = op->next) {
+                if (!native_table_argument_edge(op)) continue;
+                Instance *callee = op->callee;
+                callee->compact_visit |= 1;
+                for (int j = 0; j < callee->arguments; ++j) {
+                    if (!typed_table_argument(callee, j)) continue;
+                    int slot = op->a + j;
+                    if (slot <= 0 || slot >= i->slots ||
+                        native_table_home(i->storage[slot]) != packet_argument_type(callee, j))
+                        callee->compact_visit |= 2;
+                }
+            }
+            i->storage = old;
+            reset_argument_storage(i);
+        }
+        bool changed = false;
+        for (Instance *i = p->instances; i; i = i->next) {
+            if (!i->typed_table_arguments || i->compact_visit == 1) continue;
+            i->typed_table_arguments = 0;
+            i->typed_arguments = false;
+            changed = true;
+        }
+        if (!changed) return;
+    }
+    for (Instance *i = p->instances; i; i = i->next)
+        if (i->typed_table_arguments) {
+            i->typed_table_arguments = 0;
+            i->typed_arguments = false;
+        }
+}
+
 void assign_storage(Instance *fn, Program *program) {
     fn->typed_text_borrowed = false;
     fn->outcome_leaf = typed_outcome_leaf(fn, program);
@@ -6958,7 +7106,7 @@ void assign_storage(Instance *fn, Program *program) {
     } else if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing)
         unique_row_homes(fn, ranges, program->proof_budget, false);
     if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing) {
-        unique_table_homes(fn, ranges, program->proof_budget);
+        unique_table_homes(fn, ranges, program->proof_budget, false);
         if (!header_lists) for (int j = fn->arguments + 1; j < fn->slots; ++j)
             header_lists |= fn->storage[j].header_list_home;
     }
@@ -7095,12 +7243,22 @@ void assign_storage(Instance *fn, Program *program) {
     unsigned size_bytes = (unsigned)whole_slot_offset(fn->full_slots, typed_words + fn->static_text_slots);
     for (int j = 1; j < fn->slots; ++j) {
         bool header_alias = static_header_list_alias(fn->storage[j]);
+        if (typed_table_argument(fn, j - 1) && j <= fn->arguments) {
+            if (!native_table_home(fn->storage[j]) || !fn->storage[j].borrowed_list || fn->storage[j].table_anchor)
+                fatal("table parameter escaped its proven native borrow");
+            fn->storage[j].offset = size_bytes;
+            fn->storage[j].zero_offset = !size_bytes;
+            size_bytes += sizeof(uint64_t);
+            ++fn->borrowed_span_words;
+            continue;
+        }
         if ((native_table_home(fn->storage[j]) && fn->storage[j].borrowed_list) || header_alias) {
             unsigned anchor = fn->storage[j].table_anchor;
             if (!anchor || anchor >= (unsigned)fn->slots) fatal("invalid static collection loan anchor");
             Storage owner = fn->storage[anchor];
             if (header_alias ? !owner.header_list_home || !owner.header_list_static || owner.header_list_alias :
-                              !native_table_home(owner) || !owner.unique_owner)
+                              !native_table_home(owner) ||
+                              (!owner.unique_owner && !typed_table_argument(fn, (int)anchor - 1)))
                 fatal("invalid static collection loan owner");
             fn->storage[j].offset = fn->storage[anchor].offset;
             fn->storage[j].zero_offset = fn->storage[anchor].zero_offset;
