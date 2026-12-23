@@ -105,6 +105,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->text_access = NULL;
     instance->result_text_view = false;
     instance->text_result_aliases = 0;
+    instance->table_key_result_loans = instance->table_value_result_loans = 0;
     instance->reason_mask = 0;
     instance->outcome_result = f->outcome_row;
     instance->outcome_active = (OutcomeRow){0};
@@ -650,6 +651,7 @@ void analyze(Program *program) {
     link_cleanup(program);
     if (program->has_tasks) resolve_tasks(program);
     resolve_stack_arguments(program);
+    infer_table_result_loans(program);
     if (compact_calls_allowed(program)) select_compact_calls(program);
     select_typed_arguments(program);
     if (projected_cell_candidates(program)) {

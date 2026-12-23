@@ -431,6 +431,45 @@ print(saved)
             (self.work / "main").unlink(missing_ok=True)
             self.reject(source.replace(f"{bound},static",f"{bound-1},static"),"exceeds heap")
 
+    def test_table_result_loans_across_calls_and_cache_edits(self):
+        prefix=('get(dict(int,str) d) {return d[1]}\n'
+                'n=read_int(stdin)\nd={1:str(n)}\nsaved=get(d)\n')
+        invalid=prefix+'d.clear()\nprint(saved)'
+        self.reject(invalid, "borrowed table value may outlive its source")
+        self.reject(prefix+'other=d\nother.clear()\nprint(saved)',
+                    "borrowed table value may outlive its source")
+        self.reject(prefix.replace('saved=get(d)', 'other=d\nsaved=get(d)')+
+                    'other.clear()\nprint(saved)', "borrowed table value may outlive its source")
+        self.reject(invalid.replace('n=read_int(stdin)',
+                    'forward(dict(int,str) d) {return get(d)}\nn=read_int(stdin)')
+                    .replace('saved=get(d)', 'saved=forward(d)'),
+                    "borrowed table value may outlive its source")
+        self.reject('str? get(dict(int,str) d,int n) {if n<=0 {return d[1]};return get(d,n-1)}\n'
+                    'n=read_int(stdin)\nd={1:str(n)}\nsaved=get(d,2)\nd.clear()\nprint(saved)',
+                    "borrowed table value may outlive its source")
+        self.reject('choose(dict(int,str) a,dict(int,str) b,bool left) {if left {return a[1]};return b[1]}\n'
+                    'n=read_int(stdin)\na={1:str(n)}\nb={1:str(n+1)}\nsaved=choose(a,b,n>0)\n'
+                    'b.clear()\nprint(saved)', "borrowed table value may outlive its source")
+        self.reject('get(dict(str,int) d) {for k in d {return k};return ""}\n'
+                    'n=read_int(stdin)\nd={str(n):1}\nsaved=get(d)\nd.clear()\nprint(saved)',
+                    "borrowed table key may outlive its source")
+        self.reject('get(dict(int,str) d) {return d[1]}\n'
+                    'extract(int n) {d={1:str(n)};return get(d)}\nprint(extract(7))',
+                    "cannot return a borrowed local table value")
+        self.reject('generic K,V\nget(dict(K,V) d,K key) {return d[key]}\n'
+                    'd={1:"x"}\nsaved=get(d,1)\nd.clear()\nprint(saved)',
+                    "borrowed table value may outlive its source")
+        self.source(prefix+'print(saved)\nd.clear()')
+        self.assertEqual(self.command("run",stdin=b"5\n").stdout,b"5\n")
+        self.source(invalid.replace('saved=get(d)', 'saved=copy(get(d))'))
+        self.assertEqual(self.command("run",stdin=b"5\n").stdout,b"5\n")
+        # The source and signature of the caller do not change. A cached
+        # independently owned result must not hide a new callee borrow.
+        self.source(invalid.replace('return d[1]', 'return copy(d[1])'))
+        self.assertEqual(self.command("run",stdin=b"5\n").stdout,b"5\n")
+        (self.work / "main").unlink(missing_ok=True)
+        self.reject(invalid, "borrowed table value may outlive its source")
+
     def test_native_owned_key_heap_ceiling_accounts_for_key_and_copy(self):
         source="""
 noinline use(int n) heap(320,static) {

@@ -695,6 +695,7 @@ struct Instance {
     const Type *callable_types;
     uint8_t *text_access;
     uint64_t text_result_aliases;
+    uint64_t table_key_result_loans, table_value_result_loans;
     bool result_text_view;
     Type result, receiver_result, seed_result;
     const char *principal_gap;
@@ -1023,6 +1024,7 @@ void analyze(Program *program);
 void prepare_atomics(Program *program);
 void layout_atomics(Program *program);
 void explore_atomics(Program *program, unsigned schedules);
+void infer_table_result_loans(Program *program);
 void check_flow(Instance *instance);
 void project_lifetimes(Instance *fn);
 void restore_paths(Instance *instance);

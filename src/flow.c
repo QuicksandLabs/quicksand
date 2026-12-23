@@ -516,6 +516,160 @@ static bool table_value_read(Instruction *i) {
            owned_type(type) && !text_view_type(type);
 }
 
+/* Result-loan summaries are compiler facts, recomputed from the
+ * complete IR (including restored bodies) before parallel checking.
+ * Each bit names a table argument, not a run-time ownership word. */
+static int table_parameter(Instance *fn, int slot) {
+    int at = 1;
+    for (int j = 0; j < fn->function->count; ++j) {
+        if (at == slot && table_type(fn->args[j]) && !fn->function->params[j].copy) return j;
+        at += value_slots(fn->args[j]);
+    }
+    return -1;
+}
+
+static bool copied_table_parameter(Instance *fn, int slot) {
+    int at = 1;
+    for (int j = 0; j < fn->function->count; ++j) {
+        int width = value_slots(fn->args[j]);
+        if (slot >= at && slot - at < width) return fn->function->params[j].copy;
+        at += width;
+    }
+    return false;
+}
+
+static uint64_t table_call_mask(Instruction *i, bool keys) {
+    if (i->op != INVOKE || !i->dst || !i->callee || i->callee->receiver_result ||
+        !owned_type(i->callee->result) || i->callee->results != 1) return 0;
+    uint64_t mask = 0;
+    for (size_t j = 0; j < target_count(i); ++j) {
+        Instance *target = target_at(i, j);
+        if (target) mask |= keys ? target->table_key_result_loans : target->table_value_result_loans;
+    }
+    return mask;
+}
+
+/* The argument packet is built by typed COPYs immediately before INVOKE.
+ * Follow that binding, not the short-lived outgoing packet slot. */
+static int table_call_source(Graph *g, int pc, int arg) {
+    for (int before = pc - 1; before >= 0; --before) {
+        Instruction *i = g->code[before];
+        if (i->op == LABEL || terminator(i)) break;
+        if (i->dst == arg && i->op == WRITE_BINDING) break;
+        if (i->dst == arg && i->op == COPY && table_type(i->imm)) {
+            arg = i->a;
+            continue;
+        }
+        if (i->dst == arg && i->op < KEEP_ALIVE) break;
+    }
+    return arg;
+}
+
+static void seed_table_call_loans(Graph *g, int pc, Work *keys, Work *values,
+                                  int first, int second) {
+    Instruction *i = g->code[pc];
+    uint64_t key_mask = table_call_mask(i, true), value_mask = table_call_mask(i, false);
+    if (!(key_mask | value_mask) || i->inactive) return;
+    int arg = i->a;
+    for (int j = 0; j < i->callee->function->count; ++j) {
+        uint64_t bit = UINT64_C(1) << j;
+        if ((key_mask | value_mask) & bit) {
+            int source = table_call_source(g, pc, arg);
+            int origin = source * 2;
+            if (first) {
+                if (source != first && source != second) goto next;
+                origin = (source == first ? second : first) * 2 + 1;
+            }
+            if (key_mask & bit) pending_fact(keys, pc + 1, origin, i->dst, i->token);
+            if (value_mask & bit) pending_fact(values, pc + 1, origin, i->dst, i->token);
+        }
+    next:
+        arg += value_slots(i->callee->args[j]);
+    }
+}
+
+static uint64_t table_return_summary(Graph *g, Instance *fn, bool keys) {
+    Work loans = {0};
+    int length = g->blocks[g->count - 1].end;
+    for (int pc = 0; pc < length; ++pc) {
+        Instruction *i = g->code[pc];
+        if (i->inactive) continue;
+        if (keys ? table_key_read(i) : table_value_read(i)) {
+            int parameter = table_parameter(fn, i->a);
+            if (parameter >= 0) pending_fact(&loans, pc + 1, parameter + 1, i->dst, i->token);
+        }
+        uint64_t mask = table_call_mask(i, keys);
+        if (!mask) continue;
+        int arg = i->a;
+        for (int j = 0; j < i->callee->function->count; ++j) {
+            if (mask & (UINT64_C(1) << j)) {
+                int parameter = table_parameter(fn, table_call_source(g, pc, arg));
+                if (parameter >= 0) pending_fact(&loans, pc + 1, parameter + 1, i->dst, i->token);
+            }
+            arg += value_slots(i->callee->args[j]);
+        }
+    }
+    uint64_t result = 0;
+    size_t steps = 0;
+    while (loans.queue) {
+        Fact *f = loans.queue;
+        loans.queue = f->next;
+        int parameter = f->first, loan = f->second;
+        for (int pc = f->pc; pc < length; ++pc) {
+            Instruction *i = g->code[pc];
+            if (++steps > 50000000) error(i->token, "table result lifetime analysis limit reached");
+            if (i->inactive) continue;
+            if (i->op == FINISH && i->a == loan)
+                result |= UINT64_C(1) << (parameter - 1);
+            if (i->op == COPY && i->a == loan && i->dst != loan && owned_type(i->imm))
+                pending_fact(&loans, pc + 1, parameter, i->dst, i->token);
+            if (i->dst == loan &&
+                ((i->op == COPY && i->a != loan) || i->op == END_BINDING ||
+                 i->op == TABLE_READ || i->op == TABLE_GET || i->op == TEXT || i->op == TEXT16 ||
+                 i->op == CLONE || i->op == NEW_LIST || i->op == TABLE_NEW || i->op == INVOKE)) break;
+            if (i->target && i->op != LABEL && i->direction != ONLY_NEXT)
+                pending_fact(&loans, g->blocks[i->target->block].begin, parameter, loan, i->token);
+            if (!falls_through(i->op) || i->direction == ONLY_JUMP) break;
+        }
+    }
+    return result;
+}
+
+void infer_table_result_loans(Program *program) {
+    typedef struct SummaryBody {
+        Instance *fn;
+        Graph graph;
+        struct SummaryBody *next;
+    } SummaryBody;
+    SummaryBody *bodies = NULL;
+    for (Instance *fn = program->instances; fn; fn = fn->next) {
+        fn->table_key_result_loans = fn->table_value_result_loans = 0;
+        if (!fn->first || fn->results != 1 || !owned_type(fn->result) || fn->receiver_result) continue;
+        bool tables = false;
+        for (int j = 0; j < fn->function->count; ++j)
+            tables |= table_type(fn->args[j]) && !fn->function->params[j].copy;
+        if (!tables) continue;
+        SummaryBody *body = allocate(sizeof(*body));
+        *body = (SummaryBody){fn, graph(fn, NULL), bodies};
+        bodies = body;
+    }
+    bool changed;
+    unsigned rounds = 0;
+    do {
+        changed = false;
+        for (SummaryBody *body = bodies; body; body = body->next) {
+            Instance *fn = body->fn;
+            uint64_t keys = fn->table_key_result_loans | table_return_summary(&body->graph, fn, true);
+            uint64_t values = fn->table_value_result_loans | table_return_summary(&body->graph, fn, false);
+            changed |= keys != fn->table_key_result_loans || values != fn->table_value_result_loans;
+            fn->table_key_result_loans = keys;
+            fn->table_value_result_loans = values;
+        }
+        if (++rounds > MAX_DEPTH && changed)
+            error(bodies->fn->function->name, "table result lifetime inference limit reached");
+    } while (changed);
+}
+
 static void ownership(Graph *g, Work *key_loans, Work *value_loans) {
     Work w = {0};
     int length = g->blocks[g->count - 1].end;
@@ -528,6 +682,7 @@ static void ownership(Graph *g, Work *key_loans, Work *value_loans) {
         if (!i->inactive) {
             Work *loans = table_key_read(i) ? key_loans : table_value_read(i) ? value_loans : NULL;
             if (loans) pending_fact(loans, pc + 1, i->a * 2, i->dst, i->token);
+            if (i->op == INVOKE) seed_table_call_loans(g, pc, key_loans, value_loans, 0, 0);
         }
     }
     size_t steps = 0;
@@ -541,6 +696,7 @@ static void ownership(Graph *g, Work *key_loans, Work *value_loans) {
             // A read through either live table alias also depends on the
             // other alias not removing an entry. Rebinding that other
             // name alone does not destroy the actual source of the loan.
+            if (a != b && i->op == INVOKE) seed_table_call_loans(g, pc, key_loans, value_loans, a, b);
             if (a != b && !i->inactive && (a == i->a || b == i->a)) {
                 Work *loans = table_key_read(i) ? key_loans : table_value_read(i) ? value_loans : NULL;
                 if (loans) pending_fact(loans, pc + 1, (i->a == a ? b : a) * 2 + 1, i->dst, i->token);
@@ -623,7 +779,8 @@ static void table_element_loans(Graph *g, Instance *fn, Work *w, bool keys) {
                 error(i->token, keys ? "cannot modify a borrowed table key, use copy(key)" :
                                        "cannot modify a borrowed table value binding, use copy(value)");
             if (i->op == FINISH && i->a && i->a <= loan &&
-                loan - i->a < value_slots(i->imm) && (keys || (!alternate && owner > fn->arguments)))
+                loan - i->a < value_slots(i->imm) &&
+                (!alternate && (owner > fn->arguments || copied_table_parameter(fn, owner))))
                 error(i->token, keys ? "cannot return a borrowed table key as an owned value, use copy(key)" :
                                        "cannot return a borrowed local table value as an owned value, use copy(value)");
             if (i->op == COPY && i->a == loan && i->dst != loan && owned_type(i->imm))
