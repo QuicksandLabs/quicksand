@@ -10,7 +10,7 @@ typedef struct {
     size_t length;
 } BorrowedWindow;
 
-static inline Reason borrowed_contiguous_window(uint32_t length, int64_t lo, int64_t hi,
+static inline __attribute__((always_inline)) Reason borrowed_contiguous_window(uint32_t length, int64_t lo, int64_t hi,
                                                 unsigned flags, int32_t width, BorrowedWindow *out) {
     SliceWindow window;
     Reason reason = contiguous_window(length, lo, hi, flags, &window);
