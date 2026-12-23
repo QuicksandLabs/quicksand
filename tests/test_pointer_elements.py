@@ -185,6 +185,27 @@ print(v)
             self.assertIn(b"<rt_snapshot_unique_span>", asm)
             self.assertNotIn(b"<rt_project_", asm)
 
+    def test_element_pointer_and_snapshot_across_loop(self):
+        self.source("""
+n=read_int(stdin)
+xs=[1,2,3]
+p=&xs[0]
+int64 total=0
+for i in 0..n {
+    v=xs[:]
+    *p=i
+    total+=(int64)v[0]
+}
+print(total,*p,xs)
+""")
+        for target in ("v1", "v3"):
+            self.assertEqual(self.command("run", "--target="+target, stdin=b"4\n").stdout,
+                             b"7 4 [4, 2, 3]\n")
+            asm = self.command("build", "--asm", "--no-cache", "--target="+target).stdout
+            self.assertIn(b"<rt_snapshot_unique_span>", asm)
+            self.assertNotIn(b"<rt_project_", asm)
+            self.assertNotIn(b"<rt_view_packed>", asm)
+
     def test_sort_reverse_keep_logical_position(self):
         self.output("""
 xs = [3, 2, 1]

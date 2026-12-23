@@ -2518,8 +2518,9 @@ scan(5)
 """)
         self.assertEqual(self.command("run").stdout, b'99 5\n')
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_new_packed>", listing)
-        self.assertIn(b"<rt_view_packed>", listing)
+        self.assertIn(b"<rt_new_unique_packed>", listing)
+        self.assertIn(b"<rt_snapshot_unique_span>", listing)
+        self.assertNotIn(b"<rt_view_packed>", listing)
         self.assertNotIn(b"<rt_view_words>", listing)
 
     def test_compact_contiguous_slice_layout_nested_copy_and_cow(self):
@@ -2659,10 +2660,11 @@ scan(int n) {
 scan(8)
 """, '35\n')
         asm = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_leave_packed_only>", asm)
+        self.assertIn(b"<rt_leave_empty>", asm)
+        self.assertIn(b"<rt_release_unique_packed_frame>", asm)
         self.assertNotIn(b"\ncleanup_entry:", asm)
 
-    def test_stride_conflict_and_mutation_use_dynamic_layout(self):
+    def test_slice_rebinding_and_mutation_use_static_snapshot(self):
         self.output("""
 scan(int n, bool use_two) {
     xs = [i for i in 1..n]
@@ -2674,7 +2676,8 @@ scan(7, true)
 scan(7, false)
 """, '[2, 3, 4, 5, 6, 7]\n[1, 2, 3]\n')
         asm = self.command("build", "--asm").stdout
-        self.assertRegex(asm, rb"<rt_(?:move_)?view_packed>")
+        self.assertIn(b"<rt_snapshot_unique_span>", asm)
+        self.assertNotIn(b"<rt_view_packed>", asm)
         self.assertNotIn(b"<rt_view_words>", asm)
         self.output("""
 scan(int n) {
@@ -2687,7 +2690,8 @@ scan(5)
 """, "[1, 2, 3, 4, 5] [99, 3, 4, 5]\n")
         asm = self.command("build", "--asm").stdout
         self.assertNotIn(b"<rt_view_words>", asm)
-        self.assertIn(b"<rt_set_slice>", asm)
+        self.assertIn(b"<rt_snapshot_unique_span>", asm)
+        self.assertNotIn(b"<rt_set_slice>", asm)
 
     def test_static_stride_selection_matches_clean_after_edit(self):
         source = """
@@ -2785,6 +2789,101 @@ scan(0, 3)
         asm = self.command("build", "--asm", "--no-cache").stdout
         self.assertRegex(asm, rb"<rt_(?:move_)?view_packed>")
 
+    def test_snapshot_lifetime_follows_backedges_and_branches(self):
+        for source, expected, helper in (
+            ("""n=read_int(stdin)
+xs=[1,2,3,4]
+int64 total=0
+for i in 0..n {
+    v=xs[1:]
+    total+=(int64)v[0]
+    xs[1]=i
+}
+print(total,xs[1])
+""", b"8 4\n", b"<rt_view_borrowed_words>"),
+            ("""n=read_int(stdin)
+xs=[1,2,3,4]
+int64 total=0
+for i in 0..n {
+    v=xs[1:]
+    xs[1]=i
+    total+=(int64)v[0]
+}
+print(total,xs[1])
+""", b"8 4\n", b"<rt_snapshot_unique_span>"),
+            ("""n=read_int(stdin)
+xs=[1,2,3,4]
+v=xs[:]
+if n>0 {xs[1]=7}
+print(v,xs)
+""", b"[1, 2, 3, 4] [1, 7, 3, 4]\n", b"<rt_snapshot_unique_span>"),
+            ("""n=read_int(stdin)
+xs=[1,2,3,4]
+list(int) v=[]
+if n>0 {v=xs[1:]} else {v=xs[:2]}
+print(v)
+print(xs[0])
+""", b"[2, 3, 4]\n1\n", b"<rt_snapshot_unique_span>"),
+        ):
+            self.source(source)
+            self.assertEqual(self.command("run", stdin=b"4\n").stdout, expected)
+            asm = self.command("build", "--asm", "--no-cache").stdout
+            self.assertIn(helper, asm)
+            for legacy in (b"<rt_view_packed>", b"<rt_copy_packed>", b"<rt_set_slice>"):
+                self.assertNotIn(legacy, asm)
+
+    def test_snapshot_rebindings_keep_length_and_payload_authoritative(self):
+        self.source("""
+n=read_int(stdin)
+list(int) xs=[1,2,3,4]
+v=xs[:2]
+v[0]=9
+v=xs[:2]
+for i in 0..n {
+    xs[0]=n
+    xs[1]=7
+    v.append(6)
+}
+print(v.len(),v,xs)
+""")
+        for target in ("v1", "v3"):
+            self.assertEqual(self.command("run", "--target="+target, stdin=b"3\n").stdout,
+                             b"6 [1, 2, 6, 6, 6, 6] [3, 7, 3, 4]\n")
+            asm = self.command("build", "--asm", "--no-cache", "--target="+target).stdout
+            self.assertIn(b"<rt_snapshot_unique_span>", asm)
+            self.assertNotIn(b"<rt_push_slice>", asm)
+        self.source("""
+n=read_int(stdin)
+xs=[1,2,3,4]
+v=xs[:2]
+v=xs[:]
+for i in 0..n {v.append(6)}
+print(v.len(),v)
+""")
+        self.assertEqual(self.command("run", stdin=b"0\n").stdout, b"5 [1, 2, 3, 4, 6]\n")
+
+    def test_fixed_array_snapshot_uses_native_inline_source(self):
+        for source, expected, helper in (
+            ("""n=read_int(stdin)
+int xs[4]=[1,2,3,4]
+v=xs[n:]
+print(v)
+""", b"[2, 3, 4]\n", b"<rt_view_borrowed_words>"),
+            ("""n=read_int(stdin)
+int xs[4]=[1,2,3,4]
+v=xs[n:]
+xs[1]=7
+print(v,xs[1])
+""", b"[2, 3, 4] 7\n", b"<rt_snapshot_unique_span>"),
+        ):
+            self.source(source)
+            self.assertEqual(self.command("run", stdin=b"1\n").stdout, expected)
+            asm = self.command("build", "--asm", "--no-cache").stdout
+            self.assertIn(helper, asm)
+            self.assertNotIn(b"<rt_array>", asm)
+            self.assertNotIn(b"<rt_view_packed>", asm)
+            self.assertIn(b"descriptor-free frame", self.command("lower").stdout)
+
     def test_local_scalar_snapshot_lifetime_and_cached_layout(self):
         self.source("""
 n=read_int(stdin)
@@ -2834,8 +2933,10 @@ scan(5, 2)
 """, '[1, 2, 3, 4, 5] [99, 4, 5, 7]\n')
         asm = self.command("build", "--asm", "--no-cache").stdout
         self.assertNotIn(b"<rt_view_words>", asm)
-        self.assertIn(b"<rt_set_slice>", asm)
-        self.assertIn(b"<rt_push_slice>", asm)
+        self.assertIn(b"<rt_snapshot_unique_span>", asm)
+        self.assertIn(b"<rt_push_unique_packed>", asm)
+        self.assertNotIn(b"<rt_set_slice>", asm)
+        self.assertNotIn(b"<rt_push_slice>", asm)
 
     def test_dynamic_slice_rebinding_and_contiguous_writeback(self):
         self.source("""

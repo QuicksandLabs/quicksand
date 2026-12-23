@@ -494,8 +494,7 @@ void native_report(Program *p, Instance *i) {
             if (searched && i->storage[searched].fixed_array)
                 name = format("direct fixed-array %s", op->op == COUNT ? "count" : op->op == FIND ? "index" : "membership");
             else if (searched && (i->storage[searched].list_home || i->storage[searched].slice_home))
-                name = format("typed %s scalar list %s", i->storage[searched].packed || (i->storage[searched].list_home && !i->storage[searched].borrowed_list) ?
-                              "contiguous" : "strided", op->op == COUNT ? "count" : op->op == FIND ? "index" : "membership");
+                name = format("typed contiguous scalar list %s", op->op == COUNT ? "count" : op->op == FIND ? "index" : "membership");
             if (op->op == REDUCE && i->storage[op->a].fixed_array)
                 name = format("%s, direct fixed-array span", name);
             if (inline_fixed_search_supported(i, op) || inline_fixed_sum_supported(i, op))

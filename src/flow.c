@@ -928,6 +928,11 @@ static void straight_scalar_anchors(Graph *g, Instance *fn) {
         case VIEW:
             if (!packed_scalar_loan_type(instruction_type(op->imm))) return;
             break;
+        case ARRAY_STORAGE:
+            if (!packed_scalar_loan_type(instruction_type(op->imm)) ||
+                (op->imm & (PACK_OWNED | PACK_LAZY)) ||
+                (array_mode(op->imm) != ARRAY_ZERO && array_mode(op->imm) != ARRAY_VALUES)) return;
+            break;
         default: return;
         }
     }
@@ -958,7 +963,8 @@ static void straight_scalar_anchors(Graph *g, Instance *fn) {
     for (Instruction *op = fn->first; op; op = op->next) {
         ++pc;
         if (op->op >= KEEP_ALIVE || !op->dst || defs[op->dst] != 1 || !g->index[op->dst]) continue;
-        if ((op->op == NEW_LIST || op->op == CLONE) && packed_scalar_loan_type(instruction_type(op->imm))) {
+        if ((op->op == NEW_LIST || op->op == CLONE || op->op == ARRAY_STORAGE) &&
+            packed_scalar_loan_type(instruction_type(op->imm))) {
             roots[op->dst] = op->dst;
         } else if (op->op == VIEW && packed_scalar_loan_type(instruction_type(op->imm)) &&
                    roots[op->a] && defs[op->a] == 1) {
