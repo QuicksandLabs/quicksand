@@ -12,7 +12,7 @@ typedef struct StoredGenerator {
 } StoredGenerator;
 
 static Ref local_slot(Check *s, Token *site, Ref value) {
-    Ref slot = reference(slots(s, site, 1), value.type);
+    Ref slot = reference(slots(s, site, value_slots(value.type)), value.type);
     emit(s, site, COPY, slot.slot, value.slot, 0, slot.type);
     return slot;
 }
@@ -51,10 +51,24 @@ static void check_closed(Check *s, StoredGenerator *state, Node *n, Token *index
         check_closed(s, state, n->a, index, depth + 1);
         for (Node *part = n->b; part; part = part->next) check_closed(s, state, part->a, index, depth + 1);
         return;
+    case TUPLE:
+        for (Node *part = n->a; part; part = part->next) {
+            if (part->name) break;
+            check_closed(s, state, part->a, index, depth + 1);
+        }
+        if (n->a && n->a->name) break;
+        return;
+    case CALL:
+        if (n->a->kind != IDENT || lookup(s, n->a->token, false)) break;
+        for (Node *part = n->b; part; part = part->next) {
+            if (part->name || part->mode) break;
+            check_closed(s, state, part->a, index, depth + 1);
+        }
+        return;
     default:
         break;
     }
-    unsupported(n->token, "a non-scalar expression in a stored generator");
+    unsupported(n->token, "a value other than numbers, bools and plain records or tuples of them in a stored generator");
 }
 
 static Check generator_scope(Check *s, StoredGenerator *state, Token *index, Ref value) {
@@ -68,6 +82,17 @@ static Check generator_scope(Check *s, StoredGenerator *state, Token *index, Ref
     return scope;
 }
 
+static bool plain_yield(Type type) {
+    if (integer(type) || floating(type) || unqualified(type) == BOOL) return true;
+    Record *r = record(type);
+    if (!r || r->tag_type || r->callable || r->view_of || r->capability || r->destroyers || r->borrows ||
+        r->links || r->pool || r->refinement || r->quantity)
+        return false;
+    for (int j = 0; j < r->count; ++j)
+        if (!plain_yield(r->fields[j].type)) return false;
+    return r->count > 0;
+}
+
 static Type result_type(Check *s, StoredGenerator *state, Node *generator, Type item) {
     Instance scratch = {.function = s->instance->function, .slots = s->instance->slots};
     Check check = *s;
@@ -79,8 +104,8 @@ static Type result_type(Check *s, StoredGenerator *state, Node *generator, Type 
     Check scope = generator_scope(&check, state, generator->name, probe);
     if (generator->c) predicate(&scope, generator->c);
     Type result = value(&scope, generator->a, UNKNOWN).type;
-    if (!integer(result) && !floating(result) && unqualified(result) != BOOL)
-        unsupported(generator->a->token, "a non-scalar yield in a stored generator");
+    if (!plain_yield(result))
+        unsupported(generator->a->token, "a stored generator yield other than numbers, bools and plain records or tuples of them");
     return result;
 }
 
@@ -201,7 +226,8 @@ bool iterate_stored_generator(Check *s, Node *n) {
     Variable *variable = lookup(s, n->b->token, false);
     if (!variable || !variable->generator) return false;
     Token *site = n->token;
-    if (n->a) unsupported(site, "destructuring a stored scalar generator");
+    Record *row = n->a ? record(variable->generator->result) : NULL;
+    if (n->a && (!row || !row->tuple)) error(site, "multiple loop variables require a generator of tuples");
     if (n->alignment || n->unroll || n->peel || n->interleave || (s->switching && s->switching->b == n))
         unsupported(site, "optimization directives on iteration over a stored generator");
     if (variable->borrowed) error(site, "a stored generator is already borrowed for iteration");
@@ -216,7 +242,19 @@ bool iterate_stored_generator(Check *s, Node *n) {
     loop_header(s, &loop, start);
     Ref item = pull_generator(s, n->b->token, variable, loop.end);
     charge_iteration(s, n->bound, remaining, false);
-    if (!is(n->name, "_")) {
+    if (row) {
+        int count = 1;
+        for (Node *extra = n->a; extra; extra = extra->next) ++count;
+        if (count != row->count) error(n->a->token, "expected %d loop variables for this tuple", row->count);
+        Node *extra = n->a;
+        for (int j = 0; j < count; ++j) {
+            Token *name = j ? extra->token : n->name;
+            if (j) extra = extra->next;
+            if (is(name, "_")) continue;
+            Ref field = field_ref(item, row->fields[j]);
+            declare(s, name, local_slot(s, name, field), false)->parameter = true;
+        }
+    } else if (!is(n->name, "_")) {
         Ref binding = local_slot(s, n->name, item);
         declare(s, n->name, binding, false)->parameter = true;
     }
