@@ -3641,9 +3641,14 @@ static void infer_keyword_fallback(void *context, TypeTermId requirement, Token 
     type_require_subtype(s->solver, entry->fallback_result, result, site);
 }
 
+static TypeTermId infer_projection(void *context, Type type, Module *scope, Token *site) {
+    return concrete_shape(context, type, scope, site, 0);
+}
+
 static void solve_inference(Inference *s, const TypeTerm *type, Token *site) {
     type_infer_overloads(s->solver, infer_operator_specialization, s);
     type_infer_callables(s->solver, infer_callable_application, s);
+    type_infer_projections(s->solver, infer_projection, s);
     type_infer_keyword_fallbacks(s->solver, infer_keyword_fallback, s);
     type_solve(s->solver);
     if (s->concrete)

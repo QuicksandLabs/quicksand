@@ -95,6 +95,7 @@ typedef struct TypeSolver TypeSolver;
 typedef TypeTermId (*TypeOverloadInference)(void *context, Function *function,
                                             const Type *arguments, unsigned count, Token *site);
 typedef bool (*TypeCallableInference)(void *context, TypeTermId callable, TypeTermId application, Token *site);
+typedef TypeTermId (*TypeProjectionInference)(void *context, Type type, Module *scope, Token *site);
 typedef void (*TypeKeywordFallbackInference)(void *context, TypeTermId requirement, Token *site);
 
 /* Streaming checked lower bounds at a concrete ABI boundary. */
@@ -209,6 +210,7 @@ void type_operator_effect_row(TypeSolver *s, EffectRowId row);
 void type_method_read_only(TypeSolver *s, bool read_only);
 void type_infer_overloads(TypeSolver *s, TypeOverloadInference inference, void *context);
 void type_infer_callables(TypeSolver *s, TypeCallableInference inference, void *context);
+void type_infer_projections(TypeSolver *s, TypeProjectionInference inference, void *context);
 void type_infer_keyword_fallbacks(TypeSolver *s, TypeKeywordFallbackInference inference, void *context);
 void type_check_operators(TypeSolver *s);
 const TypeStore *type_stores(const TypeSolver *s);

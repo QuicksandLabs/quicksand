@@ -385,6 +385,20 @@ theorem callableApplicationSound {α : Type} {sub : α → α → Prop}
     sub argument actual.1 ∧ sub actual.2 expected.2 :=
   ⟨transitive _ _ _ supplied view.1, view.2⟩
 
+def CallableFieldBound {α κ : Type} (sub : α → α → Prop)
+    (label : κ) (signature : α × α) (fields : List (κ × (α × α))) : Prop :=
+  ∀ actual, (label, actual) ∈ fields → ArrowSub sub actual signature
+
+theorem callableFieldApplicationFromRow {α κ : Type} {sub : α → α → Prop}
+    {label : κ} {signature actual : α × α} {argument : α}
+    {rows : List (List (κ × (α × α)))} {fields : List (κ × (α × α))}
+    (transitive : ∀ a b c, sub a b → sub b c → sub a c)
+    (homogeneous : ∀ row, row ∈ rows → CallableFieldBound sub label signature row)
+    (row : fields ∈ rows) (field : (label, actual) ∈ fields)
+    (supplied : sub argument signature.1) :
+    sub argument actual.1 ∧ sub actual.2 signature.2 :=
+  callableApplicationSound transitive (homogeneous fields row actual field) supplied
+
 theorem exactGenericCallableResult {α : Type} {sub : α → α → Prop}
     (antisymmetric : ∀ a b, sub a b → sub b a → a = b)
     (actual expected : α) (covariant : sub actual expected) (exact : sub expected actual) :

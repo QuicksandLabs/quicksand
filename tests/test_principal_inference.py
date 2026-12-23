@@ -53,6 +53,57 @@ pass_view(str source) { return read(source[:]) }
         self.source(readonly + 'print(pass_view("abc"))')
         self.assertEqual(self.command("run", "--check-principal", "pass_view").stdout, b"3\n")
 
+    def test_callable_fields_in_nominal_records_and_tuple_lists(self):
+        source = """
+dataclass Item { str label; fn(int) -> int panic action }
+inc(int n) { return n+1 }
+trigger(Item item, int n) { return item.action(n) }
+chain(list(Item) items, int n) {
+    mut result = n
+    for item in items { result = item.action(result) }
+    return result
+}
+tuple_chain(list((str, fn(int) -> int panic)) items, int n) {
+    mut result = n
+    for label, action in items { result = action(result) }
+    return result
+}
+let list(Item) items = [Item("one",inc), Item("two",inc)]
+let list((str, fn(int) -> int panic)) pair = [("one",inc), ("two",inc)]
+print(trigger(items[0],5),chain(items,5),tuple_chain(pair,5))
+"""
+        for name in ("trigger", "chain", "tuple_chain"):
+            with self.subTest(name=name):
+                out = self.report(source,name).stdout
+                self.assertNotIn(b"method action",out)
+                self.assertIn(b"int",out)
+                self.assertEqual(self.command("run","--check-principal",name).stdout,b"6 7 7\n")
+
+    def test_callable_field_constraints_reject_invalid_application(self):
+        prefix = "dataclass Item { fn(int) -> int panic action }\n"
+        self.assertIn(b"expects 1 arguments",
+                      self.report(prefix+"bad(Item x) { return x.action() }","bad",1).stderr)
+        self.assertIn(b"incompatible types",
+                      self.report(prefix+"bad(Item x) { return x.action(true) }","bad",1).stderr)
+
+    def test_stored_generator_captures_and_owned_closure_principal(self):
+        source = """
+pull(list(int) xs,int k) {
+    g=(x*k for x in xs if x>0)
+    return g.next() ?? -1
+}
+counter(int start) {
+    mut n=start
+    return move () { n += 1; return n }
+}
+twice(int start) { mut c=counter(start); return c(),c() }
+print(pull([0,2,3],7),twice(1))
+"""
+        for name in ("pull","counter","twice"):
+            with self.subTest(name=name):
+                self.assertIn(b"int",self.report(source,name).stdout)
+                self.assertEqual(self.command("run","--check-principal",name).stdout,b"14 (2, 3)\n")
+
     def test_readonly_members_of_one_parameter_are_combined(self):
         out = self.report("choose(flag, row) { return row.id if flag else row.code }", "choose").stdout
         self.assertIn(b"t1 <: {id: t2}\n", out)

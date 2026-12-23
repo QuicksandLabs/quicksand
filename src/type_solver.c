@@ -81,6 +81,8 @@ struct TypeSolver {
     void *overload_context;
     TypeCallableInference callable_inference;
     void *callable_context;
+    TypeProjectionInference projection_inference;
+    void *projection_context;
     TypeKeywordFallbackInference keyword_fallback_inference;
     void *keyword_fallback_context;
     unsigned node_count, node_capacity, edge_count, edge_capacity, variables, work;
@@ -548,6 +550,17 @@ void type_infer_overloads(TypeSolver *s, TypeOverloadInference inference, void *
 void type_infer_callables(TypeSolver *s, TypeCallableInference inference, void *context) {
     s->callable_inference = inference;
     s->callable_context = context;
+}
+
+void type_infer_projections(TypeSolver *s, TypeProjectionInference inference, void *context) {
+    s->projection_inference = inference;
+    s->projection_context = context;
+}
+
+static TypeTermId projected_type(TypeSolver *s, Type type, Module *scope, Token *site) {
+    if (s->projection_inference && callable_view_rule(list_leaf(type)))
+        return s->projection_inference(s->projection_context, type, scope, site);
+    return type_atom(s, type, site);
 }
 
 void type_infer_keyword_fallbacks(TypeSolver *s, TypeKeywordFallbackInference inference, void *context) {
@@ -1081,6 +1094,31 @@ static bool solve_structural_table_method(TypeSolver *s, TypeOperation *op) {
     return true;
 }
 
+static bool solve_callable_field_method(TypeSolver *s, TypeOperation *op) {
+    if (!op->method || op->requirement || !s->projection_inference) return false;
+    Type receiver = type_single_atom(s, op->left);
+    if (!receiver || pointer_type(receiver) || list_depth(receiver) || table_type(receiver)) return false;
+    Record *r = record(receiver);
+    if (!r || r->view_of || r->tag_type || r->capability || r->callable || find_method(r, op->method)) return false;
+    int index = lookup_field(r, op->method);
+    if (index < 0) return false;
+    Field *field = &r->fields[index];
+    TypeRule *view = callable_view_rule(field->type);
+    if (!view || view->open) return false;
+    if (field->scope != op->module && private_name(field->name))
+        error(op->site, "cannot access a private field in principal inference");
+    TypeTermId signature = projected_type(s, field->type, field->scope, op->site);
+    const TypeTerm *arrow = type_term(s, signature);
+    if (arrow->kind != FUNCTION_SHAPE) return false;
+    if (arrow->count != op->count) error(op->site, "function field '%s' expects %u arguments", op->method->text, arrow->count);
+    EffectRowId effects = type_effect_row(s, op->site);
+    TypeTermId required = type_function(s, op->arguments, op->count, op->result, effects, op->site);
+    type_require_subtype(s, signature, required, op->site);
+    if (op->has_evaluation) type_effect_include(s, effects, op->evaluation, op->site);
+    op->structural_method = op->solved = true;
+    return true;
+}
+
 static bool solve_operations(TypeSolver *s, bool provisional) {
     for (TypeOperation *op = s->operations; op; op = op->next) {
         if (op->solved) continue;
@@ -1091,7 +1129,7 @@ static bool solve_operations(TypeSolver *s, bool provisional) {
             if (solve_operator_body(s, op)) return true;
             continue;
         }
-        if (solve_callable_list_method(s, op) || solve_structural_table_method(s, op)) return true;
+        if (solve_callable_field_method(s, op) || solve_callable_list_method(s, op) || solve_structural_table_method(s, op)) return true;
         Type result = op->method ? method_representation(s, op, true) : operator_representation(s, op);
         if (!result) {
             if (solve_operator_body(s, op)) return true;
@@ -1166,8 +1204,8 @@ static void solve_tuple(TypeSolver *s, const TypeTerm *lower, const TypeTerm *up
             error(site, "tuple field names differ in principal inference");
         if (!b && upper->call_application && source_name)
             unsupported(site, "a named tuple spread whose labels are not yet resolved in principal inference");
-        unsigned from = a ? type_atom(s, a->fields[j].type, site) : left[j];
-        unsigned to = b ? type_atom(s, b->fields[j].type, site) : right[j];
+        unsigned from = a ? projected_type(s, a->fields[j].type, a->fields[j].scope, site) : left[j];
+        unsigned to = b ? projected_type(s, b->fields[j].type, b->fields[j].scope, site) : right[j];
         type_require_subtype(s, from, to, site);
     }
 }
@@ -1202,7 +1240,7 @@ static bool solve_tuple_access(TypeSolver *s, const TypeTerm *from, TypeTermId t
     }
     unsigned target = to->result;
     if (optional) s->nodes[target_id].term.indexed = true;
-    unsigned element = tuple ? type_atom(s, tuple->fields[position].type, site) : type_arguments_of(from)[position];
+    unsigned element = tuple ? projected_type(s, tuple->fields[position].type, tuple->fields[position].scope, site) : type_arguments_of(from)[position];
     type_require_subtype(s, element, target, site);
     return true;
 }
@@ -1360,7 +1398,7 @@ static bool solve_nominal_field(TypeSolver *s, const TypeTerm *from, const TypeT
         error(site, "cannot access a private field in principal inference");
     if (field->merged || (field->shape && !type_plain_list(field->type) && !string(field->type))) return false;
     unsigned upper = request->result;
-    unsigned lower = type_atom(s, field->type, site);
+    unsigned lower = projected_type(s, field->type, field->scope, site);
     if (field->shape) {
         TypeTermId dimension = type_size(s, field->shape, site);
         lower = string(field->type) ? type_fixed_text(s, field->type, dimension, site) :
@@ -2104,11 +2142,18 @@ TypeTermId type_field(TypeSolver *s, Token *name, Module *scope, TypeTermId resu
     return id;
 }
 
+static bool principal_record_item(Type type) {
+    Record *r = record(type);
+    return r && r->type == type && !r->view_of && !r->tag_type && !r->capability &&
+           !r->callable && !r->borrows && !r->destroyers && !r->links && !r->pool &&
+           !r->view_capture && !(r->application && r->application->open);
+}
+
 bool type_plain_list(Type type) {
-    if (!(type & LIST) || pointer_type(type) || table_type(type) || row_record(type) || view_list(type))
+    if (!(type & LIST) || pointer_type(type) || table_type(type) || view_list(type))
         return false;
-    Type leaf = list_leaf(type);
-    return type_atom_set(unqualified(leaf)) || string(leaf) || integer(leaf);
+    Type leaf = unqualified(list_leaf(type));
+    return type_atom_set(leaf) || string(leaf) || integer(leaf) || principal_record_item(leaf);
 }
 
 TypeTermId type_variant_shape(TypeSolver *s, Token *variant, Module *scope, const TypeTermId *fields,
@@ -2583,7 +2628,7 @@ static Type concrete_lower_bound(const TypeSolver *s, TypeTermId id, unsigned de
     if (slot->term.kind == LIST_SHAPE) {
         Type item = concrete_lower_bound(s, slot->term.result, depth + 1);
         return type_plain_list(item) || type_atom_set(unqualified(item)) || integer(item) || string(item) ||
-            callable_view_rule(list_leaf(item)) ?
+            callable_view_rule(list_leaf(item)) || principal_record_item(unqualified(list_leaf(item))) ?
             list_type(slot->term.field, item) : UNKNOWN;
     }
     if (slot->term.kind == TABLE_SHAPE) {
