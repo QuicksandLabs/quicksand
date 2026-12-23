@@ -412,4 +412,30 @@ theorem mutableGenericTableLayoutExact {α : Type} {sub : α → α → Prop}
     keyActual = keyFormal ∧ itemActual = itemFormal :=
   ⟨antisymmetric _ _ keyForward keyReverse, antisymmetric _ _ itemForward itemReverse⟩
 
+/-- Abstract view of the established-layout guard: variable and bottom
+bounds have already been removed by transitive closure. None denotes an
+incompatible non-table or fresh bound. A selected layout must agree with
+every remaining lower alternative. -/
+def EstablishedTableLayout (layout : Nat) (bounds : List (Option Nat)) : Prop :=
+  layout ≠ 0 ∧ some layout ∈ bounds ∧ ∀ lower ∈ bounds, lower = some layout
+
+theorem establishedTableLayoutUnique (bounds : List (Option Nat)) (left right : Nat)
+    (a : EstablishedTableLayout left bounds) (b : EstablishedTableLayout right bounds) :
+    left = right := by
+  have same := a.2.2 (some right) b.2.1
+  exact (Option.some.inj same).symm
+
+theorem establishedTableLayoutRejectsDifferentBound (bounds : List (Option Nat)) (layout other : Nat)
+    (distinct : other ≠ layout) :
+    ¬ EstablishedTableLayout layout (bounds ++ [some other]) := by
+  intro stable
+  have same := stable.2.2 (some other) (by simp)
+  exact distinct (Option.some.inj same)
+
+theorem establishedTableLayoutRejectsUnknownBound (bounds : List (Option Nat)) (layout : Nat) :
+    ¬ EstablishedTableLayout layout (bounds ++ [none]) := by
+  intro stable
+  have impossible := stable.2.2 none (by simp)
+  contradiction
+
 end Quicksand.PrincipalConstraints

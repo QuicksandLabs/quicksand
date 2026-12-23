@@ -661,6 +661,54 @@ static Type list_mutation_representation(TypeSolver *s, const TypeOperation *op,
     return remove || pop ? item : VOID;
 }
 
+/* Mutating and combining homogeneous tables use their established layout;
+   do not infer new key or item types from a mutation of existing storage. */
+typedef enum {
+    NO_TABLE_METHOD, TABLE_CLEAR_METHOD, TABLE_UPDATE_METHOD, SET_ADD_METHOD,
+    SET_REMOVE_METHOD, SET_DISCARD_METHOD, DICT_POP_METHOD, SET_COMBINE_METHOD
+} PrincipalTableMethod;
+
+static PrincipalTableMethod principal_table_method(const TypeOperation *op, bool dict) {
+    if (is(op->method, "clear")) return TABLE_CLEAR_METHOD;
+    if (is(op->method, "update")) return TABLE_UPDATE_METHOD;
+    if (dict) return is(op->method, "pop") ? DICT_POP_METHOD : NO_TABLE_METHOD;
+    if (is(op->method, "add")) return SET_ADD_METHOD;
+    if (is(op->method, "remove")) return SET_REMOVE_METHOD;
+    if (is(op->method, "discard")) return SET_DISCARD_METHOD;
+    if (is(op->method, "union") || is(op->method, "intersection") || is(op->method, "difference"))
+        return SET_COMBINE_METHOD;
+    return NO_TABLE_METHOD;
+}
+
+static void table_method_constraints(TypeSolver *s, const TypeOperation *op, PrincipalTableMethod method,
+                                     TypeTermId receiver, TypeTermId key, bool constrain) {
+    if (method != SET_COMBINE_METHOD && op->read_only)
+        error(op->site, "cannot change immutable table storage in principal inference");
+    unsigned count = method == TABLE_CLEAR_METHOD ? 0 : 1;
+    if (op->count != count) error(op->site, "%s expects %u arguments", op->method->text, count);
+    if (!constrain) return;
+    if (count) type_require_store(s, op->arguments[0],
+                                  method == TABLE_UPDATE_METHOD || method == SET_COMBINE_METHOD ? receiver : key, op->site);
+    if (op->has_evaluation && method != TABLE_CLEAR_METHOD) {
+        unsigned reasons = 1u << E_MEMORY;
+        if (method == TABLE_UPDATE_METHOD || method == SET_COMBINE_METHOD || method == SET_ADD_METHOD)
+            reasons |= 1u << E_RANDOM;
+        if (method == SET_REMOVE_METHOD || method == DICT_POP_METHOD) reasons |= ABSENT_MASK;
+        type_reason_add(s, op->evaluation, reasons);
+        type_effect_add(s, op->evaluation, 1u << EFFECT_ALLOC, false);
+    }
+}
+
+static Type table_method_representation(TypeSolver *s, const TypeOperation *op, Type receiver, bool constrain) {
+    PrincipalTableMethod method = principal_table_method(op, table_item(receiver) != UNKNOWN);
+    if (!method) return UNKNOWN;
+    TypeTermId layout = constrain ? type_atom(s, receiver, op->site) : 0;
+    TypeTermId key = constrain ? type_atom(s, table_key(receiver), op->site) : 0;
+    table_method_constraints(s, op, method, layout, key, constrain);
+    return method == SET_COMBINE_METHOD ? receiver :
+           method == DICT_POP_METHOD ? table_item(receiver) | table_taint(receiver) : VOID;
+}
+
 static Type method_representation(TypeSolver *s, const TypeOperation *op, bool constrain) {
     Type receiver = type_single_atom(s, op->left);
     if (receiver && is(op->method, "len") && !op->count) {
@@ -685,6 +733,10 @@ static Type method_representation(TypeSolver *s, const TypeOperation *op, bool c
             if (index && op->has_evaluation) type_reason_add(s, op->evaluation, ABSENT_MASK);
         }
         return I32 | (receiver & TAINT);
+    }
+    if (!op->requirement && table_type(receiver)) {
+        Type changed = table_method_representation(s, op, receiver, constrain);
+        if (changed) return changed;
     }
     if (!op->requirement && table_type(receiver) && table_item(receiver)) {
         if (is(op->method, "get")) {
@@ -963,7 +1015,45 @@ static bool solve_callable_list_method(TypeSolver *s, TypeOperation *op) {
     }
     TypeTermId result = remove || pop ? item : type_atom(s, length ? I32 : VOID, op->site);
     type_require_subtype(s, result, op->result, op->site);
-    op->structural_list = op->solved = true;
+    op->structural_method = op->solved = true;
+    return true;
+}
+
+/* Closure has already propagated each non-variable lower bound. Accept a
+   single established table layout, including one returned by an earlier
+   structural operation. Do not silently pick one arm of a joined receiver. */
+static TypeTermId structural_table_layout(const TypeSolver *s, TypeTermId receiver) {
+    const TypeSlot *slot = &s->nodes[receiver];
+    if (slot->term.kind == TABLE_SHAPE && !slot->term.fresh) return receiver;
+    if (slot->term.kind != VARIABLE_SHAPE) return 0;
+    TypeTermId result = 0;
+    for (unsigned edge = slot->incoming; edge; edge = s->edges[edge].next_in) {
+        TypeTermId lower = s->edges[edge].lower;
+        const TypeTerm *term = &s->nodes[lower].term;
+        if (term->kind == VARIABLE_SHAPE || (term->kind == ATOM_SHAPE && term->atom == NEVER)) continue;
+        if (term->kind != TABLE_SHAPE || term->fresh || (result && result != lower)) return 0;
+        result = lower;
+    }
+    return result;
+}
+
+/* Operations returning void or the same table layout do not need to know
+   the concrete key or item atom. Keep their store constraints and outcome
+   rows in the symbolic generic contract. Pop continues through the concrete
+   path so its result includes taint from both table columns. */
+static bool solve_structural_table_method(TypeSolver *s, TypeOperation *op) {
+    if (!op->method || op->requirement) return false;
+    TypeTermId layout = structural_table_layout(s, op->left);
+    if (!layout) return false;
+    const TypeTerm *receiver = type_term(s, layout);
+    PrincipalTableMethod method = principal_table_method(op, receiver->dictionary);
+    if (!method || method == DICT_POP_METHOD) return false;
+    TypeTermId key = type_arguments_of(receiver)[0];
+    table_method_constraints(s, op, method, layout, key, true);
+    TypeTermId result = method == SET_COMBINE_METHOD ? layout : type_atom(s, VOID, op->site);
+    type_require_subtype(s, result, op->result, op->site);
+    op->structural_layout = layout;
+    op->structural_method = op->solved = true;
     return true;
 }
 
@@ -977,7 +1067,7 @@ static bool solve_operations(TypeSolver *s, bool provisional) {
             if (solve_operator_body(s, op)) return true;
             continue;
         }
-        if (solve_callable_list_method(s, op)) return true;
+        if (solve_callable_list_method(s, op) || solve_structural_table_method(s, op)) return true;
         Type result = op->method ? method_representation(s, op, true) : operator_representation(s, op);
         if (!result) {
             if (solve_operator_body(s, op)) return true;
@@ -1857,7 +1947,11 @@ void type_solve(TypeSolver *s) {
                 error(op->site, "%s does not satisfy the method bound '%s'", type_string(receiver), op->method->text);
             continue;
         }
-        if (op->structural_list) continue;
+        if (op->structural_method) {
+            if (op->structural_layout && structural_table_layout(s, op->left) != op->structural_layout)
+                error(op->site, "table layout is not stable under recursive principal inference");
+            continue;
+        }
         if (op->selected) {
             Type actual[MAX_ARGS];
             unsigned count = 0;

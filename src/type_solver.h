@@ -52,7 +52,8 @@ typedef struct TypeEquality {
 typedef struct TypeOperation {
     TypeTermId left, right, result;
     Operator op;
-    Type representation, cast_target;
+    union { Type representation; TypeTermId structural_layout; };
+    Type cast_target;
     Token *site;
     Module *module;
     Function *selected;
@@ -64,7 +65,7 @@ typedef struct TypeOperation {
     union { const Function *requirement; struct Unit *quantity_unit; };
     const TypeTermId *arguments;
     unsigned count;
-    bool binary, formatting, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved, quantity_conversion, indexed_address, structural_list;
+    bool binary, formatting, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved, quantity_conversion, indexed_address, structural_method;
     uint8_t unit_mode;
     struct TypeOperation *next;
 } TypeOperation;

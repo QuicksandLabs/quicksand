@@ -69,6 +69,56 @@ print(values(table).sum(),lookup(make({1:"a"}),1,"none"))
         wrong=source+'\nbad() { return lookup_or({1:2},"x",0) }\n'
         self.assertIn(b"incompatible types", self.report(wrong,"bad",1).stderr)
 
+    def test_generic_set_and_table_methods_preserve_storage_and_outcomes(self):
+        source = """
+generic T
+set(T) err unique(T x) { mut set(T) m=set(T)(); m.add(x); return m }
+generic T
+changes(set(T) src,set(T) more,T x,T y) {
+    mut set(T) m=src
+    m.add(x); m.discard(y); m.remove(x); m.update(more); m.clear()
+    return m.len()
+}
+generic T
+combine(set(T) a,set(T) b) { return a.union(b).intersection(a).difference(b) }
+generic K,V
+change_dict(dict(K,V) src,dict(K,V) more,K key,V fallback) {
+    mut dict(K,V) m=src
+    m.update(more); let value=m.pop(key)??fallback; m.clear()
+    return value,m.len()
+}
+generic K,V
+flat_change(FlatDict(K,V) src,FlatDict(K,V) more,K key,V fallback) {
+    mut FlatDict(K,V) m=src
+    m.update(more); let value=m.pop(key)??fallback; m.clear()
+    return value,m.len()
+}
+FlatDict(int,int) a={1:2}
+FlatDict(int,int) b={3:4}
+print(1 in unique(1), "y" in unique("x"), changes({1,2},{4},3,2),
+      combine({1,2},{2,3}),change_dict({1:2},{3:4},3,0),flat_change(a,b,3,0))
+"""
+        report = self.report(source,"unique").stdout
+        self.assertIn(b"store t0 into t0", report)
+        self.assertIn(b"err(OutOfMemory) err(RandomFailed)", report)
+        self.assertNotIn(b"method add", report)
+        report = self.report(source,"changes").stdout
+        self.assertIn(b"outcomes none err", report)
+        self.assertIn(b"store set(t0) into set(t0)", report)
+        report = self.report(source,"combine").stdout
+        for method in (b"method union", b"method intersection", b"method difference"):
+            self.assertNotIn(method, report)
+        for name in ("unique","changes","combine","change_dict","flat_change"):
+            with self.subTest(name=name):
+                self.assertEqual(self.command("run","--check-principal",name).stdout,
+                                 b"true false 0 {1} (4, 0) (4, 0)\n")
+        immutable = 'generic T\nbad(set(T) src,T x) { let set(T) frozen=src; frozen.add(x) }'
+        self.assertIn(b"immutable table storage",self.report(immutable,"bad",1).stderr)
+        bad_key = 'bad() { mut set(int) values={1}; values.add("x") }'
+        self.assertIn(b"incompatible store type",self.report(bad_key,"bad",1).stderr)
+        incompatible = 'bad() { FlatSet(int) a={1}; return a.union({2}) }'
+        self.assertIn(b"incompatible store type",self.report(incompatible,"bad",1).stderr)
+
     def test_default_recursive_seed_infers_open_generic_table_results(self):
         source="""
 generic K,V
