@@ -888,7 +888,11 @@ cut("abc","def",5)
         listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertNotIn(b"<rt_move_view_text_owned_whole>", listing)
         self.assertNotIn(b"<rt_move_view_text_owned_slice>", listing)
-        self.assertEqual(self.command("lower").stdout.count(b"16-byte borrowed text subview"), 2)
+        report = self.command("lower").stdout
+        self.assertEqual(report.count(b"16-byte borrowed text subview"), 2)
+        self.assertIn(b"statically unique result owner", report)
+        for helper in (b"<rt_copy_whole_text>", b"<rt_move_whole_text>", b"<rt_drop_whole_text>", b"<rt_drop_slice>"):
+            self.assertNotIn(helper, listing)
         self.assertEqual(self.command("run").stdout, b"bcde\n")
         self.source("""
 noinline join(utf8 a, utf8 b) { return a+b }
