@@ -132,6 +132,57 @@ match bounds(5) { ok(v) => print(v) panic(e) => print(e) }
                 relay = listing.split(b"\nrelay:\n", 1)[1].split(b"\nsum5:\n", 1)[0]
                 self.assertNotIn(b" ldr w" if target == "aarch64" else b" lwu ", relay)
 
+    def test_small_fixed_array_by_value_abi(self):
+        self.source("""
+noinline change(int a[4],int n,int value) { a[n]=value; return sum(a) }
+noinline work(int n) {
+    int a[4]=[n,n+2,n+4,n+8]
+    return change(a,1,99)+a[1]
+}
+noinline edge(int a,int b,int c,int d,int e,int f,int g,int x[4],int tail) {
+    return a+2*b+3*c+4*d+5*e+6*f+7*g + x[0]+2*x[1]+4*x[2]+8*x[3]+16*tail
+}
+noinline relay(int x[4],int n) { return edge(1,2,3,4,5,6,7,x,n) }
+noinline sample(int n) {
+    int a[4]=[n,n+2,n+4,n+8]
+    return relay(a,11)+a[3]
+}
+noinline tiny(int8 x[7]) { return (int)x[0]+10*(int)x[2]+100*(int)x[6] }
+noinline partial(uint16 x[7]) { return (int)x[0]+(int)x[4]+(int)x[6] }
+noinline real(double x[2],int n) { return x[n] }
+noinline bits(int n,double x) {
+    int8 a[7]=[-3,5,(int8)n,7,8,9,-2]
+    uint16 b[7]=[1024,2,3,4,513,6,65500]
+    double c[2]=[x,9.5]
+    print(tiny(a),partial(b),real(c,0),real(c,1))
+}
+print(work(7))
+print(sample(7))
+bits(9,-0.0)
+""")
+        expected = b"141\n520\n-113 67037 -0.0 9.5\n"
+        self.assertEqual(self.command("run").stdout, expected)
+        for target in TARGETS:
+            with self.subTest(target=target):
+                image, listing = self.build(target, "--asm", "--no-cache")
+                self.assertEqual(self.build(target)[0], image)
+                self.expect(target, expected)
+                lower = self.command("lower", "--target=" + target).stdout
+                self.assertIn(b"one-word by-value fixed-array argument", lower)
+                self.assertIn(b"two-word by-value fixed-array argument", lower)
+                relay = listing.split(b"\nrelay:\n", 1)[1].split(b"\nedge:\n", 1)[0]
+                # After seven integer arguments, Arm uses two stack words
+                # for this aggregate, while the RV64 call splits reg/stack.
+                # The independent trailing argument occupies the next word.
+                if target == "aarch64":
+                    self.assertIn(b"str x10, [sp, #0]", relay)
+                    self.assertIn(b"str x10, [sp, #8]", relay)
+                    self.assertRegex(relay, rb"str x[0-9]+, \[sp, #16\]")
+                else:
+                    self.assertIn(b"addi a7, t1, 0", relay)
+                    self.assertIn(b"sd t1, 0(sp)", relay)
+                    self.assertRegex(relay, rb"sd s[0-9]+, 8\(sp\)")
+
     def test_quantity_abi_and_shared_product_kernel(self):
         self.output("""
 int64(ms) panic relay(int64(ms) wait) { return wait + 1ms }

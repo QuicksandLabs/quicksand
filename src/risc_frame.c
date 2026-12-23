@@ -67,17 +67,18 @@ static void signature(Risc *e, Instance *i) {
         uint32_t count = parameter_shape(i, j);
         size_t payload_words;
         bool array = count && r_fixed_array_type(type) && !fn->params[j].copy &&
-                     direct_array_words(count, element_bytes(element(type)), &payload_words) &&
-                     payload_words > 2;
+                     direct_array_words(count, element_bytes(element(type)), &payload_words);
         if (!basic(type) && !array) r_unsupported(e, fn->params[j].name, "this argument type");
-        bool pair = string(type);
+        bool by_value = array && payload_words <= 2;
+        bool pair = string(type) || (by_value && payload_words == 2);
         f->slots[j + 1] = (RSlot){.written = true, .pair = pair, .real = floating(type) ? unqualified(type) : 0};
         if (array) {
             RSlot *slot = f->slots + j + 1;
             slot->array_count = count;
             slot->array_type = type;
             slot->array_root = (unsigned)j + 1;
-            slot->array_indirect = true;
+            slot->array_indirect = !by_value;
+            slot->addressed = by_value;
         }
         if (floating(type)) f->uses_real = true;
         if (floating(type) && fp < 8) f->args[j] = (RArgument){fp++, true};
@@ -153,7 +154,7 @@ static bool fixed_call_packet(Risc *e, RFunction *f, Instruction *op) {
         packet < call->a || packet >= call->a + call->callee->arguments) return false;
     RFunction *target = r_callee(e, call->callee);
     RSlot formal = target->slots[packet - call->a + 1];
-    return formal.array_indirect && formal.array_type == source.array_type &&
+    return formal.array_count && formal.array_type == source.array_type &&
            formal.array_count == source.array_count;
 }
 
@@ -347,7 +348,7 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         if (callee->incoming > f->outgoing) f->outgoing = callee->incoming;
         for (int j = 0; j < op->callee->arguments; ++j) {
             RSlot actual = f->slots[op->a + j], formal = callee->slots[j + 1];
-            if (formal.array_indirect && (actual.array_type != formal.array_type ||
+            if (formal.array_count && (actual.array_type != formal.array_type ||
                                          actual.array_count != formal.array_count))
                 r_unsupported(e, op->token, "this fixed array call layout");
             if (j) note(f, op->a + j);
@@ -581,6 +582,13 @@ void r_prologue(Risc *e, RFunction *f) {
                 arg = RR_T0;
                 r_memory(e, true, 8, arg, RR_SP, f->frame + 8 * (index - 8));
             }
+            RSlot home = f->slots[j + 1];
+            if (home.array_count && !home.array_indirect) {
+                // This frame owns its own by-value array. Word rounding is
+                // part of the stack layout, so writing the last word is safe.
+                r_memory(e, false, 8, arg, RR_SP, home.offset + 8 * k);
+                continue;
+            }
             if (single) {
                 unsigned scratch = r_temporary_float(e, 0);
                 r_float(e, RF_S_FROM_W, scratch, r_physical(e, arg), 0, 0);
@@ -607,6 +615,35 @@ void r_epilogue(Risc *e, RFunction *f) {
     r_return(e);
 }
 
+/* Pack exactly the bytes of one by-value argument word. The last partial
+ * word must not read padding or another slot, even when a stack word happens
+ * to be available. Both native targets here are little-endian. */
+static RRegister fixed_argument_word(Risc *e, RFunction *f, int slot, unsigned part) {
+    RSlot actual = f->slots[slot];
+    size_t bytes = (size_t)actual.array_count * element_bytes(element(actual.array_type));
+    unsigned count = direct_array_argument_bytes(bytes, part);
+    if (!count) fatal("invalid fixed array argument word");
+    unsigned offset = 8 * part;
+    RRegister base = r_read(e, f, slot, 0, RR_T0);
+    if (direct_array_argument_piece(count) == count) {
+        r_memory(e, true, count, RR_T1, base, offset);
+        return RR_T1;
+    }
+    unsigned done = 0;
+    while (done < count) {
+        unsigned left = count - done;
+        unsigned width = direct_array_argument_piece(left);
+        RRegister chunk = done ? RR_T2 : RR_T1;
+        r_memory(e, true, width, chunk, base, offset + done);
+        if (done) {
+            r_shift(e, LEFT, RR_T2, RR_T2, 8 * done);
+            r_binary(e, BIT_OR, RR_T1, RR_T1, RR_T2);
+        }
+        done += width;
+    }
+    return RR_T1;
+}
+
 void r_invoke(Risc *e, RFunction *f, Instruction *op) {
     RFunction *callee = r_callee(e, op->callee);
     for (int j = 0; j < op->callee->arguments; ++j) {
@@ -618,7 +655,10 @@ void r_invoke(Risc *e, RFunction *f, Instruction *op) {
         }
         for (unsigned k = 0; k <= callee->slots[j + 1].pair; ++k) {
             unsigned index = callee->args[j].index + k;
-            RRegister arg = r_read(e, f, op->a + j, k, RR_T0);
+            RSlot formal = callee->slots[j + 1];
+            RRegister arg = formal.array_count && !formal.array_indirect ?
+                            fixed_argument_word(e, f, op->a + j, k) :
+                            r_read(e, f, op->a + j, k, RR_T0);
             if (single) {
                 unsigned scratch = r_temporary_float(e, 0);
                 r_to_float(e, scratch, arg, true);

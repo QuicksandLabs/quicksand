@@ -397,9 +397,12 @@ const char *native_decision(Program *p, Instruction *op) {
             if (op->callee && !inline_call(op))
                 for (int j = 0; j < op->callee->function->count; ++j) {
                     Type type = op->callee->args[j];
-                    if (r_fixed_array_type(type) && !op->callee->function->params[j].copy &&
-                        (uint64_t)parameter_shape(op->callee, j) * element_bytes(element(type)) > 16)
-                        return "one-word fixed-array argument, static extent";
+                    if (r_fixed_array_type(type) && !op->callee->function->params[j].copy) {
+                        uint64_t bytes = (uint64_t)parameter_shape(op->callee, j) * element_bytes(element(type));
+                        if (bytes > 16) return "one-word fixed-array argument, static extent";
+                        if (bytes) return bytes <= 8 ? "one-word by-value fixed-array argument" :
+                                                       "two-word by-value fixed-array argument";
+                    }
                 }
             return inline_call(op) ? "inline" : p->arch == ARCH_AARCH64 ? "bl" : "jal or jalr";
         case MATH: case INTRINSIC: return risc_real_operation(p, op);

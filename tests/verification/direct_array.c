@@ -9,6 +9,25 @@ extern size_t nondet_size_t(void);
 
 int main(void) {
     size_t count = nondet_size_t(), initial = nondet_size_t(), bytes = initial;
+#if DIRECT_WIDTH == 1
+    size_t payload_bytes = nondet_size_t();
+    unsigned part = (unsigned)nondet_size_t();
+    unsigned word = direct_array_argument_bytes(payload_bytes, part);
+    assert((word != 0) == (part <= 1 && payload_bytes <= 16 &&
+                          payload_bytes > 8u * part));
+    if (word) {
+        unsigned done = 0;
+        assert(word <= 8 && 8u * part + word <= payload_bytes);
+        for (unsigned j = 0; done < word && j < 3; ++j) {
+            unsigned piece = direct_array_argument_piece(word - done);
+            assert(piece == 1 || piece == 2 || piece == 4 || piece == 8);
+            assert(piece <= word - done && 8 * done < 64);
+            assert(8u * part + done + piece <= payload_bytes);
+            done += piece;
+        }
+        assert(done == word);
+    }
+#endif
 #if DIRECT_WIDTH
     const size_t width = DIRECT_WIDTH;
     size_t words = initial;
