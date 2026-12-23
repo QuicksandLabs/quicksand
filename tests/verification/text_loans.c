@@ -8,6 +8,28 @@
 extern unsigned nondet_unsigned(void);
 
 int main(void) {
+    // Two alternative owners may share one borrowed pointer/length only
+    // when both owners are definitely live on every reachable input edge.
+    unsigned char a0 = (unsigned char)(nondet_unsigned() % 3);
+    unsigned char a1 = (unsigned char)(nondet_unsigned() % 3);
+    unsigned char b0 = (unsigned char)(nondet_unsigned() % 3);
+    unsigned char b1 = (unsigned char)(nondet_unsigned() % 3);
+    unsigned char joined_a = 0, joined_b = 0;
+    text_owner_flow_merge(&joined_a, a0);
+    text_owner_flow_merge(&joined_a, a1);
+    text_owner_flow_merge(&joined_b, b0);
+    text_owner_flow_merge(&joined_b, b1);
+    if (joined_a == 2 && joined_b == 2) {
+        assert((!a0 || a0 == 2) && (!a1 || a1 == 2));
+        assert((!b0 || b0 == 2) && (!b1 || b1 == 2));
+        // Reachability is common to all owner analyses.
+        if ((a0 != 0) == (b0 != 0) && (a1 != 0) == (b1 != 0)) {
+            unsigned path = nondet_unsigned() % 2;
+            unsigned choice = nondet_unsigned() % 2;
+            if (path ? a1 : a0)
+                assert((choice ? (path ? b1 : b0) : (path ? a1 : a0)) == 2);
+        }
+    }
     int edge[LOAN_OPS + 1] = {0}, closed[LOAN_OPS + 1] = {0};
     for (int j = 1; j <= LOAN_OPS; ++j) {
         unsigned target = nondet_unsigned();

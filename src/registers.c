@@ -2509,12 +2509,22 @@ typedef struct {
     bool blocked, interference;
 } LocalTextLoan;
 
+/* A slot can be both the union-find root for a group of views and one
+ * of its possible owning homes: group fields (owner/first/last/owners/
+ * blocked) and per-owner generation fields (next/write/drop/interference)
+ * are independent, so they share one compiler-only array. */
+typedef struct {
+    int owner, first, last, next, write, drop;
+    unsigned owners;
+    bool blocked, interference;
+} MultiTextLoan;
+
 static unsigned text_loan_home(Instance *fn, const unsigned char *kinds, int slot) {
     if (!kinds) return fn->storage[slot].text_home;
     return kinds[slot] == 2 ? TEXT_HOME_OWNED : kinds[slot] == 3 ? TEXT_HOME_SLICE : TEXT_HOME_VALUE;
 }
 
-static void record_text_loan(Instance *fn, const unsigned char *kinds, TextOrigin *groups, LocalTextLoan *loans,
+static void record_text_loan(Instance *fn, const unsigned char *kinds, TextOrigin *groups, MultiTextLoan *loans,
                              int first, int count, int pc) {
     if (!first) return;
     if (first < 0 || first >= fn->slots || count < 0 || count > fn->slots - first)
@@ -2522,7 +2532,7 @@ static void record_text_loan(Instance *fn, const unsigned char *kinds, TextOrigi
     for (int j = first; j < first + count; ++j) {
         unsigned home = text_loan_home(fn, kinds, j);
         if (home != TEXT_HOME_SLICE) continue;
-        LocalTextLoan *loan = &loans[text_origin_root(groups, j)];
+        MultiTextLoan *loan = &loans[text_origin_root(groups, j)];
         if (!loan->owner) continue;
         if (!loan->first) loan->first = pc;
         loan->last = pc;
@@ -2604,7 +2614,7 @@ static bool *prove_local_text_views(Instance *fn, int operations, const unsigned
         }
     if (!any) return NULL;
     TextOrigin *groups = allocate((size_t)fn->slots * sizeof(*groups));
-    LocalTextLoan *loans = allocate((size_t)fn->slots * sizeof(*loans));
+    MultiTextLoan *loans = allocate((size_t)fn->slots * sizeof(*loans));
     int *rewind = allocate(((size_t)operations + 1) * sizeof(*rewind));
     for (int j = 0; j < fn->slots; ++j) groups[j].parent = j;
     for (Instruction *op = fn->first; op; op = op->next)
@@ -2617,9 +2627,10 @@ static bool *prove_local_text_views(Instance *fn, int operations, const unsigned
         if (text_loan_home(fn, kinds, j) == TEXT_HOME_SLICE) text_origin_mark(groups, j);
     for (int j = 1; j < fn->slots; ++j) {
         if (text_loan_home(fn, kinds, j) != TEXT_HOME_OWNED || !text_origin_marked(groups, j)) continue;
-        LocalTextLoan *loan = &loans[text_origin_root(groups, j)];
-        if (loan->owner) loan->blocked = true;
+        MultiTextLoan *loan = &loans[text_origin_root(groups, j)];
+        loans[j].next = loan->owner;
         loan->owner = j;
+        ++loan->owners;
     }
     int pc = 0;
     for (Instruction *op = fn->first; op; op = op->next) {
@@ -2658,10 +2669,11 @@ static bool *prove_local_text_views(Instance *fn, int operations, const unsigned
             fatal("invalid text owner range");
         for (int j = op->dst; j < op->dst + count; ++j) {
             if (text_loan_home(fn, kinds, j) != TEXT_HOME_OWNED) continue;
-            LocalTextLoan *loan = &loans[text_origin_root(groups, j)];
-            if (loan->owner != j || !loan->first) continue;
+            MultiTextLoan *loan = &loans[text_origin_root(groups, j)];
+            if (!loan->owner || !loan->first) continue;
+            MultiTextLoan *generation = &loans[j];
             text_loan_owner_event(loan->first, loan->last, pc, op->op == DROP,
-                                  &loan->write, &loan->drop, &loan->interference);
+                                  &generation->write, &generation->drop, &generation->interference);
         }
     }
     text_loan_rewinds(rewind, operations);
@@ -2671,14 +2683,25 @@ static bool *prove_local_text_views(Instance *fn, int operations, const unsigned
     for (int j = 1; j < fn->slots; ++j) {
         if (text_loan_home(fn, kinds, j) != TEXT_HOME_SLICE) continue;
         int root = text_origin_root(groups, j);
-        LocalTextLoan *loan = &loans[root];
+        MultiTextLoan *loan = &loans[root];
         if (!loan->owner || loan->blocked) continue;
         if (!proven[root]) {
-            bool lexical = !loan->interference &&
-                text_loan_interval(loan->first, loan->last, loan->write, loan->drop,
-                                   rewind[loan->write], rewind[loan->last]);
-            proven[root] = lexical || forward_text_loan(fn, kinds, groups, root, loan->owner,
-                                                        operations, &budget) ? 2 : 1;
+            bool safe = true;
+            for (int owner = loan->owner; owner; owner = loans[owner].next) {
+                MultiTextLoan generation = loans[owner];
+                bool lexical = loan->owners == 1 && !generation.interference &&
+                    text_loan_interval(loan->first, loan->last, generation.write, generation.drop,
+                                       rewind[generation.write], rewind[loan->last]);
+                // When a view may select between several owners, require
+                // each possible owner to be definitely live at every
+                // reachable use. A single runtime pointer/length is enough;
+                // no owner selector or retain operation is necessary.
+                if (!lexical && !forward_text_loan(fn, kinds, groups, root, owner, operations, &budget)) {
+                    safe = false;
+                    break;
+                }
+            }
+            proven[root] = safe ? 2 : 1;
         }
         borrowed[j] = proven[root] == 2;
     }

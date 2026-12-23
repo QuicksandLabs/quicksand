@@ -1541,6 +1541,19 @@ int64 total = 0
 for i in 1..{loops} {{ total += measure("hé","llo",(i & 1)+2) }}
 print(total)
 """, f"{(loops // 2)*15 + (loops % 2)*9}\n".encode()),
+        "native-multiple-owner-subview-frames": Case(f"""
+noinline join(str a, str b) {{ return a+b }}
+noinline measure(str a, str b, bool flag) {{
+    left = join(a,b)
+    right = join(b,a)
+    view = left[1:]
+    if flag {{ view = right[2:] }}
+    return view.len()+left.len()+right.len()
+}}
+int64 total = 0
+for i in 1..{loops} {{ total += measure("abc","defg",(i & 1)==1) }}
+print(total)
+""", f"{20*(loops//2)+19*((loops+1)//2)}\n".encode()),
         "native-call-result-subview-frames": Case(f"""
 noinline join(str a, str b) {{ return a+b }}
 noinline measure(str a, str b, int n) {{ return join(a,b)[:n][1:].len() }}

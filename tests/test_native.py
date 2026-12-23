@@ -1362,6 +1362,44 @@ ascii_only(ascii(" \\u{1c}x\\u{1f} "))
         self.assertEqual(self.command("run").stdout,
                          "𐐨\u200b\n𐐨\u200b\n\x1c\u00a0𐐨\u200b\u3000\x1f\n\x1cx\x1f\n".encode())
 
+    def test_multiple_live_text_owners_use_one_borrowed_span(self):
+        source = """
+noinline join(str a,str b) { return a+b }
+noinline measure(str a,str b,bool flag) {
+    left = join(a,b)
+    right = join(b,a)
+    view = left[1:]
+    if flag { view = right[2:] }
+    return view.len() + left.len() + right.len()
+}
+print(measure("abc","defg",false),measure("abc","defg",true))
+"""
+        self.source(source)
+        self.assertEqual(self.command("run").stdout, b"20 19\n")
+        self.assertEqual(self.command("run", "--no-cache").stdout, b"20 19\n")
+        lower = self.command("lower").stdout
+        self.assertEqual(lower.count(b"16-byte borrowed text subview"), 2)
+        self.assertEqual(lower.count(b"statically unique result owner"), 2)
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_view_text_span>", listing)
+        self.assertIn(b"<rt_unique_concat_whole>", listing)
+        self.assertIn(b"<rt_drop_unique_whole_text>", listing)
+        self.assertNotIn(b"<rt_view_text_owned_whole>", listing)
+        self.assertNotIn(b"<rt_drop_slice>", listing)
+        self.assertNotIn(b"<rt_concat_whole>", listing)
+        self.source(source.replace("left[1:]", "left.strip()").replace("right[2:]", "right.strip()")
+                    .replace('"abc","defg"', '" a","b "'))
+        self.assertEqual(self.command("run").stdout, b"10 12\n")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_trim_native_byte>", listing)
+        self.assertNotIn(b"<rt_keep_trimmed_whole>", listing)
+        self.assertNotIn(b"<rt_drop_slice>", listing)
+        escaped = source.replace("return view.len() + left.len() + right.len()", "return view")
+        (self.work / "main").unlink(missing_ok=True)
+        self.reject(escaped, "a string view cannot escape its local owner")
+        self.source(escaped.replace("return view", "return copy(view)"))
+        self.assertEqual(self.command("run").stdout, b"bcdefg fgabc\n")
+
     def test_native_trim_borrowed_retained_and_explicit_sets(self):
         self.source("""
 noinline cut(tainted str line) {
