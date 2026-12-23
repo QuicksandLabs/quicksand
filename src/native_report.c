@@ -435,13 +435,18 @@ void native_report(Program *p, Instance *i) {
         if (op->op == COPY && i->storage && static_header_list_alias(i->storage[op->dst]))
             name = "static header list alias to owner slot, no runtime copy";
         if (i->storage && native_table_operation(i->storage, op)) {
+            bool owns_keys = native_table_owned_keys(i->storage[native_table_slot(op)]);
             if (op->op == TABLE_NEW || op->op == TABLE_CLEAR)
-                name = "16-byte statically owned Swiss table, no managed prefix";
-            else if (op->op == CLONE) name = static_text_key_table_type(native_table_operation(i->storage, op)) ?
+                name = owns_keys ? "16-byte statically owned Swiss table with unique text keys" :
+                                   "16-byte statically owned Swiss table, no managed prefix";
+            else if (op->op == CLONE) name = owns_keys ? "explicit independent native owning text key table copy" :
+                native_text_key_table_type(native_table_operation(i->storage, op)) ?
                 "explicit independent native static text key table copy" : "explicit independent native scalar table copy";
-            else if (op->op == PRINT) name = static_text_key_table_type(native_table_operation(i->storage, op)) ?
+            else if (op->op == PRINT) name = owns_keys ? "print native owning text key table without retain" :
+                native_text_key_table_type(native_table_operation(i->storage, op)) ?
                 "print native static text key table without retain" : "print native scalar table without retain";
-            else if (name) name = format("%s, %s", name, static_text_key_table_type(native_table_operation(i->storage, op)) ?
+            else if (name) name = format("%s, %s", name, owns_keys ? "native uniquely owned text key cells" :
+                                        native_text_key_table_type(native_table_operation(i->storage, op)) ?
                                         "native static text key cells" : "native scalar cells");
         }
         if (i->storage && unique_row_home(i->storage[op->dst])) {

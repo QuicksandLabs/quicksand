@@ -1,0 +1,8 @@
+#define QS_NATIVE_TEXT_KEYS
+#define QS_NATIVE_NULLABLE_TEXT_KEYS
+#define native_table_hash native_owned_text_table_hash
+#define rt_native_probe8 rt_native_owned_text_probe8
+#define rt_native_probe16 rt_native_owned_text_probe16
+#define rt_native_probe32 rt_native_owned_text_probe32
+#define rt_native_probe64 rt_native_owned_text_probe64
+#include "native_probe_impl.h"

@@ -1,6 +1,7 @@
 #include "swiss.h"
 #include "native_swiss.h"
 #include "native_text_table_api.h"
+#include "native_owned_text_table_api.h"
 #include "cpu.h"
 #include <assert.h>
 #include <string.h>
@@ -545,7 +546,7 @@ static void static_text_differential(State *s, bool flat, bool wide, bool set) {
         }
         if (!(i % 173) && table.allocation) {
             assert(native_swiss(&table)->type == 0);
-            TableStorage expected = static_text_table_storage(type, native_swiss(&table)->mask + 1);
+            TableStorage expected = native_text_table_storage(type, native_swiss(&table)->mask + 1);
             assert(native_swiss(&table)->keys == expected.keys && native_swiss(&table)->values == expected.values);
             size_t count = 0;
             for (unsigned k = 0; k < COUNT; ++k) {
@@ -612,6 +613,104 @@ static void static_text_differential(State *s, bool flat, bool wide, bool set) {
     rt_drop_unique_packed(&column);
 }
 
+static unsigned char *owned_test_header(State *s, const StaticKey *key, bool wide) {
+    size_t width = wide ? 2 : 1;
+    size_t bytes = TEXT_PREFIX + (key->length + 1) * width;
+    Allocation *owner = acquire_unique(s, bytes);
+    assert(owner);
+    __builtin_memcpy(owner->data, &key->length, TEXT_PREFIX);
+    __builtin_memcpy(owner->data + TEXT_PREFIX, key->data, (key->length + 1) * width);
+    return owner->data;
+}
+
+static void owned_text_table_differential(State *s, bool flat, bool wide, bool set) {
+    enum { COUNT = 80 };
+    StaticKey keys[COUNT] = {0};
+    Reference items[COUNT] = {0};
+    Type type = table_layout(wide ? UTF16 : STR, set ? UNKNOWN : U64, flat);
+    NativeProbe probes_text[] = {rt_native_owned_text_probe8, rt_native_owned_text_probe16,
+                                 rt_native_owned_text_probe32, rt_native_owned_text_probe64};
+    uint64_t rng = UINT64_C(0x42cbfe31b7) + flat + 2 * wide + 4 * set;
+    for (unsigned j = 0; j < COUNT; ++j) {
+        keys[j].length = j ? 1 + j % 33 : 0;
+        for (size_t k = 0; k < keys[j].length * (wide ? 2 : 1); ++k)
+            keys[j].data[k] = (unsigned char)(j ^ (7 * k));
+    }
+    PackedList table = {0}, clone = {0};
+    size_t initial = s->heap;
+    for (uint32_t i = 1; i <= 12000; ++i) {
+        uint32_t j = roll(&rng) % COUNT;
+        uint64_t query = (uintptr_t)&keys[j];
+        uint64_t value = roll(&rng);
+        bool present = items[j].stamp != 0;
+        NativeProbe probe = probes_text[i % variants];
+        unsigned action = roll(&rng) % 10;
+        if (action < 5) {
+            unsigned char *header = j ? owned_test_header(s, &keys[j], wide) : NULL;
+            assert(rt_put_native_owned_text_table(s, &table, &header, value, type, probe) == OK && !header);
+            if (!present) items[j].stamp = i;
+            items[j].value = value;
+        } else if (action < 7) {
+            NativeTableResult result = rt_remove_native_owned_text_table(s, &table, query,
+                type | ((uint64_t)!present << 32), probe);
+            assert(result.status == OK);
+            if (present && !set) assert(result.bits == items[j].value);
+            items[j].stamp = 0;
+        } else {
+            NativeTableResult result = rt_get_native_owned_text_table(s, &table, query,
+                type | ((uint64_t)LOOKUP_MEMBER << 32), probe);
+            assert(result.status == OK && result.bits == present);
+        }
+        if (!(i % 191) && table.allocation) {
+            size_t count = 0;
+            for (unsigned k = 0; k < COUNT; ++k) {
+                count += items[k].stamp != 0;
+                NativeTableResult result = rt_get_native_owned_text_table(s, &table, (uintptr_t)&keys[k],
+                    type | ((uint64_t)LOOKUP_MEMBER << 32), probe);
+                assert(result.status == OK && result.bits == (items[k].stamp != 0));
+            }
+            assert(count == table.length && native_swiss(&table)->type == 0);
+        }
+    }
+    assert(rt_clone_native_owned_text_table(s, &clone, &table, type) == OK);
+    assert(rt_equal_native_owned_text_table(&table, &clone, type, type, 0, probes_text[0]));
+    if (table.length) {
+        Allocation *before = clone.allocation;
+        size_t old_heap = s->heap, old_limit = s->limit;
+        s->limit = s->heap + allocated_bytes(table.allocation);
+        assert(rt_clone_native_owned_text_table(s, &clone, &table, type) == ERROR);
+        rt_catch(s, NULL);
+        assert(clone.allocation == before && s->heap == old_heap);
+        s->limit = old_limit;
+    }
+    rt_drop_native_owned_text_table(&clone, type);
+    rt_drop_native_owned_text_table(&table, type);
+    assert(s->heap == initial);
+    // At the seven-entry growth boundary, allocation failure must not
+    // consume the incoming key; replacing a duplicate consumes exactly it.
+    for (unsigned j = 1; j <= 7; ++j) {
+        unsigned char *header = owned_test_header(s, &keys[j], wide);
+        assert(rt_put_native_owned_text_table(s, &table, &header, j, type, probes_text[0]) == OK && !header);
+    }
+    unsigned char *header = owned_test_header(s, &keys[8], wide), *saved = header;
+    size_t limit = s->limit;
+    s->limit = s->heap;
+    assert(rt_put_native_owned_text_table(s, &table, &header, 8, type, probes_text[0]) == ERROR);
+    rt_catch(s, NULL);
+    assert(header == saved && table.length == 7);
+    rt_drop_unique_whole_text(&header);
+    s->limit = limit;
+    header = owned_test_header(s, &keys[3], wide);
+    s->limit = s->heap;
+    assert(rt_put_native_owned_text_table(s, &table, &header, 99, type, probes_text[0]) == OK && !header);
+    assert(table.length == 7);
+    s->limit = limit;
+    rt_move_native_owned_text_table(&clone, &table, type);
+    assert(!table.allocation && clone.length == 7);
+    rt_drop_native_owned_text_table(&clone, type);
+    assert(s->heap == initial);
+}
+
 void table_tests(State *s) {
     size_t initial = s->heap;
     unsigned features = cpu_facilities();
@@ -634,6 +733,8 @@ void table_tests(State *s) {
         for (unsigned wide = 0; wide < 2; ++wide) {
             static_text_differential(s, i, wide, false);
             static_text_differential(s, i, wide, true);
+            owned_text_table_differential(s, i, wide, false);
+            owned_text_table_differential(s, i, wide, true);
         }
     }
     assert(s->heap == initial);

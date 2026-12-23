@@ -4,7 +4,11 @@
 uint64_t native_table_hash(Swiss *t, Type type, uint64_t bits) {
 #ifdef QS_NATIVE_TEXT_KEYS
     const unsigned char *header = (const unsigned char *)(uintptr_t)bits;
+#ifdef QS_NATIVE_NULLABLE_TEXT_KEYS
+    const unsigned char *bytes = header ? header + TEXT_PREFIX : NULL;
+#else
     const unsigned char *bytes = header + TEXT_PREFIX;
+#endif
     size_t length = whole_text_length(header) * text_width(table_key(type));
     uint64_t result = mix(length, t->seed);
     size_t pos = 0;
@@ -48,8 +52,13 @@ static inline TableHit native_lookup(Swiss *t, Type type, uint64_t key, uint64_t
             const unsigned char *a = (const unsigned char *)(uintptr_t)cell;
             const unsigned char *b = (const unsigned char *)(uintptr_t)key;
             size_t length = whole_text_length(a);
+#ifdef QS_NATIVE_NULLABLE_TEXT_KEYS
+            if (a == b || (length == whole_text_length(b) &&
+                (!length || !compare_bytes(a + TEXT_PREFIX, b + TEXT_PREFIX, length * text_width(table_key(type))))))
+#else
             if (a == b || (length == whole_text_length(b) &&
                 !compare_bytes(a + TEXT_PREFIX, b + TEXT_PREFIX, length * text_width(table_key(type)))))
+#endif
                 return (TableHit){slot, position};
 #else
             if (real ? real_bits(cell) == real_bits(key) : cell == key)

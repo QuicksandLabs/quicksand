@@ -4,9 +4,9 @@
 #include "swiss.h"
 #include "scalar_cell.h"
 
-/* Unique plain scalar tables reuse the packed two-word owner. The table
- * header has no live type field: key/item layout is a static argument at
- * each operation. Keys and values are actual typed cells, never descriptors. */
+/* Unique tables use a packed two-word owner. The table header has no
+ * live type field: scalar cells or text header pointers are selected
+ * statically, and the compiler chooses the appropriate destructor. */
 typedef TableHit (*NativeProbe)(Swiss *, Type, uint64_t, uint64_t);
 typedef struct { uint64_t status, bits; } NativeTableResult;
 typedef struct { uint64_t cursor, found; } NativeTableStep;
@@ -24,7 +24,7 @@ static inline unsigned native_table_width(Type type) {
 
 static inline TableStorage native_table_layout(Type type, uint32_t capacity) {
 #ifdef QS_NATIVE_TEXT_KEYS
-    return static_text_table_storage(type, capacity);
+    return native_text_table_storage(type, capacity);
 #else
     return table_storage(type, capacity);
 #endif

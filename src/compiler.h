@@ -589,9 +589,17 @@ static inline bool static_header_list_alias(Storage slot) {
     return slot.header_list_home && slot.header_list_static && slot.header_list_alias && slot.table_anchor;
 }
 
+/* A compile-time home bit in a position unused by a normalized table
+ * type. This bit is never stored in an emitted table header or owner. */
+enum { NATIVE_TABLE_OWNED_KEYS = TABLE_FIXED };
+
 static inline Type native_table_home(Storage slot) {
     return slot.list_home && (slot.unique_owner || slot.borrowed_list) && slot.packed && table_type(slot.table_kind) ?
-        slot.table_kind : UNKNOWN;
+        (slot.table_kind & ~NATIVE_TABLE_OWNED_KEYS) : UNKNOWN;
+}
+
+static inline bool native_table_owned_keys(Storage slot) {
+    return native_table_home(slot) && (slot.table_kind & NATIVE_TABLE_OWNED_KEYS);
 }
 
 static inline int native_table_slot(const Instruction *op) {
@@ -701,7 +709,7 @@ struct Instance {
     Resource *resources;
     Storage *storage, *row_plan;
     uint16_t *pin_slots;
-    unsigned full_slots, whole_slots, unique_whole_slots, static_text_slots, borrowed_span_words, packed_slots, view_list_slots, unique_packed_slots, header_list_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
+    unsigned full_slots, whole_slots, unique_whole_slots, static_text_slots, borrowed_span_words, packed_slots, view_list_slots, unique_packed_slots, header_list_slots, owned_key_table_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
     Graph *graph;
     ResultUse *result_uses;
     struct StackUse *stack_args;

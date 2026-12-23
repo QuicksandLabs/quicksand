@@ -1041,6 +1041,15 @@ theorem staticTextTableKeyCellFits (header capacity pos : Nat)
     (inside : pos < capacity) :
     header + 8 * pos + 8 ≤ header + 8 * capacity := by omega
 
+-- Source key ownership persists until the capacity preflight succeeds.
+-- A duplicate consumes the incoming key without replacing the existing key.
+theorem uniqueTextKeyTransfer (preflight duplicate : Bool) :
+    let caller := if preflight || duplicate then 0 else 1
+    let inserted := if preflight && !duplicate then 1 else 0
+    let discarded := if duplicate then 1 else 0
+    caller + inserted + discarded = (1 : Nat) := by
+  cases preflight <;> cases duplicate <;> decide
+
 -- A preflighted table update needs no growth during its insertion phase.
 theorem nativeTableReservedInsert (length additions index limit : Nat)
     (reserve : length + additions ≤ limit) (next : index < additions) :

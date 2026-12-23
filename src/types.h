@@ -426,9 +426,9 @@ static inline bool string(Type t) {
     return byte_string(t) || wide_string(t);
 }
 
-/* Only keys of proven immutable static lifetime use this native layout.
- * The compiler must prove the lifetime; this predicate checks the shape. */
-static inline bool static_text_key_table_type(Type t) {
+/* Header-pointer text keys may be statically immortal or uniquely owned.
+ * The compiler proves the lifetime mode; this predicate checks the shape. */
+static inline bool native_text_key_table_type(Type t) {
     if (!table_type(t)) return false;
     Type k = table_key(t), v = table_item(t);
     return string(k) && !text_view_type(k) &&

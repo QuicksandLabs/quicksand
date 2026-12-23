@@ -288,8 +288,8 @@ static bool capacity_charge(Proof *p, Instruction *make, size_t count, uint32_t 
 }
 
 static TableStorage proven_table_layout(Proof *p, const Slot *dst, Type type, uint32_t capacity) {
-    if (p->instance->storage && static_text_key_table_type(native_table_home(p->instance->storage[dst - p->slots])))
-        return static_text_table_storage(type, capacity);
+    if (p->instance->storage && native_text_key_table_type(native_table_home(p->instance->storage[dst - p->slots])))
+        return native_text_table_storage(type, capacity);
     return table_storage(type, capacity);
 }
 
@@ -301,6 +301,10 @@ static bool collect(Proof *p, Slot *dst, Collection *loop) {
     if (count > MAX_LENGTH) return false;
     uint32_t current, previous;
     if (loop->make->op == TABLE_CLEAR) {
+        // Child header allocations are not accounted for by the
+        // scalar collection summary. Do not certify an incomplete bound.
+        if (p->instance->storage && native_table_owned_keys(p->instance->storage[loop->make->dst]))
+            return false;
         Type type = (Type)loop->make->imm;
         Slot next = {.extent = extent(count), .table = 1};
         if (count) {
@@ -531,6 +535,8 @@ static bool transfer(Proof *p, Instruction *op) {
         else if (op->dst) *dst = (Slot){0};
         return true;
     }
+    if (p->instance->storage && (op->op == TABLE_NEW || op->op == TABLE_PUT || op->op == CLONE) &&
+        native_table_owned_keys(p->instance->storage[op->dst])) return false;
     switch (op->op) {
     case CONSTANT:
         *dst = (Slot){.extent = extent(op->imm), .lower = (uint32_t)op->imm};
@@ -716,7 +722,7 @@ static bool transfer(Proof *p, Instruction *op) {
             // The legacy managed copy recursively allocates children.
             // Do not certify a static ceiling from only the table's bytes.
             if (!plain_scalar_table_type((Type)op->imm) &&
-                !(p->instance->storage && static_text_key_table_type(native_table_home(p->instance->storage[op->dst]))))
+                !(p->instance->storage && native_text_key_table_type(native_table_home(p->instance->storage[op->dst]))))
                 return false;
             Slot copy = *a;
             if (!reservation(p, a->table - 1, &copy.charge, NULL)) return false;

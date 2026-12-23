@@ -28,7 +28,7 @@ int main(void) {
     }
     assert(table_limit(capacity) < capacity);
     Type text_type = table_layout((nondet_uint32_t() & 1) ? STR : UTF16, value, flat);
-    TableStorage text = static_text_table_storage(text_type, capacity);
+    TableStorage text = native_text_table_storage(text_type, capacity);
     assert(!text.header);
     assert(text.keys == layout.keys);
     assert(text.keys % 8 == 0 && text.values % 8 == 0);

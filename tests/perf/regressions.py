@@ -282,14 +282,28 @@ int64 total=0
 for i in 1..{loops} {{total+=(d[utf16("hé😀")] ?? 0)+(d[utf16("βeta")] ?? 0)}}
 print(total,d.len(),d[utf16("hé😀")],d[utf16("βeta")])
 """, f"{3*loops*loops} 2 {loops} {2*loops}\n".encode()),
-        "native-static-key-collect": Case(f"""
+        **{f"native-owned-text-table-{kind}": Case(f"""
+dict({kind},int64) d={{}}
+for i in 1..{loops} {{d[{key}]=(int64)i*2}}
+int64 total=0
+for i in 1..{loops} {{total+=d[{key}] ?? -1}}
+print(total,d.len())
+""", f"{loops*(loops+1)} {loops}\n".encode())
+           for kind,key in (("str","str(i)"),("utf16","utf16(str(i))"))},
+        "native-static-table-copy": Case(f"""
 d={{"alpha":1,"beta":2,"gamma":3}}
 int64 total=0
 for i in 1..{loops} {{
-    ks=d.keys()
-    text=ks.join("|")
-    total+=text.len()
+    e=copy(d)
+    e["alpha"]=i
+    total+=e["alpha"]??0
 }}
+print(total,d["alpha"])
+""", f"{loops*(loops+1)//2} 1\n".encode()),
+        "native-static-key-collect": Case(f"""
+d={{"alpha":1,"beta":2,"gamma":3}}
+int64 total=0
+for i in 1..{loops} {{total+=d.keys().join("|").len()}}
 print(total,d.len())
 """, f"{16*loops} 3\n".encode()),
         "native-table-column-collect": Case(f"""

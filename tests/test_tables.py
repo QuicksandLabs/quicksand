@@ -53,10 +53,17 @@ print(d.len(),d[utf16("hé😀")]??-1,d.pop(utf16("x"))??-1,utf16("x") in d)
         self.assertTrue(b"<rt_print_static_wide_table>" in asm)
         self.assertTrue(b"<rt_get_static_text_table>" in asm)
         self.assertTrue(b"<rt_table_" not in asm)
-        # A run-time allocated key is not an immutable static header.
+        # A run-time allocated key transfers a unique header, not a static borrow.
         self.source('dict(str,int) d={}\nn=read_int(stdin)\nd[str(n)]=7\nprint(d[str(n)])')
         self.assertEqual(self.command("run",stdin=b"42\n").stdout,b"7\n")
         asm=self.command("build","--asm","--no-cache").stdout
+        self.assertTrue(b"<rt_put_static_text_table>" not in asm)
+        self.assertTrue(b"<rt_put_native_owned_text_table>" in asm)
+        # Mixed owned and static insertions cannot use either homogeneous home.
+        self.source('dict(str,int) d={"literal":1}\nn=read_int(stdin)\nd[str(n)]=7\nprint(d[str(n)],d["literal"])')
+        self.assertEqual(self.command("run",stdin=b"42\n").stdout,b"7 1\n")
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertTrue(b"<rt_put_native_owned_text_table>" not in asm)
         self.assertTrue(b"<rt_put_static_text_table>" not in asm)
         self.assertTrue(b"<rt_table_put>" in asm)
 
@@ -146,6 +153,60 @@ print(d[str(n)],e[str(n)])
         self.assertEqual(self.command("run",stdin=b"5\n").stdout,b"[alpha, beta] [gamma]\n")
         asm=self.command("build","--asm","--no-cache").stdout
         self.assertTrue(b"<rt_clone_owned_table>" in asm)
+
+    def test_native_owned_text_key_tables_transfer_clone_and_drop(self):
+        for table in ("dict","FlatDict"):
+            for keytype,key in (("str","str(i)"),("utf16","utf16(str(i))")):
+                with self.subTest(table=table,keytype=keytype):
+                    self.source(f"""
+{table}({keytype},int) d={{}}
+n=read_int(stdin)
+for i in 1..n {{d[{key}]=i*2}}
+for i in 1..n {{d[{key}]=i*3}}
+e=copy(d)
+int64 total=0
+for i in 1..n {{total+=e[{key}] ?? -1}}
+for i in 1..n {{if i%2==0 {{d.pop({key})}}}}
+print(total,d.len(),e.len())
+d.clear()
+print(d.len(),e.len())
+""")
+                    self.assertEqual(self.command("run",stdin=b"1000\n").stdout,b"1501500 500 1000\n0 1000\n")
+                    asm=self.command("build","--asm","--no-cache").stdout
+                    for helper in (b"<rt_put_native_owned_text_table>",b"<rt_get_native_owned_text_table>",
+                                   b"<rt_remove_native_owned_text_table>",b"<rt_clone_native_owned_text_table>",
+                                   b"<rt_drop_native_owned_text_table>",b"<rt_unique_format_whole_integer>"):
+                        self.assertTrue(helper in asm, helper)
+                    self.assertTrue(b"<rt_table_" not in asm)
+                    self.assertTrue(b"<rt_copy_packed>" not in asm)
+        self.source('dict(str,int) d={}\nn=read_int(stdin)\nd["prefix"+str(n)]=9\nprint(d["prefix"+str(n)])')
+        self.assertEqual(self.command("run",stdin=b"24\n").stdout,b"9\n")
+        self.assertTrue(b"<rt_put_native_owned_text_table>" in self.command("build","--asm","--no-cache").stdout)
+
+    def test_native_owned_text_key_set_and_mixed_equality(self):
+        self.source("""
+n=read_int(stdin)
+dict(str,int) a={}
+a[str(n)]=1
+b={"1":1}
+print(a==b,b==a,a)
+set(str) s=set()
+s.add(str(n))
+s.add(str(n))
+print(s,s.len())
+s.remove(str(n))
+s.discard(str(n))
+print(s.len())
+""")
+        self.assertEqual(self.command("run",stdin=b"1\n").stdout,b"true true {1: 1}\n{1} 1\n0\n")
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertTrue(b"<rt_equal_native_owned_text_table>" in asm)
+        self.assertTrue(b"<rt_remove_native_owned_text_table>" in asm)
+        self.assertTrue(b"<rt_table_" not in asm)
+        self.source('d={"":1,"foo":2}\nprint(d[read_line(stdin)] ?? -1)')
+        self.assertEqual(self.command("run",stdin=b"\n").stdout,b"1\n")
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertTrue(b"<rt_get_static_text_table_nullable>" in asm)
 
     def test_native_scalar_table_core_operations(self):
         for table in ("dict", "FlatDict"):
