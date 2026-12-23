@@ -403,7 +403,7 @@ static Type base_type(Parser *p) {
         int count = 0;
         do {
             if (count == MAX_ARGS) error(p->at, "too many tuple fields");
-            Type type = parse_type(p);
+            Type type = function_type_ahead(p, p->at) ? function_view(p) : parse_type(p);
             if (type == VOID) error(t, "void tuple element");
             fields[count].type = type;
             if (p->at->kind == NAME) fields[count].name = name(p, false);
