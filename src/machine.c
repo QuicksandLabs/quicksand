@@ -842,7 +842,7 @@ static unsigned direct_array_offset(Encoder *e, int slot) {
 
 static bool compact_sequence(Encoder *e, int slot) {
     Storage *v = &e->function->storage[slot];
-    return v->list_home || v->slice_home;
+    return v->list_home || v->slice_home || v->view_list_home;
 }
 
 static unsigned sequence_header(Encoder *e, int slot) {

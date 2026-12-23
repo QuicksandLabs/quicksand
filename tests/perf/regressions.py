@@ -33,7 +33,27 @@ def workloads(size):
     selected = 3 * blocks + min(tail, 2)
     index_total = 12 * blocks * blocks - blocks + 8 * blocks * min(tail, 2) + sum(range(1, min(tail, 2) + 1))
     checksum = (index_total * 1664525 + selected * 1013904223) & 0x7fffffff
+    text_chunks = max(1, size // 4)
     return {
+        "native-view-list-split": Case("""
+n=read_int(stdin)
+text="a,b,"*n
+parts=text.split(",")
+print(parts.len(),parts[0],parts[-2])
+""", f"{2*text_chunks+1} a b\n".encode(), f"{text_chunks}\n".encode()),
+        "native-view-list-join": Case("""
+n=read_int(stdin)
+text="a,b,"*n
+parts=text.split(",")
+result=parts.join("/")
+print(result.len(),result[0],result[-1])
+""", f"{4*text_chunks} 97 47\n".encode(), f"{text_chunks}\n".encode()),
+        "native-view-list-lines": Case("""
+n=read_int(stdin)
+text=utf16("a\\nb\\n"*n)
+parts=text.lines()
+print(parts.len(),utf8(parts[0]),utf8(parts[-1]))
+""", f"{2*text_chunks} a b\n".encode(), f"{text_chunks}\n".encode()),
         "owned-failure-headers": Case(f"""
 noinline failure(int n) {{ if n>0 {{err("value="+str(n))}}; return n }}
 int64 total=0

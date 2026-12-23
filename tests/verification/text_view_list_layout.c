@@ -1,0 +1,25 @@
+#include "text_view_list_layout.h"
+#include <assert.h>
+
+extern size_t nondet_size_t(void);
+
+int main(void) {
+    size_t count = nondet_size_t(), index = nondet_size_t();
+    __ESBMC_assume(count <= MAX_LENGTH);
+    size_t bytes = view_list_payload(count);
+    assert(bytes >= VIEW_LIST_PREFIX);
+    assert(bytes - VIEW_LIST_PREFIX == count * VIEW_LIST_CELL);
+    if (index < count) {
+        size_t offset = view_list_payload(index);
+        assert(offset >= VIEW_LIST_PREFIX && offset < bytes);
+        assert(offset + VIEW_LIST_CELL <= bytes);
+    }
+    if (count < MAX_LENGTH) {
+        size_t required = view_list_payload(count + 1);
+        assert(required == bytes + VIEW_LIST_CELL);
+    }
+    size_t available = nondet_size_t();
+    __ESBMC_assume(available <= MAX_HEAP);
+    if (heap_block_bytes(bytes) <= available) assert(bytes <= available);
+    return 0;
+}

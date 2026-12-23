@@ -547,7 +547,7 @@ enum { TEXT_HOME_VALUE, TEXT_HOME_LITERAL, TEXT_HOME_OWNED, TEXT_HOME_STATIC, TE
 typedef struct {
     unsigned offset;
     uint8_t reg;
-    uint8_t length_reg : 4, raw_task : 1, list_home : 1, slice_home : 1;
+    uint8_t length_reg : 4, raw_task : 1, list_home : 1, slice_home : 1, view_list_home : 1;
     uint8_t vector_reg : 4, borrowed_list : 1, text_home : 3;
     bool narrow : 1, packed : 1, vector : 1, inherited_layout : 1, memory_operand : 1, zero_offset : 1, text_wide : 1, fixed_array : 1;
     union {
@@ -648,7 +648,7 @@ struct Instance {
     Resource *resources;
     Storage *storage;
     uint16_t *pin_slots;
-    unsigned full_slots, whole_slots, static_text_slots, borrowed_span_words, packed_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
+    unsigned full_slots, whole_slots, static_text_slots, borrowed_span_words, packed_slots, view_list_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
     Graph *graph;
     ResultUse *result_uses;
     struct StackUse *stack_args;

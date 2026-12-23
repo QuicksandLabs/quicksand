@@ -823,3 +823,9 @@ theorem reverseCursorVisitsDescendingIndex (length consumed : Nat)
 theorem reverseCursorExhausted (length consumed : Nat)
     (within : consumed ≤ length) :
     length - consumed = 0 ↔ consumed = length := by omega
+
+theorem textViewListCellBounds (count index : Nat) (inside : index < count) :
+    8 ≤ 8 + 16 * index ∧ 8 + 16 * index + 16 ≤ 8 + 16 * count := by omega
+
+theorem textViewListAppendPayload (count : Nat) :
+    8 + 16 * (count + 1) = (8 + 16 * count) + 16 := by omega

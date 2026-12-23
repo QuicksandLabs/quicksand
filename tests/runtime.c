@@ -1639,6 +1639,106 @@ static void native_repetitions(State *s) {
     assert(!out && !s->heap);
 }
 
+static void typed_view_lists(State *s) {
+    Value text = {0}, separator = bytes(",", 1), limit = number(UINT64_MAX);
+    Value index = number(0), item = {0};
+    TextViewList list = {0}, alias = {0}, moved = {0};
+    assert(!allocate_value(s, &text, 5, STR));
+    memcpy(data(text), "a,,b,", 5);
+    text.length = 5;
+    assert(!rt_split_view_list(s, &list, &text, &separator, STR << 8, &limit));
+    assert(list.length == 4 && reference_count(text.owner) == 2);
+    rt_copy_view_list(&alias, &list);
+    assert(reference_count(text.owner) == 2 && reference_count(list.allocation) == 2);
+    index = number(2);
+    assert(!rt_get_view_list(s, &item, &alias, &index, LIST | STR));
+    assert(item.length == 1 && *data(item) == 'b' && reference_count(text.owner) == 3);
+    rt_move_view_list(&moved, &alias);
+    rt_drop_view_list(&list);
+    assert(!alias.allocation && moved.length == 4 && reference_count(text.owner) == 3);
+    index = number(UINT64_MAX);
+    assert(!rt_get_view_list(s, &item, &moved, &index, LIST | STR | RELATIVE));
+    assert(!item.length && reference_count(text.owner) == 3);
+    assert(rt_get_view_list(s, &item, &moved, &index, LIST | STR) == PANIC && s->problem == P_INDEX);
+    rt_catch(s, NULL);
+    assert(!item.length);
+    size_t used = s->heap, prior = *heap_limit(s);
+    *heap_limit(s) = used;
+    assert(rt_split_view_list(s, &moved, &text, &separator, STR << 8, &limit) == ERROR);
+    assert(s->problem == E_MEMORY && moved.length == 4 && s->heap == used);
+    rt_catch(s, NULL);
+    *heap_limit(s) = prior;
+    release(text);
+    rt_drop_view_list(&moved);
+    release(item);
+    item = (Value){0};
+    assert(!s->heap);
+
+    Value raw = bytes("a\r\nb\nc", 6);
+    assert(!rt_lines_view_list(s, &list, &raw, NULL, STR << 8));
+    assert(list.length == 3);
+    index = number(1);
+    assert(!rt_get_view_list(s, &item, &list, &index, LIST | STR));
+    assert(item.length == 1 && *data(item) == 'b');
+    Value unicode = bytes("a\xc2\x85" "b\xe2\x80\xa8" "c", 8);
+    assert(!rt_lines_view_list8(s, &list, &unicode, NULL, UTF8 << 8));
+    assert(list.length == 3);
+    assert(!rt_get_view_list(s, &item, &list, &index, LIST | UTF8));
+    assert(item.length == 1 && *data(item) == 'b');
+    const uint16_t wide_data[] = {'a', 0x85, 'b', 0x2028, 'c'};
+    Value wide = {.bits = (uintptr_t)wide_data, .length = 5, .stride = 2};
+    assert(!rt_lines_view_list16(s, &list, &wide, NULL, UTF16 << 8));
+    assert(list.length == 3);
+    assert(!rt_get_view_list(s, &item, &list, &index, LIST | UTF16));
+    assert(item.length == 1 && item.stride == 2 && read_unit16(data(item)) == 'b');
+    rt_drop_view_list(&list);
+    assert(!s->heap);
+    assert(!rt_lines_view_list(s, &list, &(Value){0}, NULL, STR << 8));
+    assert(!list.length && !list.allocation);
+    assert(!rt_split_view_list(s, &list, &(Value){0}, &separator, STR << 8, &limit));
+    assert(list.length == 1);
+    rt_drop_view_list(&list);
+    assert(!s->heap);
+
+    const uint16_t wide_separator[] = {0x85};
+    Value delimiter = {.bits = (uintptr_t)wide_separator, .length = 1, .stride = 2};
+    limit = number(1);
+    assert(!rt_split_view_list16(s, &list, &wide, &delimiter, UTF16 << 8, &limit));
+    assert(list.length == 2);
+    assert(!rt_get_view_list(s, &item, &list, &index, LIST | UTF16));
+    assert(item.length == 3 && read_unit16(data(item)) == 'b');
+    Value joined = {0};
+    assert(!rt_join_view_list(s, &joined, &list, &delimiter, (LIST | UTF16) << 8));
+    assert(joined.length == 5 && joined.stride == 2 && !memcmp(data(joined), wide_data, sizeof(wide_data)));
+    release(joined);
+    Value empty = {0};
+    assert(rt_split_view_list16(s, &list, &wide, &empty, UTF16 << 8, &limit) == ERROR);
+    assert(s->problem == E_SEPARATOR && list.length == 2);
+    rt_catch(s, NULL);
+    rt_drop_view_list(&list);
+
+    size_t many = 20000;
+    text = (Value){0};
+    assert(!allocate_value(s, &text, many, STR));
+    text.length = (int64_t)many;
+    memset(data(text), ',', many);
+    limit = number(UINT64_MAX);
+    used = s->heap;
+    *heap_limit(s) = used + 512;
+    assert(rt_split_view_list(s, &list, &text, &separator, STR << 8, &limit) == ERROR);
+    assert(s->problem == E_MEMORY && !list.allocation && s->heap == used && reference_count(text.owner) == 1);
+    rt_catch(s, NULL);
+    *heap_limit(s) = prior;
+    assert(!rt_split_view_list(s, &list, &text, &separator, STR << 8, &limit));
+    assert(list.length == many + 1 && direct_block(list.allocation) && reference_count(text.owner) == 2);
+    index = number(many);
+    assert(!rt_get_view_list(s, &item, &list, &index, LIST | STR) && !item.length);
+    rt_drop_view_list(&list);
+    release(item);
+    release(text);
+    assert(!s->heap);
+}
+
 static void whole_text_operations(State *s) {
     struct { size_t length; unsigned char bytes[3]; } one = {3, {'a', 0, 'b'}};
     struct { size_t length; unsigned char bytes[2]; } two = {2, {'c', 'd'}};
@@ -3826,6 +3926,7 @@ int main(void) {
     integer_input(&s);
     whole_input(&s);
     whole_text_operations(&s);
+    typed_view_lists(&s);
     native_repetitions(&s);
     scalar_whole_formats(&s);
     native_interpolation_parts(&s);

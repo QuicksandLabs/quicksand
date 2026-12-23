@@ -60,6 +60,13 @@ typedef struct {
     size_t length;
 } TextBytes;
 
+typedef struct {
+    Allocation *allocation;
+    size_t length;
+} TextViewList;
+
+_Static_assert(sizeof(TextViewList) == sizeof(PackedList), "typed text view list layout");
+
 _Static_assert(sizeof(TextBytes) == 16 && offsetof(TextBytes, length) == 8, "borrowed byte text span layout");
 
 _Static_assert(sizeof(BorrowedSpan) == 16 && offsetof(BorrowedSpan, length) == 8,
@@ -535,6 +542,7 @@ int rt_leave_whole(State *s, Value *frame, size_t slots, size_t whole);
 int rt_leave_packed_plain(State *s, Value *frame, size_t slots, size_t whole, size_t packed);
 int rt_leave_packed(State *s, Value *frame, size_t slots, size_t whole, size_t packed);
 int rt_leave_packed_only(State *s, unsigned char **frame, size_t whole, size_t packed);
+int rt_leave_view_lists(State *s, Value *frame, size_t slots, size_t whole, size_t packed, size_t views);
 int rt_tail_begin(State *s, Value *dst, Value *args, TailEntry fn, unsigned slots);
 int rt_tail_leave(State *s, Value *frame, size_t slots, Value *exchange, Value *args, unsigned count);
 void cleanup_entry(State *s, Entry run, Value *value);
@@ -654,6 +662,21 @@ DECLARE_SPAN_COMPARE(f64)
 #undef DECLARE_SPAN_COMPARE
 
 void release_packed_frame(const void *slots, size_t count);
+void release_view_list(TextViewList list);
+void release_view_list_frame(const void *slots, size_t count);
+void rt_drop_view_list(TextViewList *list);
+void rt_copy_view_list(TextViewList *dst, const TextViewList *src);
+void rt_move_view_list(TextViewList *dst, TextViewList *src);
+int rt_split_view_list(State *s, TextViewList *dst, Value *text, Value *separator, unsigned info, Value *extra);
+int rt_split_view_list_target(State *s, TextViewList *dst, Value *text, Value *separator, unsigned info, Value *extra);
+int rt_split_view_list_auto(State *s, TextViewList *dst, Value *text, Value *separator, unsigned info, Value *extra);
+int rt_split_view_list16(State *s, TextViewList *dst, Value *text, Value *separator, unsigned info, Value *extra);
+int rt_lines_view_list(State *s, TextViewList *dst, Value *text, Value *unused, unsigned info);
+int rt_lines_view_list8(State *s, TextViewList *dst, Value *text, Value *unused, unsigned info);
+int rt_lines_view_list16(State *s, TextViewList *dst, Value *text, Value *unused, unsigned info);
+int rt_get_view_list(State *s, Value *dst, const TextViewList *list, const Value *index, unsigned flags);
+int rt_join_view_list(State *s, Value *dst, const TextViewList *list, Value *separator, unsigned info);
+
 void rt_drop_slice(PackedSlice *slice);
 void rt_copy_slice(PackedSlice *dst, const PackedSlice *src);
 void rt_move_slice(PackedSlice *dst, PackedSlice *src);

@@ -1135,6 +1135,20 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         store_view(e, op->dst);
         return;
     }
+    if (op->op == DROP && e->function->storage[op->dst].view_list_home) {
+        if (op->pins) preserve_pins(e, op->pins, false);
+        address(e, DI, op->dst);
+        invoke_helper(e, op, rt_drop_view_list);
+        return;
+    }
+    if (op->op == COPY && e->function->storage[op->dst].view_list_home) {
+        if (!e->function->storage[op->a].view_list_home) fatal("mixed view list copy");
+        if (op->pins) preserve_pins(e, op->pins, false);
+        address(e, DI, op->dst);
+        address(e, SI, op->a);
+        invoke_helper(e, op, transfer ? rt_move_view_list : rt_copy_view_list);
+        return;
+    }
     if (op->op == DROP && e->function->storage[op->dst].slice_home) {
         if (op->pins) preserve_pins(e, op->pins, false);
         address(e, DI, op->dst);
@@ -2594,7 +2608,18 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     default: break;
     }
     if (op->op >= sizeof(helpers) / sizeof(*helpers)) fatal("no native lowering");
-    size_t selected = select_helper(e, op, helpers[op->op]);
+    size_t selected;
+    if (op->op == STRING_OP && e->function->storage[op->dst].view_list_home) {
+        Type text = unqualified(op->imm >> 8);
+        if ((op->imm & 255) == SPLIT) {
+            static const size_t splits[] = {rt_split_view_list, rt_split_view_list_target, rt_split_view_list_auto};
+            selected = wide_string(text) ? rt_split_view_list16 : splits[text_variant(e, narrow_helper(e, op))];
+        } else selected = wide_string(text) ? rt_lines_view_list16 : text == UTF8 ? rt_lines_view_list8 : rt_lines_view_list;
+    } else if (op->op == GET && e->function->storage[op->a].view_list_home)
+        selected = rt_get_view_list;
+    else if (op->op == STRING_OP && (op->imm & 255) == JOIN && e->function->storage[op->a].view_list_home)
+        selected = rt_join_view_list;
+    else selected = select_helper(e, op, helpers[op->op]);
     if (op->op == NODE_NEW && op->node_layout) selected = rt_node_new_owned;
     if (op->op == POOL_NEW && op->node_layout) selected = rt_pool_new_owned;
     if (op->op == NODE_FREE && op->imm) selected = rt_node_free_owned;
@@ -2906,7 +2931,7 @@ static void function(Encoder *e, Instance *i) {
     if (!borrow && i->arguments && !i->typed_register_arguments) encode(e, 0x48, 0x89, 0xde);
     if (frame && e->frame_base == BX) encode(e, 0x48, 0x89, 0xe3);
     _Static_assert(SLOT_SIZE == 32, "two 16-byte stores per frame slot");
-    unsigned text_slots = i->whole_slots + i->static_text_slots + 2 * i->packed_slots + i->borrowed_span_words;
+    unsigned text_slots = i->whole_slots + i->static_text_slots + 2 * (i->packed_slots + i->view_list_slots) + i->borrowed_span_words;
     if (leaf) {
         if (!borrow && i->arguments && !i->typed_arguments) {
             frame_access(e, 0x8d, DI, SLOT_SIZE);
@@ -2990,7 +3015,14 @@ static void function(Encoder *e, Instance *i) {
     } else {
         context(e);
         e->encoding = f->optimize_size ? ENCODE_SHORT : 0;
-        if (i->packed_slots) {
+        if (i->view_list_slots) {
+            encode(e, 0x48, 0x89, e->frame_base == SP ? 0xe6 : 0xde);
+            load_constant(e, DX, i->full_slots);
+            load_constant(e, CX, i->whole_slots);
+            load_constant(e, 8, i->packed_slots);
+            load_constant(e, 9, i->view_list_slots);
+            helper(e, rt_leave_view_lists);
+        } else if (i->packed_slots) {
             encode(e, 0x48, 0x89, e->frame_base == SP ? 0xe6 : 0xde);
             if (!i->full_slots) {
                 if (e->cleanup || (i->arguments && !i->typed_arguments)) fatal("invalid descriptor-free list frame");

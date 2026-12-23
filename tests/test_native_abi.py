@@ -30,6 +30,73 @@ class ScalarCallingConvention(CompilerCase):
         self.assertEqual(struct.unpack_from("<H", file, 56)[0], 2)
         return code
 
+    def test_compact_split_view_lists(self):
+        self.source("""
+text=read_line(stdin)
+parts=text.split(",")
+alias=parts
+print(parts.len(),alias[0],parts[-1],alias[1].len())
+""")
+        for target in ("v1", "v3"):
+            self.assertEqual(self.command("run", "--target=" + target, stdin=b"a,,b,\n").stdout, b"4 a  0\n")
+            asm = self.command("build", "--no-cache", "--asm", "--target=" + target).stdout.decode()
+            self.assertIn("<rt_split_view_list", asm)
+            self.assertIn("<rt_get_view_list>", asm)
+            self.assertIn("<rt_leave_view_lists>", asm)
+        self.assertIn(b"OutOfBounds", self.command("run", stdin=b"single\n", status=1).stderr)
+
+    def test_compact_unicode_line_view_lists(self):
+        self.source("""
+text=utf8(read_line(stdin))
+parts=text.lines()
+print(parts.len(),parts[0],parts[-1])
+""")
+        self.assertEqual(self.command("run", stdin="abc\u2028def\n".encode()).stdout, b"2 abc def\n")
+        self.assertIn(b"<rt_lines_view_list8>", self.command("build", "--no-cache", "--asm").stdout)
+        self.source("""
+text=utf16(read_line(stdin))
+parts=text.lines()
+print(parts.len(),utf8(parts[0]),utf8(parts[-1]))
+""")
+        self.assertEqual(self.command("run", stdin="abc\u0085def\n".encode()).stdout, b"2 abc def\n")
+        self.assertIn(b"<rt_lines_view_list16>", self.command("build", "--no-cache", "--asm").stdout)
+
+    def test_compact_view_list_loop_and_failure_cleanup(self):
+        self.source("""
+noinline measure(tainted str text, int n) {
+    parts=text.split(",")
+    tainted int total=0
+    for part in parts { total+=part.len() }
+    return total+parts[n].len()
+}
+text=read_line(stdin)
+match measure(text,3) { ok(n)=>print(n) panic(e)=>print(e) }
+match measure(text,0) { ok(n)=>print(n) panic(e)=>print(e) }
+""")
+        result = self.command("run", stdin=b"abc,d\n")
+        self.assertEqual(result.stdout, b"OutOfBounds\n7\n")
+        asm = self.command("build", "--no-cache", "--asm").stdout
+        self.assertIn(b"<rt_get_view_list>", asm)
+        self.assertIn(b"<rt_leave_view_lists>", asm)
+
+    def test_compact_join_view_lists_and_general_fallback(self):
+        self.source("""
+text=read_line(stdin)
+parts=text.split(",")
+print(parts.join("/"))
+""")
+        self.assertEqual(self.command("run", stdin=b"a,b,c\n").stdout, b"a/b/c\n")
+        asm = self.command("build", "--no-cache", "--asm").stdout
+        self.assertIn(b"<rt_split_view_list", asm)
+        self.assertIn(b"<rt_join_view_list>", asm)
+        self.source("""
+text=read_line(stdin)
+parts=text.split(",")
+print(parts)
+""")
+        self.assertEqual(self.command("run", stdin=b"a,b,c\n").stdout, b"[a, b, c]\n")
+        self.assertNotIn(b"<rt_split_view_list", self.command("build", "--no-cache", "--asm").stdout)
+
     def test_link_specializes_diagnostics_only_without_a_custom_producer(self):
         self.source("""
 noinline int panic divide(int n) { return floordiv(10,n) }
