@@ -31,7 +31,7 @@ typedef struct {
 struct Graph {
     Instruction **code;
     Block *blocks;
-    int count, words, *index, *slots;
+    int count, words, *index, *slots, *text_anchors;
     Outputs *outputs;
     bool addresses, row_addresses;
 };
@@ -820,7 +820,63 @@ static void drop_after(Instruction *after, int slot) {
     after->next = op;
 }
 
+static bool straight_text_loan(Instruction *op) {
+    return op->op == VIEW && string(instruction_type(op->imm)) && op->a && op->dst && !op->c;
+}
+
+static bool straight_text_step(Instruction *op) {
+    if (op->target || op->resource || op->tail || op->contract || path_indices(op)) return false;
+    switch (op->op) {
+    case TEXT: case TEXT16: case INPUT: case INPUT_INT: case CONSTANT: case COPY:
+    case VIEW: case GET: case LENGTH: case PRINT: case DISPLAY: case COUNT:
+    case FIND: case SUBSTRING: case COMPARE: case PARSE_INT: case CONVERT:
+    case CONCAT: case CLONE: case TEXT_FORMAT: case TEXT_JOIN: case TRANSCODE:
+    case MATH: case CHECK_INDEX: case CHECK_SCOPE: case FINISH:
+        return true;
+    case STRING_OP:
+        return string(op->imm >> 8) && ((op->imm & 255) == STARTS || (op->imm & 255) == ENDS);
+    default:
+        return op->op >= KEEP_ALIVE;
+    }
+}
+
+static void straight_text_anchors(Graph *g, Instance *fn) {
+    if (fn->resources || fn->pointers || fn->tail_loop || fn->tail_slots) return;
+    bool views = false;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (!straight_text_step(op)) return;
+        views |= straight_text_loan(op);
+    }
+    if (!views) return;
+    size_t slots = (size_t)fn->slots;
+    unsigned char *defs = allocate(slots);
+    int *anchors = allocate(slots * sizeof(*anchors));
+    for (int j = 1; j <= fn->arguments; ++j) defs[j] = 1;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->op >= KEEP_ALIVE || !op->dst) continue;
+        if (op->op == COPY && value_slots(op->imm) != 1) return;
+        if (defs[op->dst] < 2) ++defs[op->dst];
+    }
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->op >= KEEP_ALIVE) continue;
+        if (op->op == FINISH && op->a && anchors[op->a]) return;
+        if (op->dst && defs[op->dst] != 1) {
+            if (op->a && anchors[op->a]) return;
+            continue;
+        }
+        if (straight_text_loan(op)) {
+            if (defs[op->a] != 1 || !g->index[op->a]) continue;
+            anchors[op->dst] = anchors[op->a] ? anchors[op->a] : op->a;
+        } else if (op->op == COPY && string(op->imm) && op->a && anchors[op->a]) {
+            anchors[op->dst] = anchors[op->a];
+        }
+    }
+    g->text_anchors = anchors;
+}
+
 static void visit(int slot, Graph *g, uint64_t *live, bool write, Instruction *after) {
+    if (!write && g->text_anchors && g->text_anchors[slot])
+        visit(g->text_anchors[slot], g, live, false, after);
     int id = g->index[slot];
     if (!id) return;
     uint64_t mask = UINT64_C(1) << (id % 64);
@@ -1087,7 +1143,10 @@ void check_flow(Instance *fn) {
         fn->graph = allocate(sizeof(Graph));
         *fn->graph = g;
     }
-    if (owners(&g, fn, false)) lifetimes(&g, fn);
+    if (owners(&g, fn, false)) {
+        straight_text_anchors(&g, fn);
+        lifetimes(&g, fn);
+    }
     Instruction **tail = &fn->first;
     size_t pc = 0;
     fn->last = NULL;

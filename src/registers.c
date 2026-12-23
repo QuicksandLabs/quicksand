@@ -4248,10 +4248,7 @@ static void view_list_spans(Instance *fn, Range *ranges) {
                         text_loan_interval(loan->first, loan->last, owner->write, owner->drop,
                                            rewind[owner->write], rewind[loan->last]);
         if (borrowed || sources[root] == VIEW_LIST_STATIC_SOURCE) fn->storage[j].text_home = TEXT_HOME_SPAN;
-        else if (sources[root] == VIEW_LIST_OWNED_SOURCE) {
-            fn->storage[j].text_home = TEXT_HOME_SLICE;
-            fn->storage[j].slice_home = true;
-        } else continue;
+        else continue;
         fn->storage[j].text_wide = widths[root] == 2;
         ranges[j].pinned = true;
     }

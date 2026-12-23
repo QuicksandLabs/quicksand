@@ -41,8 +41,7 @@ print(parts.len(),alias[0],parts[-1],alias[1].len())
             self.assertEqual(self.command("run", "--target=" + target, stdin=b"a,,b,\n").stdout, b"4 a  0\n")
             asm = self.command("build", "--no-cache", "--asm", "--target=" + target).stdout.decode()
             self.assertIn("<rt_split_view_list", asm)
-            self.assertIn("<rt_get_view_list_slice>", asm)
-            self.assertNotIn("<rt_get_view_list>", asm)
+            self.assertIn("<rt_get_view_list>", asm)
             self.assertIn("<rt_leave_view_lists", asm)
         self.assertIn(b"OutOfBounds", self.command("run", stdin=b"single\n", status=1).stderr)
 
@@ -55,7 +54,6 @@ print(parts.len(),parts[0],parts[-1])
         asm=self.command("build","--no-cache","--asm").stdout
         self.assertIn(b"<rt_split_view_list_header_static",asm)
         self.assertNotIn(b"<rt_get_view_list>",asm)
-        self.assertNotIn(b"<rt_get_view_list_slice>",asm)
         self.source("""
 text=read_line(stdin)
 parts=text.split(",")
@@ -198,8 +196,7 @@ print(old,parts[0])
 """)
         self.assertEqual(self.command("run", stdin=b"123\n456\n").stdout, b"123 456\n")
         asm=self.command("build", "--no-cache", "--asm").stdout
-        self.assertIn(b"<rt_get_view_list_slice>", asm)
-        self.assertNotIn(b"<rt_get_view_list>", asm)
+        self.assertIn(b"<rt_get_view_list>", asm)
         self.assertNotIn(b"<rt_get_view_span>", asm)
         self.source("""
 first=str(read_int(stdin))+",old"
@@ -212,7 +209,7 @@ print(parts[0],parts[1])
         asm=self.command("build", "--no-cache", "--asm").stdout
         self.assertNotIn(b"<rt_split_view_list", asm)
 
-    def test_owned_view_of_empty_input_needs_no_value(self):
+    def test_empty_input_split_view(self):
         self.source("""
 text=read_line(stdin)
 parts=text.split(",")
@@ -222,8 +219,7 @@ print(part)
         self.assertEqual(self.command("run",stdin=b"\n").stdout,b"\n")
         self.assertEqual(self.command("run",stdin=b"aaa\n").stdout,b"aaa\n")
         asm=self.command("build","--no-cache","--asm").stdout
-        self.assertIn(b"<rt_get_view_list_slice>",asm)
-        self.assertNotIn(b"<rt_get_view_list>",asm)
+        self.assertIn(b"<rt_get_view_list>",asm)
 
     def test_compact_join_view_lists_and_general_fallback(self):
         self.source("""

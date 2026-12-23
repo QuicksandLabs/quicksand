@@ -188,24 +188,6 @@ int rt_get_view_span(State *s, TextBytes *dst, const TextViewList *list, uint64_
     return OK;
 }
 
-int rt_get_view_list_slice(State *s, PackedSlice *dst, const TextViewList *list, uint64_t index, unsigned flags) {
-    int64_t pos = signed_bits(index + (flags & RELATIVE ? list->length : 0));
-    if (pos < 0 || (size_t)pos >= list->length) return failure(s, P_INDEX);
-    Allocation *source = view_list_source(list->allocation);
-    TextBytes part = view_list_cell(list->allocation, (size_t)pos);
-    if (!source) {
-        if (part.length) return failure(s, P_INDEX);
-        rt_drop_slice(dst);
-        return OK;
-    }
-    uintptr_t offset = part.address - (uintptr_t)source->data;
-    if (offset > UINT32_MAX || part.length > MAX_LENGTH) return failure(s, P_INDEX);
-    retain_reference(source);
-    rt_drop_slice(dst);
-    *dst = (PackedSlice){source, (uint32_t)part.length, (uint32_t)offset};
-    return OK;
-}
-
 int rt_get_view_list(State *s, Value *dst, const TextViewList *list, uint64_t index, unsigned flags) {
     int64_t pos = signed_bits(index + (flags & RELATIVE ? list->length : 0));
     if (pos < 0 || (size_t)pos >= list->length) return failure(s, P_INDEX);

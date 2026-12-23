@@ -2635,8 +2635,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         }
     } else if (op->op == GET && e->function->storage[op->a].view_list_home) {
         unsigned home = e->function->storage[op->dst].text_home;
-        selected = home == TEXT_HOME_SPAN ? rt_get_view_span :
-                   home == TEXT_HOME_SLICE ? rt_get_view_list_slice : rt_get_view_list;
+        selected = home == TEXT_HOME_SPAN ? rt_get_view_span : rt_get_view_list;
     } else if (op->op == STRING_OP && (op->imm & 255) == JOIN && e->function->storage[op->a].view_list_home) {
         bool wide = wide_string((op->imm >> 8) & ~LIST);
         bool header = e->function->storage[op->dst].text_home == TEXT_HOME_OWNED;

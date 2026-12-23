@@ -167,6 +167,23 @@ noinline run(str a, str b) heap(32) {
 run("abc","def")
 """, "bcd\nXbcdef\n")
 
+    def test_static_anchor_extends_owner_through_view_use(self):
+        self.source("""
+text = read_line(stdin)
+view = text[1:]
+alias = view
+print(alias)
+""")
+        self.assertEqual(self.command("run", stdin=b"abcdef\n").stdout, b"bcdef\n")
+        self.assertEqual(self.command("run", stdin=b"a\n").stdout, b"\n")
+        self.assertEqual(self.command("run", stdin=b"\n").stdout, b"\n")
+        listing = self.command("build", "--no-cache", "--asm").stdout
+        self.assertIn(b"<rt_view_text_span>", listing)
+        self.assertNotIn(b"<rt_view_text_owned_whole>", listing)
+        self.assertNotIn(b"<rt_move_view_text_owned_whole>", listing)
+        self.assertNotIn(b"<rt_copy_slice>", listing)
+        self.assertLess(listing.index(b"<rt_print_text_span>"), listing.index(b"<rt_drop_whole_text>"))
+
     def test_split_slot_replacement_does_not_edit_the_view(self):
         self.output('''
 s = "a,b"

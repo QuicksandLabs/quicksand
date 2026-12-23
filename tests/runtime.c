@@ -1656,12 +1656,6 @@ static void typed_view_lists(State *s) {
     TextBytes span = {0};
     assert(!rt_get_view_span(s, &span, &alias, index.bits, LIST | STR));
     assert(span.length == 1 && *(const unsigned char *)span.address == 'b' && reference_count(text.owner) == 2);
-    PackedSlice owned_view = {0};
-    assert(!rt_get_view_list_slice(s, &owned_view, &alias, index.bits, LIST | STR));
-    assert(owned_view.length == 1 && owned_view.allocation == text.owner &&
-           text.owner->data[owned_view.offset] == 'b' && reference_count(text.owner) == 3);
-    rt_drop_slice(&owned_view);
-    assert(reference_count(text.owner) == 2);
     assert(!rt_get_view_list(s, &item, &alias, index.bits, LIST | STR));
     assert(item.length == 1 && *data(item) == 'b' && reference_count(text.owner) == 3);
     rt_move_view_list(&moved, &alias);
@@ -1717,11 +1711,6 @@ static void typed_view_lists(State *s) {
     assert(!list.length && !list.allocation);
     assert(!rt_split_view_list(s, &list, &(Value){0}, data(separator), (size_t)separator.length, signed_bits(limit.bits)));
     assert(list.length == 1);
-    rt_drop_view_list(&list);
-    assert(!rt_split_view_list_header_owned(s, &list, NULL, data(separator), (size_t)separator.length, signed_bits(limit.bits)));
-    index = number(0);
-    assert(!rt_get_view_list_slice(s, &owned_view, &list, index.bits, LIST | STR));
-    assert(!owned_view.allocation && !owned_view.length && !owned_view.offset);
     rt_drop_view_list(&list);
     assert(!s->heap);
 
