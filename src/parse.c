@@ -3039,7 +3039,7 @@ static void collect_types(Parser *p) {
 
 static void add_field(Parser *p, Record *r, bool hidden) {
     if (r->count == MAX_ARGS) error(p->at, "too many fields");
-    Type type = parse_type(p);
+    Type type = function_type_ahead(p, p->at) ? function_view(p) : parse_type(p);
     if (type == VOID) error(p->at, "void record field");
     Function *owner = generic_record(r) ? p->function : NULL;
     uint32_t shape = string(type) && is(p->at, "[") ? declared_shape(p, owner) : 0;
