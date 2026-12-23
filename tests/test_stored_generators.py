@@ -80,7 +80,7 @@ print(h.next(), h.next())
 """, "created\n-10.0\nDivisionByZero\ndone\n-10.0 10.0\n")
         self.reject("factor = 2\ng = (n * factor for n in 1..3)\nfactor = 3", "cannot change 'factor' after a stored generator captured it")
         self.reject("xs = [1]\ng = (n + xs.len() for n in 1..3)", "a value other than numbers, bools, strings and plain records or tuples of them")
-        self.reject("t = \"a\"\ng = (t == \"a\" for n in 1..3)", "capturing a name other than a number or bool variable")
+        self.reject("xs = [1]\ng = (n + xs[0] for n in 1..3)", "a value other than numbers, bools, strings")
         self.reject("g = (n for n in 1..3 if n)", "condition requires bool")
 
 
@@ -150,6 +150,22 @@ labels(int n) {
 
 labels(3)
 """, "item 1\nITEM 2\nITEM 3\nt1 1\nt2 2\n1=1\n2=4\n")
+
+    def test_string_captures_and_interpolation(self):
+        self.output("""
+label(str prefix, int n) {
+    let names = (f"{prefix}-{i}" for i in 1..n if prefix != "")
+    for name in names { print(name) }
+    let unit = " kg"
+    let weights = (str(i * 5) + unit for i in 1..2)
+    print(weights.next() ?? "", weights.next() ?? "", weights.next() ?? "end")
+}
+
+label("box", 3)
+label("", 3)
+""", "box-1\nbox-2\nbox-3\n5 kg 10 kg end\n5 kg 10 kg end\n")
+        self.reject("f() {\n    mut s = \"a\"\n    let g = (s + str(i) for i in 1..2)\n    s = \"b\"\n    print(g.next() ?? \"\")\n}\nf()",
+                    "cannot change 's' after a stored generator captured it")
 
     def test_for_continues_from_the_stored_cursor(self):
         source = """
