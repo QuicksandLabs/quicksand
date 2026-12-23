@@ -244,7 +244,12 @@ class Verification(unittest.TestCase):
             for width, command in zip((0, 1, 2, 4, 8), direct_arrays):
                 self.assertIn(f"DIRECT_WIDTH={width}", command)
                 self.assertIn("--unsigned-overflow-check", command)
-            relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, formats, *views, search, wide_search, scalar_search, comparison, mutation, divide, relation, encoding, spread, outputs, effects, points, rounding, units, borrow_pointer, copy_snapshot, task_layout, task_reason, validation, trim8, trim16, replace, repeat, ownership, lifetime = [cmd for cmd in all_commands if cmd[-1] != "tests/verification/direct_array.c"]
+            reversals = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/text_reverse.c"]
+            self.assertEqual(len(reversals), 2)
+            for encoding, command in zip((8, 16), reversals):
+                self.assertIn(f"-D REVERSE_ENCODING={encoding}", command)
+                self.assertIn("--unsigned-overflow-check", command)
+            relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, formats, *views, search, wide_search, scalar_search, comparison, mutation, divide, relation, encoding, spread, outputs, effects, points, rounding, units, borrow_pointer, copy_snapshot, task_layout, task_reason, validation, trim8, trim16, replace, repeat, ownership, lifetime = [cmd for cmd in all_commands if cmd[-1] not in ("tests/verification/direct_array.c", "tests/verification/text_reverse.c")]
             size = int(relocation[relocation.index("-D") + 1].split("=")[1])
             self.assertEqual(size, 32 if large else 8)
             self.assertGreater(int(relocation[relocation.index("--unwind") + 1]), size)
