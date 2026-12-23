@@ -106,3 +106,49 @@ print(refund(orders[0]), refund(orders[1]), twice(user), user == 7, m * 2.0, ord
         ]:
             with self.subTest(source=source):
                 self.reject(source, message)
+
+
+BOUNDED = """comptime Bounded(generic T, T low, T high) type {
+    return T where low <= self && self <= high
+}
+"""
+
+
+class ComptimeTypeFunctions(CompilerCase):
+    def test_bounded_types(self):
+        self.output(BOUNDED + """
+comptime Short(int n) type {
+    return str where self.len() <= n
+}
+type Percent = Bounded(int, 0, 100)
+type Hour = Bounded(int, 0, 23)
+type Unit = Bounded(double, 0.0, 1.0)
+type Code = Short(3)
+show(Percent p, Hour h) { return p + h }
+to_hour(int x) { return (Hour) x }
+let n = 7
+let Unit u = 0.25
+let Code c = "abc"
+print(show(50, 23), show((Percent) n, to_hour(n * 3)), u * 2.0, c)
+match to_hour(24) {
+    ok(h) => print(h)
+    panic(InvariantFailed _) => print("24 is not an hour")
+}
+""", "73 28 0.5 abc\n24 is not an hour\n")
+
+    def test_rejections(self):
+        for source, message in [
+            (BOUNDED + "type Percent = Bounded(int, 0, 100)\nshow(Percent p) { print(p) }\nshow(150)",
+             "150 does not meet the condition of Percent"),
+            (BOUNDED + "type P = Bounded(int, 0)\n", "'Bounded' needs more arguments"),
+            (BOUNDED + "type P = Bounded(int, 0, 1, 2)\n", "too many arguments for 'Bounded'"),
+            (BOUNDED + "f(int n) { return n }\ntype P = Bounded(int, 0, f(3))\nlet P x = 1\nprint(x)",
+             "comptime requires a deterministic constant expression"),
+            (BOUNDED + "distinct type Id = Bounded(long long, 1, 999)\nlet Id j = 6",
+             "int becomes Id only by a cast"),
+            ("comptime Sorted(generic T) type {\n    return list(T) where self.is_sorted()\n}\ntype S = Sorted(int)\n",
+             "a comptime type function result built from a generic parameter"),
+            ("comptime square(int n) int {\n    return n * n\n}\n", "comptime"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
