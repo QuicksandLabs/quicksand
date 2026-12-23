@@ -33,6 +33,23 @@ int main(void) {
         if (drop)
             for (int k = 0; k <= last; ++k) assert(edge[k] < drop);
     }
+    // Check the owner-generation selection against an independent
+    // bounded scan of the complete event sequence.
+    unsigned events[LOAN_OPS + 1] = {0};
+    int active = 0, end = 0;
+    bool blocked = false;
+    for (int k = 1; k <= LOAN_OPS; ++k) {
+        events[k] = nondet_unsigned() % 3; // no event, write, drop
+        if (events[k])
+            text_loan_owner_event(first, last, k, events[k] == 2, &active, &end, &blocked);
+    }
+    if (first > 0 && first <= last) {
+        if (!blocked && text_loan_interval(first, last, active, end, closed[active], closed[last])) {
+            assert(events[active] == 1);
+            for (int k = active + 1; k <= last; ++k) assert(events[k] == 0);
+            if (end) assert(events[end] != 0 && end > last);
+        }
+    }
     int mutation = (int)(nondet_unsigned() % (LOAN_OPS + 1));
     int use = (int)(nondet_unsigned() % (LOAN_OPS + 1));
     if (packed_loan_interval(first, last, write, drop, mutation) && use >= first && use <= last) {

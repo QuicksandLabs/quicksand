@@ -1198,6 +1198,21 @@ run(int n) {{
 }}
 run(5)
 """, f"{(4 * loops) & 0x7fffffff}\n".encode()),
+        "native-text-generation-borrow": Case(f"""
+noinline consume(int n) {{
+    text=read_line(stdin)
+    text += "abc"
+    tainted wrap int total=0
+    for i in 1..n {{
+        first=text[1:4]
+        second=first[1:]
+        total+=(tainted wrap int)(second.count("b")+second.len())
+    }}
+    text += "!"
+    print(total & 2147483647,text)
+}}
+consume({size})
+""",f"{(3*size)&2147483647} xyabc!\n".encode(),b"xy\n"),
         "owned-text-slice-frames": Case(f"""
 consume() {{
     text = read_line(stdin)

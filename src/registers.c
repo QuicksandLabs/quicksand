@@ -2509,26 +2509,17 @@ typedef struct {
 } LocalTextLoan;
 
 static void record_text_loan(Instance *fn, TextOrigin *groups, LocalTextLoan *loans,
-                             int first, int count, int pc, bool output, bool drop) {
+                             int first, int count, int pc) {
     if (!first) return;
     if (first < 0 || first >= fn->slots || count < 0 || count > fn->slots - first)
         fatal("invalid text loan range");
     for (int j = first; j < first + count; ++j) {
         unsigned home = fn->storage[j].text_home;
-        if (home != TEXT_HOME_SLICE && home != TEXT_HOME_OWNED) continue;
+        if (home != TEXT_HOME_SLICE) continue;
         LocalTextLoan *loan = &loans[text_origin_root(groups, j)];
         if (!loan->owner) continue;
-        if (home == TEXT_HOME_SLICE) {
-            if (!loan->first) loan->first = pc;
-            loan->last = pc;
-        } else if (output) {
-            if (drop) {
-                if (!loan->drop) loan->drop = pc;
-            } else {
-                if (loan->write) loan->blocked = true;
-                loan->write = pc;
-            }
-        }
+        if (!loan->first) loan->first = pc;
+        loan->last = pc;
     }
 }
 
@@ -2563,18 +2554,38 @@ static void borrow_local_text_views(Instance *fn, int operations) {
         ++pc;
         if (op->target && op->op != LABEL && op->target->position < (size_t)pc)
             rewind[op->target->position] = pc;
-        if (op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
+        // A borrowed span has no destructor. Its loan ends at the last
+        // actual read/definition, not at the discarded descriptor's DROP.
+        if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
         if (op->op == FINISH && op->a && fn->storage[op->a].text_home == TEXT_HOME_SLICE)
             loans[text_origin_root(groups, op->a)].blocked = true;
-        record_text_loan(fn, groups, loans, op->dst, argument_outputs(op), pc, true, op->op == DROP);
-        record_text_loan(fn, groups, loans, op->a, argument_inputs(op), pc, false, false);
+        record_text_loan(fn, groups, loans, op->dst, argument_outputs(op), pc);
+        record_text_loan(fn, groups, loans, op->a, argument_inputs(op), pc);
         int other = op->op == DB_WRITE ? (int)op->imm :
                     op->op == VIEW ? 2 : op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
         int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
-        record_text_loan(fn, groups, loans, op->b, other, pc, false, false);
-        record_text_loan(fn, groups, loans, op->c, third, pc, false, false);
+        record_text_loan(fn, groups, loans, op->b, other, pc);
+        record_text_loan(fn, groups, loans, op->c, third, pc);
     }
     if (pc != operations) fatal("invalid text loan operation count");
+    // The source is allowed to be edited/rebound before formation or
+    // after the final borrowed use. Inspect its exact generation only
+    // after collecting the entire view interval, including nested views.
+    pc = 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        if (!op->dst || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
+        int count = argument_outputs(op);
+        if (op->dst < 0 || op->dst >= fn->slots || count < 0 || count > fn->slots - op->dst)
+            fatal("invalid text owner range");
+        for (int j = op->dst; j < op->dst + count; ++j) {
+            if (fn->storage[j].text_home != TEXT_HOME_OWNED) continue;
+            LocalTextLoan *loan = &loans[text_origin_root(groups, j)];
+            if (loan->owner != j || !loan->first) continue;
+            text_loan_owner_event(loan->first, loan->last, pc, op->op == DROP,
+                                  &loan->write, &loan->drop, &loan->blocked);
+        }
+    }
     text_loan_rewinds(rewind, operations);
     for (int j = 1; j < fn->slots; ++j) {
         Storage *slot = &fn->storage[j];

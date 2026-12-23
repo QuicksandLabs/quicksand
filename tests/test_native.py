@@ -783,11 +783,34 @@ consume() {
 consume()
 """)
         report = self.command("lower").stdout
-        self.assertIn(b"16-byte", report)
+        self.assertEqual(report.count(b"16-byte borrowed text subview"),2)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertRegex(listing, rb"<rt_(?:view_text_owned_whole|view_text_span)>")
-        self.assertNotIn(b"<rt_view_words>", listing)
+        self.assertIn(b"<rt_view_text_span>", listing)
+        for helper in (b"<rt_view_words>", b"<rt_view_text_owned_whole>", b"<rt_view_text_owned_slice>",
+                       b"<rt_copy_slice>", b"<rt_drop_slice>"):
+            self.assertNotIn(helper, listing)
         self.assertEqual(self.command("run", stdin=b"abcabc\n").stdout, b"bca ca\nca 2 0\nabcabc!\n")
+
+    def test_text_loan_selects_the_owner_generation(self):
+        self.source("""
+consume() {
+    text=read_line(stdin)
+    text += "abc"
+    first=text[1:4]
+    second=first[1:]
+    print(first,second)
+    text += "!"
+    print(text)
+}
+consume()
+""")
+        self.assertEqual(self.command("run",stdin=b"xy\n").stdout,b"yab ab\nxyabc!\n")
+        report=self.command("lower").stdout
+        self.assertEqual(report.count(b"16-byte borrowed text subview"),2)
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_drop_unique_whole_text>",asm)
+        self.assertNotIn(b"<rt_view_text_owned_whole>",asm)
+        self.assertNotIn(b"<rt_drop_slice>",asm)
 
     def test_owned_text_slice_moves_last_use_and_checks_utf8(self):
         self.source("""
