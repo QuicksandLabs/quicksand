@@ -550,7 +550,8 @@ Ref table_items(Check *s, Node *n, Ref source) {
 }
 
 static void print_value(Check *s, Token *t, int display, Ref v) {
-    if (record(list_leaf(v.type)) && record(list_leaf(v.type))->callable) error(t, "cannot print a function value");
+    if ((record(list_leaf(v.type)) && record(list_leaf(v.type))->callable) || callable_view_rule(list_leaf(v.type)))
+        error(t, "cannot print a function value");
     if (pointer_type(v.type)) error(t, "cannot print a safe pointer, dereference it first");
     v = refined_value(v);
     Quantity *q = quantity(v.type);
@@ -1535,6 +1536,8 @@ Ref method(Check *s, Node *n, Type expected) {
         int index = r->tag_type || r->capability ? -1 : lookup_field(r, t);
         Record *stored = index < 0 ? NULL : record(r->fields[index].type);
         if (stored && stored->callable) return invoke_value(s, n, field_value(s, v, t), NULL);
+        if (index >= 0 && !f && callable_view_rule(r->fields[index].type))
+            return call_view(s, n, field_value(s, v, t));
         if (index >= 0 && !f)
             error(t, "field '%s' of %s holds %s, not a function value", t->text, record_name(r),
                   type_string(r->fields[index].type));

@@ -297,7 +297,7 @@ static Ref borrow_list(Check *s, Node *node, Type type, Receivers **keep, bool s
 Ref owned_function_view(Check *s, Token *site, Ref v, Type type) {
     Record *r = record(v.type);
     Record *base = record(type)->view_of;
-    if (r->count) unsupported(r->callable->start, "returning a function value that captures variables");
+    if (r->count) unsupported(r->callable->start, "returning or storing a function value that captures variables");
     add_receiver(s, base->interface, r, site);
     int dst = slots(s, site, 1);
     Instruction *borrow = emit(s, site, BORROW_VIEW, dst, v.slot, 0, v.type);

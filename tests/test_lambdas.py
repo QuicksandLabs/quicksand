@@ -785,8 +785,6 @@ print(keep((v) { return v * 2 }))
              "cannot convert double to int implicitly"),
             ("run(fn(str) -> str f) { return f(\"a\") }\nprint(run((s) { return s * 2 }))",
              "add 'err' to its result"),
-            ("dataclass Box {\n    fn(int) -> int f\n}\nprint(1)",
-             "a function type outside a parameter, result, local binding or list element"),
             ("fn(int) -> int make(int k) { return (v) { return v * 1.5 + k } }\nprint(make(1)(1))",
              "the lambda at 1:37 returns double but fn(int) -> int requires int"),
             ("run((int, fn(int) -> int) pair) { return 1 }\nprint(1)",
@@ -1677,7 +1675,7 @@ class NestedFunctionTypes(CompilerCase):
             ("dbl(double v) { return v * 2 }\n" + use + "print(use((b) { return dbl }))",
              "'dbl' returns double but fn(int) -> int panic requires int"),
             ("let k = 2\nlet fn(bool) -> fn(int) -> int panic d = (b) { return (v) { return v + k } }\nprint(d(true)(4))",
-             "returning a function value that captures variables"),
+             "returning or storing a function value that captures variables"),
             ("inc(int v) { return v + 1 }\nrun(fn(fn(int) -> int, int) -> int h) { return h(inc, 1) }\n"
              "print(run((g, x) { return g(x) }))",
              "'inc' can propagate an outcome that fn(int) -> int does not declare, add 'panic' to its result"),
@@ -2415,6 +2413,56 @@ class MoveClosures(CompilerCase):
              "cannot change immutable binding 'n'"),
             ("f() {\n    mut n = 0\n    mut g = move () { n += 1; return n }\n    n = 4\n    print(g())\n}\nf()",
              "changing 'n' after a lambda captured it"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
+
+
+FUNCTION_FIELDS = """
+dataclass Button { str label; fn(int) -> int panic on_click }
+dataclass Panel { Button ok; Button cancel; int clicks }
+
+inc(int v) { return v + 1 }
+
+make(str name) { return Button(name, (v) { return v * 2 }) }
+
+press(Button b, int v) { return b.on_click(v) }
+
+run() {
+    mut b = Button("plus", inc)
+    print(press(b, 4), make("dbl").on_click(5))
+    b.on_click = (v) { return v - 100 }
+    print(b.on_click(1))
+    mut p = Panel(b, make("no"), 0)
+    p.clicks += p.ok.on_click(200) + p.cancel.on_click(3)
+    print(p.clicks, p.ok.label)
+    p.cancel = Button("again", inc)
+    print(p.cancel.on_click(1))
+}
+
+run()
+"""
+
+
+class FunctionFields(CompilerCase):
+    def test_records_hold_and_call_function_values(self):
+        expected = "5 10\n-99\n106 plus\n2\n"
+        self.output(FUNCTION_FIELDS, expected)
+        self.command("fmt")
+        self.assertIn("str label; fn(int) -> int panic on_click", self.path.read_text())
+        self.command("fmt", "--check")
+        self.assertEqual(self.command("run").stdout, expected.encode())
+
+    def test_rejections(self):
+        button = "dataclass B { fn(int) -> int panic f }\n"
+        for source, message in [
+            (button + "b = B((v) { return v })\nprint(b)", "cannot print a function value"),
+            (button + "b = B((v) { return v })\nprint(b == b)", "function values cannot be compared"),
+            (button + "b = B((v) { return v })\nprint(f\"{b}\")", "cannot format a dynamic view"),
+            (button + "f(int k) {\n    let b = B((v) { return v + k })\n    print(b.f(1))\n}\nf(2)",
+             "returning or storing a function value that captures variables"),
+            (button + "xs = [B((v) { return v })]\nprint(xs.len())", "function fields in records inside collection rows"),
+            (button + "b = B((v) { return v })\nprint(b.f(true))", "bool"),
         ]:
             with self.subTest(source=source):
                 self.reject(source, message)
