@@ -2,36 +2,23 @@
 #include "listing.h"
 
 RRegister r_length(Risc *e, RFunction *f, int slot, RRegister scratch) {
-    RRegister meta = r_read(e, f, slot, 1, scratch);
-    if (!e->strided) return meta;
-    r_extend(e, scratch, meta, 32, true);
-    return scratch;
+    return r_read(e, f, slot, 1, scratch);
 }
 
-void r_stride(Risc *e, RFunction *f, int slot, RRegister dst) {
-    if (!e->strided) {
-        r_load(e, dst, 1);
-        return;
-    }
-    RRegister meta = r_read(e, f, slot, 1, dst);
-    r_shift(e, RIGHT, dst, meta, 32);
-    r_step(e, dst, dst, 1);
-}
-
-static void bound(Risc *e, RRegister dst, bool reverse, bool relative, bool omitted, bool start) {
+static void bound(Risc *e, RRegister dst, bool relative, bool omitted, bool start) {
     if (omitted) {
-        if (start == reverse) r_step(e, dst, RR_T1, reverse ? -1 : 0);
-        else r_load(e, dst, reverse ? UINT64_MAX : 0);
+        if (start) r_load(e, dst, 0);
+        else r_step(e, dst, RR_T1, 0);
         return;
     }
     Label *end = r_label();
     if (relative) {
         r_binary(e, ADD, dst, dst, RR_T1);
         r_branch(e, RC_GE, dst, RR_ZERO, end);
-        r_load(e, dst, reverse ? UINT64_MAX : 0);
+        r_load(e, dst, 0);
     } else {
         r_branch(e, RC_LT, dst, RR_T1, end);
-        r_step(e, dst, RR_T1, reverse ? -1 : 0);
+        r_step(e, dst, RR_T1, 0);
     }
     r_bind(e, end);
 }
@@ -43,9 +30,6 @@ static void boundary(Risc *e, RRegister offset, bool wide, Label *invalid) {
     if (wide) {
         r_shift(e, LEFT, RR_T5, offset, 1);
         offset = RR_T5;
-    } else if (e->strided) {
-        r_binary(e, MUL, RR_T5, offset, RR_T4);
-        offset = RR_T5;
     }
     r_binary(e, ADD, RR_T5, RR_T0, offset);
     r_memory(e, true, wide ? 2 : 1, RR_T5, RR_T5, 0);
@@ -55,31 +39,12 @@ static void boundary(Risc *e, RRegister offset, bool wide, Label *invalid) {
     r_bind(e, valid);
 }
 
-static void view_data(Risc *e, RFunction *f, Instruction *op, bool reverse, bool wide, bool one) {
+static void view_data(Risc *e, RFunction *f, Instruction *op, bool wide) {
     Label *empty = r_label(), *done = r_label();
-    r_binary(e, SUB, RR_T3, reverse ? RR_T2 : RR_T3, reverse ? RR_T3 : RR_T2);
+    r_binary(e, SUB, RR_T3, RR_T3, RR_T2);
     r_branch(e, RC_GE, RR_ZERO, RR_T3, empty);
-    if (!one) {
-        if (reverse) r_binary(e, SUB, RR_T4, RR_ZERO, RR_T4);
-        r_step(e, RR_T3, RR_T3, -1);
-        r_binary(e, R_UDIV, RR_T3, RR_T3, RR_T4);
-        r_step(e, RR_T3, RR_T3, 1);
-    }
     if (wide) r_shift(e, LEFT, RR_T2, RR_T2, 1);
-    else if (e->strided) {
-        r_stride(e, f, op->a, RR_T5);
-        r_binary(e, MUL, RR_T2, RR_T2, RR_T5);
-    }
     r_binary(e, ADD, RR_T0, RR_T0, RR_T2);
-    if (!wide && e->strided) {
-        r_step(e, RR_T2, RR_T3, -1);
-        r_branch(e, RC_EQ, RR_T2, RR_ZERO, done);
-        if (!one) r_binary(e, MUL, RR_T5, RR_T5, RR_T4);
-        if (reverse) r_binary(e, SUB, RR_T5, RR_ZERO, RR_T5);
-        r_step(e, RR_T5, RR_T5, -1);
-        r_shift(e, LEFT, RR_T5, RR_T5, 32);
-        r_binary(e, BIT_OR, RR_T3, RR_T3, RR_T5);
-    }
     r_jump(e, done);
     r_bind(e, empty);
     r_move(e, RR_T3, RR_ZERO);
@@ -102,15 +67,14 @@ void r_view(Risc *e, RFunction *f, Instruction *op) {
     }
     r_move(e, RR_T0, r_read(e, f, op->a, 0, RR_T0));
     r_move(e, RR_T1, r_length(e, f, op->a, RR_T1));
-    bound(e, RR_T2, false, flags & RELATIVE, flags & OMIT_START, true);
-    bound(e, RR_T3, false, flags & REL_END, flags & OMIT_END, false);
+    bound(e, RR_T2, flags & RELATIVE, flags & OMIT_START, true);
+    bound(e, RR_T3, flags & REL_END, flags & OMIT_END, false);
     if (encoded) {
         Label *invalid = r_failure(e, op->token, E_ENCODING);
-        if (e->strided && !wide) r_stride(e, f, op->a, RR_T4);
         boundary(e, RR_T2, wide, invalid);
         boundary(e, RR_T3, wide, invalid);
     }
-    view_data(e, f, op, false, wide, true);
+    view_data(e, f, op, wide);
 }
 
 static void saved(Risc *e, bool restore) {
@@ -175,20 +139,13 @@ static void output_scalar(Risc *e, Label *invalid) {
     r_bind(e, done);
 }
 
-void r_span_output(Risc *e, bool wide) {
-    Label *entry = wide ? &e->wide_writer : &e->span_writer;
-    Label *chunk = r_label(), *loop = r_label(), *write = r_label(), *end = r_label();
-    Label *invalid = wide ? r_label() : NULL;
+void r_wide_output(Risc *e) {
+    Label *entry = &e->wide_writer;
+    Label *chunk = r_label(), *loop = r_label(), *write = r_label(), *end = r_label(), *invalid = r_label();
     r_bind(e, entry);
-    if (!wide) {
-        r_shift(e, RIGHT, RR_T0, RR_A2, 32);
-        r_branch(e, RC_EQ, RR_T0, RR_ZERO, &e->writer);
-        r_extend(e, RR_A2, RR_A2, 32, true);
-    }
     r_branch(e, RC_EQ, RR_A2, RR_ZERO, &e->writer);
     r_step(e, RR_SP, RR_SP, -R_TEXT_FRAME);
     saved(e, false);
-    if (!wide) r_step(e, RR_S0, RR_T0, 1);
     r_move(e, RR_S1, RR_A0);
     r_move(e, RR_S2, RR_A1);
     r_move(e, RR_S3, RR_A2);
@@ -196,16 +153,9 @@ void r_span_output(Risc *e, bool wide) {
     r_move(e, RR_A0, RR_S1);
     r_step(e, RR_A1, RR_SP, R_TEXT_FRAME - 256);
     r_move(e, RR_T1, RR_A1);
-    r_step(e, RR_T2, RR_A1, wide ? 253 : 256);
+    r_step(e, RR_T2, RR_A1, 253);
     r_bind(e, loop);
-    if (wide) output_scalar(e, invalid);
-    else {
-        r_memory(e, true, 1, RR_T0, RR_S2, 0);
-        r_memory(e, false, 1, RR_T0, RR_T1, 0);
-        r_binary(e, ADD, RR_S2, RR_S2, RR_S0);
-        r_step(e, RR_T1, RR_T1, 1);
-        r_step(e, RR_S3, RR_S3, -1);
-    }
+    output_scalar(e, invalid);
     r_branch(e, RC_EQ, RR_S3, RR_ZERO, write);
     r_branch(e, RC_BELOW, RR_T1, RR_T2, loop);
     r_bind(e, write);
@@ -213,14 +163,12 @@ void r_span_output(Risc *e, bool wide) {
     r_call(e, &e->writer);
     r_branch(e, RC_NE, RR_A0, RR_ZERO, end);
     r_branch(e, RC_NE, RR_S3, RR_ZERO, chunk);
-    if (wide) {
-        r_jump(e, end);
-        r_bind(e, invalid);
-        r_load(e, RR_A0, 1);
-    }
+    r_jump(e, end);
+    r_bind(e, invalid);
+    r_load(e, RR_A0, 1);
     r_bind(e, end);
     saved(e, true);
     r_step(e, RR_SP, RR_SP, R_TEXT_FRAME);
     r_return(e);
-    list_region(e->program, entry->position, e->code.size, wide ? "rt_output16" : "rt_output_view");
+    list_region(e->program, entry->position, e->code.size, "rt_output16");
 }

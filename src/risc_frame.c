@@ -180,7 +180,6 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         e->writes = f->calls = true;
         if (integer(op->imm)) e->prints = f->decimal = true;
         if (floating(op->imm)) e->prints_real = f->shows_real = true;
-        if (byte_string(op->imm)) f->shows_text = true;
         if (wide_string(op->imm)) e->prints_wide = f->shows_wide = true;
         break;
     case INVOKE: {
@@ -261,9 +260,9 @@ typedef struct {
     size_t child;
 } Walk;
 
-static unsigned helper_stack(Risc *e, RFunction *f) {
+static unsigned helper_stack(RFunction *f) {
     if (f->shows_real) return R_REAL_FRAME;
-    if ((e->strided && f->shows_text) || f->shows_wide) return R_TEXT_FRAME;
+    if (f->shows_wide) return R_TEXT_FRAME;
     if (f->searches) return R_SEARCH_FRAME;
     return f->decimal ? 32 : 0;
 }
@@ -275,7 +274,7 @@ static void peaks(Risc *e) {
     for (Instance *i = p->instances; i; i = i->next) {
         if (!i->retained || seen[i->ordinal]) continue;
         RFunction *f = r_callee(e, i);
-        stack[0] = (Walk){f, f->first, helper_stack(e, f)};
+        stack[0] = (Walk){f, f->first, helper_stack(f)};
         seen[i->ordinal] = 1;
         int depth = 1;
         while (depth) {
@@ -294,7 +293,7 @@ static void peaks(Risc *e) {
                 unsigned index = op->callee->ordinal;
                 if (!seen[index]) {
                     RFunction *next = r_callee(e, op->callee);
-                    stack[depth++] = (Walk){next, next->first, helper_stack(e, next)};
+                    stack[depth++] = (Walk){next, next->first, helper_stack(next)};
                     seen[index] = 1;
                     continue;
                 }

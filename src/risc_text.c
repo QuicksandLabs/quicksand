@@ -1,11 +1,8 @@
 #include "risc_frame.h"
 #include "unicode_space.h"
 
-static void step(Risc *e, RFunction *f, int slot, unsigned width, RRegister p) {
-    if (e->strided && width == 1) {
-        r_stride(e, f, slot, RR_T4);
-        r_binary(e, ADD, p, p, RR_T4);
-    } else r_step(e, p, p, (int)width);
+static void step(Risc *e, unsigned width, RRegister p) {
+    r_step(e, p, p, (int)width);
 }
 
 static void membership(Risc *e, RFunction *f, Instruction *op, unsigned width) {
@@ -19,7 +16,7 @@ static void membership(Risc *e, RFunction *f, Instruction *op, unsigned width) {
     r_bind(e, loop);
     r_memory(e, true, width, RR_T4, RR_T0, 0);
     r_branch(e, RC_EQ, RR_T4, needle, found);
-    step(e, f, op->b, width, RR_T0);
+    step(e, width, RR_T0);
     r_step(e, RR_T1, RR_T1, -1);
     r_branch(e, RC_NE, RR_T1, RR_ZERO, loop);
     r_jump(e, done);
@@ -41,10 +38,6 @@ static void compare(Risc *e, RFunction *f, Instruction *op, Operator kind, unsig
         if ((op->imm & 255) == ENDS) {
             r_binary(e, SUB, RR_T1, RR_T1, RR_T3);
             if (width == 2) r_shift(e, LEFT, RR_T1, RR_T1, 1);
-            else if (e->strided) {
-                r_stride(e, f, op->a, RR_T4);
-                r_binary(e, MUL, RR_T1, RR_T1, RR_T4);
-            }
             r_binary(e, ADD, RR_T0, RR_T0, RR_T1);
         }
         r_move(e, RR_T1, RR_T3);
@@ -55,8 +48,8 @@ static void compare(Risc *e, RFunction *f, Instruction *op, Operator kind, unsig
     r_memory(e, true, width, RR_T4, RR_T0, 0);
     r_memory(e, true, width, RR_T5, RR_T2, 0);
     r_branch(e, RC_NE, RR_T4, RR_T5, mismatch);
-    step(e, f, op->a, width, RR_T0);
-    step(e, f, op->b, width, RR_T2);
+    step(e, width, RR_T0);
+    step(e, width, RR_T2);
     r_step(e, RR_T1, RR_T1, -1);
     r_step(e, RR_T3, RR_T3, -1);
     r_jump(e, loop);
@@ -275,7 +268,7 @@ static void strip(Risc *e, RFunction *f, Instruction *op, unsigned width) {
     r_move(e, RR_T0, r_read(e, f, op->a, 0, RR_T0));
     r_move(e, RR_T1, r_length(e, f, op->a, RR_T1));
     if (width == 2) r_load(e, RR_T2, 2);
-    else r_stride(e, f, op->a, RR_T2);
+    else r_load(e, RR_T2, 1);
     unsigned method = op->imm & 255;
     bool unicode = width == 2 || unqualified((Type)(op->imm >> 8)) == UTF8;
     if (op->b) {
@@ -285,22 +278,16 @@ static void strip(Risc *e, RFunction *f, Instruction *op, unsigned width) {
             if (method != RSTRIP) trim_scalars(e, width, true);
             if (method != LSTRIP) trim_scalars(e, width, false);
         } else {
-            r_stride(e, f, op->b, RR_A2);
+            r_load(e, RR_A2, 1);
             if (method != RSTRIP) trim_bytes(e, true);
             if (method != LSTRIP) trim_bytes(e, false);
         }
     } else if (unicode) {
         if (method != RSTRIP) trim_unicode(e, width, true);
         if (method != LSTRIP) trim_unicode(e, width, false);
-        if (width == 1 && e->strided) r_load(e, RR_T2, 1);
     } else {
         if (method != RSTRIP) trim(e, width, true);
         if (method != LSTRIP) trim(e, width, false);
-    }
-    if (width == 1 && e->strided) {
-        r_step(e, RR_T2, RR_T2, -1);
-        r_shift(e, LEFT, RR_T2, RR_T2, 32);
-        r_binary(e, BIT_OR, RR_T1, RR_T1, RR_T2);
     }
     r_write(e, f, op->dst, 0, RR_T0);
     r_write(e, f, op->dst, 1, RR_T1);
@@ -333,7 +320,7 @@ static void validate(Risc *e, RFunction *f, Instruction *op) {
     Label *loop = r_label(), *done = r_label(), *bad = r_failure(e, op->token, E_ENCODING);
     r_move(e, RR_T0, r_read(e, f, op->a, 0, RR_T0));
     r_move(e, RR_T1, r_length(e, f, op->a, RR_T1));
-    r_stride(e, f, op->a, RR_T2);
+    r_load(e, RR_T2, 1);
     r_bind(e, loop);
     r_branch(e, RC_EQ, RR_T1, RR_ZERO, done);
     consume(e, RR_T3);

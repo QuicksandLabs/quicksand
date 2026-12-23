@@ -24,7 +24,7 @@ typedef struct RFunction {
     RSlot *slots;
     RArgument *args;
     unsigned incoming, outgoing, saved, frame;
-    bool calls, decimal, shows_real, shows_text, shows_wide, searches, views, handlers, uses_real;
+    bool calls, decimal, shows_real, shows_wide, searches, views, handlers, uses_real;
 } RFunction;
 
 typedef struct RFailure {
@@ -78,14 +78,13 @@ void r_power(Risc *e, RFunction *f, Instruction *op);
 void r_scale(Risc *e, RFunction *f, Instruction *op);
 void r_product(Risc *e);
 void r_real_output(Risc *e);
-void r_span_output(Risc *e, bool wide);
+void r_wide_output(Risc *e);
 void r_view(Risc *e, RFunction *f, Instruction *op);
 void r_search(Risc *e, RFunction *f, Instruction *op);
 void r_search_helper(Risc *e, unsigned width);
 void r_text_compare(Risc *e, RFunction *f, Instruction *op);
 void r_text_method(Risc *e, RFunction *f, Instruction *op);
 RRegister r_length(Risc *e, RFunction *f, int slot, RRegister scratch);
-void r_stride(Risc *e, RFunction *f, int slot, RRegister dst);
 void r_function(Risc *e, RFunction *f);
 void r_startup(Risc *e);
 void r_runtime(Risc *e);

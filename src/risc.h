@@ -38,13 +38,13 @@ typedef struct {
 typedef struct Risc {
     Program *program;
     Buffer code, data, patches;
-    Label writer, span_writer, wide_writer, exit, decimal, real, failed, product;
+    Label writer, wide_writer, exit, decimal, real, failed, product;
     Label search[2];
     Label *landing;
     struct RFunction *functions;
     struct RFailure *failures;
     size_t startup_end, helper_start;
-    bool arm, aligned, writes, prints, prints_real, guard, recover, powers, scales, strided;
+    bool arm, aligned, writes, prints, prints_real, guard, recover, powers, scales;
     bool searches[2], prints_wide;
 } Risc;
 
