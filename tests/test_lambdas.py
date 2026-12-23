@@ -787,7 +787,7 @@ print(keep((v) { return v * 2 }))
              "add 'err' to its result"),
             ("fn(int) -> int make(int k) { return (v) { return v * 1.5 + k } }\nprint(make(1)(1))",
              "the lambda at 1:37 returns double but fn(int) -> int requires int"),
-            ("run((int, fn(int) -> int) pair) { return 1 }\nprint(1)",
+            ("run(dict(str, fn(int) -> int) table) { return 1 }\nprint(1)",
              "a function type outside a parameter, result, local binding or list element"),
             ("run(fn(int) -> int * f) { return 1 }\nprint(1)", "a pointer result in a function type"),
         ]:
@@ -2503,3 +2503,32 @@ main_run()
         ]:
             with self.subTest(source=source):
                 self.reject(source, message)
+
+
+TUPLE_FUNCTIONS = """
+inc(int v) { return v + 1 }
+
+run((str, fn(int) -> int panic) pair, int v) { return pair.1(v) }
+
+(str, fn(int) -> int panic) pick(bool up) {
+    if up { return ("up", inc) }
+    return ("down", (v) { return v - 1 })
+}
+
+print(run(("a", inc), 4))
+let (str, fn(int) -> int panic) t = pick(false)
+print(t.0, t.1(10))
+let name, f = pick(true)
+print(name, f(10))
+let list((str, fn(int) -> int panic)) all = [pick(true), pick(false), ("same", (v) { return v })]
+for n, g in all {
+    let h = g
+    print(n, g(0), h(5))
+}
+for p in all { print(p.0, p.1(1)) }
+"""
+
+
+class TupleFunctions(CompilerCase):
+    def test_tuples_hold_function_values(self):
+        self.output(TUPLE_FUNCTIONS, "5\ndown 9\nup 11\nup 1 6\ndown -1 4\nsame 0 5\nup 2\ndown 0\nsame 1\n")
