@@ -1454,6 +1454,14 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
     bool right_scalar = integer(right) || floating(right) || unqualified(right) == BOOL;
     if (!left_scalar || (op->binary && !right_scalar)) {
         if (op->binary && string(left) && string(right)) {
+            // String literals have an adjacent encoding context just as
+            // numeric literals have an adjacent scalar type. Do not infer
+            // a conversion between two already typed strings.
+            const TypeTerm *a = type_term(s, op->left), *b = type_term(s, op->right);
+            if (a->kind == LITERAL_SHAPE && b->kind != LITERAL_SHAPE)
+                left = contextual_literal(s, op->left, UNKNOWN, right).type;
+            else if (b->kind == LITERAL_SHAPE && a->kind != LITERAL_SHAPE)
+                right = contextual_literal(s, op->right, UNKNOWN, left).type;
             if (op->op == ADD) return whole_text_type(type_concrete_join(left, right, op->site));
             if (op->op >= EQ && op->op <= GE) {
                 Type comparable = type_concrete_join(left, right, op->site);

@@ -1476,6 +1476,44 @@ identity(bool x) { return x }
         invalid = self.report(parts + "bad() { let x = 3; return narrow(x) }", "bad", 1)
         self.assertIn(b"incompatible types in algebraic inference", invalid.stderr)
 
+    def test_generic_mutable_receiver_fields_keep_invariant_storage(self):
+        self.source("""
+generic T, N
+struct Packet {
+    T xs[N]
+    write(T value) { xs[N-1] = value; return xs[N-1] }
+}
+generic K,V
+struct Store {
+    dict(K,V) values
+    put(K key,V item) { values[key]=item; return values[key] }
+}
+p=Packet([1,2,3])
+w=p.write(5)
+t=Store({"a":6})
+v=t.put("b",8)
+print(w,p.xs[2],v,t.values["b"])
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"5 5 8 8\n")
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+
+    def test_text_literals_inherit_adjacent_encoding_in_principal_operations(self):
+        self.source("""
+wide(utf16 text) { return "é"+text+"!", text == "abc", "abc"==text }
+utf16 text="abc"
+print(wide(text))
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, "(éabc!, true, true)\n".encode())
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        self.source('bad(utf16 a,str b) { return a+b }\nutf16 a="a"\nprint(bad(a,"b"))')
+        self.command("run", "--require-algebraic-result", status=1)
+
     def test_implicit_receiver_writes_constrain_only_the_target_fields(self):
         self.source("""
 struct Tile {

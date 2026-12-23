@@ -3814,13 +3814,13 @@ static TypeTermId generic_projection(Inference *s, Record *model, const TypeTerm
             value = string(field->type) ? type_fixed_text(s->solver, field->type, dimension, site) :
                 type_fixed_record_list(s->solver, value, dimension, site);
         }
-        fields[count++] = type_field(s->solver, field->name, field->scope, value, writable);
+        fields[count++] = type_field(s->solver, field->name, field->scope, value, writable && !constant_name(field->name));
     }
     return type_record(s->solver, fields, count, nominal, site);
 }
 
-static TypeTermId generic_application(Inference *s, Type pattern, const TypeTermId *formals,
-                                      Module *module, Token *site, unsigned depth) {
+static TypeTermId generic_application_rights(Inference *s, Type pattern, const TypeTermId *formals,
+                                             Module *module, Token *site, unsigned depth, bool writable) {
     if (depth >= PRINCIPAL_DEPTH) error(site, "principal inference type nesting limit reached");
     if (open_table(pattern)) {
         Type item = item_pattern(pattern);
@@ -3846,8 +3846,13 @@ static TypeTermId generic_application(Inference *s, Type pattern, const TypeTerm
         else if (open_type(arg)) args[j] = generic_application(s, arg, formals, module, site, depth + 1);
         else args[j] = concrete_shape(s, arg, module, site, depth + 1);
     }
-    TypeTermId projection = generic_projection(s, model, args, module, site, depth, UNKNOWN, false);
+    TypeTermId projection = generic_projection(s, model, args, module, site, depth, UNKNOWN, writable);
     return type_application(s->solver, model->type, args, app->count, projection, site);
+}
+
+static TypeTermId generic_application(Inference *s, Type pattern, const TypeTermId *formals,
+                                      Module *module, Token *site, unsigned depth) {
+    return generic_application_rights(s, pattern, formals, module, site, depth, false);
 }
 
 static unsigned declared_reasons(const Function *f) {
@@ -3909,8 +3914,15 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
         const TypePattern pattern = f->scheme ? f->scheme->parameters[j] : (TypePattern){0};
         if (j >= visible) scope.parameters[j] = captures[j - visible];
         else if (pattern.variable) scope.parameters[j] = generic_layout(s->solver, pattern.variable, formals, a->name);
-        else if (pattern.application)
-            scope.parameters[j] = generic_application(s, pattern.application, formals, f->module, a->name, depth);
+        else if (pattern.application) {
+            // A mutable ordinary method owns its receiver storage for the
+            // call. Its nominal type arguments stay invariant, while the
+            // field projection must reflect this receiver's local rights.
+            bool writable_receiver = !j && instance_method(f) &&
+                (updates_receiver(f) || (!f->member && !linear(f->receiver->type) && !f->receiver->view_of));
+            scope.parameters[j] = generic_application_rights(s, pattern.application, formals,
+                                                                  f->module, a->name, depth, writable_receiver);
+        }
         else if (pattern.rule && pattern.rule->kind == CALLABLE)
             scope.parameters[j] = callable_shape_formals(s, pattern.rule, f->module, a->name, depth + 1, f->scheme ? formals : NULL);
         else if (pattern.rule) {
