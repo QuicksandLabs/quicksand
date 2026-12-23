@@ -1163,7 +1163,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         bool borrowed = e->function->storage[op->dst].view_list_borrowed_source;
         if (borrowed != e->function->storage[op->a].view_list_borrowed_source) fatal("mixed view list source ownership");
         bool unique = e->function->storage[op->dst].view_list_unique;
-        if (unique != e->function->storage[op->a].view_list_unique || (unique && !transfer && op->a != op->dst))
+        if (unique != e->function->storage[op->a].view_list_unique || (unique && !transfer && op->a != op->dst && !op->inactive))
             fatal("unique view list copy must transfer ownership");
         invoke_helper(e, op, unique ? rt_move_unique_packed : borrowed ? (transfer ? rt_move_packed : rt_copy_packed) :
                                        (transfer ? rt_move_view_list : rt_copy_view_list));
@@ -1222,7 +1222,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (op->pins) preserve_pins(e, op->pins, false);
         address(e, DI, op->dst);
         address(e, SI, op->a);
-        if (destination.unique_owner != source.unique_owner || (destination.unique_owner && !transfer && op->a != op->dst))
+        if (destination.unique_owner != source.unique_owner || (destination.unique_owner && !transfer && op->a != op->dst && !op->inactive))
             fatal("unique scalar list copy must transfer ownership");
         invoke_helper(e, op, destination.unique_owner ? rt_move_unique_packed : (transfer ? rt_move_packed : rt_copy_packed));
         unsigned length = e->function->storage[op->dst].length_reg;
