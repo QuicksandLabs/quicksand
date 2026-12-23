@@ -666,6 +666,15 @@ static bool transfer(Proof *p, Instruction *op) {
         return reservation(p, n * element_bytes(element(type)), &work, NULL) && peak(p, work);
     }
     case VIEW:
+        // A compiler-selected owning snapshot allocates at formation.
+        // The old generic retained view did not; do not undercount the
+        // live source and independent payload in static heap ceilings.
+        if (op->row_slice_plan == SLICE_COPY)
+            return a->extent && make_rows(p, dst, a->layout, a->extent - 1, true);
+        if (op->slice_plan == SLICE_COPY)
+            return a->extent && make_list(p, dst, a->extent - 1, element_bytes(element(type)), true);
+        if (op->row_slice_plan == SLICE_BORROW || op->slice_plan == SLICE_BORROW)
+            return replace_block(p, dst, (Slot){.extent = a->extent, .layout = a->layout});
         forget(a);
         *dst = (Slot){.extent = a->extent, .layout = a->layout};
         return true;

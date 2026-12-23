@@ -217,7 +217,8 @@ static void instruction(Decisions *decisions, Instruction *op) {
     case MOVE_BINDING: case CONSUME: operation = "move ownership"; break;
     case KEEP_ALIVE: operation = "keep borrowed value alive through call"; break;
     case OPEN_VIEW: case BORROW_VIEW: operation = "borrow dynamic view"; break;
-    case VIEW: operation = "borrow sequence view"; break;
+    case VIEW: operation = op->slice_plan == SLICE_COPY || op->row_slice_plan == SLICE_COPY ?
+                           "copy into independent sequence snapshot" : "borrow sequence view"; break;
     case ACQUIRE: operation = "acquire linear resource"; break;
     case ENTER_SCOPE: operation = "enter resource scope"; break;
     case EXIT_SCOPE: operation = "leave resource scope"; break;

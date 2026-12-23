@@ -118,6 +118,30 @@ int64 total=0
 for i in 1..{loops} {{ total+=(int64)inc(p) }}
 print(*p,total,xs[2])
 """, f"{loops+2} {2*loops+loops*(loops+1)//2} {loops+2}\n".encode()),
+        **{f"native-row-snapshot-{layout}": Case(f"""
+struct Row {{ int x; int y }}
+noinline snapshot(int n) {{
+    {layout} xs=[Row(1,2),Row(3,4),Row(5,6)]
+    old=xs[1:]
+    xs[1].x=n
+    return (int64)old[0].x+(int64)xs[1].x
+}}
+int64 total=0
+for i in 1..{loops} {{ total+=snapshot(i) }}
+print(total)
+""", f"{3*loops+loops*(loops+1)//2}\n".encode())
+           for layout in ("aos", "soa", "aosoa(4)")},
+        "native-row-slice-borrow": Case(f"""
+struct Row {{ int x; int y }}
+noinline view(int n) {{
+    aos xs=[Row(1,2),Row(n,4),Row(5,6)]
+    v=xs[1:]
+    return (int64)v[0].x+(int64)v[1].y+(int64)xs[0].x
+}}
+int64 total=0
+for i in 1..{loops} {{ total+=view(i) }}
+print(total)
+""", f"{7*loops+loops*(loops+1)//2}\n".encode()),
         "native-row-print-loan": Case(f"""
 struct Row {{ int x; int y }}
 noinline show(int n) {{

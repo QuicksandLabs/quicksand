@@ -420,7 +420,7 @@ struct Instruction {
     uint8_t encoding : 3;
     bool narrow : 1, owned_text_elements : 1, native_cell : 1, cell_read_alias : 1;
     uint8_t direction : 2, tail : 2, split_result : 1, fixed_condition : 1, test_copy : 1, trial_guard : 1;
-    uint8_t form, cell_type, slice_plan;
+    uint8_t form, cell_type, slice_plan, row_slice_plan;
     bool native_owner_move;
     union {
         int region_boundary;
@@ -655,7 +655,7 @@ struct Instance {
     OutcomeRow outcome_result, outcome_active;
     unsigned typed_return_mask, legacy_custom_mask;
     unsigned outcome_tag_offset, outcome_payload_offset;
-    bool outcome_register, outcome_leaf, native_cell_pointers, has_scalar_slices;
+    bool outcome_register, outcome_leaf, native_cell_pointers, has_scalar_slices, has_row_slices;
     unsigned direct_effects, effects;
     Context *context;
     ContextUse *uses;
@@ -668,7 +668,7 @@ struct Instance {
     uint64_t typed_text_arguments, typed_list_arguments, typed_text_spans, typed_fixed_arguments;
     Dispatch *entry_dispatch;
     Resource *resources;
-    Storage *storage;
+    Storage *storage, *row_plan;
     uint16_t *pin_slots;
     unsigned full_slots, whole_slots, unique_whole_slots, static_text_slots, borrowed_span_words, packed_slots, view_list_slots, unique_packed_slots, header_list_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
     Graph *graph;

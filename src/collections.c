@@ -157,6 +157,7 @@ Ref collection(Check *s, Node *n, Type expected) {
         emit(s, bounds[i]->token, COPY, args + i, bound.slot, 0, bound.type);
     }
     bool encoded = unqualified(base.type) == UTF8 || wide_string(base.type);
+    if (row_record(base.type)) s->instance->has_row_slices = true;
     if ((base.type & LIST) && list_depth(base.type) == 1 && !row_record(base.type)) {
         Type item = element(base.type);
         s->instance->has_scalar_slices |= integer(item) || floating(item) || unqualified(item) == BOOL;

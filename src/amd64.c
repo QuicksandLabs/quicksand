@@ -1441,6 +1441,32 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         store_view(e, op->dst);
         return;
     }
+    if (op->op == VIEW && op->row_slice_plan) {
+        Storage source = e->function->storage[op->a], destination = e->function->storage[op->dst];
+        if (!unique_row_home(source) || (op->row_slice_plan == SLICE_BORROW ? !row_span_home(destination) : !unique_row_home(destination)) ||
+            e->function->call_stack_bytes < 16 || e->temporary_stack)
+            fatal("native row slice escaped its static plan");
+        adjust_frame(e, 16, true);
+        e->temporary_stack = 16;
+        for (unsigned j = 0; j < 2; ++j) {
+            load_scalar(e, AX, op->b + (int)j);
+            encode(e, 0x48, 0x89);
+            address_bytes(e, SP, AX, j * sizeof(uint64_t));
+        }
+        if (op->reasons) location(e, op->token);
+        runtime_context(e, op);
+        row_literal_data(e, source.row_layout);
+        move_scalar(e, 9, DX, false);
+        address(e, SI, op->dst);
+        address(e, DX, op->a);
+        encode(e, 0x48, 0x89, 0xe1);
+        load_constant(e, 8, (unsigned)op->imm);
+        invoke_helper(e, op, op->row_slice_plan == SLICE_COPY ? rt_snapshot_unique_rows : rt_view_unique_aos_rows);
+        adjust_frame(e, 16, false);
+        e->temporary_stack = 0;
+        if (op->reasons) check(e, op->target);
+        return;
+    }
     if (op->native_owner_move) {
         Storage dst = e->function->storage[op->dst], src = e->function->storage[op->a];
         if (op->op != COPY || !dst.list_home || !src.list_home || !dst.unique_owner || !src.unique_owner ||
@@ -1511,7 +1537,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             encode(e, 0x48, 0x89, 0xe2);
         }
         load_constant(e, 9, (unsigned)op->imm);
-        invoke_helper(e, op, row_read ? (op->op == ROW_REMOVE ? rt_remove_unique_row : rt_read_unique_row) :
+        invoke_helper(e, op, row_read ? (op->op == ROW_REMOVE ? rt_remove_unique_row :
+                                        row_span_home(e->function->storage[owner]) ? rt_read_aos_row_span : rt_read_unique_row) :
                                        (op->op == ROW_INSERT ? rt_insert_unique_row : rt_write_unique_row));
         if (row_read) {
             if (op->reasons) {
@@ -1679,7 +1706,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     if (op->op == COPY && e->function->storage[op->dst].borrowed_list &&
         native_row_home(e->function->storage[op->dst])) {
-        if (!unique_row_home(e->function->storage[op->a])) fatal("row loan requires proven local owner");
+        if (!unique_row_home(e->function->storage[op->a]) &&
+            !(row_span_home(e->function->storage[op->a]) && row_span_home(e->function->storage[op->dst])))
+            fatal("row loan requires proven local owner or stable span");
         unsigned src = displacement(e, op->a), dst = displacement(e, op->dst);
         frame_access(e, 0x8b, AX, src);
         frame_access(e, 0x8b, DX, src + 8);

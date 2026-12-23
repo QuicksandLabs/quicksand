@@ -87,6 +87,11 @@ static inline bool native_row_home(Storage slot) {
     return unique_row_home(slot) || (slot.list_home && slot.borrowed_list && !slot.packed);
 }
 
+static inline bool row_span_home(Storage slot) {
+    return native_row_home(slot) && slot.borrowed_list && slot.slice_home;
+}
+
+
 
 void require_row(Token *site, Record *r);
 char *row_layout_data(Check *s, Token *site, Record *r, uint8_t policy);

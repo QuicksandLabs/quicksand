@@ -1142,6 +1142,11 @@ static void instance_key(Program *p, Instance *i) {
     unsigned index = 0;
     for (Instruction *op = i->first; op; op = op->next, ++index) {
         if (!op->native || op->reasons || op->inactive || op->target || op->callee) unlocated = false;
+        if (op->row_slice_plan) {
+            unsigned slice[] = {index, op->row_slice_plan, op->dst, op->a};
+            hash_string(&h, "native-row-slice");
+            hash_bytes(&h, slice, sizeof(slice));
+        }
         if (op->native_owner_move) {
             unsigned move[] = {index, op->dst, op->a};
             hash_string(&h, "native-unique-order-move");

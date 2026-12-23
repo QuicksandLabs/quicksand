@@ -983,3 +983,14 @@ def exchangeOrderOwners (a b : Nat) : Option (Option Nat × Option Nat × Option
 theorem nativeOrderExchange (a b : Nat) :
     exchangeOrderOwners a b = some (some b, some a, none) := by
   rfl
+
+-- An AoS view begins at first*pitch and uses a pointer plus a count.
+-- Every valid field access stays in the original contiguous allocation.
+theorem nativeAoSRowSliceFits (first count row length pitch offset bytes : Nat)
+    (window : first + count ≤ length) (index : row < count)
+    (field : offset + bytes ≤ pitch) :
+    (first + row) * pitch + offset + bytes ≤ length * pitch := by
+  have h : (first + row + 1) * pitch ≤ length * pitch :=
+    Nat.mul_le_mul_right pitch (by omega)
+  rw [Nat.add_mul, Nat.one_mul] at h
+  omega

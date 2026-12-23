@@ -3832,6 +3832,20 @@ static void unique_plain_rows(State *s, unsigned block) {
         assert(scalar_cell_bits(data + plain_row_column(layout, capacity, j, 1), F64) == bits_real((double)k + .5));
         assert(scalar_cell_bits(data + plain_row_column(layout, capacity, j, 2), U16) == k + 3);
     }
+    PackedList snapshot = {0};
+    int64_t window[] = {28,31};
+    assert(!rt_snapshot_unique_rows(s, &snapshot, &list, window, 0, layout));
+    assert(snapshot.length == 3 && snapshot.allocation != list.allocation);
+    uint64_t snapshot_item[3] = {0};
+    assert(!rt_read_unique_row(s, snapshot_item, &snapshot, 0, layout, 0) && snapshot_item[0] == 5971);
+    assert(!rt_read_unique_row(s, snapshot_item, &snapshot, 2, layout, 0) && snapshot_item[0] == 5969);
+    rt_drop_unique_packed(&snapshot);
+    if (block == 1) {
+        BorrowedSpan view = {0};
+        assert(!rt_view_unique_aos_rows(s, &view, &list, window, 0, layout));
+        assert(view.length == 3 && view.data == packed_data(&list) + 28 * layout->pitch);
+        assert(!rt_read_aos_row_span(s, snapshot_item, &view, 2, layout, 0) && snapshot_item[0] == 5969);
+    }
     PackedList order = {0};
     assert(!rt_new_unique_order(s, &order, &list, 1));
     assert(order.length == list.length);

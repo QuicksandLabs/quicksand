@@ -39,8 +39,10 @@ print(other[0].a, other[-1].k, xs[256])
                 self.source(source.replace("LAYOUT", layout))
                 lower = self.command("lower").stdout
                 self.assertEqual(lower.count(b"indexed field store"), 11)
-                self.assertEqual(lower.count(b"indexed field load"), 22)
-                self.assertIn(b"rt_rows_get", lower)
+                self.assertEqual(lower.count(b"indexed field load"), 24)
+                self.assertIn(b"read plain aggregate through native scalar row packet", lower)
+                self.assertIn(b"independent native row snapshot", lower)
+                self.assertNotIn(b"rt_rows_get", lower)
                 for target in ("v1", "v2", "v3"):
                     result = self.command("run", "--target=" + target)
                     self.assertEqual(result.stdout.decode(), expected)
@@ -243,6 +245,61 @@ print(xs[0].x, xs[0].y, xs[1].x, xs[1].y)
                 self.assertEqual(report.count(b"native indexed field store, statically unique row owner"), 6)
                 self.assertNotIn(b"rt_rows_get", report)
                 self.assertNotIn(b"copy on write", report)
+
+    def test_native_plain_row_slice_snapshot_keeps_layout_and_source(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.source(f"""
+struct Row {{ int x; double y }}
+n=read_int(stdin)
+{layout} xs=[Row(1,2.5),Row(3,4.5),Row(5,6.5)]
+ys=xs[n:]
+xs[1].x=99
+ys[0].y=17.25
+print(ys[0],ys[-1],xs[1],xs.len(),ys.len())
+""")
+                for target in ("v1", "v3"):
+                    self.assertEqual(self.command("run", "--target="+target, stdin=b"1\n").stdout,
+                        b"Row(x=3, y=17.25) Row(x=5, y=6.5) Row(x=99, y=4.5) 3 2\n")
+                    self.assertIn(b"OutOfBounds",self.command("run", "--target="+target, stdin=b"-1\n",status=1).stderr)
+                    asm=self.command("build","--asm","--no-cache","--target="+target).stdout
+                    self.assertIn(b"<rt_snapshot_unique_rows>", asm)
+                    self.assertNotIn(b"<rt_rows_", asm)
+                    self.assertNotIn(b"<rt_view>", asm)
+                    self.assertIn(b"independent native row snapshot, source layout preserved", self.command("lower","--target="+target).stdout)
+
+    def test_native_aos_read_only_slice_borrows_pointer_and_count(self):
+        self.source("""
+struct Row { int x; double y }
+n=read_int(stdin)
+aos xs=[Row(1,2.5),Row(3,4.5),Row(5,6.5)]
+ys=xs[n:]
+print(ys[0],ys[-1],ys.len(),xs[1])
+""")
+        for target in ("v1", "v3"):
+            self.assertEqual(self.command("run","--target="+target,stdin=b"1\n").stdout,
+                             b"Row(x=3, y=4.5) Row(x=5, y=6.5) 2 Row(x=3, y=4.5)\n")
+            asm=self.command("build","--asm","--no-cache","--target="+target).stdout
+            self.assertIn(b"<rt_view_unique_aos_rows>",asm)
+            self.assertIn(b"<rt_read_aos_row_span>",asm)
+            self.assertNotIn(b"<rt_snapshot_unique_rows>",asm)
+            self.assertNotIn(b"<rt_rows_",asm)
+
+    def test_native_row_snapshot_is_charged_at_formation(self):
+        source="""
+struct Row { int x; int y }
+noinline work(int i) heap(48) {
+    aos xs=[Row(1,2),Row(3,4)]
+    ys=xs[:]
+    if i>0 { xs[0].x=9 }
+    return ys[0].x+xs[0].x
+}
+print(work(1))
+"""
+        self.source(source)
+        self.assertEqual(self.command("run",status=1).stderr,b"err at line 5: OutOfMemory\n")
+        self.reject(source.replace("heap(48)","heap(48, static)"),"exceeds heap")
+        self.output(source.replace("heap(48)","heap(256, static)"),"10\n")
 
     def test_read_only_row_print_loans_end_before_mutation(self):
         for layout in LAYOUTS:
