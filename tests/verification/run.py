@@ -23,7 +23,7 @@ INVENTORY = (
     ("Type, effect and ownership checking", "Conformance and negative tests; Lean soundness model for variable-edge propagation, exact dimension equality, fixed-input guard contract and idempotent admission; bounded C production relation-row mark/read and nonaliasing, positional spread arity bounds, named output assignment masks, outcome forwarding/replacement bits and quantity point-operation rules, Lean ordered tuple-label compatibility, continuing-branch definite assignment and latent task outcomes; Lean borrow qualifier preservation and bounded C shared pointer-type projection; copy snapshot frontier arithmetic", "Refine the complete C solver, shape decomposition, defaulting, effects, ownership and source soundness against the model"),
     ("Numeric semantics and range analysis", "Lean arithmetic models, replay, bounded C division harness",
      "Relate all IR transfers and emitted arithmetic to the source model"),
-    ("Native instruction selection and code layout", "Bounded C encoding and relocation harnesses; EVA and WP relocation checks",
+    ("Native instruction selection and code layout", "Bounded C encoding and relocation harnesses; EVA and WP checks of three byte-pointer/direct-call relocation functions",
      "Prove register assignment, complete lowering, ELF assembly and cross-target execution"),
     ("Independent final x86-64 image", "Optional pinned Rattle ELF parser and decoder; kernel-checked exact canonical literal, closed checked arithmetic and positive-int noinline identity, checked increment, binary sum and conditional minimum source/image certificates and conditional total model execution theorem; portable decoding, movable loaded mapping, one or three mapped stack words, actual nested CALL/RET, ADD/MOVSXD, CMP/JGE/JMP and Linux exit syscall; malformed and wrong-result rejection",
      "Discharge initial stack growth and environmental assumptions, extend beyond these restricted source and control-flow fragments, and prove compiler correctness; C16 remains open"),
@@ -149,7 +149,8 @@ def commands(tool, large):
         yield [*FRAMAC, "-eva", "-eva-precision", "2", "-eva-slevel", "64",
                "-warn-unsigned-overflow", "tests/verification/text_repeat_contract.c"]
     elif tool == "wp":
-        yield [*FRAMAC, "-wp", "-wp-rte", "-wp-split", "-wp-par", "2", "-wp-fct",
+        yield [*FRAMAC, "-wp", "-wp-rte", "-rte-no-pointer-call", "-no-warn-unaligned-pointer",
+               "-wp-split", "-wp-par", "2", "-wp-fct",
                "write_encoded32,put_displacement32,put_relative32", "-wp-prover", "qed,z3",
                "-wp-timeout", "20", "-wp-cache", "update", "-wp-cache-dir", "build/wp-cache", RELOCATION]
 

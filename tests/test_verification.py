@@ -403,6 +403,15 @@ class Verification(unittest.TestCase):
             tool.write_bytes(bytes(elf) + b"modified")
             self.assertIsNone(cache.key(command))
 
+    def test_wp_relocation_scope_matches_byte_pointer_direct_calls(self):
+        command, = commands("wp", False)
+        self.assertIn("-wp-rte", command)
+        self.assertIn("-rte-no-pointer-call", command)
+        self.assertIn("-no-warn-unaligned-pointer", command)
+        self.assertEqual(command[command.index("-wp-fct") + 1],
+                         "write_encoded32,put_displacement32,put_relative32")
+        self.assertEqual(command[-1], "tests/verification/relocation.c")
+
     def test_wp_blocks_explicitly_if_local_solver_socket_is_unavailable(self):
         work = ("wp", ["frama-c", "-wp", "relocation.c"], False)
         with patch("verification.run.socket.socket", side_effect=PermissionError("blocked")), \
