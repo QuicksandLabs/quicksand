@@ -2404,6 +2404,23 @@ static void compact_slices(void) {
 }
 
 static void borrowed_subviews(void) {
+    unsigned char raw[9 * 8] = {0};
+    BorrowedSubview *const windows[] = {
+        rt_view_borrowed_contiguous8, rt_view_borrowed_contiguous16,
+        rt_view_borrowed_contiguous32, rt_view_borrowed_contiguous64
+    };
+    for (unsigned j = 0; j < 4; ++j) {
+        size_t width = (size_t)1 << j;
+        BorrowedSpan source = {raw, 9}, span = {0};
+        State state = {0};
+        const int64_t bounds[] = {2, 6}, empty[] = {2, 2}, invalid[] = {-1, 6};
+        assert(!windows[j](&state, &span, &source, bounds, 0));
+        assert(span.data == raw + 2 * width && span.length == 4);
+        assert(!windows[j](&state, &span, &source, empty, 0));
+        assert(span.data == raw && !span.length);
+        assert(windows[j](&state, &span, &source, invalid, 0) == PANIC);
+        assert(span.data == raw && !span.length);
+    }
     int32_t cells[] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
     BorrowedSpan root = {(const unsigned char *)cells, 9};
     Value generic = {.bits = (uintptr_t)cells, .length = 9, .stride = 4};
@@ -2418,7 +2435,7 @@ static void borrowed_subviews(void) {
                 BorrowedSpan result = root;
                 Value old = {0};
                 int status = rt_view_words(&ref, &old, &generic, bounds, options);
-                assert(rt_view_borrowed_contiguous(&state, &result, &result, bounds, options) == status);
+                assert(rt_view_borrowed_contiguous32(&state, &result, &result, bounds, options) == status);
                 State words = {0};
                 BorrowedSpan actual = root;
                 assert(rt_view_borrowed_words(&words, &actual, root.data, root.length, bounds, options) == status);

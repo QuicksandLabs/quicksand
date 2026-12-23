@@ -587,7 +587,9 @@ void rt_drop_unique_packed(PackedList *list);
 void rt_move_unique_packed(PackedList *dst, PackedList *src);
 void rt_release_unique_packed_frame(const void *slots, size_t count);
 int rt_new_slice(State *s, PackedSlice *dst, unsigned info);
-int rt_view_borrowed_contiguous(State *, BorrowedSpan *, const BorrowedSpan *, const int64_t *, unsigned);
+typedef int BorrowedSubview(State *, BorrowedSpan *, const BorrowedSpan *, const int64_t *, unsigned);
+BorrowedSubview rt_view_borrowed_contiguous8, rt_view_borrowed_contiguous16,
+                rt_view_borrowed_contiguous32, rt_view_borrowed_contiguous64;
 int rt_view_borrowed_words(State *, BorrowedSpan *, const unsigned char *, size_t, const int64_t *, unsigned);
 #define DECLARE_PACKED_SEARCH(name) \
 int64_t rt_index_packed_##name(State *, const unsigned char *, size_t, uint64_t); \

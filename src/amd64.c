@@ -2930,7 +2930,13 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (reserve) encode(e, 0x48, 0x89, 0xe1);
         else address(e, CX, op->b);
         load_constant(e, 8, (unsigned)op->imm);
-        invoke_helper(e, op, rt_view_borrowed_contiguous);
+        unsigned width = source.slice_width;
+        size_t routine = width == 1 ? rt_view_borrowed_contiguous8 :
+                         width == 2 ? rt_view_borrowed_contiguous16 :
+                         width == 4 ? rt_view_borrowed_contiguous32 :
+                         width == 8 ? rt_view_borrowed_contiguous64 : 0;
+        if (!routine) fatal("invalid static borrowed element width");
+        invoke_helper(e, op, routine);
         adjust_frame(e, reserve, false);
         e->temporary_stack = 0;
         check(e, op->target);
