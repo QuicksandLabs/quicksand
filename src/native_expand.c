@@ -601,6 +601,7 @@ static void expand_instance(Program *program, Instance *instance) {
     body->typed_table_arguments = instance->typed_table_arguments;
     body->sizes = instance->sizes;
     body->typed_list_result = instance->typed_list_result;
+    body->typed_table_result = instance->typed_table_result;
     body->profile = instance->profile;
     Expansion e = {.output = output};
     if (program->coverage) e.coverage = cover_plan(program->coverage, instance);

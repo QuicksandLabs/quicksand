@@ -3285,9 +3285,11 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         }
         return;
     case FINISH:
-        if (op->a && e->function->typed_list_result) {
+        if (op->a && (e->function->typed_list_result || e->function->typed_table_result)) {
             Storage source = e->function->storage[op->a];
-            if (!source.list_home || source.borrowed_list || source.slice_home) fatal("invalid packed list result");
+            if (!source.list_home || source.borrowed_list || source.slice_home) fatal("invalid packed collection result");
+            if (e->function->typed_table_result && (!source.unique_owner || native_table_home(source) != e->function->result))
+                fatal("native table result is not a unique owner");
             if (op->pins) preserve_pins(e, op->pins, false);
             result_address(e);
             encode(e, 0x48, 0x85, 0xf6);
@@ -3295,7 +3297,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             branch(e, 0x84, discard);
             encode(e, 0x48, 0x89, 0xf7);
             address(e, SI, op->a);
-            helper(e, rt_move_packed);
+            helper(e, e->function->typed_table_result ? rt_move_unique_packed : rt_move_packed);
             mark(e, discard);
             if (op->pins) preserve_pins(e, op->pins, true);
         } else if (op->a && e->function->typed_text_result) {
@@ -3559,7 +3561,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             }
             runtime_context(e, op);
             if (!op->callee->typed_register_result) {
-                if ((op->callee->typed_text_result || op->callee->typed_list_result) && !op->dst) load_constant(e, SI, 0);
+                if ((op->callee->typed_text_result || op->callee->typed_list_result || op->callee->typed_table_result) && !op->dst) load_constant(e, SI, 0);
                 else address(e, SI, op->dst);
             }
             if (op->callee->typed_register_arguments) {

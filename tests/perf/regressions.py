@@ -358,6 +358,24 @@ int64 total=0
 for i in 1..{loops} {{total+=(int64)forward(d,i & 3)}}
 print(total,d.len())
 """,f"{sum(2+(i&3)+4 for i in range(1,loops+1))} 4\n".encode()),
+        "native-table-owned-result-call": Case(f"""
+noinline make(int n) {{d={{1:n,2:n+1}};return d}}
+noinline forward(int n) {{return make(n)}}
+int64 total=0
+for i in 1..{loops} {{
+    d=forward(i)
+    d[2]=i*2
+    total+=(int64)(d[1]??0)+(int64)(d[2]??0)
+}}
+print(total)
+""",f"{3*loops*(loops+1)//2}\n".encode()),
+        "native-table-copy-call": Case(f"""
+noinline duplicate(dict(int,int) src,int value) {{d=copy(src);d[1]=value;return d}}
+src={{1:2,2:3}}
+int64 total=0
+for i in 1..{loops} {{d=duplicate(src,i);total+=(int64)(d[1]??0)}}
+print(total,src[1]??0)
+""",f"{loops*(loops+1)//2} 2\n".encode()),
         "native-table-static-alias": Case(f"""
 dict(int,int64) d={{}}
 for i in 1..{loops} {{d[i]=(int64)i*2}}

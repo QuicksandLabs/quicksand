@@ -687,6 +687,60 @@ print(length(d),length(e),find(1,d),find(7,e),both(d,d),forward(d,2),sumset(s),s
             for helper in (b"<rt_table_",b"<rt_copy>",b"<rt_drop>",b"<rt_copy_packed>"):
                 self.assertNotIn(helper,asm)
 
+    def test_native_table_read_only_algebra_and_copy_across_calls(self):
+        self.source("""
+noinline bool equal(dict(int,int) a,dict(int,int) b) {return a==b}
+noinline values(dict(int,int) d) {return d.values().sum()}
+noinline changed(dict(int,int) d) {e=copy(d);e[1]=9;return (e[1]??0)+(d[1]??0)}
+noinline union_size(set(int) a,set(int) b) {return a.union(b).len()}
+noinline update_value(dict(int,int) d) {v={1:90};v.update(d);return v[2]??0}
+a={1:2,2:3}
+b={1:2,2:4}
+x={1,2}
+y={2,3}
+print(equal(a,a),equal(a,b),values(a),changed(a),union_size(x,y),update_value(a),a)
+""")
+        for target in ("v1","v3"):
+            self.assertEqual(self.command("run","--target="+target).stdout,
+                             b"true false 5 11 3 3 {1: 2, 2: 3}\n")
+            asm=self.command("build","--asm","--no-cache","--target="+target).stdout
+            for helper in (b"<rt_equal_unique_table>",b"<rt_collect_unique_table>",b"<rt_clone_unique_table>",
+                           b"<rt_combine_unique_table>",b"<rt_update_unique_table>"):
+                self.assertIn(helper,asm)
+            self.assertNotIn(b"<rt_table_",asm)
+            self.assertNotIn(b"<rt_copy>",asm)
+
+    def test_native_table_unique_result_and_forwarding(self):
+        self.source("""
+noinline make() {return {1:2,2:4}}
+noinline build(int n) {d={1:n};d[2]=n+1;return d}
+noinline forward(int n) {return build(n)}
+noinline copy_changed(dict(int,int) d) {e=copy(d);e[1]=9;return e}
+d=make()
+e=forward(5)
+f=copy_changed(d)
+f[2]=7
+_=build(22)
+print(d,e,f)
+""")
+        for target in ("v1","v3"):
+            self.assertEqual(self.command("run","--target="+target).stdout,
+                             b"{1: 2, 2: 4} {1: 5, 2: 6} {1: 9, 2: 7}\n")
+            self.assertGreaterEqual(self.command("lower","--target="+target).stdout.count(
+                b"unique native table result"),5)
+            asm=self.command("build","--asm","--no-cache","--target="+target).stdout
+            self.assertIn(b"<rt_move_unique_packed>",asm)
+            for helper in (b"<rt_table_",b"<rt_move_packed>",b"<rt_copy>",b"<rt_drop>"):
+                self.assertNotIn(helper,asm)
+        self.output("""
+noinline choose(int n) {if n==0 {dict(int,int) d={};return d};return {n:n+1}}
+d=choose(0)
+e=choose(2)
+d[1]=9
+print(d,e)
+""","{1: 9} {2: 3}\n")
+        self.assertIn(b"unique native table result",self.command("lower").stdout)
+
     def test_native_flat_table_read_only_call_abi(self):
         self.source("""
 noinline double get(FlatDict(float,double) d,float k) {return d[k]??-1.0}
