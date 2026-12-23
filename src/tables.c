@@ -274,6 +274,10 @@ Ref table_method(Check *s, Node *n, Ref table) {
         Type expected = n->b && literal(n->b->a) ? table_key(table.type) : UNKNOWN;
         return table_lookup(s, site, table, argument(s, n, expected), LOOKUP_VALUE);
     }
+    if (item && is(site, "items")) {
+        if (n->b) error(site, "expected no arguments");
+        return table_items(s, n, table);
+    }
     if (item && (is(site, "values") || is(site, "keys"))) {
         if (n->b) error(site, "expected no arguments");
         return table_column_list(s, site, table, is(site, "values"));

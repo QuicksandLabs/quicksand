@@ -2,3 +2,4 @@ ash 1
 elm 2
 oak 3
 [(oak, 3), (elm, 2), (ash, 1)]
+[(fir, 2)]
