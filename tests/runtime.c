@@ -799,6 +799,22 @@ static void integer_input(State *s) {
     rt_catch(s, NULL);
     assert(rt_fma_native(s, bits_real(1.5), bits_real(2.0), bits_real(0.25), F64) == bits_real(3.25));
     assert(!s->heap);
+    uint64_t available = rt_available_native(s);
+    assert(available >= 1 && available <= THREAD_CORES && !s->heap);
+    result = rt_random_native(s);
+    if (result.reason == R_OK)
+        assert(result.bits == (uint64_t)(int64_t)(int32_t)result.bits);
+    else {
+        assert(result.reason == E_RANDOM && s->problem == E_RANDOM);
+        rt_catch(s, NULL);
+    }
+    result = rt_time_native(s, 0, HOST_MONOTONIC);
+    assert(result.reason == R_OK && result.bits <= INT64_MAX && !s->heap);
+    result = rt_time_native(s, 0, HOST_SLEEP);
+    assert(result.reason == R_OK && !result.bits && !s->heap);
+    result = rt_time_native(s, UINT64_MAX, HOST_SLEEP);
+    assert(result.reason == P_OVERFLOW && s->problem == P_OVERFLOW && !s->heap);
+    rt_catch(s, NULL);
 }
 
 static void whole_input(State *s) {

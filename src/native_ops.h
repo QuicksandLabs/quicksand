@@ -39,6 +39,11 @@ static inline bool typed_scalar_kernel(const Instruction *op) {
            (op->op == INTRINSIC && (op->imm >> 8) == SOFTWARE_MULTIPLY_ADD);
 }
 
+static inline bool typed_runtime_scalar(const Instruction *op) {
+    return op->op == CPU_HERE || op->op == THREAD_AVAILABLE ||
+           op->op == RANDOM_VALUE || op->op == TIME_SLOT;
+}
+
 static inline bool typed_scalar_print(const Instruction *op) {
     Type type = (Type)op->imm;
     return op->op == PRINT && !(op->imm & END_PRINT) &&

@@ -505,7 +505,6 @@ int rt_task_await(State *s, Value *out, Value *handle);
 #ifdef QS_THREADS
 int rt_thread_parallel(State *s, Value *dst, Value *args, Entry fn, uint64_t layout, uint64_t plan);
 bool publish_value(Value value);
-void rt_available(State *s, Value *dst);
 void *worker_map(State *s, size_t bytes);
 void worker_unmap(State *s, void *ptr, size_t bytes);
 bool publish_rows(Allocation *p, const RowLayout *layout);
@@ -519,6 +518,10 @@ static inline State *heap_root(State *s) {
     return s->root ? s->root : s;
 }
 #endif
+uint64_t rt_available_native(State *s);
+uint64_t rt_cpu_here_native(State *s, unsigned field);
+ScalarNumber rt_random_native(State *s);
+ScalarNumber rt_time_native(State *s, uint64_t input, unsigned kind);
 void release(Value v);
 void release_rows(Allocation *p, const RowLayout *layout);
 void rt_release_reason_payload(const ReasonPayload *reason);

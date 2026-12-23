@@ -2986,6 +2986,38 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (length) frame_access(e, 0x8b, length, displacement(e, op->dst) + 16);
         return;
     }
+    if (typed_runtime_scalar(op)) {
+        if (op->op == TIME_SLOT) {
+            if (op->a) load_scalar(e, SI, op->a);
+            else load_constant(e, SI, 0);
+        }
+        runtime_context(e, op);
+        size_t routine;
+        switch (op->op) {
+        case CPU_HERE:
+            load_constant(e, SI, (unsigned)op->imm);
+            routine = rt_cpu_here_native;
+            break;
+        case THREAD_AVAILABLE: routine = rt_available_native; break;
+        case RANDOM_VALUE:
+            location(e, op->token);
+            routine = rt_random_native;
+            break;
+        case TIME_SLOT:
+            location(e, op->token);
+            load_constant(e, DX, (unsigned)op->imm);
+            routine = rt_time_native;
+            break;
+        default: fatal("invalid native runtime scalar");
+        }
+        invoke_helper(e, op, routine);
+        if (op->op == RANDOM_VALUE || op->op == TIME_SLOT) {
+            encode(e, 0x85, 0xd2);
+            branch(e, 0x85, op->target);
+        }
+        if (op->dst) store_scalar(e, op->dst, AX);
+        return;
+    }
     if (typed_scalar_kernel(op)) {
         load_scalar(e, SI, op->a);
         runtime_scalar_context(e, op, op->b, op->c);
@@ -3148,14 +3180,14 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         [POINTER_GET] = rt_project_get, [POINTER_SET] = rt_project_set,
         [FAIL] = rt_fail, [CATCH] = rt_catch,
         [EXTEND] = rt_extend, [INSERT] = rt_insert, [REMOVE] = rt_remove,
-        [INPUT] = rt_input, [OPEN_VIEW] = rt_open_view, [RANDOM_VALUE] = rt_random, [TIME_SLOT] = rt_time_slot,
+        [INPUT] = rt_input, [OPEN_VIEW] = rt_open_view,
         [VIEW_LIST] = rt_view_list, [VIEW_AT] = rt_view_at,
         [ROW_NEW] = rt_rows_new, [ROW_CLEAR] = rt_rows_clear, [ROW_CLONE] = rt_rows_clone,
         [ROW_GET] = rt_rows_get, [ROW_SET] = rt_rows_set, [ROW_APPEND] = rt_rows_append,
         [ROW_EXTEND] = rt_rows_extend, [ROW_INSERT] = rt_rows_insert, [ROW_REMOVE] = rt_rows_remove,
         [ROW_REVERSE] = rt_rows_reverse, [ROW_ORDER] = rt_rows_order, [ROW_SORT] = rt_rows_sort,
         [SCHED_OPEN] = rt_scheduler_open, [SCHED_CLOSE] = rt_scheduler_close, [TASK_AWAIT] = rt_task_await,
-        [CPU_HERE] = rt_cpu_here, [THREAD_AVAILABLE] = rt_available, [PAR_UNIQUE] = rt_parallel_unique,
+        [PAR_UNIQUE] = rt_parallel_unique,
         [ENTER_SCOPE] = rt_enter_scope, [EXIT_SCOPE] = rt_exit_scope, [CHARGE_WORK] = rt_charge_work,
         [TAIL_DEPTH] = rt_tail_depth,
         [DB_NEW] = rt_db_new, [DB_BEGIN] = rt_db_begin, [DB_COMMIT] = rt_db_commit,
@@ -3641,7 +3673,6 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     case TEXT: case TEXT16: case COMPARE: case SUBSTRING: case POINTER_EQUAL:
     case OPEN_NODES: case CLOSE_NODES: case NODE_FREE: case ARENA_RESET:
     case NODE_READ_VALUE: case NODE_WRITE_VALUE:
-    case INTRINSIC: case CPU_HERE: case THREAD_AVAILABLE:
         status = false;
         break;
     default: break;

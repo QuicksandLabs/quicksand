@@ -1,12 +1,14 @@
 #include "runtime.h"
 
-int rt_random(State *s, Value *dst) {
+ScalarNumber rt_random_native(State *s) {
     int32_t result;
     long n;
     do n = linux_call(318, (long)(uintptr_t)&result, sizeof(result), 0, 0, 0, 0); while (n == -4);
-    if (n != (long)sizeof(result)) return failure(s, E_RANDOM);
-    replace(dst, number((uint64_t)(int64_t)result));
-    return OK;
+    if (n != (long)sizeof(result)) {
+        failure(s, E_RANDOM);
+        return (ScalarNumber){.reason = E_RANDOM};
+    }
+    return (ScalarNumber){.bits = (uint64_t)(int64_t)result};
 }
 
 _Static_assert(sizeof(WorkBudget) == SLOT_SIZE, "native work budget scope layout");

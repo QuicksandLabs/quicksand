@@ -3014,6 +3014,9 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 touch(&ranges[op->b], pc, block, weight, false);
                 touch(&ranges[op->c], pc, block, weight, false);
                 touch(&ranges[op->dst], pc, block + 1, weight, true);
+            } else if (typed_runtime_scalar(op)) {
+                if (op->a) touch(&ranges[op->a], pc, block, weight, false);
+                if (op->dst) touch(&ranges[op->dst], pc, block + 1, weight, true);
             } else if (typed_integer_input(op)) {
                 if (op->a) {
                     if (whole_text) ranges[op->a].text_use = true;
@@ -4169,7 +4172,7 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
         case UNIT_SCALE:
             if (!typed_unit_scale(op)) return false;
             break;
-        case POWER_MOD:
+        case POWER_MOD: case CPU_HERE: case THREAD_AVAILABLE: case RANDOM_VALUE: case TIME_SLOT:
             break;
         case PARSE_INT:
             if (!whole_storage(fn, op->a) || (op->b && !whole_storage(fn, op->b))) return false;
