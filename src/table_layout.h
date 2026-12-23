@@ -61,7 +61,7 @@ static inline TableStorage static_text_table_storage(Type type, uint32_t capacit
     if (!(type & FLAT_TABLE)) keys += capacity * sizeof(uint32_t) + dead_bytes(capacity);
     size_t values = keys + capacity * sizeof(uint64_t);
     Type item = table_item(type);
-    return (TableStorage){0, keys, values, values + (item ? capacity * element_bytes(item) : 0)};
+    return (TableStorage){0, keys, values, values + (item ? (size_t)capacity * element_bytes(item) : 0)};
 }
 
 #endif

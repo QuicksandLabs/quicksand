@@ -60,6 +60,55 @@ print(d.len(),d[utf16("hé😀")]??-1,d.pop(utf16("x"))??-1,utf16("x") in d)
         self.assertTrue(b"<rt_put_static_text_table>" not in asm)
         self.assertTrue(b"<rt_table_put>" in asm)
 
+    def test_native_static_key_origins_and_read_only_dynamic_lookup(self):
+        self.source("""
+mut dict(str,int) d={}
+let n=read_int(stdin)
+let k="a" if n<0 else "b"
+let alias=k
+d[k]=3
+d[alias]=7
+print(d)
+print(d[alias]??-1)
+""")
+        for number,key in ((b"1\n",b"b"),(b"-1\n",b"a")):
+            self.assertEqual(self.command("run",stdin=number).stdout,b"{"+key+b": 7}\n7\n")
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertTrue(b"<rt_put_static_text_table>" in asm)
+        self.assertTrue(b"<rt_get_static_text_table>" in asm)
+        self.assertTrue(b"<rt_table_" not in asm)
+        for source,data,expected,helper in (
+            ('d={"1":10,"2":20}\nprint(d[str(read_int(stdin))] ?? -1)',b"2\n",b"20\n",b"<rt_unique_format_whole_integer>"),
+            ('d={"foo":10,"bar":20}\nprint(d[read_line(stdin)] ?? -1)',b"foo\n",b"10\n",b"<rt_unique_input_whole>"),
+            ('d={"foo":10,"bar":20}\nprint(d[read_line(stdin)] ?? -1)',b"baz\n",b"-1\n",b"<rt_unique_input_whole>"),
+        ):
+            with self.subTest(source=source,data=data):
+                self.source(source)
+                self.assertEqual(self.command("run",stdin=data).stdout,expected)
+                asm=self.command("build","--asm","--no-cache").stdout
+                self.assertTrue(b"<rt_get_static_text_table>" in asm)
+                self.assertTrue(b"<rt_table_" not in asm)
+                self.assertTrue(helper in asm)
+
+    def test_native_static_keys_read_iterate_remove_without_descriptors(self):
+        self.source("""
+let d={"one":1,"two":2,"three":3}
+for k,v in d.items() {print(k,k.len(),v,d[k]??-1)}
+let a={"a","bb","ccc"}
+for k in a { print(k,k.len(),"a" in a) }
+mut b={"a","bb","ccc"}
+b.remove("bb")
+b.discard("zzz")
+print(b)
+""")
+        expected=b"one 3 1 1\ntwo 3 2 2\nthree 5 3 3\na 1 true\nbb 2 true\nccc 3 true\n{a, ccc}\n"
+        self.assertEqual(self.command("run").stdout,expected)
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertTrue(b"<rt_read_static_text_table>" in asm)
+        self.assertTrue(b"<rt_step_static_text_table>" in asm)
+        self.assertTrue(b"<rt_remove_static_text_table>" in asm)
+        self.assertTrue(b"<rt_table_" not in asm)
+
     def test_native_scalar_table_core_operations(self):
         for table in ("dict", "FlatDict"):
             with self.subTest(table=table):

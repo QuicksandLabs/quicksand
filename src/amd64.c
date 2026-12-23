@@ -1469,7 +1469,8 @@ static void emit_native_table(Encoder *e, Instruction *op, Type type) {
     if (op->reasons) location(e, op->token);
     if (home == op->dst) {
         if (static_key && (op->op == TABLE_NEW || op->op == TABLE_PUT)) {
-            if (e->function->storage[op->a].text_home != TEXT_HOME_LITERAL)
+            unsigned kind = e->function->storage[op->a].text_home;
+            if (kind != TEXT_HOME_LITERAL && kind != TEXT_HOME_STATIC)
                 fatal("native static table key lacks immutable header");
             if (op->b) load_scalar(e, CX, op->b);
             whole_text_pointer(e, DX, op->a);
@@ -1490,8 +1491,10 @@ static void emit_native_table(Encoder *e, Instruction *op, Type type) {
         return;
     }
     if (static_key && (op->op == TABLE_GET || op->op == TABLE_REMOVE)) {
-        if (e->function->storage[op->b].text_home != TEXT_HOME_LITERAL)
-            fatal("native static table lookup lacks immutable header");
+        Storage key = e->function->storage[op->b];
+        if (key.text_home != TEXT_HOME_LITERAL && key.text_home != TEXT_HOME_STATIC &&
+            !(key.text_home == TEXT_HOME_OWNED && key.unique_owner))
+            fatal("native static table lookup lacks a statically live header");
         whole_text_pointer(e, DX, op->b);
         runtime_context(e, op);
     } else runtime_scalar_context(e, op, op->b, 0);
