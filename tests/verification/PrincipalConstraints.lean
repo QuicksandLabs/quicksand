@@ -372,4 +372,34 @@ theorem copyFrontierNeedsSnapshot (parameter omitted lastDefault : Nat)
     (later : parameter < omitted) (covered : omitted ≤ lastDefault) :
     parameter < lastDefault := by omega
 
+/-- An arrow contract's input is contravariant and its successful result is
+covariant. A generic result representation shared with another formal is
+exact, so its reverse bound gives equality in the representation order. -/
+def ArrowSub {α : Type} (sub : α → α → Prop) (actual expected : α × α) : Prop :=
+  sub expected.1 actual.1 ∧ sub actual.2 expected.2
+
+theorem callableApplicationSound {α : Type} {sub : α → α → Prop}
+    {actual expected : α × α} {argument : α}
+    (transitive : ∀ a b c, sub a b → sub b c → sub a c)
+    (view : ArrowSub sub actual expected) (supplied : sub argument expected.1) :
+    sub argument actual.1 ∧ sub actual.2 expected.2 :=
+  ⟨transitive _ _ _ supplied view.1, view.2⟩
+
+theorem exactGenericCallableResult {α : Type} {sub : α → α → Prop}
+    (antisymmetric : ∀ a b, sub a b → sub b a → a = b)
+    (actual expected : α) (covariant : sub actual expected) (exact : sub expected actual) :
+    actual = expected := antisymmetric _ _ covariant exact
+
+def CallableListBound {α : Type} (sub : α → α → Prop) (element : α × α) (items : List (α × α)) : Prop :=
+  ∀ item, item ∈ items → ArrowSub sub item element
+
+theorem appendCallablePreservesFixedStorage {α : Type} {sub : α → α → Prop} {element next : α × α}
+    {items : List (α × α)} (prior : CallableListBound sub element items)
+    (compatible : ArrowSub sub next element) : CallableListBound sub element (items ++ [next]) := by
+  intro item member
+  simp only [List.mem_append, List.mem_singleton] at member
+  rcases member with old | rfl
+  · exact prior _ old
+  · exact compatible
+
 end Quicksand.PrincipalConstraints

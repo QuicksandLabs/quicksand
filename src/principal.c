@@ -43,7 +43,7 @@ static bool principal_atom(Type type) {
 
 static bool plain_binding(Node *n) {
     return n->kind == ASSIGN && n->mode <= 3 && !n->name && !n->bound &&
-           (!n->type || principal_atom(n->type)) && !n->row_layout && n->a->kind == IDENT && !is(n->a->token, "_");
+           (!n->type || principal_atom(n->type) || open_type(n->type) || callable_view_rule(list_leaf(n->type))) && !n->row_layout && n->a->kind == IDENT && !is(n->a->token, "_");
 }
 
 static int scope_parameter(Function *f, Token *name) {
@@ -213,6 +213,8 @@ static Function *plain_call(Function *caller, const FlowBinding *locals, Node *c
 
 static TypeTermId concrete_shape(Inference *s, Type type, Module *scope, Token *site, unsigned depth);
 static TypeTermId callable_shape(Inference *s, const TypeRule *view, Module *scope, Token *site, unsigned depth);
+static TypeTermId callable_shape_formals(Inference *s, const TypeRule *view, Module *scope, Token *site,
+                                         unsigned depth, const TypeTermId *formals);
 static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *parent,
                                unsigned depth, const TypeTermId *captures, const bool *capture_writable);
 
@@ -2616,7 +2618,10 @@ static bool symbolic_store(void *state, unsigned src, const FlowBinding *storage
     if (type->kind == TEXT_CAPACITY_SHAPE || (type->kind == LIST_SHAPE && type->count)) {
         TypeTermId guard = type_fixed_initializer(solver, storage->type, s->scope.effects, site);
         type_require_subtype(solver, src, guard, site);
-    } else type_require_store(solver, src, storage->type, site);
+    } else if (type->kind == FUNCTION_SHAPE || (type->kind == LIST_SHAPE &&
+               type_term(solver, type->result)->kind == FUNCTION_SHAPE))
+        type_require_subtype(solver, src, storage->type, site);
+    else type_require_store(solver, src, storage->type, site);
     return true;
 }
 
@@ -2706,13 +2711,27 @@ static bool symbolic_write_place(void *state, const FlowBinding *locals, Node *n
     return true;
 }
 
+static TypeTermId symbolic_declared_shape(SymbolicDriver *s, Type declared, Token *site) {
+    Inference *inference = s->inference;
+    PrincipalScope *scope = &s->scope;
+    if (scope->formals && generic_variable(declared, scope->function->scheme->count))
+        return generic_layout(inference->solver, declared, scope->formals, site);
+    if (scope->formals && open_type(declared))
+        return generic_application(inference, declared, scope->formals, scope->function->module, site, 0);
+    if (callable_view_rule(list_leaf(declared)))
+        return concrete_shape(inference, declared, scope->function->module, site, 0);
+    return type_atom(inference->solver, declared, site);
+}
+
 static unsigned symbolic_annotation(void *state, unsigned src, Type declared, Token *site) {
     SymbolicDriver *s = state;
     TypeSolver *solver = s->inference->solver;
-    unsigned storage = type_atom(solver, declared, site);
+    unsigned storage = symbolic_declared_shape(s, declared, site);
     quantity_conversion_effect(solver, src, storage, s->scope.effects);
     TypeTermKind kind = type_term(solver, src)->kind;
-    if ((kind == LIST_SHAPE && type_plain_list(declared)) || (kind == TABLE_SHAPE && table_type(declared)))
+    TypeTermKind target = type_term(solver, storage)->kind;
+    if ((kind == LIST_SHAPE && (type_plain_list(declared) || target == LIST_SHAPE)) ||
+        (kind == TABLE_SHAPE && table_type(declared)) || target == FUNCTION_SHAPE)
         type_require_subtype(solver, src, storage, site);
     else
         type_require_store(solver, src, storage, site);
@@ -2722,7 +2741,11 @@ static unsigned symbolic_annotation(void *state, unsigned src, Type declared, To
 static bool symbolic_redeclare(void *state, const FlowBinding *storage, Type declared, Token *site) {
     SymbolicDriver *s = state;
     TypeSolver *solver = s->inference->solver;
-    type_require_same(solver, storage->type, type_atom(solver, declared, site), site);
+    TypeTermId expected = symbolic_declared_shape(s, declared, site);
+    if (type_term(solver, expected)->kind == FUNCTION_SHAPE) {
+        type_require_subtype(solver, storage->type, expected, site);
+        type_require_subtype(solver, expected, storage->type, site);
+    } else type_require_same(solver, storage->type, expected, site);
     return true;
 }
 
@@ -3001,7 +3024,28 @@ static bool generic_variable(Type type, unsigned count) {
             list_leaf(type) == variable_type(variable_index(type)) && variable_index(type) < count);
 }
 
+static bool principal_open_type(Type type, unsigned count, bool *typed, bool *sized, unsigned *budget) {
+    if (generic_variable(type, count)) { typed[variable_index(type)] = true; return true; }
+    if (open_type(type)) return principal_application(type, count, typed, sized, budget);
+    return type == VOID || principal_atom(type) || callable_view_rule(list_leaf(type));
+}
+
+static bool principal_callable_pattern(const TypeRule *rule, unsigned count, bool *typed, bool *sized, unsigned *budget) {
+    if (!rule || rule->kind != CALLABLE || !rule->members || !*budget) return false;
+    --*budget;
+    const Function *signature = rule->members->signature;
+    if (!signature->result || signature->count > MAX_ARGS) return false;
+    for (int j = 0; j < signature->count; ++j) {
+        const Param *param = &signature->params[j];
+        if (!param->type || param->value || param->reference || param->rest || param->atomic ||
+            !principal_open_type(param->type, count, typed, sized, budget)) return false;
+    }
+    return principal_open_type(signature->result, count, typed, sized, budget);
+}
+
 static bool principal_application(Type type, unsigned count, bool *typed, bool *sized, unsigned *budget) {
+    TypeRule *callable = callable_view_rule(list_leaf(type));
+    if (callable) return principal_callable_pattern(callable, count, typed, sized, budget);
     if (!*budget) return false;
     --*budget;
     Record *r = record(type);
@@ -3071,7 +3115,12 @@ static bool supported_principal_scheme(const Function *f, uint64_t *dimensions) 
                 sized[index] = true;
             }
         }
-        Type app = scheme->parameters[j].application;
+        const TypePattern *pattern = &scheme->parameters[j];
+        if (pattern->rule && pattern->rule->open) {
+            if (!principal_callable_pattern(pattern->rule, scheme->count, typed, sized, &budget)) return false;
+            application = true;
+        }
+        Type app = pattern->application;
         if (!app) continue;
         if (!principal_application(app, scheme->count, typed, sized, &budget)) return false;
         application = true;
@@ -3085,11 +3134,11 @@ static bool supported_principal_scheme(const Function *f, uint64_t *dimensions) 
             if (typed[j] || formal->by_type || formal->bound || formal->callable || formal->anchor < 0) return false;
             *dimensions |= UINT64_C(1) << j;
         } else if ((!formal->by_type && !typed[j]) || !supported_principal_rule(formal->bound) ||
-                   formal->dimension || formal->callable || formal->anchor < 0) return false;
+                   formal->dimension || (formal->anchor < 0 && !formal->callable)) return false;
     }
     for (int j = 0; j < f->count; ++j) {
         const TypePattern *p = &scheme->parameters[j];
-        if (!supported_principal_rule(p->rule)) return false;
+        if (!(p->rule && p->rule->open && p->rule->kind == CALLABLE) && !supported_principal_rule(p->rule)) return false;
         if (p->variable && (!generic_variable(p->variable, scheme->count) ||
                             sized[variable_index(p->variable)])) return false;
     }
@@ -3135,6 +3184,13 @@ static TypeTermId generic_projection(Inference *s, Record *model, const TypeTerm
 static TypeTermId generic_application(Inference *s, Type pattern, const TypeTermId *formals,
                                       Module *module, Token *site, unsigned depth) {
     if (depth >= PRINCIPAL_DEPTH) error(site, "principal inference type nesting limit reached");
+    TypeRule *view = callable_view_rule(list_leaf(pattern));
+    if (view) {
+        TypeTermId value = callable_shape_formals(s, view, module, site, depth + 1, formals);
+        for (unsigned levels = list_depth(pattern); levels; --levels)
+            value = type_freeze_shape(s->solver, type_list_shape(s->solver, value, site), site);
+        return value;
+    }
     const RecordApplication *app = record(pattern)->application;
     TypeTermId args[MAX_ARGS];
     Record *model = app->model;
@@ -3208,7 +3264,7 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
         else if (pattern.application)
             scope.parameters[j] = generic_application(s, pattern.application, formals, f->module, a->name, depth);
         else if (pattern.rule && pattern.rule->kind == CALLABLE)
-            scope.parameters[j] = callable_shape(s, pattern.rule, f->module, a->name, depth + 1);
+            scope.parameters[j] = callable_shape_formals(s, pattern.rule, f->module, a->name, depth + 1, f->scheme ? formals : NULL);
         else if (pattern.rule) {
             scope.parameters[j] = type_variable(s->solver, a->name);
             principal_bound(s, scope.parameters[j], pattern.rule, a->name, depth);
@@ -3317,7 +3373,17 @@ Function *principal_select(Program *p, const char *name) {
     return f;
 }
 
-static TypeTermId callable_shape(Inference *s, const TypeRule *view, Module *scope, Token *site, unsigned depth) {
+static TypeTermId callable_component(Inference *s, Type type, Module *scope, Token *site, unsigned depth,
+                                      const TypeTermId *formals) {
+    if (!open_type(type)) return concrete_shape(s, type, scope, site, depth);
+    if (!formals) unsupported(site, "an unbound generic function view in principal inference");
+    if (generic_variable(type, MAX_ARGS)) return generic_layout(s->solver, type, formals, site);
+    return generic_application(s, type, formals, scope, site, depth);
+}
+
+static TypeTermId callable_shape_formals(Inference *s, const TypeRule *view, Module *scope, Token *site, unsigned depth,
+                                         const TypeTermId *formals) {
+    if (depth >= PRINCIPAL_DEPTH) error(site, "principal callable type nesting limit reached");
     Function *signature = view->members->signature;
     if (!signature->result || signature->count > MAX_ARGS)
         unsupported(site, "this function view signature in principal inference");
@@ -3326,26 +3392,40 @@ static TypeTermId callable_shape(Inference *s, const TypeRule *view, Module *sco
         Param *param = &signature->params[j];
         if (!param->type || param->value || param->reference || param->rest || param->atomic)
             unsupported(site, "this function view parameter in principal inference");
-        params[j] = concrete_shape(s, param->type, scope, site, depth + 1);
+        params[j] = callable_component(s, param->type, scope, site, depth + 1, formals);
     }
-    TypeTermId result = concrete_shape(s, signature->result, scope, site, depth + 1);
+    TypeTermId result = callable_component(s, signature->result, scope, site, depth + 1, formals);
     EffectRowId effects = type_effect_row(s->solver, site);
     type_effect_add(s->solver, effects, 0, true);
     type_reason_limit(s->solver, effects, declared_reasons(signature), site);
     if (signature->constraint && signature->constraint->effects)
         type_effect_limit(s->solver, effects, signature->constraint->allowed, site);
-    return type_function(s->solver, params, (unsigned)signature->count, result, effects, site);
+    TypeTermId value = type_function(s->solver, params, (unsigned)signature->count, result, effects, site);
+    type_function_contract(s->solver, value, type_term(s->solver, result)->kind != FUNCTION_SHAPE);
+    return value;
+}
+
+static TypeTermId callable_shape(Inference *s, const TypeRule *view, Module *scope, Token *site, unsigned depth) {
+    return callable_shape_formals(s, view, scope, site, depth, NULL);
 }
 
 static TypeTermId concrete_shape(Inference *s, Type type, Module *scope, Token *site, unsigned depth) {
     if (depth >= PRINCIPAL_DEPTH) error(site, "principal inference concrete type nesting limit reached");
+    Type view_type = list_leaf(type);
+    TypeRule *view = callable_view_rule(view_type);
+    if (view && !view->open) {
+        TypeTermId value = callable_shape(s, view, scope, site, depth + 1);
+        type_function_nominal(s->solver, value, view_type);
+        for (unsigned levels = list_depth(type); levels; --levels)
+            value = type_freeze_shape(s->solver, type_list_shape(s->solver, value, site), site);
+        return value;
+    }
     Record *pending = record(type);
     bool lazy = pending && pending->application && !pending->application->open &&
                 pending->application->model != pending &&
                 pending->count != pending->application->model->count;
     if ((principal_atom(type) && !lazy) || type == VOID) return type_atom(s->solver, type, site);
-    TypeRule *view = callable_view_rule(type);
-    if (view) return callable_shape(s, view, scope, site, depth);
+    if (view) unsupported(site, "an unbound generic callable view in principal inference");
     Record *r = record(type);
     if (r && r->type == type && (r->tag_type || r->tuple || r->refinement) && !r->capability && !r->view_of && !r->active)
         return type_atom(s->solver, type, site);
@@ -3475,6 +3555,13 @@ static bool infer_callable_application(void *context, TypeTermId arrow, TypeTerm
     for (unsigned j = 0; j < count; ++j)
         type_require_subtype(s->solver, args[j], type_arguments_of(&signature)[j], site);
     type_require_subtype(s->solver, signature.result, call.result, site);
+    if (call.view_contract && call.exact_result) {
+        TypeTermId actual_result = type_freeze_shape(s->solver, signature.result, site);
+        if (type_single_atom(s->solver, actual_result) != NEVER) {
+            type_require_subtype(s->solver, actual_result, call.result, site);
+            type_require_subtype(s->solver, call.result, actual_result, site);
+        }
+    }
     type_effect_include(s->solver, signature.effects, call.effects, site);
     return true;
 }

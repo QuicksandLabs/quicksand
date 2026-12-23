@@ -1751,6 +1751,16 @@ class GenericFunctionTypes(CompilerCase):
         self.output(GENERIC_TYPES, "[1, 4, 9, 16] [0.5, 1.0, 1.5, 2.0] [2, 4]\n[5, 6] [2, 1]\n"
                                    "[2, 3, 4, 5] [1] [x] 4 40\n")
 
+    def test_principal_open_function_views_share_generic_formals(self):
+        expected = (b"[1, 4, 9, 16] [0.5, 1.0, 1.5, 2.0] [2, 4]\n[5, 6] [2, 1]\n"
+                    b"[2, 3, 4, 5] [1] [x] 4 40\n")
+        self.source(GENERIC_TYPES)
+        for name in ("map_all", "keep", "run"):
+            with self.subTest(name=name):
+                report = self.command("lower", "--principal", name).stdout
+                self.assertIn(b"(t0) ->", report)
+                self.assertEqual(self.command("run", "--check-principal", name).stdout, expected)
+
     def test_rejections(self):
         each = "generic T, U\neach(list(T) xs, fn(T) -> U panic f) { return f(xs[0]) }\n"
         for source, message in [
@@ -1848,6 +1858,16 @@ print(pick(true, inc, dbl)(5), pick(false, inc, dbl)(5), first_of([7]), first_of
 class GenericRunTimeFunctionTypes(CompilerCase):
     def test_generic_types_inside_lists_nested_types_and_results(self):
         self.output(GENERIC_RUN_TIME, "(9, 3) (true, 2) (14, 3)\n[4, 6] [true] 5\n6 10 7 a\n")
+
+    def test_principal_nested_function_views_mutation_and_results(self):
+        self.source(GENERIC_RUN_TIME)
+        expected = b"(9, 3) (true, 2) (14, 3)\n[4, 6] [true] 5\n6 10 7 a\n"
+        for name in ("chain", "map_each", "apply_with", "pick", "first_of"):
+            with self.subTest(name=name):
+                self.assertEqual(self.command("run", "--check-principal", name).stdout, expected)
+        self.assertIn(b"list((t0) -> t0)", self.command("lower", "--principal", "chain").stdout)
+        self.assertIn(b"((t0) -> t0, t0) -> t0", self.command("lower", "--principal", "apply_with").stdout)
+        self.assertIn(b"-> (t0) -> t0", self.command("lower", "--principal", "pick").stdout)
 
     def test_rejections(self):
         head = ("inc(int v) { return v + 1 }\ndbl(int v) { return v * 2 }\nbig(int v) { return v > 1 }\n"

@@ -931,6 +931,42 @@ static bool solve_operator_body(TypeSolver *s, TypeOperation *op) {
     return true;
 }
 
+/* A declared homogeneous function-view list already has its item layout
+   constrained structurally. Do not wait for the runtime's nominal view ID to
+   infer ordinary list operations. Scalar/record storage keeps the existing
+   representation-based checks, including contextual literal stores. */
+static bool solve_callable_list_method(TypeSolver *s, TypeOperation *op) {
+    if (!op->method || op->requirement) return false;
+    const TypeTerm *receiver = type_term(s, op->left);
+    if (receiver->kind != LIST_SHAPE) return false;
+    TypeTermId item = receiver->result;
+    if (type_term(s, item)->kind != FUNCTION_SHAPE) return false;
+    bool length = is(op->method, "len"), append = is(op->method, "append"), extend = is(op->method, "extend");
+    bool insert = is(op->method, "insert"), remove = is(op->method, "remove"), pop = is(op->method, "pop");
+    bool clear = is(op->method, "clear"), reverse = is(op->method, "reverse");
+    if (!length && !append && !extend && !insert && !remove && !pop && !clear && !reverse) return false;
+    if (!length && op->read_only) error(op->site, "cannot change immutable list storage in principal inference");
+    if (receiver->count && !length && !reverse) error(op->site, "a fixed collection cannot change size");
+    unsigned expected = insert ? 2 : append || extend || remove || (pop && op->count) ? 1 : 0;
+    if (op->count != expected) error(op->site, "%s expects %u arguments", op->method->text, expected);
+    bool indexed = insert || remove || (pop && op->count);
+    if (indexed) {
+        Type index = type_single_atom(s, op->arguments[0]);
+        if (!index) return false;
+        if (!integer(index) || (index & WRAP)) error(op->site, "index must be an integer with checked arithmetic in principal inference");
+    }
+    if (append || insert) type_require_subtype(s, op->arguments[insert ? 1 : 0], item, op->site);
+    else if (extend) type_require_subtype(s, op->arguments[0], op->left, op->site);
+    if (op->has_evaluation && !length && !clear) {
+        type_reason_add(s, op->evaluation, (1u << E_MEMORY) | (indexed || pop ? 1u << P_INDEX : 0));
+        type_effect_add(s, op->evaluation, 1u << EFFECT_ALLOC, false);
+    }
+    TypeTermId result = remove || pop ? item : type_atom(s, length ? I32 : VOID, op->site);
+    type_require_subtype(s, result, op->result, op->site);
+    op->structural_list = op->solved = true;
+    return true;
+}
+
 static bool solve_operations(TypeSolver *s, bool provisional) {
     for (TypeOperation *op = s->operations; op; op = op->next) {
         if (op->solved) continue;
@@ -941,6 +977,7 @@ static bool solve_operations(TypeSolver *s, bool provisional) {
             if (solve_operator_body(s, op)) return true;
             continue;
         }
+        if (solve_callable_list_method(s, op)) return true;
         Type result = op->method ? method_representation(s, op, true) : operator_representation(s, op);
         if (!result) {
             if (solve_operator_body(s, op)) return true;
@@ -1583,8 +1620,19 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
         if (b->term.kind == TASK_SHAPE) {
             if (a->term.kind != TASK_SHAPE)
                 error(bound.site, "await expects a task in principal inference");
-            type_require_subtype(s, a->term.result, b->term.result, bound.site);
-            type_effect_include(s, a->term.effects, b->term.effects, bound.site);
+            TypeTermId lower_result = a->term.result, upper_result = b->term.result;
+            EffectRowId lower_effects = a->term.effects, upper_effects = b->term.effects;
+            bool exact_result = b->term.exact_result;
+            type_require_subtype(s, lower_result, upper_result, bound.site);
+            if (exact_result) {
+                TypeTermId actual = type_freeze_shape(s, lower_result, bound.site);
+                const TypeTerm *result = type_term(s, actual);
+                if (result->kind != ATOM_SHAPE || result->atom != NEVER) {
+                    type_require_subtype(s, actual, upper_result, bound.site);
+                    type_require_subtype(s, upper_result, actual, bound.site);
+                }
+            }
+            type_effect_include(s, lower_effects, upper_effects, bound.site);
             continue;
         }
         if (b->term.kind == ITERABLE_SHAPE) {
@@ -1628,8 +1676,8 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
             solve_variant(s, bound.lower, &b->term, bound.site);
             continue;
         }
-        if (a->term.kind == FUNCTION_SHAPE && b->term.kind == FUNCTION_SHAPE && b->term.call_application &&
-            s->callable_inference) {
+        if (a->term.kind == FUNCTION_SHAPE && b->term.kind == FUNCTION_SHAPE &&
+            (b->term.call_application || b->term.view_contract) && s->callable_inference) {
             if (application_has_spread(&b->term)) {
                 DeferredApplication *entry = allocate(sizeof(*entry));
                 *entry = (DeferredApplication){bound, s->deferred_applications};
@@ -1809,6 +1857,7 @@ void type_solve(TypeSolver *s) {
                 error(op->site, "%s does not satisfy the method bound '%s'", type_string(receiver), op->method->text);
             continue;
         }
+        if (op->structural_list) continue;
         if (op->selected) {
             Type actual[MAX_ARGS];
             unsigned count = 0;
@@ -1888,6 +1937,17 @@ TypeTermId type_function(TypeSolver *s, const TypeTermId *args, unsigned count, 
     t->effects = effects;
     shape_arguments(t, args, count);
     return id;
+}
+
+void type_function_contract(TypeSolver *s, TypeTermId id, bool exact_result) {
+    if (s->nodes[id].term.kind != FUNCTION_SHAPE) fatal("function contract requires an arrow");
+    s->nodes[id].term.view_contract = true;
+    s->nodes[id].term.exact_result = exact_result;
+}
+
+void type_function_nominal(TypeSolver *s, TypeTermId id, Type nominal) {
+    if (s->nodes[id].term.kind != FUNCTION_SHAPE) fatal("function nominal layout requires an arrow");
+    s->nodes[id].term.atom = nominal;
 }
 
 TypeTermId type_function_application(TypeSolver *s, const TypeTermId *args, const TypeCallArgument *metadata,
@@ -2264,6 +2324,29 @@ void type_require_capture_write(TypeSolver *s, TypeTermId operand, Token *site) 
     type_require_subtype(s, operand, id, site);
 }
 
+static bool resolved_callable_shape(const TypeSolver *s, TypeTermId id, unsigned depth) {
+    if (depth >= 64) return false;
+    const TypeSlot *slot = &s->nodes[id];
+    if (slot->term.kind == FUNCTION_SHAPE) {
+        const TypeTerm *arrow = &slot->term;
+        for (unsigned j = 0; j < arrow->count; ++j) {
+            TypeTermId parameter = type_arguments_of(arrow)[j];
+            if (!type_single_atom(s, parameter) && !resolved_callable_shape(s, parameter, depth + 1)) return false;
+        }
+        return type_single_atom(s, arrow->result) || resolved_callable_shape(s, arrow->result, depth + 1);
+    }
+    if (slot->term.kind != VARIABLE_SHAPE) return false;
+    bool found = false;
+    for (unsigned e = slot->incoming; e; e = s->edges[e].next_in) {
+        TypeTermId lower = s->edges[e].lower;
+        const TypeTerm *type = type_term(s, lower);
+        if (type->kind == VARIABLE_SHAPE || (type->kind == ATOM_SHAPE && type->atom == NEVER)) continue;
+        if (!resolved_callable_shape(s, lower, depth + 1)) return false;
+        found = true;
+    }
+    return found;
+}
+
 void type_check_indexes(TypeSolver *s, bool concrete) {
     if (concrete)
         for (const ComputedSize *entry = s->dimensions; entry; entry = entry->next)
@@ -2318,7 +2401,7 @@ void type_check_indexes(TypeSolver *s, bool concrete) {
             if (access->integer_index && index && (!integer(index) || (index & WRAP)))
                 error(access->field, "index must be an integer with checked arithmetic in principal inference");
         }
-        if (concrete && !type_single_atom(s, access->result))
+        if (concrete && !type_single_atom(s, access->result) && !resolved_callable_shape(s, access->result, 0))
             unsupported(access->field, "an unresolved indexed storage type in principal inference");
     }
 }
@@ -2357,7 +2440,7 @@ static Type concrete_lower_bound(const TypeSolver *s, TypeTermId id, unsigned de
     const TypeSlot *slot = &s->nodes[id];
     if (slot->term.kind == ATOM_SHAPE || slot->term.kind == LITERAL_SHAPE ||
         slot->term.kind == RECORD_SHAPE || slot->term.kind == SIZE_SHAPE ||
-        slot->term.kind == TEXT_CAPACITY_SHAPE)
+        slot->term.kind == TEXT_CAPACITY_SHAPE || slot->term.kind == FUNCTION_SHAPE)
         return slot->term.atom;
     if (slot->term.kind == TUPLE_SHAPE) {
         Field fields[MAX_ARGS];
@@ -2370,7 +2453,8 @@ static Type concrete_lower_bound(const TypeSolver *s, TypeTermId id, unsigned de
     }
     if (slot->term.kind == LIST_SHAPE) {
         Type item = concrete_lower_bound(s, slot->term.result, depth + 1);
-        return type_plain_list(item) || type_atom_set(unqualified(item)) || integer(item) || string(item) ?
+        return type_plain_list(item) || type_atom_set(unqualified(item)) || integer(item) || string(item) ||
+            callable_view_rule(list_leaf(item)) ?
             list_type(slot->term.field, item) : UNKNOWN;
     }
     if (slot->term.kind == TABLE_SHAPE) {

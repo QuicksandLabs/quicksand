@@ -26,7 +26,7 @@ typedef struct {
     union { Node *literal; Token *const *tuple_names; };
     Module *scope;
     const struct TypeRule *rule;
-    bool writable, fresh, dictionary, flat, member, indexed, integer_index, write_value, fixed_scalar, call_application, borrow_index;
+    bool writable, fresh, dictionary, flat, member, indexed, integer_index, write_value, fixed_scalar, call_application, borrow_index, exact_result, view_contract;
 } TypeTerm;
 
 static inline const TypeTermId *type_arguments_of(const TypeTerm *term) {
@@ -64,7 +64,7 @@ typedef struct TypeOperation {
     union { const Function *requirement; struct Unit *quantity_unit; };
     const TypeTermId *arguments;
     unsigned count;
-    bool binary, formatting, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved, quantity_conversion, indexed_address;
+    bool binary, formatting, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved, quantity_conversion, indexed_address, structural_list;
     uint8_t unit_mode;
     struct TypeOperation *next;
 } TypeOperation;
@@ -110,6 +110,8 @@ TypeTermId type_boolean(void);
 TypeTermId type_atom(TypeSolver *s, Type atom, Token *site);
 TypeTermId type_literal(TypeSolver *s, Node *literal);
 TypeTermId type_function(TypeSolver *s, const TypeTermId *args, unsigned count, TypeTermId result, EffectRowId effects, Token *site);
+void type_function_contract(TypeSolver *s, TypeTermId id, bool exact_result);
+void type_function_nominal(TypeSolver *s, TypeTermId id, Type nominal);
 TypeTermId type_function_application(TypeSolver *s, const TypeTermId *args, const TypeCallArgument *metadata,
                                      unsigned count, TypeTermId result, EffectRowId effects, Token *site);
 TypeTermId type_keyword_field(TypeSolver *s, Token *name, TypeTermId result, EffectRowId effects);

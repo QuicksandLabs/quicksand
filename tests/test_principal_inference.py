@@ -39,6 +39,46 @@ infer(value) { local=value; int local=3; return local }
         self.assertIn(b"t2 <: t4\n", out)
         self.assertIn(b"t3 <: t4\n", out)
 
+    def test_open_callable_defaults_contravariance_and_exact_generic_result(self):
+        source = """
+generic T, U
+apply(T x, fn(T) -> U panic f) { return f(x) }
+int panic shift(int x, int by=3) { return x+by }
+bool positive(int n) { return n>0 }
+good(uint8 n) { return apply(n,positive) }
+print(apply(4,shift),good(1),good(0))
+"""
+        out=self.report(source,"apply").stdout
+        self.assertIn(b"f: (t0) -> t1",out)
+        self.assertEqual(self.command("run","--check-principal","apply").stdout,b"7 true false\n")
+        self.assertEqual(self.command("run","--check-principal","good").stdout,b"7 true false\n")
+        bad="""
+generic T, U
+apply(T x, fn(T) -> U f, U witness) { return f(x) }
+uint8 small(int n) { return 1 }
+bad() { return apply(1,small,2) }
+"""
+        self.assertIn(b"incompatible types in algebraic inference",self.report(bad,"bad",1).stderr)
+
+    def test_default_recursive_seed_handles_open_callable_result(self):
+        source="""
+generic T,U
+recur(int n,T x,fn(T) -> U panic f) {
+    if n>0 { return recur(n-1,x,f) }
+    return f(x)
+}
+int panic plus(int x) {return x+1}
+bool flag(int x) {return x>0}
+print(recur(3,7,plus),recur(2,-1,flag))
+"""
+        self.source(source)
+        self.assertEqual(self.command("run","--no-cache").stdout,b"8 false\n")
+        out=self.command("lower","--inference").stdout
+        self.assertIn(b"recur: recursive seed result int",out)
+        self.assertIn(b"recur: recursive seed result bool",out)
+        self.assertIn(b"recursive result is unresolved",self.command("check","--no-type-seed",status=1).stderr)
+        self.assertEqual(self.command("run","--check-principal","recur").stdout,b"8 false\n")
+
     def test_callable_requirements_propagate_back_through_a_join(self):
         out = self.report("apply_either(flag, f, g, arg) { return (f if flag else g)(arg) }",
                           "apply_either").stdout

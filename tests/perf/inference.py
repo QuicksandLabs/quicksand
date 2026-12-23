@@ -135,6 +135,15 @@ print({fn}([1,2,3],3))
             inferred.append(source)
             explicit.append(annotation + source)
         result[name] = ("\n".join(explicit), "\n".join(inferred))
+    prefix = "int panic plus(int x) { return x+1 }\nbool positive(int x) { return x>0 }\n"
+    explicit, inferred = [prefix], [prefix]
+    for index in range(32*scale):
+        fn = f"callable_recursive{index}"
+        body = (f"{fn}(int n,T x,fn(T) -> U panic f) {{ if n>0 {{ return {fn}(n-1,x,f) }}; return f(x) }}\n"
+                f"print({fn}(3,7,plus),{fn}(2,-1,positive))\n")
+        explicit.append("generic T,U\nU panic " + body)
+        inferred.append("generic T,U\n" + body)
+    result["recursive callable results"] = ("\n".join(explicit), "\n".join(inferred))
     return result
 
 
@@ -188,6 +197,58 @@ def compare(qs, reference, work, repeats, scale, composite=False, allow_code_cha
               f"range {ranges} ms, {binary}")
 
 
+def callable_contract_workloads(scale):
+    # Distinct closures exercise per-instantiation generic callback constraints,
+    # including two result types and defaulted callable arguments.
+    calls = []
+    for n in range(min(48 * scale, 60)):
+        body = f"x+{n}" if n % 2 == 0 else f"x>{n}"
+        calls.append(f"print(apply({n}, (int x) {{ return {body} }}))")
+    calls.extend(f"print(apply({n}, shift))" for n in range(60 * scale))
+    direct = ("generic T,U\napply(T x, fn(T) -> U panic f) { return f(x) }\n"
+              "int panic shift(int x,int by=3) { return x+by }\n" + "\n".join(calls))
+    nested = ("generic T\nchain(list(fn(T) -> T panic) fs, fn(T) -> T panic last, T x) {\n"
+              "mut list(fn(T) -> T panic) stages=fs; stages.append(last); mut v=x; "
+              "for f in stages { v=f(v) }; return v }\n"
+              "inc(int n) { return n+1 }\nflip(bool b) { return !b }\n"
+              "let list(fn(int) -> int panic) ints=[inc]\n"
+              "let list(fn(bool) -> bool panic) flags=[flip]\n" +
+              "\n".join(f"print(chain(ints,inc,{n}),chain(flags,flip,true))" for n in range(180*scale)))
+    return {"open callable specializations": ("apply", direct), "generic callable list contracts": ("chain", nested)}
+
+
+def compare_callable_contracts(qs, reference, work, repeats, scale):
+    rng = random.Random(891277)
+    source = work / "main.q"
+    for name, (function, text) in callable_contract_workloads(scale).items():
+        source.write_text(text + "\n")
+        modes = [("ordinary", qs, []), ("principal", qs, ["--check-principal", function])]
+        if reference is not None:
+            modes.insert(0, ("previous ordinary", reference, []))
+        images, times = {}, {mode: [] for mode, _, _ in modes}
+        for trial in range(repeats + 3):
+            order = list(modes); rng.shuffle(order)
+            for mode, compiler, options in order:
+                image = work / (mode.replace(" ", "-") + ".bin")
+                start = time.monotonic_ns()
+                result = subprocess.run([compiler, "build", "--no-cache", "-j1", *options, source, "-o", image],
+                                        cwd=work, capture_output=True, timeout=60)
+                elapsed = (time.monotonic_ns() - start) / 1e6
+                if result.returncode: raise SystemExit(result.stderr.decode())
+                binary = image.read_bytes()
+                if mode in images and binary != images[mode]: raise SystemExit(f"{name}: nondeterministic {mode} image")
+                images[mode] = binary
+                if trial >= 3: times[mode].append(elapsed)
+        if images["ordinary"] != images["principal"]:
+            raise SystemExit(f"{name}: principal checking changed executable bytes")
+        outputs = [subprocess.run([work / (mode.replace(" ", "-") + ".bin")], cwd=work,
+                                  capture_output=True, timeout=10) for mode, _, _ in modes]
+        if any(out.returncode or out.stdout != outputs[0].stdout or out.stderr != outputs[0].stderr for out in outputs):
+            raise SystemExit(f"{name}: executable behavior differs")
+        medians = ", ".join(f"{mode}: {statistics.median(times[mode]):.2f} ms" for mode, _, _ in modes)
+        print(f"{name}: {medians}; {len(images['ordinary'])} byte-identical ordinary/principal image, output parity")
+
+
 def compare_examples(qs, reference, work):
     tests = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(tests))
@@ -229,6 +290,7 @@ def main():
     cli.add_argument("--allow-code-change", action="store_true", help="Cross-version comparisons only: permit code changes with matching execution")
     modes = cli.add_mutually_exclusive_group()
     modes.add_argument("--examples", action="store_true", help="Compare actual examples instead of timing workloads")
+    modes.add_argument("--callable-contracts", action="store_true", help="Compare ordinary compilation and checked open generic callable contracts")
     modes.add_argument("--composite-recursion", action="store_true",
                        help="Compare composite recursive inference with explicit result annotations")
     cli.add_argument("--repeats", type=int, default=11)
@@ -242,6 +304,8 @@ def main():
         reference = args.reference_qs.resolve() if args.reference_qs else None
         if args.examples:
             compare_examples(args.qs.resolve(), reference, Path(name))
+        elif args.callable_contracts:
+            compare_callable_contracts(args.qs.resolve(), reference, Path(name), args.repeats, args.scale)
         else:
             compare(args.qs.resolve(), reference, Path(name), args.repeats, args.scale, args.composite_recursion, args.allow_code_change)
 
