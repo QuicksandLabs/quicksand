@@ -42,8 +42,10 @@ print(work(99),repeat())
         self.assertEqual(self.command("run").stdout,b"(2, 99) 15\n")
         self.assertEqual(self.command("run","--no-cache").stdout,b"(2, 99) 15\n")
         report=self.command("lower").stdout
-        self.assertEqual(report.count(b"descriptor-free frame"),1)
-        self.assertIn(b"indexed store, copy on write",report)
+        self.assertEqual(report.count(b"descriptor-free frame"),2)
+        self.assertIn(b"statically selected independent scalar snapshot",report)
+        self.assertIn(b"direct fixed-array store, no copy on write",report)
+        self.assertNotIn(b"indexed store, copy on write",report)
 
     def test_loop_fixed_arrays_keep_readonly_copies_and_reject_escaping_generations(self):
         self.source("""

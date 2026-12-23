@@ -93,7 +93,9 @@ show(int n) {
 show(300)
 """)
         listing = self.command("build", "--asm").stdout
-        self.assertRegex(listing, rb"<rt_(?:move_)?view_packed>")
+        self.assertIn(b"<rt_snapshot_unique_span>", listing)
+        self.assertNotIn(b"<rt_view_packed>", listing)
+        self.assertNotIn(b"<rt_move_view_packed>", listing)
         self.assertIn(b"<rt_print_packed_i32>", listing)
         reader, writer = os.pipe()
         try:
