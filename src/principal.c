@@ -6,6 +6,7 @@
 #include "pipeline.h"
 #include "effects.h"
 #include "members.h"
+#include "parallel_loop.h"
 #include <string.h>
 
 #include "type_solver.h"
@@ -2223,6 +2224,7 @@ typedef struct {
     unsigned (*return_result)(void *, const FlowBinding *, Node *, unsigned);
     bool (*redeclare)(void *, const FlowBinding *, Type, Token *);
     ResultFlow (*apply_scope)(void *, const FlowBinding *, Node *, unsigned, unsigned);
+    ResultFlow (*parallel_scope)(void *, const FlowBinding *, Node *, unsigned, unsigned);
 } FlowDriver;
 
 static void flow_set_outputs(const FlowDriver *driver, void *state, uint64_t assigned) {
@@ -2419,6 +2421,11 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             if (applied.returned) merge_result(driver, driver_state, &flow, applied.result, n->token);
             flow.complete = applied.complete;
             flow.assigned = applied.assigned;
+        } else if (n->kind == PARALLEL_LOOP && driver->parallel_scope) {
+            ResultFlow parallel = driver->parallel_scope(driver_state, bindings, n, depth, loops);
+            if (!parallel.valid) return (ResultFlow){0};
+            if (parallel.returned) error(n->token, "cannot exit a parallel loop early");
+            // A parallel loop may execute no iterations.
         } else if (n->kind == BECOME && driver->tail_result) {
             unsigned type = driver->tail_result(driver_state, bindings, n, depth);
             merge_result(driver, driver_state, &flow, type, n->token);
@@ -3033,13 +3040,14 @@ static unsigned symbolic_tail_result(void *state, const FlowBinding *locals, Nod
 
 static ResultFlow symbolic_loop_body(void *, const FlowBinding *, Node *, unsigned, unsigned);
 static ResultFlow symbolic_apply_scope(void *, const FlowBinding *, Node *, unsigned, unsigned);
+static ResultFlow symbolic_parallel_scope(void *, const FlowBinding *, Node *, unsigned, unsigned);
 
 static const FlowDriver symbolic_driver = {
     symbolic_expression, symbolic_evaluate, symbolic_tuple_binding, symbolic_iterate, symbolic_loop_bound, symbolic_test, symbolic_store, symbolic_update, symbolic_write_place, symbolic_annotation, symbolic_freeze,
     symbolic_join, symbolic_step, symbolic_reject, symbolic_match_statement, symbolic_predicate_clause, symbolic_bare_result, symbolic_bind_iteration, symbolic_atomic_declaration,
     symbolic_tail_result, symbolic_precheck, symbolic_loop_body, symbolic_fixed_binding,
     symbolic_assigned_outputs, symbolic_set_outputs, symbolic_return_result, symbolic_redeclare,
-    symbolic_apply_scope
+    symbolic_apply_scope, symbolic_parallel_scope
 };
 
 static ResultFlow symbolic_loop_body(void *state, const FlowBinding *bindings, Node *body,
@@ -3061,6 +3069,28 @@ static ResultFlow symbolic_apply_scope(void *state, const FlowBinding *bindings,
     type_effect_add(s->solver, driver->scope.effects, 0, true);
     return collect_flow(&symbolic_driver, driver, driver->scope.function, bindings,
                         n->a->a, depth + 1, loops);
+}
+
+static ResultFlow symbolic_parallel_scope(void *state, const FlowBinding *bindings, Node *n,
+                                          unsigned depth, unsigned loops) {
+    SymbolicDriver *driver = state;
+    TypeSolver *solver = driver->inference->solver;
+    if (!n->a || (n->a->kind != EACH && n->a->kind != FOR))
+        unsupported(n->token, "this parallel iteration in principal inference");
+    // The iteration and reduction share the lexical storage constraints.
+    // Chunk scheduling, disjointness and overflow are checked concretely;
+    // no workers are started when the interval is proved empty.
+    type_effect_add(solver, driver->scope.effects, 0, true);
+    type_reason_defer(solver, driver->scope.effects, (1u << E_MEMORY) | (1u << E_DENIED) | (1u << P_OVERFLOW));
+    Node iteration = *n->a, initializer;
+    if (iteration.kind == FOR && iteration.a && iteration.a->kind == ASSIGN && !iteration.a->mode) {
+        // Counted parallel syntax introduces its own index regardless of
+        // the surrounding function's explicit-local declaration policy.
+        initializer = *iteration.a;
+        initializer.mode = 2;
+        iteration.a = &initializer;
+    }
+    return collect_flow(&symbolic_driver, driver, driver->scope.function, bindings, &iteration, depth + 1, loops);
 }
 
 static ResultFlow symbolic_precheck(void *state, const FlowBinding *bindings, Node *n,
@@ -3500,6 +3530,15 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
         }
     }
     const FlowBinding *receiver_fields = NULL;
+    if (f->parallel && (f->parallel->flags & PAR_REDUCE) && f->parallel->output &&
+        visible && is(f->params[visible - 1].name, f->parallel->output->text)) {
+        // A worker's final argument is its private accumulator, initialized
+        // by the scheduler. Unlike ordinary parameters this binding changes.
+        FlowBinding *binding = allocate(sizeof(*binding));
+        *binding = (FlowBinding){.name = f->parallel->output, .type = scope.parameters[visible - 1],
+                                 .writable = true};
+        receiver_fields = binding;
+    }
     if (capture_writable) {
         for (int j = 0; j < f->captures; ++j) {
             FlowBinding *capture = allocate(sizeof(*capture));

@@ -1,6 +1,6 @@
 {
   "cases": 210,
-  "counts": {"algebraic": 1307, "declared": 59, "fallback": 8},
+  "counts": {"algebraic": 1310, "declared": 59, "fallback": 5},
   "instances": [
     {"case":"generated/annotated scalar storage","gap":null,"identity":"<generated>/main.q:1:1\tpick(bool, int, int)\t","result":"int","status":"algebraic"},
     {"case":"generated/chains of named calls","gap":null,"identity":"<generated>/main.q:100:1\trelay49(int)\t","result":"int","status":"algebraic"},
@@ -1152,8 +1152,8 @@
     {"case":"tests/examples/packets.q","gap":null,"identity":"tests/examples/packets.q:10:1\tdescribe(Packet)\t","result":"str","status":"algebraic"},
     {"case":"tests/examples/page_numbers.q","gap":null,"identity":"tests/examples/page_numbers.q:4:1\tpages(int, int)\t","result":"void","status":"algebraic"},
     {"case":"tests/examples/pair_search.q","gap":null,"identity":"tests/examples/pair_search.q:4:1\tfirst_pair(list(int), int)\t","result":"(int, int)","status":"algebraic"},
-    {"case":"tests/examples/parallel/batch.q","gap":"tests/examples/parallel/batch.q:16: unsupported feature in this development profile: this body in principal inference","identity":"tests/examples/parallel/batch.q:14:1\tpositive_sum(list(int), int)\t","result":"int64","status":"fallback"},
-    {"case":"tests/examples/parallel/batch.q","gap":"tests/examples/parallel/batch.q:19: unsupported feature in this development profile: compound assignment to this binding in principal inference","identity":"tests/examples/parallel/batch.q:16:5\tpositive_sum.par1(int, int, list(int), int, int64)\t","result":"int64","status":"fallback"},
+    {"case":"tests/examples/parallel/batch.q","gap":null,"identity":"tests/examples/parallel/batch.q:14:1\tpositive_sum(list(int), int)\t","result":"int64","status":"algebraic"},
+    {"case":"tests/examples/parallel/batch.q","gap":null,"identity":"tests/examples/parallel/batch.q:16:5\tpositive_sum.par1(int, int, list(int), int, int64)\t","result":"int64","status":"algebraic"},
     {"case":"tests/examples/parallel/batch.q","gap":null,"identity":"tests/examples/parallel/batch.q:6:1\treading(tainted str)\t","result":"int","status":"algebraic"},
     {"case":"tests/examples/parallel/lambda_tasks.q","gap":null,"identity":"tests/examples/parallel/lambda_tasks.q:10:11\tlambda(int, str)\t","result":"str","status":"algebraic"},
     {"case":"tests/examples/parallel/lambda_tasks.q","gap":null,"identity":"tests/examples/parallel/lambda_tasks.q:18:20\tlambda(int)\t","result":"int","status":"algebraic"},
@@ -1162,7 +1162,7 @@
     {"case":"tests/examples/parallel/shared_budget.q","gap":null,"identity":"tests/examples/parallel/shared_budget.q:5:1\tcount_to(int)\tbudget=Fuel","result":"int","status":"algebraic"},
     {"case":"tests/examples/parallel/smoothing.q","gap":null,"identity":"tests/examples/parallel/smoothing.q:18:1\tmain.par1(int, int, list(int))\t","result":"void","status":"algebraic"},
     {"case":"tests/examples/parallel/smoothing.q","gap":null,"identity":"tests/examples/parallel/smoothing.q:21:1\tmain.par2(int, int, list(int), list(int))\t","result":"void","status":"algebraic"},
-    {"case":"tests/examples/parallel/smoothing.q","gap":"tests/examples/parallel/smoothing.q:26: unsupported feature in this development profile: compound assignment to this binding in principal inference","identity":"tests/examples/parallel/smoothing.q:25:1\tmain.par3(int, int, list(int), int64)\t","result":"int64","status":"fallback"},
+    {"case":"tests/examples/parallel/smoothing.q","gap":null,"identity":"tests/examples/parallel/smoothing.q:25:1\tmain.par3(int, int, list(int), int64)\t","result":"int64","status":"algebraic"},
     {"case":"tests/examples/parallel/smoothing.q","gap":null,"identity":"tests/examples/parallel/smoothing.q:4:1\tsample(int)\t","result":"int","status":"algebraic"},
     {"case":"tests/examples/parallel/smoothing.q","gap":null,"identity":"tests/examples/parallel/smoothing.q:8:1\tsmooth(list(int), int)\t","result":"int","status":"algebraic"},
     {"case":"tests/examples/parallel/tickets.q","gap":null,"identity":"tests/examples/parallel/tickets.q:9:10\treserve(atomic pointer)\t","result":"wrap int","status":"algebraic"},

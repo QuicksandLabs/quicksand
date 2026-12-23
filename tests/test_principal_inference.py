@@ -2424,6 +2424,44 @@ print(load())
 """)
         self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"7\n")
 
+    def test_parallel_loop_and_private_reduction_worker_infer_exact_result(self):
+        self.source("""
+positive_sum(list(int) data, int offset) {
+    long total = 0
+    par for det(grain=2) (i = 0; i < data.len(); i++) reduce(+) {
+        adjusted = data[i] - offset
+        if adjusted > 0 { total += adjusted }
+    }
+    return total
+}
+scale(list(int) data) {
+    mut list(int) result = [0 for x in data]
+    par for (i = 0; i < data.len(); i++) { result[i] = data[i] * 2 }
+    return result
+}
+data = [-2, 1, 4, 2, 7]
+print(positive_sum(data, 1), positive_sum(data[:0], 1), positive_sum(data[:1], 1), scale(data))
+""")
+        expected = b"10 0 0 [-4, 2, 8, 4, 14]\n"
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, expected)
+        report = self.command("lower", "--inference").stdout
+        self.assertIn(b"positive_sum: algebraic result int64", report)
+        self.assertIn(b"positive_sum.par1: algebraic result int64", report)
+        self.assertIn(b"scale.par1: algebraic result void", report)
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        self.source("""
+bad(list(int) data) {
+    mut list(int) result = [0 for x in data]
+    par for (i = 0; i < data.len(); i++) { result[0] = data[i] }
+    return result
+}
+print(bad([1,2,3]))
+""")
+        self.assertIn(b"parallel write is not disjoint", self.command("check", "--require-algebraic-result", status=1).stderr)
+
     def test_principal_dynamic_methods_check_arguments_and_declared_defaults(self):
         source = """
 interface Price { int cost(int units = 7) }
