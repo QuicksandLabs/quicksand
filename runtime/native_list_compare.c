@@ -6,8 +6,7 @@
 #define SPAN_COMPARE(name, item) \
 uint64_t rt_compare_cc_##name(const unsigned char *a, size_t na, \
                               const unsigned char *b, size_t nb, unsigned op) { \
-    int32_t width = (int32_t)element_bytes(item); \
-    return relation((Operator)op, scalar_span_order(a, na, width, b, nb, width, item)); \
+    return relation((Operator)op, scalar_span_order(a, na, b, nb, item)); \
 }
 
 SPAN_COMPARE(bool, BOOL)

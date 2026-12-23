@@ -587,13 +587,11 @@ void rt_drop_unique_packed(PackedList *list);
 void rt_move_unique_packed(PackedList *dst, PackedList *src);
 void rt_release_unique_packed_frame(const void *slots, size_t count);
 int rt_new_slice(State *s, PackedSlice *dst, unsigned info);
-int rt_view_borrowed_contiguous(State *, BorrowedSpan *, const BorrowedSpan *, const int64_t *, unsigned, int32_t);
+int rt_view_borrowed_contiguous(State *, BorrowedSpan *, const BorrowedSpan *, const int64_t *, unsigned);
 int rt_view_borrowed_words(State *, BorrowedSpan *, const unsigned char *, size_t, const int64_t *, unsigned);
 #define DECLARE_PACKED_SEARCH(name) \
 int64_t rt_index_packed_##name(State *, const unsigned char *, size_t, uint64_t); \
-int64_t rt_index_strided_##name(State *, const unsigned char *, size_t, uint64_t, int32_t); \
-uint64_t rt_count_packed_##name(State *, const unsigned char *, size_t, uint64_t); \
-uint64_t rt_count_strided_##name(State *, const unsigned char *, size_t, uint64_t, int32_t);
+uint64_t rt_count_packed_##name(State *, const unsigned char *, size_t, uint64_t);
 DECLARE_PACKED_SEARCH(bool)
 DECLARE_PACKED_SEARCH(i8)
 DECLARE_PACKED_SEARCH(u8)
@@ -608,8 +606,7 @@ DECLARE_PACKED_SEARCH(f64)
 #undef DECLARE_PACKED_SEARCH
 
 #define DECLARE_PACKED_EXTREME(name) \
-ScalarNumber rt_extreme_packed_##name(State *, const unsigned char *, size_t, bool); \
-ScalarNumber rt_extreme_strided_##name(State *, const unsigned char *, size_t, bool, int32_t);
+ScalarNumber rt_extreme_packed_##name(State *, const unsigned char *, size_t, bool);
 DECLARE_PACKED_EXTREME(i8)
 DECLARE_PACKED_EXTREME(u8)
 DECLARE_PACKED_EXTREME(i16)
@@ -632,7 +629,7 @@ DECLARE_PACKED_MUTATIONS(unique_packed, PackedList)
 #undef DECLARE_PACKED_MUTATIONS
 #define DECLARE_PACKED_EXTRA(name, Home) \
 int rt_extend_##name##_list(State *, Home *, const PackedList *, Type); \
-int rt_extend_##name##_view(State *, Home *, const void *, Type, int32_t);
+int rt_extend_##name##_view(State *, Home *, const void *, Type);
 DECLARE_PACKED_EXTRA(packed, PackedList)
 DECLARE_PACKED_EXTRA(slice, PackedSlice)
 int rt_extend_unique_packed_list(State *, PackedList *, const PackedList *, Type);
@@ -657,9 +654,9 @@ int rt_sort_unique_packed64(State *, PackedList *, Type);
 
 #define DECLARE_PACKED_COMPARE(name) \
 uint64_t rt_compare_pp_##name(State *, const PackedList *, const PackedList *, unsigned); \
-uint64_t rt_compare_pv_##name(State *, const PackedList *, const void *, int32_t, unsigned); \
-uint64_t rt_compare_vp_##name(State *, const void *, const PackedList *, int32_t, unsigned); \
-uint64_t rt_compare_vv_##name(State *, const void *, const void *, int32_t, int32_t, unsigned);
+uint64_t rt_compare_pv_##name(State *, const PackedList *, const void *, unsigned); \
+uint64_t rt_compare_vp_##name(State *, const void *, const PackedList *, unsigned); \
+uint64_t rt_compare_vv_##name(State *, const void *, const void *, unsigned);
 DECLARE_PACKED_COMPARE(bool)
 DECLARE_PACKED_COMPARE(i8)
 DECLARE_PACKED_COMPARE(u8)
@@ -998,10 +995,6 @@ typedef int PackedPrint(State *, const unsigned char *, size_t);
 PackedPrint rt_print_packed_bool, rt_print_packed_i8, rt_print_packed_u8, rt_print_packed_i16,
             rt_print_packed_u16, rt_print_packed_i32, rt_print_packed_u32, rt_print_packed_i64,
             rt_print_packed_u64, rt_print_packed_f32, rt_print_packed_f64;
-typedef int StridedPrint(State *, const unsigned char *, size_t, int32_t);
-StridedPrint rt_print_strided_bool, rt_print_strided_i8, rt_print_strided_u8, rt_print_strided_i16,
-             rt_print_strided_u16, rt_print_strided_i32, rt_print_strided_u32, rt_print_strided_i64,
-             rt_print_strided_u64, rt_print_strided_f32, rt_print_strided_f64;
 int rt_append(State *s, Value *dst, Value *v, Value *unused, unsigned type);
 int rt_extend(State *s, Value *dst, Value *src, Value *unused, unsigned type);
 int rt_stack_args(State *s, Value *dst, Value *inputs, unsigned char *data, uint64_t info, uint64_t spreads);

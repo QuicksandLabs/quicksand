@@ -2418,7 +2418,7 @@ static void borrowed_subviews(void) {
                 BorrowedSpan result = root;
                 Value old = {0};
                 int status = rt_view_words(&ref, &old, &generic, bounds, options);
-                assert(rt_view_borrowed_contiguous(&state, &result, &result, bounds, options, 4) == status);
+                assert(rt_view_borrowed_contiguous(&state, &result, &result, bounds, options) == status);
                 State words = {0};
                 BorrowedSpan actual = root;
                 assert(rt_view_borrowed_words(&words, &actual, root.data, root.length, bounds, options) == status);
@@ -2634,7 +2634,6 @@ static void scalar_list_compare(void) {
     State s = {.limit = MAX_HEAP}, ref = {.limit = MAX_HEAP};
     for (Type item = BOOL; item <= F64; ++item) {
         Type type = LIST | item;
-        int32_t width = (int32_t)element_bytes(item);
         PackedList first = {0}, second = {0}, empty = {0};
         Value a = {0}, b = {0}, u = {0}, v = {0};
         assert(!allocate_value(&ref, &a, 0, type));
@@ -2660,11 +2659,11 @@ static void scalar_list_compare(void) {
 #define CHECK_COMPARISONS(name) do { \
     for (Operator op = EQ; op <= GE; ++op) { \
         assert(rt_compare_pp_##name(&s, &first, &second, op) == relation(op, compare_value(type, a, b))); \
-        assert(rt_compare_pv_##name(&s, &first, &right, width, op) == relation(op, compare_value(type, a, v))); \
-        assert(rt_compare_vp_##name(&s, &left, &second, width, op) == relation(op, compare_value(type, u, b))); \
-        assert(rt_compare_vv_##name(&s, &left, &right, width, width, op) == relation(op, compare_value(type, u, v))); \
-        assert(rt_compare_pv_##name(&s, &empty, &blank, width, op) == relation(op, 0)); \
-        assert(rt_compare_vp_##name(&s, &right, &empty, width, op) == relation(op, 1)); \
+        assert(rt_compare_pv_##name(&s, &first, &right, op) == relation(op, compare_value(type, a, v))); \
+        assert(rt_compare_vp_##name(&s, &left, &second, op) == relation(op, compare_value(type, u, b))); \
+        assert(rt_compare_vv_##name(&s, &left, &right, op) == relation(op, compare_value(type, u, v))); \
+        assert(rt_compare_pv_##name(&s, &empty, &blank, op) == relation(op, 0)); \
+        assert(rt_compare_vp_##name(&s, &right, &empty, op) == relation(op, 1)); \
         assert(rt_compare_cc_##name(first.allocation->data, first.length, second.allocation->data, second.length, op) == relation(op, compare_value(type, a, b))); \
         assert(rt_compare_cc_##name(left.allocation->data + left.offset, left.length, \
                                    right.allocation->data + right.offset, right.length, op) == relation(op, compare_value(type, u, v))); \
@@ -2735,10 +2734,9 @@ static void scalar_list_extend_sort(void) {
         assert(!reference_view_words(&ref, &old_slice, &old, contiguous, type));
         Allocation *allocation = view.allocation;
         uint32_t length = view.length, offset = view.offset;
-        int32_t stride = (int32_t)width;
         s.limit = s.heap;
         ref.limit = ref.heap;
-        assert(rt_extend_slice_view(&s, &view, &view, type, stride) == ERROR && s.problem == E_MEMORY);
+        assert(rt_extend_slice_view(&s, &view, &view, type) == ERROR && s.problem == E_MEMORY);
         assert(rt_extend(&ref, &old_view, &old_view, NULL, type) == ERROR && ref.problem == E_MEMORY);
         rt_catch(&s, NULL);
         rt_catch(&ref, NULL);
@@ -2749,11 +2747,11 @@ static void scalar_list_extend_sort(void) {
         assert(view.allocation == allocation && view.length == length && view.offset == offset);
         assert(s.heap == ref.heap);
         s.limit = ref.limit = MAX_HEAP;
-        assert(!rt_extend_slice_view(&s, &slice, &view, type, stride));
+        assert(!rt_extend_slice_view(&s, &slice, &view, type));
         assert(!rt_extend(&ref, &old_slice, &old_view, NULL, type));
         assert(slice.length == (uint32_t)old_slice.length && slice.offset == 0);
         assert(!memcmp(slice.allocation->data, data(old_slice), slice.length * width));
-        assert(!rt_extend_slice_view(&s, &view, &view, type, stride));
+        assert(!rt_extend_slice_view(&s, &view, &view, type));
         assert(!rt_extend(&ref, &old_view, &old_view, NULL, type));
         assert(view.offset == 0 && view.length == (uint32_t)old_view.length);
         assert(!memcmp(view.allocation->data, data(old_view), view.length * width));
@@ -2869,25 +2867,10 @@ static void scalar_list_search(void) {
         rt_count_packed_u16, rt_count_packed_i32, rt_count_packed_u32, rt_count_packed_i64,
         rt_count_packed_u64, rt_count_packed_f32, rt_count_packed_f64
     };
-    int64_t (*const strided_indices[])(State *, const unsigned char *, size_t, uint64_t, int32_t) = {
-        rt_index_strided_bool, rt_index_strided_i8, rt_index_strided_u8, rt_index_strided_i16,
-        rt_index_strided_u16, rt_index_strided_i32, rt_index_strided_u32, rt_index_strided_i64,
-        rt_index_strided_u64, rt_index_strided_f32, rt_index_strided_f64
-    };
-    uint64_t (*const strided_counts[])(State *, const unsigned char *, size_t, uint64_t, int32_t) = {
-        rt_count_strided_bool, rt_count_strided_i8, rt_count_strided_u8, rt_count_strided_i16,
-        rt_count_strided_u16, rt_count_strided_i32, rt_count_strided_u32, rt_count_strided_i64,
-        rt_count_strided_u64, rt_count_strided_f32, rt_count_strided_f64
-    };
     ScalarNumber (*const extremes[])(State *, const unsigned char *, size_t, bool) = {
         rt_extreme_packed_i8, rt_extreme_packed_u8, rt_extreme_packed_i16, rt_extreme_packed_u16,
         rt_extreme_packed_i32, rt_extreme_packed_u32, rt_extreme_packed_i64, rt_extreme_packed_u64,
         rt_extreme_packed_f32, rt_extreme_packed_f64
-    };
-    ScalarNumber (*const strided_extremes[])(State *, const unsigned char *, size_t, bool, int32_t) = {
-        rt_extreme_strided_i8, rt_extreme_strided_u8, rt_extreme_strided_i16, rt_extreme_strided_u16,
-        rt_extreme_strided_i32, rt_extreme_strided_u32, rt_extreme_strided_i64, rt_extreme_strided_u64,
-        rt_extreme_strided_f32, rt_extreme_strided_f64
     };
     for (Type item = BOOL; item <= F64; ++item) {
         Type type = LIST | item;
@@ -2902,44 +2885,33 @@ static void scalar_list_search(void) {
             assert(!rt_push_packed(&s, &list, bits, type));
             assert(!rt_append(&ref, &generic, &(Value){.bits = bits}, NULL, type));
         }
-        static const int32_t steps[] = {1, 2, 3, -1, -2, -3};
-        for (size_t k = 0; k < sizeof(steps) / sizeof(*steps); ++k) {
-            int32_t step = steps[k], stride = step * (int32_t)element_bytes(item);
-            const int64_t bounds[] = {0, 0, step};
-            Value view = {0};
-            assert(!reference_view_words(&ref, &view, &generic, bounds, type | OMIT_START | OMIT_END | (step < 0 ? REFERENCE_REL_STEP : 0)));
-            const unsigned char *data_start = packed_data(&list) + (step < 0 ? (list.length - 1) * element_bytes(item) : 0);
+        static const unsigned windows[][2] = {{0, 25}, {0, 1}, {1, 19}, {2, 5}, {12, 25}, {25, 25}};
+        for (size_t k = 0; k < sizeof(windows) / sizeof(*windows); ++k) {
+            unsigned lo = windows[k][0], hi = windows[k][1];
+            size_t length = hi - lo;
+            const unsigned char *data_start = packed_data(&list) + lo * element_bytes(item);
             for (unsigned i = 0; i <= list.length; ++i) {
                 uint64_t needle = i < list.length ? list_value(generic, i, item).bits :
                     item == BOOL ? 1 : floating(item) ? bits_real(77.0) : normalize(item, 77);
                 int64_t first = -1;
                 uint64_t count = 0;
-                for (int64_t j = 0; j < view.length; ++j) {
-                    if (compare_numbers(item, list_value(view, j, item).bits, needle)) continue;
-                    if (first < 0) first = j;
+                for (unsigned j = lo; j < hi; ++j) {
+                    if (compare_numbers(item, list_value(generic, j, item).bits, needle)) continue;
+                    if (first < 0) first = j - lo;
                     ++count;
                 }
-                assert(strided_indices[lane](&s, data_start, (size_t)view.length, needle, stride) == first);
-                assert(strided_counts[lane](&s, data_start, (size_t)view.length, needle, stride) == count);
-                if (step == 1) {
-                    assert(indices[lane](&s, data_start, list.length, needle) == first);
-                    assert(counts[lane](&s, data_start, list.length, needle) == count);
-                }
+                assert(indices[lane](&s, data_start, length, needle) == first);
+                assert(counts[lane](&s, data_start, length, needle) == count);
             }
-            if (item != BOOL) for (unsigned maximum = 0; maximum < 2; ++maximum) {
-                uint64_t expected = list_value(view, 0, item).bits;
-                for (int64_t j = 1; j < view.length; ++j) {
-                    uint64_t next = list_value(view, j, item).bits;
+            if (length && item != BOOL) for (unsigned maximum = 0; maximum < 2; ++maximum) {
+                uint64_t expected = list_value(generic, lo, item).bits;
+                for (unsigned j = lo + 1; j < hi; ++j) {
+                    uint64_t next = list_value(generic, j, item).bits;
                     if (compare_numbers(item, expected, next) == (maximum ? -1 : 1)) expected = next;
                 }
-                ScalarNumber e = strided_extremes[item - I8](&s, data_start, (size_t)view.length, maximum, stride);
+                ScalarNumber e = extremes[item - I8](&s, data_start, length, maximum);
                 assert(e.reason == R_OK && e.bits == expected);
-                if (step == 1) {
-                    e = extremes[item - I8](&s, data_start, list.length, maximum);
-                    assert(e.reason == R_OK && e.bits == expected);
-                }
             }
-            release(view);
         }
         assert(indices[lane](&s, NULL, 0, 0) == -1 && counts[lane](&s, NULL, 0, 0) == 0);
         if (floating(item)) {
@@ -2951,7 +2923,7 @@ static void scalar_list_search(void) {
         if (item != BOOL) {
             assert(extremes[item - I8](&s, NULL, 0, false).reason == R_ABSENT && s.problem == R_ABSENT);
             rt_catch(&s, NULL);
-            assert(strided_extremes[item - I8](&s, NULL, 0, true, -1).reason == R_ABSENT && s.problem == R_ABSENT);
+            assert(extremes[item - I8](&s, NULL, 0, true).reason == R_ABSENT && s.problem == R_ABSENT);
             rt_catch(&s, NULL);
         }
         rt_drop_packed(&list);

@@ -261,13 +261,13 @@ int rt_print_header_list(State *s, const PackedList *list) {
     return print_result(s, ok && add_print_bytes(&output, "]", 1) && flush(&output));
 }
 
-static inline __attribute__((always_inline)) int print_packed(State *s, const unsigned char *cursor, size_t count, int32_t stride, Type item, RealText real) {
+static inline __attribute__((always_inline)) int print_packed(State *s, const unsigned char *cursor, size_t count, Type item, RealText real) {
     unsigned char buffer[PRINT_BYTES];
     Writer output = {.out = buffer, .capacity = sizeof(buffer), .print = true};
     start_output(s);
     bool ok = add_print_bytes(&output, "[", 1);
     for (size_t i = 0; ok && i < count; ++i) {
-        uint64_t bits = scalar_cell_bits(cursor + (int64_t)i * stride, item);
+        uint64_t bits = scalar_cell_bits(cursor + i * element_bytes(item), item);
         if (i && !add_print_bytes(&output, ", ", 2)) { ok = false; break; }
         if (item == BOOL) ok = add_print_bytes(&output, bits ? "true" : "false", bits ? 4 : 5);
         else {
@@ -286,7 +286,7 @@ static inline __attribute__((always_inline)) int print_packed(State *s, const un
 
 #define PACKED_PRINTER(name, type, real) \
     int rt_print_packed_##name(State *s, const unsigned char *cursor, size_t count) { \
-        return print_packed(s, cursor, count, (int32_t)element_bytes(type), type, real); \
+        return print_packed(s, cursor, count, type, real); \
     }
 PACKED_PRINTER(bool, BOOL, NULL)
 PACKED_PRINTER(i8, I8, NULL)
@@ -300,23 +300,6 @@ PACKED_PRINTER(u64, U64, NULL)
 PACKED_PRINTER(f32, F32, format_real)
 PACKED_PRINTER(f64, F64, format_real)
 #undef PACKED_PRINTER
-#define STRIDED_PRINTER(name, type, real) \
-    int rt_print_strided_##name(State *s, const unsigned char *cursor, size_t count, int32_t stride) { \
-        return print_packed(s, cursor, count, stride, type, real); \
-    }
-STRIDED_PRINTER(bool, BOOL, NULL)
-STRIDED_PRINTER(i8, I8, NULL)
-STRIDED_PRINTER(u8, U8, NULL)
-STRIDED_PRINTER(i16, I16, NULL)
-STRIDED_PRINTER(u16, U16, NULL)
-STRIDED_PRINTER(i32, I32, NULL)
-STRIDED_PRINTER(u32, U32, NULL)
-STRIDED_PRINTER(i64, I64, NULL)
-STRIDED_PRINTER(u64, U64, NULL)
-STRIDED_PRINTER(f32, F32, format_real)
-STRIDED_PRINTER(f64, F64, format_real)
-#undef STRIDED_PRINTER
-
 NATIVE_PRINT_CELL
 
 static int print_native_table(State *s, const PackedList *v, Type type, RealText real) {

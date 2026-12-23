@@ -501,10 +501,6 @@ static void packed_span(Encoder *e, int slot) {
     } else frame_access(e, 0x8b, DX, base + 8);
 }
 
-static void load_slice_width(Encoder *e, unsigned reg, int slot) {
-    load_constant(e, reg, e->function->storage[slot].slice_width);
-}
-
 static void literal_address(Encoder *e, unsigned reg, const char *text, size_t n) {
     literal_units(e, reg, text, n, 1);
 }
@@ -2643,7 +2639,6 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             load_constant(e, CX, (unsigned)op->imm);
             if (source.slice_home) {
                 if (destination.unique_owner) fatal("unique list extension from an unresolved slice");
-                load_slice_width(e, 8, op->a);
             }
             invoke_helper(e, op, source.slice_home ? views[layout] : lists[layout]);
             check(e, op->target);
@@ -2692,10 +2687,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             runtime_context(e, op);
             address(e, SI, op->a);
             address(e, DX, op->b);
-            if (left.slice_home) load_slice_width(e, CX, op->a);
-            if (right.slice_home) load_slice_width(e, left.slice_home ? 8 : CX, op->b);
-            unsigned flags = left.slice_home && right.slice_home ? 9 : left.slice_home || right.slice_home ? 8 : CX;
-            load_constant(e, flags, (op->imm >> 8) & 255);
+            load_constant(e, CX, (op->imm >> 8) & 255);
             invoke_helper(e, op, routines[item - BOOL][2 * left.slice_home + right.slice_home]);
             store_scalar(e, op->dst, AX);
             return;
@@ -2938,7 +2930,6 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (reserve) encode(e, 0x48, 0x89, 0xe1);
         else address(e, CX, op->b);
         load_constant(e, 8, (unsigned)op->imm);
-        load_slice_width(e, 9, op->a);
         invoke_helper(e, op, rt_view_borrowed_contiguous);
         adjust_frame(e, reserve, false);
         e->temporary_stack = 0;

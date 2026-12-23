@@ -244,12 +244,6 @@ int rt_set_slice(State *s, PackedSlice *slice, uint64_t bits, uint64_t index, un
     return OK;
 }
 
-static void copy_scalar_span(unsigned char *out, const unsigned char *p, size_t length, size_t width, int32_t stride) {
-    if (stride == (int32_t)width) move_bytes(out, p, length * width);
-    else for (size_t j = 0; j < length; ++j)
-        move_bytes(out + j * width, p + (int64_t)j * stride, width);
-}
-
 int rt_push_packed(State *s, PackedList *list, uint64_t bits, Type type) {
     Type item = element(type);
     size_t width = element_bytes(item);
@@ -273,19 +267,11 @@ int rt_set_packed(State *s, PackedList *list, uint64_t bits, uint64_t index, uns
 #define PACKED_SEARCH(name, item) \
 int64_t rt_index_packed_##name(State *s, const unsigned char *p, size_t length, uint64_t needle) { \
     (void)s; \
-    return scalar_index(p, length, needle, (int32_t)element_bytes(item), item); \
-} \
-int64_t rt_index_strided_##name(State *s, const unsigned char *p, size_t length, uint64_t needle, int32_t stride) { \
-    (void)s; \
-    return scalar_index(p, length, needle, stride, item); \
+    return scalar_index(p, length, needle, item); \
 } \
 uint64_t rt_count_packed_##name(State *s, const unsigned char *p, size_t length, uint64_t needle) { \
     (void)s; \
-    return scalar_count(p, length, needle, (int32_t)element_bytes(item), item); \
-} \
-uint64_t rt_count_strided_##name(State *s, const unsigned char *p, size_t length, uint64_t needle, int32_t stride) { \
-    (void)s; \
-    return scalar_count(p, length, needle, stride, item); \
+    return scalar_count(p, length, needle, item); \
 }
 
 PACKED_SEARCH(bool, BOOL)
@@ -306,14 +292,7 @@ ScalarNumber rt_extreme_packed_##name(State *s, const unsigned char *p, size_t l
         failure(s, R_ABSENT); \
         return (ScalarNumber){.reason = R_ABSENT}; \
     } \
-    return (ScalarNumber){.bits = scalar_extreme(p, length, (int32_t)element_bytes(item), item, maximum)}; \
-} \
-ScalarNumber rt_extreme_strided_##name(State *s, const unsigned char *p, size_t length, bool maximum, int32_t stride) { \
-    if (!length) { \
-        failure(s, R_ABSENT); \
-        return (ScalarNumber){.reason = R_ABSENT}; \
-    } \
-    return (ScalarNumber){.bits = scalar_extreme(p, length, stride, item, maximum)}; \
+    return (ScalarNumber){.bits = scalar_extreme(p, length, item, maximum)}; \
 }
 
 PACKED_EXTREME(i8, I8)
@@ -421,7 +400,7 @@ int rt_extend_##name##_list(State *s, Home *home, const PackedList *source, Type
     home->length += count; \
     return OK; \
 } \
-int rt_extend_##name##_view(State *s, Home *home, const void *source, Type type, int32_t stride) { \
+int rt_extend_##name##_view(State *s, Home *home, const void *source, Type type) { \
     PackedSlice view; \
     __builtin_memcpy(&view, source, sizeof(view)); \
     size_t count = view.length; \
@@ -430,10 +409,9 @@ int rt_extend_##name##_view(State *s, Home *home, const void *source, Type type,
     if (room(s, home, count, width)) return ERROR; \
     if (source == (const void *)home) { \
         __builtin_memcpy(&view, source, sizeof(view)); \
-        stride = (int32_t)width; \
     } \
-    copy_scalar_span(home->allocation->data + (size_t)home->length * width, \
-                     view.allocation->data + view.offset, count, width, stride); \
+    move_bytes(home->allocation->data + (size_t)home->length * width, \
+               view.allocation->data + view.offset, count * width); \
     home->length += count; \
     return OK; \
 }
@@ -488,25 +466,22 @@ static inline CellSpan view_cells(const void *source) {
 uint64_t rt_compare_pp_##name(State *s, const PackedList *a, const PackedList *b, unsigned op) { \
     (void)s; \
     CellSpan left = list_cells(a), right = list_cells(b); \
-    int32_t width = (int32_t)element_bytes(item); \
-    return relation((Operator)op, scalar_span_order(left.data, left.length, width, right.data, right.length, width, item)); \
+    return relation((Operator)op, scalar_span_order(left.data, left.length, right.data, right.length, item)); \
 } \
-uint64_t rt_compare_pv_##name(State *s, const PackedList *a, const void *b, int32_t sb, unsigned op) { \
+uint64_t rt_compare_pv_##name(State *s, const PackedList *a, const void *b, unsigned op) { \
     (void)s; \
     CellSpan left = list_cells(a), right = view_cells(b); \
-    return relation((Operator)op, scalar_span_order(left.data, left.length, (int32_t)element_bytes(item), \
-                                                   right.data, right.length, sb, item)); \
+    return relation((Operator)op, scalar_span_order(left.data, left.length, right.data, right.length, item)); \
 } \
-uint64_t rt_compare_vp_##name(State *s, const void *a, const PackedList *b, int32_t sa, unsigned op) { \
+uint64_t rt_compare_vp_##name(State *s, const void *a, const PackedList *b, unsigned op) { \
     (void)s; \
     CellSpan left = view_cells(a), right = list_cells(b); \
-    return relation((Operator)op, scalar_span_order(left.data, left.length, sa, \
-                                                   right.data, right.length, (int32_t)element_bytes(item), item)); \
+    return relation((Operator)op, scalar_span_order(left.data, left.length, right.data, right.length, item)); \
 } \
-uint64_t rt_compare_vv_##name(State *s, const void *a, const void *b, int32_t sa, int32_t sb, unsigned op) { \
+uint64_t rt_compare_vv_##name(State *s, const void *a, const void *b, unsigned op) { \
     (void)s; \
     CellSpan left = view_cells(a), right = view_cells(b); \
-    return relation((Operator)op, scalar_span_order(left.data, left.length, sa, right.data, right.length, sb, item)); \
+    return relation((Operator)op, scalar_span_order(left.data, left.length, right.data, right.length, item)); \
 }
 
 PACKED_COMPARE(bool, BOOL)
