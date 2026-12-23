@@ -705,4 +705,7 @@ theorem missingKeywordUsesFallback (name : Nat) (fields : List (Nat × Nat))
 theorem earlierKeywordWins (name value : Nat) (tail : List (Nat × Nat)) :
     keywordLookup name ((name, value) :: tail) = some value := by simp [keywordLookup]
 
+theorem staticTaskReasonHeaderSavings (arguments : Nat) :
+    2 * 32 + (arguments + 1) * 8 = 2 * 8 + (arguments + 1) * 8 + 48 := by omega
+
 end Quicksand

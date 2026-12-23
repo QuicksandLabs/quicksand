@@ -193,8 +193,9 @@ static const char *instruction(Program *p, Instruction *op) {
     case SCHED_CLOSE: return "finish scheduler";
     case TASK_SPAWN:
         if (!op->callee->task_word_packet) return "spawn task";
-        return op->callee->task_reason_values ? "spawn task, scalar word packet, custom reason storage" :
-                                               "spawn task, scalar word packet, reason codes";
+        if (!op->callee->task_reason_values) return "spawn task, scalar word packet, reason codes";
+        return op->callee->task_reason_owned ? "spawn task, scalar word packet, custom reason storage, transferable reason" :
+                                              "spawn task, scalar word packet, custom reason storage, static reason header";
     case TASK_AWAIT: return op->callee->task_word_packet ? "await task, scalar word result" : "await task";
     case THREAD_START: return "start OS thread";
     case THREAD_JOIN: return "join OS thread";

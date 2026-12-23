@@ -128,8 +128,77 @@ apply (sched=Scheduler(threads=WORKERS)) {
             self.assertEqual(self.command("run","--no-cache").stdout,expected)
             listing=self.command("lower","--no-cache").stdout
             self.assertIn(b"spawn task, scalar word packet, reason codes",listing)
-            self.assertIn(b"spawn task, scalar word packet, custom reason storage",listing)
+            self.assertIn(b"spawn task, scalar word packet, custom reason storage, static reason header",listing)
+            asm=self.command("build","--asm","--no-cache").stdout
+            self.assertIn(b"<rt_task_spawn_headers_raw>",asm)
+            self.assertNotIn(b"<rt_task_spawn_words_raw>",asm)
             self.assertEqual(self.command("run","--numa","--no-cache").stdout,expected)
+
+    def test_scalar_task_reason_ownership_selects_transfer_storage(self):
+        program = """
+noinline literal(int n) { if n<0 {panic("static")}; return n }
+noinline relay(int n) { return literal(n) }
+noinline owned(int n) { if n<0 {panic("dynamic "+str(n))}; return n }
+apply (sched=Scheduler(threads=WORKERS)) {
+    a=spawn relay(-1)
+    b=spawn owned(-2)
+    match await a { panic(e)=>print(e) }
+    match await b { panic(e)=>print(e) }
+}
+"""
+        for count in (1,3):
+            self.source(program.replace("WORKERS",str(count)))
+            expected=b"static\ndynamic -2\n"
+            self.assertEqual(self.command("run","--no-cache").stdout,expected)
+            listing=self.command("lower","--no-cache").stdout
+            self.assertIn(b"custom reason storage, static reason",listing)
+            self.assertIn(b"custom reason storage, transferable reason",listing)
+            self.assertEqual(self.command("run","--numa","--no-cache").stdout,expected)
+
+    def test_static_task_reason_header_preserves_whole_literal_length(self):
+        source = """
+noinline worker(int n) {
+    text = "αβ" if n<0 else "γ"
+    if n!=0 { panic(text) }
+    return n
+}
+apply (sched=Scheduler(threads=3)) {
+    a=spawn worker(-1)
+    b=spawn worker(1)
+    match await a { panic(e)=>print(e) }
+    match await b { panic(e)=>print(e) }
+}
+"""
+        self.source(source)
+        self.assertEqual(self.command("run","--no-cache").stdout,"αβ\nγ\n".encode())
+        self.assertIn(b"static reason header",self.command("lower","--no-cache").stdout)
+
+    def test_scalar_task_reason_ownership_cache_transition(self):
+        source = """
+noinline worker(int n) { if n<0 {panic(MESSAGE)}; return n }
+apply (sched=Scheduler(threads=3)) {
+    a=spawn worker(-1)
+    b=spawn worker(7)
+    match await a { panic(e)=>print(e) }
+    print(await b)
+}
+"""
+        static = source.replace("MESSAGE", '"literal"')
+        owned = source.replace("MESSAGE", '"owned "+str(n)')
+        self.source(static)
+        self.assertEqual(self.command("run").stdout,b"literal\n7\n")
+        self.command("build")
+        before=(self.work / "main").read_bytes()
+        self.source(owned)
+        self.assertEqual(self.command("run").stdout,b"owned -1\n7\n")
+        self.command("build")
+        warm=(self.work / "main").read_bytes()
+        self.command("build","--no-cache")
+        self.assertEqual((self.work / "main").read_bytes(),warm)
+        self.source(static)
+        self.assertEqual(self.command("run").stdout,b"literal\n7\n")
+        self.command("build")
+        self.assertEqual((self.work / "main").read_bytes(),before)
 
     def test_scalar_task_reason_layout_cache_transition(self):
         source = """

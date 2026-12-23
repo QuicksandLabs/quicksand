@@ -451,6 +451,13 @@ TaskWord rt_task_await_codes_only(State *s, Value *handle);
 int rt_task_spawn_codes_raw(State *s, uint64_t *handle, const uint64_t *args, Entry entry, unsigned layout);
 TaskWord rt_task_await_codes_raw(State *s, uint64_t *handle);
 int rt_task_await_codes_discard(State *s, Value *out, Value *handle);
+int rt_scheduler_open_headers_only(State *s, Value *handle, Value *count, Value *node, unsigned stack);
+int rt_scheduler_close_headers_only(State *s, Value *handle, Value *node);
+int rt_task_spawn_headers_only(State *s, Value *handle, const uint64_t *args, Entry entry, unsigned layout);
+TaskWord rt_task_await_headers_only(State *s, Value *handle);
+int rt_task_spawn_headers_raw(State *s, uint64_t *handle, const uint64_t *args, Entry entry, unsigned layout);
+TaskWord rt_task_await_headers_raw(State *s, uint64_t *handle);
+int rt_task_await_headers_discard(State *s, Value *out, Value *handle);
 int rt_task_await(State *s, Value *out, Value *handle);
 #ifdef QS_THREADS
 int rt_thread_parallel(State *s, Value *dst, Value *args, Entry fn, uint64_t layout, uint64_t plan);

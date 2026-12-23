@@ -2354,6 +2354,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         bool raw_handle = e->function->storage[op->a].raw_task;
         invoke_helper(e, op, e->word_tasks == TASK_RUNTIME_CODES ?
                       (raw_handle ? rt_task_await_codes_raw : rt_task_await_codes_only) :
+                      e->word_tasks == TASK_RUNTIME_HEADERS ?
+                      (raw_handle ? rt_task_await_headers_raw : rt_task_await_headers_only) :
                       e->word_tasks == TASK_RUNTIME_WORDS ?
                       (raw_handle ? rt_task_await_words_raw : rt_task_await_words_only) :
                       (raw_handle ? rt_task_await_word_raw : rt_task_await_word));
@@ -2364,10 +2366,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     case TASK_SPAWN: {
         Instance *worker = op->callee;
         unsigned layout = (unsigned)worker->arguments | ((unsigned)worker->results << 16);
-        if (worker->task_word_packet && worker->task_reason_values) layout |= TASK_LAYOUT_REASON_VALUES;
+        if (worker->task_word_packet && worker->task_reason_values)
+            layout |= worker->task_reason_owned ? TASK_LAYOUT_REASON_VALUES : TASK_LAYOUT_REASON_HEADERS;
         if (owned_type(worker->result) || (record(worker->result) && !worker->task_word_packet) ||
             worker->needs_cleanup || has_pending_tasks(worker) ||
-            (worker->reason_mask & ((1u << E_CUSTOM) | (1u << P_CUSTOM)))) layout |= TASK_STATE;
+            (worker->reason_mask & ((1u << E_CUSTOM) | (1u << P_CUSTOM)) &&
+             (!worker->task_word_packet || worker->task_reason_owned))) layout |= TASK_STATE;
         unsigned packet_reserve = 0;
         if (worker->task_word_packet) {
             packet_reserve = (unsigned)typed_argument_packet_bytes(0, (size_t)worker->arguments);
@@ -2401,6 +2405,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         invoke_helper(e, op, simulated ? rt_sim_spawn : worker->task_word_packet ?
                       (e->word_tasks == TASK_RUNTIME_CODES ?
                        (e->function->storage[op->dst].raw_task ? rt_task_spawn_codes_raw : rt_task_spawn_codes_only) :
+                       e->word_tasks == TASK_RUNTIME_HEADERS ?
+                       (e->function->storage[op->dst].raw_task ? rt_task_spawn_headers_raw : rt_task_spawn_headers_only) :
                        e->word_tasks == TASK_RUNTIME_WORDS ?
                        (e->function->storage[op->dst].raw_task ? rt_task_spawn_words_raw : rt_task_spawn_words_only) :
                        (e->function->storage[op->dst].raw_task ? rt_task_spawn_word_raw : rt_task_spawn_word)) :
@@ -2543,8 +2549,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (op->op == NODE_FREE && op->imm) selected = rt_node_free_owned;
     if (e->word_tasks) {
         if (op->op == SCHED_OPEN) selected = e->word_tasks == TASK_RUNTIME_CODES ? rt_scheduler_open_codes_only :
+            e->word_tasks == TASK_RUNTIME_HEADERS ? rt_scheduler_open_headers_only :
             e->word_tasks == TASK_RUNTIME_WORDS ? rt_scheduler_open_words_only : rt_scheduler_open_words;
         else if (op->op == SCHED_CLOSE) selected = e->word_tasks == TASK_RUNTIME_CODES ? rt_scheduler_close_codes_only :
+            e->word_tasks == TASK_RUNTIME_HEADERS ? rt_scheduler_close_headers_only :
             e->word_tasks == TASK_RUNTIME_WORDS ? rt_scheduler_close_words_only : rt_scheduler_close_words;
         else if (op->op == TASK_AWAIT) {
             if (e->word_tasks >= TASK_RUNTIME_WORDS && !sim_threads(e->function))

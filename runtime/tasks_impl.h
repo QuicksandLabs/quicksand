@@ -1,6 +1,7 @@
 #include "pages.h"
 #include "native_machine.h"
 #include "task_layout.h"
+#include "task_reason.h"
 
 typedef struct Task Task;
 typedef struct Scheduler Scheduler;
@@ -76,6 +77,8 @@ static inline unsigned task_results(const Task *task) {
 static inline Value *task_result_address(Task *task) {
 #ifdef QS_TASK_CODES_ONLY
     return (Value *)(void *)((unsigned char *)task->values + task->arguments);
+#elif defined(QS_TASK_HEADERS_ONLY)
+    return (Value *)(void *)((unsigned char *)task->values + (task->arguments & ~TASK_ARGUMENT_REASON_HEADERS));
 #else
     return (Value *)(void *)((unsigned char *)task->values + task_argument_bytes(task->arguments));
 #endif
@@ -85,18 +88,37 @@ static inline uint64_t *task_result_word(Task *task) {
     return (uint64_t *)(void *)task_result_address(task);
 }
 
+static inline unsigned char *task_reason_payload(Task *task) {
+    return (unsigned char *)task_result_address(task) + task_payload_bytes(0, task_results(task), task_words(task));
+}
+
 static inline Value *task_reason_values(Task *task) {
-#ifdef QS_TASK_CODES_ONLY
+#if defined(QS_TASK_CODES_ONLY) || defined(QS_TASK_HEADERS_ONLY)
     (void)task;
     return NULL;
 #else
     if (!(task->arguments & TASK_ARGUMENT_REASON_VALUES)) return NULL;
-    return (Value *)(void *)((unsigned char *)task_result_address(task) +
-                            task_payload_bytes(0, task_results(task), task_words(task)));
+    return (Value *)(void *)task_reason_payload(task);
 #endif
 }
 
+static inline const unsigned char **task_reason_headers(Task *task) {
+#ifdef QS_TASK_CODES_ONLY
+    (void)task;
+    return NULL;
+#else
+    if (!(task->arguments & TASK_ARGUMENT_REASON_HEADERS)) return NULL;
+    return (const unsigned char **)(void *)task_reason_payload(task);
+#endif
+}
+
+
 static void capture_task_diagnostic(Task *task, State *s) {
+    if (!s->tag && !s->secondary.tag) {
+        if (s->reason.owner) release(s->reason);
+        if (s->secondary.reason.owner) release(s->secondary.reason);
+        return;
+    }
     task->error = (TaskDiagnostic){s->tag, s->line, s->problem, false};
     task->secondary = (TaskDiagnostic){s->secondary.tag, s->secondary.line, s->secondary.problem,
                                      s->secondary.more};
@@ -104,13 +126,19 @@ static void capture_task_diagnostic(Task *task, State *s) {
     if (reasons) {
         reasons[0] = s->reason;
         reasons[1] = s->secondary.reason;
-    } else if (custom_reason(s->problem) || custom_reason(s->secondary.problem) ||
-               s->reason.owner || s->secondary.reason.owner) {
-        release(s->reason);
-        release(s->secondary.reason);
-        task->error = (TaskDiagnostic){ERROR, s->line, E_DENIED, false};
-        task->secondary = (TaskDiagnostic){0};
+        return;
     }
+    const unsigned char **headers = task_reason_headers(task);
+    if (headers) {
+        if (capture_reason_header(s->problem, s->reason, headers) &&
+            capture_reason_header(s->secondary.problem, s->secondary.reason, headers + 1)) return;
+        headers[0] = headers[1] = NULL;
+    } else if (!custom_reason(s->problem) && !custom_reason(s->secondary.problem) &&
+               !s->reason.owner && !s->secondary.reason.owner) return;
+    release(s->reason);
+    release(s->secondary.reason);
+    task->error = (TaskDiagnostic){ERROR, s->line, E_DENIED, false};
+    task->secondary = (TaskDiagnostic){0};
 }
 #endif
 
@@ -403,7 +431,7 @@ int rt_scheduler_close(State *s, Value *handle, Value *node) {
 static inline __attribute__((always_inline)) int spawn_task(State *s, void *handle, const void *input,
                                                             Entry entry, unsigned layout, bool words, bool raw_handle) {
     TaskScope *group = s->tasks;
-    unsigned count = task_argument_count(layout), results = task_result_count(layout);
+    unsigned count = task_argument_count(layout), results = task_result_count(layout, words);
     const Value *args = input;
 #else
 int rt_task_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned layout) {
@@ -426,10 +454,16 @@ int rt_task_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned la
     }
 #ifdef QS_TASK_WORD_PACKETS
 #ifdef QS_TASK_CODES_ONLY
+    if (layout & (TASK_LAYOUT_REASON_VALUES | TASK_LAYOUT_REASON_HEADERS)) return failure(s, E_DENIED);
+    const TaskReasonLayout reasons = TASK_REASON_CODES;
+#elif defined(QS_TASK_HEADERS_ONLY)
     if (layout & TASK_LAYOUT_REASON_VALUES) return failure(s, E_DENIED);
-    const bool reasons = false;
+    const TaskReasonLayout reasons = layout & TASK_LAYOUT_REASON_HEADERS ? TASK_REASON_HEADERS : TASK_REASON_CODES;
 #else
-    bool reasons = !words || (layout & TASK_LAYOUT_REASON_VALUES);
+    bool headers = words && (layout & TASK_LAYOUT_REASON_HEADERS);
+    bool values = !words || (layout & TASK_LAYOUT_REASON_VALUES);
+    if (headers && values) return failure(s, E_DENIED);
+    TaskReasonLayout reasons = values ? TASK_REASON_VALUES : headers ? TASK_REASON_HEADERS : TASK_REASON_CODES;
 #endif
     size_t payload = task_payload_bytes(count, results, words);
     size_t reason_bytes = task_reason_bytes(reasons);
@@ -479,9 +513,12 @@ int rt_task_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned la
         for (unsigned i = 0; i < count; ++i) task->values[i] = retain(args[i]);
         for (unsigned i = 0; i < results; ++i) task_result_address(task)[i] = (Value){0};
     }
-    if (reasons) {
+    if (reasons == TASK_REASON_VALUES) {
         Value *diagnostics = task_reason_values(task);
         diagnostics[0] = diagnostics[1] = (Value){0};
+    } else if (reasons == TASK_REASON_HEADERS) {
+        const unsigned char **diagnostics = task_reason_headers(task);
+        diagnostics[0] = diagnostics[1] = NULL;
     }
 #else
     for (unsigned i = 0; i < count; ++i) task->values[i] = retain(args[i]);
@@ -552,10 +589,12 @@ static int task_result(State *s, Task *task, Value *out) {
         s->line = task->error.line;
 #ifdef QS_TASK_WORD_PACKETS
         Value *reasons = task_reason_values(task);
-        replace(&s->reason, reasons ? reasons[0] : (Value){0});
+        const unsigned char **headers = task_reason_headers(task);
+        replace(&s->reason, reasons ? reasons[0] : headers ? reason_header_value(headers[0]) : (Value){0});
         release(s->secondary.reason);
         s->secondary = (Diagnostic){task->secondary.tag, task->secondary.line, task->secondary.problem,
-                                    task->secondary.more, reasons ? reasons[1] : (Value){0}};
+                                    task->secondary.more, reasons ? reasons[1] :
+                                                        headers ? reason_header_value(headers[1]) : (Value){0}};
 #else
         replace(&s->reason, task->error.reason);
         release(s->secondary.reason);

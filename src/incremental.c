@@ -1138,9 +1138,12 @@ static void instance_key(Program *p, Instance *i) {
         if (p->task_word_packets && (op->op == SCHED_OPEN || op->op == SCHED_CLOSE ||
                                     op->op == TASK_SPAWN || op->op == TASK_AWAIT))
             hash_string(&h, p->task_word_packets == TASK_RUNTIME_CODES ? "code-only-task-runtime" :
+                            p->task_word_packets == TASK_RUNTIME_HEADERS ? "header-only-task-runtime" :
                             p->task_word_packets == TASK_RUNTIME_WORDS ? "word-only-task-runtime" : "mixed-task-runtime");
         if (op->op == TASK_SPAWN && op->callee->task_word_packet && op->callee->task_reason_values)
             hash_string(&h, "task-custom-reason-values");
+        if (op->op == TASK_SPAWN && op->callee->task_word_packet && op->callee->task_reason_owned)
+            hash_string(&h, "task-owned-reason-state");
         size_t count = target_count(op);
         if (!count && !op->discharged && !op->narrow) continue;
         if (op->op == THREAD_START || op->op == PAR_FOR)

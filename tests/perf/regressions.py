@@ -186,6 +186,20 @@ apply (sched=Scheduler()) {{
 }}
 print(total)
 """, f"{loops*(loops+1)+7*loops}\n".encode()),
+        "task-reason-threaded": Case(f"""
+noinline literal(int n) {{ if n<0 {{panic("static detail")}}; return n }}
+noinline divide(int n,int d) {{return floordiv(n,d)}}
+int64 total=0
+apply (sched=Scheduler(threads=3)) {{
+    for i in 1..{max(1,loops//4)} {{
+        a=spawn literal(-1)
+        b=spawn divide(i,0)
+        match await a {{panic(e)=>total+=e.len()}}
+        match await b {{panic(e)=>total+=e.len()}}
+    }}
+}}
+print(total)
+""", f"{(13+14)*max(1,loops//4)}\n".encode()),
         "task-reason-codes": Case(f"""
 noinline divide(int n,int d) {{return floordiv(n,d)}}
 noinline detail(int n) {{if n<0 {{panic("worker detail")}}; return n}}

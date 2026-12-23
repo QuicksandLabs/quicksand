@@ -1550,24 +1550,67 @@ static void reset_task_storage(Instance *i) {
     i->reads_cpu = 0;
 }
 
-static bool task_custom_reasons(Instance *i, unsigned depth) {
-    enum { VISITING = 1, NO_CUSTOM, CUSTOM };
-    unsigned custom = (1u << E_CUSTOM) | (1u << P_CUSTOM);
-    if (!i || depth >= MAX_DEPTH || i->compact_visit == VISITING) return true;
-    if (i->compact_visit) return i->compact_visit == CUSTOM;
-    i->compact_visit = VISITING;
-    bool needed = ((i->reason_mask | i->function->reason_mask) & custom) ||
-                  i->external_imports || i->external_variant || i->entry_dispatch;
-    for (Resource *r = i->resources; r && !needed; r = r->next)
-        if (r->cleanup) needed = task_custom_reasons(r->cleanup, depth + 1);
-    for (Instruction *op = i->first; op && !needed; op = op->next) {
-        if ((op->reasons & custom) || (op->op == FAIL && (op->imm == E_CUSTOM || op->imm == P_CUSTOM)))
-            needed = true;
-        for (size_t j = 0; j < target_count(op) && !needed; ++j)
-            needed = task_custom_reasons(target_at(op, j), depth + 1);
+typedef enum { TASK_REASON_NONE = 2, TASK_REASON_STATIC, TASK_REASON_OWNED } TaskReasonStorage;
+
+static TextOrigin *task_reason_origins(Instance *i) {
+    TextOrigin *origins = allocate((size_t)i->slots * sizeof(*origins));
+    for (int j = 0; j < i->slots; ++j) origins[j].parent = j;
+    for (int j = 1; j <= i->arguments; ++j) origins[j].blocked = true;
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (op->writes_receiver && op->a > 0) {
+            int count = argument_inputs(op);
+            if (op->a >= i->slots || count < 0 || count > i->slots - op->a)
+                fatal("invalid task reason receiver range");
+            for (int j = 0; j < count; ++j) origins[op->a + j].blocked = true;
+        }
+        if (!op->dst || op->op == DROP || op->op >= KEEP_ALIVE) continue;
+        if (op->dst < 0 || op->dst >= i->slots) fatal("invalid task reason destination");
+        TextOrigin *dst = origins + op->dst;
+        if (op->op == COPY && byte_string((Type)op->imm) && text_alias_shape(op)) {
+            dst->defined = true;
+            text_origin_link(origins, op->a, op->dst);
+        } else if (op->op == TEXT) dst->defined = dst->whole = true;
+        else {
+            int count = argument_outputs(op);
+            if (count < 0 || count > i->slots - op->dst) fatal("invalid task reason output range");
+            for (int j = 0; j < count; ++j) dst[j].blocked = true;
+        }
     }
-    i->compact_visit = needed ? CUSTOM : NO_CUSTOM;
-    return needed;
+    text_origin_finish(origins, i->slots);
+    return origins;
+}
+
+static TaskReasonStorage task_custom_reasons(Instance *i, unsigned depth) {
+    enum { VISITING = 1 };
+    unsigned custom = (1u << E_CUSTOM) | (1u << P_CUSTOM);
+    if (!i || depth >= MAX_DEPTH || i->compact_visit == VISITING) return TASK_REASON_OWNED;
+    if (i->compact_visit) return (TaskReasonStorage)i->compact_visit;
+    i->compact_visit = VISITING;
+    TaskReasonStorage storage = i->external_imports || i->external_variant || i->entry_dispatch || i->directives ?
+                                TASK_REASON_OWNED : TASK_REASON_NONE;
+    TextOrigin *origins = NULL;
+    for (Resource *r = i->resources; r && storage != TASK_REASON_OWNED; r = r->next) {
+        if (!r->cleanup) continue;
+        TaskReasonStorage child = task_custom_reasons(r->cleanup, depth + 1);
+        if (child > storage) storage = child;
+    }
+    for (Instruction *op = i->first; op && storage != TASK_REASON_OWNED; op = op->next) {
+        size_t count = target_count(op);
+        if (op->op == FAIL && (op->imm == E_CUSTOM || op->imm == P_CUSTOM)) {
+            if (!origins) origins = task_reason_origins(i);
+            if (op->a <= 0 || op->a >= i->slots || i->pointers || i->resources || i->needs_cleanup ||
+                i->receiver_result || i->function->receiver || !text_origin_whole(origins, op->a)) storage = TASK_REASON_OWNED;
+            else if (storage == TASK_REASON_NONE) storage = TASK_REASON_STATIC;
+        } else if ((op->reasons & custom) && !count) storage = TASK_REASON_OWNED;
+        for (size_t j = 0; j < count && storage != TASK_REASON_OWNED; ++j) {
+            TaskReasonStorage child = task_custom_reasons(target_at(op, j), depth + 1);
+            if (child > storage) storage = child;
+        }
+    }
+    if (storage == TASK_REASON_NONE && ((i->reason_mask | i->function->reason_mask) & custom))
+        storage = TASK_REASON_OWNED;
+    i->compact_visit = storage;
+    return storage;
 }
 
 static void select_word_task_packets(Program *p) {
@@ -1595,11 +1638,14 @@ static void select_word_task_packets(Program *p) {
         }
         i->compact_visit = 0;
     }
-    bool custom = false;
+    bool custom = false, owned = false;
     for (Instance *i = p->instances; i; i = i->next) {
         if (!i->task_word_packet) continue;
-        i->task_reason_values = task_custom_reasons(i, 0);
+        TaskReasonStorage storage = task_custom_reasons(i, 0);
+        i->task_reason_values = storage != TASK_REASON_NONE;
+        i->task_reason_owned = storage == TASK_REASON_OWNED;
         custom |= i->task_reason_values;
+        owned |= i->task_reason_owned;
     }
     for (Instance *i = p->instances; i; i = i->next) i->compact_visit = 0;
     for (Instance *i = p->instances; i; i = i->next) {
@@ -1611,7 +1657,8 @@ static void select_word_task_packets(Program *p) {
         }
         if (typed) reset_task_storage(i);
     }
-    if (p->task_word_packets == TASK_RUNTIME_WORDS && !custom) p->task_word_packets = TASK_RUNTIME_CODES;
+    if (p->task_word_packets == TASK_RUNTIME_WORDS && !owned)
+        p->task_word_packets = custom ? TASK_RUNTIME_HEADERS : TASK_RUNTIME_CODES;
 }
 
 void select_typed_arguments(Program *p) {

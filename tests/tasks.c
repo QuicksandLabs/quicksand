@@ -131,6 +131,52 @@ static int word_custom(State *s, Value *out, Value *args) {
     return rt_fail(s, NULL, &message, NULL, P_CUSTOM);
 }
 
+static int word_header_custom(State *s, Value *out, Value *args) {
+    (void)out;
+    (void)args;
+    static const struct { size_t length; char text[12]; } message = {11, "task detail"};
+    Value reason = bytes(message.text, (int64_t)message.length);
+    return rt_fail(s, NULL, &reason, NULL, P_CUSTOM);
+}
+
+static int remote_header_custom(State *s, Value *out, Value *args) {
+    assert(s != remote_origin);
+    atomic_store_explicit(&remote_entered, 1, memory_order_release);
+    while (!atomic_load_explicit(&remote_release, memory_order_acquire)) {}
+    return word_header_custom(s, out, args);
+}
+
+static void check_remote_header_reason(State *s) {
+    uint64_t handle = 0, input = 0;
+    remote_origin = s;
+    atomic_store(&remote_entered, 0);
+    atomic_store(&remote_release, 0);
+    assert(!rt_task_spawn_headers_raw(s, &handle, &input, remote_header_custom,
+                                     VALUE_TASK | TASK_LAYOUT_REASON_HEADERS));
+    struct timespec begin, now;
+    assert(!clock_gettime(CLOCK_MONOTONIC, &begin));
+    while (!atomic_load_explicit(&remote_entered, memory_order_acquire)) {
+        assert(!clock_gettime(CLOCK_MONOTONIC, &now));
+        assert(now.tv_sec - begin.tv_sec < 10);
+        sched_yield();
+    }
+    atomic_store_explicit(&remote_release, 1, memory_order_release);
+    TaskWord result = rt_task_await_headers_raw(s, &handle);
+    assert(result.status == PANIC && s->problem == P_CUSTOM && !handle);
+    Value reason = {0};
+    rt_catch(s, &reason);
+    assert(reason.length == 11 && !reason.owner);
+    for (unsigned j = 0; j < 11; ++j) assert(data(reason)[j] == (unsigned char)"task detail"[j]);
+}
+
+static int word_bad_header_custom(State *s, Value *out, Value *args) {
+    (void)out;
+    (void)args;
+    static const struct { size_t length; char text[12]; } message = {11, "task detail"};
+    Value reason = bytes(message.text, 10);
+    return rt_fail(s, NULL, &reason, NULL, P_CUSTOM);
+}
+
 static int word_owned_custom(State *s, Value *out, Value *args) {
     (void)out;
     (void)args;
@@ -173,6 +219,22 @@ static void check_compact_diagnostics(State *s, bool word_only) {
     for (unsigned j = 0; j < 11; ++j) assert(data(reason)[j] == (unsigned char)"task detail"[j]);
     release(reason);
     reason = (Value){0};
+    assert(!spawn(s, handles, input, word_header_custom, VALUE_TASK | TASK_LAYOUT_REASON_HEADERS));
+    result = await(s, handles);
+    assert(result.status == PANIC && s->problem == P_CUSTOM && !handles[0]);
+    rt_catch(s, &reason);
+    assert(reason.length == 11 && !reason.owner);
+    for (unsigned j = 0; j < 11; ++j) assert(data(reason)[j] == (unsigned char)"task detail"[j]);
+    release(reason);
+    reason = (Value){0};
+    assert(!spawn(s, handles, input, word_bad_header_custom, VALUE_TASK | TASK_LAYOUT_REASON_HEADERS));
+    result = await(s, handles);
+    assert(result.status == ERROR && s->problem == E_DENIED && !handles[0]);
+    rt_catch(s, NULL);
+    assert(!spawn(s, handles, input, word_owned_custom, VALUE_TASK | TASK_LAYOUT_REASON_HEADERS));
+    result = await(s, handles);
+    assert(result.status == ERROR && s->problem == E_DENIED && !handles[0]);
+    rt_catch(s, NULL);
     assert(!spawn(s, handles, input, word_custom, VALUE_TASK));
     result = await(s, handles);
     assert(result.status == ERROR && s->problem == E_DENIED && !handles[0]);
@@ -184,6 +246,30 @@ static void check_compact_diagnostics(State *s, bool word_only) {
     assert(reason.length == 17);
     for (unsigned j = 0; j < 17; ++j) assert(data(reason)[j] == (unsigned char)"owned task detail"[j]);
     release(reason);
+}
+
+static void check_static_reason_transfer(State *s, bool word_only) {
+    int (*spawn)(State *, uint64_t *, const uint64_t *, Entry, unsigned) =
+        word_only ? rt_task_spawn_words_raw : rt_task_spawn_word_raw;
+    TaskWord (*await)(State *, uint64_t *) =
+        word_only ? rt_task_await_words_raw : rt_task_await_word_raw;
+    enum { COUNT = 513 };
+    uint64_t handles[COUNT] = {0}, input = 1;
+    size_t charges[3] = {0};
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        drain_heap(s);
+        size_t before = s->heap;
+        unsigned layout = VALUE_TASK | (pass ? TASK_LAYOUT_REASON_VALUES : TASK_LAYOUT_REASON_HEADERS) |
+                          (pass == 2 ? TASK_STATE : 0);
+        for (unsigned j = 0; j < COUNT; ++j) assert(!spawn(s, handles+j, &input, word_header_custom, layout));
+        charges[pass] = s->heap - before;
+        for (unsigned j = COUNT; j; --j) {
+            TaskWord result = await(s, handles+j-1);
+            assert(result.status == PANIC && s->problem == P_CUSTOM && !handles[j-1]);
+            rt_catch(s, NULL);
+        }
+    }
+    assert(charges[0] < charges[1] && charges[1] < charges[2]);
 }
 
 static void check_word_jobs(State *s) {
@@ -308,6 +394,7 @@ void task_tests(State *s, unsigned workers) {
     check_word_jobs(s);
     if (workers > 1) check_remote_word(s, false);
     check_compact_diagnostics(s, false);
+    if (workers > 1) check_static_reason_transfer(s, false);
     uint64_t pair[2] = {7, 9}, error_line = 93;
     Value mixed[2] = {number(14), number(28)};
     assert(!rt_task_spawn_word(s, &child, pair, word_pair, (1u << 16) | 2));
@@ -316,6 +403,29 @@ void task_tests(State *s, unsigned workers) {
     assert(rt_scheduler_close_words(s, &handle, &node) == PANIC);
     assert(s->problem == P_ZERO && s->line == 93);
     rt_catch(s, NULL);
+    drain_heap(s);
+    assert(!frame.duties && !s->tasks && !s->heap && !s->stack);
+    assert(!rt_scheduler_open_headers_only(s, &handle, &count, &node, MAX_STACK));
+    if (workers > 1) check_remote_header_reason(s);
+    uint64_t header_handle = 0;
+    assert(!rt_task_spawn_headers_raw(s, &header_handle, pair, word_header_custom,
+                                     VALUE_TASK | TASK_LAYOUT_REASON_HEADERS));
+    TaskWord header_result = rt_task_await_headers_raw(s, &header_handle);
+    assert(header_result.status == PANIC && s->problem == P_CUSTOM && !header_handle);
+    Value header_reason = {0};
+    rt_catch(s, &header_reason);
+    assert(!header_reason.owner && header_reason.length == 11);
+    for (unsigned j = 0; j < 11; ++j) assert(data(header_reason)[j] == (unsigned char)"task detail"[j]);
+    release(header_reason);
+    assert(!rt_task_spawn_headers_raw(s, &header_handle, &error_line, word_broken, VALUE_TASK));
+    header_result = rt_task_await_headers_raw(s, &header_handle);
+    assert(header_result.status == PANIC && s->problem == P_ZERO && !header_handle);
+    rt_catch(s, NULL);
+    assert(rt_task_spawn_headers_raw(s, &header_handle, pair, word_custom,
+                                    VALUE_TASK | TASK_LAYOUT_REASON_VALUES) == ERROR);
+    assert(s->problem == E_DENIED && !header_handle);
+    rt_catch(s, NULL);
+    assert(!rt_scheduler_close_headers_only(s, &handle, &node));
     drain_heap(s);
     assert(!frame.duties && !s->tasks && !s->heap && !s->stack);
     assert(!rt_scheduler_open_codes_only(s, &handle, &count, &node, MAX_STACK));
@@ -341,6 +451,7 @@ void task_tests(State *s, unsigned workers) {
     assert(!rt_scheduler_open_words_only(s, &handle, &count, &node, MAX_STACK));
     if (workers > 1) check_remote_word(s, true);
     check_compact_diagnostics(s, true);
+    if (workers > 1) check_static_reason_transfer(s, true);
     uint64_t guarded[3] = {UINT64_C(0x1122334455667788), 0, UINT64_C(0xfedcba9876543210)};
     assert(!rt_task_spawn_words_raw(s, guarded + 1, pair, word_pair, (1u << 16) | 2));
     assert(guarded[0] == UINT64_C(0x1122334455667788) && guarded[1] &&

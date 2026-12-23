@@ -126,6 +126,7 @@ def commands(tool, large):
         yield [*checked, "tests/verification/borrow_pointer.c"]
         yield [*checked, "tests/verification/copy_snapshot.c"]
         yield [*checked, "tests/verification/task_layout.c"]
+        yield [*checked, "tests/verification/task_reason.c"]
         yield [*checked, "--multi-property", "tests/verification/utf8_validation.c"]
         for encoding in (8, 16):
             yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
