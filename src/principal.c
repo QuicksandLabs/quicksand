@@ -134,6 +134,31 @@ typedef struct PrincipalScope {
     TypeTermId parameters[MAX_ARGS];
 } PrincipalScope;
 
+/* Ordinary receiver storage is local to the method. Resolve only an
+ * accessible named field, after the caller checks lexical shadowing. */
+static Field *ordinary_receiver_field(Function *f, Token *site) {
+    if (!instance_method(f) || !f->count || f->member ||
+        linear(f->receiver->type) || f->receiver->view_of) return NULL;
+    for (int j = 0; j < f->receiver->count; ++j) {
+        Field *field = &f->receiver->fields[j];
+        if (!is(site, field->name->text)) continue;
+        if (field->merged || (private_name(field->name) && field->scope != f->module)) return NULL;
+        return field;
+    }
+    return NULL;
+}
+
+static bool principal_writable_root(const PrincipalScope *scope, Node *root) {
+    while (root->kind == INDEX || root->kind == FIELD) root = root->a;
+    if (root->kind == DEREFERENCE) return true;
+    if (root->kind != IDENT) return false;
+    const FlowBinding *local = local_binding(scope->locals, root->token);
+    if (local) return local->writable;
+    if (scope_parameter(scope->function, root->token) >= 0) return !constant_name(root->token);
+    Field *field = ordinary_receiver_field(scope->function, root->token);
+    return field && !constant_name(field->name) && !view_list(field->type) && !text_view_type(field->type);
+}
+
 struct PrincipalKeywordFallback {
     TypeTermId requirement, fallback_result, return_target;
     const PrincipalScope *scope;
@@ -1538,14 +1563,7 @@ static bool principal_database_call(Inference *s, const PrincipalScope *scope, N
             call.arguments[j++] = expression_type(s, scope, arg->a, depth + 1);
     } else return false;
     TypeTermId receiver = expression_type(s, scope, n->a, depth + 1);
-    Node *root = n->a;
-    while (root->kind == INDEX || root->kind == FIELD) root = root->a;
-    bool writable = root->kind == DEREFERENCE;
-    if (root->kind == IDENT) {
-        const FlowBinding *local = local_binding(scope->locals, root->token);
-        writable = local ? local->writable : scope_parameter(scope->function, root->token) >= 0 && !constant_name(root->token);
-    }
-    call.read_only = !writable;
+    call.read_only = !principal_writable_root(scope, n->a);
     call.result = type_variable(s->solver, n->token);
     call.requirement = type_database_operation(s->solver, receiver, call.result, n->name);
     PrincipalDatabaseCall *entry = allocate(sizeof(*entry));
@@ -2203,15 +2221,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             type_effect_add(s->solver, scope->effects, 0, true);
             result = type_method_operation(s->solver, callee, args, count, scope->function->module,
                                                     n->name, n->token);
-            Node *root = n->a;
-            while (root->kind == INDEX || root->kind == FIELD) root = root->a;
-            bool writable = root->kind == DEREFERENCE;
-            if (root->kind == IDENT) {
-                const FlowBinding *local = local_binding(scope->locals, root->token);
-                writable = local ? local->writable : scope_parameter(scope->function, root->token) >= 0 &&
-                                                     !constant_name(root->token);
-            }
-            type_method_read_only(s->solver, !writable);
+            type_method_read_only(s->solver, !principal_writable_root(scope, n->a));
             type_operator_effect_row(s->solver, scope->effects);
             return result;
         }
@@ -3151,22 +3161,16 @@ static unsigned symbolic_fixed_binding(void *state, const FlowBinding *locals, N
 static bool symbolic_receiver_storage(SymbolicDriver *driver, Token *site, FlowBinding *binding) {
     PrincipalScope *scope = &driver->scope;
     Function *f = scope->function;
-    if (!instance_method(f) || !f->count || f->member ||
-        linear(f->receiver->type) || f->receiver->view_of) return false;
-    for (int j = 0; j < f->receiver->count; ++j) {
-        Field *field = &f->receiver->fields[j];
-        if (!is(site, field->name->text)) continue;
-        if (field->merged || (private_name(field->name) && field->scope != f->module)) return false;
-        bool writable = !constant_name(field->name);
-        TypeSolver *solver = driver->inference->solver;
-        unsigned storage = type_variable(solver, site);
-        unsigned access = type_field(solver, field->name, f->module, storage, writable);
-        type_require_subtype(solver, scope->parameters[0], access, site);
-        *binding = (FlowBinding){.name = field->name, .type = storage, .writable = writable,
-                                 .fixed = field->shape != 0};
-        return true;
-    }
-    return false;
+    Field *field = ordinary_receiver_field(f, site);
+    if (!field) return false;
+    bool writable = !constant_name(field->name);
+    TypeSolver *solver = driver->inference->solver;
+    unsigned storage = type_variable(solver, site);
+    unsigned access = type_field(solver, field->name, f->module, storage, writable);
+    type_require_subtype(solver, scope->parameters[0], access, site);
+    *binding = (FlowBinding){.name = field->name, .type = storage, .writable = writable,
+                             .fixed = field->shape != 0};
+    return true;
 }
 
 /* Ordinary value parameters have lexical storage of their instantiated

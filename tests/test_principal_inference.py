@@ -1476,6 +1476,32 @@ identity(bool x) { return x }
         invalid = self.report(parts + "bad() { let x = 3; return narrow(x) }", "bad", 1)
         self.assertIn(b"incompatible types in algebraic inference", invalid.stderr)
 
+    def test_implicit_receiver_collection_methods_use_local_field_rights(self):
+        self.source("""
+struct Buffer {
+    list(int) values
+    push(int n) { values.append(n); return values.len() }
+}
+generic T
+struct GenericBuffer {
+    list(T) values
+    push(T n) { values.append(n); return values.len() }
+}
+b=Buffer([2,3])
+g=GenericBuffer([4,5])
+x=b.push(8)
+y=g.push(9)
+print(x,y,b.values,g.values)
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"3 3 [2, 3, 8] [4, 5, 9]\n")
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        self.source("struct Buffer { list(int) VALUES; push(int n) { VALUES.append(n); return VALUES.len() } }\nb=Buffer([2,3])\nprint(b.push(8))")
+        self.assertIn(b"cannot change immutable list storage",
+                      self.command("run", "--require-algebraic-result", status=1).stderr)
+
     def test_generic_mutable_receiver_fields_keep_invariant_storage(self):
         self.source("""
 generic T, N
