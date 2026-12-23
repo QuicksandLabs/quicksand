@@ -1680,6 +1680,41 @@ static void unique_native_repetitions(State *s) {
     assert(!wide && s->heap == baseline);
 }
 
+static void unique_repetition_transfer(State *s) {
+    unsigned char *src = NULL, *dst = NULL;
+    size_t baseline = s->heap, limit = *heap_limit(s);
+    assert(rt_unique_clone_native_text(s, &src, (const unsigned char *)"abc", 3) == OK);
+    assert(rt_unique_clone_native_text(s, &dst, (const unsigned char *)"old", 3) == OK);
+    unsigned char *held = src, *previous = dst;
+    whole_text_owner(src)->references = 23;
+    whole_text_owner(dst)->references = 17;
+    size_t used = s->heap;
+    *heap_limit(s) = used;
+    assert(rt_move_repeat_native(s, &dst, &src, UINT64_MAX, U64) == ERROR);
+    assert(src == held && dst == previous && s->heap == used);
+    rt_catch(s, NULL);
+    assert(rt_move_repeat_native(s, &dst, &src, 4096, I32) == ERROR);
+    assert(src == held && dst == previous && s->heap == used && s->problem == E_MEMORY);
+    rt_catch(s, NULL);
+    assert(rt_move_repeat_native(s, &dst, &src, 1, I32) == OK);
+    assert(!src && dst == held && whole_text_owner(dst)->references == 23 && s->heap < used);
+    *heap_limit(s) = limit;
+    assert(rt_unique_clone_native_text(s, &src, (const unsigned char *)"xy", 2) == OK);
+    assert(rt_move_repeat_native(s, &dst, &src, 3, I32) == OK);
+    assert(!src && whole_text_length(dst) == 6 && !memcmp(whole_text_chars(dst), "xyxyxy", 6));
+    assert(rt_move_repeat_native(s, &dst, &src, 1, I32) == OK);
+    assert(!src && !dst && s->heap == baseline);
+    unsigned char wide[] = {0x41, 0, 0x3d, 0xd8, 0, 0xde};
+    assert(rt_unique_clone_native_text16(s, &src, wide, 3) == OK);
+    held = src;
+    whole_text_owner(src)->references = 29;
+    assert(rt_move_repeat_native(s, &dst, &src, 1, I32 | WIDE_TEXT) == OK);
+    assert(!src && dst == held && whole_text_owner(dst)->references == 29);
+    assert(whole_text_length(dst) == 3 && !memcmp(whole_text_chars(dst), wide, 6));
+    rt_drop_unique_whole_text(&dst);
+    assert(s->heap == baseline);
+}
+
 static void typed_view_lists(State *s) {
     Value text = {0}, separator = bytes(",", 1), limit = number(UINT64_MAX);
     Value index = number(0), item = {0};
@@ -4327,6 +4362,7 @@ int main(void) {
     typed_view_lists(&s);
     native_repetitions(&s);
     unique_native_repetitions(&s);
+    unique_repetition_transfer(&s);
     scalar_whole_formats(&s);
     native_interpolation_parts(&s);
     native_transcoding(&s);

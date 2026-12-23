@@ -1,6 +1,7 @@
 #include "amd64.h"
 #include "check.h"
 #include "text_repeat_layout.h"
+#include "repeat_owner.h"
 #include "text_ownership.h"
 #include "incremental.h"
 #include "native_machine.h"
@@ -6449,6 +6450,7 @@ static bool native_owner_read_loan(Instance *fn, Instruction *copy, bool *loans,
         if (op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
         bool writes = op->dst > 0 && op->dst <= source && source - op->dst < argument_outputs(op);
         if (writes || (op->op == TABLE_REMOVE && op->a == source) ||
+            (text && repeat_last_use_shape(op) && op->a == source) ||
             (op->op == COPY && op->a == source && packed_owner_transfer(op) &&
              members[op->dst].definition != op)) return false;
         if (end.source_drop && (op->a == source || op->b == source || op->c == source)) return false;
@@ -6511,7 +6513,8 @@ static void unique_whole_text_homes(Instance *fn, size_t budget) {
     else memset(groups, 0, bytes);
     for (int j = 0; j < fn->slots; ++j) groups[j].parent = j;
     for (Instruction *op = fn->first; op; op = op->next)
-        if (op->op == COPY && local_whole_owner(fn, op->a) && local_whole_owner(fn, op->dst))
+        if ((op->op == COPY || repeat_last_use_shape(op)) &&
+            local_whole_owner(fn, op->a) && local_whole_owner(fn, op->dst))
             text_origin_link(groups, op->a, op->dst);
     size_t pc = 0;
     for (Instruction *op = fn->first; op; op = op->next) {
@@ -6529,6 +6532,7 @@ static void unique_whole_text_homes(Instance *fn, size_t budget) {
         }
         if (op->op == FINISH && a && fn->typed_text_unique_result) continue;
         bool producer = dst && (unique_text_producer(fn, op) ||
+            (a && repeat_last_use_shape(op)) ||
             (op->op == TABLE_REMOVE && native_table_owned_items(fn->storage[op->a])) ||
             (op->op == STRING_OP && (op->imm & 255) == JOIN && fn->storage[op->a].header_list_home));
         if (producer) {
@@ -7495,8 +7499,9 @@ static TextOrigin *unique_text_result_origins(Instance *i, size_t budget) {
     TextOrigin *groups = allocate((size_t)i->slots * sizeof(*groups));
     for (int j = 0; j < i->slots; ++j) groups[j].parent = j;
     for (Instruction *op = i->first; op; op = op->next)
-        if (op->op == COPY && op->a && op->dst && kinds[op->a] == 2 && kinds[op->dst] == 2 &&
-            string((Type)op->imm)) text_origin_link(groups, op->a, op->dst);
+        if (((op->op == COPY && string((Type)op->imm)) || repeat_last_use_shape(op)) &&
+            op->a && op->dst && kinds[op->a] == 2 && kinds[op->dst] == 2)
+            text_origin_link(groups, op->a, op->dst);
     for (Instruction *op = i->first; op; op = op->next) {
         if (i->typed_text_unique_result && op->op == FINISH && op->a)
             text_origin_mark(groups, op->a);
@@ -7526,7 +7531,8 @@ static TextOrigin *unique_text_result_origins(Instance *i, size_t budget) {
             continue;
         }
         if (op->op == FINISH && a && !dst && !b && !c && i->typed_text_unique_result) continue;
-        if (dst && output == 1 && kinds[op->dst] == 2 && unique_text_producer(i, op)) {
+        if (dst && output == 1 && kinds[op->dst] == 2 &&
+            (unique_text_producer(i, op) || (a && kinds[op->a] == 2 && repeat_last_use_shape(op)))) {
             groups[op->dst].defined = true;
             continue;
         }

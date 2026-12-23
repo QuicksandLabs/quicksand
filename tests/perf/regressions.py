@@ -879,6 +879,15 @@ int64 total=0
 for i in 1..{loops} {{ total += repeat_text("abc",(i & 3)+1) }}
 print(total)
 """, f"{loops * 9 + 10 * ((loops // 4) * 10 + sum((i & 3) + 1 for i in range(1, loops % 4 + 1)))}\n".encode()),
+        "native-move-repeat-frames": Case(f"""
+noinline repeat_text(str text, int n) {{
+    let source=text+"!"
+    return source*n
+}}
+int64 total=0
+for i in 1..{loops} {{ total += repeat_text("abc",i & 3).len() }}
+print(total)
+""", f"{4 * ((loops // 4) * 6 + sum(i & 3 for i in range(1, loops % 4 + 1)))}\n".encode()),
         "native-owned-repeat-frames": Case(f"""
 noinline repeat_text(str text, int n) {{
     let source=text+"!"

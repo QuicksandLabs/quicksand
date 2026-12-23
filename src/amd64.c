@@ -1,6 +1,7 @@
 #include "task_layout.h"
 #include "unit.h"
 #include "text_repeat_layout.h"
+#include "repeat_owner.h"
 #include "argument_layout.h"
 #include "amd64.h"
 #include "runtime_specialization.h"
@@ -2303,6 +2304,19 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             ((op->imm & REPEAT_OWNED_SOURCE) && e->function->storage[op->a].text_home != TEXT_HOME_OWNED))
             fatal("invalid native repeat source");
         if (op->pins) preserve_pins(e, op->pins, false);
+        if (transfer) {
+            if (!unique_text || !e->function->storage[op->a].unique_owner ||
+                !repeat_last_use_shape(op)) fatal("invalid unique repeat transfer");
+            load_scalar(e, CX, op->b);
+            location(e, op->token);
+            context(e);
+            address(e, SI, op->dst);
+            address(e, DX, op->a);
+            load_constant(e, 8, (unsigned)op->imm);
+            invoke_helper(e, op, rt_move_repeat_native);
+            check(e, op->target);
+            return;
+        }
         load_scalar(e, 8, op->b);
         location(e, op->token);
         context(e);
@@ -3803,10 +3817,17 @@ static bool last_slice(Encoder *e, Instruction *op) {
            !drop->target && !drop->reasons && !op->inactive && !drop->inactive && !op->pins && !drop->pins;
 }
 
+static bool last_repeat(Encoder *e, Instruction *op) {
+    if (e->frame_mode != FULL_FRAME || e->reporting || !repeat_last_use_shape(op)) return false;
+    Storage src = e->function->storage[op->a], dst = e->function->storage[op->dst];
+    return src.text_home == TEXT_HOME_OWNED && src.unique_owner &&
+           dst.text_home == TEXT_HOME_OWNED && dst.unique_owner;
+}
+
 static Instruction *operation(Encoder *e, Instruction *op) {
     if (!e->coverage) {
         Instruction *forward = forwarded_register_finish(e, op);
-        bool transfer = last_copy(e, op) || last_slice(e, op);
+        bool transfer = last_copy(e, op) || last_slice(e, op) || last_repeat(e, op);
         emit_operation(e, op, transfer);
         return forward ? forward : transfer ? op->next : op;
     }

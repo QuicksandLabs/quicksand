@@ -254,6 +254,28 @@ repeat_mixed("xy",1,true)
         self.assertIn(b"<rt_repeat_native>",asm)
         self.assertIn(b"<rt_text_repeat>",asm)
 
+    def test_native_repeat_consumes_last_used_owner(self):
+        self.source("""
+noinline last(str text, int n) {
+    let src = text+"?"
+    return src*n
+}
+noinline last_wide(utf16 text, int n) {
+    let src = text+"!"
+    return src*n
+}
+utf16 wide = "é𐐨"
+print(last("ab",2),last("ab",1),last("ab",0),last("ab",-1),sep="|")
+print(last_wide(wide,2),last_wide(wide,1),last_wide(wide,0),sep="|")
+""")
+        expected = "ab?ab?|ab?||\né𐐨!é𐐨!|é𐐨!|\n".encode()
+        self.assertEqual(self.command("run").stdout, expected)
+        self.assertEqual(self.command("run", "--no-cache").stdout, expected)
+        asm = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_move_repeat_native>", asm)
+        self.assertNotIn(b"<rt_repeat_owned_native>", asm)
+        self.assertNotIn(b"<rt_copy_whole_text>", asm)
+
     def test_aliases_and_views(self):
         self.output(r"""
 s = "a\0b"
