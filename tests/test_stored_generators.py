@@ -231,6 +231,36 @@ stock({"tea": 1, "rice": 5, "salt": 0}, {"a", "b"})
         self.reject("mut d = {\"a\": [1]}\nlet g = (v for v in d.values())", "keys or values are not numbers, bools or strings")
         self.reject("let d = {\"a\": 1}\nlet g = (k for k in d.items())", "dictionary items() requires a key and a value binding")
 
+    def test_several_for_clauses(self):
+        self.output("""
+dataclass P { str name; int age }
+
+pairs(int n, list(str) names) heap(0, static) {
+    let g = ((x, y) for x in 1..n for y in x..n if x + y != 4)
+    print(g.next() ?? (0, 0))
+    for p in g { print(p) }
+    let trip = (a * 100 + b * 10 + c for a in 1..2 if a != 3 for b in 0..a for c in b..1)
+    for t in trip { print(t) }
+    let e = (a * b for a in 1..0 for b in 1..3)
+    print(e.next() ?? -1)
+}
+
+labels(list(P) people, int k) {
+    let g = (p.name + ":" + str(i) for p in people if p.age > 18 for i in 1..k)
+    for x in g { print(x) }
+    let d = (10 / (i - j) for i in 2..3 for j in 1..2)
+    print(d.next() ?? 0)
+    match d.next() { panic(e) => print(e) ok(v) => print("ok", v) none => print("none") }
+    match d.next() { panic(e) => print(e) ok(v) => print("ok", v) none => print("none") }
+}
+
+pairs(3, ["a", "b"])
+labels([P("ann", 30), P("bo", 9), P("cy", 40)], 2)
+""", "(1, 1)\n(1, 2)\n(2, 3)\n(3, 3)\n100\n101\n111\n200\n201\n211\n-1\n"
+     "ann:1\nann:2\ncy:1\ncy:2\n10.0\nDivisionByZero\nnone\n")
+        self.reject("let g = (x for x in 1..2 for x in 1..2)", "duplicate generator variable 'x'")
+        self.reject("let xs = [(1, 2)]\nlet g = (a for a, b in xs for c in 1..2)", "destructuring in a stored generator with several for clauses")
+
     def test_for_continues_from_the_stored_cursor(self):
         source = """
 scan() heap(0, static) {
