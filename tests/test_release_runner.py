@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from fuzz import run_cases
-from release import MARKER, collect_fuzz_windows, collect_shards, compiler_command, make_command, mutation_windows, run_stage, snapshot, worker_counts
+from release import MARKER, collect_fuzz_windows, collect_shards, compiler_command, make_command, mutation_windows, record_build_receipt, reusable_build_receipt, run_stage, snapshot, worker_counts
 
 
 class ReleaseRunnerTests(unittest.TestCase):
@@ -112,6 +112,41 @@ class ReleaseRunnerTests(unittest.TestCase):
             snapshot(archive, lane)
             self.assertFalse(old.exists())
             self.assertEqual((lane / "source.c").read_bytes(), data)
+
+    def test_build_receipt_reuses_only_the_exact_owned_snapshot(self):
+        with tempfile.TemporaryDirectory() as path:
+            root = Path(path)
+            lanes = (root / "gcc", root / "clang")
+            for lane in lanes:
+                lane.mkdir()
+                (lane / MARKER).touch()
+                (lane / "source.c").write_bytes(b"source")
+                (lane / "qs").write_bytes(b"artifact")
+                (lane / "qs").chmod(0o755)
+            receipt = root / "receipt.json"
+            self.assertIsNone(reusable_build_receipt(receipt, "ref A", lanes))
+            record_build_receipt(receipt, "ref A", lanes)
+            self.assertEqual(set(reusable_build_receipt(receipt, "ref A", lanes)), {"gcc","clang"})
+            self.assertIsNone(reusable_build_receipt(receipt, "ref B", lanes))
+            (lanes[0] / "qs").write_bytes(b"modified")
+            self.assertIsNone(reusable_build_receipt(receipt, "ref A", lanes))
+            (lanes[0] / "qs").write_bytes(b"artifact")
+            self.assertIsNotNone(reusable_build_receipt(receipt, "ref A", lanes))
+            (lanes[0] / "qs").chmod(0o644)
+            self.assertIsNone(reusable_build_receipt(receipt, "ref A", lanes))
+            (lanes[0] / "qs").chmod(0o755)
+            (lanes[1] / "source.c").write_bytes(b"changed source")
+            self.assertIsNone(reusable_build_receipt(receipt, "ref A", lanes))
+            (lanes[1] / "source.c").write_bytes(b"source")
+            extra = lanes[1] / "unexpected"
+            extra.symlink_to(lanes[0] / "qs")
+            self.assertIsNone(reusable_build_receipt(receipt, "ref A", lanes))
+            extra.unlink()
+            extra.write_bytes(b"unexpected")
+            self.assertIsNone(reusable_build_receipt(receipt, "ref A", lanes))
+            extra.unlink()
+            receipt.write_text("damaged")
+            self.assertIsNone(reusable_build_receipt(receipt, "ref A", lanes))
 
     def test_rejects_unexpected_archive_paths(self):
         with tempfile.TemporaryDirectory() as path:

@@ -1,11 +1,13 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -58,6 +60,79 @@ def snapshot(archive, target):
                 shutil.copyfileobj(stream, output)
             path.chmod(member.mode & 0o777)
             os.utime(path, (member.mtime, member.mtime))
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def build_snapshot_digest(lane):
+    # A receipt describes exact source and generated artifact bytes, not
+    # timestamp-based make freshness. Unexpected or changed files invalidate
+    # the receipt. The caller still reruns all test and proof stages.
+    marker = lane / MARKER
+    if lane.is_symlink() or not marker.is_file() or marker.is_symlink():
+        raise ValueError("not an owned release snapshot")
+    manifest = []
+    for path in sorted(lane.rglob("*")):
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            continue
+        if not stat.S_ISREG(mode):
+            raise ValueError("unexpected nonregular release artifact")
+        manifest.append((path.relative_to(lane).as_posix(), mode & 0o777, file_sha256(path)))
+    return hashlib.sha256(json.dumps(manifest, separators=(",", ":")).encode()).hexdigest()
+
+
+def build_receipt_identity(ref, archive, gcc_cc, clang_cc, make, fuzz_mode, env):
+    # Record only build-relevant environment and tool content; no unrelated
+    # account variables enter the receipt. This is exact *local artifact*
+    # reuse, not evidence of an independent rebuild under changed headers.
+    names = ("PATH", "LD_LIBRARY_PATH", "CC", "CFLAGS", "CPPFLAGS", "LDFLAGS", "CPATH",
+             "C_INCLUDE_PATH", "LIBRARY_PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX",
+             "AS", "LD", "AR", "NM", "OBJCOPY", "RANLIB", "SOURCE_DATE_EPOCH", "LANG", "LC_ALL")
+    commands = [*make[:1], *shlex.split(gcc_cc.removeprefix("CC=")), *shlex.split(clang_cc.removeprefix("CC=")),
+                "as", "ld", "ar", "nm", "objcopy", "ranlib"]
+    tools = {}
+    for command in commands:
+        if command.startswith("-"):
+            continue
+        resolved = shutil.which(command, path=env.get("PATH"))
+        if resolved:
+            path = Path(resolved).resolve()
+            tools[str(path)] = file_sha256(path)
+    identity = {"version": 1, "ref": ref, "archive": file_sha256(archive), "commands": [gcc_cc, clang_cc, make],
+                "fuzz_mode": fuzz_mode, "host": tuple(os.uname()), "tools": tools,
+                "environment": {name: env.get(name) for name in names}}
+    return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def reusable_build_receipt(path, identity, lanes):
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+        if receipt.get("identity") != identity:
+            return None
+        actual = {lane.name: build_snapshot_digest(lane) for lane in lanes}
+        return actual if receipt.get("snapshots") == actual else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def record_build_receipt(path, identity, lanes):
+    receipt = {"identity": identity, "snapshots": {lane.name: build_snapshot_digest(lane) for lane in lanes}}
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        json.dump(receipt, stream, sort_keys=True)
+    try:
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def run_stage(stage, logs, base_env):
@@ -245,6 +320,7 @@ def main():
     parser.add_argument("--smoke", action="store_true", help="only 256 mutations; not a release pass")
     parser.add_argument("--fuzz-mode", choices=("fork", "exec"), default="fork", help="fresh child per case; exec also repeats process startup")
     parser.add_argument("--fuzz-cache", action="store_true", help="reuse exact same-artifact self-contained evidence on balanced fuzz windows")
+    parser.add_argument("--reuse-build", action="store_true", help="reuse a verified unchanged local source and build snapshot; rerun every validation stage")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("jobs must be positive")
@@ -272,9 +348,6 @@ def main():
         archive = logs / "source.tar"
         subprocess.run(["git", "archive", "--format=tar", "-o", archive, ref], cwd=ROOT, check=True)
         gcc, clang = work / "gcc", work / "clang"
-        for target in (gcc, clang):
-            snapshot(archive, target)
-        archive.unlink()
         env = {key: value for key, value in os.environ.items()
                if not key.startswith("CCACHE_") and key not in ("QS", "QS_IMAGE_TEST", "QS_DIGEST_TEST", "PYTHONPATH",
                                                                  "MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES")}
@@ -287,12 +360,28 @@ def main():
         gcc_cc, clang_cc = compiler_command(args.gcc, cache), compiler_command(args.clang, cache)
         make = make_command()
         print(f"{ref} | {args.jobs} workers | {'cached objects' if cache else 'uncached objects'}", flush=True)
-        builds = [
-            ("gcc-build", gcc, [*make, f"-j{gcc_jobs}", gcc_cc, "release-build", f"FUZZ_MODE={args.fuzz_mode}"]),
-            ("clang-build", clang, [*make, f"-j{clang_jobs}", clang_cc, "qs"]),
-        ]
-        if not run_phases(builds, args.jobs, logs, env):
-            return 1
+        receipt_path = work / "build-evidence-v1.json"
+        identity = build_receipt_identity(ref, archive, gcc_cc, clang_cc, make, args.fuzz_mode, env) if args.reuse_build else None
+        begin_build = time.monotonic()
+        reused = reusable_build_receipt(receipt_path, identity, (gcc, clang)) if identity else None
+        if reused is not None:
+            for lane, digest in reused.items():
+                (logs / (lane + "-build.log")).write_text(f"Reused exact local build snapshot {identity} {digest}\n", encoding="utf-8")
+            print(f"build snapshots: exact local evidence reused in {time.monotonic()-begin_build:.2f} s", flush=True)
+        else:
+            # Default and cache misses still start from the clean archive.
+            receipt_path.unlink(missing_ok=True)
+            for target in (gcc, clang):
+                snapshot(archive, target)
+            builds = [
+                ("gcc-build", gcc, [*make, f"-j{gcc_jobs}", gcc_cc, "release-build", f"FUZZ_MODE={args.fuzz_mode}"]),
+                ("clang-build", clang, [*make, f"-j{clang_jobs}", clang_cc, "qs"]),
+            ]
+            if not run_phases(builds, args.jobs, logs, env):
+                return 1
+            if identity:
+                record_build_receipt(receipt_path, identity, (gcc, clang))
+        archive.unlink()
         if args.build_only:
             print("BUILDS PASSED (tests were not run)", flush=True)
             return 0
