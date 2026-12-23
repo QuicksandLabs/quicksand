@@ -1476,6 +1476,29 @@ identity(bool x) { return x }
         invalid = self.report(parts + "bad() { let x = 3; return narrow(x) }", "bad", 1)
         self.assertIn(b"incompatible types in algebraic inference", invalid.stderr)
 
+    def test_random_provider_slot_has_integer_result_and_contextual_effects(self):
+        report = self.report("draw() { return rand() }", "draw").stdout
+        self.assertIn(b"draw() -> int", report)
+        self.assertIn(b"effects rand", report)
+        self.assertIn(b"RandomFailed", report)
+        self.source("""
+#import <stdlib>
+first() { return 11 }
+second() { return 22 }
+read() { return rand()+stdlib.rand() }
+through() { return read() }
+named() { apply parser (rand=first) { return through() } }
+apply (rand=second) {
+    print(through(),named())
+    apply (parser.rand=second) { print(named()) }
+}
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"44 22\n44\n")
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+
     def test_implicit_receiver_collection_methods_use_local_field_rights(self):
         self.source("""
 struct Buffer {

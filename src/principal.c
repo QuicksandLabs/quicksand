@@ -423,6 +423,17 @@ static Token *principal_math_member(const PrincipalScope *scope, Node *n) {
     return NULL;
 }
 
+static Token *principal_random_call(const PrincipalScope *scope, Node *n) {
+    if (builtin_named(scope->function, scope->locals, n, "rand")) return n->a->token;
+    if (n->kind != METHOD || n->a->kind != IDENT || n->a->type || !is(n->name, "rand") ||
+        scope_parameter(scope->function, n->a->token) >= 0 || local_binding(scope->locals, n->a->token))
+        return NULL;
+    for (Import *import = scope->function->module->imports; import; import = import->next)
+        if (import->qualified && import->standard && is(import->standard, "stdlib") &&
+            is(import->alias, n->a->token->text)) return n->name;
+    return NULL;
+}
+
 static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth);
 static unsigned principal_output_call(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth);
 
@@ -1943,6 +1954,21 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                     return generator->result;
                 }
             }
+        }
+        Token *random = principal_random_call(scope, n);
+        if (random) {
+            if (n->b) error(random, "rand takes no arguments");
+            // The provider slot has a declared int result contract. Its
+            // installed implementation can change effects and outcomes;
+            // concrete context selection still resolves that open row.
+            if (s->program->contexts) {
+                type_effect_add(s->solver, scope->effects, 0, true);
+                type_reason_defer(s->solver, scope->effects, 1u << E_RANDOM);
+            } else {
+                type_effect_add(s->solver, scope->effects, 1u << EFFECT_RANDOM, false);
+                type_reason_add(s->solver, scope->effects, 1u << E_RANDOM);
+            }
+            return type_atom(s->solver, I32, random);
         }
         // Primitive numeric parsing and stdin acquisition have declared
         // signatures, not user-method lookup or unconstrained call shapes.
