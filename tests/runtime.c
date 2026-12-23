@@ -2183,6 +2183,32 @@ static void unique_scalar_lists(State *s) {
     assert(list.length == 6 && scalar_cell_bits(list.allocation->data + 12, I32) == 2);
     assert(!rt_clone_unique_packed(s, &clone, &list, type));
     assert(clone.allocation != list.allocation && clone.length == list.length);
+    PackedList slice = {0};
+    const int64_t bounds[] = {1, 4}, invalid[] = {-1, 3};
+    Allocation *source = list.allocation;
+    uint32_t references = source->references;
+    assert(!rt_snapshot_unique_span(s, &slice, source->data, list.length, bounds, type));
+    assert(slice.length == 3 && slice.allocation != source && source->references == references);
+    for (size_t j = 0; j < slice.length; ++j)
+        assert(scalar_cell_bits(slice.allocation->data + j*4, I32) == scalar_cell_bits(source->data+(j+1)*4, I32));
+    BorrowedSpan view = {0};
+    assert(!rt_view_borrowed_words(s, &view, source->data, list.length, bounds, type));
+    assert(view.data == source->data + 4 && view.length == 3 && source->references == references);
+    uint64_t snapshot = scalar_cell_bits(slice.allocation->data, I32);
+    store_scalar_cell(source->data + 4, 99, I32);
+    assert(scalar_cell_bits(slice.allocation->data, I32) == snapshot);
+    assert(scalar_cell_bits(view.data, I32) == 99);
+    Allocation *old = slice.allocation;
+    size_t used_slice = s->heap;
+    assert(rt_snapshot_unique_span(s, &slice, source->data, list.length, invalid, type) == PANIC);
+    assert(s->problem == P_INDEX && slice.allocation == old && slice.length == 3 && s->heap == used_slice);
+    rt_catch(s, NULL);
+    *heap_limit(s) = used_slice;
+    assert(rt_snapshot_unique_span(s, &slice, source->data, list.length, bounds, type) == ERROR);
+    assert(s->problem == E_MEMORY && slice.allocation == old && slice.length == 3 && s->heap == used_slice);
+    rt_catch(s, NULL);
+    *heap_limit(s) = prior;
+    rt_drop_unique_packed(&slice);
     size_t capacity = payload_bytes(list.allocation) / 4;
     while (list.length < capacity) assert(!rt_push_unique_packed(s, &list, 8, type));
     size_t used = s->heap, length = list.length;
@@ -2392,6 +2418,10 @@ static void borrowed_subviews(void) {
                 Value old = {0};
                 int status = rt_view_words(&ref, &old, &generic, bounds, options);
                 assert(rt_view_borrowed_contiguous(&state, &result, &result, bounds, options, 4) == status);
+                State words = {0};
+                BorrowedSpan actual = root;
+                assert(rt_view_borrowed_words(&words, &actual, root.data, root.length, bounds, options) == status);
+                assert(actual.data == result.data && actual.length == result.length && words.problem == state.problem);
                 if (status) {
                     assert(state.problem == ref.problem);
                     assert(result.data == root.data && result.length == root.length);

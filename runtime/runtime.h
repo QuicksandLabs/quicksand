@@ -581,6 +581,7 @@ void rt_move_unique_packed(PackedList *dst, PackedList *src);
 void rt_release_unique_packed_frame(const void *slots, size_t count);
 int rt_new_slice(State *s, PackedSlice *dst, unsigned info);
 int rt_view_borrowed_contiguous(State *, BorrowedSpan *, const BorrowedSpan *, const int64_t *, unsigned, int32_t);
+int rt_view_borrowed_words(State *, BorrowedSpan *, const unsigned char *, size_t, const int64_t *, unsigned);
 #define DECLARE_PACKED_SEARCH(name) \
 int64_t rt_index_packed_##name(State *, const unsigned char *, size_t, uint64_t); \
 int64_t rt_index_strided_##name(State *, const unsigned char *, size_t, uint64_t, int32_t); \
@@ -762,6 +763,7 @@ int rt_join_unique_header_list(State *s, unsigned char **dst, const PackedList *
 int rt_join_unique_header_list16(State *s, unsigned char **dst, const PackedList *list, const unsigned char *separator, size_t length);
 
 int rt_clone_unique_packed(State *s, PackedList *dst, const PackedList *src, Type type);
+int rt_snapshot_unique_span(State *, PackedList *, const unsigned char *, size_t, const int64_t *, unsigned);
 int rt_push_unique_packed(State *s, PackedList *list, uint64_t bits, Type type);
 int rt_clone_packed(State *s, PackedList *dst, const PackedList *src, Type type);
 int rt_push_packed(State *s, PackedList *list, uint64_t bits, Type type);

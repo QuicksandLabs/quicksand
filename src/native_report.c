@@ -391,7 +391,7 @@ const char *native_decision(Program *p, Instruction *op) {
         case VIEW:
             if (wide_string(instruction_type(op->imm))) return "UTF-16 view, check surrogate boundaries";
             if (unqualified(instruction_type(op->imm)) == UTF8) return "UTF-8 view, check code point boundaries";
-            return byte_string(instruction_type(op->imm)) ? "strided byte view" : NULL;
+            return byte_string(instruction_type(op->imm)) ? "contiguous byte view" : NULL;
         case SUBSTRING: return op->imm & WIDE_TEXT ? "rt_search16" : "rt_search8";
         case FIND: case COUNT:
             if (!string(instruction_type(op->imm))) return NULL;
@@ -471,19 +471,25 @@ void native_report(Program *p, Instance *i) {
         else if (op->op == VIEW && i->storage && i->storage[op->dst].text_home == TEXT_HOME_SPAN)
             name = i->storage[op->dst].text_wide ? "16-byte borrowed UTF-16 subview" : "16-byte borrowed text subview";
         else if (op->op == VIEW && i->storage && i->storage[op->dst].text_home == TEXT_HOME_SLICE)
-            name = i->storage[op->dst].text_wide ? "16-byte owned UTF-16 slice, static two-byte stride" :
-                   "16-byte owned text slice, static byte stride";
+            name = i->storage[op->dst].text_wide ? "16-byte owned UTF-16 slice, static two-byte code-unit width" :
+                   "16-byte owned text slice, static element width";
+        else if (op->op == VIEW && op->slice_plan == SLICE_COPY && i->storage && i->storage[op->dst].unique_owner)
+            name = "16-byte statically selected independent scalar snapshot";
+        else if (op->op == VIEW && op->slice_plan == SLICE_BORROW && i->storage && i->storage[op->dst].borrowed_list)
+            name = "16-byte statically selected borrowed scalar snapshot";
         else if (op->op == VIEW && i->storage && i->storage[op->dst].borrowed_list)
-            name = format("16-byte borrowed subview, static byte stride %u", i->storage[op->dst].slice_width);
+            name = format("16-byte borrowed subview, static element width %u", i->storage[op->dst].slice_width);
         else if (op->op == VIEW && i->storage && i->storage[op->dst].slice_home)
-            name = i->storage[op->dst].packed ? "16-byte contiguous scalar slice, static stride" :
-                   format("16-byte scalar slice, static byte stride %u", i->storage[op->dst].slice_width);
+            name = i->storage[op->dst].packed ? "16-byte contiguous scalar slice, static element width" :
+                   format("16-byte scalar slice, static element width %u", i->storage[op->dst].slice_width);
         if (p->arch == ARCH_AMD64 && i->storage) {
             if (op->op == ARRAY_STORAGE && i->storage[op->dst].fixed_array)
                 name = i->storage[op->dst].fixed_origin == op ? format("%s, descriptor-free frame", name) :
                        "read-only fixed-array alias, no payload copy";
             else if (op->op == SET && i->storage[op->dst].fixed_array)
                 name = "direct fixed-array store, no copy on write";
+            else if (op->op == SET && i->storage[op->dst].list_home && i->storage[op->dst].unique_owner)
+                name = "native indexed store, statically unique owner";
             int searched = packed_search_list(op);
             if (searched && i->storage[searched].fixed_array)
                 name = format("direct fixed-array %s", op->op == COUNT ? "count" : op->op == FIND ? "index" : "membership");
@@ -502,10 +508,12 @@ void native_report(Program *p, Instance *i) {
                        "typed borrowed scalar span comparison" : "typed scalar list comparison";
             if (packed_extension(op) && (i->storage[op->a].list_home || i->storage[op->a].slice_home) &&
                 (i->storage[op->dst].list_home || i->storage[op->dst].slice_home))
-                name = "typed scalar list extension, copy on write";
+                name = i->storage[op->dst].unique_owner ? "typed scalar list extension, statically unique owner" :
+                       "typed scalar list extension, copy on write";
             int mutated = packed_mutation_list(op);
             if (mutated && (i->storage[mutated].list_home || i->storage[mutated].slice_home) && name)
-                name = format("%s, typed scalar list", name);
+                name = format("%s, %s", name, i->storage[mutated].unique_owner ?
+                              "statically unique scalar list" : "typed scalar list");
             TextKernel kernel = text_kernel(op);
             if (name && (kernel == TEXT_FIND || kernel == TEXT_COUNT || kernel == TEXT_CONTAINS) &&
                 i->storage[op->a].text_home && (!op->b || i->storage[op->b].text_home))

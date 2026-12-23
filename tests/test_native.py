@@ -2221,7 +2221,7 @@ run(int n) {
 run(5)
 """)
         report = self.command("lower").stdout
-        self.assertIn(b"16-byte borrowed subview, static byte stride 4", report)
+        self.assertIn(b"16-byte borrowed subview, static element width 4", report)
         self.assertNotIn(b"packed dynamic length/stride", report)
         for name in (b"inspect", b"reverse", b"relay"):
             self.assertIn(b"noinline " + name + b", typed argument frame ABI, packed list arguments", report)
@@ -2245,7 +2245,7 @@ run(5)
 """
         self.source(source)
         report = self.command("lower").stdout
-        self.assertIn(b"16-byte borrowed subview, static byte stride 4", report)
+        self.assertIn(b"16-byte borrowed subview, static element width 4", report)
         asm = self.command("build", "--asm", "--no-cache").stdout
         self.assertNotIn(b"<rt_view_borrowed", asm)
         self.assertEqual(self.command("run").stdout, b"15 [1, 2, 3, 4, 5]\n")
@@ -2545,7 +2545,7 @@ scan(8, 1, 6)
             for symbol in (b"rt_view_packed", b"rt_view_slice", b"rt_print_packed_i32", b"rt_sum_packed_i32", b"rt_new_packed"):
                 self.assertIn(b"<" + symbol + b">", asm)
             self.assertNotIn(b"<rt_view_words>", asm)
-            self.assertIn(b"16-byte contiguous scalar slice, static stride", self.command("lower", target).stdout)
+            self.assertIn(b"16-byte contiguous scalar slice, static element width", self.command("lower", target).stdout)
             if level <= 3:
                 self.assertEqual(self.command("run", target).stdout, b"99 7 [2, 3, 4, 5, 6] [3, 4, 5, 6] 3 6 4 18 20\n")
             image = (self.work / "main").read_bytes()

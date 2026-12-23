@@ -130,6 +130,60 @@ print(inc(p), *q, xs, old)
 old = xs[:]
 print(inc(q), *p, xs, old)
 """, "9 9 [9, 7] [1, 2]\n10 10 [10, 7] [9, 7]\n")
+        for target in ("v1", "v3"):
+            asm = self.command("build", "--asm", "--no-cache", "--target="+target).stdout
+            self.assertEqual(asm.count(b"<rt_snapshot_unique_span>"), 2)
+            for legacy in (b"<rt_project_", b"<rt_view_packed>", b"<rt_copy_packed>", b"<rt_set_packed>"):
+                self.assertNotIn(legacy, asm)
+            report = self.command("lower", "--target="+target).stdout
+            self.assertIn(b"16-byte statically selected independent scalar snapshot", report)
+            self.assertIn(b"native indexed store, statically unique owner", report)
+
+    def test_read_only_local_slice_borrows_without_runtime_ownership(self):
+        self.source("""
+noinline read(int *p) { return *p }
+n=read_int(stdin)
+xs=[1,2,3,4]
+p=&xs[1]
+v=xs[n:]
+print(read(p),v)
+print(xs[0])
+""")
+        for target in ("v1", "v3"):
+            for stdin, expected in ((b"1\n", b"2 [2, 3, 4]\n1\n"),
+                                    (b"9\n", b"2 []\n1\n")):
+                self.assertEqual(self.command("run", "--target="+target, stdin=stdin).stdout, expected)
+            self.assertIn(b"OutOfBounds", self.command("run", "--target="+target,
+                                                       stdin=b"-1\n", status=1).stderr)
+            asm = self.command("build", "--asm", "--no-cache", "--target="+target).stdout
+            self.assertIn(b"<rt_view_borrowed_words>", asm)
+            for legacy in (b"<rt_snapshot_unique_span>", b"<rt_project_", b"<rt_view_packed>", b"<rt_copy_packed>"):
+                self.assertNotIn(legacy, asm)
+            report = self.command("lower", "--target="+target).stdout
+            self.assertIn(b"16-byte statically selected borrowed scalar snapshot", report)
+
+    def test_native_snapshot_copy_for_mutation_and_owner_end(self):
+        for source, expected in (
+            ("""noinline read(int *p) { return *p }
+xs=[1,2,3]
+p=&xs[1]
+v=xs[1:]
+v[0]=7
+print(read(p),v,xs)
+""", b"2 [7, 3] [1, 2, 3]\n"),
+            ("""noinline read(int *p) { return *p }
+xs=[1,2,3]
+p=&xs[1]
+v=xs[:]
+print(read(p))
+print(v)
+""", b"2\n[1, 2, 3]\n"),
+        ):
+            self.source(source)
+            self.assertEqual(self.command("run").stdout, expected)
+            asm = self.command("build", "--asm", "--no-cache").stdout
+            self.assertIn(b"<rt_snapshot_unique_span>", asm)
+            self.assertNotIn(b"<rt_project_", asm)
 
     def test_sort_reverse_keep_logical_position(self):
         self.output("""

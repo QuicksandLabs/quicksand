@@ -35,6 +35,8 @@ INVENTORY = (
      "Prove pointer ownership and actual byte copies end to end"),
     ("Typed variable-width argument packets", "Bounded C packet-offset, alignment, stride join and packed stride-word checks; native mixed list, text and scalar calls; Lean and bounded C contiguous borrowed-span byte access and borrowed subview projection; owned result transfer and absence tests",
      "Prove caller/callee native packet ownership and byte correspondence"),
+    ("Flat typed record outcomes", "Production declared-row tag ordinals/remapping, register payload packing and aligned caller scratch are bounded C checks; native root diagnostics, typed error and panic matching/forwarding, C declaration-order and register/indirect ABI tests", "Prove whole-language alternative inference, managed payload lifetimes, all targets and source-to-emitted outcome correctness"),
+    ("Native scalar element addresses and static snapshots", "Bounded C equivalence of unsigned native bounds test with scalar index semantics and cell byte extents; explicit bounded local snapshot interval conflict model; direct C native borrowed/copy span, unchanged owner metadata and allocation-failure tests; emitted pointer width, native call and repeated snapshot regressions", "Prove complete CFG source provenance, alias and lifetime decisions, generalized row addresses, all target ABIs and every emitted instruction"),
     ("Whole-text result layout", "Lean disjoint ABI and local layout graph indices; bounded origin/result dependency closure and static/owned/owned-slice classification; native ownership-transfer, caller slice ABI and absence tests",
      "Prove selected result source lifetime and caller storage transfer end to end"),
     ("Whole-text argument provenance", "Bounded C checks of production origin, layout-group and call-dependency closure against independent graph reachability; native tests of whole and view callers",
@@ -107,6 +109,7 @@ def commands(tool, large):
                "--unwind", str(search_bytes + 2), "--quiet", "-D", f"COMPARE_CELLS={search_bytes}",
                "tests/verification/scalar_compare.c"]
         yield [*checked, "tests/verification/scalar_mutation.c"]
+        yield [*checked, "tests/verification/snapshot_lifetime.c"]
         yield [*common, "tests/verification/floordiv.c"]
         yield [*checked, "tests/verification/type_relation.c"]
         yield [*checked, "--multi-property", "tests/verification/unicode_encoding.c"]

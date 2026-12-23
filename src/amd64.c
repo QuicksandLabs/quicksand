@@ -2372,6 +2372,50 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         check(e, op->target);
         return;
     }
+    if (op->op == VIEW && op->slice_plan) {
+        Storage destination = e->function->storage[op->dst];
+        if (e->coverage || (op->slice_plan == SLICE_BORROW ? !destination.borrowed_list :
+            !destination.list_home || !destination.unique_owner))
+            fatal("static scalar snapshot escaped its native layout");
+        unsigned width = element_bytes(element(instruction_type(op->imm)));
+        if (op->slice_plan == SLICE_BORROW &&
+            (op->imm & (OMIT_START | OMIT_END)) == (OMIT_START | OMIT_END)) {
+            unsigned dst = displacement(e, op->dst);
+            borrowed_span_words(e, op->a, width);
+            frame_access(e, 0x89, AX, dst);
+            frame_access(e, 0x89, DX, dst + 8);
+            if (destination.length_reg) move_scalar(e, destination.length_reg, DX, false);
+            return;
+        }
+        unsigned reserve = op->scratch ? 0 : 16;
+        if (reserve > e->function->call_stack_bytes || e->temporary_stack) fatal("invalid local scalar snapshot bounds");
+        adjust_frame(e, reserve, true);
+        e->temporary_stack = reserve;
+        if (reserve)
+            for (int j = 0; j < 2; ++j) {
+                load_scalar(e, AX, op->b + j);
+                encode(e, 0x48, 0x89);
+                address_bytes(e, SP, AX, (unsigned)j * 8);
+            }
+        else if (displacement(e, op->b + 1) != displacement(e, op->b) + 8)
+            fatal("noncontiguous local scalar snapshot bounds");
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        borrowed_span_words(e, op->a, width);
+        move_scalar(e, CX, DX, false);
+        move_scalar(e, DX, AX, false);
+        if (reserve) encode(e, 0x49, 0x89, 0xe0);
+        else address(e, 8, op->b);
+        load_constant(e, 9, (unsigned)op->imm);
+        invoke_helper(e, op, op->slice_plan == SLICE_COPY ? rt_snapshot_unique_span : rt_view_borrowed_words);
+        adjust_frame(e, reserve, false);
+        e->temporary_stack = 0;
+        check(e, op->target);
+        if (destination.length_reg)
+            frame_access(e, 0x8b, destination.length_reg, displacement(e, op->dst) + 8);
+        return;
+    }
     if (op->op == VIEW && e->function->storage[op->dst].borrowed_list) {
         Storage source = e->function->storage[op->a], destination = e->function->storage[op->dst];
         if (!source.borrowed_list || borrowed_fixed_count(source) || e->coverage) fatal("invalid borrowed scalar subview");
