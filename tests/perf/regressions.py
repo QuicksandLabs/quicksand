@@ -651,6 +651,16 @@ a = {{n for n in (x for x in 1..{loops})}}
 b = {{n: n * 2 for n in (x for x in 1..{loops})}}
 print(a.len(), b.len(), b[{loops}])
 """, f"{loops} {loops} {loops * 2}\n".encode()),
+        "stored-list-cursor": Case(f"""
+noinline count(list(int) xs, int k) {{
+    g = (x * k for x in xs if x > 0)
+    wrap int64 total = 0
+    for x in g {{ total += (wrap int64)x }}
+    return total
+}}
+xs = [i for i in 1..{size}]
+print(count(xs,2))
+""", f"{size * (size + 1)}\n".encode()),
         "stored-cursor": Case(f"""
 scan() heap(0, static) {{
     g = (n * 4 for n in 1..{size} if n % 2 == 0)

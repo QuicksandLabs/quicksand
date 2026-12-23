@@ -11,7 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def program(go, count, edit, text=False, list_mode=False):
+def program(go, count, edit, text=False, list_mode=False, generator=False):
     lines = ["package main"] if go else []
     qs_parameters = "int x, str text" if text else "int x"
     go_parameters = "x int32, text string" if text else "x int32"
@@ -27,7 +27,10 @@ def program(go, count, edit, text=False, list_mode=False):
         if go and (text or list_mode):
             lines.append("//go:noinline")
         head = f"func f{i}({go_parameters}) int32" if go else f"{decoration}f{i}({qs_parameters})"
-        lines.extend([head + " {", f"    return x + {i + (edit if i == 0 else 0)}{extra}", "}"])
+        number = i + (edit if i == 0 else 0)
+        if generator:
+            lines.extend([head + " {", f"    let g = (n+x for n in {number}..{number})", "    return g.next() ?? x", "}"])
+        else: lines.extend([head + " {", f"    return x + {number}{extra}", "}"])
     groups = range(0, count, 64)
     for start in groups:
         if go and (text or list_mode):
@@ -97,14 +100,14 @@ def benchmark(options, workspace):
                     continue
                 update = trial * 2 + offset
                 if stage in ("fresh", "edit"):
-                    source.write_text(program(go, options.count, update, options.text, options.list_mode))
+                    source.write_text(program(go, options.count, update, options.text, options.list_mode, options.generator))
                 cmd = build + (["--no-cache"] if stage == "direct" else [])
                 elapsed, size = timed_build(cmd, env, folder, output, original + update)
                 samples[tool][stage].append(elapsed)
                 sizes[tool] = size
     for tool, stages in samples.items():
         compiler, go = tool
-        count = program(go, options.count, 0, options.text, options.list_mode).count("\n")
+        count = program(go, options.count, 0, options.text, options.list_mode, options.generator).count("\n")
         medians = [f"{statistics.median(rows):.2f}" if rows else "-" for rows in stages.values()]
         print(f"{Path(compiler).name:<24} {count:8} {medians[0]:>11} {medians[1]:>11} "
               f"{medians[2]:>14} {medians[3]:>11} {sizes[tool]:10}")
@@ -117,11 +120,14 @@ def main():
     shapes = parser.add_mutually_exclusive_group()
     shapes.add_argument("--text", action="store_true", help="compile a typed text forwarding call graph")
     shapes.add_argument("--list", dest="list_mode", action="store_true", help="compile a contiguous list slice forwarding call graph")
+    shapes.add_argument("--generator", action="store_true", help="compile a scalar-capturing stored generator call graph")
     parser.add_argument("--level", type=int, choices=(1, 2, 3), default=3)
     parser.add_argument("--count", type=int, default=10000)
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("-j", "--jobs", type=int, default=4)
     options = parser.parse_args()
+    if options.generator and options.go:
+        parser.error("--generator is a Quicksand-only compiler stress shape")
     if not (1 <= options.jobs <= 256 and 1 <= options.count <= 50000 and 1 <= options.repeat <= 100):
         parser.error("use 1..256 jobs, 1..50000 functions and 1..100 trials")
     with tempfile.TemporaryDirectory() as path:

@@ -99,6 +99,19 @@ h = (base + y if flag else 0 for y in 0..base - 99)
 print(h.next(), h.next(), h.next() ?? -1)
 """, "10 30\nrest 50\nrest 70\n100 101 -1\n")
 
+    def test_forward_and_reverse_cursors_keep_independent_captures(self):
+        self.output("""
+scan(list(int) xs, int k, bool enabled) {
+    g = (x + k + k for x in xs if enabled && x < k)
+    r = xs.reverse_iter()
+    h = (n + k for n in 1..2)
+    print(g.next() ?? -1, r.next() ?? -1, h.next() ?? -1)
+    print(g.next() ?? -1, r.next() ?? -1, h.next() ?? -1)
+    print(g.next() ?? -1, r.next() ?? -1, h.next() ?? -1)
+}
+scan([1,6,2],5,true)
+""", "11 2 6\n12 6 7\n-1 1 -1\n")
+
     def test_named_scalar_lists(self):
         self.output("""
 scan(list(int) xs, int k) {
