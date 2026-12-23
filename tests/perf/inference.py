@@ -25,6 +25,9 @@ def workloads(scale):
         "pair(x) { return Pair(1,x) }\n" +
         "\n".join(f"print(make(Box({n}), {n}).content.item, pair({n}).first)"
                   for n in range(180 * scale)),
+        "open generic tables": "generic K,V\ndict(K,V) err singleton(K key,V value) {mut dict(K,V) out=dict(K,V)(); out[key]=value; return out}\n"
+        "generic K,V\nlookup(dict(K,V) items,K key,V fallback) {return items[key] ?? fallback}\n" +
+        "\n".join(f"print(lookup(singleton({n},{n+1}),{n},0))" for n in range(180*scale)),
         "fixed generic parameters": "generic T,N\nfirst(T xs[N]) { return xs[0] }\n"
         "generic N\nlength(int xs[N], n=N) { return n }\n"
         "call(int n) { return first([n,n+1,n+2]),length([n,n+1,n+2]) }\n" +
@@ -144,6 +147,15 @@ print({fn}([1,2,3],3))
         explicit.append("generic T,U\nU panic " + body)
         inferred.append("generic T,U\n" + body)
     result["recursive callable results"] = ("\n".join(explicit), "\n".join(inferred))
+    prefix = "generic K,V\ndict(K,V) err singleton(K key,V value) {mut dict(K,V) out=dict(K,V)(); out[key]=value; return out}\n"
+    explicit, inferred = [prefix], [prefix]
+    for index in range(32*scale):
+        fn=f"table_recursive{index}"
+        body=(f"{fn}(int n,K key,V value) {{if n>0 {{return {fn}(n-1,key,value)}}; return singleton(key,value)}}\n"
+              f"print({fn}(3,7,8)[7]??0,{fn}(2,1,true)[1]??false)\n")
+        explicit.append("generic K,V\ndict(K,V) err panic " + body)
+        inferred.append("generic K,V\n" + body)
+    result["recursive generic table results"] = ("\n".join(explicit), "\n".join(inferred))
     return result
 
 

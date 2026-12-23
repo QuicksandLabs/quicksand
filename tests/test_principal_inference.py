@@ -39,6 +39,52 @@ infer(value) { local=value; int local=3; return local }
         self.assertIn(b"t2 <: t4\n", out)
         self.assertIn(b"t3 <: t4\n", out)
 
+    def test_open_generic_table_layouts_and_nested_constructor_fields(self):
+        source="""
+generic K,V
+lookup_or(dict(K,V) items,K key,V fallback) { return items[key] ?? fallback }
+generic K,V
+dict(K,V) err singleton(K key,V value) {mut dict(K,V) out=dict(K,V)(); out[key]=value; return out}
+generic T
+contains(set(T) items,T key) { return key in items }
+generic K,V
+values(FlatDict(K,V) input) { return input.values() }
+generic K,V
+struct Directory { dict(K,V) entries }
+generic K,V
+lookup(Directory(K,V) info,K key,V fallback) {return info.entries[key] ?? fallback}
+make(dict(int,str) source) {return Directory(source)}
+print(lookup_or({"x":3},"x",9),lookup_or({1:true},2,false),singleton("a",4)["a"]??0,contains({1,2},2))
+let FlatDict(int,int) table={1:2,3:4}
+print(values(table).sum(),lookup(make({1:"a"}),1,"none"))
+"""
+        self.assertIn(b"items: dict(t0, t1)",self.report(source,"lookup_or").stdout)
+        self.assertIn(b"-> dict(t0, t1)",self.report(source,"singleton").stdout)
+        self.assertIn(b"items: set(t0)",self.report(source,"contains").stdout)
+        self.assertIn(b"flat dict(t0, t1)",self.report(source,"values").stdout)
+        self.assertIn(b"Directory(t0, t1)",self.report(source,"lookup").stdout)
+        for name in ("lookup_or","singleton","contains","values","lookup","make"):
+            with self.subTest(name=name):
+                self.assertEqual(self.command("run","--check-principal",name).stdout,b"3 false 4 true\n6 a\n")
+        wrong=source+'\nbad() { return lookup_or({1:2},"x",0) }\n'
+        self.assertIn(b"incompatible types", self.report(wrong,"bad",1).stderr)
+
+    def test_default_recursive_seed_infers_open_generic_table_results(self):
+        source="""
+generic K,V
+dict(K,V) err singleton(K key,V value) {mut dict(K,V) out=dict(K,V)(); out[key]=value; return out}
+generic K,V
+recur(int n,K key,V value) { if n>0 {return recur(n-1,key,value)}; return singleton(key,value) }
+print(recur(3,"a",7)["a"]??0,recur(2,1,true)[1]??false)
+"""
+        self.source(source)
+        self.assertEqual(self.command("run","--no-cache").stdout,b"7 true\n")
+        out=self.command("lower","--inference").stdout
+        self.assertIn(b"recur: recursive seed result dict(str, int)",out)
+        self.assertIn(b"recur: recursive seed result dict(int, bool)",out)
+        self.assertIn(b"recursive result is unresolved",self.command("check","--no-type-seed",status=1).stderr)
+        self.assertEqual(self.command("run","--check-principal","recur").stdout,b"7 true\n")
+
     def test_open_callable_defaults_contravariance_and_exact_generic_result(self):
         source = """
 generic T, U

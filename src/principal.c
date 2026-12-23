@@ -753,6 +753,8 @@ static bool generic_variable(Type type, unsigned count);
 static TypeTermId generic_layout(TypeSolver *s, Type pattern, const TypeTermId *formals, Token *site);
 static TypeTermId generic_application(Inference *s, Type pattern, const TypeTermId *formals,
                                       Module *module, Token *site, unsigned depth);
+static TypeTermId generic_component(Inference *s, Type type, Module *scope, Token *site, unsigned depth,
+                                      const TypeTermId *formals);
 
 static unsigned principal_aggregate(Inference *s, const PrincipalScope *scope, Node *call,
                                     Record *result, int variant, unsigned depth) {
@@ -1008,11 +1010,20 @@ static unsigned principal_table(Inference *s, const PrincipalScope *scope, Node 
     bool dictionary = n->mode == BUILD_DICT || n->mode == BUILD_FLAT_DICT;
     bool flat = n->mode >= BUILD_FLAT_DICT;
     Type type = n->type;
-    if (type && (!table_type(type) || open_type(type) || ((table_item(type) != UNKNOWN) != dictionary)))
-        unsupported(n->token, "this declared table layout in principal inference");
-    unsigned key = type ? type_atom(s->solver, table_key(type), n->token) : type_variable(s->solver, n->token);
-    unsigned item = dictionary ?
-        (type ? type_atom(s->solver, table_item(type), n->token) : type_variable(s->solver, n->token)) : 0;
+    TypeTermId declared = 0, key, item = 0;
+    if (type && open_table(type) && scope->formals) {
+        declared = generic_application(s, type, scope->formals, scope->function->module, n->token, depth + 1);
+        const TypeTerm *layout = type_term(s->solver, declared);
+        if (layout->kind != TABLE_SHAPE || layout->dictionary != dictionary || layout->flat != flat)
+            unsupported(n->token, "this declared generic table layout in principal inference");
+        key = type_arguments_of(layout)[0];
+        item = layout->result;
+    } else {
+        if (type && (!table_type(type) || open_type(type) || ((table_item(type) != UNKNOWN) != dictionary)))
+            unsupported(n->token, "this declared table layout in principal inference");
+        key = type ? type_atom(s->solver, table_key(type), n->token) : type_variable(s->solver, n->token);
+        if (dictionary) item = type ? type_atom(s->solver, table_item(type), n->token) : type_variable(s->solver, n->token);
+    }
     for (Node *entry = n->a; entry; entry = entry->next) {
         unsigned actual_key = expression_type(s, scope, entry->a, depth + 1);
         type_require_subtype(s->solver, actual_key, key, entry->a->token);
@@ -1022,7 +1033,7 @@ static unsigned principal_table(Inference *s, const PrincipalScope *scope, Node 
         }
     }
     if (n->a) type_effect_add(s->solver, scope->effects, 0, true);
-    return type ? type_atom(s->solver, type, n->token) :
+    return declared ? declared : type ? type_atom(s->solver, type, n->token) :
                   type_table_shape(s->solver, key, item, dictionary, flat, n->token);
 }
 
@@ -3044,6 +3055,13 @@ static bool principal_callable_pattern(const TypeRule *rule, unsigned count, boo
 }
 
 static bool principal_application(Type type, unsigned count, bool *typed, bool *sized, unsigned *budget) {
+    if (open_table(type)) {
+        if (!*budget) return false;
+        --*budget;
+        Type item = item_pattern(type);
+        return principal_open_type(key_pattern(type), count, typed, sized, budget) &&
+               (!item || principal_open_type(item, count, typed, sized, budget));
+    }
     TypeRule *callable = callable_view_rule(list_leaf(type));
     if (callable) return principal_callable_pattern(callable, count, typed, sized, budget);
     if (!*budget) return false;
@@ -3184,6 +3202,13 @@ static TypeTermId generic_projection(Inference *s, Record *model, const TypeTerm
 static TypeTermId generic_application(Inference *s, Type pattern, const TypeTermId *formals,
                                       Module *module, Token *site, unsigned depth) {
     if (depth >= PRINCIPAL_DEPTH) error(site, "principal inference type nesting limit reached");
+    if (open_table(pattern)) {
+        Type item = item_pattern(pattern);
+        TypeTermId key = generic_component(s, key_pattern(pattern), module, site, depth + 1, formals);
+        TypeTermId value = item ? generic_component(s, item, module, site, depth + 1, formals) : 0;
+        return type_freeze_shape(s->solver, type_table_shape(s->solver, key, value, item != UNKNOWN,
+                                                            (pattern & FLAT_TABLE) != 0, site), site);
+    }
     TypeRule *view = callable_view_rule(list_leaf(pattern));
     if (view) {
         TypeTermId value = callable_shape_formals(s, view, module, site, depth + 1, formals);
@@ -3373,10 +3398,10 @@ Function *principal_select(Program *p, const char *name) {
     return f;
 }
 
-static TypeTermId callable_component(Inference *s, Type type, Module *scope, Token *site, unsigned depth,
+static TypeTermId generic_component(Inference *s, Type type, Module *scope, Token *site, unsigned depth,
                                       const TypeTermId *formals) {
     if (!open_type(type)) return concrete_shape(s, type, scope, site, depth);
-    if (!formals) unsupported(site, "an unbound generic function view in principal inference");
+    if (!formals) unsupported(site, "an unbound generic type in principal inference");
     if (generic_variable(type, MAX_ARGS)) return generic_layout(s->solver, type, formals, site);
     return generic_application(s, type, formals, scope, site, depth);
 }
@@ -3392,9 +3417,9 @@ static TypeTermId callable_shape_formals(Inference *s, const TypeRule *view, Mod
         Param *param = &signature->params[j];
         if (!param->type || param->value || param->reference || param->rest || param->atomic)
             unsupported(site, "this function view parameter in principal inference");
-        params[j] = callable_component(s, param->type, scope, site, depth + 1, formals);
+        params[j] = generic_component(s, param->type, scope, site, depth + 1, formals);
     }
-    TypeTermId result = callable_component(s, signature->result, scope, site, depth + 1, formals);
+    TypeTermId result = generic_component(s, signature->result, scope, site, depth + 1, formals);
     EffectRowId effects = type_effect_row(s->solver, site);
     type_effect_add(s->solver, effects, 0, true);
     type_reason_limit(s->solver, effects, declared_reasons(signature), site);

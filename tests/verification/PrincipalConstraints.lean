@@ -402,4 +402,14 @@ theorem appendCallablePreservesFixedStorage {α : Type} {sub : α → α → Pro
   · exact prior _ old
   · exact compatible
 
+/-- Non-fresh mutable table constraints are invariant in both the key and
+item representation. Each open generic position uses the same formal term. -/
+theorem mutableGenericTableLayoutExact {α : Type} {sub : α → α → Prop}
+    (antisymmetric : ∀ a b, sub a b → sub b a → a = b)
+    (keyActual keyFormal itemActual itemFormal : α)
+    (keyForward : sub keyActual keyFormal) (keyReverse : sub keyFormal keyActual)
+    (itemForward : sub itemActual itemFormal) (itemReverse : sub itemFormal itemActual) :
+    keyActual = keyFormal ∧ itemActual = itemFormal :=
+  ⟨antisymmetric _ _ keyForward keyReverse, antisymmetric _ _ itemForward itemReverse⟩
+
 end Quicksand.PrincipalConstraints
