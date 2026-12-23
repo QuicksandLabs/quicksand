@@ -1,6 +1,7 @@
 #include "runtime.h"
 #include "foreign.h"
 #include "outcome_layout.h"
+#include "outcome_entry.h"
 #include "native_machine.h"
 
 typedef struct {
@@ -143,10 +144,6 @@ void rt_machine_foreign(Entry entry, ForeignFrame *frame, const uint64_t *stack,
 /* Native typed outcome exports receive ordinary scalar words. The payload
  * pointer refers to the host's declared union when indirect; small results
  * carry the actual word in RDX. This adapter never constructs a Value. */
-typedef struct { uint64_t tag, payload; } NativeOutcomePair;
-typedef NativeOutcomePair (*NativeOutcomeRegisterEntry)(State *, uint64_t *, const uint64_t *, uint64_t, unsigned char *);
-typedef unsigned (*NativeOutcomeIndirectEntry)(State *, uint64_t *, const uint64_t *, uint64_t, unsigned char *);
-
 void rt_typed_foreign(uintptr_t entry, ForeignFrame *frame, const uint64_t *stack, const NativeOutcomePlan *plan) {
     frame->result[0] = frame->result[1] = 0;
     unsigned char *out = plan->memory ? (unsigned char *)(uintptr_t)frame->words[0] : (unsigned char *)frame->result;

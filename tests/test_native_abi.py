@@ -89,6 +89,94 @@ print(match broken(n) { ok(v) => v; panic(BadOffset e) => e.offset })
         self.reject(source.replace("err(RetryLater | BadOffset) relay", "err(RetryLater) relay"),
                     "undeclared error type BadOffset")
 
+    def test_unhandled_typed_outcomes_report_native_payload_fields(self):
+        self.source("""struct BadOffset { int offset; uint8 code }
+int err(BadOffset) fail(int n) {
+    if n<0 {return err(BadOffset(n,(uint8)7))}
+    return n
+}
+n=read_int(stdin)
+print(fail(n))
+""")
+        for target in ("v1", "v3"):
+            failure = self.command("run", "--target="+target, stdin=b"-12\n", status=1)
+            self.assertEqual(failure.stderr, b"err at line 3: BadOffset {offset=-12, code=7}\n")
+            self.assertEqual(failure.stdout, b"")
+            self.assertEqual(self.command("run", "--target="+target, stdin=b"9\n").stdout, b"9\n")
+        self.source("""struct Inner { int8 low; double real }
+struct Wide { int64 offset; Inner inner; bool flag }
+int panic(Wide) fail(int n) {
+    if n<0 {return panic(Wide((int64)n,Inner((int8)-3,2.5),true))}
+    return n
+}
+n=read_int(stdin)
+print(fail(n))
+""")
+        for target in ("v1", "v3"):
+            failure = self.command("run", "--target="+target, stdin=b"-42\n", status=1)
+            self.assertEqual(failure.stderr, b"panic at line 4: Wide {offset=-42, inner.low=-3, inner.real=2.5, flag=true}\n")
+            self.assertEqual(self.command("run", "--target="+target, stdin=b"9\n").stdout, b"9\n")
+
+        self.source("""struct Secret { int public; int _hidden }
+int err(Secret) fail(int n) { return err(Secret(n,1234)) }
+n=read_int(stdin)
+print(fail(n))
+""")
+        failure = self.command("run", stdin=b"5\n", status=1)
+        self.assertEqual(failure.stderr, b"err at line 2: Secret {public=5}\n")
+
+    def test_pure_small_outcome_leaf_has_no_runtime_frame(self):
+        self.source("""struct BadOffset { int offset }
+struct RetryLater { int delay }
+noinline int err(BadOffset | RetryLater) choose(int n) {
+    if (n & 3)==0 {return err(BadOffset(n))}
+    if (n & 3)==1 {return err(RetryLater(n))}
+    return n
+}
+n=read_int(stdin)
+print(match choose(n) { ok(x) => x; err(BadOffset e) => e.offset*2; err(RetryLater e) => e.delay*3 })
+""")
+        for target in ("v1", "v3"):
+            for n, expected in ((4, 8), (5, 15), (6, 6)):
+                self.assertEqual(self.command("run", "--target="+target, stdin=f"{n}\n".encode()).stdout,
+                                 f"{expected}\n".encode())
+            asm = body(self.command("build", "--asm", "--no-cache", "--target="+target).stdout.decode(), "choose")
+            self.assertNotRegex(asm, r"\b(call|push|pop)\b")
+            self.assertNotIn("rt_reserve", asm)
+            self.assertNotIn("rt_leave", asm)
+
+    def test_typed_leaf_preserves_scalar_bits_and_builtin_failures(self):
+        self.source("""struct BadFloat { float f }
+struct BadPair { int8 low; uint16 high }
+noinline float err(BadFloat) one(float x, int n) {
+    if n<0 {return err(BadFloat(x))}
+    return x
+}
+noinline int err(BadPair) pair(int a, int8 b, uint16 c) {
+    if a<0 {return err(BadPair(b,c))}
+    return a
+}
+n=read_int(stdin)
+print(match one(-1.25,n) { ok(v) => v; err(BadFloat e) => e.f })
+match pair(n,(int8)-7,(uint16)4321) { ok(v) => {print(v)}; err(BadPair e) => {print(e.low,e.high)} }
+""")
+        for target in ("v1", "v3"):
+            self.assertEqual(self.command("run", "--target="+target, stdin=b"-8\n").stdout,
+                             b"-1.25\n-7 4321\n")
+            self.assertEqual(self.command("run", "--target="+target, stdin=b"8\n").stdout,
+                             b"-1.25\n8\n")
+        self.source("""struct BadOffset { int offset }
+int err(BadOffset) panic(IntegerOverflow) fail(int n) {
+    if n<0 {return err(BadOffset(n))}
+    return n+1
+}
+n=read_int(stdin)
+print(fail(n))
+""")
+        failure = self.command("run", stdin=b"2147483647\n", status=1)
+        self.assertIn(b"IntegerOverflow", failure.stderr)
+        self.assertEqual(self.command("run", stdin=b"8\n").stdout, b"9\n")
+
     def test_unique_whole_strings_use_no_reference_count_helpers(self):
         self.source("""
 n=read_int(stdin)

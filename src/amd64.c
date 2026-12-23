@@ -8,6 +8,7 @@
 #include "relocation.h"
 #include "coverage.h"
 #include "foreign.h"
+#include "outcome_root.h"
 #include "trial.h"
 #include "context.h"
 #include "listing.h"
@@ -549,7 +550,13 @@ static void address(Encoder *e, unsigned reg, int slot) {
     frame_access(e, 0x8d, reg, displacement(e, slot));
 }
 
+static bool leaf_state_in_di(const Instance *i) {
+    // Legacy argument packets use REP MOVSQ, which overwrites DI.
+    return i->outcome_leaf && (!i->arguments || i->typed_arguments);
+}
+
 static void context(Encoder *e) {
+    if (leaf_state_in_di(e->function)) return;
     if (uses_pin(e->function, PIN_STATE)) frame_access(e, 0x8b, DI, e->function->frame_bytes - 16);
     else encode(e, 0x4c, 0x89, 0xe7);
 }
@@ -567,7 +574,8 @@ static void store_view(Encoder *e, int slot) {
 
 static void state_operand(Encoder *e, unsigned opcode, unsigned field, unsigned offset) {
     unsigned mode = offset ? 0x40 : 0;
-    if (uses_pin(e->function, PIN_STATE)) {
+    if (leaf_state_in_di(e->function)) encode(e, opcode, mode | (field << 3) | DI);
+    else if (uses_pin(e->function, PIN_STATE)) {
         frame_access(e, 0x8b, AX, e->function->frame_bytes - 16);
         encode(e, opcode, mode | (field << 3) | AX);
     } else encode(e, 0x41, opcode, mode | (field << 3) | SP, 0x24);
@@ -585,16 +593,22 @@ static void check(Encoder *e, Label *target) {
 }
 
 static unsigned frame_header(Instance *i, bool leaf) {
-    return (leaf ? 0 : FRAME_HEADER) + typed_frame_padding(i->saved, i->typed_register_result) +
+    if (i->outcome_leaf) return 0; // no calls or alignment-sensitive spills
+    return (leaf ? 0 : FRAME_HEADER) + typed_frame_padding(i->saved, i->typed_register_result || i->outcome_leaf) +
            (i->tail_slots ? 16 : 0) + (typed_outcome_indirect(i) ? 16 : 0);
+}
+
+static bool saved_frame_base(const Instance *i) {
+    return !i->outcome_leaf || i->frame_bytes || (i->arguments && !i->typed_register_arguments);
 }
 
 static void restore_registers(Encoder *e, Instance *i) {
     if (i->saved >= 3) encode(e, 0x41, 0x5f);
     if (i->saved >= 2) encode(e, 0x41, 0x5e);
     if (i->saved >= 1) byte(e, 0x5d);
-    if (!i->typed_register_result) encode(e, 0x41, 0x5d);
-    encode(e, 0x41, 0x5c, 0x5b);
+    if (!i->typed_register_result && !i->outcome_leaf) encode(e, 0x41, 0x5d);
+    if (!leaf_state_in_di(i)) encode(e, 0x41, 0x5c);
+    if (saved_frame_base(i)) byte(e, 0x5b);
 }
 
 static void leaf_guard(Encoder *e, unsigned budget) {
@@ -1138,7 +1152,7 @@ static void caller_payload_store(Encoder *e, unsigned width, unsigned offset) {
 
 typedef enum {
     PAYLOAD_FROM_SLOTS, PAYLOAD_TO_SLOTS, PAYLOAD_TO_CALLER,
-    PAYLOAD_PACK_RETURN, PAYLOAD_UNPACK_RETURN
+    PAYLOAD_PACK_RETURN, PAYLOAD_UNPACK_RETURN, PAYLOAD_PACK_SLOTS
 } PayloadMove;
 
 static void raw_payload_to_slot(Encoder *e, Type scalar, int slot) {
@@ -1157,11 +1171,19 @@ static void move_outcome_fields(Encoder *e, Type type, int slot, unsigned relati
     if (integer(scalar) || floating(scalar) || unqualified(scalar) == BOOL) {
         unsigned width = (unsigned)layout_size(scalar, false);
         unsigned offset = e->function->outcome_payload_offset + relative;
-        if (mode == PAYLOAD_FROM_SLOTS) {
+        if (mode == PAYLOAD_FROM_SLOTS || mode == PAYLOAD_PACK_SLOTS) {
             load_scalar(e, AX, slot);
             if (unqualified(scalar) == F32) // internal scalar real bits are binary64
                 encode(e, 0x66, 0x48, 0x0f, 0x6e, 0xc0, 0xf2, 0x0f, 0x5a, 0xc0, 0x66, 0x0f, 0x7e, 0xc0);
-            frame_payload_store(e, width, offset);
+            if (mode == PAYLOAD_FROM_SLOTS) frame_payload_store(e, width, offset);
+            else {
+                if (!outcome_register_cell(width, relative)) fatal("typed register payload overflow");
+                if (width == 1 || width == 2) {
+                    byte(e, 0x25); word(e, width == 1 ? UINT8_MAX : UINT16_MAX);
+                } else if (width == 4) encode(e, 0x89, 0xc0);
+                if (relative) encode(e, 0x48, 0xc1, 0xe0, relative * 8);
+                encode(e, 0x48, 0x09, 0xc2);
+            }
         } else if (mode == PAYLOAD_PACK_RETURN) {
             if (!outcome_register_cell(width, relative)) fatal("typed register payload overflow");
             frame_payload_load(e, width, offset);
@@ -1220,6 +1242,15 @@ static void typed_call_tag(Encoder *e, Instance *callee) {
             load_constant(e, AX, tag);
         }
         store_outcome_tag(e, active_outcome_tag(e, item.family, item.payload));
+        if (callee->outcome_leaf) {
+            // The pure leaf returned ordinary outcome registers. Only a
+            // failing call into the remaining legacy handler bridge needs
+            // the family marker; success writes no runtime state.
+            state_operand(e, 0xc7, 0, 0);
+            word(e, item.family);
+            state_operand(e, 0xc7, 0, 8);
+            word(e, item.family == PANIC ? P_CUSTOM : E_CUSTOM);
+        }
         branch(e, 0, done);
         mark(e, next);
     }
@@ -1233,6 +1264,38 @@ static void typed_register_success(Encoder *e, Instruction *op) {
         op->callee->result == NEVER) return;
     move_scalar(e, AX, DX, false);
     raw_payload_to_slot(e, unit_storage(op->callee->result), op->dst);
+}
+
+static bool single_outcome_cell(Type *type, int *slot) {
+    while (!integer(*type) && !floating(*type) && unqualified(*type) != BOOL) {
+        Record *r = record(*type);
+        if (!r || r->count != 1 || r->fields[0].byte_offset) return false;
+        *slot += r->fields[0].offset;
+        *type = r->fields[0].type;
+    }
+    return true;
+}
+
+static void leaf_outcome_return(Encoder *e, unsigned tag, Type payload, int slot) {
+    if (slot && payload != VOID && payload != NEVER) {
+        Type scalar = payload;
+        int source = slot;
+        if (single_outcome_cell(&scalar, &source)) {
+            scalar = unit_storage(scalar);
+            load_scalar(e, DX, source);
+            unsigned width = (unsigned)layout_size(scalar, false);
+            if (unqualified(scalar) == F32)
+                encode(e, 0x66, 0x48, 0x0f, 0x6e, 0xc2, 0xf2, 0x0f, 0x5a, 0xc0, 0x66, 0x0f, 0x7e, 0xc2);
+            else if (width == 1 || width == 2) encode(e, 0x0f, width == 1 ? 0xb6 : 0xb7, 0xd2);
+            else if (width == 4) encode(e, 0x89, 0xd2);
+        } else {
+            encode(e, 0x31, 0xd2);
+            move_outcome_fields(e, payload, slot, 0, PAYLOAD_PACK_SLOTS);
+        }
+    }
+    load_constant(e, AX, tag);
+    if (!e->status_leave) e->status_leave = allocate(sizeof(Label));
+    branch(e, 0, e->status_leave);
 }
 
 static void typed_outcome_exit(Encoder *e, Instance *i) {
@@ -1306,9 +1369,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     bool view_span = op->op == GET && !op->pins && e->function->storage[op->a].view_list_home &&
                      e->function->storage[op->dst].text_home == TEXT_HOME_SPAN;
     if (op->op == FINISH && e->function->outcome_register && !e->reporting) {
-        if (op->a) move_outcome_fields(e, e->function->result, op->a, 0, PAYLOAD_FROM_SLOTS);
-        store_outcome_tag(e, 0);
-        branch(e, 0, e->leave);
+        if (e->function->outcome_leaf) leaf_outcome_return(e, OUTCOME_OK_TAG, e->function->result, op->a);
+        else {
+            if (op->a) move_outcome_fields(e, e->function->result, op->a, 0, PAYLOAD_FROM_SLOTS);
+            store_outcome_tag(e, 0);
+            branch(e, 0, e->leave);
+        }
         return;
     }
     if (op->native || view_span) {
@@ -2567,6 +2633,15 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     case FAIL:
         if (typed_outcome_payload(op)) {
             Type payload = typed_outcome_payload(op);
+            if (e->function->outcome_leaf) {
+                uint16_t tag;
+                if (!outcome_row_tag(native_outcome_result(e->function),
+                    (OutcomeAlternative){.payload = payload, .family = typed_outcome_family(op)}, &tag))
+                    fatal("leaf typed outcome absent from return row");
+                location(e, op->token); // Diagnostic source, only on the failing edge.
+                leaf_outcome_return(e, tag, payload, op->a);
+                return;
+            }
             move_outcome_fields(e, payload, op->a, 0, PAYLOAD_FROM_SLOTS);
             store_outcome_tag(e, active_outcome_tag(e, typed_outcome_family(op), payload));
             signal_failure(e, op, (Reason)(uint32_t)op->imm);
@@ -3323,14 +3398,15 @@ static void function(Encoder *e, Instance *i) {
         runtime_reference(e, rt_tail_begin);
         if (e->code.size - first != TAIL_PREFIX) fatal("invalid tail entry offset");
     }
-    encode(e, 0x53, 0x41, 0x54);
-    if (!i->typed_register_result) encode(e, 0x41, 0x55);
+    if (saved_frame_base(i)) byte(e, 0x53);
+    if (!leaf_state_in_di(i)) encode(e, 0x41, 0x54);
+    if (!i->typed_register_result && !i->outcome_leaf) encode(e, 0x41, 0x55);
     if (i->saved >= 1) byte(e, 0x55);
     if (i->saved >= 2) encode(e, 0x41, 0x56);
     if (i->saved >= 3) encode(e, 0x41, 0x57);
     unsigned header = e->frame_mode == BORROWED_ARGUMENTS ? 0 : frame_header(i, leaf);
-    encode(e, 0x49, 0x89, 0xfc);
-    if (!i->typed_register_result) encode(e, 0x49, 0x89, 0xf5);
+    if (!leaf_state_in_di(i)) encode(e, 0x49, 0x89, 0xfc);
+    if (!i->typed_register_result && !i->outcome_leaf) encode(e, 0x49, 0x89, 0xf5);
     if (i->arguments && !i->typed_register_arguments) encode(e, 0x48, 0x89, 0xd3);
     if (accounted) account_stack(e, budget, true);
     if (!leaf) {
@@ -3434,7 +3510,7 @@ static void function(Encoder *e, Instance *i) {
     operations(e, i);
     mark(e, e->leave);
     if (leaf) {
-        state_operand(e, 0x8b, AX, 0);
+        if (!i->outcome_leaf) state_operand(e, 0x8b, AX, 0);
         if (e->status_leave) mark(e, e->status_leave);
         if (accounted) account_stack(e, budget, false);
     } else {
@@ -3828,6 +3904,91 @@ static Encoder emit_program(Program *p) {
     return e;
 }
 
+typedef struct {
+    const char *name;
+    Type type;
+    unsigned offset;
+} RootField;
+
+static void root_fields(Buffer *fields, Type type, unsigned offset, const char *name) {
+    if (type & TAINT) return;
+    Type scalar = unit_storage(type);
+    if (integer(scalar) || floating(scalar) || unqualified(scalar) == BOOL) {
+        RootField field = {name, scalar, offset};
+        append(fields, &field, sizeof(field));
+        return;
+    }
+    Record *r = record(type);
+    if (!r) fatal("invalid root outcome field");
+    for (int j = 0; j < r->count; ++j) {
+        Field f = r->fields[j];
+        if (f.name && private_name(f.name)) continue;
+        const char *part = f.name ? f.name->text : format("out%d", j);
+        root_fields(fields, f.type, offset + f.byte_offset,
+                    name ? format("%s.%s", name, part) : part);
+    }
+}
+
+static unsigned root_payload_bytes(Instance *i) {
+    unsigned bytes = 0;
+    if (!typed_outcome_return(i)) return 0;
+    OutcomeRow row = native_outcome_result(i);
+    for (size_t j = 0; j < row.count; ++j) {
+        if (!row.items[j].payload) continue;
+        unsigned size = native_outcome_payload_layout(row.items[j].payload).bytes;
+        if (size > bytes) bytes = size;
+    }
+    return bytes;
+}
+
+static unsigned root_stack_extra(Instance *i) {
+    if (!typed_outcome_indirect(i)) return 0;
+    return (root_payload_bytes(i) + STACK_GRANULE - 1u) & ~(STACK_GRANULE - 1u);
+}
+
+static Buffer root_outcome_plan(Instance *i) {
+    OutcomeRow row = native_outcome_result(i);
+    size_t count = 0;
+    for (size_t j = 0; j < row.count; ++j) count += row.items[j].payload != 0;
+    NativeRootPlan plan = {.payload_bytes = root_payload_bytes(i), .stack_extra = root_stack_extra(i),
+                           .count = (uint16_t)count, .register_result = i->outcome_register};
+    Buffer blob = {0};
+    append(&blob, &plan, sizeof(plan));
+    NativeRootAlternative *entries = allocate(count * sizeof(*entries));
+    append(&blob, entries, count * sizeof(*entries));
+    size_t index = 0;
+    for (size_t j = 0; j < row.count; ++j) {
+        OutcomeAlternative item = row.items[j];
+        if (!item.payload) continue;
+        NativeRootAlternative *entry = &entries[index++];
+        if (!outcome_row_tag(row, item, &entry->tag)) fatal("invalid root typed outcome tag");
+        const char *name = type_string(item.payload);
+        entry->name_offset = (uint32_t)blob.size;
+        entry->name_length = (uint32_t)strlen(name);
+        append(&blob, name, entry->name_length);
+        Buffer fields = {0};
+        root_fields(&fields, item.payload, 0, NULL);
+        size_t n = fields.size / sizeof(RootField);
+        if (n > UINT16_MAX) error(i->function->name, "too many root diagnostic fields");
+        entry->fields = (uint16_t)n;
+        NativeRootField *wire = allocate(n * sizeof(*wire));
+        const RootField *source = (const RootField *)(const void *)fields.data;
+        for (size_t k = 0; k < n; ++k) {
+            size_t length = strlen(source[k].name);
+            if (length > UINT16_MAX) error(i->function->name, "root diagnostic field name too long");
+            wire[k] = (NativeRootField){.offset = source[k].offset, .name_offset = (uint32_t)blob.size,
+                .name_length = (uint16_t)length, .type = (uint8_t)(unqualified(source[k].type) & ~WRAP)};
+            append(&blob, source[k].name, length);
+        }
+        padding(&blob, _Alignof(NativeRootField));
+        entry->fields_offset = (uint32_t)blob.size;
+        if (n) append(&blob, wire, n * sizeof(*wire));
+        if (blob.size > UINT32_MAX) error(i->function->name, "root outcome diagnostic table too large");
+    }
+    memcpy(blob.data + sizeof(plan), entries, count * sizeof(*entries));
+    return blob;
+}
+
 static unsigned launch_profile(Program *p) {
     _Static_assert(MAX_STACK % STACK_GRANULE == 0 && (START_CPU_MASK | START_READER) < STACK_GRANULE,
                    "startup flags fit in stack alignment bits");
@@ -3841,6 +4002,12 @@ static unsigned launch_profile(Program *p) {
         if (i->stack_bound > peak) peak = i->stack_bound;
     }
     unsigned size = ((unsigned)peak + STACK_GRANULE - 1u) & ~(STACK_GRANULE - 1u);
+    if (p->main && typed_outcome_return(p->main)) {
+        unsigned extra = root_stack_extra(p->main);
+        if (extra > MAX_STACK || size > MAX_STACK - extra)
+            error(p->main->function->name, "root typed outcome and native frames exceed the stack ceiling");
+        size += extra;
+    }
     return size | p->cpu | (p->reads_input ? START_READER : 0);
 }
 
@@ -3887,7 +4054,13 @@ static void launch(Encoder *e, Instance *i, Program *p, Label *reset) {
         entry_address(e, i);
     }
     bool controlled = p->trials && f->test;
-    if (controlled) {
+    bool typed_root = typed_outcome_return(i);
+    if (typed_root) {
+        if (i != p->main || controlled || e->reads_cpu)
+            unsupported(f->name, "typed outcome in this test or CPU-dispatched launcher");
+        Buffer plan = root_outcome_plan(i);
+        literal_address(e, SI, (const char *)plan.data, plan.size);
+    } else if (controlled) {
         TrialHeader header = trial_header(p, i);
         literal_address(e, 6, (const char *)&header, sizeof(header));
     } else if (f->all_variants) {
@@ -3902,7 +4075,7 @@ static void launch(Encoder *e, Instance *i, Program *p, Label *reset) {
         encode(e, 0x4c, 0x8d, 0x0d);
         patch(e)->label = e->resolve_cpu;
     } else if (e->reads_cpu) encode(e, 0x45, 0x31, 0xc9);
-    helper(e, controlled ? trial_helper(e) : launch_helper(e));
+    helper(e, typed_root ? rt_typed_launch : controlled ? trial_helper(e) : launch_helper(e));
     encode(e, 0x09, 0xc3);
     if (!controlled && cover_detailed(p)) {
         cover_record(e, p, i);
@@ -4157,7 +4330,8 @@ Buffer executable(Program *p) {
     }
     const RuntimeImage *image = runtime_image(&e);
     if (cover_detailed(p) && e.cpu >= 3 && image->avx2[rt_cover_record]) e.features |= ISA_AVX2;
-    unsigned entry_helper = p->trials ? trial_helper(&e) : launch_helper(&e);
+    unsigned entry_helper = p->main && typed_outcome_return(p->main) ? rt_typed_launch :
+                            p->trials ? trial_helper(&e) : launch_helper(&e);
     unsigned slots = trial_slots(p, p->coverage ? cover_slots(p) : p->cpu_tables);
     unsigned start_helper = slots ? rt_target_startup : rt_startup;
     if (e.cpu >= 3 && (image->avx2[start_helper] || image->avx2[entry_helper]))

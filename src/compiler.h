@@ -652,7 +652,7 @@ struct Instance {
     OutcomeRow outcome_result, outcome_active;
     unsigned typed_return_mask, legacy_custom_mask;
     unsigned outcome_tag_offset, outcome_payload_offset;
-    bool outcome_register;
+    bool outcome_register, outcome_leaf;
     unsigned direct_effects, effects;
     Context *context;
     ContextUse *uses;
@@ -699,7 +699,7 @@ static inline bool typed_outcome_indirect(const Instance *i) {
 }
 
 static inline bool typed_outcome_frame(const Instance *i) {
-    return i->outcome_active.count || i->outcome_register;
+    return !i->outcome_leaf && (i->outcome_active.count || i->outcome_register);
 }
 
 static inline bool typed_text_argument(Instance *i, int index) {

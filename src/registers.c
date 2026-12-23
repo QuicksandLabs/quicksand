@@ -1182,6 +1182,7 @@ static bool argument_frame(Instance *i) {
 static bool mixed_argument_program(Program *p) {
     for (Instance *i = p->instances; i; i = i->next) {
         if (!i->retained) continue;
+        if (typed_outcome_body(i)) return true;
         Type result = unit_storage(i->result);
         if (result != VOID && result != NEVER && result != ATOMIC_REF && !abi_scalar(result)) return true;
         for (int j = 0; j < i->function->count; ++j) {
@@ -1739,6 +1740,19 @@ void select_typed_register_results(Program *p) {
     }
     for (Instance *i = p->instances; i; i = i->next) {
         Instance *body = native_body(i);
+        if (body->outcome_leaf) {
+            bool valid = i->typed_arguments && i->caller_count && i->arguments > 0 && i->arguments <= 2 &&
+                         !body->directives && !i->pin_slots && !body->pin_slots &&
+                         !(invalid_expanded && invalid_expanded[i->ordinal]) &&
+                         !i->typed_text_arguments && !i->typed_list_arguments;
+            for (unsigned j = 0; j < i->caller_count && valid; ++j) {
+                Caller via = i->callers[j];
+                valid = via.op && direct_argument_edge(via.op) && !via.op->pins &&
+                        !native_body(via.instance)->directives;
+            }
+            if (valid) i->typed_register_arguments = body->typed_register_arguments = (uint8_t)i->arguments;
+            continue;
+        }
         if (!i->typed_arguments || body->directives || i->pin_slots || body->pin_slots ||
             i->results != 1 || !abi_scalar(i->result) || i->typed_text_result || i->typed_list_result ||
             native_frame(body) == FULL_FRAME || (invalid_expanded && invalid_expanded[i->ordinal])) continue;
@@ -1761,6 +1775,7 @@ void select_typed_register_results(Program *p) {
 }
 
 FrameMode native_frame(Instance *i) {
+    if (i->outcome_leaf) return LEAF_SPILLS;
     if (typed_outcome_body(i)) return FULL_FRAME;
     if (i->accounted_calls) return ACCOUNTED_SPILLS;
     Function *f = i->function;
@@ -2653,7 +2668,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         if (op->profile != fn->profile) *leaf = false;
         if (drops_argument(fn, op)) *drops = true;
         else if (op->op != LABEL && op->op != JUMP && op->op != CHECK_SCOPE && op->op != FINISH &&
-                 op->tail != TAIL_CALL && (!op->native || op->op == APPEND || op->op == SET ||
+                 op->tail != TAIL_CALL && !(fn->outcome_leaf && op->op == FAIL) && (!op->native || op->op == APPEND || op->op == SET ||
                                           op->op == ROW_SET || (op->target && op->reasons)))
             *leaf = false;
         fn->reads_cpu |= operation_cpu(op);
@@ -4833,8 +4848,37 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
     return selected;
 }
 
+/* An explicitly typed small-result leaf can return the exact payload and
+ * tag directly. No scratch outcome packet, allocation/lifetime runtime,
+ * or shared diagnostic payload is necessary. All accepted instructions
+ * are scalar machine operations or terminating typed outcomes. */
+static bool typed_outcome_leaf(Instance *fn, Program *p) {
+    if (!fn->outcome_register || p->arch != ARCH_AMD64 || p->coverage || p->testing ||
+        fn->resources || fn->needs_cleanup || fn->recursive || fn->pin_slots || fn->pointers ||
+        fn->tail_loop || fn->tail_slots || fn->function->stack || fn->function->heap || fn->function->recursion)
+        return false;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->pins || op->resource || op->tail || op->profile) return false;
+        if (op->op == DROP || op->op == LABEL || op->op == JUMP || op->op >= KEEP_ALIVE) continue;
+        if (op->op == FAIL) {
+            if (op->target || (!typed_outcome_payload(op) && op->a)) return false;
+            continue;
+        }
+        if (op->op == FINISH) continue;
+        if (!direct(op) || vector_op(op)) return false;
+        switch (op->op) {
+        case CONSTANT: case COPY: case CONVERT: case MATH: case COMPARE:
+        case IF_TRUE: case IF_FALSE: case IF_COMPARE: case INTRINSIC:
+            break;
+        default: return false;
+        }
+    }
+    return true;
+}
+
 void assign_storage(Instance *fn, Program *program) {
     fn->typed_text_borrowed = false;
+    fn->outcome_leaf = typed_outcome_leaf(fn, program);
     size_t size = (size_t)fn->slots;
     Range local[16], *ranges;
     if (size <= sizeof(local) / sizeof(*local)) {
@@ -4907,12 +4951,13 @@ void assign_storage(Instance *fn, Program *program) {
     if (leaf && drops) leaf = !program->testing && !program->coverage && native_frame(fn) != FULL_FRAME;
     if (vectors) vector_registers(fn, ranges, leaf && !drops, program->cpu);
     unsigned blocked = fixed_registers(fn, ranges);
+    if (fn->outcome_leaf) blocked |= 1u << DI; // retain incoming State solely for failure location
     local_registers(fn, ranges, blocked);
     persistent_registers(fn, ranges, loops, leaf, blocked);
     coalesce_copies(fn, ranges);
     coalesce_tail(fn, ranges);
     place_argument_packets(fn, ranges);
-    bool compact = (!leaf || typed_text_leaf(fn)) && program->arch == ARCH_AMD64 && !program->coverage &&
+    bool compact = (!leaf || typed_text_leaf(fn) || fn->outcome_leaf) && program->arch == ARCH_AMD64 && !program->coverage &&
                    !program->testing && descriptor_free_frame(fn, ranges);
     for (int j = compact ? 1 : 0; j < fn->slots; ++j) {
         if (!j || (j <= fn->arguments && !fn->typed_arguments) ||

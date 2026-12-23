@@ -102,7 +102,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->outcome_result = f->outcome_row;
     instance->outcome_active = (OutcomeRow){0};
     instance->typed_return_mask = instance->legacy_custom_mask = 0;
-    instance->outcome_register = false;
+    instance->outcome_register = instance->outcome_leaf = false;
     instance->active = true;
     instance->slots = 1;
     Check state = {.program = program, .module = f->module, .instance = instance, .usage = instance,
@@ -439,8 +439,8 @@ static void check_instance(Program *program, Instance *i) {
         i->function->inlining == INLINE_CALL || i->function->stack || i->function->heap ||
         i->function->recursion))
         unsupported(i->function->name, "typed outcome in this target or constrained frame");
-    if (typed_outcome_return(i) && i == program->main)
-        unsupported(i->function->name, "an uncaught typed outcome at the program boundary");
+    if (typed_outcome_return(i) && i == program->main && program->testing)
+        unsupported(i->function->name, "typed root outcomes inside a test launcher");
     if (typed_outcome_return(i)) {
         Type result = unit_storage(i->result);
         bool scalar = result == VOID || result == NEVER || integer(result) || floating(result) || unqualified(result) == BOOL;
