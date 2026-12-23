@@ -13,6 +13,6 @@ quote(list((str, fn(int) -> int panic)) carriers, int grams) {
     return best
 }
 
-let list((str, fn(int) -> int panic)) carriers = [("flat", flat), ("weight", (grams) { return 100 + grams / 2 })]
+let list((str, fn(int) -> int panic)) carriers = [("flat", flat), ("weight", (grams) { return 100 + floordiv(grams, 2) })]
 print("cheapest", quote(carriers, 600))
 print("cheapest", quote(carriers, 1200))
