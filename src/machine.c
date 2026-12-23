@@ -1702,9 +1702,24 @@ static void emit_machine_op(Encoder *e, Instruction *op) {
         return;
     case POINTER_VIEW: {
         if (!op->native_cell) fatal("non-native projected address in machine emitter");
-        int scale = indexed_address(e, op);
+        int scale;
+        unsigned offset;
+        if (projected_width(op->imm)) {
+            const RowLayout *layout = (const RowLayout *)op->text;
+            unsigned slot = (unsigned)op->imm & 65535;
+            if (!layout || slot >= layout->slots || projected_width(op->imm) != 1) fatal("invalid native row cell address");
+            RowLeaf leaf = row_leaves(layout)[slot];
+            unsigned base = displacement(e, op->a);
+            position(e, op, base);
+            memory(e, 0x8b, DX, base);
+            scale = row_layout_address(e, layout, leaf.column, NULL, &offset);
+            offset += leaf.offset;
+        } else {
+            scale = indexed_address(e, op);
+            offset = sequence_header(e, op->a);
+        }
         encode(e, 0x48, 0x8d);
-        element_address(e, AX, DX, scale, sequence_header(e, op->a));
+        element_address(e, AX, DX, scale, offset);
         break;
     }
     case POINTER_GET: {

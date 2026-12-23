@@ -2279,7 +2279,7 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
             continue;
         }
         if (op->op == DROP) continue;
-        if (op->op == POINTER_VIEW && op->native_cell) {
+        if (op->op == POINTER_VIEW && op->native_cell && !projected_width(op->imm)) {
             mark_list_width(&ranges[op->a], element_bytes(element((Type)(op->imm & 65535u))));
             pin_layout(ranges, op->dst, 1, true);
             pin_layout(ranges, op->b, 1, true);
@@ -2606,7 +2606,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             op->op == ACQUIRE || op->op == GROUP_ENTER || op->op == SCHED_OPEN || op->op == UNWIND_DUTIES)
             whole_owner = false;
         if (op->callee || op->dispatch || target_group(op) || op->op == ACQUIRE) fn->no_calls = false;
-        if (op->op == ROW_GET || op->op == ROW_SET) rows = true;
+        if (op->op == ROW_GET || op->op == ROW_SET ||
+            (op->op == POINTER_VIEW && projected_width(op->imm))) rows = true;
         if (text_view_shape(op)) text_views = true;
         if (text_result_call(op) && op->callee->typed_text_result == TEXT_HOME_SLICE) slice_results = true;
         if ((op->op == NEW_LIST && scalar_list(instruction_type(op->imm))) ||
@@ -4303,7 +4304,8 @@ static bool cell_group_range(TextOrigin *groups, int slots, int start, int count
 }
 
 static bool cell_source_copy(Instruction *op) {
-    return op->op == COPY && scalar_list_type((Type)op->imm) && op->dst && op->a && !op->b && !op->c;
+    return op->op == COPY && (scalar_list_type((Type)op->imm) || row_record((Type)op->imm)) &&
+           op->dst && op->a && !op->b && !op->c;
 }
 
 /* A non-owning print temporary reads a scalar list and is dropped
@@ -4332,6 +4334,8 @@ static bool cell_print_alias(Instance *fn, TextOrigin *groups, Instruction *copy
         if (op->target || op->op == LABEL || op->op == JUMP || op->op == IF_TAG || op->op == IF_REASON ||
             op->pins || op->resource || op->tail || op->op == PIN || op->op == UNPIN || inline_call(op)) return false;
         int changed = packed_mutation_list(op);
+        if (row_mutation(op->op)) changed = op->dst;
+        if (op->op == ROW_REMOVE) changed = op->a;
         if (op->op == APPEND || op->op == SET || op->op == EXTEND || op->op == NEW_LIST ||
             op->op == ARRAY_STORAGE || op->op == COPY || op->op == DROP) changed = op->dst;
         if ((changed && text_origin_root(groups, changed) == source && changed != alias) ||
@@ -4537,8 +4541,20 @@ static CellSlice *plan_cell_slices(Instance *fn, TextOrigin *groups, bool *valid
     return plans;
 }
 
+static bool native_projected_row_cell(Instruction *op) {
+    const RowLayout *layout = (const RowLayout *)op->text;
+    unsigned slot = (unsigned)op->imm & 65535;
+    if (!layout || projected_width(op->imm) != 1 || op->contract || layout->managed ||
+        layout->inline_bytes || slot >= layout->slots) return false;
+    RowLeaf leaf = row_leaves(layout)[slot];
+    return !leaf.shape && leaf.column < layout->count &&
+           (integer(leaf.type) || floating(leaf.type) || unqualified(leaf.type) == BOOL) &&
+           element_bytes(leaf.type) <= layout->columns[leaf.column].width &&
+           leaf.offset <= layout->columns[leaf.column].width - element_bytes(leaf.type);
+}
+
 static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget) {
-    bool found = false;
+    bool found = false, row_cells = false;
     for (Instruction *op = fn->first; op; op = op->next) {
         if (slices_only) {
             if (op->op != VIEW || !scalar_list_type(instruction_type(op->imm))) continue;
@@ -4546,14 +4562,21 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget)
                 op->pins || op->resource) return false;
         } else {
             if (op->op != POINTER_VIEW) continue;
-            if (projected_width(op->imm) || op->contract || !scalar_list_type((Type)(op->imm & 65535u)) ||
-                op->a <= fn->arguments || op->pins || op->resource) return false;
+            if (op->a <= fn->arguments || op->pins || op->resource) return false;
+            if (projected_width(op->imm)) {
+                if (!native_projected_row_cell(op)) return false;
+                row_cells = true;
+            } else if (op->contract || !scalar_list_type((Type)(op->imm & 65535u))) return false;
         }
         found = true;
     }
     if (!found) return true;
     if (fn->resources || fn->needs_cleanup || fn->receiver_result || fn->pin_slots ||
         fn->function->inlining == INLINE_CALL || fn->external_imports || fn->external_variant) return false;
+    if (row_cells)
+        for (Instruction *op = fn->first; op; op = op->next)
+            if (op->op == PIN || op->op == UNPIN || inline_call(op) ||
+                (op->op == LABEL && loop_directive(op->target))) return false;
     TextOrigin *groups = allocate((size_t)fn->slots * sizeof(*groups));
     for (int j = 0; j < fn->slots; ++j) groups[j].parent = j;
     for (Instruction *op = fn->first; op; op = op->next)
@@ -4588,11 +4611,15 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget)
         if (cell_source_copy(op) && dst && a && !b && !c) {
             if (!packed_owner_transfer(op)) {
                 if (!cell_print_alias(fn, groups, op)) return false;
-                op->cell_read_alias = true;
+                // Row owners still use their existing representation.
+                // The transient print is proven finished before writes;
+                // only scalar home layouts are migrated in this step.
+                op->cell_read_alias = scalar_list_type((Type)op->imm);
             }
             continue;
         }
         bool fresh = (op->op == NEW_LIST && scalar_list_type(instruction_type(op->imm))) ||
+                     (op->op == ROW_NEW && op->contract && row_cells) ||
                      (op->op == ARRAY_STORAGE && scalar_list_type(instruction_type(op->imm)) && !op->contract &&
                       !(op->imm & (PACK_OWNED | PACK_LAZY)) &&
                       (array_mode(op->imm) == ARRAY_VALUES || array_mode(op->imm) == ARRAY_ZERO));
@@ -4604,6 +4631,7 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget)
         if (a && !dst && !b && !c) {
             switch (op->op) {
             case POINTER_VIEW: case LENGTH: case GET: case CHECK_INDEX: case PREFETCH:
+            case ROW_GET: case ROW_ORDER:
             case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT: case PRINT:
                 continue;
             case REDUCE: if (packed_reduction(op)) continue; break;
@@ -4612,6 +4640,10 @@ static bool cell_sources_stable(Instance *fn, bool slices_only, unsigned budget)
         }
         if (!b && !c && (op->op == APPEND || op->op == SET) && dst && !a &&
             scalar_list_type(instruction_type(op->imm)) && !op->contract && !(op->imm & STREAM_STORE)) continue;
+        if (row_cells && !b && !c) {
+            if (dst && !a && row_mutation(op->op)) continue;
+            if (a && !dst && (op->op == ROW_REMOVE || op->op == ROW_EXTEND)) continue;
+        }
         int mutated = packed_mutation_list(op);
         if (!b && !c && mutated && text_origin_marked(groups, mutated) &&
             ((dst && !a && mutated == op->dst) || (a && !dst && mutated == op->a))) continue;
@@ -4633,6 +4665,8 @@ static void select_pointer_cells(Program *p) {
     bool found = false;
     for (Instance *i = p->instances; i; i = i->next) {
         if (i->pointers && (i->external_imports || i->external_variant || i->exported)) goto reject;
+        for (Instruction *op = i->first; op; op = op->next)
+            if (op->op == POINTER_VIEW && projected_width(op->imm)) { plan_rows(i); break; }
         if (!cell_sources_stable(i, false, p->proof_budget)) goto reject;
         for (Instruction *op = i->first; op; op = op->next) {
             if (op->op == OPEN_NODES || op->op == CLOSE_NODES || op->op == POOL_NEW ||

@@ -83,6 +83,7 @@ void row_creation(Check *s, Instruction *op, Record *r, uint8_t layout, unsigned
 Instruction *row_instruction(Check *s, Token *t, Record *r, Opcode op, int dst, int a, int b, unsigned flags);
 int row_order(Check *s, Token *site, Type type, int source);
 void plan_rows(Instance *fn);
+int row_layout_address(Encoder *e, const RowLayout *layout, unsigned field, Label *shared, unsigned *offset);
 int row_address(Encoder *e, Instruction *op, Label *shared, unsigned *offset);
 
 #endif

@@ -118,6 +118,16 @@ int64 total=0
 for i in 1..{loops} {{ total+=(int64)inc(p) }}
 print(*p,total,xs[2])
 """, f"{loops+2} {2*loops+loops*(loops+1)//2} {loops+2}\n".encode()),
+        **{f"native-row-pointer-{layout}": Case(f"""
+struct Pair {{ int x; int y }}
+noinline inc(int *p) {{ *p+=1; return *p }}
+{layout} xs=[Pair(0,1),Pair(2,3)]
+p=&xs[1].x
+int64 total=0
+for i in 1..{loops} {{ total+=(int64)inc(p) }}
+print(*p,total,xs[1].x)
+""", f"{loops+2} {2*loops+loops*(loops+1)//2} {loops+2}\n".encode())
+           for layout in ("aos", "soa", "aosoa(4)")},
         "native-typed-outcomes": Case(f"""
 struct BadOffset {{ int offset }}
 struct RetryLater {{ int delay }}

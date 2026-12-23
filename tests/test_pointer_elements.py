@@ -302,6 +302,35 @@ print(inc(c), xs)
 """, "true false Pair(x=10, y=6) [Pair(x=2, y=3), Pair(x=4, y=5)]\n"
      "4 [Pair(x=2, y=3), Pair(x=2, y=4)]\n")
 
+    def test_native_plain_row_field_addresses(self):
+        for layout in ("aos", "soa", "aosoa(4)", "aosoa(simd)"):
+            with self.subTest(layout=layout):
+                self.source("""
+struct Inner { int x; int y; int z }
+struct Outer { int8 id; Inner pos; uint16 checksum }
+noinline int *pass(int *p) { return p }
+""" + INC + f"""
+n=read_int(stdin)
+{layout} xs=[Outer(1,Inner(2,3,4),6),Outer(7,Inner(8,9,10),11)]
+p=pass(&xs[n].pos.y)
+q=&xs[-1].pos.x
+r=&xs[n].pos.y
+print(inc(p),*q,p==r,p==q,disjoint(p,q),xs)
+""")
+                for target in ("v1", "v3"):
+                    self.assertEqual(self.command("run", "--target="+target, stdin=b"1\n").stdout,
+                        b"10 8 true false true [Outer(id=1, pos=Inner(x=2, y=3, z=4), checksum=6), "
+                        b"Outer(id=7, pos=Inner(x=8, y=10, z=10), checksum=11)]\n")
+                    for index in (b"-1\n", b"2\n"):
+                        self.assertIn(b"OutOfBounds", self.command("run", "--target="+target,
+                                      stdin=index, status=1).stderr)
+                    asm = self.command("build", "--asm", "--no-cache", "--target="+target).stdout
+                    self.assertNotIn(b"<rt_project_", asm)
+                    report = self.command("lower", "--target="+target).stdout
+                    self.assertIn(b"form native cell address", report)
+                    self.assertIn(b"store native cell", report)
+                    self.assertIn(b"1-word register arguments", report)
+
     def test_whole_row_and_returned_leaf(self):
         for layout in ("", "aos"):
             with self.subTest(layout=layout):
