@@ -294,6 +294,11 @@ static void tuple_bindings(Check *s, Node *n, Node *second, Ref base, int index,
         Token *name = j ? second->token : n->name;
         if (j) second = second->next;
         if (is(name, "_")) continue;
+        if (callable_view_rule(r->fields[j].type)) {
+            Ref item = row_get(s, name, base, index, (unsigned)(j + 1) * ROW_COLUMN, false);
+            declare(s, name, item, true)->parameter = true;
+            continue;
+        }
         Ref ref = reference(slots(s, name, 1), r->fields[j].type | (base.type & TAINT));
         Variable *var = declare(s, name, ref, source && source->immutable);
         var->parameter = true;
