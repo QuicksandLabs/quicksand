@@ -2453,6 +2453,44 @@ class FunctionFields(CompilerCase):
         self.command("fmt", "--check")
         self.assertEqual(self.command("run").stdout, expected.encode())
 
+    def test_lists_of_records_with_function_fields(self):
+        self.output("""
+dataclass Op { str name; fn(int, int) -> int panic run; int weight }
+dataclass Slot { Op op; bool on }
+
+add(int a, int b) { return a + b }
+sub(int a, int b) { return a - b }
+
+total(list(Op) ops, int a, int b) {
+    mut t = 0
+    for op in ops { t += op.run(a, b) * op.weight }
+    return t
+}
+
+main_run() {
+    mut list(Op) ops = [Op("add", add, 1), Op("sub", sub, 2)]
+    ops.append(Op("mul", (a, b) { return a * b }, 3))
+    print(total(ops, 5, 3))
+    ops[0].run = (a, b) { return 100 }
+    ops[1] = Op("max", (a, b) { return a if a > b else b }, 1)
+    print(total(ops, 5, 3), ops[2].name, ops[2].weight, ops[2].run(2, 2))
+    mut by_weight = copy(ops)
+    by_weight.sort(key=(o) { return o.weight })
+    for o in by_weight { print(o.name, o.run(7, 2)) }
+    let last = ops.pop()
+    print(last.name, last.run(3, 3), ops.len())
+    mut list(Slot) slots = [Slot(Op("s", sub, 1), true)]
+    slots.append(Slot(ops[0], false))
+    for s in slots { print(s.op.name, s.op.run(9, 4), s.on) }
+    let head = ops[0:1]
+    print(head[0].run(1, 1))
+    let list(list(Op)) grid = [ops, [Op("z", add, 0)]]
+    print(grid[1][0].run(20, 22), grid[0][1].name)
+}
+
+main_run()
+""", "57\n150 mul 3 4\nadd 100\nmax 7\nmul 14\nmul 9 2\ns 5 true\nadd 100 false\n100\n42 max\n")
+
     def test_rejections(self):
         button = "dataclass B { fn(int) -> int panic f }\n"
         for source, message in [
@@ -2461,7 +2499,6 @@ class FunctionFields(CompilerCase):
             (button + "b = B((v) { return v })\nprint(f\"{b}\")", "cannot format a dynamic view"),
             (button + "f(int k) {\n    let b = B((v) { return v + k })\n    print(b.f(1))\n}\nf(2)",
              "returning or storing a function value that captures variables"),
-            (button + "xs = [B((v) { return v })]\nprint(xs.len())", "function fields in records inside collection rows"),
             (button + "b = B((v) { return v })\nprint(b.f(true))", "bool"),
         ]:
             with self.subTest(source=source):

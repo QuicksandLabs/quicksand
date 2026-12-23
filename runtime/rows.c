@@ -55,7 +55,21 @@ static inline unsigned char *record_at(const Rows *view, int64_t index) {
     return view->data + row * view->layout->pitch;
 }
 
+typedef struct {
+    uint64_t receiver;
+    int64_t table;
+} RowView;
+
+static inline bool view_leaf(Type type) {
+    return !owned_type(type) && unqualified(type) >= 256 && !(type & POINTER_TYPE);
+}
+
 static inline Value cell(const unsigned char *p, Type type) {
+    if (view_leaf(type)) {
+        RowView cell_view;
+        __builtin_memcpy(&cell_view, p, sizeof(cell_view));
+        return (Value){.bits = cell_view.receiver, .length = cell_view.table};
+    }
     if (!owned_type(type)) return list_value(bytes(p, 1), 0, type);
     Value result;
     __builtin_memcpy(&result, p, sizeof(Value));
@@ -276,6 +290,9 @@ static inline void write_row(const Rows *view, int64_t index, unsigned column, c
                 size_t used = (size_t)src[j].length * width;
                 __builtin_memset(p + TEXT_PREFIX + used, 0, ((size_t)leaf.shape + 1) * width - used);
             } else copy_elements(p, src[j], element_bytes(element(leaf.type)));
+        } else if (view_leaf(leaf.type)) {
+            RowView cell_view = {src[j].bits, src[j].length};
+            __builtin_memcpy(p, &cell_view, sizeof(cell_view));
         } else if (borrow && owned_type(leaf.type)) __builtin_memcpy(p, src + j, sizeof(Value));
         else if (overwrite && owned_type(leaf.type)) {
             Value old = cell(p, leaf.type);
@@ -316,7 +333,7 @@ int row_projection(State *s, Value *base, Value *value, int64_t index, unsigned 
     const RowLayout *layout = layout_of(*base);
     if (slot >= layout->slots) return failure(s, P_INDEX);
     RowLeaf leaf = row_leaves(layout)[slot];
-    if (leaf.shape || owned_type(leaf.type)) return failure(s, P_INDEX);
+    if (leaf.shape || owned_type(leaf.type) || view_leaf(leaf.type)) return failure(s, P_INDEX);
     if (write && ensure_rows(s, base, 0)) return ERROR;
     Rows view = rows(*base);
     unsigned char *p = column_at(&view, index, leaf.column) + leaf.offset;
