@@ -25,8 +25,8 @@ typedef struct {
     bool zero_literal : 1, unit_literal : 1, text_view : 1, contains_views : 1;
     uint16_t text_owner;
     unsigned text_epoch;
-    TextViewOrigin *text_origins;
     uint32_t shape;
+    TextViewOrigin *text_origins;
     union {
         uint64_t bits;
         Instruction *text;
