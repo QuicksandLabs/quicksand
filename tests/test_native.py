@@ -768,6 +768,34 @@ run(42)
         self.assertIn(b"16-byte owned text slice", report)
         self.assertEqual(self.command("run").stdout, b"42\nfalse\n")
 
+    def test_unique_whole_text_result_transfer_and_forwarding(self):
+        self.source("""
+noinline join(str a,str b) {return a+b}
+noinline relay(str a,str b) {return join(a,b)}
+noinline length(str a) {return a.len()}
+print(length(relay("alpha","beta")))
+_=join("a","b")
+""")
+        for target in ("--target=v1","--target=v3"):
+            self.assertEqual(self.command("run",target).stdout,b"9\n")
+            report=self.command("lower",target).stdout
+            self.assertEqual(report.count(b"statically unique result owner"),3)
+            asm=self.command("build","--asm","--no-cache",target).stdout
+            self.assertIn(b"<rt_move_unique_whole_text>",asm)
+            self.assertIn(b"<rt_drop_unique_whole_text>",asm)
+            for helper in (b"<rt_move_whole_text>",b"<rt_copy_whole_text>",b"<rt_drop_whole_text>"):
+                self.assertNotIn(helper,asm)
+        # A non-transfer alias must not receive a unique destruction ABI
+        # until its separate borrow lifetime has been proven.
+        self.source("""
+noinline join(str a,str b) {return a+b}
+noinline length(str a) {return a.len()}
+x=join("alpha","beta")
+print(x,length(x))
+""")
+        self.assertEqual(self.command("run").stdout,b"alphabeta 9\n")
+        self.assertNotIn(b"statically unique result owner",self.command("lower").stdout)
+
     def test_text_slice_last_use_before_growth(self):
         self.source("""
 noinline inspect(tainted str text) { print(text,text.len(),text.count("b")) }

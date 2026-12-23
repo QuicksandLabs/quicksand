@@ -5091,6 +5091,17 @@ static bool local_whole_owner(Instance *fn, int slot) {
     return slot > fn->arguments && fn->storage[slot].text_home == TEXT_HOME_OWNED;
 }
 
+static bool unique_text_producer(Instance *fn, Instruction *op) {
+    return op->op == INPUT || typed_scalar_format(op) ||
+           whole_join_parts(fn, op) || whole_text_operation(fn, op) || native_text_transform(fn, op);
+}
+
+static bool whole_text_read(Instance *fn, Instruction *op) {
+    return op->op == LENGTH || op->op == PRINT || op->op == PARSE_INT ||
+           (op->op == COUNT && !op->b && string(instruction_type(op->imm))) ||
+           (op->native && text_read_shape(op)) || whole_text_predicate(fn, op);
+}
+
 /* Select ordinary whole strings whose storage never needs a shared
  * allocation reference. Writes use the unique kernel, copies are moves,
  * and read-only native spans are borrowed for their statically checked
@@ -5120,17 +5131,15 @@ static void unique_whole_text_homes(Instance *fn) {
             if (!packed_owner_transfer(op)) groups[op->dst].blocked = true;
             continue;
         }
-        bool producer = dst && (op->op == INPUT || typed_scalar_format(op) ||
-            whole_join_parts(fn, op) || whole_text_operation(fn, op) || native_text_transform(fn, op) ||
+        if (op->op == FINISH && a && fn->typed_text_unique_result) continue;
+        bool producer = dst && (unique_text_producer(fn, op) ||
             (op->op == TABLE_REMOVE && native_table_owned_items(fn->storage[op->a])) ||
             (op->op == STRING_OP && (op->imm & 255) == JOIN && fn->storage[op->a].header_list_home));
         if (producer) {
             groups[op->dst].defined = groups[op->dst].whole = true;
             continue;
         }
-        bool read = op->op == LENGTH || op->op == PRINT || op->op == PARSE_INT ||
-            (op->op == COUNT && !op->b && string(instruction_type(op->imm))) ||
-            (op->native && text_read_shape(op)) || whole_text_predicate(fn, op);
+        bool read = whole_text_read(fn, op);
         if ((op->op == TABLE_GET || op->op == TABLE_REMOVE) &&
             native_text_key_table_type(native_table_operation(fn->storage, op)) &&
             local_whole_owner(fn, op->b)) continue;
@@ -5144,10 +5153,12 @@ static void unique_whole_text_homes(Instance *fn) {
                       fn->storage[op->dst].view_list_borrowed_source;
         if ((read && !dst) || view || pieces ||
             (a && op->op == APPEND && fn->storage[op->dst].header_list_home)) continue;
-        // A direct typed text argument is a borrowed header or span, not
-        // an owning descriptor. No result ownership is inferred here.
+        // Direct typed text arguments borrow their source. A separately
+        // proven unique result is a new owner in the caller's home.
         if (op->op == INVOKE && !op->dispatch && !op->tail && op->callee->typed_arguments) {
-            fixed_block_range(groups, fn->slots, op->dst, call_outputs(op));
+            if (dst && op->callee->typed_text_unique_result)
+                groups[op->dst].defined = groups[op->dst].whole = true;
+            else fixed_block_range(groups, fn->slots, op->dst, call_outputs(op));
             for (int j = 0; j < call_inputs(op); ++j)
                 if (local_whole_owner(fn, op->a + j) && !typed_text_argument(op->callee, j))
                     groups[op->a + j].blocked = true;
@@ -7356,6 +7367,143 @@ void select_native_table_calls(Program *p) {
         }
 }
 
+/* The whole-text result ABI already proves the header representation.
+ * Independently close the ownership proof over the direct result edges:
+ * one unsupported use rejects that result's unique-ownership ABI instead
+ * of introducing a shared count or testing ownership at execution time. */
+static bool unique_text_result_signature(const Instance *i) {
+    return i->typed_arguments && i->typed_text_result == TEXT_HOME_OWNED &&
+           !i->resources && !i->needs_cleanup && !i->pointers && !i->has_handlers &&
+           !i->directives && !i->tail_slots && !i->tail_loop && !i->recursive &&
+           !i->external_variant && !i->exported && !i->entry_dispatch &&
+           !typed_outcome_body(i);
+}
+
+bool native_unique_text_result_candidates(Program *p) {
+    if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library || p->has_tasks)
+        return false;
+    for (Instance *i = p->instances; i; i = i->next)
+        if (unique_text_result_signature(i)) return true;
+    return false;
+}
+
+static bool unique_text_result_edge(Instruction *op) {
+    return direct_argument_edge(op) && op->callee->typed_text_unique_result &&
+           !op->pins && !op->resource && !inline_call(op);
+}
+
+static TextOrigin *unique_text_result_origins(Instance *i) {
+    if (i->needs_cleanup || i->resources || i->pointers || i->has_handlers || i->directives ||
+        i->tail_slots || i->tail_loop) return NULL;
+    bool incoming = false;
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (op->pins || op->resource || op->tail || inline_call(op) ||
+            op->op == PIN || op->op == UNPIN || op->op == ACQUIRE ||
+            op->op == ENTER_SCOPE || op->op == EXIT_SCOPE ||
+            op->op == SCHED_OPEN || op->op == GROUP_ENTER || op->op == OPEN_NODES ||
+            (op->op == LABEL && expand_loop(op->target))) return NULL;
+        incoming |= text_result_call(op);
+    }
+    unsigned char *kinds = allocate((size_t)i->slots);
+    if (!read_whole_layout(i, NULL, incoming, true, false, kinds)) return NULL;
+    TextOrigin *groups = allocate((size_t)i->slots * sizeof(*groups));
+    for (int j = 0; j < i->slots; ++j) groups[j].parent = j;
+    for (Instruction *op = i->first; op; op = op->next)
+        if (op->op == COPY && op->a && op->dst && kinds[op->a] == 2 && kinds[op->dst] == 2 &&
+            string((Type)op->imm)) text_origin_link(groups, op->a, op->dst);
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (i->typed_text_unique_result && op->op == FINISH && op->a)
+            text_origin_mark(groups, op->a);
+        if (unique_text_result_edge(op) && op->dst) text_origin_mark(groups, op->dst);
+    }
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
+        int output = argument_outputs(op), input = argument_inputs(op);
+        int bn = op->op == VIEW ? 2 : op->op == DB_WRITE ? (int)op->imm :
+                 op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+        int cn = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+        bool dst = text_argument_range(groups, i->slots, op->dst, output);
+        bool a = text_argument_range(groups, i->slots, op->a, input);
+        bool b = text_argument_range(groups, i->slots, op->b, bn);
+        bool c = text_argument_range(groups, i->slots, op->c, cn);
+        if (!dst && !a && !b && !c) continue;
+        if (op->op == COPY && a && dst && !b && !c && string((Type)op->imm)) {
+            groups[op->dst].defined = true;
+            if (!packed_owner_transfer(op)) fixed_block_range(groups, i->slots, op->dst, output);
+            continue;
+        }
+        if (op->op == FINISH && a && !dst && !b && !c && i->typed_text_unique_result) continue;
+        if (dst && output == 1 && kinds[op->dst] == 2 && unique_text_producer(i, op)) {
+            groups[op->dst].defined = true;
+            continue;
+        }
+        if (whole_text_read(i, op) && !dst) continue;
+        if (direct_argument_edge(op) && op->callee->typed_arguments) {
+            if (dst && output == 1 && unique_text_result_edge(op))
+                groups[op->dst].defined = true;
+            else fixed_block_range(groups, i->slots, op->dst, output);
+            for (int j = 0; j < input; ++j)
+                if (!typed_text_argument(op->callee, j)) fixed_block_range(groups, i->slots, op->a + j, 1);
+            fixed_block_range(groups, i->slots, op->b, bn);
+            fixed_block_range(groups, i->slots, op->c, cn);
+            continue;
+        }
+        fixed_block_range(groups, i->slots, op->dst, output);
+        fixed_block_range(groups, i->slots, op->a, input);
+        fixed_block_range(groups, i->slots, op->b, bn);
+        fixed_block_range(groups, i->slots, op->c, cn);
+    }
+    text_origin_finish(groups, i->slots);
+    for (int j = 1; j < i->slots; ++j)
+        if (j <= i->arguments || kinds[j] != 2) groups[text_origin_root(groups, j)].blocked = true;
+    return groups;
+}
+
+void select_native_unique_text_results(Program *p) {
+    enum { RESULT_SEEN = 1, RESULT_BLOCKED = 2 };
+    for (Instance *i = p->instances; i; i = i->next)
+        i->typed_text_unique_result = unique_text_result_signature(i);
+    for (unsigned pass = 0; pass < 8; ++pass) {
+        for (Instance *i = p->instances; i; i = i->next)
+            if (i->typed_text_unique_result) i->compact_visit = 0;
+        for (Instance *i = p->instances; i; i = i->next) {
+            bool inspect = i->typed_text_unique_result;
+            for (Resource *r = i->resources; r; r = r->next)
+                if (r->cleanup && r->cleanup->typed_text_unique_result) r->cleanup->compact_visit |= RESULT_BLOCKED;
+            for (Instruction *op = i->first; op; op = op->next) {
+                if (unique_text_result_edge(op)) inspect = true;
+                else for (size_t j = 0; j < target_count(op); ++j) {
+                    Instance *target = target_at(op, j);
+                    if (target->typed_text_unique_result) target->compact_visit |= RESULT_BLOCKED;
+                }
+            }
+            if (!inspect) continue;
+            TextOrigin *origins = unique_text_result_origins(i);
+            bool returned = false;
+            for (Instruction *op = i->first; op; op = op->next) {
+                if (i->typed_text_unique_result && op->op == FINISH && op->a) {
+                    returned = true;
+                    if (!origins || !text_origin_whole(origins, op->a)) i->compact_visit |= RESULT_BLOCKED;
+                }
+                if (!unique_text_result_edge(op)) continue;
+                op->callee->compact_visit |= RESULT_SEEN;
+                if (op->dst && (!origins || !text_origin_whole(origins, op->dst)))
+                    op->callee->compact_visit |= RESULT_BLOCKED;
+            }
+            if (i->typed_text_unique_result && !returned) i->compact_visit |= RESULT_BLOCKED;
+            reset_argument_storage(i);
+        }
+        bool changed = false;
+        for (Instance *i = p->instances; i; i = i->next) {
+            if (!i->typed_text_unique_result || i->compact_visit == RESULT_SEEN) continue;
+            i->typed_text_unique_result = false;
+            changed = true;
+        }
+        if (!changed) return;
+    }
+    for (Instance *i = p->instances; i; i = i->next) i->typed_text_unique_result = false;
+}
+
 void assign_storage(Instance *fn, Program *program) {
     fn->typed_text_borrowed = false;
     fn->outcome_leaf = typed_outcome_leaf(fn, program);
@@ -7435,6 +7583,8 @@ void assign_storage(Instance *fn, Program *program) {
         unsigned home = fn->storage[slot].text_home;
         if (home != kind && !(returning && kind == TEXT_HOME_STATIC && home == TEXT_HOME_LITERAL))
             fatal("whole text result escaped its typed home");
+        if ((returning ? fn->typed_text_unique_result : op->callee->typed_text_unique_result) &&
+            !fn->storage[slot].unique_owner) fatal("whole text result escaped its proven unique owner");
     }
     for (Instruction *op = fn->first; op; op = op->next) {
         int slot = fn->typed_list_result && op->op == FINISH ? op->a : list_result_call(op) ? op->dst : 0;

@@ -1198,6 +1198,14 @@ run(int n) {{
 }}
 run(5)
 """, f"{(4 * loops) & 0x7fffffff}\n".encode()),
+        "native-unique-text-result-call": Case(f"""
+noinline decorate(int n) {{return "value="+str(n)}}
+noinline forward(int n) {{return decorate(n)}}
+noinline length(str text) {{return text.len()}}
+int64 total=0
+for i in 1..{loops} {{total+=(int64)length(forward(i))}}
+print(total)
+""",f"{sum(6+len(str(i)) for i in range(1,loops+1))}\n".encode()),
         "native-text-generation-borrow": Case(f"""
 noinline consume(int n) {{
     text=read_line(stdin)

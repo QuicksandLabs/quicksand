@@ -1110,6 +1110,7 @@ static void instance_shape(Program *p, Instance *i) {
     if (i->typed_register_arguments) hash_bytes(&h, &i->typed_register_arguments, sizeof(i->typed_register_arguments));
     hash_bytes(&h, &i->typed_text_borrowed, sizeof(i->typed_text_borrowed));
     hash_bytes(&h, &i->typed_text_result, sizeof(i->typed_text_result));
+    if (i->typed_text_unique_result) hash_string(&h, "unique-whole-text-result");
     hash_bytes(&h, &i->result_text_view, sizeof(i->result_text_view));
     hash_bytes(&h, &i->text_result_aliases, sizeof(i->text_result_aliases));
     hash_bytes(&h, &i->typed_text_arguments, sizeof(i->typed_text_arguments));

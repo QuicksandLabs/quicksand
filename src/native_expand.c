@@ -594,6 +594,7 @@ static void expand_instance(Program *program, Instance *instance) {
     body->tail_slots = instance->tail_slots;
     body->typed_arguments = instance->typed_arguments;
     body->typed_text_result = instance->typed_text_result;
+    body->typed_text_unique_result = instance->typed_text_unique_result;
     body->typed_text_arguments = instance->typed_text_arguments;
     body->typed_text_spans = instance->typed_text_spans;
     body->typed_list_arguments = instance->typed_list_arguments;

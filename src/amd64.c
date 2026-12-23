@@ -3316,7 +3316,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             if (kind == TEXT_HOME_OWNED || kind == TEXT_HOME_SLICE) {
                 encode(e, 0x48, 0x89, 0xf7);
                 address(e, SI, op->a);
-                helper(e, kind == TEXT_HOME_SLICE ? rt_move_slice : rt_move_whole_text);
+                if (e->function->typed_text_unique_result && !e->function->storage[op->a].unique_owner)
+                    fatal("unique whole-text result escaped its owner layout");
+                helper(e, kind == TEXT_HOME_SLICE ? rt_move_slice :
+                          e->function->typed_text_unique_result ? rt_move_unique_whole_text : rt_move_whole_text);
             } else {
                 whole_text_pointer(e, AX, op->a);
                 encode(e, 0x48, 0x89, 0x06);
