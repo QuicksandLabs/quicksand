@@ -1,4 +1,5 @@
 #include "swiss.h"
+#include "native_swiss.h"
 #include "cpu.h"
 #include <assert.h>
 #include <string.h>
@@ -252,6 +253,120 @@ static void text_views(State *s) {
     release(v);
 }
 
+static NativeProbe native_probes[] = {rt_native_probe8, rt_native_probe16, rt_native_probe32, rt_native_probe64};
+
+static void verify_native_contents(State *s, const PackedList *v, Type type, Reference *items) {
+    bool seen[NKEYS] = {0};
+    uint32_t stamp = 0, count = 0;
+    uint64_t cursor = 0;
+    for (;;) {
+        NativeTableStep step = rt_step_unique_table(v, cursor, type);
+        cursor = step.cursor;
+        if (!step.found) break;
+        NativeTableResult key = rt_read_unique_table(s, v, cursor, type);
+        assert(key.status == OK && key.bits < NKEYS && !seen[key.bits]);
+        seen[key.bits] = true;
+        assert(items[key.bits].stamp && ((type & FLAT_TABLE) || items[key.bits].stamp > stamp));
+        stamp = items[key.bits].stamp;
+        if (table_item(type)) {
+            NativeTableResult value = rt_read_unique_table(s, v, cursor, type | (UINT64_C(1) << 32));
+            assert(value.status == OK && value.bits == items[key.bits].value);
+        }
+        ++count;
+    }
+    assert(count == v->length);
+    for (unsigned i = 0; i < NKEYS; ++i) assert(seen[i] == (items[i].stamp != 0));
+    if (!v->allocation) {assert(!count); return;}
+    Swiss *t = native_swiss(v);
+    uint32_t capacity = t->mask + 1, active = 0, deleted = 0;
+    assert(!t->type && !(v->allocation->extent & MANAGED_LIST));
+    assert(capacity >= TABLE_MINIMUM && !(capacity & t->mask) && v->length <= table_limit(capacity));
+    assert(t->used <= capacity);
+    for (uint32_t i = 0; i < CTRL_BLOCK; ++i) assert(t->control[capacity + i] == t->control[i & t->mask]);
+    for (uint32_t i = 0; i < capacity; ++i) {
+        if (t->control[i] == CTRL_EMPTY) continue;
+        if (t->control[i] == CTRL_DELETED) {++deleted; continue;}
+        ++active;
+        uint32_t position = type & FLAT_TABLE ? i : table_index(t)[i];
+        assert(position < t->used && native_table_live(t, type, position));
+        uint64_t key = native_table_read(t, type, position, false);
+        uint64_t hash = native_table_hash(t, type, key);
+        assert((hash >> 57) == t->control[i]);
+        for (unsigned k = 0; k < variants; ++k) {
+            TableHit hit = native_probes[k](t, type, key, hash);
+            assert(hit.position == position && hit.slot == i);
+        }
+    }
+    assert(active == v->length && deleted == t->deleted && active + deleted < capacity);
+}
+
+static void native_differential(State *s, bool flat, bool set) {
+    uint64_t state = UINT64_C(0x4df0c943a7dbbe57) + 2 * flat + set;
+    Type type = table_layout(U16, set ? UNKNOWN : U64, flat);
+    Reference items[NKEYS] = {0};
+    PackedList v = {0};
+    for (uint32_t i = 1; i <= 100000; ++i) {
+        uint32_t j = roll(&state) % NKEYS;
+        uint64_t value = roll(&state);
+        bool present = items[j].stamp != 0;
+        NativeProbe probe = native_probes[i % variants];
+        unsigned operation = roll(&state) % 10;
+        if (operation < 4) {
+            assert(rt_put_unique_table(s, &v, j, value, type, probe) == OK);
+            if (!present) items[j].stamp = i;
+            items[j].value = value;
+        } else if (operation < 7) {
+            NativeTableResult result = rt_remove_unique_table(s, &v, j, type | ((uint64_t)!present << 32), probe);
+            assert(result.status == OK);
+            if (present) assert(result.bits == (set ? j : items[j].value));
+            items[j].stamp = 0;
+        } else if (operation < 9 || set) {
+            unsigned mode = operation == 7 ? LOOKUP_MEMBER : LOOKUP_ABSENT;
+            NativeTableResult result = rt_get_unique_table(s, &v, j, type | ((uint64_t)mode << 32), probe);
+            assert(result.status == OK && result.bits == (mode == LOOKUP_MEMBER ? present : !present));
+        } else {
+            NativeTableResult result = rt_get_unique_table(s, &v, j, type, probe);
+            assert(result.status == (present ? OK : NONE));
+            if (present) assert(result.bits == items[j].value);
+            else rt_catch(s, NULL);
+        }
+        if (!(i % 163)) verify_native_contents(s, &v, type, items);
+    }
+    verify_native_contents(s, &v, type, items);
+    rt_drop_unique_packed(&v);
+    assert(!v.allocation && !v.length);
+}
+
+static void native_allocation_failures(State *s, bool flat) {
+    PackedList v = {0};
+    Type type = table_layout(I32, U32, flat);
+    unsigned limit = s->limit;
+    for (unsigned i = 0; i < 7; ++i)
+        assert(rt_put_unique_table(s, &v, i, i * 2, type, rt_native_probe16) == OK);
+    Allocation *owner = v.allocation;
+    s->limit = s->heap;
+    assert(rt_put_unique_table(s, &v, 7, 14, type, rt_native_probe16) == ERROR);
+    rt_catch(s, NULL);
+    assert(v.length == 7 && v.allocation == owner);
+    assert(rt_put_unique_table(s, &v, 3, 100, type, rt_native_probe16) == OK);
+    NativeTableResult read = rt_get_unique_table(s, &v, 3, type, rt_native_probe8);
+    assert(read.status == OK && read.bits == 100);
+    read = rt_remove_unique_table(s, &v, 3, type, rt_native_probe16);
+    assert(read.status == OK && read.bits == 100 && v.length == 6);
+    read = rt_get_unique_table(s, &v, 3, type, rt_native_probe16);
+    assert(read.status == NONE);
+    rt_catch(s, NULL);
+    s->limit = limit;
+    rt_drop_unique_packed(&v);
+    type = table_layout(F32, F64, flat);
+    assert(rt_put_unique_table(s, &v, bits_real(-0.0), bits_real(1.25), type, rt_native_probe16) == OK);
+    assert(rt_put_unique_table(s, &v, bits_real(0.0), bits_real(2.5), type, rt_native_probe8) == OK);
+    assert(v.length == 1);
+    read = rt_get_unique_table(s, &v, bits_real(-0.0), type, rt_native_probe16);
+    assert(read.status == OK && real_bits(read.bits) == 2.5);
+    rt_drop_unique_packed(&v);
+}
+
 void table_tests(State *s) {
     size_t initial = s->heap;
     unsigned features = cpu_facilities();
@@ -265,6 +380,9 @@ void table_tests(State *s) {
         collisions(s, i);
         allocation_failures(s, i);
         managed_values(s, i);
+        native_differential(s, i, false);
+        native_differential(s, i, true);
+        native_allocation_failures(s, i);
     }
     assert(s->heap == initial);
 }

@@ -66,8 +66,8 @@ build/rt-number_text.o: src/number_text.c Makefile | build
 build/v3-vector.o build/mtv3-vector.o: runtime/vector.c Makefile | build
 	$(CC) $(CPPFLAGS) $(WARN) $(RTFLAGS) -DQS_CPU=3 -march=x86-64 -MMD -MP -c $< -o $@
 
-build/rt-vector.o build/rt-sort.o build/v3-vector.o build/rt-probe.o \
-build/mt-vector.o build/mt-sort.o build/mtv3-vector.o build/mt-probe.o: RTFLAGS += -O3
+build/rt-vector.o build/rt-sort.o build/v3-vector.o build/rt-probe.o build/rt-native_probe.o \
+build/mt-vector.o build/mt-sort.o build/mtv3-vector.o build/mt-probe.o build/mt-native_probe.o: RTFLAGS += -O3
 
 build/linux.o: runtime/linux.S | build
 	$(CC) -c $< -o $@

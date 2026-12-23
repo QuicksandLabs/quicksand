@@ -1,34 +1,12 @@
 #include "swiss.h"
+#include "table_seed.h"
 
 _Static_assert(sizeof(Swiss) == 32, "Swiss table metadata");
 _Static_assert((MAX_HEAP & (MAX_HEAP - 1)) == 0, "heap limit must be a power of two");
 
-static int next_seed(State *s, uint64_t *seed) {
-    if (!s->hash_source) {
-        uint64_t source;
-        unsigned char *p = (unsigned char *)&source;
-        size_t left = sizeof(source);
-        while (left) {
-            long n = linux_call(318, (long)(uintptr_t)p, (long)left, 0, 0, 0, 0);
-            if (n == -4) continue;
-            if (n <= 0) return failure(s, E_RANDOM);
-            p += n;
-            left -= (size_t)n;
-        }
-        s->hash_source = source;
-    }
-    uint64_t x = (s->hash_source += UINT64_C(0x9e3779b97f4a7c15));
-    x = (x ^ (x >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
-    x = (x ^ (x >> 27)) * UINT64_C(0x94d049bb133111eb);
-    *seed = x ^ (x >> 31);
-    return OK;
-}
 
 static void reset_control(Swiss *t) {
-    uint32_t capacity = t->mask + 1;
-    t->deleted = 0;
-    __builtin_memset(t->control, CTRL_EMPTY, capacity + CTRL_BLOCK);
-    if (!(t->type & FLAT_TABLE)) __builtin_memset(table_dead(t), 0, dead_bytes(capacity));
+    reset_table_control(t, (t->type & FLAT_TABLE) != 0);
 }
 
 static int allocate_table(State *s, Value *dst, Type type, uint32_t capacity, uint64_t seed) {
@@ -114,11 +92,7 @@ static void move_entry(Value dst, uint32_t i, Value src, uint32_t j, bool swap) 
 }
 
 static uint32_t insert_position(Swiss *t, uint32_t slot, uint64_t hash) {
-    if (t->control[slot] == CTRL_DELETED) --t->deleted;
-    set_control(t, slot, (unsigned char)(hash >> 57));
-    if (t->type & FLAT_TABLE) return slot;
-    table_index(t)[slot] = t->used;
-    return t->used++;
+    return table_insert_position(t, (t->type & FLAT_TABLE) != 0, slot, hash);
 }
 
 int rt_table_first(State *s, Value *dst, Value *key, Value *value, Type type, unsigned reserve) {
@@ -227,12 +201,6 @@ int rt_table_get(State *s, Value *dst, Value *v, Value *key, unsigned mode, Tabl
     return OK;
 }
 
-static bool can_empty(Swiss *t, uint32_t slot) {
-    unsigned n = 0;
-    while (n < 7 && t->control[(slot + n + 1) & t->mask] != CTRL_EMPTY) ++n;
-    for (unsigned i = 1; n < 7 && t->control[(slot - i) & t->mask] != CTRL_EMPTY; ++i) ++n;
-    return n < 7;
-}
 
 int rt_table_remove(State *s, Value *dst, Value *v, Value *key, unsigned discard, TableProbe probe) {
     TableHit hit = {0, UINT32_MAX};
@@ -245,7 +213,7 @@ int rt_table_remove(State *s, Value *dst, Value *v, Value *key, unsigned discard
     if (sequence(table_key(t->type))) write_cell(*v, hit.position, (Value){0}, false);
     if (sequence(table_item(t->type))) write_cell(*v, hit.position, (Value){0}, true);
     if (!(t->type & FLAT_TABLE)) table_dead(t)[hit.position / 64] |= UINT64_C(1) << (hit.position % 64);
-    if (can_empty(t, hit.slot)) set_control(t, hit.slot, CTRL_EMPTY);
+    if (table_can_empty(t, hit.slot)) set_control(t, hit.slot, CTRL_EMPTY);
     else {
         ++t->deleted;
         set_control(t, hit.slot, CTRL_DELETED);

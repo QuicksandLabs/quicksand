@@ -51,6 +51,28 @@ static inline void set_control(Swiss *t, uint32_t slot, unsigned char c) {
     }
 }
 
+static inline void reset_table_control(Swiss *t, bool flat) {
+    uint32_t capacity = t->mask + 1;
+    t->deleted = 0;
+    __builtin_memset(t->control, CTRL_EMPTY, capacity + CTRL_BLOCK);
+    if (!flat) __builtin_memset(table_dead(t), 0, dead_bytes(capacity));
+}
+
+static inline uint32_t table_insert_position(Swiss *t, bool flat, uint32_t slot, uint64_t hash) {
+    if (t->control[slot] == CTRL_DELETED) --t->deleted;
+    set_control(t, slot, (unsigned char)(hash >> 57));
+    if (flat) return slot;
+    table_index(t)[slot] = t->used;
+    return t->used++;
+}
+
+static inline bool table_can_empty(Swiss *t, uint32_t slot) {
+    unsigned n = 0;
+    while (n < 7 && t->control[(slot + n + 1) & t->mask] != CTRL_EMPTY) ++n;
+    for (unsigned i = 1; n < 7 && t->control[(slot - i) & t->mask] != CTRL_EMPTY; ++i) ++n;
+    return n < 7;
+}
+
 uint64_t table_hash(Swiss *t, Value key);
 TableHit rt_probe8(Value v, Value key, uint64_t hash);
 TableHit rt_probe16(Value v, Value key, uint64_t hash);

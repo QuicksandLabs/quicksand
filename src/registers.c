@@ -2760,6 +2760,17 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         if (!op->native) {
             if (op->op == LABEL && !branch_label(op->target)) continue;
             if (typed_scalar_print(op)) touch(&ranges[op->a], pc, block, weight, false);
+            else if (native_table_operation(fn->storage, op)) {
+                int home = native_table_slot(op);
+                ranges[home].pinned = ranges[home].length_mutated = true;
+                if (home == op->dst) {
+                    if (op->a) touch(&ranges[op->a], pc, block, weight, false);
+                    if (op->b) touch(&ranges[op->b], pc, block, weight, false);
+                } else {
+                    if (op->b) touch(&ranges[op->b], pc, block, weight, op->op == TABLE_STEP);
+                    touch(&ranges[op->dst], pc, block + 1, weight, true);
+                }
+            }
             else if (op->op == FAIL && typed_outcome_payload(op)) {
                 for (int j = 0; j < value_slots(typed_outcome_payload(op)); ++j)
                     touch(&ranges[op->a + j], pc, block, weight, false);
@@ -3906,6 +3917,10 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
         case ARRAY_STORAGE:
             if (!fn->storage[op->dst].fixed_array) return false;
             break;
+        case TABLE_NEW: case TABLE_PUT: case TABLE_CLEAR: case TABLE_REPLACE:
+        case TABLE_GET: case TABLE_REMOVE: case TABLE_STEP: case TABLE_READ:
+            if (!native_table_operation(fn->storage, op)) return false;
+            break;
         case ROW_NEW: case ROW_APPEND: case ROW_CLEAR: case ROW_REVERSE: case ROW_SET: case ROW_INSERT:
             if (!unique_row_home(fn->storage[op->dst])) return false;
             break;
@@ -4315,7 +4330,7 @@ static void view_list_source_kinds(Instance *fn, unsigned char *kinds, int *root
 }
 
 static bool local_packed_owner(Storage slot) {
-    return slot.list_home && !slot.borrowed_list && !slot.slice_home && slot.packed;
+    return slot.list_home && !slot.borrowed_list && !slot.slice_home && slot.packed && !native_table_home(slot);
 }
 
 static bool packed_owner_transfer(Instruction *op) {
@@ -6053,6 +6068,86 @@ static void select_native_row_slices(Program *p) {
     }
 }
 
+static bool plain_scalar_table(Type type) {
+    return table_type(type) && abi_scalar(table_key(type)) &&
+           (!table_item(type) || abi_scalar(table_item(type)));
+}
+
+static void unique_table_homes(Instance *fn, Range *ranges) {
+    if (fn->resources || fn->needs_cleanup || fn->receiver_result || fn->pin_slots ||
+        fn->external_imports || fn->external_variant || fn->function->inlining == INLINE_CALL ||
+        fn->has_handlers || fn->directives) return;
+    bool found = false;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->pins || op->resource || op->tail || inline_call(op) ||
+            op->op == PIN || op->op == UNPIN || op->op == ACQUIRE ||
+            (op->op == LABEL && loop_directive(op->target))) return;
+        found |= (op->op == TABLE_NEW || op->op == TABLE_CLEAR) && plain_scalar_table((Type)op->imm);
+    }
+    if (!found) return;
+    TextOrigin *groups = allocate((size_t)fn->slots * sizeof(*groups));
+    Type *types = allocate((size_t)fn->slots * sizeof(*types));
+    for (int j = 0; j < fn->slots; ++j) groups[j].parent = j;
+    for (Instruction *op = fn->first; op; op = op->next)
+        if (op->op == COPY && table_type((Type)op->imm))
+            text_origin_link(groups, op->dst, op->a);
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->op != TABLE_NEW && op->op != TABLE_CLEAR) continue;
+        Type type = (Type)op->imm;
+        int root = text_origin_root(groups, op->dst);
+        if (!plain_scalar_table(type)) {groups[root].blocked = true; continue;}
+        if (types[root] && types[root] != type) groups[root].blocked = true;
+        types[root] = type;
+        groups[root].whole = true;
+        groups[op->dst].defined = true;
+    }
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->op >= KEEP_ALIVE || op->op == IF_TAG || op->op == IF_REASON) continue;
+        bool dst = cell_group_range(groups, fn->slots, op->dst, argument_outputs(op));
+        bool a = cell_group_range(groups, fn->slots, op->a, argument_inputs(op));
+        int bn = op->op == VIEW ? 2 : op->op == DB_WRITE ? (int)op->imm :
+                 op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+        int cn = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+        bool b = cell_group_range(groups, fn->slots, op->b, bn);
+        bool c = cell_group_range(groups, fn->slots, op->c, cn);
+        if (!dst && !a && !b && !c) continue;
+        if (!op->inactive && !b && !c && !path_indices(op)) {
+            if (op->op == COPY && dst && a && table_type((Type)op->imm) && packed_owner_transfer(op)) {
+                groups[op->dst].defined = true;
+                continue;
+            }
+            if (op->op == DROP && dst && !a) continue;
+            if (op->op == LENGTH && a && !dst) continue;
+            int home = native_table_slot(op);
+            if (home && types[text_origin_root(groups, home)]) {
+                Type type = types[text_origin_root(groups, home)];
+                if (home == op->dst && dst && !a && (Type)op->imm == type) continue;
+                if (home == op->a && a && !dst) continue;
+            }
+        }
+        fixed_block_range(groups, fn->slots, op->dst, argument_outputs(op));
+        fixed_block_range(groups, fn->slots, op->a, argument_inputs(op));
+        fixed_block_range(groups, fn->slots, op->b, bn);
+        fixed_block_range(groups, fn->slots, op->c, cn);
+    }
+    text_origin_finish(groups, fn->slots);
+    for (int j = 1; j <= fn->arguments; ++j)
+        groups[text_origin_root(groups, j)].blocked = true;
+    for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+        if (!text_origin_whole(groups, j)) continue;
+        if (fn->storage[j].list_home || fn->storage[j].text_home || fn->storage[j].view_list_home ||
+            fn->storage[j].header_list_home) {
+            groups[text_origin_root(groups, j)].blocked = true;
+        }
+    }
+    for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+        if (!text_origin_whole(groups, j)) continue;
+        fn->storage[j] = (Storage){.list_home = true, .unique_owner = true, .packed = true,
+                                  .table_kind = types[text_origin_root(groups, j)]};
+        ranges[j].pinned = ranges[j].length_mutated = true;
+    }
+}
+
 void assign_storage(Instance *fn, Program *program) {
     fn->typed_text_borrowed = false;
     fn->outcome_leaf = typed_outcome_leaf(fn, program);
@@ -6081,6 +6176,8 @@ void assign_storage(Instance *fn, Program *program) {
             }
     } else if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing)
         unique_row_homes(fn, ranges, program->proof_budget, false);
+    if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing)
+        unique_table_homes(fn, ranges);
     LoopWindow *loops;
     bool leaf = true, drops = false;
     bool vectors = usage(fn, ranges, &loops, &leaf, &drops, program->arch == ARCH_AMD64 && !program->coverage);

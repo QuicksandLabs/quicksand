@@ -571,6 +571,7 @@ typedef struct {
         uint64_t immediate;
         struct { bool view_list_borrowed_source, view_list_unique, view_list_alias; };
         struct { uint32_t slice_width; uint32_t fixed_count; };
+        Type table_kind;
         Instruction *literal, *fixed_origin;
         const char *row_layout;
         const struct RowBorrow *row_borrow;
@@ -580,6 +581,27 @@ typedef struct {
         } address;
     };
 } Storage;
+
+/* Tables and packed scalar sequences share the two-word statically unique
+ * home, but their payload layouts and operations are distinct. The type
+ * exists only in compiler storage metadata. */
+static inline Type native_table_home(Storage slot) {
+    return slot.list_home && slot.unique_owner && slot.packed && table_type(slot.table_kind) ?
+        slot.table_kind : UNKNOWN;
+}
+
+static inline int native_table_slot(const Instruction *op) {
+    switch (op->op) {
+    case TABLE_NEW: case TABLE_PUT: case TABLE_CLEAR: case TABLE_REPLACE: return op->dst;
+    case TABLE_GET: case TABLE_REMOVE: case TABLE_STEP: case TABLE_READ: return op->a;
+    default: return 0;
+    }
+}
+
+static inline Type native_table_operation(const Storage *storage, const Instruction *op) {
+    int slot = native_table_slot(op);
+    return slot ? native_table_home(storage[slot]) : UNKNOWN;
+}
 
 enum { IMMEDIATE = 16 };
 

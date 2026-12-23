@@ -1015,3 +1015,22 @@ theorem nativePointerRangeDisjoint (a b left right : Nat)
 theorem nativeNestedPointerFits (column outer inner child : Nat)
     (outerFits : outer ≤ column) (childFits : inner + child ≤ column - outer) :
     outer + inner + child ≤ column := by omega
+
+-- Plain Swiss table columns are disjoint and contain the complete physical
+-- scalar cells at every occupied index. Layout metadata remains static.
+theorem nativeTableKeyCellFits (header capacity pos keyWidth : Nat)
+    (inside : pos < capacity) :
+    header + pos * keyWidth + keyWidth ≤ header + capacity * keyWidth := by
+  have h : (pos + 1) * keyWidth ≤ capacity * keyWidth :=
+    Nat.mul_le_mul_right keyWidth (by omega)
+  rw [Nat.add_mul, Nat.one_mul] at h
+  omega
+
+theorem nativeTableValueCellFits (header capacity pos keyWidth valueWidth : Nat)
+    (inside : pos < capacity) :
+    header + capacity * keyWidth + pos * valueWidth + valueWidth ≤
+      header + capacity * keyWidth + capacity * valueWidth := by
+  have h : (pos + 1) * valueWidth ≤ capacity * valueWidth :=
+    Nat.mul_le_mul_right valueWidth (by omega)
+  rw [Nat.add_mul, Nat.one_mul] at h
+  omega

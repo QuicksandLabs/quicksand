@@ -429,6 +429,11 @@ void native_report(Program *p, Instance *i) {
     if (i->lowered) printf("  expanded to %u operations\n", i->lowered->count);
     for (Instruction *op = i->first; op; op = op->next) {
         const char *name = native_decision(p, op);
+        if (i->storage && native_table_operation(i->storage, op)) {
+            if (op->op == TABLE_NEW || op->op == TABLE_CLEAR)
+                name = "16-byte statically owned Swiss table, no managed prefix";
+            else if (name) name = format("%s, native scalar cells", name);
+        }
         if (i->storage && unique_row_home(i->storage[op->dst])) {
             if (op->op == ROW_NEW) name = "16-byte statically owned row list, no managed prefix";
             else if (op->op == ROW_APPEND) name = "append from native scalar row packet";

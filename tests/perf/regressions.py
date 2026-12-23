@@ -229,6 +229,22 @@ int64 total=0
 for i in 1..{loops} {{ total+=(int64)adjust(p) }}
 print(*p,total,xs[1].x)
 """, f"Pair(x={5+2*loops}, y=2) {5*loops+loops*(loops+1)} {5+2*loops}\n".encode()),
+        **{f"native-integer-table-{kind}": Case(f"""
+{kind}(int,int64) d={kind}(int,int64)()
+for i in 1..{loops} {{d[i]=(int64)i*2}}
+int64 total=0
+for i in 1..{loops} {{total+=d[i] ?? -1}}
+print(total,d.len(),1 in d)
+""",f"{loops*(loops+1)} {loops} true\n".encode())
+           for kind in ("dict","FlatDict")},
+        **{f"native-integer-set-{kind}": Case(f"""
+{kind}(int) s={kind}(int)()
+for i in 1..{loops} {{s.add(i)}}
+int64 total=0
+for i in 1..{loops} {{if i in s {{total+=(int64)i}}}}
+print(total,s.len())
+""", f"{loops*(loops+1)//2} {loops}\n".encode())
+           for kind in ("set","FlatSet")},
         "native-typed-outcomes": Case(f"""
 struct BadOffset {{ int offset }}
 struct RetryLater {{ int delay }}

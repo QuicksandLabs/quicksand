@@ -6,6 +6,68 @@ from support import CompilerCase
 
 
 class TableTests(CompilerCase):
+    def test_native_scalar_table_core_operations(self):
+        for table in ("dict", "FlatDict"):
+            with self.subTest(table=table):
+                self.source(f"""
+{table}(int,int64) d={table}(int,int64)()
+n=read_int(stdin)
+for i in 1..n {{ d[i]=(int64)i*2 }}
+int64 total=0
+for k,v in d.items() {{d[k]+=1; total+=v}}
+int64 removed=0
+for i in 1..n {{if i%2==0 {{removed+=d.pop(i) ?? -1}}}}
+print(total,removed,d.len(),1 in d,2 in d,d.get(1) ?? -1)
+d.clear()
+print(d.len(), d.get(1) ?? -1)
+""")
+                expected=b"100020000 50015000 5000 true false 3\n0 -1\n"
+                for target in ("v1","v3"):
+                    self.assertEqual(self.command("run","--target="+target,stdin=b"10000\n").stdout,expected)
+                    asm=self.command("build","--asm","--no-cache","--target="+target).stdout
+                    for helper in (b"<rt_put_unique_table>",b"<rt_get_unique_table>",b"<rt_remove_unique_table>",
+                                   b"<rt_step_unique_table>",b"<rt_read_unique_table>",b"<rt_replace_unique_table>"):
+                        self.assertIn(helper,asm)
+                    self.assertIn(b"rt_native_probe16:" if target=="v1" else b"rt_native_probe32:",asm)
+                    self.assertNotIn(b"<rt_table_",asm)
+                    self.assertNotIn(b"<rt_copy_packed>",asm)
+                    self.assertIn(b"16-byte statically owned Swiss table",self.command("lower","--target="+target).stdout)
+
+    def test_native_scalar_set_compaction_and_duplicate_keys(self):
+        for table in ("set","FlatSet"):
+            with self.subTest(table=table):
+                self.source(f"""
+{table}(int) s={table}(int)()
+for j in 1..12 {{
+    for i in 1..500 {{s.add(i)}}
+    for i in 1..500 {{if i%2==0 {{s.discard(i)}}}}
+    for i in 1..500 {{if i%2==1 {{s.add(i)}}}}
+}}
+int64 sum=0
+for k in s {{sum+=(int64)k}}
+print(s.len(),sum,3 in s,4 not in s)
+s.remove(3)
+print(s.len(),3 in s)
+""")
+                self.assertEqual(self.command("run").stdout,b"250 62500 true true\n249 false\n")
+                asm=self.command("build","--asm","--no-cache").stdout
+                self.assertNotIn(b"<rt_table_",asm)
+                self.assertIn(b"<rt_put_unique_table>",asm)
+                self.assertIn(b"<rt_remove_unique_table>",asm)
+
+    def test_native_scalar_dictionary_float_key_and_value(self):
+        self.output("""
+dict(float,double) d={}
+float neg=-0.0
+float pos=0.0
+d[neg]=1.25
+d[pos]=2.5
+print(d.len(),d[neg],d[pos],d.pop(pos),d.len())
+""","1 2.5 2.5 2.5 0\n")
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertNotIn(b"<rt_table_",asm)
+        self.assertIn(b"<rt_put_unique_table>",asm)
+
     def test_literal_order_overwrite_pop_and_reinsert(self):
         self.output("""d = {
     "red": 1, "blue": 2,

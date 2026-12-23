@@ -137,7 +137,7 @@ typedef struct {
     Type type;
     Instruction *source;
     unsigned groups;
-    bool inspected, ordered, removed;
+    bool inspected, ordered, removed, native;
 } TableUse;
 
 static TableUse *alias(TableUse *uses, int slot) {
@@ -173,6 +173,7 @@ static void inspect_tables(Program *p, Instance *i, TableUse *uses) {
             if (!use->source) {
                 use->source = op;
                 use->type = (Type)op->imm;
+                use->native = i->storage && native_table_home(i->storage[op->dst]);
             }
         }
         if (probes_table(op->op)) {
@@ -215,8 +216,10 @@ static void table_summary(TableUse *use, bool advice) {
                site->token->source->path, site->token->line, type_string(type), value ? "FlatDict" : "FlatSet");
         return;
     }
-    printf("%s   %s:%u   descriptor %u bytes   alignment 8\n",
-           type_string(type), site->token->source->path, site->token->line, SLOT_SIZE);
+    printf("%s   %s:%u   %s %u bytes   alignment 8%s\n",
+           type_string(type), site->token->source->path, site->token->line,
+           use->native ? "native owner" : "descriptor", use->native ? 16u : SLOT_SIZE,
+           use->native ? "   statically owned" : "");
     printf("  Swiss table   %s   load limit 7/8", type & FLAT_TABLE ? "flat" : "ordered");
     if (!use->groups) printf("   no probe");
     if (use->groups & 8) printf("   8 byte scalar groups");

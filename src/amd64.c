@@ -1378,6 +1378,63 @@ static void typed_outcome_exit(Encoder *e, Instance *i) {
     mark(e, done);
 }
 
+static void native_probe_pointer(Encoder *e, Instruction *op, unsigned reg) {
+    unsigned width = table_group(e->cpu, e->profile, op->inactive || op->narrow, capped_vector(op->encoding));
+    unsigned probe = width == 64 ? rt_native_probe64 : width == 32 ? rt_native_probe32 :
+                     width == 16 ? rt_native_probe16 : rt_native_probe8;
+    if (width == 64) e->features |= ISA_AVX512F | ISA_AVX512BW;
+    else if (width == 32) e->features |= ISA_AVX2;
+    encode(e, 0x4c, 0x8d, 5 + (reg - 8) * 8);
+    Patch *pointer = patch(e);
+    pointer->helper = true;
+    pointer->data = probe;
+}
+
+static void emit_native_table(Encoder *e, Instruction *op, Type type) {
+    int home = native_table_slot(op);
+    if (op->op == TABLE_CLEAR) {
+        address(e, DI, home);
+        invoke_helper(e, op, rt_drop_unique_packed);
+        return;
+    }
+    if (op->op == TABLE_STEP) {
+        load_scalar(e, SI, op->b);
+        address(e, DI, home);
+        load_constant(e, DX, type);
+        invoke_helper(e, op, rt_step_unique_table);
+        store_scalar(e, op->b, AX);
+        store_scalar(e, op->dst, DX);
+        return;
+    }
+    if (op->reasons) location(e, op->token);
+    if (home == op->dst) {
+        runtime_scalar_context(e, op, op->a, op->b);
+        if (!op->b) load_constant(e, CX, 0);
+        address(e, SI, home);
+        load_constant(e, 8, type);
+        if (op->op == TABLE_NEW) {
+            load_constant(e, 9, (uint32_t)(op->imm >> 32));
+            invoke_helper(e, op, rt_new_unique_table);
+        } else if (op->op == TABLE_PUT) {
+            native_probe_pointer(e, op, 9);
+            invoke_helper(e, op, rt_put_unique_table);
+        } else if (op->op == TABLE_REPLACE) invoke_helper(e, op, rt_replace_unique_table);
+        else fatal("invalid native table mutation");
+        check(e, op->target);
+        return;
+    }
+    runtime_scalar_context(e, op, op->b, 0);
+    address(e, SI, home);
+    load_constant(e, CX, (uint64_t)(uint32_t)op->imm << 32 | type);
+    if (op->op == TABLE_GET || op->op == TABLE_REMOVE) {
+        native_probe_pointer(e, op, 8);
+        invoke_helper(e, op, op->op == TABLE_GET ? rt_get_unique_table : rt_remove_unique_table);
+    } else if (op->op == TABLE_READ) invoke_helper(e, op, rt_read_unique_table);
+    else fatal("invalid native table read");
+    if (op->op != TABLE_GET || !(uint32_t)op->imm) check(e, op->target);
+    store_scalar(e, op->dst, DX);
+}
+
 static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (omitted_check(op)) return;
     if ((op->op == DROP && e->function->storage[op->dst].fixed_array) ||
@@ -1417,6 +1474,11 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         return;
     }
     if (e->reporting) return;
+    Type native_table = native_table_operation(e->function->storage, op);
+    if (native_table) {
+        emit_native_table(e, op, native_table);
+        return;
+    }
     if (op->op == ACQUIRE || op->op == GROUP_ENTER || op->op == SCHED_OPEN ||
         op->op == ENTER_SCOPE || op->op == OPEN_NODES) e->cleanup = true;
     if (op->op == COPY && e->function->storage[op->dst].raw_task) {
