@@ -91,7 +91,7 @@ typedef struct Loop {
     Instruction *header, *prologue;
     struct Motion *motion;
     ListPlace *path;
-    bool breaks;
+    bool breaks, clause;
     unsigned entry_clock;
 } Loop;
 
@@ -131,6 +131,7 @@ struct Check {
     Receivers *capture_owners;
     Ref *clause_result;
     Instruction *clause_make;
+    bool clause_loop;
     Node *sort_key;
     bool sort_reverse;
     int capture_slot;

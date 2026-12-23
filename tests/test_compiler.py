@@ -968,9 +968,21 @@ xs = [1, 2, 3]
 print(sum(x * y for x in xs for y in xs), sum(x * y for x in xs if x > 1 for y in 0..x if y != x))
 print(sum(1.5 * x for x in xs for y in xs))
 """, "36 11\n27.0\n")
-        self.source("xs = [1, 2]\nfor v in (x * y for x in xs for y in xs) { print(v) }")
-        result = self.command("build", status=1)
-        self.assertIn(b"more than one for clause in a generator that a loop consumes", result.stderr)
+        self.output("""
+xs = [1, 2, 3]
+for v in (x * y for x in xs for y in [10, 20] if y > x * 5) { print(v) }
+n = 0
+for a, b in ((x, y + z) for x in 1..3 for y in 1..2 for z in [100, 200]) {
+    n += 1
+    if b == 202 { continue }
+    if a == 2 && b == 102 { break }
+    print(a, b)
+}
+print(n)
+for w in (a + b for a in ["x", "y"] for b in ["1", "2"]) { for c in [1, 2] { if c == 2 { break } }; print(w) }
+""", "10\n20\n40\n60\n1 101\n1 201\n1 102\n2 101\n2 201\n7\nx1\nx2\ny1\ny2\n")
+        self.reject("for v in (x for x in 1..2 for y in 1..2) bound(3) { print(v) }",
+                    "a bound or invariant on a loop over more than one for clause")
 
     def test_eager_comprehensions_consume_generators_in_order(self):
         source = """
