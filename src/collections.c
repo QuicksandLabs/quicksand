@@ -520,8 +520,6 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
             if (output->kind == GENERATOR || output != n) taint |= filter.type & TAINT;
         }
         if (output->a && output->a->kind == FOR_CLAUSE && consumer && n == output) {
-            if (consumer->invariants)
-                unsupported(output->a->token, "an invariant on a loop over more than one for clause");
             Node clause = *output->a;
             clause.kind = GENERATOR;
             Node inner = *consumer;
