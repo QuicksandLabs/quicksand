@@ -109,6 +109,44 @@ print(b)
         self.assertTrue(b"<rt_remove_static_text_table>" in asm)
         self.assertTrue(b"<rt_table_" not in asm)
 
+    def test_native_static_key_columns_and_explicit_copy(self):
+        source = """
+noinline use() heap(512,static) {
+    d={"a":1,"b":2}
+    e=copy(d)
+    e["a"]=7
+    return (d["a"]??0)+(e["a"]??0)
+}
+print(use())
+d={"one":1,"two":2,"three":3}
+ks=d.keys()
+print(ks)
+print(ks.len(),ks.join("|"))
+"""
+        self.source(source)
+        self.assertEqual(self.command("run").stdout,b"8\n[one, two, three]\n3 one|two|three\n")
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertTrue(b"<rt_clone_static_text_table>" in asm)
+        self.assertTrue(b"<rt_collect_static_text_keys>" in asm)
+        self.assertTrue(b"<rt_table_" not in asm)
+        self.assertTrue(b"<rt_copy_packed>" not in asm)
+        self.assertIn(b"static header list alias to owner slot, no runtime copy", self.command("lower").stdout)
+        (self.work/"main").unlink()
+        self.reject(source.replace("512,static","511,static"),"exceeds heap")
+
+    def test_legacy_managed_table_copy_is_deep_and_explicit(self):
+        self.source("""
+n=read_int(stdin)
+dict(str,list(str)) d={}
+d[str(n)]=["alpha","beta"]
+e=copy(d)
+e[str(n)]=["gamma"]
+print(d[str(n)],e[str(n)])
+""")
+        self.assertEqual(self.command("run",stdin=b"5\n").stdout,b"[alpha, beta] [gamma]\n")
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertTrue(b"<rt_clone_owned_table>" in asm)
+
     def test_native_scalar_table_core_operations(self):
         for table in ("dict", "FlatDict"):
             with self.subTest(table=table):

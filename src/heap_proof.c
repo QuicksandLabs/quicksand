@@ -542,8 +542,9 @@ static bool transfer(Proof *p, Instruction *op) {
         if (dst == a) return true;
         if (!discard(p, dst)) return false;
         *dst = *a;
-        if (p->instance->storage && p->instance->storage[op->dst].borrowed_list &&
-            (native_table_home(p->instance->storage[op->dst]) || op->cell_read_alias)) {
+        if (p->instance->storage && (p->instance->storage[op->dst].header_list_alias ||
+            (p->instance->storage[op->dst].borrowed_list &&
+             (native_table_home(p->instance->storage[op->dst]) || op->cell_read_alias)))) {
             // The owner remains live in its own slot; the borrow carries
             // its extent but never its allocation charge.
             forget(dst);
@@ -596,8 +597,11 @@ static bool transfer(Proof *p, Instruction *op) {
         if ((unsigned)op->imm == TABLE_INTERSECTION && b->extent - 1 < count) count = b->extent - 1;
         return table_batch(p, dst, (Type)(op->imm >> 32), count, 0);
     }
-    case TABLE_COLLECT:
-        return a->extent && make_list(p, dst, a->extent - 1, element_bytes(element(type)), true);
+    case TABLE_COLLECT: {
+        size_t width = p->instance->storage && p->instance->storage[op->dst].header_list_home ?
+                       sizeof(uint64_t) : element_bytes(element(type));
+        return a->extent && make_list(p, dst, a->extent - 1, width, true);
+    }
     case ROW_NEW:
         if (p->collections[op->dst].make == op) return collect(p, dst, p->collections + op->dst);
         return make_rows(p, dst, (const RowLayout *)op->text, op->imm, false, plain_row_slot(p, op->dst));
@@ -709,11 +713,18 @@ static bool transfer(Proof *p, Instruction *op) {
         if (table_type((Type)op->imm)) {
             if (!a->table) return false;
             if (a->extent == 1) return replace_block(p, dst, (Slot){.extent = 1, .table = 1});
+            // The legacy managed copy recursively allocates children.
+            // Do not certify a static ceiling from only the table's bytes.
+            if (!plain_scalar_table_type((Type)op->imm) &&
+                !(p->instance->storage && static_text_key_table_type(native_table_home(p->instance->storage[op->dst]))))
+                return false;
             Slot copy = *a;
             if (!reservation(p, a->table - 1, &copy.charge, NULL)) return false;
             return replace_block(p, dst, copy);
         }
-        if (type & LIST) return make_list(p, dst, a->extent - 1, element_bytes(element(type)), true);
+        if (type & LIST) return make_list(p, dst, a->extent - 1,
+            p->instance->storage && p->instance->storage[op->dst].header_list_static ?
+                sizeof(uint64_t) : element_bytes(element(type)), true);
         return make_text(p, dst, a->extent - 1, text_width(type), false);
     case INPUT: {
         Slot line = {.extent = extent(op->imm)};

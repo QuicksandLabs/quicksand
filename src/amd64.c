@@ -1398,15 +1398,18 @@ static void emit_native_table(Encoder *e, Instruction *op, Type type) {
     int home = native_table_slot(op);
     bool static_key = static_text_key_table_type(type);
     if (op->op == TABLE_COLLECT) {
-        if (!e->function->storage[op->dst].list_home || !e->function->storage[op->dst].unique_owner ||
-            native_table_home(e->function->storage[op->dst])) fatal("native table column escaped packed layout");
+        Storage column = e->function->storage[op->dst];
+        bool static_headers = column.header_list_home && column.header_list_static && !column.header_list_alias;
+        if (!(static_headers && static_key) &&
+            (!column.list_home || !column.unique_owner || native_table_home(column)))
+            fatal("native table column escaped packed layout");
         location(e, op->token);
         runtime_context(e, op);
         address(e, SI, op->dst);
         address(e, DX, op->a);
         load_constant(e, CX, type);
         load_constant(e, 8, (op->imm & TABLE_VALUES) != 0);
-        invoke_helper(e, op, rt_collect_unique_table);
+        invoke_helper(e, op, static_headers ? rt_collect_static_text_keys : rt_collect_unique_table);
         check(e, op->target);
         return;
     }
@@ -1562,13 +1565,13 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             fatal("invalid static table loan");
         return;
     }
-    if (op->op == CLONE && plain_scalar_table_type((Type)op->imm)) {
+    if (op->op == CLONE && table_type((Type)op->imm)) {
         location(e, op->token);
         runtime_context(e, op);
         address(e, SI, op->dst);
         address(e, DX, op->a);
         load_constant(e, CX, op->imm);
-        invoke_helper(e, op, rt_clone_scalar_table);
+        invoke_helper(e, op, plain_scalar_table_type((Type)op->imm) ? rt_clone_scalar_table : rt_clone_owned_table);
         check(e, op->target);
         return;
     }
@@ -1808,6 +1811,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             if (op->op != COPY || !e->function->storage[op->a].header_list_home)
                 fatal("invalid borrowed header list packet");
             unsigned source = displacement(e, op->a), destination = displacement(e, op->dst);
+            if (static_header_list_alias(e->function->storage[op->dst])) {
+                if (source != destination) fatal("invalid static header list loan");
+                return;
+            }
             frame_access(e, 0x8b, AX, source);
             frame_access(e, 0x8b, DX, source + sizeof(uintptr_t));
             frame_access(e, 0x89, AX, destination);
@@ -1826,6 +1833,17 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             }
             invoke_helper(e, op, static_cells ? (op->op == COPY ? rt_move_unique_packed : rt_drop_unique_packed) :
                              (op->op == COPY ? rt_move_header_list : rt_drop_header_list));
+            return;
+        }
+        if (op->op == CLONE && static_cells) {
+            if (!e->function->storage[op->a].header_list_static) fatal("mixed static header copy");
+            location(e, op->token);
+            runtime_context(e, op);
+            address(e, SI, op->dst);
+            address(e, DX, op->a);
+            load_constant(e, CX, LIST | U64);
+            invoke_helper(e, op, rt_clone_unique_packed);
+            check(e, op->target);
             return;
         }
         if (op->op == NEW_LIST || op->op == APPEND) {

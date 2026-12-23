@@ -282,6 +282,16 @@ int64 total=0
 for i in 1..{loops} {{total+=(d[utf16("hé😀")] ?? 0)+(d[utf16("βeta")] ?? 0)}}
 print(total,d.len(),d[utf16("hé😀")],d[utf16("βeta")])
 """, f"{3*loops*loops} 2 {loops} {2*loops}\n".encode()),
+        "native-static-key-collect": Case(f"""
+d={{"alpha":1,"beta":2,"gamma":3}}
+int64 total=0
+for i in 1..{loops} {{
+    ks=d.keys()
+    text=ks.join("|")
+    total+=text.len()
+}}
+print(total,d.len())
+""", f"{16*loops} 3\n".encode()),
         "native-table-column-collect": Case(f"""
 dict(int64,int64) d={{}}
 for i in 1..{loops} {{d[(int64)i]=(int64)i*2}}

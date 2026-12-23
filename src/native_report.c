@@ -432,10 +432,13 @@ void native_report(Program *p, Instance *i) {
         if (op->op == COPY && i->storage && native_table_home(i->storage[op->dst]) &&
             i->storage[op->dst].borrowed_list)
             name = "static table alias to owner slot, no runtime copy";
+        if (op->op == COPY && i->storage && static_header_list_alias(i->storage[op->dst]))
+            name = "static header list alias to owner slot, no runtime copy";
         if (i->storage && native_table_operation(i->storage, op)) {
             if (op->op == TABLE_NEW || op->op == TABLE_CLEAR)
                 name = "16-byte statically owned Swiss table, no managed prefix";
-            else if (op->op == CLONE) name = "explicit independent native scalar table copy";
+            else if (op->op == CLONE) name = static_text_key_table_type(native_table_operation(i->storage, op)) ?
+                "explicit independent native static text key table copy" : "explicit independent native scalar table copy";
             else if (op->op == PRINT) name = static_text_key_table_type(native_table_operation(i->storage, op)) ?
                 "print native static text key table without retain" : "print native scalar table without retain";
             else if (name) name = format("%s, %s", name, static_text_key_table_type(native_table_operation(i->storage, op)) ?

@@ -585,6 +585,10 @@ typedef struct {
 /* Tables and packed scalar sequences share the two-word statically unique
  * home, but their payload layouts and operations are distinct. The type
  * exists only in compiler storage metadata. */
+static inline bool static_header_list_alias(Storage slot) {
+    return slot.header_list_home && slot.header_list_static && slot.header_list_alias && slot.table_anchor;
+}
+
 static inline Type native_table_home(Storage slot) {
     return slot.list_home && (slot.unique_owner || slot.borrowed_list) && slot.packed && table_type(slot.table_kind) ?
         slot.table_kind : UNKNOWN;

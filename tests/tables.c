@@ -215,6 +215,52 @@ static void managed_values(State *s, bool flat) {
     release(shared);
 }
 
+static void managed_deep_copy(State *s, bool flat) {
+    Type type = table_layout(STR, LIST | STR, flat);
+    Value source = {0}, copy = {0}, key = {0}, list = {0};
+    assert(allocate_value(s, &key, 3, STR) == OK);
+    key.length = 3;
+    __builtin_memcpy(data(key), "key", 3);
+    assert(allocate_value(s, &list, 2, LIST | STR) == OK);
+    list.length = 2;
+    for (int j = 0; j < 2; ++j) {
+        Value child = {0};
+        assert(allocate_value(s, &child, 3, STR) == OK);
+        child.length = 3;
+        __builtin_memcpy(data(child), j ? "two" : "one", 3);
+        *item(list, j) = child;
+        set_managed_count(list.owner, (size_t)j + 1);
+    }
+    assert(rt_table_put(s, &source, &key, &list, type, rt_probe16) == OK);
+    release(key);
+    release(list);
+    assert(rt_clone_owned_table(s, &copy, &source, type) == OK);
+    assert(source.owner != copy.owner && copy.length == source.length);
+    uint32_t pos = table_next(swiss(source), 0);
+    Value old_key = table_read(source, pos, false), new_key = table_read(copy, pos, false);
+    Value old_list = table_read(source, pos, true), new_list = table_read(copy, pos, true);
+    assert(old_key.owner != new_key.owner && old_list.owner != new_list.owner);
+    assert(compare_value(STR, old_key, new_key) == 0);
+    for (int j = 0; j < 2; ++j) {
+        Value original = *item(old_list, j), clone = *item(new_list, j);
+        assert(original.owner != clone.owner && compare_value(STR, original, clone) == 0);
+        assert(exclusive_owner(original.owner) && exclusive_owner(clone.owner));
+    }
+    data(*item(new_list, 0))[0] = 'X';
+    assert(data(*item(old_list, 0))[0] == 'o');
+    Allocation *before = copy.owner;
+    size_t old_heap = s->heap, old_limit = s->limit;
+    // Permit a table-sized allocation, then forbid the first child clone.
+    s->limit = s->heap + allocated_bytes(source.owner);
+    assert(rt_clone_owned_table(s, &copy, &source, type) == ERROR);
+    rt_catch(s, NULL);
+    assert(copy.owner == before && s->heap == old_heap);
+    assert(data(*item(table_read(copy, pos, true), 0))[0] == 'X');
+    s->limit = old_limit;
+    release(source);
+    release(copy);
+}
+
 static void wide_views(State *s) {
     Type type = table_layout(UTF16, U8, true);
     uint16_t text[256], interleaved[512], reverse[256];
@@ -530,6 +576,22 @@ static void static_text_differential(State *s, bool flat, bool wide, bool set) {
         s->limit = limit;
         rt_drop_unique_packed(&small);
     }
+    PackedList column = {0};
+    assert(rt_collect_static_text_keys(s, &column, &table, type, 0) == OK);
+    assert(column.length == table.length);
+    assert(!column.length || column.allocation != table.allocation);
+    if (column.length) {
+        Swiss *t = native_swiss(&table);
+        size_t written = 0;
+        for (uint32_t j = native_table_next(t, type, 0); j < t->used; j = native_table_next(t, type, j + 1)) {
+            uintptr_t expected, actual;
+            __builtin_memcpy(&expected, (unsigned char *)t + t->keys + (size_t)j * sizeof(expected), sizeof(expected));
+            __builtin_memcpy(&actual, column.allocation->data + written * sizeof(actual), sizeof(actual));
+            assert(expected == actual);
+            ++written;
+        }
+        assert(written == column.length);
+    }
     assert(rt_clone_static_text_table(s, &clone, &table, type) == OK);
     assert(rt_equal_static_text_table(&table, &clone, type, type, 0, probes_text[0]));
     if (set) {
@@ -540,6 +602,14 @@ static void static_text_differential(State *s, bool flat, bool wide, bool set) {
     } else assert(rt_update_static_text_table(s, &table, &clone, type, probes_text[0]) == OK);
     rt_drop_unique_packed(&clone);
     rt_drop_unique_packed(&table);
+    // The immutable key headers outlive the original table allocation.
+    for (size_t j = 0; j < column.length; ++j) {
+        uintptr_t address;
+        __builtin_memcpy(&address, column.allocation->data + j * sizeof(address), sizeof(address));
+        const StaticKey *key = (const StaticKey *)address;
+        assert(key->length <= 35);
+    }
+    rt_drop_unique_packed(&column);
 }
 
 void table_tests(State *s) {
@@ -555,6 +625,7 @@ void table_tests(State *s) {
         collisions(s, i);
         allocation_failures(s, i);
         managed_values(s, i);
+        managed_deep_copy(s, i);
         native_differential(s, i, false);
         native_differential(s, i, true);
         native_allocation_failures(s, i);

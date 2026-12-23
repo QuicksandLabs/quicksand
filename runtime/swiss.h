@@ -89,5 +89,6 @@ int rt_table_remove(State *s, Value *dst, Value *v, Value *key, unsigned discard
 int rt_table_step(State *s, Value *dst, Value *v, Value *cursor);
 int rt_table_read(State *s, Value *dst, Value *v, Value *cursor, unsigned value);
 int rt_table_clear(State *s, Value *dst);
+int rt_clone_owned_table(State *s, Value *dst, const Value *src, Type type);
 
 #endif

@@ -386,7 +386,7 @@ static void clone_fields(Check *s, Token *t, Ref v) {
     Record *r = record(v.type);
     Record *row = row_record(v.type);
     if (row) fallible(s, row_instruction(s, t, row, ROW_CLONE, v.slot, v.slot, 0, 0), ERROR);
-    else if (sequence(v.type)) fallible(s, emit(s, t, CLONE, v.slot, v.slot, 0, v.type), ERROR);
+    else if (sequence(v.type) || table_type(v.type)) fallible(s, emit(s, t, CLONE, v.slot, v.slot, 0, v.type), ERROR);
     if (!r) return;
     for (int j = 0; j < r->count; ++j) {
         Label *next = NULL;
@@ -421,7 +421,7 @@ Ref snapshot(Check *s, Token *name, Ref input, bool clone) {
     if (clone && record(input.type) && record(input.type)->capability)
         error(name, "cannot clone an opaque capability");
     if (clone && linear(input.type)) error(name, "cannot copy a linear value");
-    if (clone && plain_scalar_table_type(input.type)) {
+    if (clone && table_type(input.type)) {
         int dst = slots(s, name, 1);
         fallible(s, emit(s, name, CLONE, dst, input.slot, 0, input.type), ERROR);
         return reference(dst, input.type);

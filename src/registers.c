@@ -3981,6 +3981,8 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (!op->scratch || !fn->storage[op->dst].slice_home || !compact_list_storage(&fn->storage[op->a])) return false;
             break;
         case CLONE:
+            if (fn->storage[op->dst].header_list_static && fn->storage[op->a].header_list_static &&
+                !fn->storage[op->dst].header_list_alias) break;
             if (text_clone_shape(op) && native_text_transform(fn, op) &&
                 fn->storage[op->dst].text_home == TEXT_HOME_OWNED && whole_storage(fn, op->a)) break;
             if (!compact_list_storage(&fn->storage[op->dst]) || !compact_list_storage(&fn->storage[op->a])) return false;
@@ -6276,7 +6278,8 @@ static bool native_table_read_loan(Instance *fn, Instruction *copy, bool *loans,
                         (b && (!members[op->b].definition || !table_loan_live(members, op->b, pc)))) return false;
                     bool read_a = op->op == LENGTH || op->op == TABLE_GET || op->op == TABLE_STEP ||
                         op->op == TABLE_READ || op->op == TABLE_EQUAL || op->op == TABLE_COMBINE ||
-                        op->op == TABLE_UPDATE || op->op == TABLE_COLLECT || op->op == CLONE || op->op == PRINT;
+                        op->op == TABLE_UPDATE || op->op == TABLE_COLLECT || op->op == CLONE || op->op == PRINT ||
+                        (header_list_type((Type)copy->imm) && op->op == STRING_OP && (op->imm & 255) == JOIN);
                     bool read_b = op->op == TABLE_EQUAL || op->op == TABLE_COMBINE;
                     if ((a && !read_a) || (b && !read_b)) return false;
                     read = true;
@@ -6465,7 +6468,10 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
             int second = op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
                          op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
             int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
-            header_use_range(keys, fn->slots, op->a, argument_inputs(op), false, pc);
+            bool simple_read = op->op == LENGTH || (op->op == PRINT &&
+                (string(instruction_type(op->imm)) || header_list_type(instruction_type(op->imm)))) ||
+                (op->op == STRING_OP && (op->imm & 255) == JOIN);
+            header_use_range(keys, fn->slots, op->a, argument_inputs(op), simple_read, pc);
             header_use_range(keys, fn->slots, op->b, second, false, pc);
             header_use_range(keys, fn->slots, op->c, third, false, pc);
         }
@@ -6480,14 +6486,14 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
     for (int j = 0; j < fn->slots; ++j) groups[j].parent = parents[j] = j;
     for (Instruction *op = fn->first; op; op = op->next)
         if ((op->op == COPY || op->op == CLONE) &&
-            (table_type((Type)op->imm) || scalar_list_type((Type)op->imm)))
+            (table_type((Type)op->imm) || scalar_list_type((Type)op->imm) || header_list_type((Type)op->imm)))
             text_origin_link(groups, op->dst, op->a);
     for (Instruction *op = fn->first; op; op = op->next) {
         if (op->op != TABLE_NEW && op->op != TABLE_CLEAR && op->op != TABLE_COMBINE && op->op != TABLE_COLLECT) continue;
         Type type = op->op == TABLE_COMBINE ? (Type)(op->imm >> 32) :
                     op->op == TABLE_COLLECT ? instruction_type(op->imm) : (Type)op->imm;
         int root = text_origin_root(groups, op->dst);
-        if (!(op->op == TABLE_COLLECT ? scalar_list_type(type) : local_native_table_type(type))) {
+        if (!(op->op == TABLE_COLLECT ? (scalar_list_type(type) || header_list_type(type)) : local_native_table_type(type))) {
             groups[root].blocked = true;
             continue;
         }
@@ -6513,8 +6519,9 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
             int ar = op->a ? text_origin_root(groups, op->a) : 0;
             int br = op->b ? text_origin_root(groups, op->b) : 0;
             if (op->op == TABLE_COLLECT && dst && a && !b && local_native_table_type(types[ar]) &&
-                scalar_list_type(types[dr]) && element(types[dr]) ==
-                ((op->imm & TABLE_VALUES) ? table_item(types[ar]) : table_key(types[ar]))) {
+                (scalar_list_type(types[dr]) || (header_list_type(types[dr]) &&
+                 static_text_key_table_type(types[ar]) && !(op->imm & TABLE_VALUES))) &&
+                element(types[dr]) == ((op->imm & TABLE_VALUES) ? table_item(types[ar]) : table_key(types[ar]))) {
                 link_dependency(parents, dr, ar);
                 continue;
             }
@@ -6546,7 +6553,7 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
                     continue;
                 }
                 if (op->op == COPY && dst && a && types[dr] == types[ar] &&
-                    (table_type((Type)op->imm) || scalar_list_type((Type)op->imm))) {
+                    (table_type((Type)op->imm) || scalar_list_type((Type)op->imm) || header_list_type((Type)op->imm))) {
                     if (loans[op->dst]) {
                         groups[op->dst].defined = true;
                         continue;
@@ -6555,7 +6562,7 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
                         groups[op->dst].defined = true;
                         continue;
                     }
-                    if (local_native_table_type(types[dr])) {
+                    if (local_native_table_type(types[dr]) || header_list_type(types[dr])) {
                         if (native_table_read_loan(fn, op, loans, anchors, ends, instructions, &budget)) {
                             groups[op->dst].defined = true;
                             continue;
@@ -6569,7 +6576,7 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
                         ends[op->dst] = (TableLoanEnd){0};
                     }
                 }
-                if (op->op == CLONE && dst && a && types[dr] && types[dr] == (Type)op->imm) {
+                if (op->op == CLONE && dst && a && types[dr] && types[dr] == (Type)op->imm && !loans[op->dst]) {
                     groups[op->dst].defined = true;
                     continue;
                 }
@@ -6579,7 +6586,10 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
                 int mutated = packed_mutation_list(op);
                 if (mutated && scalar_list_type(types[text_origin_root(groups, mutated)]) &&
                     ((dst && !a && mutated == op->dst) || (a && !dst && mutated == op->a))) continue;
-                if ((op->op == LENGTH || op->op == PRINT) && a && !dst) continue;
+                if ((op->op == LENGTH || (op->op == PRINT &&
+                    (!header_list_type(types[ar]) || !(op->imm & END_PRINT)))) && a && !dst) continue;
+                if (a && !dst && header_list_type(types[ar]) && whole_keys && keys &&
+                    header_list_join(keys, op)) continue;
                 if (a && !dst && scalar_list_type(types[ar])) {
                     switch (op->op) {
                     case GET: case CHECK_INDEX: case PREFETCH:
@@ -6636,6 +6646,12 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
         int root = text_origin_root(groups, j);
         if (!text_origin_whole(groups, j) || blocked[dependency_root(parents, root)]) continue;
+        if (header_list_type(types[root])) {
+            fn->storage[j] = (Storage){.header_list_home = true, .header_list_static = true,
+                                       .header_list_alias = loans[j], .table_anchor = (uint32_t)anchors[j]};
+            ranges[j].pinned = true;
+            continue;
+        }
         fn->storage[j] = (Storage){.list_home = true, .unique_owner = !loans[j], .packed = true,
                                   .borrowed_list = loans[j]};
         if (local_native_table_type(types[root])) {
@@ -6654,7 +6670,8 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget) {
     TableLoanEnd *deferred = allocate((size_t)fn->slots * sizeof(*deferred));
     size_t count = 0;
     for (Instruction *op = fn->first; op; op = op->next) {
-        if (op->op != DROP || !op->dst || !fn->storage[op->dst].borrowed_list || !loans[op->dst]) continue;
+        if (op->op != DROP || !op->dst || !loans[op->dst] ||
+            (!fn->storage[op->dst].borrowed_list && !static_header_list_alias(fn->storage[op->dst]))) continue;
         TableLoanEnd end = ends[op->dst];
         if (end.loan_drop != op || !end.source_drop) continue;
         size_t j = 0;
@@ -6703,8 +6720,11 @@ void assign_storage(Instance *fn, Program *program) {
             }
     } else if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing)
         unique_row_homes(fn, ranges, program->proof_budget, false);
-    if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing)
+    if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing) {
         unique_table_homes(fn, ranges, program->proof_budget);
+        if (!header_lists) for (int j = fn->arguments + 1; j < fn->slots; ++j)
+            header_lists |= fn->storage[j].header_list_home;
+    }
     LoopWindow *loops;
     bool leaf = true, drops = false;
     bool vectors = usage(fn, ranges, &loops, &leaf, &drops, program->arch == ARCH_AMD64 && !program->coverage);
@@ -6828,10 +6848,14 @@ void assign_storage(Instance *fn, Program *program) {
     }
     unsigned size_bytes = (unsigned)whole_slot_offset(fn->full_slots, typed_words + fn->static_text_slots);
     for (int j = 1; j < fn->slots; ++j) {
-        if (native_table_home(fn->storage[j]) && fn->storage[j].borrowed_list) {
+        bool header_alias = static_header_list_alias(fn->storage[j]);
+        if ((native_table_home(fn->storage[j]) && fn->storage[j].borrowed_list) || header_alias) {
             unsigned anchor = fn->storage[j].table_anchor;
-            if (!anchor || anchor >= (unsigned)fn->slots || !native_table_home(fn->storage[anchor]) ||
-                !fn->storage[anchor].unique_owner) fatal("invalid static table loan anchor");
+            if (!anchor || anchor >= (unsigned)fn->slots) fatal("invalid static collection loan anchor");
+            Storage owner = fn->storage[anchor];
+            if (header_alias ? !owner.header_list_home || !owner.header_list_static || owner.header_list_alias :
+                              !native_table_home(owner) || !owner.unique_owner)
+                fatal("invalid static collection loan owner");
             fn->storage[j].offset = fn->storage[anchor].offset;
             fn->storage[j].zero_offset = fn->storage[anchor].zero_offset;
             continue;
