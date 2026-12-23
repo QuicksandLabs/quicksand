@@ -223,9 +223,6 @@ def collect_fuzz_windows(logs, windows, depth):
 
 
 def balanced_phases(stages, proof, jobs, logs, env):
-    # Each ordinary shard needs one worker. Proofs use a shared exact-input
-    # cache and have very uneven durations; give their internal worker pool
-    # the whole capacity instead of leaving a serial proof lane behind.
     tested = run_phases(stages, jobs, logs, env)
     proved = run_phases([proof], 1, logs, env) if proof else True
     return tested and proved

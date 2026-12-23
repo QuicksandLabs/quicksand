@@ -203,10 +203,6 @@ def run_command(work, cache=None):
 def run_checked_command(work, cache=None):
     tool, command, _ = work
     if tool == "wp":
-        # Why3's external prover process uses an AF_UNIX server. A runner
-        # that cannot open/connect local sockets cannot run these proofs.
-        # Fail explicitly rather than timing out on every prover goal; do
-        # not skip the obligation or weaken verification of the report.
         try:
             with tempfile.TemporaryDirectory(prefix="qs-wp-") as folder:
                 address = str(Path(folder) / "socket")

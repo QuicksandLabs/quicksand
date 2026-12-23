@@ -1027,7 +1027,7 @@ static unsigned cursor(Encoder *e, Instruction *op) {
             load_scalar(e, reg, op->b);
             binary_immediate(e, reg, 0, op->cursor_bytes ? op->cursor_bytes : width, true);
         } else {
-            text_span_words(e, op->a, DX, CX);
+            text_cursor_words(e, op->a);
             if (op->op == ITER_BEGIN) copy_register(e, reg, DX, true);
             else {
                 rex(e, true, reg, DX);

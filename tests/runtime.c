@@ -1937,7 +1937,6 @@ static bool reference_boundary16(Value text, int64_t pos) {
     return pos == 0 || pos == text.length || unit_kind(read_unit16(data(text) + pos * 2)) != LOW_SURROGATE;
 }
 
-/* Test-only physical-stride reference; no sequence slice accepts a step. */
 enum { REFERENCE_REL_STEP = 1 << 12 };
 
 static int reference_view_words(State *s, Value *dst, Value *base, const int64_t *bounds, unsigned flags) {

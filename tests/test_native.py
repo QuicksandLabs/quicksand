@@ -1138,7 +1138,6 @@ consume()
         report = self.command("lower", "--no-cache").stdout
         self.assertIn(b"sum_bytes, typed argument frame ABI", report)
         self.assertIn(b"sum_wide, typed argument frame ABI", report)
-        # UTF-8 byte sum and UTF-16 code unit sum, not code point iteration.
         sample = "hé𐐨"
         raw = sample.encode()
         wide = sample.encode("utf-16-le")
@@ -1146,6 +1145,14 @@ consume()
         expected = f"{sum(raw)} {sum(units)} {sum(raw[1:])} {sum(units[1:])}\n0 0\n".encode()
         for target in ("--target=v1", "--target=v2", "--target=v3", "--target=v4"):
             self.assertEqual(self.command("run", target, stdin=raw+b"\n").stdout, expected)
+
+    def test_literal_text_cursor_uses_one_span_under_unrolling(self):
+        for lanes in (2,3,4,8):
+            with self.subTest(lanes=lanes):
+                self.output(f"""
+unroll({lanes}) for c in "abc" {{ print(c) }}
+unroll({lanes}) for c in utf16("é😀") {{ print(c) }}
+""", "97\n98\n99\n233\n55357\n56832\n")
 
     def test_native_text_unit_edit(self):
         self.source("""

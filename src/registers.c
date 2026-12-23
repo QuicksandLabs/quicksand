@@ -1032,7 +1032,7 @@ static TextOrigin *text_origins(Instance *i, bool text_views) {
         else origins[j].blocked = true;
     }
     for (Instruction *op = i->first; op; op = op->next) {
-        if (!op->dst || op->op == DROP || op->op >= KEEP_ALIVE) continue;
+        if (!op->dst || op->op == DROP || op->op >= KEEP_ALIVE || native_text_edit(i, op)) continue;
         TextOrigin *dst = origins + op->dst;
         if (text_alias_shape(op)) {
             dst->defined = true;
@@ -1041,8 +1041,6 @@ static TextOrigin *text_origins(Instance *i, bool text_views) {
                    text_views)) {
             dst->defined = true;
             text_origin_link(origins, op->a, op->dst);
-        } else if (native_text_edit(i, op)) {
-            /* preserves the existing whole text */
         } else if (text_result_call(op)) {
             dst->defined = dst->whole = dst->result = true;
         } else if (op->op == TEXT || op->op == TEXT16 || native_text_transform(i, op) || native_repeat(i, op) || native_replace(i, op) ||

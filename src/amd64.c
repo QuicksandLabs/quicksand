@@ -365,7 +365,7 @@ static void literal_units(Encoder *e, unsigned reg, const char *text, size_t n, 
     text_reference(e, reg, text_data(e, text, n, width));
 }
 
-static void whole_text_address(Encoder *e, unsigned reg, int slot) {
+static void literal_text_address(Encoder *e, unsigned reg, int slot, bool header) {
     if (!e->literal_offsets)
         e->literal_offsets = allocate((size_t)e->function->slots * sizeof(*e->literal_offsets));
     size_t *offset = e->literal_offsets + slot;
@@ -373,7 +373,11 @@ static void whole_text_address(Encoder *e, unsigned reg, int slot) {
         Instruction *literal = e->function->storage[slot].literal;
         *offset = text_data(e, literal->text, literal->imm, literal->op == TEXT16 ? 2 : 1);
     }
-    text_reference(e, reg, *offset - sizeof(uint64_t));
+    text_reference(e, reg, *offset - (header ? sizeof(uint64_t) : 0));
+}
+
+static void whole_text_address(Encoder *e, unsigned reg, int slot) {
+    literal_text_address(e, reg, slot, true);
 }
 
 static bool text_range_home(Storage slot) {
@@ -425,6 +429,13 @@ void text_span_words(Encoder *e, int slot, unsigned pointer, unsigned length) {
         encode(e, 0x48, 0x83, 0xc0 | pointer, TEXT_PREFIX);
         mark(e, empty);
     }
+}
+
+void text_cursor_words(Encoder *e, int slot) {
+    if (e->function->storage[slot].text_home == TEXT_HOME_LITERAL) {
+        literal_text_address(e, DX, slot, false);
+        load_constant(e, CX, e->function->storage[slot].literal->imm);
+    } else text_span_words(e, slot, DX, CX);
 }
 
 static void borrowed_span_pointer(Encoder *e, int slot) {

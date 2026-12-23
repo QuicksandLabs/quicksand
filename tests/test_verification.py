@@ -411,7 +411,6 @@ class Verification(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn("Why3 local socket unavailable", "\n".join(log))
             runner.assert_not_called()
-            # This is not a successful WP report.
             self.assertFalse(verified("wp", "\n".join(log)))
 
     def test_runner_checks_status_and_report(self):
