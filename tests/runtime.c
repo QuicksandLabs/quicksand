@@ -1240,6 +1240,38 @@ static void native_cases(State *s) {
     }
 }
 
+static void native_text_copies(State *s) {
+    static const unsigned char raw[] = {'a', 0, 'b', 'c'};
+    static const uint16_t wide[] = {'x', 0xd83d, 0xde00, 'y'};
+    for (unsigned width = 1; width <= 2; ++width) {
+        int (*copy)(State *, unsigned char **, const unsigned char *, size_t) =
+            width == 1 ? rt_clone_native_text : rt_clone_native_text16;
+        const unsigned char *data = width == 1 ? raw : (const unsigned char *)wide;
+        unsigned char *header = NULL, *snapshot = NULL;
+        assert(copy(s, &header, data, 4) == OK);
+        const unsigned char *part = whole_text_chars(header) + width;
+        assert(copy(s, &snapshot, part, 2) == OK);
+        assert(whole_text_length(snapshot) == 2);
+        assert(!memcmp(whole_text_chars(snapshot), data + width, 2 * width));
+        assert(!memcmp(whole_text_chars(header), data, 4 * width));
+        assert(whole_text_owner(snapshot) != whole_text_owner(header));
+        size_t used = s->heap, limit = *heap_limit(s);
+        unsigned char *saved = snapshot;
+        *heap_limit(s) = used;
+        assert(copy(s, &snapshot, part, 2) == ERROR && s->problem == E_MEMORY);
+        assert(snapshot == saved && s->heap == used);
+        rt_catch(s, NULL);
+        *heap_limit(s) = limit;
+        assert(copy(s, &header, part, 2) == OK);
+        assert(!memcmp(whole_text_chars(header), data + width, 2 * width));
+        assert(!memcmp(whole_text_chars(snapshot), data + width, 2 * width));
+        assert(width == 2 ? !read_unit16(whole_text_chars(header) + 4) : !whole_text_chars(header)[2]);
+        rt_drop_whole_text(&snapshot);
+        rt_drop_whole_text(&header);
+        assert(!s->heap);
+    }
+}
+
 static void native_reversals(State *s) {
     static const uint32_t alphabet[] = {'a', 0, 0x7ff, 0x800, 0x301, 0x1f600, 0x10ffff};
     for (unsigned mode = 0; mode < 3; ++mode) {
@@ -3757,6 +3789,7 @@ int main(void) {
     native_wide_views(&s);
     native_cases(&s);
     native_reversals(&s);
+    native_text_copies(&s);
     native_validation(&s);
     native_trims(&s);
     native_replacements(&s);
