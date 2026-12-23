@@ -1,5 +1,6 @@
 #include "runtime.h"
 #include "slice_layout.h"
+#include "text_edit.h"
 
 int compare_value(Type t, Value a, Value b) {
     if (!sequence(t)) return compare_numbers(t, a.bits, b.bits);
@@ -356,21 +357,6 @@ int rt_stream(State *s, Value *base, Value *value, Value *index, unsigned flags)
     return rt_stream_bits(s, base, value->bits, index->bits, flags);
 }
 
-static inline bool utf8_edit_span(const unsigned char *data, int64_t length, int64_t stride,
-                                  int64_t pos, unsigned char byte) {
-    if (data[pos * stride] < 128) return byte < 128;
-    int64_t start = pos;
-    while (start > 0 && pos - start < 3 && (data[start * stride] & 192) == 128) --start;
-    unsigned char scalar[4];
-    size_t n = (size_t)(length - start);
-    if (n > sizeof(scalar)) n = sizeof(scalar);
-    size_t index = (size_t)(pos - start);
-    if (index >= n) return false;
-    for (size_t i = 0; i < n; ++i) scalar[i] = data[(start + (int64_t)i) * stride];
-    size_t original = scalar_width(scalar, n);
-    scalar[index] = byte;
-    return index < original && scalar_width(scalar, n) == original;
-}
 
 int rt_text_set(State *s, Value *base, Value *value, Value *index, unsigned flags) {
     int64_t pos = offset(*base, *index, flags);
@@ -392,7 +378,7 @@ int rt_set16(State *s, Value *base, Value *value, Value *index, unsigned flags) 
     uint16_t existing = read_unit16(data(*base) + 2 * pos);
     uint16_t next = (uint16_t)value->bits;
     if (existing == next) return OK;
-    if (unit_kind(existing) != unit_kind(next)) return failure(s, E_ENCODING);
+    if (!utf16_edit_unit(existing, next)) return failure(s, E_ENCODING);
     if (!reserve_units(s, base, (size_t)base->length, (size_t)base->length, 2)) return failure(s, E_MEMORY);
     store_unit16(data(*base) + 2 * pos, next);
     terminate_units(*base, 2);
@@ -433,7 +419,7 @@ int rt_set_whole_text16(State *s, unsigned char **header, uint64_t value, uint64
     uint16_t existing = read_unit16(whole_text_chars(*header) + pos * 2);
     uint16_t next = (uint16_t)value;
     if (existing == next) return OK;
-    if (unit_kind(existing) != unit_kind(next)) return failure(s, E_ENCODING);
+    if (!utf16_edit_unit(existing, next)) return failure(s, E_ENCODING);
     if (!reserve_whole_text16(s, header, length, length)) return failure(s, E_MEMORY);
     store_unit16(whole_text_chars(*header) + pos * 2, next);
     return OK;

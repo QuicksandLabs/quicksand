@@ -289,7 +289,7 @@ bench-compile: qs
 
 RUNTIME_TEST = tests/runtime.c tests/tables.c tests/samples.c tests/trial.c tests/foreign.c $(wildcard runtime/*.c) src/number_text.c runtime/linux.S
 
-RUNTIME_HEADERS = $(wildcard runtime/*.h) src/parallel.h src/table_layout.h src/row_layout.h src/number_text.h src/unicode.h src/search.h src/heap_layout.h \
+RUNTIME_HEADERS = $(wildcard runtime/*.h) src/parallel.h src/table_layout.h src/row_layout.h src/number_text.h src/unicode.h src/text_edit.h src/search.h src/heap_layout.h \
 	src/types.h src/numeric.h src/native_fma.h src/native_integer.h src/native_machine.h src/cpu.h src/sample_layout.h \
 	src/trial_layout.h src/foreign.h src/task_layout.h
 
