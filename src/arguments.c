@@ -1,5 +1,6 @@
 #include "arguments.h"
 #include "context.h"
+#include "principal_spread.h"
 #include <string.h>
 
 bool next_argument(Check *s, Arguments *args, const Param *rest) {
@@ -76,10 +77,12 @@ static Extra *extra_slot(Extras *extra, Token *site, Token *name) {
     for (int i = 0; name && i < extra->count; ++i) {
         Extra *item = extra->items + i;
         if (!is(name, item->name->text)) continue;
-        if (!item->spread) error(site, "parameter '%s' supplied twice", name->text);
+        if (rest_slot_action((unsigned)i, (unsigned)extra->count, MAX_ARGS, item->spread) == REST_DUPLICATE)
+            error(site, "parameter '%s' supplied twice", name->text);
         return item;
     }
-    if (extra->count == MAX_ARGS) error(site, "too many arguments after spreading");
+    if (rest_slot_action((unsigned)extra->count, (unsigned)extra->count, MAX_ARGS, false) != REST_APPEND)
+        error(site, "too many arguments after spreading");
     if (extra->count == extra->capacity) {
         extra->capacity = extra->capacity ? 2 * extra->capacity : 4;
         Extra *items = allocate((size_t)extra->capacity * sizeof(*items));

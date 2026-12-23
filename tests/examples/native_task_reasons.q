@@ -1,4 +1,5 @@
 // TARGETS: x86-64
+// EXPECT: divide: no alloc
 noinline divide(int n, int d) { return floordiv(n, d) }
 noinline detail(int n) { if n < 0 { panic("worker detail") }; return n }
 noinline relay(int n) { return detail(n) }

@@ -678,4 +678,11 @@ theorem taskReasonPayloadAfterResult (arguments results wordBytes : Nat)
     (arguments + index + 1) * wordBytes ≤ (arguments + results) * wordBytes :=
   Nat.mul_le_mul_right wordBytes (by omega)
 
+theorem restSlotReplacementPreservesBound (position count limit : Nat)
+    (existing : position < count) (capacity : count ≤ limit) :
+    position < limit := by omega
+
+theorem restSlotAppendPreservesBound (count limit : Nat) (room : count < limit) :
+    count < limit ∧ count + 1 ≤ limit := by omega
+
 end Quicksand

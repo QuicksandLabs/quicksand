@@ -19,5 +19,14 @@ int main(void) {
             assert(before + i >= before && before + i < n - after);
         }
     } else assert(count == 0x5a);
+    unsigned limit = nondet_uint(), slots = nondet_uint(), position = nondet_uint();
+    bool spread = nondet_uint() != 0;
+    __ESBMC_assume(slots <= limit);
+    RestSlotAction action = rest_slot_action(position, slots, limit, spread);
+    assert((action == REST_REPLACE) == (position < slots && spread));
+    assert((action == REST_DUPLICATE) == (position < slots && !spread));
+    assert((action == REST_APPEND) == (position == slots && slots < limit));
+    if (action == REST_REPLACE) assert(position < limit);
+    if (action == REST_APPEND) assert(position < limit && slots + 1 <= limit);
     return 0;
 }

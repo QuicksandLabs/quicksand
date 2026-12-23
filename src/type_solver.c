@@ -1345,12 +1345,33 @@ static bool application_has_spread(const TypeTerm *term) {
     return false;
 }
 
+bool type_tuple_lower(TypeSolver *s, TypeTermId id, TypeTermId *tuple) {
+    const TypeSlot *slot = &s->nodes[id];
+    if (slot->term.kind == TUPLE_SHAPE) {
+        *tuple = id;
+        return true;
+    }
+    if (slot->term.kind != VARIABLE_SHAPE) return false;
+    bool found = false;
+    for (unsigned edge = slot->incoming; edge; edge = s->edges[edge].next_in) {
+        if (++s->work > SOLVER_WORK) error(s->edges[edge].site, "type solver work limit reached");
+        TypeTermId lower = s->edges[edge].lower;
+        const TypeTerm *term = &s->nodes[lower].term;
+        if (term->kind == VARIABLE_SHAPE || (term->kind == ATOM_SHAPE && term->atom == NEVER)) continue;
+        if (term->kind != TUPLE_SHAPE || (found && lower != *tuple)) return false;
+        *tuple = lower;
+        found = true;
+    }
+    return found;
+}
+
 static bool spread_application_grounded(TypeSolver *s, const TypeTerm *term) {
     for (unsigned j = 0; j < term->count; ++j) {
         if (!term->call_arguments[j].spread) continue;
         TypeTermId id = type_arguments_of(term)[j];
         const TypeTerm *value = type_term(s, id);
-        if (value->kind != TUPLE_SHAPE && value->kind != LIST_SHAPE && !type_single_atom(s, id))
+        TypeTermId tuple;
+        if (value->kind != LIST_SHAPE && !type_tuple_lower(s, id, &tuple) && !type_single_atom(s, id))
             return false;
     }
     return true;

@@ -143,6 +143,7 @@ TypeTermId type_task_shape(TypeSolver *s, TypeTermId result, EffectRowId effects
 TypeTermId type_predicate_join(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site);
 TypeTermId type_generator_sum(TypeSolver *s, TypeTermId item, EffectRowId effects, Module *module, Token *site);
 TypeTermId type_range_operation(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site);
+bool type_tuple_lower(TypeSolver *s, TypeTermId id, TypeTermId *tuple);
 TypeTermId type_tuple_shape(TypeSolver *s, const TypeTermId *fields, unsigned count, Token *site);
 TypeTermId type_output_tuple_shape(TypeSolver *s, const TypeTermId *fields, Token *const *names, unsigned count, Token *site);
 TypeTermId type_positional_spread_shape(TypeSolver *s, const TypeTermId *fields, unsigned count, Token *site);

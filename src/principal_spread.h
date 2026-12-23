@@ -12,4 +12,11 @@ static inline bool principal_spread_arity(unsigned visible, unsigned before, uns
     *count = visible - before - after;
     return true;
 }
+typedef enum { REST_REPLACE, REST_APPEND, REST_DUPLICATE, REST_LIMIT } RestSlotAction;
+
+static inline RestSlotAction rest_slot_action(unsigned position, unsigned count, unsigned limit, bool from_spread) {
+    if (position < count) return from_spread ? REST_REPLACE : REST_DUPLICATE;
+    return position == count && count < limit ? REST_APPEND : REST_LIMIT;
+}
+
 #endif

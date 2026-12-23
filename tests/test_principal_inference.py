@@ -1899,6 +1899,54 @@ print(spread())
         self.assertEqual(self.command("run", "--check-principal", "spread").stdout, b"4\n")
         self.assertEqual(self.command("run", "--check-principal", "first").stdout, b"4\n")
 
+    def test_untyped_rest_and_keyword_fields_principal_shapes(self):
+        source = """
+pack(...args) { return args }
+relay(...args) { return pack(...args) }
+choose(..kw opts) { return opts.x }
+forward(..kw opts) { return choose(...opts) }
+mixed(...args, bool flag=false, ..kw opts) { return args,flag,opts }
+run(x) {
+    a=pack(x,"tag")
+    b=relay(x,true)
+    c=choose(x=7)
+    d=forward(x=x)
+    e=mixed(x,"text",flag=true,...(width=2,height=3),width=x)
+    return a,b,c,d,e
+}
+"""
+        report=self.report(source,"run").stdout
+        self.assertNotIn(b"deferred spread",report)
+        self.assertIn(b"(t0, str)",report)
+        self.assertIn(b"(x: t0)",report)
+        self.assertIn(b"(width: t0, height: int)",report)
+        self.assertEqual(report,self.command("lower","--principal","run","--no-cache","-j4").stdout)
+        self.source(source+"print(run(5))")
+        expected=b"((5, tag), (5, true), 7, 5, ((5, text), true, (width=5, height=3)))\n"
+        self.assertEqual(self.command("run","--check-principal","run").stdout,expected)
+
+    def test_untyped_rest_and_keyword_call_shapes_are_independent(self):
+        source = """
+pack(...args) { return args }
+opts(..kw fields) { return fields }
+invoke(f,value) { return f(value,flag=true) }
+mixed(...args,..kw fields) { return args,fields }
+run() { return pack(),pack(1,"s"),opts(),opts(value=3),invoke(mixed,7) }
+"""
+        self.assertIn(b"run() ->",self.report(source,"run").stdout)
+        self.source(source+"print(run())")
+        self.assertEqual(self.command("run","--check-principal","run").stdout,
+                         b"((), (1, s), (), (value=3,), ((7,), (flag=true,)))\n")
+
+    def test_untyped_rest_and_keyword_call_reject_invalid_spreads(self):
+        for source,diagnostic in (
+            ("f(..kw opts) { return opts.x }\nwrong() { return f(y=1) }", b"tuple requires field 'x'"),
+            ("f(..kw opts) { return opts }\nwrong() { return f(x=1,x=2) }", b"supplied twice"),
+            ("f(...args) { return args }\nwrong() { return f(...[1,2]) }", b"spread"),
+            ("f(...args) { return args }\nwrong() { return f(label=1) }", b"unknown argument"),
+        ):
+            self.assertIn(diagnostic,self.report(source,"wrong",1).stderr)
+
     def test_principal_spread_from_values_and_typed_rest(self):
         source = """
 sum_rest(int ...xs) { return xs.sum() }

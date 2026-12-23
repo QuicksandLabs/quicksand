@@ -259,6 +259,14 @@ static TypeTermId principal_argument(Inference *s, Function *f, TypeTermId calle
 
 typedef struct {
     TypeTermId values[MAX_ARGS];
+    Token *names[MAX_ARGS];
+    bool from_spread[MAX_ARGS];
+    unsigned count;
+} PrincipalExtras;
+
+typedef struct {
+    TypeTermId values[MAX_ARGS];
+    PrincipalExtras *positional, *keywords;
     bool filled[MAX_ARGS], from_spread[MAX_ARGS];
     Token *sites[MAX_ARGS];
     Type rest_hint;
@@ -326,8 +334,33 @@ static void rest_literal_hint(Inference *s, PrincipalArguments *actual, TypeTerm
     type_require_store(s->solver, value, expected, site);
 }
 
+static void put_extra_argument(PrincipalExtras **slot, TypeTermId term, Token *name, Token *site, bool spread) {
+    if (!*slot) *slot = allocate(sizeof(**slot));
+    PrincipalExtras *extras = *slot;
+    unsigned j = 0;
+    if (name) {
+        for (; j < extras->count; ++j) {
+            if (!is(name, extras->names[j]->text)) continue;
+            break;
+        }
+    } else j = extras->count;
+    RestSlotAction action = rest_slot_action(j, extras->count, MAX_ARGS,
+                                             j < extras->count && extras->from_spread[j]);
+    if (action == REST_DUPLICATE) error(site, "parameter '%s' supplied twice", name->text);
+    if (action == REST_LIMIT) error(site, "too many arguments after spreading");
+    if (action == REST_APPEND) ++extras->count;
+    extras->values[j] = term;
+    extras->names[j] = name;
+    extras->from_spread[j] = spread;
+}
+
 static void put_term_argument(Inference *s, Function *f, TypeTermId callee, PrincipalArguments *actual,
-                              int position, TypeTermId term, Token *site, bool named_spread) {
+                              int position, TypeTermId term, Token *name, Token *site, bool named_spread) {
+    if (f->params[position].rest == POSITIONAL_REST || f->params[position].rest == KEYWORD_REST) {
+        PrincipalExtras **slot = f->params[position].rest == KEYWORD_REST ? &actual->keywords : &actual->positional;
+        put_extra_argument(slot, term, name, site, named_spread);
+        return;
+    }
     if (f->params[position].rest == TYPED_REST) {
         TypeTermId list = type_arguments_of(type_term(s->solver, callee))[position];
         TypeTermId expected = rest_element(s, list, site);
@@ -366,22 +399,29 @@ static void put_argument(Inference *s, const PrincipalScope *scope, Function *f,
         for (Node *item = value->a; item; item = item->next) ++length;
         term = type_fixed_list(s->solver, term, type_size(s->solver, length, site), site);
     }
-    put_term_argument(s, f, callee, actual, position, term, site, spread && name);
+    put_term_argument(s, f, callee, actual, position, term, name, site, spread && name);
 }
 
 static bool put_tuple_spread(Inference *s, Function *f, TypeTermId callee, PrincipalArguments *actual,
                              TypeTermId spread, Token *site) {
-    const TypeTerm *term = type_term(s->solver, spread);
-    if (term->kind == TUPLE_SHAPE) {
+    TypeTermId witness;
+    if (type_tuple_lower(s->solver, spread, &witness)) {
+        const TypeTerm *term = type_term(s->solver, witness);
         unsigned count = term->count;
         TypeTermId fields[MAX_ARGS];
         Token *const *names = term->tuple_names;
         if (count > MAX_ARGS) error(site, "too many spread arguments");
         for (unsigned j = 0; j < count; ++j) fields[j] = type_arguments_of(term)[j];
+        if (witness != spread) {
+            for (unsigned j = 0; j < count; ++j) fields[j] = type_variable(s->solver, site);
+            TypeTermId requirement = names ? type_named_tuple_shape(s->solver, fields, names, count, site) :
+                                              type_positional_spread_shape(s->solver, fields, count, site);
+            type_require_subtype(s->solver, spread, requirement, site);
+        }
         for (unsigned j = 0; j < count; ++j) {
             Token *name = names ? names[j] : NULL;
             int position = argument_position(f, actual, name, site);
-            put_term_argument(s, f, callee, actual, position, fields[j], site, name != NULL);
+            put_term_argument(s, f, callee, actual, position, fields[j], name, site, name != NULL);
         }
         return true;
     }
@@ -392,7 +432,7 @@ static bool put_tuple_spread(Inference *s, Function *f, TypeTermId callee, Princ
         Field *field = &tuple->fields[j];
         int position = argument_position(f, actual, field->name, site);
         TypeTermId item = type_atom(s->solver, field->type, site);
-        put_term_argument(s, f, callee, actual, position, item, site, field->name != NULL);
+        put_term_argument(s, f, callee, actual, position, item, field->name, site, field->name != NULL);
     }
     return true;
 }
@@ -413,6 +453,13 @@ static unsigned finish_term_arguments(Inference *s, const PrincipalScope *scope,
             actual->values[j] = type_arguments_of(type_term(s->solver, callee))[j];
             type_effect_add(s->solver, actual->effects, 0, true);
         }
+        if (f->params[j].rest == POSITIONAL_REST || f->params[j].rest == KEYWORD_REST) {
+            const PrincipalExtras *extras = f->params[j].rest == KEYWORD_REST ? actual->keywords : actual->positional;
+            actual->filled[j] = true;
+            actual->sites[j] = site;
+            actual->values[j] = type_named_tuple_shape(s->solver, extras ? extras->values : NULL,
+                                                       extras ? extras->names : NULL, extras ? extras->count : 0, site);
+        }
         if (!actual->filled[j]) {
             Param *param = &f->params[j];
             if (!param->value) error(site, "missing argument '%s'", param->name->text);
@@ -427,7 +474,7 @@ static unsigned finish_term_arguments(Inference *s, const PrincipalScope *scope,
                 for (Node *item = param->value->a; item; item = item->next) ++length;
                 value = type_fixed_list(s->solver, value, type_size(s->solver, length, param->name), param->name);
             }
-            put_term_argument(s, f, callee, actual, j, value, param->name, false);
+            put_term_argument(s, f, callee, actual, j, value, NULL, param->name, false);
         }
         TypeTermId formal = type_arguments_of(type_term(s->solver, callee))[j];
         if (f->params[j].rest != TYPED_REST) {
@@ -456,7 +503,8 @@ static bool put_spread_requirement(Inference *s, Function *f, TypeTermId callee,
                                    PrincipalArguments *actual, TypeTermId spread, Token *site,
                                    unsigned trailing, bool exact_trailing) {
     if (put_tuple_spread(s, f, callee, actual, spread, site)) return true;
-    if (f->rest && actual->position >= f->rest - 1 && !actual->named) {
+    if (f->rest && f->params[f->rest - 1].rest == TYPED_REST &&
+        actual->position >= f->rest - 1 && !actual->named) {
         TypeTermId formal = type_arguments_of(type_term(s->solver, callee))[f->rest - 1];
         TypeTermId item = rest_element(s, formal, site);
         TypeTermId requirement = type_rest_spread(s->solver, formal, item,
@@ -467,7 +515,7 @@ static bool put_spread_requirement(Inference *s, Function *f, TypeTermId callee,
     }
     // The remaining tuple arity is known only when every parameter is
     // mandatory and the suffix has a definite number of positional items.
-    if (!f->rest && !actual->named && exact_trailing) {
+    if (!f->rest && !f->keywords && !actual->named && exact_trailing) {
         int visible = f->count - f->captures;
         unsigned remaining;
         bool exact = actual->position <= visible;
@@ -478,7 +526,7 @@ static bool put_spread_requirement(Inference *s, Function *f, TypeTermId callee,
             for (unsigned j = 0; j < remaining; ++j) {
                 items[j] = type_variable(s->solver, site);
                 int position = argument_position(f, actual, NULL, site);
-                put_term_argument(s, f, callee, actual, position, items[j], site, false);
+                put_term_argument(s, f, callee, actual, position, items[j], NULL, site, false);
             }
             TypeTermId tuple = type_positional_spread_shape(s->solver, items, remaining, site);
             type_require_subtype(s->solver, spread, tuple, site);
@@ -490,8 +538,6 @@ static bool put_spread_requirement(Inference *s, Function *f, TypeTermId callee,
 
 static unsigned named_arguments(Inference *s, const PrincipalScope *scope, Function *f, TypeTermId callee,
                                 Node *call, TypeTermId *args, unsigned depth, const PrincipalCallable *closure) {
-    if (f->keywords || (f->rest && f->params[f->rest - 1].rest != TYPED_REST))
-        unsupported(call->token, "this kind of rest arguments in principal inference");
     PrincipalArguments actual = {.effects = scope->effects};
     for (Node *arg = call->b; arg; arg = arg->next) {
         if (arg->mode) unsupported(arg->token, "these argument qualifiers in principal inference");
@@ -500,7 +546,7 @@ static unsigned named_arguments(Inference *s, const PrincipalScope *scope, Funct
             for (int j = 0; j < f->count; ++j)
                 if (f->params[j].atomic) unsupported(arg->token, "an argument spread on an atomic borrow call");
             if (arg->name) unsupported(arg->token, "a named spread in principal inference");
-            if (value->a->kind == TUPLE || (f->rest && value->a->kind == ARRAY &&
+            if (value->a->kind == TUPLE || (f->rest && f->params[f->rest - 1].rest == TYPED_REST && value->a->kind == ARRAY &&
                 actual.position >= f->rest - 1)) {
                 for (Node *item = value->a->a; item; item = item->next) {
                     Node *expression = value->a->kind == TUPLE ? item->a : item;
@@ -1135,8 +1181,7 @@ static unsigned application_arguments(Inference *s, const PrincipalScope *scope,
 
 static bool deferred_named_spread(const PrincipalScope *scope, const Function *f, Node *call,
                                   const PrincipalCallable *closure) {
-    if (f->keywords || (f->captures && !closure) || (f->rest && f->params[f->rest - 1].rest != TYPED_REST))
-        return false;
+    if (f->captures && !closure) return false;
     for (const PrincipalScope *p = scope; p; p = p->parent)
         if (p->function == f) return false;
     for (int j = 0; j < f->count; ++j)
@@ -2995,8 +3040,7 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
     for (int j = 0; j < f->count; ++j) {
         Param *a = &f->params[j];
         if ((a->type && !a->atomic && !principal_atom(a->type) && !callable_view_rule(a->type)) ||
-            (a->reference && !(a->captured && captures && !capture_writable)) ||
-            (a->rest && a->rest != TYPED_REST))
+            (a->reference && !(a->captured && captures && !capture_writable)))
             unsupported(a->name, "this parameter in principal inference");
         const TypePattern pattern = f->scheme ? f->scheme->parameters[j] : (TypePattern){0};
         if (j >= visible) scope.parameters[j] = captures[j - visible];
@@ -3223,8 +3267,6 @@ static bool infer_callable_application(void *context, TypeTermId arrow, TypeTerm
     PrincipalCallable *closure = known_callable(s, arrow);
     if (!closure) return false;
     Function *f = closure->function;
-    if (f->keywords || (f->rest && f->params[f->rest - 1].rest != TYPED_REST))
-        unsupported(site, "this higher-order callable rest layout in principal inference");
     TypeTerm call = *type_term(s->solver, application);
     TypeTermId fresh = closure->called ? infer_function(s, f, NULL, 0, closure->captures, closure->writable) : arrow;
     closure->called = true;
@@ -3254,7 +3296,7 @@ static bool infer_callable_application(void *context, TypeTermId arrow, TypeTerm
         int position = argument_position(f, &actual, arg.name, arg.site);
         if (f->params[position].atomic)
             unsupported(arg.site, "this higher-order atomic argument in principal inference");
-        put_term_argument(s, f, fresh, &actual, position, type_arguments_of(&call)[j], arg.site, arg.named_spread);
+        put_term_argument(s, f, fresh, &actual, position, type_arguments_of(&call)[j], arg.name, arg.site, arg.named_spread);
     }
     TypeTermId args[MAX_ARGS];
     unsigned count = finish_term_arguments(s, NULL, f, fresh, &actual, site, args, 0, closure);
