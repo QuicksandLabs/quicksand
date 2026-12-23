@@ -3144,6 +3144,31 @@ static unsigned symbolic_fixed_binding(void *state, const FlowBinding *locals, N
     return storage;
 }
 
+/* Resolve an implicit receiver field only at its write site. Ordinary
+ * methods have a local receiver, unlike explicit read-only members and
+ * linear/view receivers. Avoid imposing writable rights on unrelated fields
+ * of methods that only observe their receiver. */
+static bool symbolic_receiver_storage(SymbolicDriver *driver, Token *site, FlowBinding *binding) {
+    PrincipalScope *scope = &driver->scope;
+    Function *f = scope->function;
+    if (!instance_method(f) || !f->count || f->member ||
+        linear(f->receiver->type) || f->receiver->view_of) return false;
+    for (int j = 0; j < f->receiver->count; ++j) {
+        Field *field = &f->receiver->fields[j];
+        if (!is(site, field->name->text)) continue;
+        if (field->merged || (private_name(field->name) && field->scope != f->module)) return false;
+        bool writable = !constant_name(field->name);
+        TypeSolver *solver = driver->inference->solver;
+        unsigned storage = type_variable(solver, site);
+        unsigned access = type_field(solver, field->name, f->module, storage, writable);
+        type_require_subtype(solver, scope->parameters[0], access, site);
+        *binding = (FlowBinding){.name = field->name, .type = storage, .writable = writable,
+                                 .fixed = field->shape != 0};
+        return true;
+    }
+    return false;
+}
+
 /* Ordinary value parameters have lexical storage of their instantiated
  * argument type. Assignment constrains that same storage rather than
  * declaring a fresh local or silently switching to the concrete join. */
@@ -3152,7 +3177,8 @@ static bool symbolic_parameter_storage(void *state, Token *site, FlowBinding *bi
     PrincipalScope *scope = &driver->scope;
     Function *f = scope->function;
     int at = scope_parameter(f, site);
-    if (at < 0 || at >= f->count - f->captures) return false;
+    if (at < 0) return symbolic_receiver_storage(driver, site, binding);
+    if (at >= f->count - f->captures) return false;
     Param *parameter = &f->params[at];
     if (parameter->atomic || parameter->reference || parameter->captured || parameter->rest != FIXED_PARAMETER ||
         constant_name(parameter->name) || (f->parallel && parameter->name != f->parallel->output) ||
@@ -3227,7 +3253,11 @@ static bool symbolic_write_place(void *state, const FlowBinding *locals, Node *n
         const FlowBinding *local = local_binding(locals, root->token);
         if (local && local->table_value)
             unsupported(root->token, "this nested write into an iterated dictionary value in principal inference");
-        if ((local && !local->writable) || (!local && scope_parameter(scope.function, root->token) < 0))
+        FlowBinding receiver_field;
+        bool implicit_field = !local && scope_parameter(scope.function, root->token) < 0 &&
+                              symbolic_receiver_storage(s, root->token, &receiver_field);
+        if ((local && !local->writable) || (implicit_field && !receiver_field.writable) ||
+            (!local && scope_parameter(scope.function, root->token) < 0 && !implicit_field))
             unsupported(root->token, root != n->a && n->a->kind == INDEX ?
                 "this indexed assignment target in principal inference" : "this immutable place in principal inference");
     } else if (root->kind != DEREFERENCE) {

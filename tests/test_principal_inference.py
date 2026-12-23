@@ -1476,6 +1476,30 @@ identity(bool x) { return x }
         invalid = self.report(parts + "bad() { let x = 3; return narrow(x) }", "bad", 1)
         self.assertIn(b"incompatible types in algebraic inference", invalid.stderr)
 
+    def test_implicit_receiver_writes_constrain_only_the_target_fields(self):
+        self.source("""
+struct Tile {
+    int xs[3]
+    int x
+    update(int n) { xs[0] = n; x += n; return xs[0] + x }
+    read() { return xs[1] + x }
+}
+run() {
+    t = Tile([1,2,3], 10)
+    updated = t.update(9)
+    return updated, t.xs[0], t.x, t.read()
+}
+print(run())
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"(28, 9, 19, 21)\n")
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        self.source("struct Cell { int8 x; bad() { x = 300; return x } }\nc = Cell(1)\nprint(c.bad())")
+        self.assertIn(b"literal does not fit int8",
+                      self.command("run", "--require-algebraic-result", status=1).stderr)
+
     def test_iteration_value_bindings_keep_their_types_when_updated(self):
         self.source("""
 noinline walk(int8 lo, int8 hi) {
