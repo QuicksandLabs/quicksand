@@ -832,3 +832,6 @@ theorem textViewListAppendPayload (count : Nat) :
 
 theorem textViewListAddressBounds (count index : Nat) (inside : index < count) :
     16 + 16 * index + 16 ≤ 16 + 16 * count := by omega
+
+theorem intervalMembershipNegated (x low high : Int) :
+    ¬ (low ≤ x ∧ x ≤ high) ↔ x < low ∨ high < x := by omega

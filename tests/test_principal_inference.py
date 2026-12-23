@@ -6,6 +6,75 @@ class PrincipalInference(CompilerCase):
         self.source(source)
         return self.command("lower", "--principal", name, status=status)
 
+    def test_range_membership_uses_two_comparison_constraints(self):
+        source = """
+between(x,lo,hi) { return x in lo..hi }
+price(int age) { return 2 if age in 0..12 else 7 }
+print(between(3,1,4),between(1.5,1.0,2.0),between(4,5,2),price(8))
+"""
+        for name in ("between", "price"):
+            self.assertIn(b"bool", self.report(source,name).stdout)
+            self.assertEqual(self.command("run","--check-principal",name).stdout,b"true true false 2\n")
+        self.assertIn(b"membership does not chain",self.report("bad() { return 2 in 1..3 in [true] }","bad",1).stderr)
+
+    def test_contains_method_membership_uses_method_inference(self):
+        source = """
+dataclass Span { int lo; int hi
+    contains(int v) { return lo <= v && v < hi }
+}
+dataclass Grid { int w; int h
+    contains((int,int) p) { return p.0 in 0..w-1 && p.1 in 0..h-1 }
+}
+has(c,x) { return x in c }
+test_span(Span s,int n) { return has(s,n) }
+inside(Grid g,(int,int) p) { return has(g,p) }
+print(test_span(Span(2,5),3),test_span(Span(2,5),5),has([1,2],1),inside(Grid(3,2),(2,1)))
+"""
+        for name in ("has","test_span","inside"):
+            self.assertIn(b"bool",self.report(source,name).stdout)
+            self.assertEqual(self.command("run","--check-principal",name).stdout,b"true false true true\n")
+        bad = """
+class Bad { contains(int v) { return 1 } }
+wrong(Bad b,int n) { return n in b }
+"""
+        self.assertIn(b"incompatible types",self.report(bad,"wrong",1).stderr)
+
+    def test_text_and_tainted_contains_membership(self):
+        source = """
+dataclass Limit { int low
+    contains(tainted int n) { return n>=low }
+}
+has(Limit c,tainted int n) { return n in c }
+bytes(str s) { return "bc" in s && 97 in s }
+wide(utf16 s,utf16 part) { return part in s }
+print(has(Limit(2),3),bytes("abc"),wide(utf16("abc"),utf16("bc")))
+"""
+        self.assertIn(b"tainted bool",self.report(source,"has").stdout)
+        self.assertEqual(self.command("run","--check-principal","has").stdout,b"true true true\n")
+        for name in ("bytes","wide"):
+            self.assertIn(b"bool",self.report(source,name).stdout)
+            self.assertEqual(self.command("run","--check-principal",name).stdout,b"true true true\n")
+        bad="bad(utf16 s) { return \"abc\" in s }"
+        self.assertIn(b"mixing utf16",self.report(bad,"bad",1).stderr)
+
+    def test_explicit_string_formatting_in_stored_generators(self):
+        source = """
+formatted(int n) { return str(n) }
+from_view(str s) { return str(s[:]) }
+invoice(int count) {
+    let lines=("line "+str(n) for n in 1..count)
+    print(lines.next()??"empty")
+    for line in lines { print(line) }
+}
+print(formatted(12),from_view("abc"))
+invoice(3)
+"""
+        for name in ("formatted","from_view","invoice"):
+            out=self.report(source,name).stdout
+            if name=="formatted": self.assertIn(b"str",out)
+            if name=="from_view": self.assertIn(b"str_view",out)
+            self.assertEqual(self.command("run","--check-principal",name).stdout,b"12 abc\nline 1\nline 2\nline 3\n")
+
     def test_uncalled_function_keeps_both_branch_bounds(self):
         out = self.report("choose(flag, left, right) { return left if flag else right }", "choose").stdout
         self.assertEqual(out, b"choose(flag: t0, left: t1, right: t2) -> t3\n"

@@ -513,9 +513,10 @@ TypeTermId type_range_operation(TypeSolver *s, TypeTermId left, TypeTermId right
     return result;
 }
 
-TypeTermId type_format_operation(TypeSolver *s, TypeTermId value, Module *module, Token *site) {
+TypeTermId type_format_operation(TypeSolver *s, TypeTermId value, Type target, Module *module, Token *site) {
     TypeTermId result = type_operator(s, POS, value, 0, false, module, site);
     s->last_operation->formatting = true;
+    s->last_operation->cast_target = target;
     return result;
 }
 
@@ -589,6 +590,8 @@ static bool waits_for_operator(const TypeSolver *s, TypeTermId value) {
     return false;
 }
 
+static bool principal_record_item(Type type);
+
 static Type method_parameter(const TypeOperation *op, const Function *f, unsigned offset, unsigned arg) {
     Type type = f->params[offset + arg].type;
     return type || !op->requirement ? type : op->requirement->params[arg].type;
@@ -625,7 +628,8 @@ static Function *method_signature(const TypeOperation *op, Type receiver, unsign
         const Param *a = &f->params[j];
         unsigned at = j - *offset;
         Type type = method_parameter(op, f, *offset, at);
-        if (!type_atom_set(type) && !string(type) && !type_plain_list(type)) return NULL;
+        if (!type_atom_set(unqualified(type)) && !string(type) && !type_plain_list(type) &&
+            !principal_record_item(unqualified(type))) return NULL;
         if (a->rest || a->reference || a->atomic || a->shape || (j >= *offset + op->count && !a->value))
             return NULL;
         if (op->requirement) {
@@ -880,10 +884,13 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
     }
     if (op->formatting) {
         left = refined_value((Ref){.type = left}).type;
-        if (string(left)) return left;
-        if (integer(left) || floating(left) || unqualified(left) == BOOL || quantity(left)) return ASCII | (left & TAINT);
-        if (type_plain_list(left)) return STR | (left & TAINT);
-        return UNKNOWN;
+        Type formatted = UNKNOWN;
+        if (string(left)) formatted = left;
+        else if (integer(left) || floating(left) || unqualified(left) == BOOL || quantity(left)) formatted = ASCII | (left & TAINT);
+        else if (type_plain_list(left)) formatted = STR | (left & TAINT);
+        if (!formatted || !op->cast_target) return formatted;
+        Type result = op->cast_target | (left & TAINT);
+        return text_view_type(left) && text_width(left) == text_width(result) ? immutable_text_type(result) : result;
     }
     if (op->cast_target) {
         Type target = op->cast_target | (left & TAINT);
@@ -901,6 +908,18 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
     }
     left = refined_value((Ref){.type = left}).type;
     right = refined_value((Ref){.type = right}).type;
+    if (op->op == CONTAINS && string(right)) {
+        if (string(left)) {
+            if (wide_string(left) != wide_string(right))
+                error(op->site, "mixing utf16 and byte strings requires an explicit conversion");
+        } else {
+            Type target = element(right) | (left & TAINT);
+            const TypeTerm *needle = type_term(s, op->left);
+            if (needle->kind == LITERAL_SHAPE) left = parse_literal(needle->literal, target, UNKNOWN).type;
+            if (!principal_subtype(left, target, op->site)) error(op->site, "incompatible string membership element");
+        }
+        return BOOL | ((left | right) & TAINT);
+    }
     if (quantity(left) || quantity(right)) {
         bool left_literal = type_term(s, op->left)->kind == LITERAL_SHAPE;
         bool right_literal = op->binary && type_term(s, op->right)->kind == LITERAL_SHAPE;
@@ -1307,6 +1326,29 @@ static bool solve_index(TypeSolver *s, const TypeTerm *receiver, TypeTermId id, 
     }
     unsigned keys = index->count - write_value;
     if (keys != 1) error(site, "built-in indexing requires exactly one index");
+    if (member && index->scope && receiver->kind == ATOM_SHAPE && !(receiver->atom & LIST) &&
+        !pointer_type(receiver->atom) && !table_type(receiver->atom)) {
+        Record *r = record(receiver->atom);
+        if (r && !r->view_of && !r->capability && !r->callable) {
+            Token *name = allocate(sizeof(*name));
+            *name = *site;
+            name->text = "contains";
+            name->length = 8;
+            Function *f = find_method(r, name);
+            if (f && !operator_function(f) && !updates_receiver(f) && f->count == 2 &&
+                (f->module == index->scope || !private_name(f->name))) {
+                Module *scope = index->scope;
+                Type base = receiver->atom;
+                TypeTermId value = type_method_operation(s, type_atom(s, base, site), &key, 1, scope, name, site);
+                type_operator_effect_row(s, effects);
+                s->nodes[id].term.indexed = true;
+                type_require_subtype(s, value, result, site);
+                if ((base | type_single_atom(s, key)) & TAINT)
+                    type_require_subtype(s, type_atom(s, BOOL | TAINT, site), result, site);
+                return true;
+            }
+        }
+    }
     TypeTermId input = write_value ? type_arguments_of(index)[keys] : 0;
     if (table_term(receiver)) {
         index->indexed = true;
@@ -1317,6 +1359,15 @@ static bool solve_index(TypeSolver *s, const TypeTerm *receiver, TypeTermId id, 
         TypeTermId item = member ? type_boolean() : table.item;
         if (write_value) type_require_storage(s, input, item, site, STORE_ELEMENT);
         type_require_subtype(s, item, result, site);
+        return true;
+    }
+    if (member && (receiver->kind == ATOM_SHAPE || receiver->kind == LITERAL_SHAPE) && string(receiver->atom)) {
+        Type base = receiver->atom;
+        Module *scope = index->scope;
+        TypeTermId text = type_atom(s, base, site);
+        TypeTermId predicate = type_operator(s, CONTAINS, key, text, true, scope, site);
+        s->nodes[id].term.indexed = true;
+        type_require_subtype(s, predicate, result, site);
         return true;
     }
     if (!member && (receiver->kind == ATOM_SHAPE || receiver->kind == LITERAL_SHAPE) && string(receiver->atom)) {

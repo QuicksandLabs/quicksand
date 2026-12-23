@@ -198,7 +198,7 @@ TypeTermId type_method_requirement(TypeSolver *s, TypeTermId receiver, const Typ
 TypeTermId type_method_operation(TypeSolver *s, TypeTermId receiver, const TypeTermId *args,
                                  unsigned count, Module *module, Token *method, Token *site);
 TypeTermId type_cast_operation(TypeSolver *s, TypeTermId value, Type target, Module *module, Token *site);
-TypeTermId type_format_operation(TypeSolver *s, TypeTermId value, Module *module, Token *site);
+TypeTermId type_format_operation(TypeSolver *s, TypeTermId value, Type target, Module *module, Token *site);
 TypeTermId type_address_operation(TypeSolver *s, TypeTermId value, bool read_only, Module *module, Token *site);
 TypeTermId type_project_address(TypeSolver *s, TypeTermId value, TypeTermId pointer, bool indexed,
                                 bool read_only, Module *module, Token *site);

@@ -672,6 +672,7 @@ static Ref range_contains(Check *s, Node *n, Label *target, Opcode branch, int p
     jump(s, t, IF_FALSE, result.slot, done);
     emit(s, t, COPY, result.slot, below.slot, 0, BOOL);
     bind_label(s, done);
+    if (is(t, "not")) result = math_op(s, t, NOT, result, (Ref){0});
     if (target) jump_predicate(s, t, branch, n, result, target, preference);
     return result;
 }

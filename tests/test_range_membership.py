@@ -22,6 +22,17 @@ print(x in 1..10 && !(x in 6..9))
 print(say(3) in say(1)..say(2))
 """, "A B C C\ntrue false true true false\ntrue\neval 3\neval 1\neval 2\nfalse\n")
 
+    def test_negated_interval_membership(self):
+        self.output("""
+outside(int n) {
+    if n not in 1..4 { return 1 }
+    return 0
+}
+say(int v) { print("eval",v); return v }
+print(3 not in 1..4,9 not in 1..4,3 not in 6..4,outside(1),outside(5))
+print(say(3) not in say(1)..say(2))
+""", "false true true 0 1\neval 3\neval 1\neval 2\ntrue\n")
+
     def test_rejections(self):
         for source, message in [
             ('print("a" in 1..3)', "incompatible types int and str"),

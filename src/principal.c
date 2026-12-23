@@ -1440,7 +1440,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                 output = type_literal(s->solver, part);
             } else {
                 unsigned value = expression_type(s, scope, part, depth + 1);
-                output = type_format_operation(s->solver, value, scope->function->module, part->token);
+                output = type_format_operation(s->solver, value, UNKNOWN, scope->function->module, part->token);
             }
             empty = false;
             type_require_subtype(s->solver, output, result, part->token);
@@ -1494,9 +1494,20 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
     case CHAIN: {
         unsigned left = expression_type(s, scope, n->a, depth + 1);
         if (n->b->mode == CONTAINS) {
+            if (n->b->a->kind == RANGE) {
+                if (n->b->next) error(n->b->next->token, "a range membership test cannot be chained");
+                Node *range = n->b->a;
+                TypeTermId low = expression_type(s, scope, range->a, depth + 1);
+                TypeTermId high = expression_type(s, scope, range->b, depth + 1);
+                TypeTermId above = symbolic_operation(s, scope, LE, low, left, true, n->b->token);
+                TypeTermId below = symbolic_operation(s, scope, LE, left, high, true, n->b->token);
+                return type_predicate_join(s->solver, above, below, scope->function->module, n->b->token);
+            }
             unsigned right = expression_type(s, scope, n->b->a, depth + 1);
-            unsigned result = type_boolean();
-            unsigned access = type_index_shape(s->solver, left, result, false, true, scope->effects, n->token);
+            unsigned result = type_variable(s->solver, n->token);
+            type_require_subtype(s->solver, result, type_atom(s->solver, BOOL | TAINT, n->token), n->token);
+            unsigned access = type_index_shape_many(s->solver, &left, 1, result, false, true,
+                                                    scope->effects, scope->function->module, n->token);
             type_require_subtype(s->solver, right, access, n->token);
             type_effect_add(s->solver, scope->effects, 0, true);
             return result;
@@ -1669,6 +1680,15 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             TypeTermId a = expression_type(s, scope, left->a, depth + 1);
             TypeTermId b = expression_type(s, scope, right->a, depth + 1);
             return symbolic_operation(s, scope, FLOOR_DIV, a, b, true, n->token);
+        }
+        if (builtin_named(scope->function, scope->locals, n, "str") ||
+            (n->kind == CALL && n->a->kind == IDENT && n->a->type == STR)) {
+            Node *arg = n->b;
+            if (!arg || arg->next || arg->name || arg->mode)
+                error(n->token, "str expects one positional argument");
+            TypeTermId value = expression_type(s, scope, arg->a, depth + 1);
+            type_effect_add(s->solver, scope->effects, 0, true);
+            return type_format_operation(s->solver, value, STR, scope->function->module, n->a->token);
         }
         if (builtin_named(scope->function, scope->locals, n, "copy")) {
             Node *arg = n->b;
