@@ -685,4 +685,24 @@ theorem restSlotReplacementPreservesBound (position count limit : Nat)
 theorem restSlotAppendPreservesBound (count limit : Nat) (room : count < limit) :
     count < limit ∧ count + 1 ≤ limit := by omega
 
+def keywordLookup (name : Nat) : List (Nat × Nat) → Option Nat
+  | [] => none
+  | (label, value) :: tail => if label = name then some value else keywordLookup name tail
+
+def keywordFallback (name : Nat) (fields : List (Nat × Nat)) (fallback : Nat × Nat) : Nat × Nat :=
+  match keywordLookup name fields with
+  | some value => (value, 0)
+  | none => fallback
+
+theorem presentKeywordIgnoresFallback (name value : Nat) (fields : List (Nat × Nat))
+    (fallback : Nat × Nat) (present : keywordLookup name fields = some value) :
+    keywordFallback name fields fallback = (value, 0) := by simp [keywordFallback, present]
+
+theorem missingKeywordUsesFallback (name : Nat) (fields : List (Nat × Nat))
+    (fallback : Nat × Nat) (missing : keywordLookup name fields = none) :
+    keywordFallback name fields fallback = fallback := by simp [keywordFallback, missing]
+
+theorem earlierKeywordWins (name value : Nat) (tail : List (Nat × Nat)) :
+    keywordLookup name ((name, value) :: tail) = some value := by simp [keywordLookup]
+
 end Quicksand

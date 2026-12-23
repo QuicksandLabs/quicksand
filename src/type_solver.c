@@ -80,6 +80,8 @@ struct TypeSolver {
     void *overload_context;
     TypeCallableInference callable_inference;
     void *callable_context;
+    TypeKeywordFallbackInference keyword_fallback_inference;
+    void *keyword_fallback_context;
     unsigned node_count, node_capacity, edge_count, edge_capacity, variables, work;
 };
 
@@ -516,6 +518,11 @@ void type_infer_overloads(TypeSolver *s, TypeOverloadInference inference, void *
 void type_infer_callables(TypeSolver *s, TypeCallableInference inference, void *context) {
     s->callable_inference = inference;
     s->callable_context = context;
+}
+
+void type_infer_keyword_fallbacks(TypeSolver *s, TypeKeywordFallbackInference inference, void *context) {
+    s->keyword_fallback_inference = inference;
+    s->keyword_fallback_context = context;
 }
 
 const TypeOperation *type_operations(const TypeSolver *s) {
@@ -1000,26 +1007,36 @@ static void solve_tuple(TypeSolver *s, const TypeTerm *lower, const TypeTerm *up
     }
 }
 
-static bool solve_tuple_access(TypeSolver *s, const TypeTerm *from, const TypeTerm *to, Token *site) {
+static bool solve_tuple_access(TypeSolver *s, const TypeTerm *from, TypeTermId target_id, Token *site) {
+    const TypeTerm *to = type_term(s, target_id);
     Record *tuple = tuple_atom(from);
-    if (to->kind != FIELD_SHAPE || (!tuple && from->kind != TUPLE_SHAPE)) return false;
+    bool optional = to->kind == KEYWORD_FIELD_SHAPE;
+    if ((!optional && to->kind != FIELD_SHAPE) || (!tuple && from->kind != TUPLE_SHAPE)) return false;
     const Token *field = to->field;
     unsigned count = tuple ? (unsigned)tuple->count : from->count;
     unsigned long position = count;
     if (field->kind != NUMBER) {
-        if (!count || !tuple_label(from, tuple, 0)) error(site, "an unnamed tuple requires a positional field");
+        if ((!count && !optional) || (count && !tuple_label(from, tuple, 0)))
+            error(site, "an unnamed tuple requires a positional field");
         for (unsigned j = 0; j < count; ++j)
             if (is(field, tuple_label(from, tuple, j)->text)) {
                 position = j;
                 break;
             }
-        if (position == count) error(site, "tuple requires field '%s'", field->text);
+        if (position == count) {
+            if (!optional) error(site, "tuple requires field '%s'", field->text);
+            if (!s->keyword_fallback_inference) unsupported(site, "a keyword fallback without an inference context");
+            s->nodes[target_id].term.indexed = true;
+            s->keyword_fallback_inference(s->keyword_fallback_context, target_id, site);
+            return true;
+        }
     } else {
         char *end;
         position = strtoul(field->text, &end, 10);
         if (*end || position >= count) error(site, "tuple position out of range");
     }
     unsigned target = to->result;
+    if (optional) s->nodes[target_id].term.indexed = true;
     unsigned element = tuple ? type_atom(s, tuple->fields[position].type, site) : type_arguments_of(from)[position];
     type_require_subtype(s, element, target, site);
     return true;
@@ -1509,7 +1526,7 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
             type_require_subtype(s, concrete, item, bound.site);
             continue;
         }
-        if (solve_tuple_access(s, &a->term, &b->term, bound.site)) continue;
+        if (solve_tuple_access(s, &a->term, bound.upper, bound.site)) continue;
         if ((a->term.kind == TUPLE_SHAPE || tuple_atom(&a->term)) &&
             (b->term.kind == TUPLE_SHAPE || tuple_atom(&b->term))) {
             solve_tuple(s, &a->term, &b->term, bound.site);
@@ -1710,7 +1727,8 @@ void type_solve(TypeSolver *s) {
     solve_text_capacity_guards(s);
     solve_callable_effects(s);
     for (TypeTermId id = 0; id < s->node_count; ++id)
-        if (s->nodes[id].term.kind == COPY_EFFECT_SHAPE && !s->nodes[id].term.indexed)
+        if ((s->nodes[id].term.kind == COPY_EFFECT_SHAPE || s->nodes[id].term.kind == KEYWORD_FIELD_SHAPE) &&
+            !s->nodes[id].term.indexed)
             type_effect_add(s, s->nodes[id].term.effects, 0, true);
     solve_effect_rows(s);
 }
@@ -1792,6 +1810,15 @@ TypeTermId type_function_application(TypeSolver *s, const TypeTermId *args, cons
         term->call_arguments = copy;
         break;
     }
+    return id;
+}
+
+TypeTermId type_keyword_field(TypeSolver *s, Token *name, TypeTermId result, EffectRowId effects) {
+    TypeTermId id = shape(s, KEYWORD_FIELD_SHAPE, name);
+    TypeTerm *term = &s->nodes[id].term;
+    term->field = name;
+    term->result = result;
+    term->effects = effects;
     return id;
 }
 

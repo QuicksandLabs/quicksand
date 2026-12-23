@@ -8,7 +8,7 @@ enum { TYPE_INLINE_ARGUMENTS = 8 };
 typedef unsigned TypeTermId;
 typedef unsigned EffectRowId;
 typedef uint32_t TypeAtomSet;
-typedef enum { VARIABLE_SHAPE, ATOM_SHAPE, LITERAL_SHAPE, FUNCTION_SHAPE, FIELD_SHAPE, RECORD_SHAPE, LIST_SHAPE, TABLE_SHAPE, INDEX_SHAPE, TABLE_ITEMS_SHAPE, SLICE_SHAPE, DEREF_SHAPE, TUPLE_SHAPE, ITERABLE_SHAPE, GENERATOR_SHAPE, VARIANT_SHAPE, PATTERN_BIND_SHAPE, TYPE_LIST_SHAPE, APPLICATION_SHAPE, REST_SPREAD_SHAPE, SIZE_SHAPE, FIXED_GUARD_SHAPE, TEXT_CAPACITY_SHAPE, LAYOUT_SHAPE, CAPTURE_WRITE_SHAPE, TASK_SHAPE, COPY_EFFECT_SHAPE } TypeTermKind;
+typedef enum { VARIABLE_SHAPE, ATOM_SHAPE, LITERAL_SHAPE, FUNCTION_SHAPE, FIELD_SHAPE, RECORD_SHAPE, LIST_SHAPE, TABLE_SHAPE, INDEX_SHAPE, TABLE_ITEMS_SHAPE, SLICE_SHAPE, DEREF_SHAPE, TUPLE_SHAPE, ITERABLE_SHAPE, GENERATOR_SHAPE, VARIANT_SHAPE, PATTERN_BIND_SHAPE, TYPE_LIST_SHAPE, APPLICATION_SHAPE, REST_SPREAD_SHAPE, SIZE_SHAPE, FIXED_GUARD_SHAPE, TEXT_CAPACITY_SHAPE, LAYOUT_SHAPE, CAPTURE_WRITE_SHAPE, TASK_SHAPE, COPY_EFFECT_SHAPE, KEYWORD_FIELD_SHAPE } TypeTermKind;
 
 typedef struct {
     Token *name, *site;
@@ -91,6 +91,7 @@ typedef struct TypeSolver TypeSolver;
 typedef TypeTermId (*TypeOverloadInference)(void *context, Function *function,
                                             const Type *arguments, unsigned count, Token *site);
 typedef bool (*TypeCallableInference)(void *context, TypeTermId callable, TypeTermId application, Token *site);
+typedef void (*TypeKeywordFallbackInference)(void *context, TypeTermId requirement, Token *site);
 
 /* Streaming checked lower bounds at a concrete ABI boundary. */
 typedef struct {
@@ -111,6 +112,7 @@ TypeTermId type_literal(TypeSolver *s, Node *literal);
 TypeTermId type_function(TypeSolver *s, const TypeTermId *args, unsigned count, TypeTermId result, EffectRowId effects, Token *site);
 TypeTermId type_function_application(TypeSolver *s, const TypeTermId *args, const TypeCallArgument *metadata,
                                      unsigned count, TypeTermId result, EffectRowId effects, Token *site);
+TypeTermId type_keyword_field(TypeSolver *s, Token *name, TypeTermId result, EffectRowId effects);
 TypeTermId type_field(TypeSolver *s, Token *name, Module *scope, TypeTermId result, bool write);
 TypeTermId type_deref_shape(TypeSolver *s, TypeTermId result, bool write, Token *site);
 TypeTermId type_index_shape_many(TypeSolver *s, const TypeTermId *indices, unsigned count,
@@ -195,6 +197,7 @@ void type_operator_effect_row(TypeSolver *s, EffectRowId row);
 void type_method_read_only(TypeSolver *s, bool read_only);
 void type_infer_overloads(TypeSolver *s, TypeOverloadInference inference, void *context);
 void type_infer_callables(TypeSolver *s, TypeCallableInference inference, void *context);
+void type_infer_keyword_fallbacks(TypeSolver *s, TypeKeywordFallbackInference inference, void *context);
 void type_check_operators(TypeSolver *s);
 const TypeStore *type_stores(const TypeSolver *s);
 bool type_result_seeded(const TypeSolver *s, TypeTermId result, const TypeTermId *inputs, unsigned count);

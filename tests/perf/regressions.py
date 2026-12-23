@@ -33,6 +33,16 @@ def workloads(size):
     index_total = 12 * blocks * blocks - blocks + 8 * blocks * min(tail, 2) + sum(range(1, min(tail, 2) + 1))
     checksum = (index_total * 1664525 + selected * 1013904223) & 0x7fffffff
     return {
+        "static-rest-calls": Case(f"""
+noinline choose(..kw opts) {{ return opts.value ?? 7 }}
+noinline pair(...args) {{ return args.0+args.1 }}
+int64 total=0
+for i in 1..{size} {{
+    total+=pair(i,choose(value=1))
+    total+=choose()
+}}
+print(total)
+""", f"{size*(size+1)//2+8*size}\n".encode()),
         "copy-scalar-call": Case(f"""
 noinline plus(copy int x) {{ return x+1 }}
 int64 total=0

@@ -1938,6 +1938,77 @@ run() { return pack(),pack(1,"s"),opts(),opts(value=3),invoke(mixed,7) }
         self.assertEqual(self.command("run","--check-principal","run").stdout,
                          b"((), (1, s), (), (value=3,), ((7,), (flag=true,)))\n")
 
+    def test_keyword_fallback_is_inferred_only_when_missing(self):
+        source = """
+fallback() { print("fallback"); return 3 }
+get(..kw opts) { return opts.value ?? fallback() }
+nested(int base,..kw opts) { return opts.one ?? (opts.two ?? base) }
+present() { return get(value="present") }
+absent() { return get() }
+run() { return present(),absent(),nested(9),nested(9,two=false),nested(9,one="first") }
+"""
+        open_scheme=self.report(source,"get").stdout
+        self.assertIn(b"keyword {value?: ",open_scheme)
+        present=self.report(source,"present").stdout
+        self.assertIn(b"str <: ",present)
+        self.assertNotIn(b"io.write",present)
+        missing=self.report(source,"absent").stdout
+        self.assertIn(b"int <: ",missing)
+        self.assertIn(b"effects io.write",missing)
+        self.source(source+"print(run())")
+        self.assertEqual(self.command("run","--check-principal","run").stdout,
+                         b"fallback\n(present, 3, 9, false, first)\n")
+
+    def test_keyword_fallback_never_evaluates_unselected_expression(self):
+        source = """
+get(..kw opts) { return opts.value ?? missing_name }
+present() { return get(value=7) }
+absent() { return get() }
+"""
+        self.assertIn(b"int <: ",self.report(source,"present").stdout)
+        self.assertIn(b"unknown parameter",self.report(source,"absent",1).stderr)
+        self.source(source.replace("absent() { return get() }", "")+"print(present())")
+        self.assertEqual(self.command("run","--check-principal","present").stdout,b"7\n")
+
+    def test_keyword_return_fallback_preserves_independent_result_types(self):
+        source = """
+get(..kw opts) {
+    return opts.value ?? return 3
+}
+present() { return get(value="ok") }
+absent() { return get() }
+run() { return present(),absent() }
+"""
+        self.assertIn(b"str <: ",self.report(source,"present").stdout)
+        self.assertIn(b"int <: ",self.report(source,"absent").stdout)
+        self.source(source+"print(run())")
+        self.assertEqual(self.command("run","--check-principal","run").stdout,b"(ok, 3)\n")
+
+    def test_keyword_loop_control_fallback(self):
+        source = """
+count(..kw opts) {
+    mut int n=0
+    for i in 1..3 {
+        n++
+        opts.value ?? break
+    }
+    return n
+}
+run() { return count(),count(value=5) }
+"""
+        self.assertIn(b"run() ->",self.report(source,"run").stdout)
+        self.source(source+"print(run())")
+        self.assertEqual(self.command("run","--check-principal","run").stdout,b"(1, 3)\n")
+
+    def test_recursive_keyword_fallback_can_resolve_after_outer_body_inference(self):
+        source = """
+fallback(..kw opts) { return opts.answer ?? fallback(answer=42) }
+run() { return fallback() }
+"""
+        self.assertIn(b"int <: ",self.report(source,"run").stdout)
+        self.source(source+"print(run())")
+        self.assertEqual(self.command("run","--check-principal","run").stdout,b"42\n")
+
     def test_untyped_rest_and_keyword_call_reject_invalid_spreads(self):
         for source,diagnostic in (
             ("f(..kw opts) { return opts.x }\nwrong() { return f(y=1) }", b"tuple requires field 'x'"),

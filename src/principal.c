@@ -81,6 +81,8 @@ typedef struct PrincipalOpenCall {
     struct PrincipalOpenCall *next;
 } PrincipalOpenCall;
 
+typedef struct PrincipalKeywordFallback PrincipalKeywordFallback;
+
 typedef struct {
     TypeSolver *solver;
     Program *program;
@@ -88,6 +90,7 @@ typedef struct {
     PrincipalMethod *methods;
     PrincipalCallable *callables;
     PrincipalOpenCall *open_calls;
+    PrincipalKeywordFallback *keyword_fallbacks;
     bool cyclic, concrete;
 } Inference;
 
@@ -111,6 +114,45 @@ typedef struct PrincipalScope {
     bool in_default, in_loop;
     TypeTermId parameters[MAX_ARGS];
 } PrincipalScope;
+
+struct PrincipalKeywordFallback {
+    TypeTermId requirement, fallback_result, return_target;
+    const PrincipalScope *scope;
+    Node *fallback;
+    unsigned depth;
+    bool evaluated, accepts_return;
+    PrincipalKeywordFallback *next;
+};
+
+static const FlowBinding *retain_flow(const FlowBinding *source) {
+    FlowBinding *first = NULL, *last = NULL;
+    for (; source; source = source->previous) {
+        FlowBinding *copy = allocate(sizeof(*copy));
+        *copy = *source;
+        copy->previous = NULL;
+        if (last) last->previous = copy;
+        else first = copy;
+        last = copy;
+    }
+    return first;
+}
+
+static const PrincipalScope *retain_keyword_scope(const PrincipalScope *scope, Token *site, unsigned depth) {
+    if (!scope) return NULL;
+    if (depth >= PRINCIPAL_DEPTH) error(site, "principal keyword fallback scope nesting limit reached");
+    PrincipalScope *copy = allocate(sizeof(*copy));
+    *copy = *scope;
+    copy->parent = retain_keyword_scope(scope->parent, site, depth + 1);
+    copy->locals = retain_flow(scope->locals);
+    if (scope->early_return) copy->early_return = allocate(sizeof(*copy->early_return));
+    if (scope->formals) {
+        unsigned count = scope->function->scheme->count;
+        TypeTermId *formals = allocate(count * sizeof(*formals));
+        memcpy(formals, scope->formals, count * sizeof(*formals));
+        copy->formals = formals;
+    }
+    return copy;
+}
 
 static Function *find_function(Program *p, const char *name, Token *site) {
     Function *f = NULL;
@@ -203,6 +245,7 @@ static TypeTermId named_type(Inference *s, const PrincipalScope *scope, Function
     for (const PrincipalScope *current = scope; current; current = current->parent) {
         if (current->function != f) continue;
         if (current->in_default) unsupported(site, "recursive default arguments in principal inference");
+        if (!current->cycle) unsupported(site, "recursive inference without a provisional function");
         s->cyclic = true;
         if (!*current->cycle) {
             TypeTermId result = type_variable(s->solver, site);
@@ -1753,6 +1796,31 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
     }
     case COALESCE: {
         Node *fallback = n->b;
+        if (n->a->kind == FIELD && n->a->a->kind == IDENT) {
+            Token *name = n->a->a->token;
+            int at = scope_parameter(scope->function, name);
+            if (at >= 0 && !local_binding(scope->locals, name) && scope->function->params[at].rest == KEYWORD_REST) {
+                TypeTermId source = expression_type(s, scope, n->a->a, depth + 1);
+                TypeTermId result = type_variable(s->solver, n->token);
+                TypeTermId requirement = type_keyword_field(s->solver, n->a->name, result, scope->effects);
+                PrincipalKeywordFallback *entry = allocate(sizeof(*entry));
+                *entry = (PrincipalKeywordFallback){.requirement = requirement, .fallback = fallback,
+                    .scope = retain_keyword_scope(scope, n->token, 0), .depth = depth,
+                    .next = s->keyword_fallbacks};
+                if (scope->early_return && !scope->contract && !scope->in_default) {
+                    PrincipalExit *exit = scope->early_return;
+                    if (!exit->used) {
+                        exit->result = type_variable(s->solver, n->token);
+                        exit->used = true;
+                    }
+                    entry->accepts_return = true;
+                    entry->return_target = exit->result;
+                }
+                s->keyword_fallbacks = entry;
+                type_require_subtype(s->solver, source, requirement, n->token);
+                return result;
+            }
+        }
         bool loop_exit = fallback->kind == BREAK || fallback->kind == CONTINUE;
         if (loop_exit && (!scope->in_loop || scope->contract || scope->in_default))
             error(fallback->token, "loop-control fallback requires an enclosing loop body");
@@ -1936,6 +2004,11 @@ static void print_shape(const Inference *s, unsigned id) {
         }
         printf(" -> ");
         print_shape(s, t->result);
+        break;
+    case KEYWORD_FIELD_SHAPE:
+        printf("keyword {%s?: ", t->field->text);
+        print_shape(s, t->result);
+        printf("}");
         break;
     case FIELD_SHAPE:
         printf("{%s%s: ", t->writable ? "writable " : "", t->field->text);
@@ -3019,8 +3092,8 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
         (f->constraint && (f->constraint->settings || f->constraint->mocks)) ||
         f->heap || f->stack || f->recursion || f->count > MAX_ARGS)
         unsupported(f->name, "this declaration in principal inference");
-    TypeTermId cycle = 0;
-    PrincipalScope scope = {.function = f, .parent = parent, .cycle = &cycle, .dimensions = dimensions,
+    TypeTermId *cycle = allocate(sizeof(*cycle));
+    PrincipalScope scope = {.function = f, .parent = parent, .cycle = cycle, .dimensions = dimensions,
                             .effects = type_effect_row(s->solver, f->name)};
     if (f->constraint && f->constraint->effects)
         type_effect_limit(s->solver, scope.effects, f->constraint->allowed, f->constraint->effects);
@@ -3142,11 +3215,10 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
         for (Node *clause = f->contracts; clause; clause = clause->next)
             if (is(clause->token, "ensures")) symbolic_predicate_clause(&driver, outputs ? receiver_fields : NULL, clause, P_POST, depth);
     }
-    if (cycle) {
-        type_require_subtype(s->solver, flow.result, type_term(s->solver, cycle)->result, f->name);
-        return cycle;
-    }
-    return type_function(s->solver, scope.parameters, (unsigned)visible, flow.result, scope.effects, f->name);
+    if (*cycle) {
+        type_require_subtype(s->solver, flow.result, type_term(s->solver, *cycle)->result, f->name);
+    } else *cycle = type_function(s->solver, scope.parameters, (unsigned)visible, flow.result, scope.effects, f->name);
+    return *cycle;
 }
 
 Function *principal_select(Program *p, const char *name) {
@@ -3308,10 +3380,45 @@ static bool infer_callable_application(void *context, TypeTermId arrow, TypeTerm
     return true;
 }
 
+static void infer_keyword_fallback(void *context, TypeTermId requirement, Token *site) {
+    Inference *s = context;
+    PrincipalKeywordFallback *entry = s->keyword_fallbacks;
+    while (entry && entry->requirement != requirement) entry = entry->next;
+    if (!entry) fatal("missing principal keyword fallback");
+    if (!entry->evaluated) {
+        Node *fallback = entry->fallback;
+        const PrincipalScope *scope = entry->scope;
+        if (fallback->kind == RETURN) {
+            if (!entry->accepts_return)
+                unsupported(fallback->token, "this keyword early return in principal inference");
+            TypeTermId value = principal_return_value(s, scope, fallback, entry->depth + 1);
+            type_require_subtype(s->solver, value, entry->return_target, fallback->token);
+            entry->fallback_result = type_atom(s->solver, NEVER, fallback->token);
+        } else if (fallback->kind == BREAK || fallback->kind == CONTINUE) {
+            if (!scope->in_loop || scope->contract || scope->in_default)
+                error(fallback->token, "loop-control fallback requires an enclosing loop body");
+            entry->fallback_result = type_atom(s->solver, NEVER, fallback->token);
+        } else entry->fallback_result = expression_type(s, scope, fallback, entry->depth + 1);
+        if (scope->early_return && scope->early_return->used) {
+            if (!entry->accepts_return)
+                unsupported(fallback->token, "this keyword early return in principal inference");
+            type_require_subtype(s->solver, scope->early_return->result, entry->return_target, fallback->token);
+        }
+        entry->evaluated = true;
+    }
+    TypeTermId result = type_term(s->solver, requirement)->result;
+    type_require_subtype(s->solver, entry->fallback_result, result, site);
+}
+
 static void solve_inference(Inference *s, const TypeTerm *type, Token *site) {
     type_infer_overloads(s->solver, infer_operator_specialization, s);
     type_infer_callables(s->solver, infer_callable_application, s);
+    type_infer_keyword_fallbacks(s->solver, infer_keyword_fallback, s);
     type_solve(s->solver);
+    if (s->concrete)
+        for (const PrincipalKeywordFallback *entry = s->keyword_fallbacks; entry; entry = entry->next)
+            if (!type_term(s->solver, entry->requirement)->indexed)
+                unsupported(entry->fallback->token, "an unresolved keyword fallback in principal inference");
     if (s->cyclic && !type_result_seeded(s->solver, type->result, type_arguments_of(type), type->count))
         error(site, "recursive principal inference needs a result grounded in a parameter or concrete type");
 }
