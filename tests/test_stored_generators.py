@@ -79,7 +79,7 @@ h = (10 / (n - 2) for n in 1..3 if n != 2)
 print(h.next(), h.next())
 """, "created\n-10.0\nDivisionByZero\ndone\n-10.0 10.0\n")
         self.reject("factor = 2\ng = (n * factor for n in 1..3)\nfactor = 3", "cannot change 'factor' after a stored generator captured it")
-        self.reject("xs = [1]\ng = (n + xs.len() for n in 1..3)", "a value other than numbers, bools, strings and plain records or tuples of them")
+        self.reject("xs = [1]\ng = (n + xs.len() for n in 1..3)", "capturing a name other than a number, bool or string variable")
         self.reject("xs = [1]\ng = (n + xs[0] for n in 1..3)", "a value other than numbers, bools, strings")
         self.reject("g = (n for n in 1..3 if n)", "condition requires bool")
 
@@ -190,6 +190,25 @@ match doubled.next() { none => print("done") }
 """, "sq 1\nsq 9\nsq 25\n-1 -1\n1 20 3 40\n-20.0\nDivisionByZero\ndone\n")
         self.reject("let a = (i for i in 1..3)\nlet b = (j for j in a)\nfor x in a { print(b.next() ?? 0) }",
                     "a stored generator is already borrowed for iteration")
+
+    def test_lists_of_strings_records_and_tuples(self):
+        self.output("""
+dataclass Item { str name; int qty }
+
+report(list(str) names, list(Item) items, list((str, int)) pairs) {
+    let shout = (n.upper() + "!" for n in names if n != "")
+    for s in shout { print(s) }
+    let low = (it.name for it in items if it.qty < 5)
+    print(low.next() ?? "none", low.next() ?? "none", low.next() ?? "none")
+    let totals = (name + "=" + str(n * 2) for name, n in pairs)
+    for t in totals { print(t) }
+}
+
+report(["a", "", "bc"], [Item("x", 3), Item("y", 9), Item("z", 1)], [("p", 1), ("q", 2)])
+""", "A!\nBC!\nx z none\np=2\nq=4\n")
+        self.reject("xs = [1, 2]\ng = (a for a, b in xs)", "multiple generator variables require a source of tuples")
+        self.reject("xs = [(1, 2)]\ng = (a for a, b, c in xs)", "expected 2 generator variables for this tuple")
+        self.reject("xs = [\"a\"]\ng = (x for x in xs)\nxs.append(\"b\")", "cannot change 'xs' after a stored generator captured it")
 
     def test_for_continues_from_the_stored_cursor(self):
         source = """
