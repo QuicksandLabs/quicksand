@@ -232,7 +232,7 @@ struct Function {
     uint8_t reason_order[R_COUNT];
     bool test, implicit, explicit_locals, transaction, cpu_regions, all_variants, single_thread, waitfree, lemma;
     uint8_t inlining, result_access, rest, keywords, placement;
-    bool optimize_size, host_fp, addresses, captures_resolved;
+    bool optimize_size, host_fp, addresses, captures_resolved, moves_captures;
     struct SectionSlot *section;
     Token *example;
     Token *heap, *stack, *recursion;

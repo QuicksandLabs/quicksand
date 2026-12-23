@@ -142,6 +142,9 @@ static void schedule(Program *p, InterfaceSlot *slot) {
 void add_receiver(Check *s, TypeRule *rule, Record *r, Token *site) {
     if (r->capability || r->view_of || r->tuple || r->tag_type || vector_type(r->type))
         error(site, "only a concrete object can supply an interface view");
+    for (int j = 0; r->callable && j < r->count; ++j)
+        if (owned_state(r, j))
+            unsupported(site, "a function type for a move closure that changes what it captured, call it by name");
     require_type(s, rule, r->type, site);
     InterfaceViews *views = rule->views;
     unsigned id = r->type >> 8;
