@@ -54,4 +54,6 @@ int rt_combine_unique_table(State *, PackedList *, const PackedList *, const Pac
 uint64_t rt_equal_unique_table(const PackedList *, const PackedList *, Type, Type, unsigned, NativeProbe);
 int rt_clone_unique_table(State *, PackedList *, const PackedList *, Type);
 
+int rt_collect_unique_table(State *, PackedList *, const PackedList *, Type, unsigned);
+
 #endif

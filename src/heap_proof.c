@@ -536,6 +536,13 @@ static bool transfer(Proof *p, Instruction *op) {
         if (dst == a) return true;
         if (!discard(p, dst)) return false;
         *dst = *a;
+        if (p->instance->storage && p->instance->storage[op->dst].borrowed_list &&
+            (native_table_home(p->instance->storage[op->dst]) || op->cell_read_alias)) {
+            // The owner remains live in its own slot; the borrow carries
+            // its extent but never its allocation charge.
+            forget(dst);
+            return true;
+        }
         if (!op->next || op->next->op != DROP || op->next->dst != op->a) forget(dst);
         forget(a);
         return true;

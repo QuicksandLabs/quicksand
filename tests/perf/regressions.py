@@ -268,6 +268,22 @@ int64 total=0
 for k in u {{total+=(int64)k}}
 print(u.len(),total,a.len(),b.len())
 """, f"{loops+loops//2} {(loops+loops//2)*(loops+loops//2+1)//2} {loops} {loops}\n".encode()),
+        "native-table-column-collect": Case(f"""
+dict(int64,int64) d={{}}
+for i in 1..{loops} {{d[(int64)i]=(int64)i*2}}
+keys=d.keys()
+vals=d.values()
+print(keys.sum(),vals.sum(),d.len())
+""",f"{loops*(loops+1)//2} {loops*(loops+1)} {loops}\n".encode()),
+        "native-table-static-alias": Case(f"""
+dict(int,int64) d={{}}
+for i in 1..{loops} {{d[i]=(int64)i*2}}
+a=d
+b=a
+int64 total=0
+for i in 1..{loops} {{total+=b[i] ?? -1}}
+print(total,a.len(),d.len())
+""",f"{loops*(loops+1)} {loops} {loops}\n".encode()),
         "native-typed-outcomes": Case(f"""
 struct BadOffset {{ int offset }}
 struct RetryLater {{ int delay }}

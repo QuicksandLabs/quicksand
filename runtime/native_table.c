@@ -2,42 +2,7 @@
 #include "native_swiss.h"
 #include "table_seed.h"
 
-static int allocate_native_table(State *s, PackedList *dst, Type type, uint32_t capacity, uint64_t seed) {
-    TableStorage layout = table_storage(type, capacity);
-    if (layout.header || layout.bytes > MAX_HEAP) return failure(s, E_MEMORY);
-    Allocation *owner = acquire_unique(s, layout.bytes);
-    if (!owner) return failure(s, E_MEMORY);
-    Swiss *t = (Swiss *)(void *)owner->data;
-    // The former type word is zero padding in the unique representation.
-    *t = (Swiss){.seed = seed, .mask = capacity - 1, .used = type & FLAT_TABLE ? capacity : 0,
-                 .keys = (uint32_t)layout.keys, .values = (uint32_t)layout.values};
-    reset_table_control(t, (type & FLAT_TABLE) != 0);
-    release_unique_packed(*dst);
-    *dst = (PackedList){owner, 0};
-    return OK;
-}
-
-static uint32_t native_insert_position(Swiss *t, Type type, uint32_t slot, uint64_t hash) {
-    return table_insert_position(t, (type & FLAT_TABLE) != 0, slot, hash);
-}
-
-static void move_native_cell(unsigned char *to, unsigned char *from, unsigned width, bool swap) {
-    if (swap) {
-        unsigned char saved[8];
-        __builtin_memcpy(saved, to, width);
-        __builtin_memcpy(to, from, width);
-        __builtin_memcpy(from, saved, width);
-    } else __builtin_memcpy(to, from, width);
-}
-
-static void move_native_entry(Swiss *dst, uint32_t i, Swiss *src, uint32_t j, Type type, bool swap) {
-    Type key = table_key(type), value = table_item(type);
-    move_native_cell(native_table_cell(dst, key, i, false), native_table_cell(src, key, j, false),
-                     element_bytes(key), swap);
-    if (value)
-        move_native_cell(native_table_cell(dst, value, i, true), native_table_cell(src, value, j, true),
-                         element_bytes(value), swap);
-}
+#include "native_table_storage.h"
 
 int rt_new_unique_table(State *s, PackedList *dst, uint64_t key, uint64_t value, Type type, unsigned reserve) {
     uint32_t capacity = table_capacity(reserve);
@@ -54,10 +19,10 @@ int rt_new_unique_table(State *s, PackedList *dst, uint64_t key, uint64_t value,
     return OK;
 }
 
-static int grow_native_to(State *s, PackedList *v, Type type, uint32_t capacity) {
+static int grow_native(State *s, PackedList *v, Type type) {
     Swiss *old = native_swiss(v);
     PackedList next = {0};
-    if (allocate_native_table(s, &next, type, capacity, old->seed)) return ERROR;
+    if (allocate_native_table(s, &next, type, 2 * (old->mask + 1), old->seed)) return ERROR;
     Swiss *t = native_swiss(&next);
     for (uint32_t i = native_table_next(old, type, 0); i < old->used; i = native_table_next(old, type, i + 1)) {
         uint64_t hash = native_table_hash(t, type, native_table_read(old, type, i, false));
@@ -106,7 +71,7 @@ static int prepare_native_insert(State *s, PackedList *v, Type type, uint32_t *s
     Swiss *t = native_swiss(v);
     uint32_t capacity = t->mask + 1;
     if (v->length >= table_limit(capacity)) {
-        if (grow_native_to(s, v, type, 2 * capacity)) return ERROR;
+        if (grow_native(s, v, type)) return ERROR;
     } else {
         bool packed = !(type & FLAT_TABLE) && t->used == capacity;
         bool crowded = (uint32_t)v->length + t->deleted >= table_limit(capacity);
@@ -199,119 +164,5 @@ int rt_replace_unique_table(State *s, PackedList *v, uint64_t value, uint64_t cu
     if (!v->allocation || pos >= native_swiss(v)->used ||
         !native_table_live(native_swiss(v), type, pos) || !table_item(type)) return failure(s, P_INDEX);
     native_table_write(native_swiss(v), type, pos, value, true);
-    return OK;
-}
-
-/* Preflight the final capacity before an update mutates any existing row.
- * Once the single possible allocation succeeds, insertion and compaction
- * are infallible for the proven count. No retained owner or transaction
- * clone is needed. */
-static int reserve_native_table(State *s, PackedList *v, Type type, size_t count) {
-    if (!count) return OK;
-    uint32_t capacity = table_capacity(count);
-    if (!capacity) return failure(s, E_MEMORY);
-    if (v->allocation) {
-        if (native_swiss(v)->mask + 1 >= capacity) return OK;
-        return grow_native_to(s, v, type, capacity);
-    }
-    uint64_t seed = 0;
-    if (next_seed(s, &seed)) return ERROR;
-    return allocate_native_table(s, v, type, capacity, seed);
-}
-
-static uint32_t native_lookup_position(const PackedList *v, Type type, uint64_t key, NativeProbe probe) {
-    if (!v->length) return UINT32_MAX;
-    Swiss *t = native_swiss(v);
-    return probe(t, type, key, native_table_hash(t, type, key)).position;
-}
-
-static size_t native_union_count(const PackedList *left, const PackedList *right, Type type, NativeProbe probe) {
-    size_t count = left->length;
-    if (!right->length) return count;
-    Swiss *t = native_swiss(right);
-    for (uint32_t i = native_table_next(t, type, 0); i < t->used; i = native_table_next(t, type, i + 1))
-        count += native_lookup_position(left, type, native_table_read(t, type, i, false), probe) == UINT32_MAX;
-    return count;
-}
-
-static int native_add_all(State *s, PackedList *dst, const PackedList *source, Type type, NativeProbe probe) {
-    if (!source->length) return OK;
-    Swiss *t = native_swiss(source);
-    for (uint32_t i = native_table_next(t, type, 0); i < t->used; i = native_table_next(t, type, i + 1)) {
-        uint64_t key = native_table_read(t, type, i, false);
-        uint64_t value = table_item(type) ? native_table_read(t, type, i, true) : 0;
-        if (rt_put_unique_table(s, dst, key, value, type, probe)) return ERROR;
-    }
-    return OK;
-}
-
-int rt_update_unique_table(State *s, PackedList *dst, const PackedList *other, Type type, NativeProbe probe) {
-    if (!other->length || dst == other) return OK;
-    size_t count = native_union_count(dst, other, type, probe);
-    if (reserve_native_table(s, dst, type, count)) return ERROR;
-    return native_add_all(s, dst, other, type, probe);
-}
-
-int rt_combine_unique_table(State *s, PackedList *dst, const PackedList *left, const PackedList *right,
-                            uint64_t info, NativeProbe probe) {
-    Type type = (Type)info;
-    unsigned mode = info >> 32;
-    PackedList out = {0};
-    if (mode == TABLE_UNION) {
-        size_t count = native_union_count(left, right, type, probe);
-        if (reserve_native_table(s, &out, type, count)) return ERROR;
-        if (native_add_all(s, &out, left, type, probe) || native_add_all(s, &out, right, type, probe)) goto fail;
-    } else if (left->length) {
-        Swiss *t = native_swiss(left);
-        size_t count = 0;
-        for (uint32_t i = native_table_next(t, type, 0); i < t->used; i = native_table_next(t, type, i + 1)) {
-            uint64_t key = native_table_read(t, type, i, false);
-            bool found = native_lookup_position(right, type, key, probe) != UINT32_MAX;
-            count += found == (mode == TABLE_INTERSECTION);
-        }
-        if (reserve_native_table(s, &out, type, count)) return ERROR;
-        for (uint32_t i = native_table_next(t, type, 0); i < t->used; i = native_table_next(t, type, i + 1)) {
-            uint64_t key = native_table_read(t, type, i, false);
-            bool found = native_lookup_position(right, type, key, probe) != UINT32_MAX;
-            if (found != (mode == TABLE_INTERSECTION)) continue;
-            if (rt_put_unique_table(s, &out, key, 0, type, probe)) goto fail;
-        }
-    }
-    release_unique_packed(*dst);
-    *dst = out;
-    return OK;
-fail:
-    release_unique_packed(out);
-    return ERROR;
-}
-
-uint64_t rt_equal_unique_table(const PackedList *left, const PackedList *right, Type a_type, Type b_type,
-                               unsigned negate, NativeProbe probe) {
-    bool same = left->length == right->length;
-    if (same && left->length) {
-        Swiss *a = native_swiss(left), *b = native_swiss(right);
-        Type item = table_item(a_type);
-        for (uint32_t i = native_table_next(a, a_type, 0); i < a->used; i = native_table_next(a, a_type, i + 1)) {
-            uint64_t key = native_table_read(a, a_type, i, false);
-            uint32_t at = native_lookup_position(right, b_type, key, probe);
-            if (at == UINT32_MAX || (item && compare_numbers(item, native_table_read(a, a_type, i, true),
-                                                            native_table_read(b, b_type, at, true)))) {
-                same = false;
-                break;
-            }
-        }
-    }
-    return same != (negate != 0);
-}
-
-int rt_clone_unique_table(State *s, PackedList *dst, const PackedList *src, Type type) {
-    if (!src->length) {rt_drop_unique_packed(dst); return OK;}
-    TableStorage layout = table_storage(type, native_swiss(src)->mask + 1);
-    Allocation *fresh = acquire_unique(s, layout.bytes);
-    if (!fresh) return failure(s, E_MEMORY);
-    move_bytes(fresh->data, src->allocation->data, layout.bytes);
-    size_t length = src->length;
-    release_unique_packed(*dst);
-    *dst = (PackedList){fresh, length};
     return OK;
 }

@@ -571,7 +571,7 @@ typedef struct {
         uint64_t immediate;
         struct { bool view_list_borrowed_source, view_list_unique, view_list_alias; };
         struct { uint32_t slice_width; uint32_t fixed_count; };
-        Type table_kind;
+        struct { Type table_kind; uint32_t table_anchor; };
         Instruction *literal, *fixed_origin;
         const char *row_layout;
         const struct RowBorrow *row_borrow;
@@ -595,7 +595,7 @@ static inline int native_table_slot(const Instruction *op) {
     case TABLE_NEW: case TABLE_PUT: case TABLE_CLEAR: case TABLE_REPLACE:
     case TABLE_UPDATE: case TABLE_COMBINE: case CLONE: return op->dst;
     case TABLE_GET: case TABLE_REMOVE: case TABLE_STEP: case TABLE_READ:
-    case TABLE_EQUAL: case PRINT: return op->a;
+    case TABLE_EQUAL: case TABLE_COLLECT: case PRINT: return op->a;
     default: return 0;
     }
 }
@@ -753,7 +753,7 @@ static inline bool typed_fixed_argument(Instance *i, int index) {
 }
 
 static inline uint32_t borrowed_fixed_count(Storage slot) {
-    return slot.borrowed_list && slot.packed ? slot.fixed_count : 0;
+    return slot.borrowed_list && slot.packed && !native_table_home(slot) ? slot.fixed_count : 0;
 }
 
 unsigned typed_list_width(Instance *i, int index);

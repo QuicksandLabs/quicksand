@@ -416,6 +416,40 @@ static void native_copy_update_algebra(State *s, bool flat) {
     rt_drop_unique_packed(&copy);
 }
 
+static void native_collect_columns(State *s, bool flat) {
+    Type type = table_layout(U16, I64, flat);
+    PackedList table = {0}, keys = {0}, values = {0};
+    for (unsigned i = 0; i < 100; ++i)
+        assert(rt_put_unique_table(s, &table, i, (uint64_t)-(int64_t)i, type, rt_native_probe16) == OK);
+    for (unsigned i = 0; i < 100; i += 3)
+        assert(rt_remove_unique_table(s, &table, i, type, rt_native_probe16).status == OK);
+    assert(rt_collect_unique_table(s, &keys, &table, type, 0) == OK);
+    assert(rt_collect_unique_table(s, &values, &table, type, 1) == OK);
+    assert(keys.length == table.length && keys.length == values.length);
+    assert(keys.allocation != table.allocation && values.allocation != table.allocation);
+    uint64_t cursor = 0, index = 0;
+    for (;;) {
+        NativeTableStep step = rt_step_unique_table(&table, cursor, type);
+        cursor = step.cursor;
+        if (!step.found) break;
+        uint64_t key = rt_read_unique_table(s, &table, cursor, type).bits;
+        uint64_t value = rt_read_unique_table(s, &table, cursor, type | (UINT64_C(1)<<32)).bits;
+        assert(scalar_cell_bits(keys.allocation->data + index * 2, U16) == key);
+        assert(scalar_cell_bits(values.allocation->data + index * 8, I64) == value);
+        ++index;
+    }
+    assert(index == keys.length);
+    Allocation *saved = keys.allocation;
+    size_t limit = s->limit;
+    s->limit = s->heap;
+    assert(rt_collect_unique_table(s, &keys, &table, type, 0) == ERROR && keys.allocation == saved);
+    rt_catch(s, NULL);
+    s->limit = limit;
+    rt_drop_unique_packed(&table);
+    rt_drop_unique_packed(&keys);
+    rt_drop_unique_packed(&values);
+}
+
 void table_tests(State *s) {
     size_t initial = s->heap;
     unsigned features = cpu_facilities();
@@ -433,6 +467,7 @@ void table_tests(State *s) {
         native_differential(s, i, true);
         native_allocation_failures(s, i);
         native_copy_update_algebra(s, i);
+        native_collect_columns(s, i);
     }
     assert(s->heap == initial);
 }

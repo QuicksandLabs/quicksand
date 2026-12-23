@@ -1040,3 +1040,10 @@ theorem nativeTableReservedInsert (length additions index limit : Nat)
     (reserve : length + additions ≤ limit) (next : index < additions) :
     length + index < limit := by omega
 
+
+-- Normal lexical fallthrough from a live borrowed-use region either
+-- stays inside it or reaches the exact terminal destruction point.
+theorem nativeLoanFallthrough (first last pc : Nat)
+    (inside : first < pc ∧ pc < last) :
+    (first < pc + 1 ∧ pc + 1 < last) ∨ pc + 1 = last := by
+  omega

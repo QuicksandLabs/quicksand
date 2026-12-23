@@ -111,6 +111,75 @@ b[1]=3
 print(a,b)
 ""","{1: 2} {1: 3}\n")
 
+    def test_native_table_alias_chain_is_a_static_anchor(self):
+        self.output("""
+a={1:2,3:4}
+b=a
+c=b
+print(a,b,c,a==b,b==c)
+int64 sum=0
+for k,v in c.items() {sum+=(int64)v}
+print(sum,b.len())
+""","{1: 2, 3: 4} {1: 2, 3: 4} {1: 2, 3: 4} true true\n6 2\n")
+        report=self.command("lower").stdout
+        self.assertGreaterEqual(report.count(b"static table alias to owner slot, no runtime copy"),2)
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertNotIn(b"<rt_table_",asm)
+        self.assertNotIn(b"<rt_copy_packed>",asm)
+        self.source("""
+a={1:2}
+b=a
+n=read_int(stdin)
+int64 total=0
+for i in 1..n {total+=(int64)(b[1] ?? 0)}
+print(total,b[1] ?? 0)
+print(a)
+""")
+        self.assertEqual(self.command("run",stdin=b"10000\n").stdout,b"20000 2\n{1: 2}\n")
+        self.assertIn(b"static table alias to owner slot",self.command("lower").stdout)
+        self.assertNotIn(b"<rt_table_",self.command("build","--asm","--no-cache").stdout)
+        (self.work / "main").unlink(missing_ok=True)
+        self.reject("a={1:2}\nb=a\na[1]=3\nprint(b)", "use of moved value")
+
+    def test_native_table_columns_are_independently_owned_packed_lists(self):
+        self.source("""
+d={1:10,2:20,3:30}
+d.pop(2)
+d[4]=40
+ks=d.keys()
+vs=d.values()
+ks[0]=7
+ks.append(8)
+vs.append(50)
+vs.reverse()
+print(d,ks,vs,ks.sum(),vs.sum())
+""")
+        for target in ("v1","v3"):
+            self.assertEqual(self.command("run","--target="+target).stdout,
+                b"{1: 10, 3: 30, 4: 40} [7, 3, 4, 8] [50, 40, 30, 10] 22 130\n")
+            asm=self.command("build","--asm","--no-cache","--target="+target).stdout
+            self.assertIn(b"<rt_collect_unique_table>",asm)
+            self.assertNotIn(b"<rt_table_",asm)
+            self.assertNotIn(b"<rt_copy_packed>",asm)
+            self.assertIn(b"native indexed store, statically unique owner",self.command("lower","--target="+target).stdout)
+        self.output("""
+dict(int,int) empty={}
+print(empty,empty.keys(),empty.values())
+""","{} [] []\n")
+
+    def test_native_table_alias_has_no_additional_heap_charge(self):
+        source="""
+noinline show() heap(224,static) {
+    a={1:2}
+    b=a
+    print(a,b)
+}
+show()
+"""
+        self.output(source,"{1: 2} {1: 2}\n")
+        self.assertIn(b"static table alias to owner slot",self.command("lower").stdout)
+        self.reject(source.replace("224,static","223,static"),"exceeds heap")
+
     def test_literal_order_overwrite_pop_and_reinsert(self):
         self.output("""d = {
     "red": 1, "blue": 2,

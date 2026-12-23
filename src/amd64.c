@@ -1392,6 +1392,19 @@ static void native_probe_pointer(Encoder *e, Instruction *op, unsigned reg) {
 
 static void emit_native_table(Encoder *e, Instruction *op, Type type) {
     int home = native_table_slot(op);
+    if (op->op == TABLE_COLLECT) {
+        if (!e->function->storage[op->dst].list_home || !e->function->storage[op->dst].unique_owner ||
+            native_table_home(e->function->storage[op->dst])) fatal("native table column escaped packed layout");
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        address(e, DX, op->a);
+        load_constant(e, CX, type);
+        load_constant(e, 8, (op->imm & TABLE_VALUES) != 0);
+        invoke_helper(e, op, rt_collect_unique_table);
+        check(e, op->target);
+        return;
+    }
     if (op->op == TABLE_EQUAL) {
         address(e, DI, op->a);
         address(e, SI, op->b);
@@ -1520,12 +1533,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     if (op->op == COPY && native_table_home(e->function->storage[op->dst]) &&
         e->function->storage[op->dst].borrowed_list) {
-        if (!native_table_home(e->function->storage[op->a])) fatal("mixed borrowed table home");
-        unsigned src = displacement(e, op->a), dst = displacement(e, op->dst);
-        frame_access(e, 0x8b, AX, src);
-        frame_access(e, 0x8b, DX, src + 8);
-        frame_access(e, 0x89, AX, dst);
-        frame_access(e, 0x89, DX, dst + 8);
+        if (!native_table_home(e->function->storage[op->a]) ||
+            displacement(e, op->dst) != displacement(e, op->a))
+            fatal("invalid static table loan");
         return;
     }
     if (op->op == CLONE && plain_scalar_table_type((Type)op->imm)) {
