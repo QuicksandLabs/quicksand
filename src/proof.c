@@ -119,13 +119,18 @@ void check_obligations(Program *p) {
             case TRUE_CONSTANT: case RANGE_CHECKED: case UNREACHED_GOAL: case QUARTZ_CHECKED: break;
             case QUARTZ_HOLE: error(g->quartz->method, "proof hole leaves this goal open");
             case QUARTZ_UNSUPPORTED: error(g->quartz->method, "unsupported input for Quartz tactic '%s'", g->quartz->method->text);
-            case FALSE_GOAL: error(g->site, "proof-only clause is false");
-            case UNDEFINED_GOAL: error(g->site, "unresolved proof-only clause, predicate may fail");
+            case FALSE_GOAL:
+                if (g->unproven) error(g->site, "%s", g->unproven);
+                error(g->site, "proof-only clause is false");
+            case UNDEFINED_GOAL:
+                if (g->unproven) error(g->site, "%s", g->unproven);
+                error(g->site, "unresolved proof-only clause, predicate may fail");
             case EXHAUSTED_GOAL: error(g->site, "proof budget exhausted, unresolved proof-only clause");
             case OPEN_GOAL:
                 if (g->quartz)
                     error(g->quartz->method, "this step does not follow by %s, check the bounds in the goal",
                           g->quartz->method->text);
+                if (g->unproven) error(g->site, "%s", g->unproven);
                 error(g->site, "unresolved proof-only clause, provide a provable bound or a constant expression");
             }
         }

@@ -28,6 +28,9 @@ static void unify_returns(Check *s) {
     for (Instruction *i = instance->first; i; i = i->next) {
         if (i->tail && i->imm != NEVER && i->imm != target)
             error(i->token, "become needs the exact return type %s", type_string(target));
+        Record *refined = i->op == FINISH ? record(i->imm) : NULL;
+        if (refined && refined->refinement && record(target) != refined)
+            i->imm = refined->fields[0].type | (i->imm & TAINT);
         if (i->op != FINISH || unqualified(i->imm) == unqualified(target) || string(target)) continue;
         if (!type_concrete_subtype(i->imm, target)) error(i->token, "incompatible return types");
         if (pointer_type(target)) {
