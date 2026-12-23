@@ -1555,6 +1555,33 @@ static bool principal_database_call(Inference *s, const PrincipalScope *scope, N
     return true;
 }
 
+static unsigned principal_split_sum(Inference *s, const PrincipalScope *scope, TypeTermId list,
+                                    Node *options, Token *site, unsigned depth) {
+    TypeTermId split = 0;
+    bool has_split = false, reassociate = false;
+    for (Node *arg = options; arg; arg = arg->next) {
+        Node *option = arg->a, *factor = NULL;
+        if (arg->name) error(arg->name, "sum accepts split(n) and reassociate");
+        if (option->kind == IDENT && is(option->token, "reassociate")) {
+            if (reassociate) error(arg->token, "duplicate reassociate");
+            reassociate = true;
+            continue;
+        }
+        if (arg->mode) factor = option;
+        else if (option->kind == CALL && option->a->kind == IDENT && is(option->a->token, "split") &&
+                 option->b && !option->b->name && !option->b->next) factor = option->b->a;
+        if (!factor) error(arg->token, "sum accepts split(n) and reassociate");
+        if (has_split) error(arg->token, "duplicate split directive");
+        PrincipalScope compile = *scope;
+        compile.effects = type_effect_row(s->solver, factor->token);
+        split = expression_type(s, &compile, factor, depth + 1);
+        has_split = true;
+    }
+    if (reassociate && !has_split) error(site, "reassociate requires split(n)");
+    return type_list_sum_operation(s->solver, list, split, has_split, reassociate,
+                                   scope->effects, scope->function->module, site);
+}
+
 static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
     if (depth >= PRINCIPAL_DEPTH) error(n->token, "principal inference nesting limit reached");
     switch (n->kind) {
@@ -2012,6 +2039,20 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         }
         if (builtin_named(scope->function, scope->locals, n, "print"))
             return principal_output_call(s, scope, n, depth);
+        if (builtin_named(scope->function, scope->locals, n, "prefetch")) {
+            Node *arg = n->b;
+            if (!arg || arg->name || arg->mode || (arg->next &&
+                (arg->next->next || (arg->next->name && !is(arg->next->name, "locality")))))
+                error(n->token, "prefetch takes a list or string and an optional locality");
+            Node *address = arg->a;
+            bool indexed = address->kind == INDEX;
+            if (indexed && address->b->next) error(address->b->next->token, "built-in indexing requires exactly one index");
+            TypeTermId base = expression_type(s, scope, indexed ? address->a : address, depth + 1);
+            TypeTermId index = indexed ? expression_type(s, scope, address->b, depth + 1) : 0;
+            TypeTermId locality = arg->next ? expression_type(s, scope, arg->next->a, depth + 1) : 0;
+            return type_prefetch_operation(s->solver, base, index, indexed, locality, arg->next != NULL,
+                                           scope->effects, scope->function->module, address->token);
+        }
         if (builtin_named(scope->function, scope->locals, n, "free")) {
             Node *arg = n->b;
             if (!arg || arg->next || arg->mode || arg->name)
@@ -2048,10 +2089,15 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         if (builtin_named(scope->function, scope->locals, n, "list") ||
             builtin_named(scope->function, scope->locals, n, "sum")) {
             Node *arg = n->b;
+            bool sum = is(n->a->token, "sum");
+            if (sum && arg && !arg->name && !arg->mode && arg->a->kind != GENERATOR &&
+                arg->a->kind != SPREAD && !reverse_iterator_expression(arg->a)) {
+                TypeTermId list = expression_type(s, scope, arg->a, depth + 1);
+                return principal_split_sum(s, scope, list, arg->next, n->a->token, depth);
+            }
             if (!arg || arg->next || arg->name || arg->mode ||
                 (arg->a->kind != GENERATOR && !reverse_iterator_expression(arg->a)))
                 unsupported(n->token, "this collection builtin call in principal inference");
-            bool sum = is(n->a->token, "sum");
             unsigned item;
             if (sum && arg->a->kind == GENERATOR) {
                 unsigned generator = principal_generator(s, scope, arg->a, depth + 1, true);
@@ -2085,6 +2131,15 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         if (spawn && (!named || named->receiver || operator_function(named) || named->test))
             error(spawn->token, "spawn requires a named function call or a lambda binding");
         Type measure = n->kind == METHOD && !named ? type_single_atom(s->solver, callee) : UNKNOWN;
+        if (n->kind == METHOD && !named && n->b && is(n->name, "sum")) {
+            bool reduction_directive = false;
+            for (Node *arg = n->b; arg; arg = arg->next)
+                reduction_directive |= arg->mode ||
+                    builtin_named(scope->function, scope->locals, arg->a, "split");
+            if ((sequence(measure) && !string(measure)) ||
+                type_term(s->solver, callee)->kind == LIST_SHAPE || (!measure && reduction_directive))
+                return principal_split_sum(s, scope, callee, n->b, n->name, depth);
+        }
         bool deferred_unit = !measure && n->kind == METHOD && !named && is(n->name, "to") && n->b &&
             unit_target_not_local(scope, n->b->a, 0) && unit_target_candidate(scope->function->module, n->b->a, 0);
         if (quantity(measure) || deferred_unit) {
@@ -4563,7 +4618,8 @@ void principal_type(Program *p, const char *name) {
         if (op->solved) continue;
         const char *kind = op->intrinsic_call ? "intrinsic" : op->method ? "method" : op->text_conversion ? "text conversion" : op->cast_target ? "cast" : op->formatting ? "format" :
                            op->range ? "range" : op->address ? "borrow" : op->predicate_join ? "predicate" :
-                           op->contextual_join ? "contextual join" : op->generator_sum ? "reduction" : op->quantity_conversion ? "unit conversion" : "operator";
+                           op->contextual_join ? "contextual join" : (op->generator_sum || op->list_sum) ? "reduction" :
+                           op->prefetch ? "prefetch constraint" : op->quantity_conversion ? "unit conversion" : "operator";
         const char *label_text = op->method ? op->method->text : op->cast_target ? type_string(op->cast_target) : op->quantity_conversion ? unit_name(op->quantity_unit) : op->site->text;
         printf("  %s %s (", kind, label_text);
         print_shape(s, op->left);

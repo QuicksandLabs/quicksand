@@ -1,4 +1,5 @@
 #include "type_solver.h"
+#include "rows.h"
 #include "context_db.h"
 #include "native_ops.h"
 #include "type_relation_bits.h"
@@ -783,6 +784,30 @@ TypeTermId type_generator_sum(TypeSolver *s, TypeTermId item, EffectRowId effect
     return result;
 }
 
+TypeTermId type_list_sum_operation(TypeSolver *s, TypeTermId list, TypeTermId split, bool has_split,
+                                       bool reassociate, EffectRowId effects, Module *module, Token *site) {
+    TypeTermId result = type_operator(s, ADD, list, split, has_split, module, site);
+    s->last_operation->list_sum = true;
+    s->last_operation->reassociate = reassociate;
+    type_operator_effect_row(s, effects);
+    return result;
+}
+
+TypeTermId type_prefetch_operation(TypeSolver *s, TypeTermId base, TypeTermId index, bool indexed,
+                                      TypeTermId locality, bool has_locality, EffectRowId effects,
+                                      Module *module, Token *site) {
+    TypeTermId result = type_operator(s, ADD, base, index, indexed, module, site);
+    s->last_operation->prefetch = true;
+    if (has_locality) {
+        TypeTermId *arg = allocate(sizeof(*arg));
+        *arg = locality;
+        s->last_operation->arguments = arg;
+        s->last_operation->count = 1;
+    }
+    type_operator_effect_row(s, effects);
+    return result;
+}
+
 TypeTermId type_range_operation(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site) {
     TypeTermId result = type_operator(s, ADD, left, right, true, module, site);
     s->last_operation->range = true;
@@ -1282,6 +1307,39 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
             error(op->site, "a composed predicate requires boolean operands");
         return BOOL | ((left | right) & TAINT);
     }
+    if (op->prefetch) {
+        if (!sequence(left) || row_record(left))
+            error(op->site, "prefetch requires a list or string with a native element layout");
+        if (op->binary && (!integer(right) || (right & WRAP)))
+            error(op->site, "expected a checked integer index");
+        if (op->count) {
+            TypeTermId locality = op->arguments[0];
+            Type type = type_single_atom(s, locality);
+            if (!type) return UNKNOWN;
+            if (!integer(type))
+                error(op->site, "prefetch locality must be a constant integer from 0 to 3");
+            if (type_term(s, locality)->kind == LITERAL_SHAPE &&
+                parse_literal(type_term(s, locality)->literal, UNKNOWN, UNKNOWN).bits > 3)
+                error(op->site, "prefetch locality must be a constant integer from 0 to 3");
+        }
+        return VOID;
+    }
+    if (op->list_sum) {
+        if (!sequence(left) || string(left)) error(op->site, "sum requires a list");
+        Type item = element(left);
+        if (!integer(item) && !floating(item))
+            error(op->site, "sum requires a numeric list");
+        if (op->binary) {
+            if (!integer(right) || (right & TAINT)) error(op->site, "split requires a constant integer");
+            if (type_term(s, op->right)->kind == LITERAL_SHAPE) {
+                uint64_t bits = parse_literal(type_term(s, op->right)->literal, UNKNOWN, UNKNOWN).bits;
+                if (!bits || bits > MAX_SPLIT) error(op->site, "split requires a constant integer from 1 to %u", MAX_SPLIT);
+            }
+            if (floating(item) && !op->reassociate)
+                error(op->site, "a split floating reduction requires reassociate");
+        }
+        return item;
+    }
     if (op->generator_sum) {
         Type item = refined_value((Ref){.type = left}).type;
         if (!integer(item) && !floating(item)) error(op->site, "sum over a generator requires numeric values");
@@ -1431,7 +1489,7 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
 }
 
 static Function *body_operator_candidate(const TypeSolver *s, const TypeOperation *op, Type *arguments) {
-    if (op->method || op->index_read || op->index_write || op->cast_target || op->formatting || op->range || op->address || op->predicate_join || op->generator_sum || op->quantity_conversion || op->contextual_join || op->intrinsic_call) return NULL;
+    if (op->method || op->index_read || op->index_write || op->cast_target || op->formatting || op->range || op->address || op->predicate_join || op->generator_sum || op->list_sum || op->prefetch || op->quantity_conversion || op->contextual_join || op->intrinsic_call) return NULL;
     Type left = type_single_atom(s, op->left);
     Type right = op->binary ? type_single_atom(s, op->right) : UNKNOWN;
     left = refined_value((Ref){.type = left}).type;
@@ -1634,8 +1692,13 @@ static bool solve_operations(TypeSolver *s, bool provisional) {
             (void)intrinsic_representation(s, op, &operands);
             type_reason_defer(s, op->evaluation, math_scalar_reasons((Intrinsic)op->unit_mode, operands));
         }
-        if (op->generator_sum && integer(result) && !(result & WRAP))
+        if ((op->generator_sum || op->list_sum) && integer(result) && !(result & WRAP))
             type_reason_add(s, op->evaluation, 1u << P_OVERFLOW);
+        if (op->prefetch && op->binary) {
+            Type index = type_single_atom(s, op->right);
+            type_reason_defer(s, op->evaluation, (1u << P_INDEX) |
+                              (unqualified(index) == U64 ? 1u << P_CAST : 0));
+        }
         if (op->text_conversion && op->has_evaluation) {
             Type source = type_single_atom(s, op->left);
             if (text_width(source) != text_width(result)) {

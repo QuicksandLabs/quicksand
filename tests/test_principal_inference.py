@@ -1476,6 +1476,36 @@ identity(bool x) { return x }
         invalid = self.report(parts + "bad() { let x = 3; return narrow(x) }", "bad", 1)
         self.assertIn(b"incompatible types in algebraic inference", invalid.stderr)
 
+    def test_prefetch_and_split_reduction_are_principal_constraints(self):
+        self.source("""
+noinline total(xs, int n) {
+    prefetch(xs)
+    prefetch(xs[n], locality=2)
+    return sum(xs, split 4) + xs.sum(split(4))
+}
+noinline floating(list(double) xs) {
+    return sum(xs, split 2, reassociate)
+}
+print(total([1,2,3,4],1), floating([1.0,2.0,3.0]))
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"20 6.0\n")
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        for body, diagnostic in (
+            ("prefetch(1); return 0", b"prefetch requires a list or string"),
+            ("prefetch([1], locality=4); return 0", b"prefetch locality must be a constant integer"),
+            ("prefetch([1][false]); return 0", b"expected a checked integer index"),
+            ("return sum([1], split 0)", b"split requires a constant integer"),
+            ("return sum([1.0], split 2)", b"a split floating reduction requires reassociate"),
+            ("return sum([1], reassociate)", b"reassociate requires split(n)"),
+        ):
+            with self.subTest(body=body):
+                self.source(f"bad() {{ {body} }}\nprint(bad())")
+                result = self.command("run", "--require-algebraic-result", status=1)
+                self.assertIn(diagnostic, result.stderr)
+
     def test_full_unsigned_literal_range_requires_a_context(self):
         self.source("""
 uint64 identity(uint64 x) { return x }

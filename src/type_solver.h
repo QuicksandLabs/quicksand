@@ -76,7 +76,7 @@ typedef struct TypeOperation {
     const TypeTermId *arguments;
     unsigned count;
     TypeTermId expected_join; /* term ID plus one, zero means no explicit context */
-    bool binary, formatting, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved, quantity_conversion, indexed_address, structural_method, contextual_join, text_conversion, intrinsic_call, vector_build;
+    bool binary, formatting, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved, quantity_conversion, indexed_address, structural_method, contextual_join, text_conversion, intrinsic_call, vector_build, prefetch, list_sum, reassociate;
     uint8_t unit_mode;
     struct TypeOperation *next;
 } TypeOperation;
@@ -173,6 +173,8 @@ TypeTermId type_match_join(TypeSolver *s, const TypeTermId *arms, unsigned count
 void type_expect_join(TypeSolver *s, TypeTermId result, TypeTermId expected);
 TypeTermId type_predicate_join(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site);
 TypeTermId type_generator_sum(TypeSolver *s, TypeTermId item, EffectRowId effects, Module *module, Token *site);
+TypeTermId type_list_sum_operation(TypeSolver *s, TypeTermId list, TypeTermId split, bool has_split, bool reassociate, EffectRowId effects, Module *module, Token *site);
+TypeTermId type_prefetch_operation(TypeSolver *s, TypeTermId base, TypeTermId index, bool indexed, TypeTermId locality, bool has_locality, EffectRowId effects, Module *module, Token *site);
 TypeTermId type_range_operation(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site);
 bool type_tuple_lower(TypeSolver *s, TypeTermId id, TypeTermId *tuple);
 TypeTermId type_rest_tuple(TypeSolver *s, bool keywords, Token *site);
