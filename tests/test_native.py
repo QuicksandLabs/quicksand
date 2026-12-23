@@ -978,7 +978,7 @@ noinline grow(bool flag) {
     if flag { input = "x𐐨y" }
     let initial = utf16(input)
     mut growable(utf16) text = initial
-    let saved = text[1:3]
+    let saved = copy(text[1:3])
     text += saved
     print(saved, text, text.len(), sep="|")
 }
@@ -986,7 +986,7 @@ grow(false)
 grow(true)
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_extend_wide_spans>", listing)
+        self.assertIn(b"<rt_clone_native_text16>", listing)
         self.assertEqual(self.command("run").stdout, "𐐨|a𐐨b𐐨|6\n𐐨|x𐐨y𐐨|6\n".encode())
 
     def test_native_wide_predicates_preserve_code_unit_semantics(self):
@@ -1219,7 +1219,7 @@ noinline consume(str a, str b) {
     let line = a+b
     let initial = utf8(line)
     mut growable(utf8) text = initial
-    let saved = text.strip()
+    let saved = copy(text.strip())
     text += "!"
     print(saved, text, sep="|")
     print(str(text).strip())
@@ -1228,7 +1228,7 @@ consume(" ","hé ")
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertIn(b"<rt_trim_native8>", listing)
-        self.assertIn(b"<rt_keep_trimmed_whole>", listing)
+        self.assertIn(b"<rt_clone_native_text>", listing)
         self.assertEqual(self.command("run").stdout,
                          "hé| hé !\n hé !\n".encode())
 
