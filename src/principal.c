@@ -43,7 +43,7 @@ static bool principal_atom(Type type) {
 
 static bool plain_binding(Node *n) {
     return n->kind == ASSIGN && n->mode <= 3 && !n->name && !n->bound &&
-           (!n->type || (n->mode && principal_atom(n->type))) && !n->row_layout && n->a->kind == IDENT && !is(n->a->token, "_");
+           (!n->type || principal_atom(n->type)) && !n->row_layout && n->a->kind == IDENT && !is(n->a->token, "_");
 }
 
 static int scope_parameter(Function *f, Token *name) {
@@ -2062,6 +2062,7 @@ typedef struct {
     uint64_t (*assigned_outputs)(void *);
     void (*set_outputs)(void *, uint64_t);
     unsigned (*return_result)(void *, const FlowBinding *, Node *, unsigned);
+    bool (*redeclare)(void *, const FlowBinding *, Type, Token *);
 } FlowDriver;
 
 static void flow_set_outputs(const FlowDriver *driver, void *state, uint64_t assigned) {
@@ -2188,6 +2189,11 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             if (n->mode == 0 && prior) {
                 if (!prior->writable) {
                     driver->reject(name, "assignment to this binding in principal inference");
+                    return (ResultFlow){0};
+                }
+                if (n->type && (prior->fixed || !driver->redeclare ||
+                               !driver->redeclare(driver_state, prior, n->type, name))) {
+                    driver->reject(name, "reassignment changes the binding type in principal inference");
                     return (ResultFlow){0};
                 }
                 if (prior->fixed && driver->fixed_binding) {
@@ -2712,6 +2718,13 @@ static unsigned symbolic_annotation(void *state, unsigned src, Type declared, To
     return storage;
 }
 
+static bool symbolic_redeclare(void *state, const FlowBinding *storage, Type declared, Token *site) {
+    SymbolicDriver *s = state;
+    TypeSolver *solver = s->inference->solver;
+    type_require_same(solver, storage->type, type_atom(solver, declared, site), site);
+    return true;
+}
+
 static unsigned symbolic_freeze(void *state, unsigned type, Token *site) {
     SymbolicDriver *s = state;
     return type_freeze_shape(s->inference->solver, type, site);
@@ -2817,7 +2830,7 @@ static const FlowDriver symbolic_driver = {
     symbolic_expression, symbolic_evaluate, symbolic_tuple_binding, symbolic_iterate, symbolic_loop_bound, symbolic_test, symbolic_store, symbolic_update, symbolic_write_place, symbolic_annotation, symbolic_freeze,
     symbolic_join, symbolic_step, symbolic_reject, symbolic_match_statement, symbolic_predicate_clause, symbolic_bare_result, symbolic_bind_iteration, symbolic_atomic_declaration,
     symbolic_tail_result, symbolic_precheck, symbolic_loop_body, symbolic_fixed_binding,
-    symbolic_assigned_outputs, symbolic_set_outputs, symbolic_return_result
+    symbolic_assigned_outputs, symbolic_set_outputs, symbolic_return_result, symbolic_redeclare
 };
 
 static ResultFlow symbolic_loop_body(void *state, const FlowBinding *bindings, Node *body,
@@ -3718,6 +3731,12 @@ static unsigned concrete_annotation(void *state, unsigned src, Type declared, To
     return src == declared ? declared : flow_unknown;
 }
 
+static bool concrete_redeclare(void *state, const FlowBinding *storage, Type declared, Token *site) {
+    (void)state;
+    (void)site;
+    return storage->type == declared;
+}
+
 static unsigned concrete_freeze(void *state, unsigned type, Token *site) {
     (void)state;
     (void)site;
@@ -3747,7 +3766,7 @@ static void concrete_reject(Token *site, const char *what) {
 static const FlowDriver concrete_driver = {
     concrete_expression, concrete_evaluate, NULL, NULL, NULL, concrete_test, concrete_store, concrete_update, NULL, concrete_annotation, concrete_freeze,
     concrete_join, concrete_step, concrete_reject, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-    NULL, NULL, NULL
+    NULL, NULL, NULL, concrete_redeclare
 };
 
 static TypeAtomSet exact_statements(Program *p, ExactScope frame, Node *body, ExactBudget *budget) {

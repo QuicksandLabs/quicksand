@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from fuzz import run_cases
 from release import MARKER, collect_fuzz_windows, collect_shards, compiler_command, make_command, mutation_windows, run_stage, snapshot, worker_counts
 
 
@@ -23,6 +24,21 @@ class ReleaseRunnerTests(unittest.TestCase):
         with_proof = [*stages, "proof"]
         self.assertEqual(sum(worker_counts(with_proof, 12).values()), 12)
         self.assertGreaterEqual(worker_counts(with_proof, 12)["proof"], 2)
+
+    def test_single_worker_fuzz_keeps_fresh_directories_and_order(self):
+        inputs = [(j, bytes([j % 2])) for j in range(19)]
+        for jobs in (1, 3):
+            directories = []
+            def compiler(folder):
+                directories.append(folder)
+                self.assertEqual(set(p.name for p in folder.iterdir()), {"main.q"})
+                status = (folder / "main.q").read_bytes()[0]
+                if status == 0:
+                    (folder / "main").write_bytes(b"compiled")
+                return status, b""
+            self.assertEqual(run_cases(iter(inputs), jobs, compiler), [j % 2 for j in range(19)])
+            self.assertEqual(len(set(directories)), len(inputs))
+            self.assertTrue(all(not folder.exists() for folder in directories))
 
     def test_mutation_windows_cover_each_index_once(self):
         for jobs in (1, 3, 9):

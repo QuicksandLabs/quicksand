@@ -221,6 +221,8 @@ def cases(count, start=0, include_depth=True):
 
 
 def run_cases(inputs, jobs, compiler=exec_compiler):
+    if jobs == 1:
+        return [check(case, compiler) for case in inputs]
     pending = iter(inputs)
     outcomes = []
     pool = concurrent.futures.ThreadPoolExecutor(jobs)

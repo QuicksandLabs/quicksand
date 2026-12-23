@@ -12,6 +12,26 @@ class PrincipalInference(CompilerCase):
                               b"  t0 <: bool\n  t1 <: t3\n  t2 <: t3\n")
         self.assertEqual(out, self.command("lower", "--principal", "choose", "--no-cache", "-j4").stdout)
 
+    def test_implicit_typed_bindings_and_reassignments_share_storage_type(self):
+        source = """
+run(int count) {
+    int total=0
+    for i in 1..count { total+=i }
+    int total=total+1
+    return total
+}
+infer(value) { local=value; int local=3; return local }
+"""
+        self.assertIn(b"run(count: int) -> int",self.report(source,"run").stdout)
+        inferred=self.report(source,"infer").stdout
+        self.assertIn(b"t0 <: int",inferred)
+        self.assertIn(b"int <: t0",inferred)
+        self.source(source+"print(run(4),infer(7))")
+        self.assertEqual(self.command("run","--check-principal","run").stdout,b"11 3\n")
+        self.assertEqual(self.command("run","--check-principal","infer").stdout,b"11 3\n")
+        bad="wrong() { int64 total=1; int total=2; return total }"
+        self.assertIn(b"incompatible types",self.report(bad,"wrong",1).stderr)
+
     def test_readonly_members_of_one_parameter_are_combined(self):
         out = self.report("choose(flag, row) { return row.id if flag else row.code }", "choose").stdout
         self.assertIn(b"t1 <: {id: t2}\n", out)
@@ -1987,7 +2007,7 @@ run() { return present(),absent() }
     def test_keyword_loop_control_fallback(self):
         source = """
 count(..kw opts) {
-    mut int n=0
+    int n=0
     for i in 1..3 {
         n++
         opts.value ?? break
