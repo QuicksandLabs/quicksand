@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from fuzz import run_cases
-from release import MARKER, collect_fuzz_windows, collect_shards, compiler_command, make_command, mutation_windows, record_build_receipt, reusable_build_receipt, run_stage, snapshot, worker_counts
+from release import balanced_phases, MARKER, collect_fuzz_windows, collect_shards, compiler_command, make_command, mutation_windows, record_build_receipt, reusable_build_receipt, run_stage, snapshot, worker_counts
 
 
 class ReleaseRunnerTests(unittest.TestCase):
@@ -24,6 +24,18 @@ class ReleaseRunnerTests(unittest.TestCase):
         with_proof = [*stages, "proof"]
         self.assertEqual(sum(worker_counts(with_proof, 12).values()), 12)
         self.assertGreaterEqual(worker_counts(with_proof, 12)["proof"], 2)
+
+    def test_balanced_proof_gets_entire_capacity_after_shards(self):
+        from unittest.mock import call, patch
+        stages = [("test", None, ["test"]), ("fuzz", None, ["fuzz"])]
+        proof = ("proof", None, ["make", "VERIFY_ARGS=--jobs 9"])
+        with patch("release.run_phases", side_effect=[True, True]) as run:
+            self.assertTrue(balanced_phases(stages, proof, 9, "logs", {}))
+            self.assertEqual(run.call_args_list, [
+                call(stages, 9, "logs", {}), call([proof], 1, "logs", {})])
+        with patch("release.run_phases", side_effect=[False, True]) as run:
+            self.assertFalse(balanced_phases(stages, proof, 9, "logs", {}))
+            self.assertEqual(run.call_count, 2)
 
     def test_single_worker_fuzz_keeps_fresh_directories_and_order(self):
         inputs = [(j, bytes([j % 2])) for j in range(19)]

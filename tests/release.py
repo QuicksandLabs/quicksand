@@ -222,6 +222,15 @@ def collect_fuzz_windows(logs, windows, depth):
     return len(combined)
 
 
+def balanced_phases(stages, proof, jobs, logs, env):
+    # Each ordinary shard needs one worker. Proofs use a shared exact-input
+    # cache and have very uneven durations; give their internal worker pool
+    # the whole capacity instead of leaving a serial proof lane behind.
+    tested = run_phases(stages, jobs, logs, env)
+    proved = run_phases([proof], 1, logs, env) if proof else True
+    return tested and proved
+
+
 def balanced_checks(args, gcc, gcc_cc, make, logs, env, proof=None):
     count = 256 if args.smoke else 50000
     windows = mutation_windows(count, args.jobs)
@@ -258,11 +267,9 @@ def balanced_checks(args, gcc, gcc_cc, make, logs, env, proof=None):
         weighted.append((length / 4, (name, gcc, command, fuzz_env)))
     weighted.append((1000, ("fuzz-depth", gcc, [*fuzz, "--cases", "0",
                      "--results", str(logs / "fuzz-depth-status.bin")], fuzz_env)))
-    if proof:
-        weighted.append((1000, proof))
     stages = [stage for _, stage in sorted(weighted, key=lambda item: -item[0])]
     start = time.monotonic()
-    if not run_phases(stages, args.jobs, logs, env):
+    if not balanced_phases(stages, proof, args.jobs, logs, env):
         return False
     for lane, manifest in manifests.items():
         ran, skipped = collect_shards(logs, lane, manifest)
@@ -413,7 +420,7 @@ def main():
                 options += " --claim-cache-dir " + shlex.quote(str(work / "verification-claims"))
             if args.audit_verify_claims:
                 options += " --audit-claim-cache"
-            proof_jobs = 1 if args.balanced else split["proof"]
+            proof_jobs = args.jobs if args.balanced else split["proof"]
             checks.append(("proof", gcc, [*make, "-j1", gcc_cc, "verify",
                                          f"VERIFY_ARGS=--progress --jobs {proof_jobs}" + options]))
             if args.verify_large:
