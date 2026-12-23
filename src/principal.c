@@ -2478,6 +2478,7 @@ typedef struct {
     bool (*redeclare)(void *, const FlowBinding *, Type, Token *);
     ResultFlow (*apply_scope)(void *, const FlowBinding *, Node *, unsigned, unsigned);
     ResultFlow (*parallel_scope)(void *, const FlowBinding *, Node *, unsigned, unsigned);
+    bool (*parameter_storage)(void *, Token *, FlowBinding *);
 } FlowDriver;
 
 static void flow_set_outputs(const FlowDriver *driver, void *state, uint64_t assigned) {
@@ -2566,6 +2567,9 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
                 Token *name = place->token;
                 if (place->kind == IDENT && is(name, "_")) continue;
                 const FlowBinding *prior = place->kind == IDENT ? local_binding(bindings, name) : NULL;
+                FlowBinding parameter;
+                if (!prior && place->kind == IDENT && driver->parameter_storage &&
+                    driver->parameter_storage(driver_state, name, &parameter)) prior = &parameter;
                 if (place->kind != IDENT || (prior && !prior->writable) ||
                     (!prior && (function->explicit_locals || scope_parameter(function, name) >= 0 || global_atomic(function->module, name)))) {
                     driver->reject(name, "this tuple assignment target in principal inference");
@@ -2601,6 +2605,9 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
         } else if (plain_binding(n)) {
             Token *name = n->a->token;
             const FlowBinding *prior = local_binding(bindings, name);
+            FlowBinding parameter;
+            if (!prior && !n->mode && driver->parameter_storage &&
+                driver->parameter_storage(driver_state, name, &parameter)) prior = &parameter;
             if (n->mode == 0 && prior) {
                 if (!prior->writable) {
                     driver->reject(name, "assignment to this binding in principal inference");
@@ -2645,6 +2652,9 @@ static ResultFlow collect_flow(const FlowDriver *driver, void *driver_state, Fun
             if (!driver->write_place(driver_state, bindings, n, depth)) return (ResultFlow){0};
         } else if (n->kind == UPDATE && n->a->kind == IDENT) {
             const FlowBinding *prior = local_binding(bindings, n->a->token);
+            FlowBinding parameter;
+            if (!prior && driver->parameter_storage &&
+                driver->parameter_storage(driver_state, n->a->token, &parameter)) prior = &parameter;
             if (!prior || !prior->writable) {
                 driver->reject(n->a->token, "compound assignment to this binding in principal inference");
                 return (ResultFlow){0};
@@ -3066,6 +3076,25 @@ static unsigned symbolic_fixed_binding(void *state, const FlowBinding *locals, N
     return storage;
 }
 
+/* Ordinary value parameters have lexical storage of their instantiated
+ * argument type. Assignment constrains that same storage rather than
+ * declaring a fresh local or silently switching to the concrete join. */
+static bool symbolic_parameter_storage(void *state, Token *site, FlowBinding *binding) {
+    SymbolicDriver *driver = state;
+    PrincipalScope *scope = &driver->scope;
+    Function *f = scope->function;
+    int at = scope_parameter(f, site);
+    if (at < 0 || at >= f->count - f->captures) return false;
+    Param *parameter = &f->params[at];
+    if (parameter->atomic || parameter->reference || parameter->captured || parameter->rest != FIXED_PARAMETER ||
+        constant_name(parameter->name) || (f->parallel && parameter->name != f->parallel->output) ||
+        (!at && instance_method(f) && !updates_receiver(f)) || view_list(parameter->type) ||
+        text_view_type(parameter->type)) return false;
+    *binding = (FlowBinding){.name = parameter->name, .type = scope->parameters[at],
+                             .writable = true, .fixed = parameter->shape != 0};
+    return true;
+}
+
 static bool symbolic_store(void *state, unsigned src, const FlowBinding *storage, Token *site) {
     SymbolicDriver *s = state;
     if (storage->table_value) type_effect_add(s->inference->solver, s->scope.effects, 0, true);
@@ -3317,7 +3346,7 @@ static const FlowDriver symbolic_driver = {
     symbolic_join, symbolic_step, symbolic_reject, symbolic_match_statement, symbolic_predicate_clause, symbolic_bare_result, symbolic_bind_iteration, symbolic_atomic_declaration,
     symbolic_tail_result, symbolic_precheck, symbolic_loop_body, symbolic_fixed_binding,
     symbolic_assigned_outputs, symbolic_set_outputs, symbolic_return_result, symbolic_redeclare,
-    symbolic_apply_scope, symbolic_parallel_scope
+    symbolic_apply_scope, symbolic_parallel_scope, symbolic_parameter_storage
 };
 
 static ResultFlow symbolic_loop_body(void *state, const FlowBinding *bindings, Node *body,

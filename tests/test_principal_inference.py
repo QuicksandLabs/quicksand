@@ -1131,6 +1131,35 @@ print(change(5, 8))
         self.assertIn(b"change: algebraic result int", self.command("lower", "--inference").stdout)
         self.assertEqual(self.command("run", "--check-principal", "change").stdout, b"13\n")
 
+    def test_value_parameter_storage_uses_algebraic_write_constraints(self):
+        self.source("""
+noinline calc(wrap int a,wrap int b,int n) {
+    for i in 1..n {
+        a=a*3+b
+        b^=a
+    }
+    return a+b
+}
+noinline add(x) {x=x+1;return x}
+noinline swap(int a,int b) {a,b=b,a;return (a,b)}
+a,b=swap(3,7)
+print(calc(1,2,2),add(5),a,b)
+""")
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        for name in (b"calc: algebraic result wrap int",b"add: algebraic result int",b"swap: algebraic result"):
+            self.assertIn(name,report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"39 6 7 3\n")
+        self.source("""
+edit(text) {text += "b";return text}
+forward(text) {return edit(text)}
+growable(str) s="a"
+print(forward(s),s)
+""")
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        self.assertIn(b"edit: algebraic result",report)
+        self.assertIn(b"forward: algebraic result",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"ab a\n")
+
     def test_duplicate_or_immutable_reassignment_preserves_diagnostics(self):
         for statements in ("let x = true", "let y = x; let y = false",
                            "let y = x; y = false"):
