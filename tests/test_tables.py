@@ -654,6 +654,33 @@ print(a)
         (self.work / "main").unlink(missing_ok=True)
         self.reject("a={1:2}\nb=a\na[1]=3\nprint(b)", "use of moved value")
 
+    def test_native_table_many_straight_line_call_loans(self):
+        source=["noinline get(dict(int,int) d,int k) {return d[k]??-1}", "d={1:2,2:3}"]
+        # All 128 distinct call packets borrow the same owner. This must
+        # not repeatedly scan and charge the entire function per alias.
+        source += ["print(get(d,1))"] * 64
+        source.append("d[1]=7")
+        source += ["print(get(d,1))"] * 64
+        source.append("print(d)")
+        self.source("\n".join(source))
+        self.assertEqual(self.command("run").stdout, b"2\n"*64+b"7\n"*64+b"{1: 7, 2: 3}\n")
+        report=self.command("lower").stdout
+        self.assertEqual(report.count(b"borrowed native table arguments (one pointer)"),128)
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertNotIn(b"<rt_table_",asm)
+        self.assertNotIn(b"<rt_copy>",asm)
+        # A branch or write separates distinct lexical borrow intervals.
+        self.source("""
+noinline get(dict(int,int) d,int k) {return d[k]??-1}
+d={1:2}
+n=read_int(stdin)
+print(get(d,1))
+if n==0 {d[1]=7;print(get(d,1))} else {d[1]=9;print(get(d,1))}
+print(get(d,1))
+""")
+        self.assertEqual(self.command("run",stdin=b"0\n").stdout,b"2\n7\n7\n")
+        self.assertEqual(self.command("run",stdin=b"1\n").stdout,b"2\n9\n9\n")
+
     def test_native_table_read_only_call_abi(self):
         self.source("""
 noinline length(dict(int,int) d) {return d.len()}

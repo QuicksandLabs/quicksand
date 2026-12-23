@@ -6211,26 +6211,111 @@ static bool native_table_read_call(Instruction *op, int slot) {
            typed_table_argument(op->callee, slot - op->a);
 }
 
+typedef struct {
+    Instruction *definition, *use;
+    unsigned definitions, uses;
+} TablePeerUse;
+
+typedef struct {
+    size_t *last_drop, *next_barrier;
+    TablePeerUse *peers;
+    size_t branches, copies;
+    bool peers_valid;
+} TableLoanIndex;
+
+static void table_peer_range(TableLoanIndex *index, int slots, int first, int count,
+                             Instruction *op, bool definition) {
+    if (!first || !count) return;
+    if (first < 0 || first >= slots || count < 0 || count > slots - first) {
+        index->peers_valid = false;
+        return;
+    }
+    for (int j = first; j < first + count; ++j) {
+        TablePeerUse *use = index->peers + j;
+        if (definition) { ++use->definitions; use->definition = op; }
+        else { ++use->uses; use->use = op; }
+    }
+}
+
+/* This is only a batching hint: every member still undergoes the
+ * complete loan proof. Limit the batch to call packets formed by a
+ * single COPY chain and consumed by a proven native read-only call. */
+static size_t table_peer_end(Instance *fn, const TableLoanIndex *index, int slot, unsigned depth) {
+    if (!index->peers_valid || slot <= fn->arguments || slot >= fn->slots || depth >= 12) return 0;
+    const TablePeerUse *peer = index->peers + slot;
+    Instruction *def = peer->definition, *use = peer->use;
+    if (peer->definitions != 1 || peer->uses != 1 || !def || !use || def->op != COPY ||
+        def->dst != slot || def->b || def->c || def->target || def->reasons ||
+        def->resource || def->pins || def->inactive || !index->last_drop[slot]) return 0;
+    if (native_table_read_call(use, slot)) return index->last_drop[slot];
+    if (use->op != COPY || use->a != slot || use->dst == slot) return 0;
+    size_t end = table_peer_end(fn, index, use->dst, depth + 1);
+    if (!end) return 0;
+    return end > index->last_drop[slot] ? end : index->last_drop[slot];
+}
+
+/* Cache lexical DROP positions once when many independent table aliases
+ * need the same proof. The exact interval and CFG checks below are
+ * unchanged; only their repeated search and proof-work charge differ. */
 static bool native_table_read_loan(Instance *fn, Instruction *copy, bool *loans, int *anchors,
-                                   TableLoanEnd *ends, size_t instructions, size_t *budget) {
+                                   TableLoanEnd *ends, size_t instructions, size_t copy_pc,
+                                   TableLoanIndex *index, size_t *budget) {
     int source = copy->a, alias = copy->dst;
     bool parameter = source <= fn->arguments && typed_table_argument(fn, source - 1);
     if ((!parameter && (source <= fn->arguments || loans[source])) ||
         alias <= fn->arguments || alias == source ||
         copy->target || copy->reasons || copy->pins || copy->resource || copy->inactive) return false;
-    size_t slots = (size_t)fn->slots, cost = 2 * instructions + slots;
+    size_t slots = (size_t)fn->slots;
+    size_t pc = 0, root_drop = 0;
+    if (index->copies > 1) {
+        if (!index->last_drop) {
+            size_t cost = instructions + slots;
+            if (cost > *budget) return false;
+            *budget -= cost;
+            index->last_drop = allocate(slots * sizeof(*index->last_drop));
+            index->peers = allocate(slots * sizeof(*index->peers));
+            index->next_barrier = allocate((instructions + 2) * sizeof(*index->next_barrier));
+            index->peers_valid = true;
+            for (Instruction *op = fn->first; op; op = op->next) {
+                ++pc;
+                if (op->target || op->op == LABEL) index->next_barrier[pc] = 1;
+                if (op->op == DROP && op->dst > 0 && op->dst < fn->slots)
+                    index->last_drop[op->dst] = pc;
+                if (op->op == DROP || op->op >= KEEP_ALIVE || op->op == IF_TAG || op->op == IF_REASON) continue;
+                int bn = op->op == VIEW ? 2 : op->op == DB_WRITE ? (int)op->imm :
+                         op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+                int cn = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+                table_peer_range(index, fn->slots, op->dst, argument_outputs(op), op, true);
+                table_peer_range(index, fn->slots, op->a, argument_inputs(op), op, false);
+                table_peer_range(index, fn->slots, op->b, bn, op, false);
+                table_peer_range(index, fn->slots, op->c, cn, op, false);
+            }
+            size_t boundary = instructions + 1;
+            for (pc = instructions; pc; --pc) {
+                bool barrier = index->next_barrier[pc] != 0;
+                index->next_barrier[pc] = boundary;
+                if (barrier) boundary = pc;
+            }
+        }
+        root_drop = index->last_drop[alias];
+    } else {
+        if (instructions > *budget) return false;
+        *budget -= instructions;
+        for (Instruction *op = fn->first; op; op = op->next) {
+            ++pc;
+            if (pc > copy_pc && op->op == DROP && op->dst == alias) root_drop = pc;
+        }
+    }
+    if (root_drop <= copy_pc) return false;
+    size_t cost = instructions + slots;
     if (cost > *budget) return false;
     *budget -= cost;
     TableLoanMember *members = allocate(slots * sizeof(*members));
     int *ids = allocate(slots * sizeof(*ids));
-    size_t count = 0, first = 0, last = 0, pc = 0, root_drop = 0;
-    bool after_copy = false;
-    for (Instruction *op = fn->first; op; op = op->next) {
-        ++pc;
-        if (op == copy) after_copy = true;
-        if (after_copy && op->op == DROP && op->dst == alias) root_drop = pc;
-    }
-    if (!root_drop) return false;
+    size_t count = 0, first = 0, last = 0;
+    size_t barrier = index->next_barrier ? index->next_barrier[copy_pc] : 0;
+    size_t peer_end = barrier ? table_peer_end(fn, index, alias, 0) : 0;
+    bool batch = peer_end && peer_end < barrier, peer_open = batch;
     pc = 0;
     int last_alias = 0;
     TableLoanEnd end = {0};
@@ -6245,8 +6330,17 @@ static bool native_table_read_loan(Instance *fn, Instruction *copy, bool *loans,
             continue;
         }
         if (!first) continue;
+        if (peer_open && (pc >= barrier ||
+            (op->dst > 0 && op->dst <= source && source - op->dst < argument_outputs(op)) ||
+            (op->op == TABLE_REMOVE && op->a == source))) peer_open = false;
+        bool sibling = false;
+        if (peer_open && op->op == COPY && op->a == source && pc >= root_drop) {
+            size_t sibling_end = table_peer_end(fn, index, op->dst, 0);
+            sibling = sibling_end && sibling_end < barrier;
+            if (!sibling && packed_owner_transfer(op)) peer_open = false;
+        }
         if (op->op == COPY && op->a && op->dst != op->a &&
-            (members[op->a].definition || (op->a == source && pc < root_drop))) {
+            (members[op->a].definition || (op->a == source && (pc < root_drop || sibling)))) {
             if (op->dst <= fn->arguments || op->dst == source || loans[op->dst] ||
                 members[op->dst].definition || op->imm != copy->imm || op->target ||
                 op->reasons || op->pins || op->resource || op->inactive) return false;
@@ -6267,8 +6361,15 @@ static bool native_table_read_loan(Instance *fn, Instruction *copy, bool *loans,
             end.loan_drop = op;
         }
     }
-    if (!first || !last || !count || instructions > *budget / count) return false;
-    *budget -= instructions * count;
+    if (!first || !last || !count) return false;
+    // A straight-line batch has no branch target in any member's
+    // interior. In other regions charge the complete edge/member bound.
+    size_t edges = batch && last < barrier ? 0 : index->branches;
+    if (edges > *budget / count) return false;
+    size_t checks = edges * count;
+    size_t proof_work = checks > instructions ? checks : instructions;
+    if (proof_work > *budget) return false;
+    *budget -= proof_work;
     for (size_t j = 0; j < count; ++j)
         if (!members[ids[j]].drop) return false;
     pc = 0;
@@ -6281,10 +6382,11 @@ static bool native_table_read_loan(Instance *fn, Instruction *copy, bool *loans,
         if (op->target && op->op != LABEL) {
             size_t target = op->target->position;
             if (op != copy && loan_region_external_entry(first, last, pc, target)) return false;
-            for (size_t j = 0; j < count; ++j) {
-                TableLoanMember member = members[ids[j]];
-                if (loan_region_external_entry(member.born, member.died, pc, target)) return false;
-            }
+            if (loan_region_inside(first, last, target))
+                for (size_t j = 0; j < count; ++j) {
+                    TableLoanMember member = members[ids[j]];
+                    if (loan_region_external_entry(member.born, member.died, pc, target)) return false;
+                }
         }
         if (op->op != IF_TAG && op->op != IF_REASON && op->op < KEEP_ALIVE) {
             int bn = op->op == VIEW ? 2 : op->op == DB_WRITE ? (int)op->imm :
@@ -6358,6 +6460,8 @@ static bool native_table_read_loan(Instance *fn, Instruction *copy, bool *loans,
     }
     if (!read) return false;
     if (source_drop_pc) {
+        if (instructions > *budget) return false;
+        *budget -= instructions;
         // The precise old-drop-to-last-loan interval must be closed under
         // every explicit branch, including handled fallible edges.
         // The ordinary lexical fallthrough enters at the old drop and
@@ -6654,8 +6758,12 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget, bool 
     }
     bool whole_keys = !fn->tail_slots && !fn->tail_loop && !fn->pointers;
     size_t instructions = 0;
+    TableLoanIndex loan_index = {0};
     for (Instruction *op = fn->first; op; op = op->next) {
         ++instructions;
+        if (op->target && op->op != LABEL) ++loan_index.branches;
+        if (op->op == COPY && (table_type((Type)op->imm) || header_list_type((Type)op->imm)))
+            ++loan_index.copies;
         if (op->pins || op->resource || op->tail || inline_call(op) ||
             op->op == PIN || op->op == UNPIN || op->op == ACQUIRE ||
             (op->op == LABEL && loop_directive(op->target))) return;
@@ -6763,7 +6871,9 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget, bool 
         if (static_keys.read[origin] != op) static_keys.multiple_reads[origin] = true;
         static_keys.read[origin] = op;
     }
+    size_t loan_pc = 0;
     for (Instruction *op = fn->first; op; op = op->next) {
+        ++loan_pc;
         if (op->op >= KEEP_ALIVE || op->op == IF_TAG || op->op == IF_REASON) continue;
         bool dst = cell_group_range(groups, fn->slots, op->dst, argument_outputs(op));
         bool a = cell_group_range(groups, fn->slots, op->a, argument_inputs(op));
@@ -6859,7 +6969,7 @@ static void unique_table_homes(Instance *fn, Range *ranges, size_t budget, bool 
                         continue;
                     }
                     if (local_native_table_type(types[dr]) || header_list_type(types[dr])) {
-                        if (native_table_read_loan(fn, op, loans, anchors, ends, instructions, &budget)) {
+                        if (native_table_read_loan(fn, op, loans, anchors, ends, instructions, loan_pc, &loan_index, &budget)) {
                             groups[op->dst].defined = true;
                             continue;
                         }

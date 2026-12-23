@@ -25,4 +25,11 @@ int main(void) {
     size_t from = nondet_size_t(), to = nondet_size_t();
     __ESBMC_assume(from <= 8 && to <= 8 && !loan_region_external_entry(first, last, from, to));
     if (loan_region_inside(first, last, to)) assert(from >= first && from < last);
+    // A branch outside the common lexical envelope cannot enter the
+    // interior of any contained member. The compiler may skip its
+    // per-member edge tests only under this containment condition.
+    size_t born = nondet_size_t(), died = nondet_size_t(), target = nondet_size_t();
+    __ESBMC_assume(first <= born && born < died && died <= last && target <= 8);
+    if (!loan_region_inside(first, last, target))
+        assert(!loan_region_inside(born, died, target));
 }
