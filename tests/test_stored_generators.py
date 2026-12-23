@@ -45,8 +45,8 @@ print(max.next() ?? 0)
         ]:
             with self.subTest(extra=extra):
                 self.reject(prefix + extra, message)
-        self.reject("xs = [[1], [2]]\n" "g = (x for x in xs)", "integer range or a named list")
-        self.reject("g = (x for x in [1, 2])", "integer range or a named list")
+        self.reject("xs = [[1], [2]]\n" "g = (x for x in xs)", "an integer range, a named list or another stored generator")
+        self.reject("g = (x for x in [1, 2])", "an integer range, a named list or another stored generator")
 
 
     def test_stored_range_computation_and_filter_are_lazy(self):
@@ -166,6 +166,30 @@ label("", 3)
 """, "box-1\nbox-2\nbox-3\n5 kg 10 kg end\n5 kg 10 kg end\n")
         self.reject("f() {\n    mut s = \"a\"\n    let g = (s + str(i) for i in 1..2)\n    s = \"b\"\n    print(g.next() ?? \"\")\n}\nf()",
                     "cannot change 's' after a stored generator captured it")
+
+    def test_generators_chain(self):
+        self.output("""
+pipeline(int n) {
+    let squares = (x * x for x in 1..n)
+    let odd = (q for q in squares if q % 2 == 1)
+    let labels = ("sq " + str(v) for v in odd)
+    print(labels.next() ?? "none")
+    for l in labels { print(l) }
+    print(squares.next() ?? -1, odd.next() ?? -1)
+    let a = (i for i in 1..4)
+    let b = (j * 10 for j in a)
+    print(a.next() ?? 0, b.next() ?? 0, a.next() ?? 0, b.next() ?? 0)
+}
+
+pipeline(5)
+let src = (10 / (n - 2) for n in 1..3)
+let doubled = (v * 2 for v in src)
+print(doubled.next())
+match doubled.next() { panic(e) => print(e) }
+match doubled.next() { none => print("done") }
+""", "sq 1\nsq 9\nsq 25\n-1 -1\n1 20 3 40\n-20.0\nDivisionByZero\ndone\n")
+        self.reject("let a = (i for i in 1..3)\nlet b = (j for j in a)\nfor x in a { print(b.next() ?? 0) }",
+                    "a stored generator is already borrowed for iteration")
 
     def test_for_continues_from_the_stored_cursor(self):
         source = """
