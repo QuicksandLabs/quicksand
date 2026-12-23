@@ -26,21 +26,8 @@ theorem typedSliceByteBounds (length first count offset width : Nat)
   rw [Nat.add_assoc, ← Nat.add_mul]
   exact Nat.add_le_add_left (Nat.mul_le_mul_right width inside) offset
 
-theorem stridedCountBound (span step : Nat) :
-    ((span - 1) / step) * step ≤ span - 1 := Nat.div_mul_le_self _ _
-
-theorem forwardStridedLast (first stop length step : Nat)
-    (ordered : first < stop) (bound : stop ≤ length) :
-    first + ((stop - first - 1) / step) * step < length := by
-  have fit := stridedCountBound (stop - first) step
-  omega
-
-theorem reverseStridedLast (first span step : Nat)
-    (bound : span ≤ first + 1) :
-    ((span - 1) / step) * step ≤ first := by
-  have fit := stridedCountBound span step
-  omega
-
+-- Affine addresses remain useful for statically shaped aggregate and
+-- vector layouts; this is not a variable-stride language slice model.
 theorem forwardAffineAddress (offset stride : Int) (index last : Nat)
     (ordered : index ≤ last) (positive : 0 ≤ stride) :
     offset ≤ offset + (index : Int) * stride ∧
@@ -496,26 +483,16 @@ theorem borrowedPacketOwnerOutsideWrite (first count owner : Nat) :
 theorem readOnlyBorrowedCopiesPreserveReferenceBalance (live copies : Nat) :
     live + copies - copies = live := by omega
 
-def borrowedStrideWord (length strideBits : Nat) : Nat :=
-    length + strideBits * 4294967296
+-- Contiguous borrowed subviews carry a pointer and a count. The element
+-- width comes from the type, including when subviews are nested.
+theorem borrowedSubviewByteAccess (base first index width : Int) :
+    (base + first * width) + index * width = base + (first + index) * width := by
+  simp [Int.add_mul, Int.add_assoc]
 
-theorem borrowedStrideWordLength (length strideBits : Nat)
-    (bound : length < 4294967296) :
-    borrowedStrideWord length strideBits % 4294967296 = length := by
-  unfold borrowedStrideWord
-  omega
-
-theorem borrowedStrideWordStride (length strideBits : Nat)
-    (bound : length < 4294967296) :
-    borrowedStrideWord length strideBits / 4294967296 = strideBits := by
-  unfold borrowedStrideWord
-  omega
-
-theorem borrowedSubviewByteAccess (base first stride step index : Int) :
-    (base + first * stride) + index * (stride * step) =
-      base + (first + index * step) * stride := by
-  simp only [Int.add_mul]
-  rw [Int.add_assoc, Int.mul_assoc, Int.mul_comm stride step]
+theorem borrowedNestedSubviewByteAccess (base first next index width : Int) :
+    ((base + first * width) + next * width) + index * width =
+      base + (first + next + index) * width := by
+  simp [Int.add_mul, Int.add_assoc]
 
 theorem textSpanJoinRebasedAliasWithin (base before after offset count index : Nat)
     (preserved : before ≤ after) (sourceWithin : offset + count ≤ before) (inside : index < count) :
