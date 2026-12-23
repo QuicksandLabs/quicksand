@@ -126,6 +126,8 @@ def commands(tool, large):
                "--quiet", "tests/verification/work_budget.c"]
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind", "6",
                "--quiet", "tests/verification/header_list_ownership.c"]
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind", "6",
+               "--quiet", "tests/verification/outcome_layout.c"]
         yield [*checked, "tests/verification/principal_spread.c"]
         yield [*checked, "tests/verification/principal_outputs.c"]
         yield [*checked, "tests/verification/principal_effects.c"]

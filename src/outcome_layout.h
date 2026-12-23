@@ -1,0 +1,146 @@
+#ifndef QS_OUTCOME_LAYOUT_H
+#define QS_OUTCOME_LAYOUT_H
+
+#include "types.h"
+
+/* The public tag is local to an outcome row. Its two high bits denote the
+ * family; the rest is the ordinal among alternatives of that family. A
+ * semantic identity is not a tag: a different function may order the same
+ * alternatives differently. These objects are compiler data, never runtime
+ * ownership or type descriptors. */
+enum {
+    OUTCOME_OK_TAG = 0,
+    OUTCOME_NONE_TAG = 0x4000,
+    OUTCOME_ERROR_TAG = 0x8000,
+    OUTCOME_PANIC_TAG = 0xc000,
+    OUTCOME_INDEX_MASK = 0x3fff,
+    OUTCOME_FAMILY_MASK = 0xc000,
+    OUTCOME_LIMIT = 1 << 14
+};
+
+typedef struct {
+    Type payload;
+    Reason builtin;
+    unsigned family;
+} OutcomeAlternative;
+
+typedef struct {
+    const OutcomeAlternative *items;
+    size_t count;
+} OutcomeRow;
+
+static inline bool outcome_identity(OutcomeAlternative a, OutcomeAlternative b) {
+    return a.family == b.family && a.builtin == b.builtin && a.payload == b.payload;
+}
+
+/* A builtin reason uses its symbolic Reason identity. User payloads use the
+ * exact nominal/concrete Type, with R_OK meaning no builtin identity. */
+static inline bool outcome_alternative_valid(OutcomeAlternative item) {
+    if (item.family != ERROR && item.family != PANIC) return false;
+    if (item.builtin == R_OK) return item.payload != 0;
+    if (item.payload || item.builtin >= R_ABSENT || item.builtin < P_OVERFLOW) return false;
+    return (item.family == PANIC) == (item.builtin < P_COUNT);
+}
+
+static inline unsigned outcome_tag_index(unsigned family, unsigned ordinal) {
+    return (family == ERROR ? OUTCOME_ERROR_TAG : OUTCOME_PANIC_TAG) | ordinal;
+}
+
+static inline unsigned outcome_tag_family(unsigned tag) {
+    return tag == OUTCOME_OK_TAG ? OK : tag == OUTCOME_NONE_TAG ? NONE :
+           (tag & OUTCOME_FAMILY_MASK) == OUTCOME_ERROR_TAG ? ERROR :
+           (tag & OUTCOME_FAMILY_MASK) == OUTCOME_PANIC_TAG ? PANIC : OTHERWISE;
+}
+
+static inline bool outcome_row_tag(OutcomeRow row, OutcomeAlternative item, uint16_t *tag) {
+    unsigned ordinal = 0;
+    if (!outcome_alternative_valid(item)) return false;
+    for (size_t j = 0; j < row.count; ++j) {
+        OutcomeAlternative candidate = row.items[j];
+        if (candidate.family != item.family) continue;
+        if (ordinal >= OUTCOME_LIMIT) return false;
+        if (outcome_identity(candidate, item)) {
+            *tag = (uint16_t)outcome_tag_index(item.family, ordinal);
+            return true;
+        }
+        ++ordinal;
+    }
+    return false;
+}
+
+static inline bool outcome_row_alternative(OutcomeRow row, uint16_t tag, OutcomeAlternative *item) {
+    unsigned family = outcome_tag_family(tag), index = tag & OUTCOME_INDEX_MASK;
+    if (family != ERROR && family != PANIC) return false;
+    for (size_t j = 0; j < row.count; ++j) {
+        if (row.items[j].family != family) continue;
+        if (!index) {
+            *item = row.items[j];
+            return outcome_alternative_valid(*item);
+        }
+        --index;
+    }
+    return false;
+}
+
+/* Remapping is only a failing-path operation. The payload is not touched:
+ * its exact identity, and therefore its physical layout, is preserved. */
+static inline bool outcome_remap(OutcomeRow source, OutcomeRow destination, uint16_t tag, uint16_t *result) {
+    if (tag == OUTCOME_OK_TAG || tag == OUTCOME_NONE_TAG) {
+        *result = tag;
+        return true;
+    }
+    OutcomeAlternative alternative;
+    return outcome_row_alternative(source, tag, &alternative) &&
+           outcome_row_tag(destination, alternative, result);
+}
+
+typedef struct {
+    uint32_t bytes, alignment;
+} OutcomePayload;
+
+typedef struct {
+    uint32_t bytes, alignment, payload_offset, payload_bytes;
+    uint8_t tag_bytes;
+} OutcomeLayout;
+
+static inline bool outcome_alignment(uint32_t alignment) {
+    return alignment && !(alignment & (alignment - 1));
+}
+
+static inline bool outcome_align(uint32_t value, uint32_t alignment, uint32_t *result) {
+    if (!outcome_alignment(alignment) || value > UINT32_MAX - (alignment - 1)) return false;
+    *result = (value + alignment - 1) & ~(alignment - 1);
+    return true;
+}
+
+/* Union of payloads, independent of tag layout. Only the largest extent
+ * and strictest alignment matter, never a universal runtime value slot. */
+static inline bool outcome_payload_union(OutcomePayload *row, OutcomePayload item) {
+    if (!outcome_alignment(row->alignment) || !outcome_alignment(item.alignment)) return false;
+    if (item.bytes > row->bytes) row->bytes = item.bytes;
+    if (item.alignment > row->alignment) row->alignment = item.alignment;
+    return true;
+}
+
+/* No outcome -> ordinary physical value. Nullable safe-pointer absence is
+ * the same layout; all other absence-only values use a byte tag. Combined
+ * results use the 16-bit tag and aligned union. A split ABI can use the same
+ * failure payload union independently, with the tag in a register. */
+static inline bool outcome_layout(OutcomePayload success, OutcomePayload failure, unsigned outcomes,
+                                  bool null_absence, OutcomeLayout *result) {
+    if (!outcome_alignment(success.alignment) || !outcome_alignment(failure.alignment) ||
+        (outcomes & ~(unsigned)(NONE | ERROR | PANIC))) return false;
+    unsigned tag = !outcomes || (outcomes == NONE && null_absence) ? 0 : outcomes == NONE ? 1 : 2;
+    OutcomePayload payload = success;
+    if ((outcomes & (ERROR | PANIC)) && !outcome_payload_union(&payload, failure)) return false;
+    uint32_t alignment = payload.alignment;
+    if (tag > alignment) alignment = tag;
+    uint32_t offset, bytes;
+    if (!outcome_align(tag, alignment, &offset) ||
+        !outcome_align(payload.bytes, payload.alignment, &bytes) || bytes > UINT32_MAX - offset ||
+        !outcome_align(offset + bytes, alignment, &bytes)) return false;
+    *result = (OutcomeLayout){bytes, alignment, offset, payload.bytes, (uint8_t)tag};
+    return true;
+}
+
+#endif

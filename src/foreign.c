@@ -1,5 +1,6 @@
 #include "compiler.h"
 #include "foreign.h"
+#include "outcome_layout.h"
 #include "unit.h"
 #include <string.h>
 
@@ -181,13 +182,15 @@ static void direct_result(Signature *s, Type t) {
     unsigned bytes = t == VOID ? 1 : (unsigned)layout_size(t, false);
     uint8_t *classes = s->code->result;
     if (plan->outcomes) {
-        if (plan->outcomes != NONE) {
-            if (align < 4) align = 4;
-            if (bytes < 4) bytes = 4;
-            classes[align / 8] = FOREIGN_INTEGER;
-        }
-        plan->payload = align;
-        bytes = align + ((bytes + align - 1) & ~(align - 1));
+        // The established C boundary exposes a source line for builtin
+        // failures. It is a concrete four-byte ABI member, not a generic
+        // runtime Value. Typed rows will add their actual payload layouts.
+        OutcomeLayout layout;
+        if (!outcome_layout((OutcomePayload){bytes, align}, (OutcomePayload){4, 4},
+                            plan->outcomes, false, &layout)) fatal("invalid native outcome layout");
+        plan->payload = layout.payload_offset;
+        bytes = layout.bytes;
+        if (plan->outcomes != NONE) classes[layout.payload_offset / 8] = FOREIGN_INTEGER;
         classes[0] = FOREIGN_INTEGER;
     }
     if (bytes > 16) {

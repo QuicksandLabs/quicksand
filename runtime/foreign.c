@@ -1,5 +1,6 @@
 #include "runtime.h"
 #include "foreign.h"
+#include "outcome_layout.h"
 #include "native_machine.h"
 
 typedef struct {
@@ -93,7 +94,7 @@ static void invoke(Entry entry, Boundary call, Machine *machine, uintptr_t *targ
         return;
     }
     if (!valid || !read_arguments(call, args)) {
-        returned(call, 0x8000 | plan->order[E_BAD_VALUE], plan->line, failure);
+        returned(call, outcome_tag_index(ERROR, plan->order[E_BAD_VALUE]), plan->line, failure);
         return;
     }
     State state = {.limit = MAX_HEAP, .machine = machine,
@@ -105,8 +106,8 @@ static void invoke(Entry entry, Boundary call, Machine *machine, uintptr_t *targ
 #endif
     unsigned tag = 0;
     if (status == OK) write_result(call, result);
-    else if (status == NONE) tag = plan->outcomes == NONE ? 1 : 0x4000;
-    else tag = (status == ERROR ? 0x8000 : 0xc000) | plan->order[state.problem];
+    else if (status == NONE) tag = plan->outcomes == NONE ? 1 : OUTCOME_NONE_TAG;
+    else tag = outcome_tag_index((unsigned)status, plan->order[state.problem]);
     returned(call, tag, state.line, failure);
     release_reason_payload(&state.reason);
     release_reason_payload(&state.secondary.reason);
