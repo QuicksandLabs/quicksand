@@ -30,3 +30,41 @@ print(say(3) in say(1)..say(2))
         ]:
             with self.subTest(source=source):
                 self.reject(source, message)
+
+
+class ContainsMethods(CompilerCase):
+    def test_in_calls_a_contains_method(self):
+        self.output("""
+dataclass Span { int lo; int hi
+    contains(int v) { return lo <= v && v < hi }
+}
+
+class Words {
+    list(str) items
+    contains(str w) { return w in items }
+}
+
+dataclass Grid { int w; int h
+    contains((int, int) p) { return p.0 in 0..w - 1 && p.1 in 0..h - 1 }
+}
+
+has(c, x) { return x in c }
+
+s = Span(2, 5)
+for v in [1, 2, 4, 5] {
+    if v in s { print(v, "inside") } else { print(v, "outside") }
+}
+words = Words(["hi", "yo"])
+print("hi" in words, "no" in words, "no" not in words)
+g = Grid(3, 2)
+print((2, 1) in g, (3, 1) in g, has(s, 3), has([1, 2], 5))
+""", "1 outside\n2 inside\n4 inside\n5 outside\ntrue false true\ntrue false true false\n")
+
+    def test_rejections(self):
+        for source, message in [
+            ("class A {\n    contains(int v, int w) { return true }\n}\nprint(1 in A())", "operator 'in' is not defined for int and A"),
+            ("class A {\n    contains(int v) { return 1 }\n}\nprint(1 in A())", "a contains method used by 'in' must return bool"),
+            ("class A {\n    contains(int v) { return true }\n}\nprint(\"x\" in A())", "cannot convert str to int"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
