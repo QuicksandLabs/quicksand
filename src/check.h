@@ -393,6 +393,7 @@ typedef bool (*LambdaCaptureVisible)(void *context, Token *name);
 int lambda_capture_names(Function *f, LambdaCaptureVisible visible, void *context, Token **names);
 bool lambda_capture_written(Function *f, Token *name, bool fields);
 Ref function_value(Check *s, Token *site, Function *f);
+Record *closure_record_layout(Function *f, Context *context, const Param *params, const Type *types, int count);
 Function *named_function(Check *s, Token *name);
 bool captured_name(Check *s, Token *name);
 bool captures_block_context(Check *s, Type type);

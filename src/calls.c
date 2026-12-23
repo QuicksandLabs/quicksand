@@ -1022,23 +1022,27 @@ static void resolve_captures(Check *s, Function *f) {
     f->captures = count;
 }
 
-static Record *capture_record(Check *s, Function *f, const Ref *values) {
+/* A closure has one nominal layout for its lexical function, capture
+ * types and override context. The principal solver and concrete
+ * construction both use this factory. A seed can precede installation
+ * of the capture parameters in the original declaration. */
+Record *closure_record_layout(Function *f, Context *context, const Param *params, const Type *types, int count) {
     Record *r = f->value_type;
     for (; r; r = r->next) {
-        if (r->callable_context != s->context) continue;
+        if (r->callable_context != context || r->count != count) continue;
         int j = 0;
-        while (j < f->captures && r->fields[j].type == values[j].type) ++j;
-        if (j == f->captures) return r;
+        while (j < count && r->fields[j].type == types[j] && is(r->fields[j].name, params[j].name->text)) ++j;
+        if (j == count) return r;
     }
     r = new_record(NULL, f->name);
     r->defined = true;
     r->callable = f;
-    r->callable_context = s->context;
-    if (f->captures) {
-        r->fields = allocate((size_t)f->captures * sizeof(Field));
-        for (int j = 0; j < f->captures; ++j) {
-            Type type = values[j].type;
-            r->fields[j] = (Field){.name = f->params[f->count - f->captures + j].name, .type = type};
+    r->callable_context = context;
+    if (count) {
+        r->fields = allocate((size_t)count * sizeof(Field));
+        for (int j = 0; j < count; ++j) {
+            Type type = types[j];
+            r->fields[j] = (Field){.name = params[j].name, .type = type};
             Record *inner = record(list_leaf(type));
             r->view_capture |= borrowed_view(list_leaf(type)) || (inner && inner->view_capture);
             if (linear(type) && !r->destroyers) {
@@ -1046,12 +1050,19 @@ static Record *capture_record(Check *s, Function *f, const Ref *values) {
                 *r->destroyers = (Destroyer){.name = f->name, .function = f};
             }
         }
-        r->count = f->captures;
+        r->count = count;
     }
     r->next = f->value_type;
     f->value_type = r;
     value_slots(r->type);
     return r;
+}
+
+static Record *capture_record(Check *s, Function *f, const Ref *values) {
+    Type types[MAX_ARGS];
+    for (int j = 0; j < f->captures; ++j) types[j] = values[j].type;
+    return closure_record_layout(f, s->context, f->captures ? f->params + f->count - f->captures : NULL,
+                                 types, f->captures);
 }
 
 Ref function_value(Check *s, Token *site, Function *f) {

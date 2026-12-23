@@ -3822,8 +3822,50 @@ static void solve_inference(Inference *s, const TypeTerm *type, Token *site) {
         error(site, "recursive principal inference needs a result grounded in a parameter or concrete type");
 }
 
+typedef struct {
+    Function *function;
+    const Param *params;
+    Type types[MAX_ARGS];
+    TypeTermId arrow;
+    EffectRowId latent_row;
+    int count;
+    bool latent;
+} ClosureSeed;
+
+static bool principal_closure_seed(Inference *s, TypeTermId result, Context *context, ClosureSeed *seed) {
+    TypeTermId arrow;
+    if (s->program->contexts || context || !type_unique_function_lower(s->solver, result, &arrow)) return false;
+    PrincipalCallable *entry = known_callable(s, arrow);
+    if (!entry || entry->output || entry->called || !entry->function) return false;
+    Function *f = entry->function;
+    Function *original = f->owner ? lambda_function(f->module, f->start) : f;
+    int count = f->captures;
+    if (count > MAX_ARGS || (count && !entry->captures)) return false;
+    seed->function = original;
+    seed->params = count ? f->params + f->count - count : NULL;
+    seed->count = count;
+    seed->arrow = arrow;
+    seed->latent = true;
+    seed->latent_row = type_term(s->solver, arrow)->effects;
+    for (int j = 0; j < count; ++j) {
+        Type type = type_single_atom(s->solver, entry->captures[j]);
+        if (!type || type == VOID || type == NEVER || open_type(type)) return false;
+        // Unresolved capture declarations use value types. A mutable
+        // non-move capture requires a caller-backed pointer, not an
+        // owned record field guessed by the principal layout.
+        if (!original->captures_resolved && !f->moves_captures &&
+            lambda_capture_written(original, seed->params[j].name, true)) return false;
+        if (original->captures_resolved && seed->params[j].reference) {
+            if (!f->moves_captures || !pointer_type(type)) return false;
+            type = pointee(type);
+        }
+        seed->types[j] = type;
+    }
+    return true;
+}
+
 static Type call_shape(Program *p, Function *f, const Type *args, const Type *size_inputs,
-                       TypeSolver *solver, bool *recursive) {
+                       Context *context, TypeSolver *solver, bool *recursive) {
     Inference s = {.solver = solver, .program = p, .concrete = true};
     TypeTermId captures[MAX_ARGS];
     int visible = f->count - f->captures;
@@ -3871,29 +3913,36 @@ static Type call_shape(Program *p, Function *f, const Type *args, const Type *si
         }
     }
     solve_inference(&s, &scheme, f->name);
+    ClosureSeed closure = {0};
+    bool materialize_closure = principal_closure_seed(&s, scheme.result, context, &closure);
     type_check_lists(s.solver, true);
-    type_check_operators(s.solver);
+    type_check_operators(s.solver, materialize_closure && closure.latent, closure.latent_row);
     type_check_indexes(s.solver, true);
     type_check_stores(s.solver, true);
     type_check_same(s.solver, true);
+    if (materialize_closure) {
+        Record *nominal = closure_record_layout(closure.function, context, closure.params, closure.types, closure.count);
+        type_function_nominal(s.solver, closure.arrow, nominal->type);
+    }
     if (recursive) *recursive = s.cyclic;
     return type_result_representation(s.solver, scheme.result, f->name);
 }
 
 void principal_check_call(Program *p, Function *f, const Type *args, const Type *bindings) {
-    (void)call_shape(p, f, args, bindings, type_solver(), NULL);
+    (void)call_shape(p, f, args, bindings, NULL, type_solver(), NULL);
 }
 
 typedef struct {
     Program *program;
     Function *function;
     const Type *args, *sizes;
+    Context *context;
     bool *recursive;
 } ResultSeed;
 
 static Type solve_result_seed(TypeSolver *solver, void *context) {
     const ResultSeed *seed = context;
-    return call_shape(seed->program, seed->function, seed->args, seed->sizes, solver, seed->recursive);
+    return call_shape(seed->program, seed->function, seed->args, seed->sizes, seed->context, solver, seed->recursive);
 }
 
 Type principal_result_seed(Program *p, Function *f, const Type *args, const Type *size_inputs,
@@ -3919,7 +3968,7 @@ Type principal_result_seed(Program *p, Function *f, const Type *args, const Type
         *recursive = false;
         return UNKNOWN;
     }
-    ResultSeed seed = {p, f, args, size_inputs, recursive};
+    ResultSeed seed = {p, f, args, size_inputs, context, recursive};
     Type result = type_solver_with_local(solve_result_seed, &seed);
     catch_errors(previous);
     if (!result && gap) *gap = "principal constraints do not resolve a concrete result representation";

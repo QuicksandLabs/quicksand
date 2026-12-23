@@ -778,9 +778,9 @@ const TypeOperation *type_operations(const TypeSolver *s) {
     return s->operations;
 }
 
-void type_check_operators(TypeSolver *s) {
+void type_check_operators(TypeSolver *s, bool latent, EffectRowId row) {
     for (const TypeOperation *operation = s->operations; operation; operation = operation->next)
-        if (!operation->solved) unsupported(operation->site, operation->index_read ?
+        if (!operation->solved && !(latent && operation->has_evaluation && operation->evaluation == row)) unsupported(operation->site, operation->index_read ?
             "this unresolved get operator [] in principal inference" : operation->index_write ?
             "this unresolved set operator [] in principal inference" : operation->method ?
             "this unresolved method in principal inference" : operation->cast_target ?
@@ -3038,6 +3038,25 @@ static Type concrete_lower_bound(const TypeSolver *s, TypeTermId id, unsigned de
         result = concrete;
     }
     return result ? result : bottom ? NEVER : UNKNOWN;
+}
+
+bool type_unique_function_lower(const TypeSolver *s, TypeTermId id, TypeTermId *arrow) {
+    const TypeSlot *slot = &s->nodes[id];
+    if (slot->term.kind == FUNCTION_SHAPE && !slot->term.call_application) {
+        *arrow = id;
+        return true;
+    }
+    if (slot->term.kind != VARIABLE_SHAPE) return false;
+    bool found = false;
+    for (unsigned edge = slot->incoming; edge; edge = s->edges[edge].next_in) {
+        TypeTermId lower = s->edges[edge].lower;
+        const TypeTerm *term = &s->nodes[lower].term;
+        if (term->kind == VARIABLE_SHAPE || (term->kind == ATOM_SHAPE && term->atom == NEVER)) continue;
+        if (term->kind != FUNCTION_SHAPE || term->call_application || (found && lower != *arrow)) return false;
+        found = true;
+        *arrow = lower;
+    }
+    return found;
 }
 
 Type type_result_representation(const TypeSolver *s, TypeTermId id, Token *site) {

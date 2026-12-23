@@ -233,7 +233,8 @@ void type_infer_overloads(TypeSolver *s, TypeOverloadInference inference, void *
 void type_infer_callables(TypeSolver *s, TypeCallableInference inference, void *context);
 void type_infer_projections(TypeSolver *s, TypeProjectionInference inference, void *context);
 void type_infer_keyword_fallbacks(TypeSolver *s, TypeKeywordFallbackInference inference, void *context);
-void type_check_operators(TypeSolver *s);
+void type_check_operators(TypeSolver *s, bool latent, EffectRowId row);
+bool type_unique_function_lower(const TypeSolver *s, TypeTermId id, TypeTermId *arrow);
 const TypeStore *type_stores(const TypeSolver *s);
 bool type_result_seeded(const TypeSolver *s, TypeTermId result, const TypeTermId *inputs, unsigned count);
 Type type_result_representation(const TypeSolver *s, TypeTermId id, Token *site);

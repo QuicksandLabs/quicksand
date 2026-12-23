@@ -78,6 +78,34 @@ parse("25ms")
         self.reject('type Port = int where self>0\nlisten(Port p){return p}\n'
                     'bad(){return listen(0)}\nprint(bad())',"does not meet the condition")
 
+    def test_returned_closure_layout_is_principal_not_concrete_fallback(self):
+        source = """
+make(int offset) {return (int x,step=offset+x) {return x+step}}
+box(value) {return () {return value}}
+counter(int first) {
+    mut next=first
+    return move () {next+=1;return next-1}
+}
+linear(close) struct Lease {int id}
+close(Lease lease) {id=destruct lease;print(id)}
+finish_later(Lease lease) {return () {close(lease)}}
+print(make(7)(3),box(4)(),box(true)())
+mut take=counter(20)
+print(take(),take())
+let done=finish_later(Lease(9))
+done()
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        for function in (b"make",b"box",b"counter",b"finish_later"):
+            self.assertIn(function+b": algebraic result lambda",report)
+        self.assertNotIn(b"inference gap:",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"13 4 true\n20 21\n9\n")
+        self.command("build","--no-type-seed")
+        reference=(self.work/"main").read_bytes()
+        self.command("build","--no-cache")
+        self.assertEqual(reference,(self.work/"main").read_bytes())
+
     def test_default_authoritative_generic_capture_method_and_builtin_results(self):
         self.source("""
 generic T
