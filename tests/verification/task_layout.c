@@ -32,6 +32,11 @@ int main(void) {
     assert((payload + reason_bytes) % WHOLE_SLOT_SIZE == 0);
     if (reasons == TASK_REASON_CODES) assert(words && !custom && !headers && reason_bytes == 0);
     assert(args % WHOLE_SLOT_SIZE == 0 && payload % WHOLE_SLOT_SIZE == 0);
+    bool drain = nondet_bool();
+    size_t reserve = task_stack_reserve(drain);
+    assert(reserve == (size_t)TASK_RESERVE + CLEANUP_RESERVE * (drain ? 2u : 1u));
+    assert(reserve <= MAX_STACK);
+    if (drain) assert(reserve >= task_stack_reserve(false) + CLEANUP_RESERVE);
     assert(payload - args == (size_t)results * (words ? WHOLE_SLOT_SIZE : SLOT_SIZE));
     if (words) assert(4 * payload == task_payload_bytes(arguments, results, false));
 }

@@ -41,4 +41,12 @@ static inline size_t task_reason_bytes(TaskReasonLayout reasons) {
     return reasons == TASK_REASON_VALUES ? 6 * WHOLE_SLOT_SIZE : reasons == TASK_REASON_HEADERS ? 2 * WHOLE_SLOT_SIZE : 0;
 }
 
+/* A scheduler being closed during an unwind is itself a cleanup call.
+   Its drain can then await another task through a second cleanup entry after
+   an earlier task failed. Charge both levels on the parent call graph. A
+   separately provisioned worker begins outside the parent's cleanup frame. */
+static inline size_t task_stack_reserve(bool scope_drain) {
+    return TASK_RESERVE + CLEANUP_RESERVE + (scope_drain ? CLEANUP_RESERVE : 0);
+}
+
 #endif

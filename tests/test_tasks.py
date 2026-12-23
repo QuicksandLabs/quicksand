@@ -487,6 +487,32 @@ apply (sched = Scheduler(threads = 3)) {
         self.assertEqual(result.stdout, b"finished\n")
         self.assertIn(b"panic at line 5: parent\nsecondary panic at line 2: child", result.stderr)
 
+    def test_owned_primary_secondary_and_later_builtin_cleanup(self):
+        source = """
+first(int n) { panic("child "+str(n)) }
+later(int n) { print("later ran"); assert n!=0 }
+void err panic main() stack(512KiB) {
+    n=read_int(stdin) ?? 7
+    apply (sched = Scheduler(threads=3)) {
+        spawn first(n)
+        spawn later(n-n)
+        panic("parent "+str(n+2))
+    }
+}
+"""
+        self.source(source)
+        result = self.command("run",status=1,stdin=b"7\n")
+        self.assertEqual(result.stdout,b"later ran\n")
+        self.assertEqual(result.stderr,b"panic at line 9: parent 9\nsecondary panic at line 2: child 7\nadditional cleanup failures\n")
+        # The automatic stack ceiling must cover two nested cleanup entries
+        # during a scheduler drain, not just the first task's ordinary path.
+        implicit=source.replace("void err panic main() stack(512KiB) {\n", "").replace("    n=", "n=")
+        implicit=implicit.rsplit("}\n",1)[0]
+        self.source(implicit)
+        result=self.command("run",status=1,stdin=b"7\n")
+        self.assertEqual(result.stdout,b"later ran\n")
+        self.assertEqual(result.stderr,b"panic at line 8: parent 9\nsecondary panic at line 2: child 7\nadditional cleanup failures\n")
+
     def test_scheduler_is_required(self):
         self.reject(self.square + "a = spawn square(1)", "spawn requires a scheduler")
         self.reject("print(await 4)", "await requires a scheduler")

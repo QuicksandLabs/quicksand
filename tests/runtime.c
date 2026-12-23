@@ -2875,6 +2875,56 @@ static void scoped_unwind(void) {
     assert(!frame.duties);
 }
 
+static int owned_cleanup_failure(State *s, Value *unused, Value *argument) {
+    (void)unused;
+    s->line = (unsigned)argument->bits;
+    argument->bits = 0;
+    static const char message[] = "secondary owned";
+    size_t length = sizeof(message)-1;
+    unsigned char *header = NULL;
+    assert(reserve_whole_text(s, &header, length, length));
+    memcpy(header, &length, TEXT_PREFIX);
+    memcpy(whole_text_chars(header), message, sizeof(message));
+    int status = rt_fail_owned_header(s, header, E_CUSTOM);
+    rt_drop_whole_text(&header);
+    return status;
+}
+
+static void owned_diagnostic_unwind(void) {
+    Frame frame = {0};
+    State s = {.limit = MAX_HEAP, .frame = &frame, .line = 22};
+    Value builtin = {.bits = P_INDEX, .length = 33}, owned = number(44);
+    Value first = {0}, last = {0}, start = {0};
+    rt_track(&s, &first, &builtin, obligation);
+    rt_track(&s, &last, &owned, owned_cleanup_failure);
+    static const char message[] = "primary owned";
+    size_t length = sizeof(message)-1;
+    unsigned char *header = NULL;
+    assert(reserve_whole_text(&s, &header, length, length));
+    memcpy(header, &length, TEXT_PREFIX);
+    memcpy(whole_text_chars(header), message, sizeof(message));
+    Allocation *primary_owner = whole_text_owner(header);
+    assert(rt_fail_owned_header(&s, header, P_CUSTOM) == PANIC);
+    rt_drop_whole_text(&header);
+    rt_unwind(&s, &start);
+    assert(!frame.duties && !owned.bits && !builtin.bits && !s.stack);
+    assert(s.tag == PANIC && s.problem == P_CUSTOM && s.line == 22);
+    assert(s.secondary.tag == ERROR && s.secondary.problem == E_CUSTOM && s.secondary.line == 44 && s.secondary.more);
+    Value primary = reason_payload_value(&s.reason), secondary = reason_payload_value(&s.secondary.reason);
+    assert(primary.owner == primary_owner && reference_count(primary.owner) == 1);
+    assert(secondary.owner && secondary.owner != primary.owner && reference_count(secondary.owner) == 1);
+    assert(primary.length == 13 && !memcmp(data(primary), "primary owned", 13));
+    assert(secondary.length == 15 && !memcmp(data(secondary), "secondary owned", 15));
+    Value caught = {0};
+    rt_catch(&s, &caught);
+    assert(caught.owner == primary_owner && reference_count(caught.owner) == 1);
+    assert(!s.tag && !s.secondary.tag && !s.secondary.more && s.heap);
+    release(caught);
+    assert(!s.heap);
+    shutdown_heap(&s);
+    assert(!s.mapped);
+}
+
 static void linked_nodes(void) {
     State s = {.limit = MAX_HEAP};
     for (int region = 0; region < 3; ++region) {
@@ -3733,6 +3783,7 @@ int main(void) {
     dynamic_views(&s);
     vector_tails(&s);
     scoped_unwind();
+    owned_diagnostic_unwind();
     linked_nodes();
     linked_contents();
     split_sums();

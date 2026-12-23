@@ -1,4 +1,5 @@
 #include "compiler.h"
+#include "task_layout.h"
 
 typedef struct {
     size_t children, extra;
@@ -14,12 +15,16 @@ static bool task_edge(Instruction *op) {
     return op && (op->op == TASK_SPAWN || op->op == TASK_AWAIT || op->op == SCHED_CLOSE);
 }
 
+static size_t task_edge_reserve(Instruction *op) {
+    return task_stack_reserve(op->op == TASK_SPAWN || op->op == SCHED_CLOSE);
+}
+
 static size_t child_cost(Instance *child, Caller via) {
     size_t cost = child->stack_bound;
     if (cost == SIZE_MAX) return cost;
     if (via.op && inline_call(via.op)) cost -= frame_size(child);
     size_t reserve = via.resource ? CLEANUP_RESERVE : 0;
-    if (task_edge(via.op)) reserve = TASK_RESERVE + CLEANUP_RESERVE;
+    if (task_edge(via.op)) reserve = task_edge_reserve(via.op);
     return cost > SIZE_MAX - reserve ? SIZE_MAX : cost + reserve;
 }
 
@@ -177,7 +182,8 @@ static void measure(Program *program, Instance **queue) {
             if (sibling(via.op) && parent == leader(chains, i)) continue;
             if (via.instance == i && via.op && i->function->recursion) {
                 nodes[i->ordinal].recursive = true;
-                if (task_edge(via.op)) nodes[i->ordinal].extra = TASK_RESERVE + CLEANUP_RESERVE;
+                if (task_edge(via.op) && nodes[i->ordinal].extra < task_edge_reserve(via.op))
+                    nodes[i->ordinal].extra = task_edge_reserve(via.op);
             } else ++nodes[parent->ordinal].pending;
         }
     }
@@ -226,14 +232,14 @@ void stack_analysis(Program *program) {
     Instance **queue = allocate((size_t)program->instance_count * sizeof(*queue));
     mark_cleanup(program, queue);
     measure(program, queue);
-    size_t task_stack = TASK_RESERVE + CLEANUP_RESERVE;
+    size_t task_stack = task_stack_reserve(false);
     for (Instance *i = program->instances; i; i = i->next) {
         Function *f = i->function;
         if (!i->stack_bound) i->stack_bound = SIZE_MAX;
         for (unsigned j = 0; j < i->caller_count; ++j) {
             Caller via = i->callers[j];
             if (via.op && via.op->op == TASK_SPAWN && !via.op->inactive) {
-                size_t cost = child_cost(i, via);
+                size_t cost = combine(i->stack_bound, task_stack_reserve(false));
                 if (task_stack < cost) task_stack = cost;
             }
         }

@@ -768,3 +768,11 @@ theorem builtinDiagnosticsRequiresNoProducer (outside generic staticHeader owned
 theorem headerDiagnosticsRequiresNoView (outside generic : Bool)
     (only : !(outside || generic) = true) : outside = false ∧ generic = false := by
   cases outside <;> cases generic <;> simp_all
+
+-- Closing a scheduler during unwinding and awaiting later failed jobs are
+-- nested cleanup entries on the parent stack, not alternative expenses.
+theorem schedulerDrainStackCharge (frame task cleanup worker : Nat) :
+    frame + cleanup + cleanup + task + worker = frame + (task + 2 * cleanup) + worker := by omega
+
+theorem separateWorkerNeedsNoParentCleanup (task cleanup worker : Nat) :
+    task + cleanup + worker ≤ task + 2 * cleanup + worker := by omega

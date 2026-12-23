@@ -2478,7 +2478,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         word(e, layout);
         bool simulated = sim_threads(e->function) != 0;
         if (simulated) {
-            size_t reserve = TASK_RESERVE + CLEANUP_RESERVE;
+            size_t reserve = task_stack_reserve(false);
             size_t stack = worker->stack_bound > MAX_STACK - reserve ? MAX_STACK : worker->stack_bound + reserve;
             load_constant(e, 9, stack);
         }
