@@ -1272,6 +1272,41 @@ static void native_text_copies(State *s) {
     }
 }
 
+static void native_text_edits(State *s) {
+    static const unsigned char raw[] = {'a', 0xc3, 0xa9, 'z'};
+    static const uint16_t wide[] = {'a', 0xd83d, 0xde00, 'z'};
+    for (unsigned width = 1; width <= 2; ++width) {
+        int (*copy)(State *, unsigned char **, const unsigned char *, size_t) =
+            width == 1 ? rt_clone_native_text : rt_clone_native_text16;
+        int (*edit)(State *, unsigned char **, uint64_t, uint64_t, unsigned) =
+            width == 1 ? rt_set_whole_text : rt_set_whole_text16;
+        unsigned flags = width == 1 ? UTF8 : UTF16;
+        const unsigned char *input = width == 1 ? raw : (const unsigned char *)wide;
+        unsigned char *header = NULL, *alias = NULL;
+        assert(copy(s, &header, input, 4) == OK);
+        rt_copy_whole_text(&alias, &header);
+        size_t used = s->heap, limit = *heap_limit(s);
+        *heap_limit(s) = used;
+        assert(edit(s, &header, 'z', UINT64_MAX, flags | RELATIVE) == OK);
+        assert(edit(s, &header, 'x', 4, flags) == PANIC && s->problem == P_INDEX);
+        rt_catch(s, NULL);
+        assert(edit(s, &header, 'x', 1, flags) == ERROR && s->problem == E_ENCODING);
+        rt_catch(s, NULL);
+        assert(edit(s, &header, 'x', 0, flags) == ERROR && s->problem == E_MEMORY);
+        rt_catch(s, NULL);
+        assert(header == alias && s->heap == used && !memcmp(whole_text_chars(header), input, 4 * width));
+        *heap_limit(s) = limit;
+        assert(edit(s, &header, 'x', 0, flags) == OK);
+        assert(header != alias && whole_text_length(header) == 4);
+        assert(whole_text_chars(header)[0] == 'x' && !memcmp(whole_text_chars(alias), input, 4 * width));
+        assert(width == 2 ? !read_unit16(whole_text_chars(header) + 8) : !whole_text_chars(header)[4]);
+        assert(edit(s, &header, width == 1 ? 0xaa : 0xde01, 2, flags) == OK);
+        rt_drop_whole_text(&header);
+        rt_drop_whole_text(&alias);
+        assert(!s->heap);
+    }
+}
+
 static void native_reversals(State *s) {
     static const uint32_t alphabet[] = {'a', 0, 0x7ff, 0x800, 0x301, 0x1f600, 0x10ffff};
     for (unsigned mode = 0; mode < 3; ++mode) {
@@ -3790,6 +3825,7 @@ int main(void) {
     native_cases(&s);
     native_reversals(&s);
     native_text_copies(&s);
+    native_text_edits(&s);
     native_validation(&s);
     native_trims(&s);
     native_replacements(&s);

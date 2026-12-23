@@ -1087,14 +1087,33 @@ consume()
             self.assertEqual(self.command("run", target, stdin="hé𐐨\n".encode()).stdout, expected)
         self.assertEqual(self.command("run", stdin="hé𐐨\n".encode()).stdout, expected)
 
-    def test_native_text_index_literal_and_strided_fallback(self):
+    def test_native_text_index_literal_and_reversed(self):
         self.output("""
 noinline at(int i) { return "abc"[i] }
 noinline wide(int i) { return utf16("é𐐨")[i] }
-noinline reversed_at(str value, int i) { return value[::-1][i] }
+noinline reversed_at(str value, int i) { return value.reversed()[i] }
 print(at(1), wide(2), reversed_at("abc",1))
 match at(3) { panic(e) => print(e) ok(v) => print(v) }
 """, "98 56360 98\nOutOfBounds\n")
+
+    def test_native_text_unit_edit(self):
+        self.source("""
+consume() {
+    mutable(tainted str) text = read_line(stdin)
+    text[1] = 90
+    print(text)
+    mutable(tainted utf16) wide = utf16(text)
+    wide[-1] = 89
+    print(wide)
+}
+consume()
+""")
+        self.assertEqual(self.command("run", stdin=b"abc\n").stdout, b"aZc\naZY\n")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_set_whole_text>", listing)
+        self.assertIn(b"<rt_set_whole_text16>", listing)
+        self.assertNotIn(b"<rt_text_set>", listing)
+        self.assertNotIn(b"<rt_set16>", listing)
 
     def test_native_wide_case_result(self):
         self.source("""

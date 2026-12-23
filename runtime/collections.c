@@ -356,16 +356,17 @@ int rt_stream(State *s, Value *base, Value *value, Value *index, unsigned flags)
     return rt_stream_bits(s, base, value->bits, index->bits, flags);
 }
 
-static bool utf8_edit(Value text, int64_t pos, unsigned char byte) {
-    if (unit(text, pos) < 128) return byte < 128;
+static inline bool utf8_edit_span(const unsigned char *data, int64_t length, int64_t stride,
+                                  int64_t pos, unsigned char byte) {
+    if (data[pos * stride] < 128) return byte < 128;
     int64_t start = pos;
-    while (start > 0 && pos - start < 3 && (unit(text, start) & 192) == 128) --start;
+    while (start > 0 && pos - start < 3 && (data[start * stride] & 192) == 128) --start;
     unsigned char scalar[4];
-    size_t n = (size_t)(text.length - start);
+    size_t n = (size_t)(length - start);
     if (n > sizeof(scalar)) n = sizeof(scalar);
     size_t index = (size_t)(pos - start);
     if (index >= n) return false;
-    for (size_t i = 0; i < n; ++i) scalar[i] = unit(text, start + (int64_t)i);
+    for (size_t i = 0; i < n; ++i) scalar[i] = data[(start + (int64_t)i) * stride];
     size_t original = scalar_width(scalar, n);
     scalar[index] = byte;
     return index < original && scalar_width(scalar, n) == original;
@@ -377,7 +378,7 @@ int rt_text_set(State *s, Value *base, Value *value, Value *index, unsigned flag
     Type type = unqualified(flags & 255);
     unsigned char byte = (unsigned char)value->bits;
     if (unit(*base, pos) == byte) return OK;
-    if ((type == ASCII && byte >= 128) || (type == UTF8 && !utf8_edit(*base, pos, byte)))
+    if ((type == ASCII && byte >= 128) || (type == UTF8 && !utf8_edit_span(data(*base), base->length, base->stride, pos, byte)))
         return failure(s, E_ENCODING);
     if (!reserve_text(s, base, (size_t)base->length, (size_t)base->length)) return failure(s, E_MEMORY);
     data(*base)[pos] = byte;
@@ -395,6 +396,35 @@ int rt_set16(State *s, Value *base, Value *value, Value *index, unsigned flags) 
     if (!reserve_units(s, base, (size_t)base->length, (size_t)base->length, 2)) return failure(s, E_MEMORY);
     store_unit16(data(*base) + 2 * pos, next);
     terminate_units(*base, 2);
+    return OK;
+}
+
+int rt_set_whole_text(State *s, unsigned char **header, uint64_t value, uint64_t index, unsigned flags) {
+    size_t length = whole_text_length(*header);
+    int64_t pos = signed_bits(index + (flags & RELATIVE ? length : 0));
+    if (pos < 0 || (uint64_t)pos >= length) return failure(s, P_INDEX);
+    unsigned char *chars = whole_text_chars(*header);
+    unsigned char byte = (unsigned char)value;
+    if (chars[pos] == byte) return OK;
+    Type type = unqualified(flags & 255);
+    if ((type == ASCII && byte >= 128) ||
+        (type == UTF8 && !utf8_edit_span(chars, (int64_t)length, 1, pos, byte)))
+        return failure(s, E_ENCODING);
+    if (!reserve_whole_text(s, header, length, length)) return failure(s, E_MEMORY);
+    whole_text_chars(*header)[pos] = byte;
+    return OK;
+}
+
+int rt_set_whole_text16(State *s, unsigned char **header, uint64_t value, uint64_t index, unsigned flags) {
+    size_t length = whole_text_length(*header);
+    int64_t pos = signed_bits(index + (flags & RELATIVE ? length : 0));
+    if (pos < 0 || (uint64_t)pos >= length) return failure(s, P_INDEX);
+    uint16_t existing = read_unit16(whole_text_chars(*header) + pos * 2);
+    uint16_t next = (uint16_t)value;
+    if (existing == next) return OK;
+    if (unit_kind(existing) != unit_kind(next)) return failure(s, E_ENCODING);
+    if (!reserve_whole_text16(s, header, length, length)) return failure(s, E_MEMORY);
+    store_unit16(whole_text_chars(*header) + pos * 2, next);
     return OK;
 }
 

@@ -735,6 +735,8 @@ int rt_move_view_text_owned_slice16(State *s, PackedSlice *dst, PackedSlice *src
 int rt_concat_whole(State *s, unsigned char **dst, unsigned char *a, unsigned char *b);
 int rt_extend_whole(State *s, unsigned char **dst, unsigned char *suffix);
 int rt_text_extend(State *s, Value *dst, Value *source, Value *suffix);
+int rt_set_whole_text(State *, unsigned char **, uint64_t, uint64_t, unsigned);
+int rt_set_whole_text16(State *, unsigned char **, uint64_t, uint64_t, unsigned);
 int rt_text_set(State *s, Value *base, Value *value, Value *index, unsigned flags);
 int rt_text_repeat(State *s, Value *dst, Value *text, Value *count, unsigned type);
 int rt_repeat_native(State *s, unsigned char **dst, const unsigned char *text,

@@ -1081,7 +1081,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
          e->function->storage[op->a].fixed_array)) return;
     if (op->op == DROP && (e->frame_mode != FULL_FRAME || e->function->storage[op->dst].borrowed_list)) return;
     unsigned text_home = (op->op == TEXT || op->op == TEXT16 || op->op == DROP || op->op == COPY || op->op == INPUT ||
-                          op->op == CONCAT || op->op == TEXT_EXTEND || op->op == TEXT_JOIN) ?
+                          op->op == CONCAT || op->op == TEXT_EXTEND || op->op == TEXT_JOIN || op->op == SET) ?
                          e->function->storage[op->dst].text_home : TEXT_HOME_VALUE;
     if (((op->op == TEXT || op->op == TEXT16) && text_home == TEXT_HOME_LITERAL) ||
         (op->op == DROP && (text_home == TEXT_HOME_LITERAL || text_home == TEXT_HOME_STATIC || text_home == TEXT_HOME_SPAN))) return;
@@ -1180,6 +1180,15 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         invoke_helper(e, op, transfer ? rt_move_packed : rt_copy_packed);
         unsigned length = e->function->storage[op->dst].length_reg;
         if (length) frame_access(e, 0x8b, length, displacement(e, op->dst) + 8);
+        return;
+    }
+    if (op->op == SET && string(instruction_type(op->imm)) && text_home == TEXT_HOME_OWNED) {
+        location(e, op->token);
+        runtime_scalar_context(e, op, op->a, op->b);
+        address(e, SI, op->dst);
+        load_constant(e, 8, (unsigned)op->imm);
+        invoke_helper(e, op, wide_string(instruction_type(op->imm)) ? rt_set_whole_text16 : rt_set_whole_text);
+        check(e, op->target);
         return;
     }
     if (op->op == CLONE && string((Type)op->imm) && e->function->storage[op->dst].text_home == TEXT_HOME_OWNED) {

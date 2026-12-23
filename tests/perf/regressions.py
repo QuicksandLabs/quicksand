@@ -830,6 +830,21 @@ consume() {{
 }}
 consume()
 """, f"{(428 * size) & 0x7fffffff}\n".encode(), "hé𐐨\n".encode()),
+        "native-text-edit": Case(f"""
+noinline edit(str a, str b, int repeats) {{
+    mutable(str) text = a + b
+    mutable(utf16) wide = utf16(text)
+    for i in 1..repeats {{
+        text[1] = 90
+        wide[-1] = 89
+        text[1] = 98
+        wide[-1] = 99
+    }}
+    print(text)
+    print(wide)
+}}
+edit("a","bc",{loops})
+""", b"abc\nabc\n", None),
         "native-case-frames": Case(f"""
 noinline title(tainted utf16 text) {{ return text.upper() }}
 noinline fold(tainted utf8 text) {{ return text.lower() }}

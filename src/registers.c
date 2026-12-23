@@ -367,6 +367,11 @@ static bool text_index_shape(Instruction *op) {
            op->a && op->b && !op->c && !path_indices(op);
 }
 
+static bool native_text_edit(Instance *i, Instruction *op) {
+    return op->op == SET && string(instruction_type(op->imm)) && op->dst > i->arguments &&
+           op->dst < i->slots && op->a > 0 && op->b > 0 && !op->c && !path_indices(op);
+}
+
 static bool text_trim_shape(Instruction *op) {
     unsigned method = (unsigned)(op->imm & 255);
     return op->op == STRING_OP && method >= STRIP && method <= RSTRIP &&
@@ -670,7 +675,9 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
             int root = text_origin_root(aliases, op->dst);
             unsigned parts = whole_join_parts(i, op);
             bool binary = whole_binary_text(i, op);
-            if (whole_owner && candidate_text_view(i, op, text_views)) {
+            if (whole_owner && native_text_edit(i, op)) {
+                if (kinds[root] != 2) return false;
+            } else if (whole_owner && candidate_text_view(i, op, text_views)) {
                 unsigned char source = kinds[text_origin_root(aliases, op->a)];
                 unsigned char kind = source == 1 ? 1 : source == 2 || source == 3 ? 3 : 0;
                 if (!kind || (kinds[root] && kinds[root] != kind)) return false;
@@ -1033,6 +1040,8 @@ static TextOrigin *text_origins(Instance *i, bool text_views) {
                    text_views)) {
             dst->defined = true;
             text_origin_link(origins, op->a, op->dst);
+        } else if (native_text_edit(i, op)) {
+            /* preserves the existing whole text */
         } else if (text_result_call(op)) {
             dst->defined = dst->whole = dst->result = true;
         } else if (op->op == TEXT || op->op == TEXT16 || native_text_transform(i, op) || native_repeat(i, op) || native_replace(i, op) ||
@@ -2510,7 +2519,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
     bool vectors = false, text_views = false, slice_results = fn->typed_text_result == TEXT_HOME_SLICE;
     TextOrigin *failure_origins = NULL;
     int n = 0;
-    bool rows = false, copied_text = false, combined_text = false, packed_lists = fn->typed_list_arguments != 0 || fn->typed_list_result;
+    bool rows = false, copied_text = false, combined_text = false, text_edits = false, packed_lists = fn->typed_list_arguments != 0 || fn->typed_list_result;
     bool whole_owner = whole_text && !fn->tail_slots && !fn->tail_loop && !fn->resources;
     for (Instruction *op = fn->first; op; op = op->next) {
         ++n;
@@ -2802,6 +2811,12 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 else fn->storage[op->dst].text_home = TEXT_HOME_OWNED;
                 touch(&ranges[op->b], pc, block, weight, false);
                 combined_text = true;
+            } else if (whole_owner && native_text_edit(fn, op)) {
+                text_edits = true;
+                ranges[op->dst].text_use = true;
+                touch(&ranges[op->a], pc, block, weight, false);
+                touch(&ranges[op->b], pc, block, weight, false);
+                combined_text = true;
             } else if (whole_owner && native_text_transform(fn, op)) {
                 Range *r = &ranges[op->dst];
                 r->text_use = r->text_owned = ranges[op->a].text_use = true;
@@ -2929,6 +2944,14 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             fn->storage[j].text_home = TEXT_HOME_VALUE;
         } else if (root->text_owned) fn->storage[j].text_home = TEXT_HOME_OWNED;
     }
+    if (text_edits)
+        for (Instruction *op = fn->first; op; op = op->next)
+            if (native_text_edit(fn, op) && fn->storage[op->dst].text_home != TEXT_HOME_OWNED) {
+                ranges[op->dst].pinned = true;
+                fn->storage[op->dst].text_home = TEXT_HOME_VALUE;
+                if (ranges[op->dst].text_group)
+                    ranges[layout_root(ranges, op->dst)].pinned = true;
+            }
     if (combined_text) {
         for (Instruction *op = fn->first; op; op = op->next) {
             if (native_replace(fn, op)) {
@@ -2987,6 +3010,10 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 ranges[op->dst].pinned = true;
         }
     }
+    if (text_edits)
+        for (Instruction *op = fn->first; op; op = op->next)
+            if (native_text_edit(fn, op) && fn->storage[op->dst].text_home != TEXT_HOME_OWNED)
+                ranges[op->a].pinned = ranges[op->b].pinned = true;
     if (whole_owner)
         for (Instruction *op = fn->first; op; op = op->next) {
             bool scalar_format = typed_scalar_format(op);
@@ -3726,6 +3753,7 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (!compact_list_storage(&fn->storage[op->dst])) return false;
             break;
         case APPEND: case SET:
+            if (native_text_edit(fn, op) && fn->storage[op->dst].text_home == TEXT_HOME_OWNED) break;
             if (!compact_list_storage(&fn->storage[op->dst]) && !fn->storage[op->dst].fixed_array) return false;
             break;
         case POP: case REMOVE: case INSERT: case REVERSE: case SORT:
