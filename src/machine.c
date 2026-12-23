@@ -907,21 +907,6 @@ static void position(Encoder *e, Instruction *op, unsigned base) {
     }
 }
 
-static void multiply_stride(Encoder *e, unsigned reg, int32_t stride) {
-    if (stride == 1) return;
-    if (stride == -1) {
-        rex(e, true, 3, reg);
-        encode(e, 0xf7, operands(3, reg));
-        return;
-    }
-    rex(e, true, reg, reg);
-    if (stride >= -128 && stride <= 127) encode(e, 0x6b, operands(reg, reg), (unsigned char)stride);
-    else {
-        encode(e, 0x69, operands(reg, reg));
-        word(e, (uint32_t)stride);
-    }
-}
-
 static int indexed_address(Encoder *e, Instruction *op) {
     Storage source = e->function->storage[op->a];
     if (source.fixed_array) {
@@ -934,11 +919,8 @@ static int indexed_address(Encoder *e, Instruction *op) {
     int scale = 0;
     if (source.packed)
         scale = __builtin_ctz(element_bytes(element(instruction_type(op->imm))));
-    else if (source.slice_home || source.borrowed_list) {
-        int32_t stride = source.slice_width;
-        if (stride > 0 && stride <= 8 && !(stride & (stride - 1))) scale = __builtin_ctz((unsigned)stride);
-        else multiply_stride(e, CX, stride);
-    } else {
+    else {
+        if (source.slice_home || source.borrowed_list) fatal("noncontiguous compact read");
         encode(e, 0x48, 0x0f, 0xaf);
         frame_bytes(e, CX, base + 24);
     }
@@ -1037,7 +1019,9 @@ static unsigned cursor(Encoder *e, Instruction *op) {
         return reg;
     }
     unsigned base = displacement(e, op->a);
-    bool packed = e->function->storage[op->a].packed;
+    Storage source = e->function->storage[op->a];
+    bool packed = source.packed;
+    if (!packed && (source.slice_home || source.borrowed_list)) fatal("noncontiguous compact cursor");
     if (op->op == ITER_BEGIN) {
         memory(e, 0x8b, reg, base);
         slice_offset(e, reg, op->a);
@@ -1047,9 +1031,7 @@ static unsigned cursor(Encoder *e, Instruction *op) {
         if (packed) {
             rex(e, true, reg, reg);
             encode(e, 0x6b, operands(reg, reg), stride);
-        } else if (e->function->storage[op->a].slice_home || e->function->storage[op->a].borrowed_list)
-            multiply_stride(e, reg, e->function->storage[op->a].slice_width);
-        else {
+        } else {
             rex(e, true, reg, e->frame_base);
             encode(e, 0x0f, 0xaf);
             frame_bytes(e, reg, base + 24);
@@ -1061,8 +1043,6 @@ static unsigned cursor(Encoder *e, Instruction *op) {
         load_scalar(e, reg, op->b);
         if (op->cursor_bytes) binary_immediate(e, reg, 0, op->cursor_bytes, true);
         else if (packed) binary_immediate(e, reg, 0, stride, true);
-        else if (e->function->storage[op->a].slice_home || e->function->storage[op->a].borrowed_list)
-            binary_immediate(e, reg, 0, (uint64_t)(int64_t)e->function->storage[op->a].slice_width, true);
         else memory(e, 0x03, reg, base + 24);
     }
     return reg;

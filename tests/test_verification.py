@@ -270,10 +270,8 @@ class Verification(unittest.TestCase):
             self.assertIn(f"WINDOW_LIMIT={16 if large else 8}", borrowed_windows)
             self.assertEqual(borrowed_text_windows[-1], "tests/verification/borrowed_text_windows.c")
             self.assertIn(f"TEXT_WINDOW_LIMIT={16 if large else 8}", borrowed_text_windows)
-            slices, strided, offsets = views[:5], views[5:13], views[13:]
+            slices = views
             self.assertEqual(len(slices), 5)
-            self.assertEqual(len(strided), 8)
-            self.assertEqual(len(offsets), 8)
             self.assertEqual(formats[-1], "tests/verification/formats.c")
             self.assertIn(f"FORMAT_PART_LIMIT={16 if large else 8}", formats)
             self.assertEqual(text_loans[-1], "tests/verification/text_loans.c")
@@ -324,12 +322,6 @@ class Verification(unittest.TestCase):
                 self.assertIn("--unsigned-overflow-check", trim)
             self.assertEqual(replace[-1], "tests/verification/text_replace.c")
             self.assertIn("--unsigned-overflow-check", replace)
-            for stride, cmd in zip((-16, -8, -3, -1, 1, 3, 8, 16), offsets):
-                self.assertEqual(cmd[-1], "tests/verification/strided_offsets.c")
-                self.assertIn(f"SLICE_STRIDE={stride}", cmd)
-            for step, cmd in zip((-8, -3, -2, -1, 1, 2, 3, 8), strided):
-                self.assertEqual(cmd[-1], "tests/verification/strided_slices.c")
-                self.assertIn(f"SLICE_STEP={step}", cmd)
             for width, cmd in zip((0, 1, 2, 4, 8), slices):
                 self.assertEqual(cmd[-1], "tests/verification/slices.c")
                 self.assertIn(f"SLICE_WIDTH={width}", cmd)

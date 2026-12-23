@@ -18,7 +18,7 @@ int main(void) {
     int32_t width = (int32_t)(1u << (nondet_unsigned() & 3));
     BorrowedWindow initial = {INT64_MAX, SIZE_MAX}, projected = initial;
     SliceWindow logical;
-    Reason reason = contiguous_window(length, lo, hi, 1, flags, &logical);
+    Reason reason = contiguous_window(length, lo, hi, flags, &logical);
     assert(borrowed_contiguous_window(length, lo, hi, flags, width, &projected) == reason);
     if (reason != R_OK) {
         assert(projected.offset == initial.offset && projected.length == initial.length);

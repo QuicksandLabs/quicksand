@@ -3,7 +3,7 @@
 
 int rt_view_text_span(State *s, TextBytes *dst, const unsigned char *data, size_t length, const int64_t *bounds, unsigned flags) {
     SliceWindow window;
-    Reason reason = borrowed_text_window(data, (uint32_t)length, bounds[0], bounds[1], 1,
+    Reason reason = borrowed_text_window(data, (uint32_t)length, bounds[0], bounds[1],
                                           flags, unqualified(flags & 255) == UTF8, &window);
     if (reason != R_OK) return failure(s, reason);
     if (window.length) data += window.first;

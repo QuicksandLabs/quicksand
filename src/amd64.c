@@ -474,6 +474,7 @@ static void packed_span(Encoder *e, int slot) {
         load_constant(e, DX, origin->imm >> 32);
         return;
     }
+    if (!e->function->storage[slot].packed) fatal("noncontiguous packed span");
     unsigned base = displacement(e, slot);
     frame_access(e, 0x8b, SI, base);
     if (!e->function->storage[slot].borrowed_list) encode(e, 0x48, 0x83, 0xc6, ALLOCATION_HEADER);
@@ -1771,14 +1772,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (searched && (e->function->storage[searched].list_home || e->function->storage[searched].slice_home ||
                      e->function->storage[searched].fixed_array)) {
         if (inline_fixed_search(e, op, searched)) return;
-        Storage source = e->function->storage[searched];
-        bool strided = (source.slice_home || source.borrowed_list) && !source.packed;
         Type item = unqualified(element(instruction_type(op->imm))) & ~WRAP;
         if (item < BOOL || item > F64) fatal("non-scalar packed search");
 #define SEARCH_ENTRIES(name) { \
-    rt_index_packed_##name, rt_index_strided_##name, rt_count_packed_##name, rt_count_strided_##name \
+    rt_index_packed_##name, rt_count_packed_##name \
 }
-        static const size_t routines[][4] = {
+        static const size_t routines[][2] = {
             SEARCH_ENTRIES(bool), SEARCH_ENTRIES(i8), SEARCH_ENTRIES(u8), SEARCH_ENTRIES(i16),
             SEARCH_ENTRIES(u16), SEARCH_ENTRIES(i32), SEARCH_ENTRIES(u32), SEARCH_ENTRIES(i64),
             SEARCH_ENTRIES(u64), SEARCH_ENTRIES(f32), SEARCH_ENTRIES(f64)
@@ -1786,8 +1785,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
 #undef SEARCH_ENTRIES
         runtime_scalar_context(e, op, 0, packed_search_needle(op));
         packed_span(e, searched);
-        if (strided) load_slice_width(e, 8, searched);
-        invoke_helper(e, op, routines[item - BOOL][(op->op == COUNT ? 2 : 0) + strided]);
+        invoke_helper(e, op, routines[item - BOOL][op->op == COUNT]);
         if (op->op == FIND) {
             Label *found = allocate(sizeof(Label));
             encode(e, 0x48, 0x85, 0xc0);
@@ -1808,13 +1806,11 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             fatal("invalid packed list reduction");
         Type item = element(instruction_type(op->imm));
         if (reduction == SUM && inline_fixed_sum(e, op, item)) return;
-        Storage source = e->function->storage[op->a];
-        bool strided = (source.slice_home || source.borrowed_list) && !source.packed;
         runtime_context(e, op);
         packed_span(e, op->a);
         if (reduction != SUM) {
-#define EXTREME_ENTRIES(name) {rt_extreme_packed_##name, rt_extreme_strided_##name}
-            static const size_t extremes[][2] = {
+#define EXTREME_ENTRIES(name) rt_extreme_packed_##name
+            static const size_t extremes[] = {
                 EXTREME_ENTRIES(i8), EXTREME_ENTRIES(u8), EXTREME_ENTRIES(i16), EXTREME_ENTRIES(u16),
                 EXTREME_ENTRIES(i32), EXTREME_ENTRIES(u32), EXTREME_ENTRIES(i64), EXTREME_ENTRIES(u64),
                 EXTREME_ENTRIES(f32), EXTREME_ENTRIES(f64)
@@ -1824,8 +1820,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             if (lane < I8 || lane > F64) fatal("non-numeric packed extrema");
             if (op->reasons) location(e, op->token);
             load_constant(e, CX, reduction == MAXIMUM);
-            if (strided) load_slice_width(e, 8, op->a);
-            invoke_helper(e, op, extremes[lane - I8][strided]);
+            invoke_helper(e, op, extremes[lane - I8]);
             if (op->reasons) {
                 encode(e, 0x85, 0xd2);
                 branch(e, 0x85, op->target);
@@ -1836,11 +1831,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             unsigned lane = ((unqualified(item) & ~WRAP) - I8) / 2;
             if (lane >= 4) fatal("invalid packed wrapping reduction");
             load_constant(e, CX, (unsigned)op->imm);
-            if (strided) {
-                static const size_t routines[] = {rt_wrap_strided8, rt_wrap_strided16, rt_wrap_strided32, rt_wrap_strided64};
-                load_slice_width(e, 8, op->a);
-                invoke_helper(e, op, routines[lane]);
-            } else invoke_helper(e, op, narrow_helper(e, op) ? small[lane] : wide[lane]);
+            invoke_helper(e, op, narrow_helper(e, op) ? small[lane] : wide[lane]);
         } else {
             static const size_t sums[] = {
                 rt_sum_packed_i8, rt_sum_packed_u8, rt_sum_packed_i16, rt_sum_packed_u16,
@@ -1849,15 +1840,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             };
             if (!integer(item) && !floating(item)) fatal("invalid packed sum");
             if (op->reasons) location(e, op->token);
-            if (strided) {
-                static const size_t routines[] = {
-                    rt_sum_strided_i8, rt_sum_strided_u8, rt_sum_strided_i16, rt_sum_strided_u16,
-                    rt_sum_strided_i32, rt_sum_strided_u32, rt_sum_strided_i64, rt_sum_strided_u64,
-                    rt_sum_strided_f32, rt_sum_strided_f64
-                };
-                load_slice_width(e, CX, op->a);
-                invoke_helper(e, op, routines[unqualified(item) - I8]);
-            } else invoke_helper(e, op, sums[unqualified(item) - I8]);
+            invoke_helper(e, op, sums[unqualified(item) - I8]);
             if (op->reasons) {
                 encode(e, 0x85, 0xd2);
                 branch(e, 0x85, op->target);
@@ -2118,16 +2101,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         };
         Type item = unqualified(element(instruction_type(op->imm))) & ~WRAP;
         if (item < BOOL || item > F64) fatal("invalid packed print type");
-        Storage source = e->function->storage[op->a];
-        if ((source.slice_home || source.borrowed_list) && !source.packed) {
-            static const size_t routines[] = {
-                rt_print_strided_bool, rt_print_strided_i8, rt_print_strided_u8, rt_print_strided_i16,
-                rt_print_strided_u16, rt_print_strided_i32, rt_print_strided_u32, rt_print_strided_i64,
-                rt_print_strided_u64, rt_print_strided_f32, rt_print_strided_f64
-            };
-            load_slice_width(e, CX, op->a);
-            invoke_helper(e, op, routines[item - BOOL]);
-        } else invoke_helper(e, op, printers[item - BOOL]);
+        invoke_helper(e, op, printers[item - BOOL]);
         check(e, op->target);
         return;
     }

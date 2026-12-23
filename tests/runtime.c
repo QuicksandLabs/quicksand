@@ -2104,75 +2104,6 @@ static void contiguous_nested_slices(void) {
     shutdown_heap(&ref);
 }
 
-static void compact_strided_slices(void) {
-    State s = {.limit = MAX_HEAP}, ref = {.limit = MAX_HEAP};
-    for (Type item = BOOL; item <= F64; ++item) {
-        Type type = LIST | item;
-        int32_t width = (int32_t)element_bytes(item);
-        PackedList root = {0};
-        Value generic = {0};
-        assert(!allocate_value(&ref, &generic, 0, type));
-        for (unsigned i = 0; i < 11; ++i) {
-            uint64_t bits = item == BOOL ? i & 1u : floating(item) ? bits_real((double)i + .25) : i;
-            assert(!rt_push_packed(&s, &root, bits, type));
-            assert(!rt_append(&ref, &generic, &(Value){.bits = bits}, NULL, type));
-        }
-        static const int64_t steps[] = {-4, -2, -1, 0, 1, 2, 3, INT64_MIN, INT64_MAX};
-        static const struct { int64_t lo, hi; unsigned flags; } windows[] = {
-            {0, 0, OMIT_START | OMIT_END}, {1, 9, 0}, {10, 0, 0},
-            {-20, -1, RELATIVE | REL_END}, {-3, 20, RELATIVE}, {3, -3, REL_END},
-            {-3, 2, 0}, {2, -3, 0}, {20, 20, 0}
-        };
-        for (size_t k = 0; k < sizeof(steps) / sizeof(*steps); ++k)
-            for (size_t j = 0; j < sizeof(windows) / sizeof(*windows); ++j) {
-                int64_t step = steps[k];
-                unsigned flags = type | windows[j].flags | (step < 0 ? REL_STEP : 0);
-                const int64_t bounds[] = {windows[j].lo, windows[j].hi, step};
-                PackedSlice typed = {0};
-                Value old = {0};
-                int expected = reference_view_words(&ref, &old, &generic, bounds, flags);
-                assert(rt_view_strided_packed(&s, &typed, &root, bounds, flags) == expected);
-                if (expected) {
-                    assert(s.problem == ref.problem && !typed.allocation);
-                    rt_catch(&ref, NULL);
-                    rt_catch(&s, NULL);
-                    continue;
-                }
-                assert(typed.allocation == root.allocation && typed.length == (uint32_t)old.length);
-                assert(typed.offset == (uint32_t)(data(old) - data(generic)));
-                int64_t stride = typed.length > 1 ? step * width : width;
-                for (uint32_t n = 0; n < typed.length; ++n)
-                    assert(scalar_cell_bits(typed.allocation->data + typed.offset + (int64_t)n * stride, item) ==
-                           list_value(old, n, item).bits);
-                rt_drop_slice(&typed);
-                release(old);
-            }
-        const int64_t every[] = {1, 10, 2}, reverse[] = {0, 0, -1};
-        PackedSlice first = {0}, second = {0};
-        Value old_first = {0}, old_second = {0};
-        unsigned rev_flags = type | OMIT_START | OMIT_END | REL_STEP;
-        assert(!rt_move_view_strided_packed(&s, &first, &root, every, type));
-        assert(!root.allocation && reference_count(first.allocation) == 1);
-        assert(!reference_view_words(&ref, &old_first, &generic, every, type));
-        release(generic);
-        generic = (Value){0};
-        assert(!rt_move_view_strided_slice(&s, &second, &first, reverse, rev_flags, 2 * width));
-        assert(!reference_view_words(&ref, &old_second, &old_first, reverse, rev_flags));
-        assert(!first.allocation && second.length == (uint32_t)old_second.length);
-        for (uint32_t n = 0; n < second.length; ++n)
-            assert(scalar_cell_bits(second.allocation->data + second.offset - (int64_t)n * 2 * width, item) ==
-                   list_value(old_second, n, item).bits);
-        rt_drop_slice(&second);
-        rt_drop_packed(&root);
-        release(old_second);
-        release(old_first);
-        release(generic);
-        assert(!s.heap && !ref.heap);
-    }
-    shutdown_heap(&s);
-    shutdown_heap(&ref);
-}
-
 static void compact_slice_last_use(void) {
     State s = {.limit = MAX_HEAP};
     PackedList source = {0};
@@ -2299,24 +2230,24 @@ static void scalar_list_compare(void) {
         }
         PackedSlice left = {0};
         PackedSlice right = {0}, blank = {0};
-        const int64_t ab[] = {1, 10, 1}, bb[] = {0, 0, -2};
+        const int64_t ab[] = {1, 10, 1}, bb[] = {2, 0, 1};
         assert(!rt_view_packed(&s, &left, &first, ab, type));
         assert(!reference_view_words(&ref, &u, &a, ab, type));
-        assert(!rt_view_strided_packed(&s, &right, &second, bb, type | OMIT_START | OMIT_END | REL_STEP));
-        assert(!reference_view_words(&ref, &v, &b, bb, type | OMIT_START | OMIT_END | REL_STEP));
+        assert(!rt_view_packed(&s, &right, &second, bb, type | OMIT_END));
+        assert(!reference_view_words(&ref, &v, &b, bb, type | OMIT_END));
 #define CHECK_COMPARISONS(name) do { \
     for (Operator op = EQ; op <= GE; ++op) { \
         assert(rt_compare_pp_##name(&s, &first, &second, op) == relation(op, compare_value(type, a, b))); \
-        assert(rt_compare_pv_##name(&s, &first, &right, (-2 * width), op) == relation(op, compare_value(type, a, v))); \
+        assert(rt_compare_pv_##name(&s, &first, &right, width, op) == relation(op, compare_value(type, a, v))); \
         assert(rt_compare_vp_##name(&s, &left, &second, width, op) == relation(op, compare_value(type, u, b))); \
-        assert(rt_compare_vv_##name(&s, &left, &right, width, (-2 * width), op) == relation(op, compare_value(type, u, v))); \
+        assert(rt_compare_vv_##name(&s, &left, &right, width, width, op) == relation(op, compare_value(type, u, v))); \
         assert(rt_compare_pv_##name(&s, &empty, &blank, width, op) == relation(op, 0)); \
-        assert(rt_compare_vp_##name(&s, &right, &empty, (-2 * width), op) == relation(op, 1)); \
+        assert(rt_compare_vp_##name(&s, &right, &empty, width, op) == relation(op, 1)); \
         assert(rt_compare_cc_##name(first.allocation->data, first.length, second.allocation->data, second.length, op) == relation(op, compare_value(type, a, b))); \
         assert(rt_compare_ss_##name(left.allocation->data + left.offset, packet_span_word(left.length, width), \
-                                   right.allocation->data + right.offset, packet_span_word(right.length, (-2 * width)), op) == relation(op, compare_value(type, u, v))); \
+                                   right.allocation->data + right.offset, packet_span_word(right.length, width), op) == relation(op, compare_value(type, u, v))); \
         assert(rt_compare_cc_##name(NULL, 0, NULL, 0, op) == relation(op, 0)); \
-        assert(rt_compare_ss_##name(right.allocation->data + right.offset, packet_span_word(right.length, (-2 * width)), NULL, packet_span_word(0, width), op) == relation(op, 1)); \
+        assert(rt_compare_ss_##name(right.allocation->data + right.offset, packet_span_word(right.length, width), NULL, packet_span_word(0, width), op) == relation(op, 1)); \
     } \
 } while (0)
         switch (item) {
@@ -3846,7 +3777,6 @@ int main(void) {
     compact_slices();
     compact_slice_mutations();
     compact_slice_last_use();
-    compact_strided_slices();
     contiguous_nested_slices();
     borrowed_subviews();
     nested_lists(&s);

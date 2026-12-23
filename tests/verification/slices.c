@@ -14,12 +14,11 @@ int main(void) {
 #if SLICE_WIDTH == 0
     uint32_t length = nondet_uint32_t();
     unsigned flags = nondet_unsigned();
-    int64_t lo = nondet_int64_t(), hi = nondet_int64_t(), step = nondet_int64_t();
+    int64_t lo = nondet_int64_t(), hi = nondet_int64_t();
     const SliceWindow initial = {nondet_uint32_t(), nondet_uint32_t()};
     SliceWindow w = initial;
-    Reason reason = contiguous_window(length, lo, hi, step, flags, &w);
-    if (step != 1) assert(reason == P_STRIDE);
-    else if ((lo < 0 && !(flags & RELATIVE)) || (hi < 0 && !(flags & REL_END)))
+    Reason reason = contiguous_window(length, lo, hi, flags, &w);
+    if ((lo < 0 && !(flags & RELATIVE)) || (hi < 0 && !(flags & REL_END)))
         assert(reason == P_INDEX);
     else assert(reason == R_OK);
     if (reason != R_OK) {

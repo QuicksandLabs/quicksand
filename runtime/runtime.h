@@ -662,10 +662,6 @@ int rt_view_packed(State *s, PackedSlice *dst, const PackedList *src, const int6
 int rt_view_slice(State *s, PackedSlice *dst, const PackedSlice *src, const int64_t *bounds, unsigned flags);
 int rt_move_view_packed(State *s, PackedSlice *dst, PackedList *src, const int64_t *bounds, unsigned flags);
 int rt_move_view_slice(State *s, PackedSlice *dst, PackedSlice *src, const int64_t *bounds, unsigned flags);
-int rt_view_strided_packed(State *s, PackedSlice *dst, const PackedList *src, const int64_t *bounds, unsigned flags);
-int rt_move_view_strided_packed(State *s, PackedSlice *dst, PackedList *src, const int64_t *bounds, unsigned flags);
-int rt_view_strided_slice(State *s, PackedSlice *dst, const PackedSlice *src, const int64_t *bounds, unsigned flags, int32_t stride);
-int rt_move_view_strided_slice(State *s, PackedSlice *dst, PackedSlice *src, const int64_t *bounds, unsigned flags, int32_t stride);
 void rt_drop_packed(PackedList *list);
 void rt_copy_packed(PackedList *dst, const PackedList *src);
 void rt_move_packed(PackedList *dst, PackedList *src);

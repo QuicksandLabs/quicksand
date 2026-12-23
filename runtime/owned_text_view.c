@@ -5,7 +5,7 @@ static inline __attribute__((always_inline)) int owned_text_window(State *s, Pac
                              const int64_t *bounds, unsigned flags, bool transfer, bool same) {
     const unsigned char *data = owner ? owner->data + offset : NULL;
     SliceWindow window;
-    Reason reason = borrowed_text_window(data, length, bounds[0], bounds[1], 1, flags,
+    Reason reason = borrowed_text_window(data, length, bounds[0], bounds[1], flags,
                                           unqualified(flags & 255) == UTF8, &window);
     if (reason != R_OK) return failure(s, reason);
     if (window.length) offset = slice_byte_offset(offset, window.first, 1);
