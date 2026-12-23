@@ -33,6 +33,23 @@ def workloads(size):
     index_total = 12 * blocks * blocks - blocks + 8 * blocks * min(tail, 2) + sum(range(1, min(tail, 2) + 1))
     checksum = (index_total * 1664525 + selected * 1013904223) & 0x7fffffff
     return {
+        "copy-scalar-call": Case(f"""
+noinline plus(copy int x) {{ return x+1 }}
+int64 total=0
+for i in 1..{size} {{ total+=plus(i) }}
+print(total)
+""", f"{size*(size+3)//2}\n".encode()),
+        "copy-plain-aggregate": Case(f"""
+struct Sample {{ int a; int b; int c; int d; int e }}
+noinline shift(copy Sample item,int n) {{
+    item.a+=n
+    return item.a+item.b+item.c+item.d+item.e
+}}
+row=Sample(1,2,3,4,5)
+int64 total=0
+for i in 1..{size} {{ total+=shift(row,i & 255) }}
+print(total,row.a)
+""", f"{15*size+(size//256)*32640+sum(range(1,size%256+1))} 1\n".encode()),
         "fixed-array-local-frames": Case(f"""
 work(int n) {{
     int values[9] = [1,2,3,4,5,6,7,8,9]

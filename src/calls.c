@@ -8,6 +8,7 @@
 #include "context.h"
 #include "context_db.h"
 #include "usage.h"
+#include "copy_snapshot.h"
 #include <string.h>
 
 static Type aggregate_context(Check *s, Function *f, Node *arg, int first, int at, int position) {
@@ -311,8 +312,10 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
         Variable *capture = declare_argument(s, f->params[i].name, args[i]);
         capture->capture = true;
     }
-    int total = 0;
+    int total = 0, last_default = -1;
     bool pointer_args = false;
+    for (int i = 0; i < f->count; ++i)
+        if (!types[i]) last_default = i;
     for (int i = 0; i < f->count; ++i) {
         Param param = f->params[i];
         if (!types[i]) {
@@ -336,7 +339,9 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
         if (param.shape) require_shape(s, n->token, param, args + i, bindings);
         else args[i].shape = 0;
         pointer_args |= pointer_type(types[i]) || borrowed_record(types[i]);
-        if (param.copy) args[i] = snapshot(s, n->token, args[i], true);
+        if (param.copy && copy_argument_snapshot(plain_target(types[i]) || pointer_type(types[i]) ||
+                                                quantity(types[i]), args[i].shape, i, last_default))
+            args[i] = snapshot(s, n->token, args[i], true);
         if (param.text_access && view && view->view_of)
             require_text_access(s, n->token, args[i], param.text_access);
         if (!param.captured) {

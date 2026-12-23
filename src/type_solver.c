@@ -1370,6 +1370,27 @@ static bool solve_deferred_application(TypeSolver *s, bool force) {
     return false;
 }
 
+static void solve_copy_effect(TypeSolver *s, TypeTermId source, TypeTermId target, Token *site) {
+    TypeTerm value = *type_term(s, source);
+    EffectRowId effects = type_term(s, target)->effects;
+    s->nodes[target].term.indexed = true;
+    if (value.kind == TUPLE_SHAPE) {
+        for (unsigned j = 0; j < value.count; ++j)
+            type_require_copy(s, type_arguments_of(&value)[j], effects, site);
+        return;
+    }
+    Type type = value.kind == ATOM_SHAPE || value.kind == LITERAL_SHAPE || value.kind == RECORD_SHAPE
+        ? value.atom : UNKNOWN;
+    if (type) {
+        if (type == VOID) error(site, "void has no value to copy");
+        Record *r = record(type);
+        if (r && r->capability) error(site, "cannot clone an opaque capability");
+        if (linear(type)) error(site, "cannot copy a linear value");
+        if (pointer_type(type) || quantity(type) || plain_target(type)) return;
+    }
+    type_effect_add(s, effects, 0, true);
+}
+
 static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
     for (; i < s->edge_count; ++i) {
         Bound bound = s->edges[i];
@@ -1384,6 +1405,10 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
         }
         if (a->term.kind == VARIABLE_SHAPE || b->term.kind == VARIABLE_SHAPE ||
             b->term.kind == TYPE_LIST_SHAPE || (a->term.kind == ATOM_SHAPE && a->term.atom == NEVER)) continue;
+        if (b->term.kind == COPY_EFFECT_SHAPE) {
+            solve_copy_effect(s, bound.lower, bound.upper, bound.site);
+            continue;
+        }
         if (b->term.kind == CAPTURE_WRITE_SHAPE) {
             const TypeTerm *term = &a->term;
             Type type = term->atom;
@@ -1663,6 +1688,9 @@ void type_solve(TypeSolver *s) {
     }
     solve_text_capacity_guards(s);
     solve_callable_effects(s);
+    for (TypeTermId id = 0; id < s->node_count; ++id)
+        if (s->nodes[id].term.kind == COPY_EFFECT_SHAPE && !s->nodes[id].term.indexed)
+            type_effect_add(s, s->nodes[id].term.effects, 0, true);
     solve_effect_rows(s);
 }
 
@@ -2052,6 +2080,13 @@ static Type fixed_item_representation(const TypeSolver *s, TypeTermId id) {
         storage = candidate;
     }
     return storage;
+}
+
+void type_require_copy(TypeSolver *s, TypeTermId operand, EffectRowId effects, Token *site) {
+    TypeTermId id = shape(s, COPY_EFFECT_SHAPE, site);
+    s->nodes[id].term.field = site;
+    s->nodes[id].term.effects = effects;
+    type_require_subtype(s, operand, id, site);
 }
 
 void type_require_layout(TypeSolver *s, TypeTermId operand, Token *site) {

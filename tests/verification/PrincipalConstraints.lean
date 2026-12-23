@@ -364,4 +364,12 @@ theorem stableBorrowHasNoExtraQualifiers (sourceConst sourceIndex : Bool) :
     projectBorrow sourceConst sourceIndex false false = (sourceConst, sourceIndex) := by
   cases sourceConst <;> cases sourceIndex <;> rfl
 
+theorem copyFrontierNoLaterDefault (parameter lastDefault omitted : Nat)
+    (frontier : lastDefault ≤ parameter) (covered : omitted ≤ lastDefault) :
+    omitted ≤ parameter := by omega
+
+theorem copyFrontierNeedsSnapshot (parameter omitted lastDefault : Nat)
+    (later : parameter < omitted) (covered : omitted ≤ lastDefault) :
+    parameter < lastDefault := by omega
+
 end Quicksand.PrincipalConstraints

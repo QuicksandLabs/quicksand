@@ -2395,6 +2395,82 @@ print(*bad(9))
 """)
         self.assertIn(b"cannot return a pointer into local value", self.command("check", "--check-principal", "bad", status=1).stderr)
 
+    def test_copy_parameter_constraints_and_call_site_effects(self):
+        source = """
+scalar(copy int n=4) { return n }
+use_default() { return scalar() }
+invoke_fn(f,x) { return f(x) }
+identity(copy x) { return x }
+through(int x) { return invoke_fn(identity,x) }
+change(copy list(int) values,int next) {
+    values[0]=next
+    return values
+}
+caller(list(int) values) { return change(values,9) }
+direct(int x) { return copy(x) }
+"""
+        self.assertNotIn(b"effects ...",self.report(source,"use_default").stdout)
+        self.assertNotIn(b"effects ...",self.report(source,"direct").stdout)
+        self.assertIn(b"effects ...",self.report(source,"caller").stdout)
+        self.source(source + """
+values=[1,2]
+print(use_default(),through(7),direct(8),caller(values),values)
+""")
+        expected = b"4 7 8 [9, 2] [1, 2]\n"
+        for name in ("use_default","through","direct","caller","change","identity"):
+            with self.subTest(name=name):
+                self.assertEqual(self.command("run","--check-principal",name).stdout,expected)
+
+    def test_generic_copy_default_named_spread_and_plain_layout(self):
+        source = """
+struct Pair { int x; int y }
+generic T
+T duplicate(copy T value) { return value }
+from_spread() { return duplicate(...(value=false,), value=Pair(2,3)) }
+from_default(copy list(int) values=[3,4]) { return values }
+call_default() { return from_default() }
+scalar(copy int n) { return n }
+"""
+        self.source(source + "print(from_spread(),call_default(),scalar(7))")
+        expected = b"Pair(x=2, y=3) [3, 4] 7\n"
+        for function in ("from_spread","call_default","duplicate","from_default","scalar"):
+            self.assertEqual(self.command("run","--check-principal",function).stdout,expected)
+        self.assertNotIn(b"effects ...",self.report(source,"from_spread").stdout)
+        self.assertIn(b"effects ...",self.report(source,"call_default").stdout)
+        self.source("noinline scalar(copy int n) { return n }\nprint(scalar(7))")
+        self.command("build","--no-cache")
+        copied=(self.work / "main").read_bytes()
+        self.source("noinline scalar(int n) { return n }\nprint(scalar(7))")
+        self.command("build","--no-cache")
+        self.assertEqual((self.work / "main").read_bytes(),copied)
+
+    def test_copy_argument_snapshot_precedes_later_default_mutation(self):
+        self.source("""
+modify(int *p) { *p=9; return 0 }
+choose(copy int first,int *p,int ignored=modify(p)) { return first }
+x=5
+print(choose(x,&x),x)
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"5 9\n")
+
+    def test_copy_plain_argument_stays_independent_of_overlapping_pointer(self):
+        self.source("""
+struct Large { int a; int b; int c; int d; int e }
+read_copy(copy Large item,int *p) { *p=9; return item.a }
+item=Large(1,2,3,4,5)
+print(read_copy(item,&item.a),item.a)
+""")
+        self.assertEqual(self.command("run","--no-cache").stdout,b"1 9\n")
+        self.assertEqual(self.command("run","--check-principal","read_copy").stdout,b"1 9\n")
+
+    def test_copy_constraint_rejects_linear_storage(self):
+        source = """
+linear(close) struct Handle { int id }
+close(Handle h) { _ = destruct h }
+bad(Handle h) { return copy(h) }
+"""
+        self.assertIn(b"cannot copy a linear value",self.report(source,"bad",1).stderr)
+
     def test_nominal_field_writes_use_the_existing_field_type(self):
         source = """
 struct Point { int x; int y }

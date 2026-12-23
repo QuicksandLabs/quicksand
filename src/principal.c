@@ -441,6 +441,7 @@ static unsigned finish_term_arguments(Inference *s, const PrincipalScope *scope,
             } else actual->values[j] = principal_argument(s, f, callee, (unsigned)j, actual->values[j], actual->sites[j]);
         }
         quantity_conversion_effect(s->solver, actual->values[j], formal, actual->effects);
+        if (f->params[j].copy) type_require_copy(s->solver, actual->values[j], actual->effects, actual->sites[j]);
         defaults.parameters[j] = formal;
         args[j] = actual->values[j];
     }
@@ -1553,7 +1554,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             if (!arg || arg->next || arg->name || arg->mode || arg->a->kind == SPREAD)
                 unsupported(n->token, "these copy arguments in principal inference");
             TypeTermId value = expression_type(s, scope, arg->a, depth + 1);
-            type_effect_add(s->solver, scope->effects, 0, true);
+            type_require_copy(s->solver, value, scope->effects, n->token);
             return type_freeze_shape(s->solver, value, n->token);
         }
         bool panic = builtin_named(scope->function, scope->locals, n, "panic");
@@ -1769,6 +1770,7 @@ static void print_shape(const Inference *s, unsigned id) {
         break;
     case LAYOUT_SHAPE: printf("value layout"); break;
     case CAPTURE_WRITE_SHAPE: printf("mutable scalar or plain record capture"); break;
+    case COPY_EFFECT_SHAPE: printf("copyable representation"); break;
     case TEXT_CAPACITY_SHAPE:
         printf("%s[", type_string(t->atom));
         print_shape(s, type_arguments_of(t)[0]);
@@ -2993,7 +2995,7 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
     for (int j = 0; j < f->count; ++j) {
         Param *a = &f->params[j];
         if ((a->type && !a->atomic && !principal_atom(a->type) && !callable_view_rule(a->type)) ||
-            a->copy || (a->reference && !(a->captured && captures && !capture_writable)) ||
+            (a->reference && !(a->captured && captures && !capture_writable)) ||
             (a->rest && a->rest != TYPED_REST))
             unsupported(a->name, "this parameter in principal inference");
         const TypePattern pattern = f->scheme ? f->scheme->parameters[j] : (TypePattern){0};
@@ -3207,6 +3209,7 @@ static TypeTermId infer_operator_specialization(void *context, Function *f, cons
     for (unsigned j = 0; j < count; ++j) {
         unsigned argument = concrete_shape(s, args[j], f->module, site, 0);
         type_require_subtype(s->solver, argument, type_arguments_of(&signature)[j], site);
+        if (f->params[j].copy) type_require_copy(s->solver, argument, signature.effects, site);
     }
     return slot->signature;
 }
@@ -3401,7 +3404,7 @@ static Node *exact_body(Function *f, Node *body, const Type *args) {
         const Param *param = &f->params[j];
         if ((!type_atom_set(args[j]) && !exact_record(f->module, args[j])) ||
             (param->type && (!type_atom_set(param->type) || param->type != args[j])) ||
-            param->value || param->copy || param->reference || param->rest || param->atomic)
+            param->value || (param->copy && !type_atom_set(args[j])) || param->reference || param->rest || param->atomic)
             return NULL;
     }
     return body->a;
