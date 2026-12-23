@@ -3009,7 +3009,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                     touch(bound, pc, block, weight, false);
                     if (op->b + j > fn->arguments) bound->compact_word = true;
                 }
-            } else if (typed_unit_scale(op)) {
+            } else if (typed_unit_scale(op) || typed_scalar_kernel(op)) {
                 touch(&ranges[op->a], pc, block, weight, false);
                 touch(&ranges[op->b], pc, block, weight, false);
                 touch(&ranges[op->c], pc, block, weight, false);
@@ -4168,6 +4168,8 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             break;
         case UNIT_SCALE:
             if (!typed_unit_scale(op)) return false;
+            break;
+        case POWER_MOD:
             break;
         case PARSE_INT:
             if (!whole_storage(fn, op->a) || (op->b && !whole_storage(fn, op->b))) return false;

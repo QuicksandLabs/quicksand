@@ -34,6 +34,11 @@ static inline bool typed_unit_scale(const Instruction *op) {
     return op->op == UNIT_SCALE && !op->pins;
 }
 
+static inline bool typed_scalar_kernel(const Instruction *op) {
+    return op->op == POWER_MOD ||
+           (op->op == INTRINSIC && (op->imm >> 8) == SOFTWARE_MULTIPLY_ADD);
+}
+
 static inline bool typed_scalar_print(const Instruction *op) {
     Type type = (Type)op->imm;
     return op->op == PRINT && !(op->imm & END_PRINT) &&

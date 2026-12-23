@@ -995,6 +995,8 @@ ScalarNumber rt_unit_parse_native(State *s, const unsigned char *source, int64_t
                                    unsigned char *suffix, Type scalar);
 ScalarNumber rt_unit_parse_whole(State *s, unsigned char *source, unsigned char *suffix, Type scalar);
 ScalarNumber rt_unit_scale_integer(State *s, uint64_t bits, uint64_t numerator, uint64_t denominator, unsigned info);
+ScalarNumber rt_pow_mod_native(State *s, uint64_t base, uint64_t exponent, uint64_t modulus, unsigned info);
+uint64_t rt_fma_native(State *s, uint64_t x, uint64_t y, uint64_t z, unsigned info);
 ScalarNumber rt_unit_scale_real(State *s, uint64_t bits, uint64_t numerator, uint64_t denominator, unsigned info);
 ScalarNumber rt_unit_parse_source(State *s, const unsigned char *source, int64_t length,
                                    const Value *suffix, Type scalar);

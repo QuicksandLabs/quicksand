@@ -156,7 +156,7 @@ static const char *instruction(Program *p, Instruction *op) {
     case TABLE_READ: return "read table entry";
     case TABLE_REPLACE: return "replace table value";
     case TABLE_COLLECT: return "collect table column";
-    case POWER_MOD: return "rt_pow_mod";
+    case POWER_MOD: return "native scalar modular power";
     case CPU_VALUE: return "load startup CPU data";
     case CPU_HERE: return "query current core";
     case THREAD_AVAILABLE: return "processor affinity and CPU quota";
@@ -248,7 +248,7 @@ static const char *instruction(Program *p, Instruction *op) {
         case SELECT_VALUE: return "cmovne";
         case SQUARE_ROOT: return unqualified(type) == F32 ? "sqrtss" : "sqrtsd";
         case FUSED_MULTIPLY_ADD: return unqualified(type) == F32 ? "vfmadd213ss" : "vfmadd213sd";
-        case SOFTWARE_MULTIPLY_ADD: return "software fma";
+        case SOFTWARE_MULTIPLY_ADD: return "native scalar software fma";
         case ABSOLUTE_VALUE: return floating(type) ? "btr sign" : "cqo, xor, sub";
         case GREATEST_DIVISOR: return "gcd by unsigned div";
         case INTEGER_LOG2: return "bsr";

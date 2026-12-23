@@ -1,10 +1,9 @@
 #include "runtime.h"
 #include "native_integer.h"
 
-int rt_pow_mod(State *s, Value *dst, Value *base, Value *exponent, unsigned info, Value *modulus) {
-    uint64_t result;
-    Reason problem = modular_power(info & 255, base->bits, exponent->bits, modulus->bits, &result);
-    if (problem) return failure(s, problem);
-    replace(dst, number(result));
-    return OK;
+ScalarNumber rt_pow_mod_native(State *s, uint64_t base, uint64_t exponent, uint64_t modulus, unsigned info) {
+    ScalarNumber result = {0};
+    result.reason = modular_power(info & 255, base, exponent, modulus, &result.bits);
+    if (result.reason) failure(s, result.reason);
+    return result;
 }

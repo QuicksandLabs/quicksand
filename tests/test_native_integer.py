@@ -5,6 +5,30 @@ from support import CompilerCase
 
 
 class IntegerHelpers(CompilerCase):
+    def test_scalar_kernel_arguments_and_results_have_no_value_helper(self):
+        self.source("""
+noinline work(int n,int e,int m) {
+    edi int x = n
+    r8d int y = e
+    r9d int z = m
+    result = pow_mod(x,y,z) ?? -1
+    return result + x + y + z
+}
+noinline calc(double a,double b,double c) { return fma(a,b,c) }
+print(work(2,10,17),work(2,-1,17),calc(1.5,2.0,0.25))
+match work(2,3,0) {ok(v)=>print(v) panic(e)=>print(e)}
+""")
+        expected = b"33 17 3.25\nDivisionByZero\n"
+        for target in ("v1", "v2", "v3"):
+            with self.subTest(target=target):
+                self.assertEqual(self.command("run", "--target=" + target).stdout, expected)
+                listing = self.command("build", "--target=" + target, "--asm", "--no-cache").stdout
+                self.assertIn(b"<rt_pow_mod_native>", listing)
+                self.assertNotIn(b"<rt_pow_mod>", listing)
+                self.assertNotIn(b"<rt_fma>", listing)
+                if target != "v3":
+                    self.assertIn(b"<rt_fma_native>", listing)
+
     def test_wrapping_qualifier_conversion_keeps_signed_value(self):
         self.source("""
 int32 x = int32.parse(read_line(stdin))

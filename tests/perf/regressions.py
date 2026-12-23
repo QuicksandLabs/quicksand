@@ -1513,6 +1513,12 @@ run(int n) heap(0) {{
 }}
 run(42)
 """, f"{(3 * size) & 0x7fffffff}\n".encode()),
+        "native-modular-power-frames": Case(f"""
+noinline power(uint64 base, uint64 exponent, uint64 modulus) {{ return pow_mod(base,exponent,modulus) }}
+uint64 total = 0
+for i in 1..{loops} {{ total += power((uint64)((i & 1)+2),10,97) }}
+print(total)
+""", f"{pow(2,10,97)*(loops//2)+pow(3,10,97)*((loops+1)//2)}\n".encode()),
         "native-interpolation-frames": Case(f"""
 noinline render(int n, str prefix) {{ return f"{{prefix}}={{n}}!" }}
 run(int n) {{

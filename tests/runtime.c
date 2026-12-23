@@ -789,6 +789,16 @@ static void integer_input(State *s) {
     assert(result.reason == R_OK && real_bits(result.bits) == -2.0 && !s->heap);
     result = rt_unit_scale_real(s, bits_real(-0.0), 1, 1000, F32 | (UNIT_FLOOR << 8));
     assert(result.reason == R_OK && result.bits == bits_real(-0.0) && !s->heap);
+    result = rt_pow_mod_native(s, 2, 10, 17, I32);
+    assert(result.reason == R_OK && result.bits == 4 && !s->heap);
+    result = rt_pow_mod_native(s, 2, (uint64_t)-1, 17, I32);
+    assert(result.reason == R_ABSENT && !result.bits && s->problem == R_ABSENT && !s->heap);
+    rt_catch(s, NULL);
+    result = rt_pow_mod_native(s, 2, 3, 0, I32);
+    assert(result.reason == P_ZERO && !result.bits && s->problem == P_ZERO && !s->heap);
+    rt_catch(s, NULL);
+    assert(rt_fma_native(s, bits_real(1.5), bits_real(2.0), bits_real(0.25), F64) == bits_real(3.25));
+    assert(!s->heap);
 }
 
 static void whole_input(State *s) {

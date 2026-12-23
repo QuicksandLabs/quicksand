@@ -2986,6 +2986,19 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (length) frame_access(e, 0x8b, length, displacement(e, op->dst) + 16);
         return;
     }
+    if (typed_scalar_kernel(op)) {
+        load_scalar(e, SI, op->a);
+        runtime_scalar_context(e, op, op->b, op->c);
+        if (op->op == POWER_MOD) location(e, op->token);
+        load_constant(e, 8, (unsigned)op->imm);
+        invoke_helper(e, op, op->op == POWER_MOD ? rt_pow_mod_native : rt_fma_native);
+        if (op->op == POWER_MOD) {
+            encode(e, 0x85, 0xd2);
+            branch(e, 0x85, op->target);
+        }
+        store_scalar(e, op->dst, AX);
+        return;
+    }
     if (typed_unit_scale(op)) {
         bool real = floating(op->imm & 255);
         load_scalar(e, SI, op->a);
@@ -3141,7 +3154,6 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         [ROW_GET] = rt_rows_get, [ROW_SET] = rt_rows_set, [ROW_APPEND] = rt_rows_append,
         [ROW_EXTEND] = rt_rows_extend, [ROW_INSERT] = rt_rows_insert, [ROW_REMOVE] = rt_rows_remove,
         [ROW_REVERSE] = rt_rows_reverse, [ROW_ORDER] = rt_rows_order, [ROW_SORT] = rt_rows_sort,
-        [INTRINSIC] = rt_fma, [POWER_MOD] = rt_pow_mod,
         [SCHED_OPEN] = rt_scheduler_open, [SCHED_CLOSE] = rt_scheduler_close, [TASK_AWAIT] = rt_task_await,
         [CPU_HERE] = rt_cpu_here, [THREAD_AVAILABLE] = rt_available, [PAR_UNIQUE] = rt_parallel_unique,
         [ENTER_SCOPE] = rt_enter_scope, [EXIT_SCOPE] = rt_exit_scope, [CHARGE_WORK] = rt_charge_work,
