@@ -568,6 +568,10 @@ int rt_db_read(State *s, Value *dst, Value *receiver, Value *key, unsigned count
 int rt_db_write(State *s, Value *key, Value *receiver, Value *values, unsigned count);
 int allocate_value(State *s, Value *dst, size_t length, Type type);
 void release_packed(PackedList list);
+void release_unique_packed(PackedList list);
+void rt_drop_unique_packed(PackedList *list);
+void rt_move_unique_packed(PackedList *dst, PackedList *src);
+void rt_release_unique_packed_frame(const void *slots, size_t count);
 int rt_new_slice(State *s, PackedSlice *dst, unsigned info);
 int rt_view_borrowed_contiguous(State *, BorrowedSpan *, const BorrowedSpan *, const int64_t *, unsigned, int32_t);
 #define DECLARE_PACKED_SEARCH(name) \
@@ -676,6 +680,13 @@ int rt_split_view_list16(State *s, TextViewList *dst, Value *text, const unsigne
 int rt_lines_view_list(State *s, TextViewList *dst, Value *text);
 int rt_lines_view_list8(State *s, TextViewList *dst, Value *text);
 int rt_lines_view_list16(State *s, TextViewList *dst, Value *text);
+int rt_split_unique_view_list_header(State *s, PackedList *dst, const unsigned char *header, const unsigned char *separator, size_t length, int64_t limit);
+int rt_split_unique_view_list_header_target(State *s, PackedList *dst, const unsigned char *header, const unsigned char *separator, size_t length, int64_t limit);
+int rt_split_unique_view_list_header_auto(State *s, PackedList *dst, const unsigned char *header, const unsigned char *separator, size_t length, int64_t limit);
+int rt_split_unique_view_list_header16(State *s, PackedList *dst, const unsigned char *header, const unsigned char *separator, size_t length, int64_t limit);
+int rt_lines_unique_view_list_header(State *s, PackedList *dst, const unsigned char *header);
+int rt_lines_unique_view_list_header8(State *s, PackedList *dst, const unsigned char *header);
+int rt_lines_unique_view_list_header16(State *s, PackedList *dst, const unsigned char *header);
 int rt_split_borrowed_view_list_header(State *s, PackedList *dst, const unsigned char *header, const unsigned char *separator, size_t length, int64_t limit);
 int rt_split_borrowed_view_list_header_target(State *s, PackedList *dst, const unsigned char *header, const unsigned char *separator, size_t length, int64_t limit);
 int rt_split_borrowed_view_list_header_auto(State *s, PackedList *dst, const unsigned char *header, const unsigned char *separator, size_t length, int64_t limit);

@@ -552,7 +552,7 @@ typedef struct {
     bool narrow : 1, packed : 1, vector : 1, inherited_layout : 1, memory_operand : 1, zero_offset : 1, text_wide : 1, fixed_array : 1;
     union {
         uint64_t immediate;
-        bool view_list_borrowed_source;
+        struct { bool view_list_borrowed_source, view_list_unique, view_list_alias; };
         struct { uint32_t slice_width; uint32_t fixed_count; };
         Instruction *literal, *fixed_origin;
         struct {
@@ -649,7 +649,7 @@ struct Instance {
     Resource *resources;
     Storage *storage;
     uint16_t *pin_slots;
-    unsigned full_slots, whole_slots, static_text_slots, borrowed_span_words, packed_slots, view_list_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
+    unsigned full_slots, whole_slots, static_text_slots, borrowed_span_words, packed_slots, view_list_slots, unique_view_list_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
     Graph *graph;
     ResultUse *result_uses;
     struct StackUse *stack_args;

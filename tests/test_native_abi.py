@@ -40,9 +40,10 @@ print(parts.len(),alias[0],parts[-1],alias[1].len())
         for target in ("v1", "v3"):
             self.assertEqual(self.command("run", "--target=" + target, stdin=b"a,,b,\n").stdout, b"4 a  0\n")
             asm = self.command("build", "--no-cache", "--asm", "--target=" + target).stdout.decode()
-            self.assertIn("<rt_split_borrowed_view_list_header", asm)
+            self.assertIn("<rt_split_unique_view_list_header", asm)
             self.assertNotIn("<rt_get_view_list>", asm)
-            self.assertIn("<rt_leave_packed", asm)
+            self.assertNotIn("<rt_copy_packed>", asm)
+            self.assertIn("<rt_release_unique_packed_frame>", asm)
         self.assertIn(b"OutOfBounds", self.command("run", stdin=b"single\n", status=1).stderr)
 
     def test_native_header_and_generic_view_sources(self):
@@ -52,7 +53,7 @@ print(parts.len(),parts[0],parts[-1])
 """)
         self.assertEqual(self.command("run").stdout,b"3 a c\n")
         asm=self.command("build","--no-cache","--asm").stdout
-        self.assertIn(b"<rt_split_borrowed_view_list_header",asm)
+        self.assertIn(b"<rt_split_unique_view_list_header",asm)
         self.assertNotIn(b"<rt_get_view_list>",asm)
         self.source("""
 text=read_line(stdin)
@@ -62,7 +63,7 @@ print(parts.len(),parts[0],parts[-1])
         self.assertEqual(self.command("run",stdin=b"a,b,c\n").stdout,b"3 a c\n")
         asm=self.command("build","--no-cache","--asm").stdout
         self.assertIn(b"<rt_input_whole>",asm)
-        self.assertIn(b"<rt_split_borrowed_view_list_header",asm)
+        self.assertIn(b"<rt_split_unique_view_list_header",asm)
         self.source("""
 text=read_line(stdin)
 view=text[1:-1]
@@ -219,8 +220,12 @@ print(part)
         self.assertEqual(self.command("run",stdin=b"\n").stdout,b"\n")
         self.assertEqual(self.command("run",stdin=b"aaa\n").stdout,b"aaa\n")
         asm=self.command("build","--no-cache","--asm").stdout
-        self.assertIn(b"<rt_split_borrowed_view_list_header",asm)
+        self.assertIn(b"<rt_split_unique_view_list_header",asm)
         self.assertNotIn(b"<rt_get_view_list>",asm)
+        self.assertIn(b"<rt_drop_unique_packed>", asm)
+        self.assertIn(b"<rt_release_unique_packed_frame>", asm)
+        self.assertNotIn(b"<rt_copy_packed>", asm)
+        self.assertNotIn(b"<rt_drop_packed>", asm)
         self.assertNotIn(b"<rt_leave_view_lists",asm)
         self.assertLess(asm.index(b"<rt_print_text_span>"), asm.index(b"<rt_drop_whole_text>"))
 
@@ -232,7 +237,7 @@ print(parts.join("/"))
 """)
         self.assertEqual(self.command("run", stdin=b"a,b,c\n").stdout, b"a/b/c\n")
         asm = self.command("build", "--no-cache", "--asm").stdout
-        self.assertIn(b"<rt_split_borrowed_view_list_header", asm)
+        self.assertIn(b"<rt_split_unique_view_list_header", asm)
         self.assertIn(b"<rt_join_borrowed_view_list_header>", asm)
         self.source("""
 text=utf16(read_line(stdin))

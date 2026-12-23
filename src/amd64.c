@@ -1138,19 +1138,34 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         return;
     }
     if (op->op == DROP && e->function->storage[op->dst].view_list_home) {
+        if (e->function->storage[op->dst].view_list_alias) return;
         if (op->pins) preserve_pins(e, op->pins, false);
         address(e, DI, op->dst);
-        invoke_helper(e, op, e->function->storage[op->dst].view_list_borrowed_source ? rt_drop_packed : rt_drop_view_list);
+        invoke_helper(e, op, e->function->storage[op->dst].view_list_unique ? rt_drop_unique_packed :
+                             e->function->storage[op->dst].view_list_borrowed_source ? rt_drop_packed : rt_drop_view_list);
         return;
     }
     if (op->op == COPY && e->function->storage[op->dst].view_list_home) {
         if (!e->function->storage[op->a].view_list_home) fatal("mixed view list copy");
+        if (e->function->storage[op->dst].view_list_alias) {
+            if (!e->function->storage[op->a].view_list_unique && !e->function->storage[op->a].view_list_alias)
+                fatal("view list alias requires a proven owner");
+            unsigned source = displacement(e, op->a), destination = displacement(e, op->dst);
+            frame_access(e, 0x8b, AX, source);
+            frame_access(e, 0x8b, DX, source + sizeof(uintptr_t));
+            frame_access(e, 0x89, AX, destination);
+            frame_access(e, 0x89, DX, destination + sizeof(uintptr_t));
+            return;
+        }
         if (op->pins) preserve_pins(e, op->pins, false);
         address(e, DI, op->dst);
         address(e, SI, op->a);
         bool borrowed = e->function->storage[op->dst].view_list_borrowed_source;
         if (borrowed != e->function->storage[op->a].view_list_borrowed_source) fatal("mixed view list source ownership");
-        invoke_helper(e, op, borrowed ? (transfer ? rt_move_packed : rt_copy_packed) :
+        bool unique = e->function->storage[op->dst].view_list_unique;
+        if (unique != e->function->storage[op->a].view_list_unique || (unique && !transfer && op->a != op->dst))
+            fatal("unique view list copy must transfer ownership");
+        invoke_helper(e, op, unique ? rt_move_unique_packed : borrowed ? (transfer ? rt_move_packed : rt_copy_packed) :
                                        (transfer ? rt_move_view_list : rt_copy_view_list));
         return;
     }
@@ -2619,7 +2634,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         unsigned source = e->function->storage[op->a].text_home;
         if (source == TEXT_HOME_SPAN || source == TEXT_HOME_SLICE)
             fatal("view list source needs an owning or static header");
-        unsigned group = e->function->storage[op->dst].view_list_borrowed_source ? 3 :
+        unsigned group = e->function->storage[op->dst].view_list_unique ? 4 :
+                         e->function->storage[op->dst].view_list_borrowed_source ? 3 :
                          source == TEXT_HOME_OWNED ? 1 : source ? 2 : 0;
         unsigned encoding = wide_string(text) ? 2 : text == UTF8 ? 1 : 0;
         if ((op->imm & 255) == SPLIT) {
@@ -2627,7 +2643,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 {rt_split_view_list, rt_split_view_list_target, rt_split_view_list_auto, rt_split_view_list16},
                 {rt_split_view_list_header_owned, rt_split_view_list_header_owned_target, rt_split_view_list_header_owned_auto, rt_split_view_list_header16_owned},
                 {rt_split_view_list_header_static, rt_split_view_list_header_static_target, rt_split_view_list_header_static_auto, rt_split_view_list_header16_static},
-                {rt_split_borrowed_view_list_header, rt_split_borrowed_view_list_header_target, rt_split_borrowed_view_list_header_auto, rt_split_borrowed_view_list_header16}
+                {rt_split_borrowed_view_list_header, rt_split_borrowed_view_list_header_target, rt_split_borrowed_view_list_header_auto, rt_split_borrowed_view_list_header16},
+                {rt_split_unique_view_list_header, rt_split_unique_view_list_header_target, rt_split_unique_view_list_header_auto, rt_split_unique_view_list_header16}
             };
             selected = splits[group][encoding == 2 ? 3 : text_variant(e, narrow_helper(e, op))];
         } else {
@@ -2635,7 +2652,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 {rt_lines_view_list, rt_lines_view_list8, rt_lines_view_list16},
                 {rt_lines_view_list_header_owned, rt_lines_view_list_header8_owned, rt_lines_view_list_header16_owned},
                 {rt_lines_view_list_header_static, rt_lines_view_list_header8_static, rt_lines_view_list_header16_static},
-                {rt_lines_borrowed_view_list_header, rt_lines_borrowed_view_list_header8, rt_lines_borrowed_view_list_header16}
+                {rt_lines_borrowed_view_list_header, rt_lines_borrowed_view_list_header8, rt_lines_borrowed_view_list_header16},
+                {rt_lines_unique_view_list_header, rt_lines_unique_view_list_header8, rt_lines_unique_view_list_header16}
             };
             selected = lines[group][encoding];
         }
@@ -2771,6 +2789,7 @@ static bool last_copy(Encoder *e, Instruction *op) {
     Instruction *drop = op->next;
     return op->op == COPY && !op->native && drop && drop->op == DROP &&
            op->a && op->a == drop->dst && op->a != op->dst && owned_type(op->imm) &&
+           (!e->function->storage[op->dst].view_list_home || !e->function->storage[op->dst].view_list_alias) &&
            (!e->function->storage[op->dst].borrowed_list || e->function->storage[op->a].borrowed_list) &&
            (e->function->storage[op->dst].text_home != TEXT_HOME_SPAN ||
             (e->function->storage[op->a].text_home != TEXT_HOME_OWNED &&
@@ -2994,7 +3013,7 @@ static void function(Encoder *e, Instance *i) {
     if (!borrow && i->arguments && !i->typed_register_arguments) encode(e, 0x48, 0x89, 0xde);
     if (frame && e->frame_base == BX) encode(e, 0x48, 0x89, 0xe3);
     _Static_assert(SLOT_SIZE == 32, "two 16-byte stores per frame slot");
-    unsigned text_slots = i->whole_slots + i->static_text_slots + 2 * (i->packed_slots + i->view_list_slots) + i->borrowed_span_words;
+    unsigned text_slots = i->whole_slots + i->static_text_slots + 2 * (i->packed_slots + i->view_list_slots + i->unique_view_list_slots) + i->borrowed_span_words;
     if (leaf) {
         if (!borrow && i->arguments && !i->typed_arguments) {
             frame_access(e, 0x8d, DI, SLOT_SIZE);
@@ -3078,6 +3097,13 @@ static void function(Encoder *e, Instance *i) {
     } else {
         context(e);
         e->encoding = f->optimize_size ? ENCODE_SHORT : 0;
+        if (i->unique_view_list_slots) {
+            unsigned offset = (unsigned)packed_slot_offset(i->full_slots, i->whole_slots, i->packed_slots + i->view_list_slots);
+            frame_access(e, 0x8d, DI, offset);
+            load_constant(e, SI, i->unique_view_list_slots);
+            helper(e, rt_release_unique_packed_frame);
+            context(e);
+        }
         if (i->view_list_slots) {
             encode(e, 0x48, 0x89, e->frame_base == SP ? 0xe6 : 0xde);
             load_constant(e, DX, i->full_slots);

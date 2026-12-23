@@ -1486,7 +1486,7 @@ consume()
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertIn(b"<rt_transcode_native>", listing)
-        self.assertIn(b"<rt_lines_view_list_header16_owned>", listing)
+        self.assertIn(b"<rt_lines_unique_view_list_header16>", listing)
         self.assertNotIn(b"<rt_transcode>", listing)
         self.assertEqual(self.command("run", stdin=b"1\n").stdout, b"1\n")
         self.source("""

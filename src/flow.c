@@ -31,7 +31,7 @@ typedef struct {
 struct Graph {
     Instruction **code;
     Block *blocks;
-    int count, words, *index, *slots, *text_anchors;
+    int count, words, *index, *slots, *text_anchors, *array_anchors;
     Outputs *outputs;
     bool addresses, row_addresses;
 };
@@ -860,6 +860,7 @@ static void straight_text_anchors(Graph *g, Instance *fn) {
     size_t slots = (size_t)fn->slots;
     unsigned char *defs = allocate(slots);
     int *anchors = allocate(slots * sizeof(*anchors));
+    int *array_anchors = allocate(slots * sizeof(*array_anchors));
     unsigned char *kinds = allocate(slots);
     for (int j = 1; j <= fn->arguments; ++j) defs[j] = 1;
     for (Instruction *op = fn->first; op; op = op->next) {
@@ -887,14 +888,19 @@ static void straight_text_anchors(Graph *g, Instance *fn) {
         } else if (op->op == COPY && sequence(op->imm) && op->a && anchors[op->a]) {
             anchors[op->dst] = anchors[op->a];
             kinds[op->dst] = kinds[op->a];
+            if (kinds[op->a] == LOCAL_TEXT_VIEWS)
+                array_anchors[op->dst] = array_anchors[op->a] ? array_anchors[op->a] : op->a;
         }
     }
     g->text_anchors = anchors;
+    g->array_anchors = array_anchors;
 }
 
 static void visit(int slot, Graph *g, uint64_t *live, bool write, Instruction *after) {
     if (!write && g->text_anchors && g->text_anchors[slot])
         visit(g->text_anchors[slot], g, live, false, after);
+    if (!write && g->array_anchors && g->array_anchors[slot])
+        visit(g->array_anchors[slot], g, live, false, after);
     int id = g->index[slot];
     if (!id) return;
     uint64_t mask = UINT64_C(1) << (id % 64);

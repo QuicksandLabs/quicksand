@@ -1670,6 +1670,20 @@ static void typed_view_lists(State *s) {
     *heap_limit(s) = borrowed_prior;
     rt_drop_packed(&borrowed);
     assert(reference_count(text.owner) == 1);
+    PackedList unique[2] = {0};
+    assert(!rt_split_unique_view_list_header(s, &unique[0], text.owner->data, data(separator), 1, -1));
+    size_t unique_used = s->heap;
+    Allocation *unique_array = unique[0].allocation;
+    rt_move_unique_packed(&unique[1], &unique[0]);
+    assert(!unique[0].allocation && unique[1].allocation == unique_array &&
+           unique[1].length == 4 && s->heap == unique_used && reference_count(text.owner) == 1);
+    *heap_limit(s) = unique_used;
+    assert(rt_split_unique_view_list_header(s, &unique[1], text.owner->data, data(separator), 1, -1) == ERROR);
+    assert(unique[1].allocation == unique_array && unique[1].length == 4 && s->heap == unique_used);
+    rt_catch(s, NULL);
+    *heap_limit(s) = borrowed_prior;
+    rt_release_unique_packed_frame(unique, 2);
+    assert(reference_count(text.owner) == 1 && s->heap < unique_used);
     assert(!rt_split_view_list(s, &list, &text, data(separator), (size_t)separator.length, signed_bits(limit.bits)));
     assert(list.length == 4 && reference_count(text.owner) == 2);
     assert(!rt_split_view_list_header_owned(s, &list, text.owner->data, data(separator), (size_t)separator.length, signed_bits(limit.bits)));
