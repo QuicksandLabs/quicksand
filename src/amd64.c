@@ -2406,7 +2406,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         } else {
             load_constant(e, CX, count);
             literal_address(e, 8, op->text, count);
-            invoke_helper(e, op, real ? rt_format_native_parts : rt_format_native_parts_plain);
+            invoke_helper(e, op, real ? (unique_text ? rt_unique_format_native_parts : rt_format_native_parts) :
+                                        (unique_text ? rt_unique_format_native_parts_plain : rt_format_native_parts_plain));
         }
         adjust_frame(e, reserve, false);
         e->temporary_stack = 0;

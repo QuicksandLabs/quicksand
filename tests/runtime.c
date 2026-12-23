@@ -1546,6 +1546,30 @@ static void native_interpolation_parts(State *s) {
         rt_catch(s, NULL);
         rt_drop_whole_text(&whole);
         assert(!s->heap);
+        status = real ? rt_unique_format_native_parts(s, &whole, parts, count, types) :
+                        rt_unique_format_native_parts_plain(s, &whole, parts, count, types);
+        assert(status == OK && whole_text_length(whole) == length && s->heap == used);
+        assert(!memcmp(whole_text_chars(whole), expected, length + 1));
+        whole_text_owner(whole)->references = 23; // Not part of the unique-owner contract.
+        saved = whole;
+        *heap_limit(s) = used;
+        assert(rt_unique_format_native_parts_plain(s, &whole, parts, 3, types) == ERROR && s->problem == E_MEMORY);
+        assert(whole == saved && s->heap == used && whole_text_owner(whole)->references == 23);
+        assert(!memcmp(whole_text_chars(whole), expected, length + 1));
+        rt_catch(s, NULL);
+        *heap_limit(s) = limit;
+        assert(rt_unique_format_native_parts_plain(s, &whole, oversized, 1, types) == ERROR && s->problem == E_MEMORY);
+        assert(whole == saved && s->heap == used && whole_text_owner(whole)->references == 23);
+        rt_catch(s, NULL);
+        // Replacing the poisoned owner must reclaim it directly, not
+        // inspect, decrement or retain an allocation reference count.
+        status = real ? rt_unique_format_native_parts(s, &whole, parts, count, types) :
+                        rt_unique_format_native_parts_plain(s, &whole, parts, count, types);
+        assert(status == OK && whole_text_length(whole) == length && s->heap == used);
+        assert(!memcmp(whole_text_chars(whole), expected, length + 1));
+        whole_text_owner(whole)->references = 23;
+        rt_drop_unique_whole_text(&whole);
+        assert(!whole && !s->heap);
         unsigned char fixed[64], small[16];
         unsigned char *header = NULL;
         unsigned info = (4u << 16) | count;

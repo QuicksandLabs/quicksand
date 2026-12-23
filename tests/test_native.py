@@ -1654,10 +1654,31 @@ consume()
         self.assertIn(b"16-byte borrowed text span", report)
         self.assertIn(b"interpolate using native scalar and byte-span packet", report)
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_format_native_parts>", listing)
+        self.assertIn(b"<rt_unique_format_native_parts>", listing)
+        self.assertNotIn(b"<rt_format_native_parts>", listing)
         self.assertNotIn(b"<rt_format_parts>", listing)
         self.assertEqual(self.command("run", stdin=b"xabcx\n").stdout,
                          b"abc=-42, 1.25 true\nxabcx=5, -2.5 false\n")
+
+    def test_unique_interpolation_with_multiple_borrowed_owners(self):
+        self.source("""
+noinline choose(bool flag,int n) {
+    a = f"left-{n}"
+    b = f"right-{n+1}"
+    view = a[1:]
+    if flag { view = b[1:] }
+    return view.len()+a.len()+b.len()
+}
+print(choose(false,42),choose(true,42))
+""")
+        self.assertEqual(self.command("run").stdout, b"21 22\n")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_unique_format_native_parts_plain>", listing)
+        self.assertIn(b"<rt_drop_unique_whole_text>", listing)
+        self.assertIn(b"<rt_view_text_span>", listing)
+        for legacy in (b"<rt_format_native_parts_plain>", b"<rt_drop_whole_text>",
+                       b"<rt_view_text_owned_whole>", b"<rt_drop_slice>"):
+            self.assertNotIn(legacy, listing)
 
     def test_native_interpolation_heap_limit_and_fixed_fallback(self):
         self.source("""
