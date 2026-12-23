@@ -1,4 +1,5 @@
 // TARGETS: x86-64
+// EXPECT: exclusive: alloc
 generic T
 set(T) err unique(T x) { mut set(T) result=set(T)(); result.add(x); return result }
 generic T
