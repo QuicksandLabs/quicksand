@@ -12,7 +12,7 @@ noinline run(str prefix, str suffix) {
     inspect(saved)
     let initial = utf16(prefix + suffix)
     mut growable(utf16) text = initial
-    let view = text[1:4]
+    let view = copy(text[1:4])
     text += view
     inspect(view)
     print(text)
