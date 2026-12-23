@@ -391,23 +391,6 @@ int rt_leave_packed_only(State *s, unsigned char **frame, size_t whole, size_t p
     return leave_frame(s);
 }
 
-int rt_leave_dynamic_plain(State *s, Value *frame, size_t slots, size_t whole, size_t packed, size_t dynamic) {
-    const void *views = (const void *)(uintptr_t)((uintptr_t)frame + dynamic_slice_slot_offset(slots, whole, packed, 0));
-    release_dynamic_frame(views, dynamic);
-    return rt_leave_packed_plain(s, frame, slots, whole, packed);
-}
-
-int rt_leave_dynamic(State *s, Value *frame, size_t slots, size_t whole, size_t packed, size_t dynamic) {
-    if (s->tag && s->frame->duties) cleanup(s, 0);
-    return rt_leave_dynamic_plain(s, frame, slots, whole, packed, dynamic);
-}
-
-int rt_leave_dynamic_only(State *s, unsigned char **frame, size_t whole, size_t packed, size_t dynamic) {
-    const void *views = (const void *)(uintptr_t)((uintptr_t)frame + dynamic_slice_slot_offset(0, whole, packed, 0));
-    release_dynamic_frame(views, dynamic);
-    return rt_leave_packed_only(s, frame, whole, packed);
-}
-
 int rt_fail_static_header(State *s, const unsigned char *header, Reason problem) {
     if (!custom_reason(problem)) return failure(s, problem);
     s->problem = problem;

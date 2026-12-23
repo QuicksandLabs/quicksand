@@ -1978,8 +1978,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (reserve) encode(e, 0x48, 0x89, 0xe1);
         else address(e, CX, op->b);
         load_constant(e, 8, (unsigned)op->imm);
-        load_slice_width(e, 9, op->a);
-        invoke_helper(e, op, rt_view_borrowed_unit_step);
+        static const size_t kernels[] = {rt_view_borrowed_contiguous1, rt_view_borrowed_contiguous2,
+                                         rt_view_borrowed_contiguous4, rt_view_borrowed_contiguous8};
+        unsigned width = element_bytes(element(instruction_type(op->imm)));
+        invoke_helper(e, op, kernels[__builtin_ctz(width)]);
         adjust_frame(e, reserve, false);
         e->temporary_stack = 0;
         check(e, op->target);

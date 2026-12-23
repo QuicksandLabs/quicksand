@@ -34,83 +34,6 @@ void release_packed_frame(const void *slots, size_t count) {
     }
 }
 
-void release_dynamic_frame(const void *slots, size_t count) {
-    const unsigned char *p = slots;
-    for (size_t i = 0; i < count; ++i, p += sizeof(DynamicSlice)) {
-        Allocation *owner;
-        __builtin_memcpy(&owner, p, sizeof(owner));
-        release_packed_owner(owner);
-    }
-}
-
-void rt_drop_dynamic_slice(DynamicSlice *slice) {
-    release_packed_owner(slice->allocation);
-    *slice = (DynamicSlice){0};
-}
-
-void rt_copy_dynamic_slice(DynamicSlice *dst, const DynamicSlice *src) {
-    if (dst == src) return;
-    DynamicSlice slice = *src;
-    retain_reference(slice.allocation);
-    release_packed_owner(dst->allocation);
-    *dst = slice;
-}
-
-void rt_move_dynamic_slice(DynamicSlice *dst, DynamicSlice *src) {
-    if (dst == src) return;
-    DynamicSlice slice = *src;
-    *src = (DynamicSlice){0};
-    release_packed_owner(dst->allocation);
-    *dst = slice;
-}
-
-static int make_dynamic_slice(State *s, DynamicSlice *dst, Allocation *allocation, uint32_t offset,
-                              uint32_t length, const int64_t *bounds, unsigned flags, int32_t stride, bool move) {
-    SliceWindow window;
-    Reason reason = strided_window(length, bounds[0], bounds[1], bounds[2], flags, &window);
-    if (reason != R_OK) return failure(s, reason);
-    int32_t next;
-    if (!checked_dynamic_stride(stride, bounds[2], window.length, &next)) return failure(s, P_STRIDE);
-    if (window.length) offset = slice_strided_offset(offset, window.first, stride);
-    if (!move) retain_reference(allocation);
-    release_packed_owner(dst->allocation);
-    *dst = (DynamicSlice){allocation, window.length, offset, next};
-    return OK;
-}
-
-int rt_view_dynamic_packed(State *s, DynamicSlice *dst, const PackedList *src, const int64_t *bounds, unsigned flags) {
-    int32_t stride = (int32_t)element_bytes(element(instruction_type(flags)));
-    return make_dynamic_slice(s, dst, src->allocation, 0, (uint32_t)src->length, bounds, flags, stride, false);
-}
-
-int rt_move_view_dynamic_packed(State *s, DynamicSlice *dst, PackedList *src, const int64_t *bounds, unsigned flags) {
-    int32_t stride = (int32_t)element_bytes(element(instruction_type(flags)));
-    int status = make_dynamic_slice(s, dst, src->allocation, 0, (uint32_t)src->length, bounds, flags, stride, true);
-    if (!status) *src = (PackedList){0};
-    return status;
-}
-
-int rt_view_dynamic_static(State *s, DynamicSlice *dst, const PackedSlice *src, const int64_t *bounds, unsigned flags, int32_t stride) {
-    return make_dynamic_slice(s, dst, src->allocation, src->offset, src->length, bounds, flags, stride, false);
-}
-
-int rt_move_view_dynamic_static(State *s, DynamicSlice *dst, PackedSlice *src, const int64_t *bounds, unsigned flags, int32_t stride) {
-    int status = make_dynamic_slice(s, dst, src->allocation, src->offset, src->length, bounds, flags, stride, true);
-    if (!status) *src = (PackedSlice){0};
-    return status;
-}
-
-int rt_view_dynamic_slice(State *s, DynamicSlice *dst, const DynamicSlice *src, const int64_t *bounds, unsigned flags) {
-    return make_dynamic_slice(s, dst, src->allocation, src->offset, src->length, bounds, flags, src->stride, false);
-}
-
-int rt_move_view_dynamic_slice(State *s, DynamicSlice *dst, DynamicSlice *src, const int64_t *bounds, unsigned flags) {
-    if (dst == src) return rt_view_dynamic_slice(s, dst, src, bounds, flags);
-    int status = make_dynamic_slice(s, dst, src->allocation, src->offset, src->length, bounds, flags, src->stride, true);
-    if (!status) *src = (DynamicSlice){0};
-    return status;
-}
-
 void rt_drop_slice(PackedSlice *slice) {
     release_packed_owner(slice->allocation);
     *slice = (PackedSlice){0};
@@ -242,15 +165,6 @@ int rt_new_slice(State *s, PackedSlice *dst, unsigned info) {
     return OK;
 }
 
-int rt_new_dynamic_slice(State *s, DynamicSlice *dst, unsigned info) {
-    size_t capacity = list_reserve(info), width = element_bytes(element(instruction_type(info)));
-    if (capacity > MAX_LENGTH) return failure(s, E_MEMORY);
-    Allocation *owner = capacity ? acquire(s, capacity * width) : NULL;
-    if (capacity && !owner) return failure(s, E_MEMORY);
-    release_packed_owner(dst->allocation);
-    *dst = (DynamicSlice){.allocation = owner, .stride = (int32_t)width};
-    return OK;
-}
 
 int rt_clone_packed(State *s, PackedList *dst, const PackedList *src, Type type) {
     size_t length = src->length, width = element_bytes(element(type));
@@ -330,59 +244,6 @@ static void copy_scalar_span(unsigned char *out, const unsigned char *p, size_t 
     if (stride == (int32_t)width) move_bytes(out, p, length * width);
     else for (size_t j = 0; j < length; ++j)
         move_bytes(out + j * width, p + (int64_t)j * stride, width);
-}
-
-static void copy_dynamic_elements(unsigned char *out, const DynamicSlice *src, size_t width) {
-    if (src->length) copy_scalar_span(out, src->allocation->data + src->offset, src->length, width, src->stride);
-}
-
-int rt_clone_dynamic_slice(State *s, DynamicSlice *dst, const DynamicSlice *src, Type type) {
-    size_t length = src->length, width = element_bytes(element(type));
-    Allocation *owner = length ? acquire(s, length * width) : NULL;
-    if (length && !owner) return failure(s, E_MEMORY);
-    if (length) copy_dynamic_elements(owner->data, src, width);
-    release_packed_owner(dst->allocation);
-    *dst = (DynamicSlice){.allocation = owner, .length = (uint32_t)length, .stride = (int32_t)width};
-    return OK;
-}
-
-static int dynamic_room(State *s, DynamicSlice *slice, size_t extra, size_t width) {
-    if (slice->stride == (int32_t)width) {
-        if (packed_room(s, &slice->allocation, slice->length, slice->offset, extra, width)) return ERROR;
-        slice->offset = 0;
-        return OK;
-    }
-    size_t needed = (size_t)slice->length + extra;
-    if (needed > MAX_LENGTH) return failure(s, E_MEMORY);
-    if (!needed) return OK;
-    size_t capacity = packed_capacity(slice->length, extra, width, available_heap(s));
-    Allocation *fresh = acquire(s, capacity * width);
-    if (!fresh) return failure(s, E_MEMORY);
-    copy_dynamic_elements(fresh->data, slice, width);
-    release_packed_owner(slice->allocation);
-    slice->allocation = fresh;
-    slice->offset = 0;
-    slice->stride = (int32_t)width;
-    return OK;
-}
-
-int rt_push_dynamic_slice(State *s, DynamicSlice *slice, uint64_t bits, Type type) {
-    Type item = element(type);
-    size_t width = element_bytes(item);
-    if (dynamic_room(s, slice, 1, width)) return ERROR;
-    store_scalar_cell(slice->allocation->data + (size_t)slice->length * width, bits, item);
-    ++slice->length;
-    return OK;
-}
-
-int rt_set_dynamic_slice(State *s, DynamicSlice *slice, uint64_t bits, uint64_t index, unsigned flags) {
-    int64_t pos = signed_bits(index + (flags & RELATIVE ? slice->length : 0));
-    if (pos < 0 || (size_t)pos >= slice->length) return failure(s, P_INDEX);
-    Type item = element(instruction_type(flags));
-    size_t width = element_bytes(item);
-    if (dynamic_room(s, slice, 0, width)) return ERROR;
-    store_scalar_cell(slice->allocation->data + (size_t)pos * width, bits, item);
-    return OK;
 }
 
 int rt_push_packed(State *s, PackedList *list, uint64_t bits, Type type) {
@@ -544,7 +405,6 @@ int rt_reverse_##name(State *s, Home *home, Type type) { \
 
 PACKED_MUTATIONS(packed, PackedList, packed_mutation_room)
 PACKED_MUTATIONS(slice, PackedSlice, slice_mutation_room)
-PACKED_MUTATIONS(dynamic_slice, DynamicSlice, dynamic_room)
 
 #define PACKED_EXTRA(name, Home, room) \
 int rt_extend_##name##_list(State *s, Home *home, const PackedList *source, Type type) { \
@@ -575,7 +435,6 @@ int rt_extend_##name##_view(State *s, Home *home, const void *source, Type type,
 
 PACKED_EXTRA(packed, PackedList, packed_mutation_room)
 PACKED_EXTRA(slice, PackedSlice, slice_mutation_room)
-PACKED_EXTRA(dynamic_slice, DynamicSlice, dynamic_room)
 
 #define PACKED_SORT(name, Home, room, lane, width) \
 int rt_sort_##name##lane(State *s, Home *home, Type type) { \
@@ -593,7 +452,6 @@ PACKED_SORT(name, Home, room, 64, 8)
 
 PACKED_SORT_WIDTHS(packed, PackedList, packed_mutation_room)
 PACKED_SORT_WIDTHS(slice, PackedSlice, slice_mutation_room)
-PACKED_SORT_WIDTHS(dynamic_slice, DynamicSlice, dynamic_room)
 
 typedef struct {
     const unsigned char *data;

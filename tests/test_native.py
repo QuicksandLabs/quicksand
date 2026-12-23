@@ -2088,7 +2088,7 @@ run(5)
         for name in (b"inspect", b"reverse", b"relay"):
             self.assertIn(b"noinline " + name + b", typed argument frame ABI, packed list arguments", report)
         asm = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_view_borrowed_unit_step>", asm)
+        self.assertIn(b"<rt_view_borrowed_contiguous", asm)
         self.assertNotIn(b"<rt_view_borrowed_dynamic>", asm)
         self.assertEqual(self.command("run").stdout,
                          b'[2, 3, 4, 5] 14\n[4, 5] 9\n[4, 5] 9\n[5] 5\n[4, 5] 9\n[1, 2, 3, 4, 5]\n')
@@ -2113,7 +2113,7 @@ run(5)
         self.assertEqual(self.command("run").stdout, b"15 [1, 2, 3, 4, 5]\n")
         self.source(source.replace("values[:]", "values[1:4]"))
         asm = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_view_borrowed_unit_step>", asm)
+        self.assertIn(b"<rt_view_borrowed_contiguous", asm)
         self.assertNotIn(b"<rt_view_borrowed>", asm)
         self.assertEqual(self.command("run").stdout, b"9 [1, 2, 3, 4, 5]\n")
 
@@ -3022,7 +3022,7 @@ window([2,3,4,5,6], 1, 5, 2)
                 target = f"--target=v{level}"
                 listing = self.command("build", "--asm", "--no-cache", target).stdout
                 self.assertNotIn(b"<rt_view_borrowed_dynamic>", listing)
-                self.assertIn(b"<rt_view_borrowed_unit_step>", listing)
+                self.assertIn(b"<rt_view_borrowed_contiguous", listing)
                 self.assertNotIn(b"<rt_view_words>", listing)
                 self.assertNotIn(b"<rt_view>", listing)
                 if level < 4:

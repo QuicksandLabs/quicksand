@@ -49,17 +49,6 @@ static inline size_t packed_slot_offset(size_t slots, size_t whole, size_t packe
     return whole_slot_offset(slots, whole + 2 * packed);
 }
 
-/*@ requires slots <= MAX_STACK / SLOT_SIZE;
-    requires whole + 2 * packed + 3 * dynamic <= (MAX_STACK - slots * SLOT_SIZE) / WHOLE_SLOT_SIZE;
-    assigns \nothing;
-    ensures \result == slots * SLOT_SIZE + (whole + 2 * packed + 3 * dynamic) * WHOLE_SLOT_SIZE;
-    ensures \result <= MAX_STACK;
-*/
-static inline size_t dynamic_slice_slot_offset(size_t slots, size_t whole, size_t packed, size_t dynamic) {
-    return whole_slot_offset(slots, whole + 2 * packed + 3 * dynamic);
-}
-
-
 /*@ requires bytes <= MAX_STACK && bytes % 8 == 0;
     assigns \nothing;
     ensures \result >= bytes && \result <= bytes + 8;

@@ -1987,46 +1987,35 @@ static void compact_slices(void) {
 
 static void borrowed_subviews(void) {
     int32_t cells[] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
-    static const int64_t steps[] = {-5, -2, -1, 0, 1, 2, 3, 8, INT64_MIN, INT64_MAX};
-    for (unsigned reverse = 0; reverse < 2; ++reverse) {
-        int32_t stride = reverse ? -8 : 8;
-        const unsigned char *first = (const unsigned char *)&cells[reverse ? 8 : 0];
-        BorrowedSpan root = {first, packet_span_word(5, stride)};
-        Value generic = {.bits = (uintptr_t)first, .length = 5, .stride = stride};
-        for (size_t k = 0; k < sizeof(steps) / sizeof(*steps); ++k) {
-            int64_t step = steps[k];
-            unsigned flags = LIST | I32 | OMIT_START | OMIT_END | (step < 0 ? REL_STEP : 0);
-            const int64_t bounds[] = {0, 0, step};
-            State state = {0}, ref = {0}, fixed = {0};
-            BorrowedSpan dynamic = root, plain = root;
-            Value old = {0};
-            int status = reference_view_words(&ref, &old, &generic, bounds, flags);
-            assert(rt_view_borrowed_dynamic(&state, &dynamic, &dynamic, bounds, flags, stride) == status);
-            assert(rt_view_borrowed(&fixed, &plain, &root, bounds, flags, stride) == status);
-            if (step == 1) {
-                State unit_state = {0};
-                BorrowedSpan unit = root;
-                assert(rt_view_borrowed_unit_step(&unit_state, &unit, &root, bounds, flags, stride) == status);
-                assert(unit.data == plain.data && unit.length_stride == plain.length_stride);
+    BorrowedSpan root = {(const unsigned char *)cells, 9};
+    Value generic = {.bits = (uintptr_t)cells, .length = 9, .stride = 4};
+    static const int64_t endpoints[] = {INT64_MIN, -11, -5, -1, 0, 1, 5, 9, 11, INT64_MAX};
+    for (unsigned flags = 0; flags < 16; ++flags) {
+        unsigned options = LIST | I32 | (flags & 1 ? RELATIVE : 0) | (flags & 2 ? REL_END : 0) |
+                           (flags & 4 ? OMIT_START : 0) | (flags & 8 ? OMIT_END : 0);
+        for (size_t lo = 0; lo < sizeof(endpoints) / sizeof(*endpoints); ++lo)
+            for (size_t hi = 0; hi < sizeof(endpoints) / sizeof(*endpoints); ++hi) {
+                const int64_t bounds[] = {endpoints[lo], endpoints[hi]};
+                State state = {0}, ref = {0};
+                BorrowedSpan result = root;
+                Value old = {0};
+                int status = rt_view_words(&ref, &old, &generic, bounds, options);
+                assert(rt_view_borrowed_contiguous4(&state, &result, &result, bounds, options) == status);
+                if (status) {
+                    assert(state.problem == ref.problem);
+                    assert(result.data == root.data && result.length == root.length);
+                } else {
+                    assert(result.length == (size_t)old.length);
+                    if (result.length) assert(result.data == data(old));
+                    for (size_t j = 0; j < result.length; ++j)
+                        assert(scalar_cell_bits(result.data + j * 4, I32) == list_value(old, j, I32).bits);
+                }
+                assert(!state.heap && !ref.heap && cells[0] == 1 && cells[8] == 9);
             }
-            if (status) {
-                assert(state.problem == ref.problem && fixed.problem == ref.problem);
-                assert(dynamic.data == root.data && dynamic.length_stride == root.length_stride);
-                assert(plain.data == root.data && plain.length_stride == root.length_stride);
-            } else {
-                assert(dynamic.data == data(old) && plain.data == data(old));
-                assert((uint32_t)dynamic.length_stride == (uint32_t)old.length && plain.length_stride == (uint64_t)old.length);
-                int32_t next = (int32_t)(uint32_t)(dynamic.length_stride >> 32);
-                assert(next == old.stride);
-                for (uint32_t j = 0; j < (uint32_t)dynamic.length_stride; ++j)
-                    assert(scalar_cell_bits(dynamic.data + (int64_t)j * next, I32) == list_value(old, j, I32).bits);
-            }
-            assert(!state.heap && !ref.heap && !fixed.heap && cells[0] == 1 && cells[8] == 9);
-        }
     }
 }
 
-static void dynamic_slices(void) {
+static void contiguous_nested_slices(void) {
     State s = {.limit = MAX_HEAP}, ref = {.limit = MAX_HEAP};
     for (Type item = BOOL; item <= F64; ++item) {
         Type type = LIST | item;
@@ -2039,57 +2028,55 @@ static void dynamic_slices(void) {
             assert(!rt_push_packed(&s, &root, bits, type));
             assert(!rt_append(&ref, &generic, &(Value){.bits = bits}, NULL, type));
         }
-        static const int64_t steps[] = {-5, -2, -1, 0, 1, 2, 3, 8, INT64_MIN, INT64_MAX};
-        for (size_t k = 0; k < sizeof(steps) / sizeof(*steps); ++k) {
-            int64_t step = steps[k];
-            unsigned flags = type | OMIT_START | OMIT_END | (step < 0 ? REL_STEP : 0);
-            const int64_t bounds[] = {0, 0, step};
-            DynamicSlice typed = {0}, nested = {0};
+        static const int64_t starts[] = {0, 1, 2, 5, 10, 11, 12};
+        for (size_t k = 0; k < sizeof(starts) / sizeof(*starts); ++k) {
+            unsigned flags = type | OMIT_END;
+            const int64_t bounds[] = {starts[k], 0, 1};
+            PackedSlice typed = {0}, nested = {0};
             Value old = {0}, old_nested = {0};
             int expected = reference_view_words(&ref, &old, &generic, bounds, flags);
-            assert(rt_view_dynamic_packed(&s, &typed, &root, bounds, flags) == expected);
+            assert(rt_view_packed(&s, &typed, &root, bounds, flags) == expected);
             if (expected) {
                 assert(s.problem == ref.problem && !typed.allocation);
                 rt_catch(&ref, NULL);
                 rt_catch(&s, NULL);
                 continue;
             }
-            assert(typed.length == (uint32_t)old.length && typed.stride == old.stride);
+            assert(typed.length == (uint32_t)old.length);
             assert(typed.offset == (uint32_t)(data(old) - data(generic)));
-            const int64_t reverse[] = {0, 0, -1};
-            unsigned rev = type | OMIT_START | OMIT_END | REL_STEP;
+            const int64_t reverse[] = {0, 0, 1};
+            unsigned rev = type | OMIT_START | OMIT_END;
             assert(!reference_view_words(&ref, &old_nested, &old, reverse, rev));
-            assert(!rt_move_view_dynamic_slice(&s, &nested, &typed, reverse, rev));
+            assert(!rt_move_view_slice(&s, &nested, &typed, reverse, rev));
             assert(!typed.allocation && nested.allocation == root.allocation);
-            assert(nested.length == (uint32_t)old_nested.length && nested.stride == old_nested.stride);
+            assert(nested.length == (uint32_t)old_nested.length);
             for (uint32_t j = 0; j < nested.length; ++j)
-                assert(scalar_cell_bits(nested.allocation->data + nested.offset + (int64_t)j * nested.stride, item) ==
+                assert(scalar_cell_bits(nested.allocation->data + nested.offset + (int64_t)j * width, item) ==
                        list_value(old_nested, j, item).bits);
-            rt_copy_dynamic_slice(&typed, &nested);
-            rt_move_dynamic_slice(&typed, &nested);
-            DynamicSlice clone = {0};
+            rt_copy_slice(&typed, &nested);
+            rt_move_slice(&typed, &nested);
+            PackedSlice clone = {0};
             Value old_clone = {0};
-            assert(!rt_clone_dynamic_slice(&s, &clone, &typed, type));
+            assert(!rt_clone_slice(&s, &clone, &typed, type));
             assert(!duplicate(&ref, &old_clone, old_nested, (size_t)old_nested.length, type));
-            assert(clone.stride == width && clone.offset == 0 && clone.length == typed.length);
+            assert(clone.offset == 0 && clone.length == typed.length);
             assert(s.heap == ref.heap);
             Allocation *shared = typed.allocation;
-            int32_t stride = typed.stride;
             uint32_t offset = typed.offset;
             s.limit = s.heap;
             ref.limit = ref.heap;
-            assert(rt_set_dynamic_slice(&s, &typed, 0, 0, type) == ERROR && s.problem == E_MEMORY);
+            assert(rt_set_slice(&s, &typed, 0, 0, type) == ERROR && s.problem == E_MEMORY);
             assert(rt_set(&ref, &old_nested, &(Value){.bits = 0}, &(Value){.bits = 0}, type) == ERROR && ref.problem == E_MEMORY);
-            assert(typed.allocation == shared && typed.stride == stride && typed.offset == offset && s.heap == ref.heap);
+            assert(typed.allocation == shared && typed.offset == offset && s.heap == ref.heap);
             rt_catch(&s, NULL);
             rt_catch(&ref, NULL);
             s.limit = ref.limit = MAX_HEAP;
-            assert(!rt_set_dynamic_slice(&s, &typed, 0, 0, type));
+            assert(!rt_set_slice(&s, &typed, 0, 0, type));
             assert(!rt_set(&ref, &old_nested, &(Value){.bits = 0}, &(Value){.bits = 0}, type));
-            assert(typed.stride == width && typed.offset == 0 && typed.allocation != shared);
+            assert(typed.offset == 0 && typed.allocation != shared);
             for (unsigned i = 0; i < 20; ++i) {
                 uint64_t bits = item == BOOL ? i & 1u : floating(item) ? bits_real((double)i + .25) : i;
-                assert(!rt_push_dynamic_slice(&s, &typed, bits, type));
+                assert(!rt_push_slice(&s, &typed, bits, type));
                 assert(!rt_append(&ref, &old_nested, &(Value){.bits = bits}, NULL, type));
                 assert(typed.length == (uint32_t)old_nested.length && s.heap == ref.heap);
             }
@@ -2097,20 +2084,19 @@ static void dynamic_slices(void) {
                 assert(scalar_cell_bits(typed.allocation->data + j * width, item) == list_value(old_nested, j, item).bits);
             for (uint32_t j = 0; j < clone.length; ++j)
                 assert(scalar_cell_bits(clone.allocation->data + j * width, item) == list_value(old_clone, j, item).bits);
-            rt_drop_dynamic_slice(&clone);
-            rt_drop_dynamic_slice(&typed);
+            rt_drop_slice(&clone);
+            rt_drop_slice(&typed);
             release(old_clone);
             release(old_nested);
             release(old);
         }
-        DynamicSlice last = {0};
-        PackedSlice reversed = {0};
-        const int64_t rev_bounds[] = {0, 0, -1}, positive[] = {0, 0, 3};
-        assert(!rt_move_view_strided_packed(&s, &reversed, &root, rev_bounds, type | OMIT_START | OMIT_END | REL_STEP));
-        assert(!rt_move_view_dynamic_static(&s, &last, &reversed, positive, type | OMIT_START | OMIT_END, -width));
-        assert(!reversed.allocation && !root.allocation && last.length == 5 && last.stride == -3 * width);
+        PackedSlice last = {0}, retained = {0};
+        const int64_t bounds[] = {1, 0}, nested[] = {1, 0};
+        assert(!rt_move_view_packed(&s, &retained, &root, bounds, type | OMIT_END));
+        assert(!rt_move_view_slice(&s, &last, &retained, nested, type | OMIT_END));
+        assert(!retained.allocation && !root.allocation && last.length == 11);
         assert(reference_count(last.allocation) == 1);
-        rt_drop_dynamic_slice(&last);
+        rt_drop_slice(&last);
         release(generic);
         assert(!s.heap && !ref.heap);
     }
@@ -2312,25 +2298,25 @@ static void scalar_list_compare(void) {
             }
         }
         PackedSlice left = {0};
-        DynamicSlice right = {0}, blank = {0};
+        PackedSlice right = {0}, blank = {0};
         const int64_t ab[] = {1, 10, 1}, bb[] = {0, 0, -2};
         assert(!rt_view_packed(&s, &left, &first, ab, type));
         assert(!reference_view_words(&ref, &u, &a, ab, type));
-        assert(!rt_view_dynamic_packed(&s, &right, &second, bb, type | OMIT_START | OMIT_END | REL_STEP));
+        assert(!rt_view_strided_packed(&s, &right, &second, bb, type | OMIT_START | OMIT_END | REL_STEP));
         assert(!reference_view_words(&ref, &v, &b, bb, type | OMIT_START | OMIT_END | REL_STEP));
 #define CHECK_COMPARISONS(name) do { \
     for (Operator op = EQ; op <= GE; ++op) { \
         assert(rt_compare_pp_##name(&s, &first, &second, op) == relation(op, compare_value(type, a, b))); \
-        assert(rt_compare_pv_##name(&s, &first, &right, right.stride, op) == relation(op, compare_value(type, a, v))); \
+        assert(rt_compare_pv_##name(&s, &first, &right, (-2 * width), op) == relation(op, compare_value(type, a, v))); \
         assert(rt_compare_vp_##name(&s, &left, &second, width, op) == relation(op, compare_value(type, u, b))); \
-        assert(rt_compare_vv_##name(&s, &left, &right, width, right.stride, op) == relation(op, compare_value(type, u, v))); \
+        assert(rt_compare_vv_##name(&s, &left, &right, width, (-2 * width), op) == relation(op, compare_value(type, u, v))); \
         assert(rt_compare_pv_##name(&s, &empty, &blank, width, op) == relation(op, 0)); \
-        assert(rt_compare_vp_##name(&s, &right, &empty, right.stride, op) == relation(op, 1)); \
+        assert(rt_compare_vp_##name(&s, &right, &empty, (-2 * width), op) == relation(op, 1)); \
         assert(rt_compare_cc_##name(first.allocation->data, first.length, second.allocation->data, second.length, op) == relation(op, compare_value(type, a, b))); \
         assert(rt_compare_ss_##name(left.allocation->data + left.offset, packet_span_word(left.length, width), \
-                                   right.allocation->data + right.offset, packet_span_word(right.length, right.stride), op) == relation(op, compare_value(type, u, v))); \
+                                   right.allocation->data + right.offset, packet_span_word(right.length, (-2 * width)), op) == relation(op, compare_value(type, u, v))); \
         assert(rt_compare_cc_##name(NULL, 0, NULL, 0, op) == relation(op, 0)); \
-        assert(rt_compare_ss_##name(right.allocation->data + right.offset, packet_span_word(right.length, right.stride), NULL, packet_span_word(0, width), op) == relation(op, 1)); \
+        assert(rt_compare_ss_##name(right.allocation->data + right.offset, packet_span_word(right.length, (-2 * width)), NULL, packet_span_word(0, width), op) == relation(op, 1)); \
     } \
 } while (0)
         switch (item) {
@@ -2348,7 +2334,7 @@ static void scalar_list_compare(void) {
         }
 #undef CHECK_COMPARISONS
         rt_drop_slice(&left);
-        rt_drop_dynamic_slice(&right);
+        rt_drop_slice(&right);
         rt_drop_packed(&first);
         rt_drop_packed(&second);
         release(u);
@@ -2370,9 +2356,6 @@ static void scalar_list_extend_sort(void) {
     int (*const slice_sorts[])(State *, PackedSlice *, Type) = {
         [1] = rt_sort_slice8, [2] = rt_sort_slice16, [4] = rt_sort_slice32, [8] = rt_sort_slice64
     };
-    int (*const dynamic_sorts[])(State *, DynamicSlice *, Type) = {
-        [1] = rt_sort_dynamic_slice8, [2] = rt_sort_dynamic_slice16, [4] = rt_sort_dynamic_slice32, [8] = rt_sort_dynamic_slice64
-    };
     for (Type item = BOOL; item <= F64; ++item) {
         Type type = LIST | item;
         size_t width = element_bytes(item);
@@ -2390,40 +2373,40 @@ static void scalar_list_extend_sort(void) {
         assert(!rt_extend(&ref, &old, &old, NULL, type));
         assert(list.length == (size_t)old.length && s.heap == ref.heap);
         assert(!memcmp(packed_data(&list), data(old), list.length * width));
-        DynamicSlice view = {0};
+        PackedSlice view = {0};
         PackedSlice slice = {0};
-        const int64_t reversed[] = {0, 0, -2}, contiguous[] = {1, 20, 1};
-        assert(!rt_view_dynamic_packed(&s, &view, &list, reversed, type | OMIT_START | OMIT_END | REL_STEP));
-        assert(!reference_view_words(&ref, &old_view, &old, reversed, type | OMIT_START | OMIT_END | REL_STEP));
+        const int64_t reversed[] = {2, 0, 1}, contiguous[] = {1, 20, 1};
+        assert(!rt_view_packed(&s, &view, &list, reversed, type | OMIT_END));
+        assert(!reference_view_words(&ref, &old_view, &old, reversed, type | OMIT_END));
         assert(!rt_view_packed(&s, &slice, &list, contiguous, type));
         assert(!reference_view_words(&ref, &old_slice, &old, contiguous, type));
         Allocation *allocation = view.allocation;
         uint32_t length = view.length, offset = view.offset;
-        int32_t stride = view.stride;
+        int32_t stride = (int32_t)width;
         s.limit = s.heap;
         ref.limit = ref.heap;
-        assert(rt_extend_dynamic_slice_view(&s, &view, &view, type, stride) == ERROR && s.problem == E_MEMORY);
+        assert(rt_extend_slice_view(&s, &view, &view, type, stride) == ERROR && s.problem == E_MEMORY);
         assert(rt_extend(&ref, &old_view, &old_view, NULL, type) == ERROR && ref.problem == E_MEMORY);
         rt_catch(&s, NULL);
         rt_catch(&ref, NULL);
-        assert(dynamic_sorts[width](&s, &view, type) == ERROR && s.problem == E_MEMORY);
+        assert(slice_sorts[width](&s, &view, type) == ERROR && s.problem == E_MEMORY);
         assert(sorts[width](&ref, &old_view, NULL, NULL, type) == ERROR && ref.problem == E_MEMORY);
         rt_catch(&s, NULL);
         rt_catch(&ref, NULL);
-        assert(view.allocation == allocation && view.length == length && view.offset == offset && view.stride == stride);
+        assert(view.allocation == allocation && view.length == length && view.offset == offset);
         assert(s.heap == ref.heap);
         s.limit = ref.limit = MAX_HEAP;
         assert(!rt_extend_slice_view(&s, &slice, &view, type, stride));
         assert(!rt_extend(&ref, &old_slice, &old_view, NULL, type));
         assert(slice.length == (uint32_t)old_slice.length && slice.offset == 0);
         assert(!memcmp(slice.allocation->data, data(old_slice), slice.length * width));
-        assert(!rt_extend_dynamic_slice_view(&s, &view, &view, type, stride));
+        assert(!rt_extend_slice_view(&s, &view, &view, type, stride));
         assert(!rt_extend(&ref, &old_view, &old_view, NULL, type));
-        assert(view.stride == (int32_t)width && view.offset == 0 && view.length == (uint32_t)old_view.length);
+        assert(view.offset == 0 && view.length == (uint32_t)old_view.length);
         assert(!memcmp(view.allocation->data, data(old_view), view.length * width));
-        assert(!rt_extend_dynamic_slice_list(&s, &view, &list, type));
+        assert(!rt_extend_slice_list(&s, &view, &list, type));
         assert(!rt_extend(&ref, &old_view, &old, NULL, type));
-        assert(!dynamic_sorts[width](&s, &view, type));
+        assert(!slice_sorts[width](&s, &view, type));
         assert(!sorts[width](&ref, &old_view, NULL, NULL, type));
         assert(!memcmp(view.allocation->data, data(old_view), view.length * width));
         assert(!slice_sorts[width](&s, &slice, type));
@@ -2433,7 +2416,7 @@ static void scalar_list_extend_sort(void) {
         assert(!sorts[width](&ref, &old, NULL, NULL, type));
         assert(!memcmp(packed_data(&list), data(old), list.length * width));
         assert(s.heap == ref.heap);
-        rt_drop_dynamic_slice(&view);
+        rt_drop_slice(&view);
         rt_drop_slice(&slice);
         rt_drop_packed(&list);
         release(old);
@@ -2458,60 +2441,59 @@ static void scalar_list_mutations(void) {
             assert(!rt_push_packed(&s, &root, bits, type));
             assert(!rt_append(&ref, &generic, &(Value){.bits = bits}, NULL, type));
         }
-        DynamicSlice view = {0};
-        const int64_t bounds[] = {0, 0, -2};
-        assert(!rt_view_dynamic_packed(&s, &view, &root, bounds, type | OMIT_START | OMIT_END | REL_STEP));
-        assert(!reference_view_words(&ref, &old, &generic, bounds, type | OMIT_START | OMIT_END | REL_STEP));
+        PackedSlice view = {0};
+        const int64_t bounds[] = {2, 0, 1};
+        assert(!rt_view_packed(&s, &view, &root, bounds, type | OMIT_END));
+        assert(!reference_view_words(&ref, &old, &generic, bounds, type | OMIT_END));
         Allocation *owner = view.allocation;
         uint32_t length = view.length, offset = view.offset;
-        int32_t stride = view.stride;
         s.limit = s.heap;
         ref.limit = ref.heap;
         Value zero = {0};
-        assert(rt_insert_dynamic_slice(&s, &view, 0, 0, type) == ERROR && s.problem == E_MEMORY);
+        assert(rt_insert_slice(&s, &view, 0, 0, type) == ERROR && s.problem == E_MEMORY);
         assert(rt_insert(&ref, &old, &zero, &zero, type) == ERROR && ref.problem == E_MEMORY);
         rt_catch(&s, NULL);
         rt_catch(&ref, NULL);
-        assert(rt_remove_dynamic_slice(&s, &view, 0, type).reason == E_MEMORY);
+        assert(rt_remove_slice(&s, &view, 0, type).reason == E_MEMORY);
         assert(rt_remove(&ref, &result, &old, &zero, type) == ERROR);
         rt_catch(&s, NULL);
         rt_catch(&ref, NULL);
-        assert(rt_pop_dynamic_slice(&s, &view, type).reason == E_MEMORY);
+        assert(rt_pop_slice(&s, &view, type).reason == E_MEMORY);
         assert(rt_pop(&ref, &result, &old, NULL, type) == ERROR);
         rt_catch(&s, NULL);
         rt_catch(&ref, NULL);
-        assert(rt_reverse_dynamic_slice(&s, &view, type) == ERROR && s.problem == E_MEMORY);
+        assert(rt_reverse_slice(&s, &view, type) == ERROR && s.problem == E_MEMORY);
         assert(rt_reverse(&ref, &old, NULL, NULL, type) == ERROR);
         rt_catch(&s, NULL);
         rt_catch(&ref, NULL);
-        assert(view.allocation == owner && view.length == length && view.offset == offset && view.stride == stride);
+        assert(view.allocation == owner && view.length == length && view.offset == offset);
         assert(s.heap == ref.heap);
         s.limit = ref.limit = MAX_HEAP;
-        assert(!rt_insert_dynamic_slice(&s, &view, 0, 0, type));
+        assert(!rt_insert_slice(&s, &view, 0, 0, type));
         assert(!rt_insert(&ref, &old, &zero, &zero, type));
         Value last = {.bits = UINT64_MAX};
         uint64_t bits = item == BOOL ? 1 : floating(item) ? bits_real(9.5) : 9;
-        assert(!rt_insert_dynamic_slice(&s, &view, UINT64_MAX, bits, type | RELATIVE));
+        assert(!rt_insert_slice(&s, &view, UINT64_MAX, bits, type | RELATIVE));
         assert(!rt_insert(&ref, &old, &last, &(Value){.bits = bits}, type | RELATIVE));
-        assert(!rt_reverse_dynamic_slice(&s, &view, type));
+        assert(!rt_reverse_slice(&s, &view, type));
         assert(!rt_reverse(&ref, &old, NULL, NULL, type));
-        ScalarNumber removed = rt_remove_dynamic_slice(&s, &view, UINT64_MAX, type | RELATIVE);
+        ScalarNumber removed = rt_remove_slice(&s, &view, UINT64_MAX, type | RELATIVE);
         assert(!rt_remove(&ref, &result, &old, &last, type | RELATIVE));
         assert(removed.reason == R_OK && removed.bits == result.bits);
-        ScalarNumber popped = rt_pop_dynamic_slice(&s, &view, type);
+        ScalarNumber popped = rt_pop_slice(&s, &view, type);
         assert(!rt_pop(&ref, &result, &old, NULL, type));
         assert(popped.reason == R_OK && popped.bits == result.bits);
-        assert(view.length == (uint32_t)old.length && view.offset == 0 && view.stride == (int32_t)width);
+        assert(view.length == (uint32_t)old.length && view.offset == 0);
         for (uint32_t j = 0; j < view.length; ++j)
             assert(scalar_cell_bits(view.allocation->data + (size_t)j * width, item) == list_value(old, j, item).bits);
         for (size_t j = 0; j < root.length; ++j)
             assert(scalar_cell_bits(packed_data(&root) + j * width, item) == list_value(generic, j, item).bits);
         assert(s.heap == ref.heap);
-        assert(rt_remove_dynamic_slice(&s, &view, UINT64_MAX, type).reason == P_INDEX);
+        assert(rt_remove_slice(&s, &view, UINT64_MAX, type).reason == P_INDEX);
         assert(rt_remove(&ref, &result, &old, &last, type) == PANIC);
         rt_catch(&s, NULL);
         rt_catch(&ref, NULL);
-        rt_drop_dynamic_slice(&view);
+        rt_drop_slice(&view);
         rt_drop_packed(&root);
         release(old);
         release(generic);
@@ -2730,18 +2712,18 @@ static void packed_list_layout(State *s) {
     assert(failure(s, E_BAD_VALUE) == ERROR);
     assert(rt_leave_packed_plain(s, borrowed.generic, 1, 1, 1) == ERROR && !s->heap && !s->stack);
     rt_catch(s, NULL);
-    struct { Value generic[1]; unsigned char *text[1]; PackedSlice slice[1]; DynamicSlice dynamic[2]; } views = {0};
-    assert((size_t)((unsigned char *)&views.dynamic[0] - (unsigned char *)&views) == dynamic_slice_slot_offset(1, 1, 1, 0));
-    assert(sizeof(views) == dynamic_slice_slot_offset(1, 1, 1, 2));
+    struct { Value generic[1]; unsigned char *text[1]; PackedSlice slices[3]; } views = {0};
+    assert((size_t)((unsigned char *)&views.slices[2] - (unsigned char *)&views) == packed_slot_offset(1, 1, 2));
+    assert(sizeof(views) == packed_slot_offset(1, 1, 3));
     assert(rt_reserve_default(s, sizeof(views) + sizeof(frame), &frame) == OK);
     assert(!allocate_value(s, &views.generic[0], 8, STR));
     assert(reserve_whole_text(s, &views.text[0], 17, 17));
-    assert(!rt_new_slice(s, &views.slice[0], LIST | I32 | (8 << 8)));
-    assert(!rt_new_dynamic_slice(s, &views.dynamic[0], LIST | I32));
-    assert(!rt_push_dynamic_slice(s, &views.dynamic[0], 42, LIST | I32));
-    rt_copy_dynamic_slice(&views.dynamic[1], &views.dynamic[0]);
+    assert(!rt_new_slice(s, &views.slices[0], LIST | I32 | (8 << 8)));
+    assert(!rt_new_slice(s, &views.slices[1], LIST | I32));
+    assert(!rt_push_slice(s, &views.slices[1], 42, LIST | I32));
+    rt_copy_slice(&views.slices[2], &views.slices[1]);
     assert(failure(s, E_BAD_VALUE) == ERROR);
-    assert(rt_leave_dynamic_plain(s, views.generic, 1, 1, 1, 2) == ERROR && !s->heap && !s->stack);
+    assert(rt_leave_packed_plain(s, views.generic, 1, 1, 3) == ERROR && !s->heap && !s->stack);
     rt_catch(s, NULL);
 }
 
@@ -3865,7 +3847,7 @@ int main(void) {
     compact_slice_mutations();
     compact_slice_last_use();
     compact_strided_slices();
-    dynamic_slices();
+    contiguous_nested_slices();
     borrowed_subviews();
     nested_lists(&s);
     table_tests(&s);

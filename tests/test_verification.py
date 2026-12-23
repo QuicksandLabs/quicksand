@@ -270,7 +270,7 @@ class Verification(unittest.TestCase):
             self.assertIn(f"WINDOW_LIMIT={16 if large else 8}", borrowed_windows)
             self.assertEqual(borrowed_text_windows[-1], "tests/verification/borrowed_text_windows.c")
             self.assertIn(f"TEXT_WINDOW_LIMIT={16 if large else 8}", borrowed_text_windows)
-            slices, strided, offsets, dynamic = views[:5], views[5:13], views[13:21], views[21:]
+            slices, strided, offsets = views[:5], views[5:13], views[13:]
             self.assertEqual(len(slices), 5)
             self.assertEqual(len(strided), 8)
             self.assertEqual(len(offsets), 8)
@@ -278,7 +278,6 @@ class Verification(unittest.TestCase):
             self.assertIn(f"FORMAT_PART_LIMIT={16 if large else 8}", formats)
             self.assertEqual(text_loans[-1], "tests/verification/text_loans.c")
             self.assertIn(f"LOAN_OPS={7 if large else 5}", text_loans)
-            self.assertEqual(len(dynamic), 9)
             self.assertEqual(repeat[-1], "tests/verification/text_repeat.c")
             self.assertIn("--unsigned-overflow-check", repeat)
             self.assertEqual(ownership[-1], "tests/verification/text_ownership.c")
@@ -325,9 +324,6 @@ class Verification(unittest.TestCase):
                 self.assertIn("--unsigned-overflow-check", trim)
             self.assertEqual(replace[-1], "tests/verification/text_replace.c")
             self.assertIn("--unsigned-overflow-check", replace)
-            for stride, cmd in zip((-16, -8, -3, -1, 0, 1, 3, 8, 16), dynamic):
-                self.assertEqual(cmd[-1], "tests/verification/dynamic_stride.c")
-                self.assertIn(f"SLICE_STRIDE={stride}", cmd)
             for stride, cmd in zip((-16, -8, -3, -1, 1, 3, 8, 16), offsets):
                 self.assertEqual(cmd[-1], "tests/verification/strided_offsets.c")
                 self.assertIn(f"SLICE_STRIDE={stride}", cmd)
