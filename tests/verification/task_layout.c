@@ -27,8 +27,8 @@ int main(void) {
     assert(((packed & TASK_ARGUMENT_REASON_VALUES) != 0) == (reasons == TASK_REASON_VALUES));
     assert(((packed & TASK_ARGUMENT_REASON_HEADERS) != 0) == (reasons == TASK_REASON_HEADERS));
     size_t reason_bytes = task_reason_bytes(reasons);
-    assert(reason_bytes == (reasons == TASK_REASON_VALUES ? 64 : reasons == TASK_REASON_HEADERS ? 16 : 0));
-    assert(payload + reason_bytes >= payload && payload + reason_bytes <= 2 * MAX_STACK + 64);
+    assert(reason_bytes == (reasons == TASK_REASON_VALUES ? 48 : reasons == TASK_REASON_HEADERS ? 16 : 0));
+    assert(payload + reason_bytes >= payload && payload + reason_bytes <= 2 * MAX_STACK + 48);
     assert((payload + reason_bytes) % WHOLE_SLOT_SIZE == 0);
     if (reasons == TASK_REASON_CODES) assert(words && !custom && !headers && reason_bytes == 0);
     assert(args % WHOLE_SLOT_SIZE == 0 && payload % WHOLE_SLOT_SIZE == 0);

@@ -33,6 +33,11 @@ void release(Value v) {
     reclaim(p);
 }
 
+void release_reason_payload(const ReasonPayload *reason) {
+    if (reason->view_owner) release((Value){.owner = reason->view_owner});
+    else if (!reason->stride && reason->count_or_owned) release_whole_text((unsigned char *)reason->address);
+}
+
 void release_whole_text(unsigned char *header) {
     Allocation *owner = whole_text_owner(header);
     if (owner && drop_reference(owner)) reclaim(owner);
@@ -76,14 +81,14 @@ static __attribute__((noinline)) ReasonText reason_text(unsigned problem) {
     return (ReasonText){text, length};
 }
 
-Value reason_view(unsigned problem, const Value *payload) {
-    if (custom_reason(problem)) return *payload;
+Value reason_view(unsigned problem, const ReasonPayload *payload) {
+    if (custom_reason(problem)) return reason_payload_value(payload);
     ReasonText text = reason_text(problem);
     return bytes(text.bytes, (int64_t)text.length);
 }
 
 int rt_fail_code(State *s, Reason problem) {
-    if (custom_reason(s->problem)) replace(&s->reason, (Value){0});
+    if (custom_reason(s->problem)) replace_reason_payload(&s->reason, (ReasonPayload){0});
     s->problem = problem;
     s->tag = families(1u << problem);
     return (int)s->tag;
@@ -264,14 +269,14 @@ void cleanup_entry(State *s, Entry run, Value *value) {
     Diagnostic secondary = s->secondary;
     s->tag = OK;
     s->problem = R_OK;
-    s->reason = (Value){0};
+    s->reason = (ReasonPayload){0};
     s->secondary = (Diagnostic){0};
     s->stack += CLEANUP_RESERVE;
     int status = run(s, NULL, value);
     s->stack -= CLEANUP_RESERVE;
     if (status) {
         Diagnostic failure = {s->tag, s->line, s->problem, s->secondary.tag != 0, s->reason};
-        release(s->secondary.reason);
+        release_reason_payload(&s->secondary.reason);
         if (primary.tag != PANIC && status == PANIC) {
             Diagnostic cause = primary;
             primary = failure;
@@ -280,7 +285,7 @@ void cleanup_entry(State *s, Entry run, Value *value) {
         }
         if (secondary.tag) {
             secondary.more = true;
-            release(failure.reason);
+            release_reason_payload(&failure.reason);
         } else secondary = failure;
     }
     s->tag = primary.tag;
@@ -379,16 +384,17 @@ int rt_fail_static_header(State *s, const unsigned char *header, Reason problem)
     if (!custom_reason(problem)) return failure(s, problem);
     s->problem = problem;
     s->tag = problem == P_CUSTOM ? PANIC : ERROR;
-    replace(&s->reason, reason_header_value(header));
+    replace_reason_payload(&s->reason, reason_header_payload(header, false));
     return (int)s->tag;
 }
 
 int rt_fail_owned_header(State *s, const unsigned char *header, Reason problem) {
     if (!custom_reason(problem)) return failure(s, problem);
-    Value reason = reason_owned_header_value(header);
+    ReasonPayload reason = reason_header_payload(header, true);
+    retain_reference(whole_text_owner(header));
     s->problem = problem;
     s->tag = problem == P_CUSTOM ? PANIC : ERROR;
-    replace(&s->reason, retain(reason));
+    replace_reason_payload(&s->reason, reason);
     return (int)s->tag;
 }
 
@@ -396,22 +402,25 @@ int rt_fail(State *s, Value *unused, Value *reason, Value *other, unsigned probl
     (void)unused;
     (void)other;
     if (problem != P_CUSTOM && problem != E_CUSTOM) return failure(s, problem);
+    ReasonPayload payload;
+    if (!reason_payload_from_value(*reason, &payload)) return failure(s, E_DENIED);
+    retain_reference(reason->owner);
     s->problem = problem;
     s->tag = problem == P_CUSTOM ? PANIC : ERROR;
-    replace(&s->reason, retain(*reason));
+    replace_reason_payload(&s->reason, payload);
     return (int)s->tag;
 }
 
 static inline __attribute__((always_inline)) void clear_caught(State *s) {
-    s->reason = (Value){0};
-    release(s->secondary.reason);
+    s->reason = (ReasonPayload){0};
+    release_reason_payload(&s->secondary.reason);
     s->secondary = (Diagnostic){0};
     s->tag = OK;
     s->problem = R_OK;
 }
 
 void rt_catch_discard(State *s) {
-    if (custom_reason(s->problem)) release(s->reason);
+    if (custom_reason(s->problem)) release_reason_payload(&s->reason);
     clear_caught(s);
 }
 
@@ -496,7 +505,7 @@ static inline void write_diagnostic_bytes(const void *data, size_t length) {
     rt_output_zf(2, data, length);
 }
 
-static void report(unsigned status, unsigned line, unsigned problem, const Value *payload) {
+static void report(unsigned status, unsigned line, unsigned problem, const ReasonPayload *payload) {
     char digits[32];
     size_t n = decimal(digits, line, false);
     if (status == PANIC) write_diagnostic_bytes("panic", 5);
@@ -505,9 +514,10 @@ static void report(unsigned status, unsigned line, unsigned problem, const Value
     write_diagnostic_bytes(" at line ", 9);
     write_diagnostic_bytes(digits, n);
     if (custom_reason(problem)) {
-        if (payload->length) {
+        Value text = reason_payload_value(payload);
+        if (text.length) {
             write_diagnostic_bytes(": ", 2);
-            write_all(2, *payload);
+            write_all(2, text);
         }
     } else {
         ReasonText text = reason_text(problem);
@@ -602,8 +612,8 @@ static uint64_t export_result(Entry entry, const int32_t *input, unsigned count,
     if (status == PANIC) {
         answer = (uint64_t)state.line << 32 | 0xc000 | order[state.problem];
     }
-    release(state.reason);
-    release(state.secondary.reason);
+    release_reason_payload(&state.reason);
+    release_reason_payload(&state.secondary.reason);
     release(result);
     shutdown_heap(&state);
     return answer;

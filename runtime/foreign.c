@@ -108,8 +108,8 @@ static void invoke(Entry entry, Boundary call, Machine *machine, uintptr_t *targ
     else if (status == NONE) tag = plan->outcomes == NONE ? 1 : 0x4000;
     else tag = (status == ERROR ? 0x8000 : 0xc000) | plan->order[state.problem];
     returned(call, tag, state.line, failure);
-    release(state.reason);
-    release(state.secondary.reason);
+    release_reason_payload(&state.reason);
+    release_reason_payload(&state.secondary.reason);
     shutdown_heap(&state);
 }
 

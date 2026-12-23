@@ -131,6 +131,20 @@ static int word_custom(State *s, Value *out, Value *args) {
     return rt_fail(s, NULL, &message, NULL, P_CUSTOM);
 }
 
+static int word_owned_header_custom(State *s, Value *out, Value *args) {
+    (void)out;
+    (void)args;
+    static const char message[] = "native owned detail";
+    size_t length = sizeof(message) - 1;
+    unsigned char *header = NULL;
+    if (!reserve_whole_text(s, &header, length, length)) return failure(s, E_MEMORY);
+    __builtin_memcpy(header, &length, TEXT_PREFIX);
+    __builtin_memcpy(whole_text_chars(header), message, sizeof(message));
+    int status = rt_fail_owned_header(s, header, E_CUSTOM);
+    rt_drop_whole_text(&header);
+    return status;
+}
+
 static int word_header_custom(State *s, Value *out, Value *args) {
     (void)out;
     (void)args;
@@ -143,6 +157,13 @@ static int remote_header_custom(State *s, Value *out, Value *args) {
     atomic_store_explicit(&remote_entered, 1, memory_order_release);
     while (!atomic_load_explicit(&remote_release, memory_order_acquire)) {}
     return word_header_custom(s, out, args);
+}
+
+static int remote_owned_header_custom(State *s, Value *out, Value *args) {
+    assert(s != remote_origin);
+    atomic_store_explicit(&remote_entered, 1, memory_order_release);
+    while (!atomic_load_explicit(&remote_release, memory_order_acquire)) {}
+    return word_owned_header_custom(s, out, args);
 }
 
 static void check_remote_header_reason(State *s) {
@@ -166,6 +187,32 @@ static void check_remote_header_reason(State *s) {
     rt_catch(s, &reason);
     assert(reason.length == 11 && !reason.owner);
     for (unsigned j = 0; j < 11; ++j) assert(data(reason)[j] == (unsigned char)"task detail"[j]);
+}
+
+static void check_remote_owned_reason(State *s) {
+    Value reason = {0};
+    uint64_t handle = 0, input = 0;
+    remote_origin = s;
+    struct timespec begin, now;
+    atomic_store(&remote_entered, 0);
+    atomic_store(&remote_release, 0);
+    size_t before = s->heap;
+    assert(!rt_task_spawn_values_word_raw(s, &handle, &input, remote_owned_header_custom,
+                                         VALUE_TASK | TASK_STATE | TASK_LAYOUT_REASON_VALUES));
+    assert(!clock_gettime(CLOCK_MONOTONIC, &begin));
+    while (!atomic_load_explicit(&remote_entered, memory_order_acquire)) {
+        assert(!clock_gettime(CLOCK_MONOTONIC, &now));
+        assert(now.tv_sec - begin.tv_sec < 10);
+        sched_yield();
+    }
+    atomic_store_explicit(&remote_release, 1, memory_order_release);
+    TaskWord result = rt_task_await_values_word_raw(s, &handle);
+    assert(result.status == ERROR && s->problem == E_CUSTOM && !handle);
+    rt_catch(s, &reason);
+    assert(reason.owner && reason.length == 19);
+    for (unsigned j = 0; j < 19; ++j) assert(data(reason)[j] == (unsigned char)"native owned detail"[j]);
+    release(reason);
+    assert(s->heap == before);
 }
 
 static int word_bad_header_custom(State *s, Value *out, Value *args) {
@@ -405,6 +452,7 @@ void task_tests(State *s, unsigned workers) {
     drain_heap(s);
     assert(!frame.duties && !s->tasks && !s->heap && !s->stack);
     assert(!rt_scheduler_open_values_mixed(s, &handle, &count, &node, MAX_STACK));
+    if (workers > 1) check_remote_owned_reason(s);
     uint64_t values_handle = 0;
     assert(!rt_task_spawn_values_word_raw(s, &values_handle, pair, word_pair, (1u << 16) | 2));
     assert(!rt_task_spawn_values_mixed(s, &child, mixed, value_pair, (1u << 16) | 2));

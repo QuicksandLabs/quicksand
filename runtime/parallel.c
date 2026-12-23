@@ -68,8 +68,8 @@ static void execute(State *s, Lane *lane) {
             lane->failed = part;
             lane->diagnostic = (Diagnostic){s->tag, s->line, s->problem, false, s->reason};
             s->tag = s->problem = 0;
-            s->reason = (Value){0};
-            release(s->secondary.reason);
+            s->reason = (ReasonPayload){0};
+            release_reason_payload(&s->secondary.reason);
             s->secondary = (Diagnostic){0};
             release(result);
             break;
@@ -190,9 +190,9 @@ static int collect(State *s, ParallelPool *pool, unsigned workers, Type type, Op
         }
         if (lane->failed == UINT64_MAX) continue;
         if (!overflow && (!failed || lane->failed < failed->failed)) {
-            if (failed) release(failed->diagnostic.reason);
+            if (failed) release_reason_payload(&failed->diagnostic.reason);
             failed = lane;
-        } else release(lane->diagnostic.reason);
+        } else release_reason_payload(&lane->diagnostic.reason);
     }
     if (overflow) return failure(s, P_OVERFLOW);
     if (!failed) return OK;
@@ -200,7 +200,7 @@ static int collect(State *s, ParallelPool *pool, unsigned workers, Type type, Op
     s->line = cause.line;
     s->tag = cause.tag;
     s->problem = cause.problem;
-    replace(&s->reason, cause.reason);
+    replace_reason_payload(&s->reason, cause.reason);
     return (int)s->tag;
 }
 

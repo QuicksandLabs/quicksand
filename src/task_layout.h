@@ -38,7 +38,7 @@ static inline unsigned task_argument_bytes(unsigned layout) {
 }
 
 static inline size_t task_reason_bytes(TaskReasonLayout reasons) {
-    return reasons == TASK_REASON_VALUES ? 2 * SLOT_SIZE : reasons == TASK_REASON_HEADERS ? 2 * WHOLE_SLOT_SIZE : 0;
+    return reasons == TASK_REASON_VALUES ? 6 * WHOLE_SLOT_SIZE : reasons == TASK_REASON_HEADERS ? 2 * WHOLE_SLOT_SIZE : 0;
 }
 
 #endif

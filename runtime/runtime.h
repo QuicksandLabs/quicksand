@@ -96,10 +96,23 @@ static inline int64_t row_step(Value v) {
     return (int32_t)v.stride;
 }
 
+/* Custom outcomes are byte text, not arbitrary values. A whole string stores
+   its native header address (stride==0); its length is already in that header.
+   Only views need their actual count, stride and allocation provenance. For a
+   whole header, the length word is a one-bit owned-header discriminator. */
+typedef struct {
+    const unsigned char *address;
+    Allocation *view_owner;
+    uint32_t count_or_owned;
+    int32_t stride;
+} ReasonPayload;
+
+_Static_assert(sizeof(ReasonPayload) == 3 * WHOLE_SLOT_SIZE, "native diagnostic text layout");
+
 typedef struct {
     unsigned tag, line, problem;
     bool more;
-    Value reason;
+    ReasonPayload reason;
 } Diagnostic;
 
 typedef struct {
@@ -147,7 +160,7 @@ struct State {
     PageCache pages, *placement;
     size_t mapped;
     uint64_t hash_source;
-    Value reason;
+    ReasonPayload reason;
     Diagnostic secondary;
     unsigned cpu, begin, end;
     bool discard_input, local_direct;
@@ -406,7 +419,7 @@ static inline bool custom_reason(unsigned problem) {
     return problem == E_CUSTOM || problem == P_CUSTOM;
 }
 
-Value reason_view(unsigned problem, const Value *payload);
+Value reason_view(unsigned problem, const ReasonPayload *payload);
 
 unsigned quota_bound(const char *quota, const char *period, unsigned limit);
 long linux_call(long id, long a, long b, long c, long d, long e, long f);
@@ -493,6 +506,11 @@ static inline State *heap_root(State *s) {
 #endif
 void release(Value v);
 void release_rows(Allocation *p, const RowLayout *layout);
+void release_reason_payload(const ReasonPayload *reason);
+static inline void replace_reason_payload(ReasonPayload *slot, ReasonPayload reason) {
+    release_reason_payload(slot);
+    *slot = reason;
+}
 void replace(Value *slot, Value v);
 int rt_fail_code(State *s, Reason problem);
 int rt_fail_static_header(State *s, const unsigned char *header, Reason problem);

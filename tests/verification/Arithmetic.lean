@@ -671,7 +671,7 @@ theorem taskWordArgumentOffset (arguments results argumentIndex : Nat)
     argumentIndex * 8 + 8 ≤ arguments * 8 ∧ arguments * 8 ≤ (arguments + results) * 8 := by omega
 
 theorem compactTaskDiagnosticSavings (arguments : Nat) :
-    2 * 48 + (arguments + 1) * 8 = 2 * 16 + (arguments + 1) * 8 + 64 := by omega
+    2 * 40 + (arguments + 1) * 8 = 2 * 16 + (arguments + 1) * 8 + 48 := by omega
 
 theorem taskReasonPayloadAfterResult (arguments results wordBytes : Nat)
     (index : Nat) (inBounds : index < results) :
@@ -706,7 +706,7 @@ theorem earlierKeywordWins (name value : Nat) (tail : List (Nat × Nat)) :
     keywordLookup name ((name, value) :: tail) = some value := by simp [keywordLookup]
 
 theorem staticTaskReasonHeaderSavings (arguments : Nat) :
-    2 * 32 + (arguments + 1) * 8 = 2 * 8 + (arguments + 1) * 8 + 48 := by omega
+    2 * 24 + (arguments + 1) * 8 = 2 * 8 + (arguments + 1) * 8 + 32 := by omega
 
 def restTupleAccepts (count : Nat) (suppliedNames keywordRest : Bool) : Bool :=
   count == 0 || suppliedNames == keywordRest
@@ -744,3 +744,11 @@ theorem handledGuardDoesNotEscape (present : Bool) :
 theorem remappedGuardStaysConditional (present : Bool) :
     forwardGuardReason present true true true = present := by
   simp [forwardGuardReason]
+
+-- A native text diagnostic uses one address, optional view owner, and two
+-- 32-bit view dimensions. Whole strings instead refer to their existing header.
+theorem typedDiagnosticPayloadSavings (arguments : Nat) :
+    2 * 32 + (arguments + 1) * 8 = 2 * 24 + (arguments + 1) * 8 + 16 := by omega
+
+theorem textReasonCountFitsWord (count : Nat) (limit : count ≤ 2147483647) :
+    count < 4294967296 := by omega

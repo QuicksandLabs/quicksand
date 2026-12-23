@@ -28,7 +28,7 @@ typedef struct {
     unsigned tag, line, problem;
     bool more;
 } TaskDiagnostic;
-_Static_assert(sizeof(TaskDiagnostic) + SLOT_SIZE == sizeof(Diagnostic), "compact task diagnostic");
+_Static_assert(sizeof(TaskDiagnostic) + sizeof(ReasonPayload) == sizeof(Diagnostic), "compact task diagnostic");
 #else
 typedef Diagnostic TaskDiagnostic;
 #endif
@@ -95,13 +95,13 @@ static inline unsigned char *task_reason_payload(Task *task) {
     return (unsigned char *)task_result_address(task) + task_payload_bytes(0, task_results(task), task_words(task));
 }
 
-static inline Value *task_reason_values(Task *task) {
+static inline ReasonPayload *task_reason_texts(Task *task) {
 #if defined(QS_TASK_CODES_ONLY) || defined(QS_TASK_HEADERS_ONLY)
     (void)task;
     return NULL;
 #else
     if (!(task->arguments & TASK_ARGUMENT_REASON_VALUES)) return NULL;
-    return (Value *)(void *)task_reason_payload(task);
+    return (ReasonPayload *)(void *)task_reason_payload(task);
 #endif
 }
 
@@ -119,15 +119,15 @@ static inline const unsigned char **task_reason_headers(Task *task) {
 static void capture_task_diagnostic(Task *task, State *s) {
 #if !defined(QS_TASK_CODES_ONLY) && !defined(QS_TASK_NO_HEADERS)
     if (!s->tag && !s->secondary.tag) {
-        if (s->reason.owner) release(s->reason);
-        if (s->secondary.reason.owner) release(s->secondary.reason);
+        if (reason_payload_owns(&s->reason)) release_reason_payload(&s->reason);
+        if (reason_payload_owns(&s->secondary.reason)) release_reason_payload(&s->secondary.reason);
         return;
     }
 #endif
     task->error = (TaskDiagnostic){s->tag, s->line, s->problem, false};
     task->secondary = (TaskDiagnostic){s->secondary.tag, s->secondary.line, s->secondary.problem,
                                      s->secondary.more};
-    Value *reasons = task_reason_values(task);
+    ReasonPayload *reasons = task_reason_texts(task);
     if (reasons) {
         reasons[0] = s->reason;
         reasons[1] = s->secondary.reason;
@@ -139,9 +139,9 @@ static void capture_task_diagnostic(Task *task, State *s) {
             capture_reason_header(s->secondary.problem, s->secondary.reason, headers + 1)) return;
         headers[0] = headers[1] = NULL;
     } else if (!custom_reason(s->problem) && !custom_reason(s->secondary.problem) &&
-               !s->reason.owner && !s->secondary.reason.owner) return;
-    release(s->reason);
-    release(s->secondary.reason);
+               !reason_payload_owns(&s->reason) && !reason_payload_owns(&s->secondary.reason)) return;
+    release_reason_payload(&s->reason);
+    release_reason_payload(&s->secondary.reason);
     task->error = (TaskDiagnostic){ERROR, s->line, E_DENIED, false};
     task->secondary = (TaskDiagnostic){0};
 }
@@ -195,7 +195,7 @@ static void task_call(State *s, Task *task, unsigned lane) {
     s->tasks = outer;
     s->line = line;
     s->tag = s->problem = 0;
-    s->reason = (Value){0};
+    s->reason = (ReasonPayload){0};
     s->secondary = (Diagnostic){0};
 }
 
@@ -203,15 +203,15 @@ static void task_discard(Task *task) {
 #ifdef QS_TASK_WORD_PACKETS
     if (!task_words(task))
         for (unsigned i = 0; i < task_results(task); ++i) release(task_result_address(task)[i]);
-    Value *reasons = task_reason_values(task);
+    ReasonPayload *reasons = task_reason_texts(task);
     if (reasons) {
-        release(reasons[0]);
-        release(reasons[1]);
+        release_reason_payload(reasons);
+        release_reason_payload(reasons + 1);
     }
 #else
     for (unsigned i = 0; i < task->results; ++i) release(task->values[task->arguments + i]);
-    release(task->error.reason);
-    release(task->secondary.reason);
+    release_reason_payload(&task->error.reason);
+    release_reason_payload(&task->secondary.reason);
 #endif
 }
 
@@ -305,12 +305,12 @@ static void task_remote(State *s, TaskLane *lane, Task *task) {
     } else {
         task_call(s, task, lane->id);
 #ifdef QS_TASK_WORD_PACKETS
-        Value *reasons = task_reason_values(task);
-        bool owned = reasons && (reasons[0].owner || reasons[1].owner);
+        ReasonPayload *reasons = task_reason_texts(task);
+        bool owned = reasons && (reason_payload_owns(reasons) || reason_payload_owns(reasons + 1));
         if (!task_words(task))
             for (unsigned i = 0; i < task_results(task); ++i) owned |= task_result_address(task)[i].owner != NULL;
 #else
-        bool owned = task->error.reason.owner || task->secondary.reason.owner;
+        bool owned = reason_payload_owns(&task->error.reason) || reason_payload_owns(&task->secondary.reason);
         for (unsigned i = 0; i < task->results; ++i)
             owned |= task->values[task->arguments + i].owner != NULL;
 #endif
@@ -323,11 +323,11 @@ static void task_remote(State *s, TaskLane *lane, Task *task) {
             for (unsigned i = 0; i < task->results; ++i) task->values[task->arguments + i] = (Value){0};
 #endif
 #ifdef QS_TASK_WORD_PACKETS
-            if (reasons) reasons[0] = reasons[1] = (Value){0};
+            if (reasons) reasons[0] = reasons[1] = (ReasonPayload){0};
             task->error = (TaskDiagnostic){ERROR, task->line, E_DENIED, false};
             task->secondary = (TaskDiagnostic){0};
 #else
-            task->error = (Diagnostic){ERROR, task->line, E_DENIED, false, literal(reason_name(E_DENIED))};
+            task->error = (Diagnostic){ERROR, task->line, E_DENIED, false, (ReasonPayload){0}};
             task->secondary = (Diagnostic){0};
 #endif
         }
@@ -526,8 +526,8 @@ int rt_task_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned la
         for (unsigned i = 0; i < results; ++i) task_result_address(task)[i] = (Value){0};
     }
     if (reasons == TASK_REASON_VALUES) {
-        Value *diagnostics = task_reason_values(task);
-        diagnostics[0] = diagnostics[1] = (Value){0};
+        ReasonPayload *diagnostics = task_reason_texts(task);
+        diagnostics[0] = diagnostics[1] = (ReasonPayload){0};
     } else if (reasons == TASK_REASON_HEADERS) {
         const unsigned char **diagnostics = task_reason_headers(task);
         diagnostics[0] = diagnostics[1] = NULL;
@@ -600,16 +600,16 @@ static int task_result(State *s, Task *task, Value *out) {
         s->problem = task->error.problem;
         s->line = task->error.line;
 #ifdef QS_TASK_WORD_PACKETS
-        Value *reasons = task_reason_values(task);
+        ReasonPayload *reasons = task_reason_texts(task);
         const unsigned char **headers = task_reason_headers(task);
-        replace(&s->reason, reasons ? reasons[0] : headers ? reason_header_value(headers[0]) : (Value){0});
-        release(s->secondary.reason);
+        replace_reason_payload(&s->reason, reasons ? reasons[0] : headers ? reason_header_payload(headers[0], false) : (ReasonPayload){0});
+        release_reason_payload(&s->secondary.reason);
         s->secondary = (Diagnostic){task->secondary.tag, task->secondary.line, task->secondary.problem,
                                     task->secondary.more, reasons ? reasons[1] :
-                                                        headers ? reason_header_value(headers[1]) : (Value){0}};
+                                                        headers ? reason_header_payload(headers[1], false) : (ReasonPayload){0}};
 #else
-        replace(&s->reason, task->error.reason);
-        release(s->secondary.reason);
+        replace_reason_payload(&s->reason, task->error.reason);
+        release_reason_payload(&s->secondary.reason);
         s->secondary = task->secondary;
 #endif
         return (int)s->tag;

@@ -180,8 +180,8 @@ static int collect(State *s, Worker *w, Value *out) {
         else release(result);
     }
     if (!taken || !child->tag) {
-        release(child->reason);
-        release(child->secondary.reason);
+        release_reason_payload(&child->reason);
+        release_reason_payload(&child->secondary.reason);
         if (!taken) {
             adopt_heap(s, child);
             return failure(s, panicked ? E_PANICKED : E_MEMORY);
@@ -191,8 +191,8 @@ static int collect(State *s, Worker *w, Value *out) {
     s->tag = child->tag;
     s->problem = child->problem;
     if (child->line) s->line = child->line;
-    replace(&s->reason, child->reason);
-    release(s->secondary.reason);
+    replace_reason_payload(&s->reason, child->reason);
+    release_reason_payload(&s->secondary.reason);
     s->secondary = child->secondary;
     return (int)s->tag;
 }

@@ -26,8 +26,8 @@ static inline void launch_join(State *s) {
 }
 
 static inline bool launch_release(State *s) {
-    release(s->reason);
-    release(s->secondary.reason);
+    release_reason_payload(&s->reason);
+    release_reason_payload(&s->secondary.reason);
     shutdown_heap(s);
     bool imbalance = s->heap || s->stack || s->mapped;
 #ifdef QS_THREADS

@@ -337,12 +337,12 @@ int rt_sim_await(State *s, Value *out, Value *handle) {
         s->tag = error.tag;
         s->problem = error.problem;
         s->line = error.line;
-        replace(&s->reason, error.reason);
-        release(s->secondary.reason);
+        replace_reason_payload(&s->reason, error.reason);
+        release_reason_payload(&s->secondary.reason);
         s->secondary = task->context.secondary;
     } else {
-        release(error.reason);
-        release(task->context.secondary.reason);
+        release_reason_payload(&error.reason);
+        release_reason_payload(&task->context.secondary.reason);
     }
     release((Value){.owner = task->storage});
     *handle = (Value){0};
@@ -370,7 +370,7 @@ int rt_sim_join(State *s, Value *out, Value *handle) {
     int status = rt_sim_await(s, out, handle);
     if (status != PANIC) return status;
     s->line = line;
-    release(s->secondary.reason);
+    release_reason_payload(&s->secondary.reason);
     s->secondary = (Diagnostic){0};
     return failure(s, E_PANICKED);
 }

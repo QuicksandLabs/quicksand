@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "task_reason.h"
 #include "argument_layout.h"
 #include "text_repeat_layout.h"
 #include "unit_scale.h"
@@ -279,7 +280,7 @@ static void refusal(State *s) {
     s->limit = live + block_bytes(2) - 1;
     assert(allocate_value(s, &original, 1, false) == ERROR);
     assert(s->heap == live && s->tag == ERROR);
-    assert(s->problem == E_MEMORY && !s->reason.bits);
+    assert(s->problem == E_MEMORY && !s->reason.address);
     assert(original.owner == snapshot.owner);
     assert(original.bits == snapshot.bits);
     rt_catch(s, NULL);
@@ -569,7 +570,7 @@ static void protected_source(State *s) {
 static void diagnostic_payload(State *s) {
     Value text = {0};
     assert(failure(s, E_INTEGER) == ERROR);
-    assert(s->problem == E_INTEGER && !s->reason.bits && !s->reason.owner && !s->reason.length);
+    assert(s->problem == E_INTEGER && !s->reason.address && !reason_payload_owner(&s->reason) && !reason_payload_value(&s->reason).length);
     rt_catch(s, &text);
     assert(text.length == 14 && !memcmp(data(text), "InvalidInteger", 14));
     release(text);
@@ -579,9 +580,9 @@ static void diagnostic_payload(State *s) {
     text.length = 4;
     assert(rt_fail(s, NULL, &text, NULL, E_CUSTOM) == ERROR);
     release(text);
-    assert(s->reason.owner);
+    assert(reason_payload_owner(&s->reason));
     assert(rt_fail_code(s, E_READ) == ERROR);
-    assert(s->problem == E_READ && !s->reason.bits && !s->reason.owner && !s->heap);
+    assert(s->problem == E_READ && !s->reason.address && !reason_payload_owner(&s->reason) && !s->heap);
     text = (Value){0};
     rt_catch(s, &text);
     assert(text.length == 10 && !memcmp(data(text), "ReadFailed", 10));
@@ -592,12 +593,12 @@ static void diagnostic_payload(State *s) {
     text.length = 4;
     assert(rt_fail(s, NULL, &text, NULL, P_CUSTOM) == PANIC);
     release(text);
-    assert(s->reason.owner && s->heap);
+    assert(reason_payload_owner(&s->reason) && s->heap);
     rt_catch_discard(s);
-    assert(!s->tag && s->problem == R_OK && !s->reason.owner && !s->heap);
+    assert(!s->tag && s->problem == R_OK && !reason_payload_owner(&s->reason) && !s->heap);
     assert(rt_fail_code(s, E_INTEGER) == ERROR);
     rt_catch_discard(s);
-    assert(!s->tag && s->problem == R_OK && !s->reason.owner && !s->heap);
+    assert(!s->tag && s->problem == R_OK && !reason_payload_owner(&s->reason) && !s->heap);
     unsigned char *header = NULL, *alias = NULL;
     assert(reserve_whole_text(s, &header, 4, 4));
     size_t length = 4;
@@ -607,7 +608,7 @@ static void diagnostic_payload(State *s) {
     rt_copy_whole_text(&alias, &header);
     assert(reference_count(owner) == 2);
     assert(rt_fail_owned_header(s, header, E_CUSTOM) == ERROR);
-    assert(reference_count(owner) == 3 && s->reason.owner == owner && s->reason.length == 4);
+    assert(reference_count(owner) == 3 && reason_payload_owner(&s->reason) == owner && reason_payload_value(&s->reason).length == 4);
     assert(rt_fail_owned_header(s, header, P_CUSTOM) == PANIC);
     assert(reference_count(owner) == 3);
     rt_drop_whole_text(&header);
@@ -616,16 +617,32 @@ static void diagnostic_payload(State *s) {
     text = (Value){0};
     rt_catch(s, &text);
     assert(text.owner == owner && text.length == 4 && !memcmp(data(text), "oops", 4));
-    assert(reference_count(owner) == 1 && !s->reason.owner);
+    assert(reference_count(owner) == 1 && !reason_payload_owner(&s->reason));
     release(text);
     text = (Value){0};
     assert(!s->heap);
     assert(reserve_whole_text(s, &header, 0, 0));
-    assert(rt_fail_owned_header(s, header, P_CUSTOM) == PANIC && s->reason.length == 0);
+    assert(rt_fail_owned_header(s, header, P_CUSTOM) == PANIC && reason_payload_value(&s->reason).length == 0);
     rt_drop_whole_text(&header);
     rt_catch_discard(s);
-    assert(!s->heap && !s->reason.owner && !s->tag);
-
+    assert(!s->heap && !reason_payload_owner(&s->reason) && !s->tag);
+    // A real strided view needs its own count and stride, unlike a whole
+    // native string. Keep its allocation alive through the diagnostic.
+    assert(allocate_value(s, &text, 7, STR) == OK);
+    memcpy(data(text), "abcdefg", 7);
+    text.length = 4;
+    text.stride = -2;
+    text.bits += 6;
+    assert(rt_fail(s, NULL, &text, NULL, E_CUSTOM) == ERROR);
+    owner = text.owner;
+    release(text);
+    text = (Value){0};
+    assert(reason_payload_owner(&s->reason) == owner && s->reason.stride == -2);
+    rt_catch(s, &text);
+    assert(text.owner == owner && text.length == 4 && text.stride == -2);
+    assert(unit(text, 0) == 'g' && unit(text, 1) == 'e' && unit(text, 2) == 'c' && unit(text, 3) == 'a');
+    release(text);
+    assert(!s->heap);
 }
 
 static void restricted_input(State *s) {
