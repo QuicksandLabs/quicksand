@@ -1,3 +1,4 @@
+#include "task_reason.h"
 #include "launch.h"
 
 _Static_assert(offsetof(State, machine) == MACHINE_OFFSET, "machine state offset");
@@ -372,6 +373,14 @@ int rt_leave_dynamic_only(State *s, unsigned char **frame, size_t whole, size_t 
     const void *views = (const void *)(uintptr_t)((uintptr_t)frame + dynamic_slice_slot_offset(0, whole, packed, 0));
     release_dynamic_frame(views, dynamic);
     return rt_leave_packed_only(s, frame, whole, packed);
+}
+
+int rt_fail_static_header(State *s, const unsigned char *header, Reason problem) {
+    if (!custom_reason(problem)) return failure(s, problem);
+    s->problem = problem;
+    s->tag = problem == P_CUSTOM ? PANIC : ERROR;
+    replace(&s->reason, reason_header_value(header));
+    return (int)s->tag;
 }
 
 int rt_fail(State *s, Value *unused, Value *reason, Value *other, unsigned problem) {

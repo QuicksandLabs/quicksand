@@ -30,6 +30,31 @@ class ScalarCallingConvention(CompilerCase):
         self.assertEqual(struct.unpack_from("<H", file, 56)[0], 2)
         return code
 
+    def test_static_failure_reasons_pass_existing_text_headers(self):
+        source = """
+noinline literal(int n) { if n<0 {panic("static")}; return n }
+noinline choose(int n) {
+    msg = "negative" if n<0 else "positive"
+    if n!=0 { err(msg) }
+    return n
+}
+noinline dynamic(int n) { if n<0 {panic("number "+str(n))}; return n }
+match literal(-1) { panic(e)=>print(e) }
+match choose(1) { err(e)=>print(e) }
+match dynamic(-2) { panic(e)=>print(e) }
+"""
+        self.source(source)
+        self.assertEqual(self.command("run","--no-cache").stdout,b"static\npositive\nnumber -2\n")
+        report=self.command("lower","--no-cache").stdout
+        self.assertEqual(report.count(b"static failure reason header"),2)
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_fail_static_header>",asm)
+        self.assertIn(b"<rt_fail>",asm)
+        stack=self.command("stack","--no-cache").stdout.decode()
+        for name in ("literal:","choose:"):
+            frame=int(next(line.split()[2] for line in stack.splitlines() if line.startswith(name+" frame ")))
+            self.assertLessEqual(frame,224)
+
     def test_mixed_gpr_sse_overflow_and_full_arity(self):
         for count in [1, 2, 6, 13, 14, 15, 16, 17, 18, 19, 20, 31, 63, 64]:
             with self.subTest(count=count):

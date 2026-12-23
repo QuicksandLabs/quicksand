@@ -2193,6 +2193,18 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         branch(e, 0, op->target);
         return;
     case FAIL:
+        if (op->a && (op->imm == P_CUSTOM || op->imm == E_CUSTOM)) {
+            unsigned home = e->function->storage[op->a].text_home;
+            if (home == TEXT_HOME_LITERAL || home == TEXT_HOME_STATIC) {
+                location(e, op->token);
+                runtime_context(e, op);
+                whole_text_pointer(e, SI, op->a);
+                load_constant(e, DX, op->imm);
+                invoke_helper(e, op, rt_fail_static_header);
+                branch(e, 0, op->target);
+                return;
+            }
+        }
         if (op->a || op->imm == P_CUSTOM || op->imm == E_CUSTOM) break;
         signal_failure(e, op, (Reason)op->imm);
         return;

@@ -1552,7 +1552,7 @@ static void reset_task_storage(Instance *i) {
 
 typedef enum { TASK_REASON_NONE = 2, TASK_REASON_STATIC, TASK_REASON_OWNED } TaskReasonStorage;
 
-static TextOrigin *task_reason_origins(Instance *i) {
+static TextOrigin *static_reason_origins(Instance *i) {
     TextOrigin *origins = allocate((size_t)i->slots * sizeof(*origins));
     for (int j = 0; j < i->slots; ++j) origins[j].parent = j;
     for (int j = 1; j <= i->arguments; ++j) origins[j].blocked = true;
@@ -1580,6 +1580,13 @@ static TextOrigin *task_reason_origins(Instance *i) {
     return origins;
 }
 
+static bool static_reason_slot(Instance *i, Instruction *op, TextOrigin **origins) {
+    if (op->a <= 0 || op->a >= i->slots || i->pointers || i->resources || i->needs_cleanup ||
+        i->receiver_result || i->function->receiver || i->directives || i->external_imports) return false;
+    if (!*origins) *origins = static_reason_origins(i);
+    return text_origin_whole(*origins, op->a);
+}
+
 static TaskReasonStorage task_custom_reasons(Instance *i, unsigned depth) {
     enum { VISITING = 1 };
     unsigned custom = (1u << E_CUSTOM) | (1u << P_CUSTOM);
@@ -1597,9 +1604,7 @@ static TaskReasonStorage task_custom_reasons(Instance *i, unsigned depth) {
     for (Instruction *op = i->first; op && storage != TASK_REASON_OWNED; op = op->next) {
         size_t count = target_count(op);
         if (op->op == FAIL && (op->imm == E_CUSTOM || op->imm == P_CUSTOM)) {
-            if (!origins) origins = task_reason_origins(i);
-            if (op->a <= 0 || op->a >= i->slots || i->pointers || i->resources || i->needs_cleanup ||
-                i->receiver_result || i->function->receiver || !text_origin_whole(origins, op->a)) storage = TASK_REASON_OWNED;
+            if (!static_reason_slot(i, op, &origins)) storage = TASK_REASON_OWNED;
             else if (storage == TASK_REASON_NONE) storage = TASK_REASON_STATIC;
         } else if ((op->reasons & custom) && !count) storage = TASK_REASON_OWNED;
         for (size_t j = 0; j < count && storage != TASK_REASON_OWNED; ++j) {
@@ -2780,6 +2785,7 @@ static void mark_text_views(Instance *fn, Range *ranges) {
 
 static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf, bool *drops, bool whole_text) {
     bool vectors = false, text_views = false, slice_results = fn->typed_text_result == TEXT_HOME_SLICE;
+    TextOrigin *failure_origins = NULL;
     int n = 0;
     bool rows = false, copied_text = false, combined_text = false, packed_lists = fn->typed_list_arguments != 0 || fn->typed_list_result;
     bool whole_owner = whole_text && !fn->tail_slots && !fn->tail_loop && !fn->resources;
@@ -2933,6 +2939,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         if (!op->native) {
             if (op->op == LABEL && !branch_label(op->target)) continue;
             if (typed_scalar_print(op)) touch(&ranges[op->a], pc, block, weight, false);
+            else if (whole_text && op->op == FAIL && (op->imm == P_CUSTOM || op->imm == E_CUSTOM) &&
+                     static_reason_slot(fn, op, &failure_origins)) ranges[op->a].text_use = true;
             else if (op->op == INVOKE && op->callee->compact_call) {
                 unsigned outgoing = scalar_call_stack(op->callee);
                 if (fn->call_stack_bytes < outgoing) fn->call_stack_bytes = outgoing;
