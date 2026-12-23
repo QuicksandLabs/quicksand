@@ -1937,15 +1937,18 @@ static bool reference_boundary16(Value text, int64_t pos) {
     return pos == 0 || pos == text.length || unit_kind(read_unit16(data(text) + pos * 2)) != LOW_SURROGATE;
 }
 
+/* Test-only physical-stride reference; no sequence slice accepts a step. */
+enum { REFERENCE_REL_STEP = 1 << 12 };
+
 static int reference_view_words(State *s, Value *dst, Value *base, const int64_t *bounds, unsigned flags) {
     int64_t len = base->length;
     int64_t lo = bounds[0], hi = bounds[1], step = bounds[2];
-    if (step == 0 || (step < 0 && !(flags & REL_STEP))) return failure(s, P_STRIDE);
+    if (step == 0 || (step < 0 && !(flags & REFERENCE_REL_STEP))) return failure(s, P_INDEX);
     if ((lo < 0 && !(flags & RELATIVE)) || (hi < 0 && !(flags & REL_END)))
         return failure(s, P_INDEX);
     bool reverse = step < 0;
     if ((unqualified(flags & 255) == UTF8 || wide_string(flags & 255)) && step != 1)
-        return failure(s, P_STRIDE);
+        return failure(s, P_INDEX);
     if (flags & RELATIVE) lo += len;
     if (flags & REL_END) hi += len;
     lo = flags & OMIT_START ? (reverse ? len - 1 : 0) : reference_clamp(lo, len, reverse);
@@ -2561,7 +2564,7 @@ static void scalar_list_search(void) {
             int32_t step = steps[k], stride = step * (int32_t)element_bytes(item);
             const int64_t bounds[] = {0, 0, step};
             Value view = {0};
-            assert(!reference_view_words(&ref, &view, &generic, bounds, type | OMIT_START | OMIT_END | (step < 0 ? REL_STEP : 0)));
+            assert(!reference_view_words(&ref, &view, &generic, bounds, type | OMIT_START | OMIT_END | (step < 0 ? REFERENCE_REL_STEP : 0)));
             const unsigned char *data_start = packed_data(&list) + (step < 0 ? (list.length - 1) * element_bytes(item) : 0);
             for (unsigned i = 0; i <= list.length; ++i) {
                 uint64_t needle = i < list.length ? list_value(generic, i, item).bits :
@@ -3533,7 +3536,7 @@ static void stacked_rows(State *s, unsigned block) {
     uint64_t info = (UINT64_C(9) << 32) | (9 << 8) | LIST;
     assert(!rt_stack_rows(s, &packed, fields, storage, info, 0));
     assert(borrowed_rows(packed) && packed.length == 9 && storage[row_payload(layout, 9)] == 0xa5);
-    assert(!reference_view_words(s, &slice, &packed, (int64_t[]){0, 0, -2}, LIST | OMIT_START | OMIT_END | REL_STEP));
+    assert(!reference_view_words(s, &slice, &packed, (int64_t[]){0, 0, -2}, LIST | OMIT_START | OMIT_END | REFERENCE_REL_STEP));
     assert(borrowed_rows(slice) && slice.length == 5 && first_row(slice) == 8 && row_step(slice) == -2);
     Value inputs[9];
     memcpy(inputs, fields + 4, 4 * sizeof(Value));
@@ -3614,7 +3617,7 @@ static void record_lists(State *s, unsigned block, bool reordered) {
         replace(out + 3, number(0));
     }
     Value view = {0}, copy = {0};
-    assert(!reference_view_words(s, &view, &list, (int64_t[]){0, 0, -2}, LIST | OMIT_START | OMIT_END | REL_STEP));
+    assert(!reference_view_words(s, &view, &list, (int64_t[]){0, 0, -2}, LIST | OMIT_START | OMIT_END | REFERENCE_REL_STEP));
     assert(view.length == N / 2 && view.stride == -2 && view.owner == list.owner);
     s->limit = s->heap;
     Value current = view, first = number(0), last = number((uint64_t)-1);

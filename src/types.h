@@ -128,7 +128,7 @@ enum {
 };
 
 typedef enum {
-    R_OK, P_OVERFLOW, P_ZERO, P_SHIFT, P_CAST, P_ASSERT, P_LOOP, P_STACK, P_INDEX, P_STRIDE,
+    R_OK, P_OVERFLOW, P_ZERO, P_SHIFT, P_CAST, P_ASSERT, P_LOOP, P_STACK, P_INDEX,
     P_DEPTH, P_PRE, P_POST, P_INVARIANT, P_PRECHECK, P_CUSTOM, P_COUNT,
     E_MEMORY = P_COUNT, E_ENCODING, E_SEPARATOR, E_WRITE, E_READ, E_DEEP, E_LONG, E_INTEGER,
     E_RANDOM, E_BUDGET, E_DENIED, E_REVOKED, E_PANICKED, E_BAD_VALUE, E_CUSTOM,
@@ -163,7 +163,6 @@ static inline const char *reason_name(Reason p) {
     case P_LOOP: return "LoopBoundExceeded";
     case P_STACK: return "StackOverflow";
     case P_INDEX: return "OutOfBounds";
-    case P_STRIDE: return "InvalidStride";
     case P_DEPTH: return "RecursionLimitExceeded";
     case P_PRE: return "PreconditionFailed";
     case P_POST: return "PostconditionFailed";
@@ -227,7 +226,7 @@ static inline unsigned db_layout(unsigned width, unsigned key, unsigned owner, u
 
 enum {
     RELATIVE = 1 << 8, OMIT_START = 1 << 9, OMIT_END = 1 << 10,
-    REL_END = 1 << 11, REL_STEP = 1 << 12, STREAM_STORE = 1 << 13
+    REL_END = 1 << 11, STREAM_STORE = 1 << 13
 };
 
 enum {
