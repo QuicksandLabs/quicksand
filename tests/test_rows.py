@@ -332,6 +332,38 @@ print(z[0],xs[1])
                                  b"3\nRow(x=3, y=4) Row(x=99, y=4)\n")
                 self.assertIn(b"<rt_snapshot_unique_rows>", self.command("build","--asm","--no-cache").stdout)
 
+    def test_native_row_slice_extends_owner_at_last_direct_use(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.source(f"""
+struct Row {{ int x; int y }}
+n=read_int(stdin)
+{layout} xs=[Row(1,2),Row(3,4),Row(5,6)]
+ys=xs[n:]
+print(ys)
+""")
+                self.assertEqual(self.command("run",stdin=b"1\n").stdout,b"[Row(x=3, y=4), Row(x=5, y=6)]\n")
+                listing=self.command("build","--asm","--no-cache").stdout
+                self.assertNotIn(b"<rt_snapshot_unique_rows>",listing)
+                self.assertIn(b"<rt_view_unique_aos_rows>" if layout in ("aos","aosoa(1)") else b"<rt_view_anchored_rows>",listing)
+                self.assertNotIn(b"<rt_rows_",listing)
+        source="""
+struct Row { int x; int y }
+noinline work(int n) heap(32, static) {
+    aos xs=[Row(1,2),Row(3,4)]
+    ys=xs[n:]
+    return ys[0].x
+}
+print(work(1))
+"""
+        self.output(source,"3\n")
+        report=self.command("lower").stdout
+        self.assertIn(b"native AoS row slice pointer and length",report)
+        self.assertNotIn(b"static element width",report)
+        self.assertIn(b"heap: at most 32 bytes",self.command("bounds").stdout)
+        (self.work / "main").unlink(missing_ok=True)
+        self.reject(source.replace("heap(32,","heap(31,"),"exceeds heap")
+
     def test_native_row_snapshot_is_charged_at_formation(self):
         source="""
 struct Row { int x; int y }

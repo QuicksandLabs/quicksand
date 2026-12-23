@@ -16,7 +16,7 @@ typedef struct HeapBound {
 
 typedef struct {
     uint32_t extent, charge, spare, lower, table;
-    bool stack;
+    bool stack, plain_row;
     const RowLayout *layout;
 } Slot;
 
@@ -41,6 +41,7 @@ typedef struct {
 
 typedef struct {
     HeapBound *bounds, *result;
+    Instance *instance;
     Collection *collections;
     Point *points;
     uint32_t *ready;
@@ -130,8 +131,9 @@ static bool merge(Proof *p, Label *label, size_t extra) {
                 a->lower = b.lower;
                 changed = true;
             }
-            if (a->layout && a->layout != b.layout) {
+            if (a->layout && (a->layout != b.layout || a->plain_row != b.plain_row)) {
                 a->layout = NULL;
+                a->plain_row = false;
                 changed = true;
             }
         }
@@ -204,13 +206,19 @@ static bool make_list(Proof *p, Slot *dst, size_t count, size_t stride, bool fil
     return replace_block(p, dst, result);
 }
 
-static bool make_rows(Proof *p, Slot *dst, const RowLayout *layout, size_t count, bool filled) {
+static bool plain_row_slot(Proof *p, int slot) {
+    return p->instance->storage && slot > 0 && unique_row_home(p->instance->storage[slot]);
+}
+
+static bool make_rows(Proof *p, Slot *dst, const RowLayout *layout, size_t count, bool filled, bool plain) {
     if (!layout) return false;
-    Slot result = {.extent = extent(filled ? count : 0), .layout = layout};
+    Slot result = {.extent = extent(filled ? count : 0), .layout = layout, .plain_row = plain};
     if (count) {
         size_t usable;
-        if (!reservation(p, row_payload(layout, count), &result.charge, &usable)) return false;
-        result.spare = (uint32_t)row_capacity(layout, usable) - (filled ? (uint32_t)count : 0);
+        size_t payload = plain ? plain_row_payload(layout, count) : row_payload(layout, count);
+        if (!reservation(p, payload, &result.charge, &usable)) return false;
+        size_t capacity = plain ? plain_row_capacity(layout, usable) : row_capacity(layout, usable);
+        result.spare = (uint32_t)capacity - (filled ? (uint32_t)count : 0);
     }
     return replace_block(p, dst, result);
 }
@@ -269,8 +277,11 @@ static bool capacity_charge(Proof *p, Instruction *make, size_t count, uint32_t 
         return true;
     }
     size_t capacity = count == 1 ? count : 2 * (count - 1);
-    if (make->op == ROW_NEW)
-        return reservation(p, row_payload((const RowLayout *)make->text, capacity), charge, NULL);
+    if (make->op == ROW_NEW) {
+        const RowLayout *layout = (const RowLayout *)make->text;
+        return reservation(p, plain_row_slot(p, make->dst) ?
+                           plain_row_payload(layout, capacity) : row_payload(layout, capacity), charge, NULL);
+    }
     size_t stride = element_bytes(element(make->imm));
     size_t prefix = stride == SLOT_SIZE ? MANAGED_PREFIX : 0;
     return reservation(p, capacity * stride + prefix, charge, NULL);
@@ -302,7 +313,8 @@ static bool collect(Proof *p, Slot *dst, Collection *loop) {
     if (!capacity_charge(p, loop->make, count, &current) ||
         !capacity_charge(p, loop->make, count ? count - 1 : 0, &previous)) return false;
     const RowLayout *layout = loop->make->op == ROW_NEW ? (const RowLayout *)loop->make->text : NULL;
-    return replace_block(p, dst, (Slot){.extent = extent(count), .charge = current + previous, .layout = layout});
+    return replace_block(p, dst, (Slot){.extent = extent(count), .charge = current + previous, .layout = layout,
+        .plain_row = layout && plain_row_slot(p, loop->make->dst)});
 }
 
 static bool grow(Proof *p, Slot *dst, size_t payload, uint32_t length) {
@@ -393,7 +405,8 @@ static bool resize_list(Proof *p, Slot *dst, Type type, size_t extra) {
         return true;
     }
     size_t capacity = extra && 2 * old > needed ? 2 * old : needed;
-    if (dst->layout) return grow(p, dst, row_payload(dst->layout, capacity), extent(needed));
+    if (dst->layout) return grow(p, dst, dst->plain_row ? plain_row_payload(dst->layout, capacity) :
+                                row_payload(dst->layout, capacity), extent(needed));
     size_t stride = element_bytes(element(type));
     size_t prefix = stride == SLOT_SIZE ? MANAGED_PREFIX : 0;
     return grow(p, dst, capacity * stride + prefix, extent(needed));
@@ -574,11 +587,11 @@ static bool transfer(Proof *p, Instruction *op) {
         return a->extent && make_list(p, dst, a->extent - 1, element_bytes(element(type)), true);
     case ROW_NEW:
         if (p->collections[op->dst].make == op) return collect(p, dst, p->collections + op->dst);
-        return make_rows(p, dst, (const RowLayout *)op->text, op->imm, false);
+        return make_rows(p, dst, (const RowLayout *)op->text, op->imm, false, plain_row_slot(p, op->dst));
     case ROW_CLEAR:
-        return replace_block(p, dst, (Slot){.layout = dst->layout, .extent = 1});
+        return replace_block(p, dst, (Slot){.layout = dst->layout, .extent = 1, .plain_row = dst->plain_row});
     case ROW_CLONE:
-        return a->extent && make_rows(p, dst, a->layout, a->extent - 1, true);
+        return a->extent && make_rows(p, dst, a->layout, a->extent - 1, true, plain_row_slot(p, op->dst));
     case ROW_ORDER:
         return a->extent && make_list(p, dst, a->extent - 1, sizeof(uint32_t), true);
     case ROW_GET: {
@@ -600,7 +613,7 @@ static bool transfer(Proof *p, Instruction *op) {
     case ROW_APPEND: case ROW_SET: case ROW_INSERT:
         for (int j = row_slots(op, 1); j; --j) forget(a + j - 1);
         if (p->collections[op->dst].append == op) return true;
-        return resize_list(p, dst, op->contract->type | LIST, op->op != ROW_SET);
+        return (op->op == ROW_SET && dst->plain_row) || resize_list(p, dst, op->contract->type | LIST, op->op != ROW_SET);
     case ROW_EXTEND:
         return a->extent && resize_list(p, dst, op->contract->type | LIST, a->extent - 1);
     case ROW_REMOVE:
@@ -614,7 +627,7 @@ static bool transfer(Proof *p, Instruction *op) {
         memset(dst, 0, sizeof(Slot) * (size_t)row_slots(op, 0));
         return true;
     case ROW_REVERSE: case ROW_SORT:
-        return resize_list(p, dst, op->contract->type | LIST, 0);
+        return dst->plain_row || resize_list(p, dst, op->contract->type | LIST, 0);
     case NEW_LIST:
         if (p->collections[op->dst].make == op) return collect(p, dst, p->collections + op->dst);
         return make_list(p, dst, list_reserve(op->imm), element_bytes(element(type)), false);
@@ -632,7 +645,7 @@ static bool transfer(Proof *p, Instruction *op) {
                           .spare = filled ? 0 : (uint32_t)count};
             return replace_block(p, dst, value);
         }
-        if (layout) return make_rows(p, dst, layout, count, filled);
+        if (layout) return make_rows(p, dst, layout, count, filled, false);
         if (string(type)) return make_text(p, dst, count, text_width(type), false);
         return make_list(p, dst, count, element_bytes(element(type)), filled);
     }
@@ -670,13 +683,13 @@ static bool transfer(Proof *p, Instruction *op) {
         // The old generic retained view did not; do not undercount the
         // live source and independent payload in static heap ceilings.
         if (op->row_slice_plan == SLICE_COPY)
-            return a->extent && make_rows(p, dst, a->layout, a->extent - 1, true);
+            return a->extent && make_rows(p, dst, a->layout, a->extent - 1, true, plain_row_slot(p, op->dst));
         if (op->slice_plan == SLICE_COPY)
             return a->extent && make_list(p, dst, a->extent - 1, element_bytes(element(type)), true);
         if (op->row_slice_plan == SLICE_BORROW || op->slice_plan == SLICE_BORROW)
-            return replace_block(p, dst, (Slot){.extent = a->extent, .layout = a->layout});
+            return replace_block(p, dst, (Slot){.extent = a->extent, .layout = a->layout, .plain_row = a->plain_row});
         forget(a);
-        *dst = (Slot){.extent = a->extent, .layout = a->layout};
+        *dst = (Slot){.extent = a->extent, .layout = a->layout, .plain_row = a->plain_row};
         return true;
     case CLONE:
         if (!a->extent) return false;
@@ -797,7 +810,7 @@ static Token *measure(Instance *i, HeapBound *bounds, Workspace *space) {
     Point *points = (Point *)(void *)space->data;
     Collection *loops = (Collection *)(void *)(points + positions);
     Slot *slots = (Slot *)(void *)(loops + i->slots);
-    Proof proof = {.bounds = bounds, .result = bounds + i->ordinal, .points = points,
+    Proof proof = {.bounds = bounds, .result = bounds + i->ordinal, .instance = i, .points = points,
                    .ready = (uint32_t *)(void *)(slots + (labels + 1) * i->slots),
                    .collections = loops, .remaining = PROOF_BYTES,
                    .slots = slots, .count = (unsigned)i->slots, .bytes = bytes, .positions = positions};

@@ -502,9 +502,9 @@ void native_report(Program *p, Instance *i) {
             name = "16-byte statically selected independent scalar snapshot";
         else if (op->op == VIEW && op->slice_plan == SLICE_BORROW && i->storage && i->storage[op->dst].borrowed_list)
             name = "16-byte statically selected borrowed scalar snapshot";
-        else if (op->op == VIEW && i->storage && i->storage[op->dst].borrowed_list)
+        else if (op->op == VIEW && !op->row_slice_plan && i->storage && i->storage[op->dst].borrowed_list)
             name = format("16-byte borrowed subview, static element width %u", i->storage[op->dst].slice_width);
-        else if (op->op == VIEW && i->storage && i->storage[op->dst].slice_home)
+        else if (op->op == VIEW && !op->row_slice_plan && i->storage && i->storage[op->dst].slice_home)
             name = i->storage[op->dst].packed ? "16-byte contiguous scalar slice, static element width" :
                    format("16-byte scalar slice, static element width %u", i->storage[op->dst].slice_width);
         if (p->arch == ARCH_AMD64 && i->storage) {

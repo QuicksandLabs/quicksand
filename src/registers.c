@@ -4417,7 +4417,7 @@ static bool snapshot_group_access(TextOrigin *groups, int slots, int first, int 
 }
 
 static bool snapshot_cfg_copy(Instance *fn, TextOrigin *groups, int destination, int source,
-                              Instruction *formation, size_t *remaining) {
+                              Instruction *formation, Instruction *deferred_drop, size_t *remaining) {
     size_t n = 0, m = 0;
     for (Instruction *op = fn->first; op; op = op->next) ++n;
     int *binding = allocate((size_t)fn->slots * sizeof(*binding));
@@ -4459,7 +4459,7 @@ static bool snapshot_cfg_copy(Instance *fn, TextOrigin *groups, int destination,
         }
         bool dropped = op->op == DROP && !(previous && cell_source_copy(previous) &&
             previous->a == op->dst && packed_owner_transfer(previous));
-        if (dropped && snapshot_operand_root(groups, fn->slots, op->dst) == source) source_write = true;
+        if (dropped && op != deferred_drop && snapshot_operand_root(groups, fn->slots, op->dst) == source) source_write = true;
         bool indirect = op->op == POINTER_SET ||
                         (op->op == INVOKE && op->callee->pointers && op->callee->pointers->writes);
         node->invalidates = source_write || slice_write || indirect;
@@ -4544,7 +4544,7 @@ static CellSlice *plan_cell_slices(Instance *fn, TextOrigin *groups, bool *valid
         size_t remaining = (size_t)budget * 16;
         for (size_t k = 0; k < count; ++k) {
             int j = selected[k];
-            if (!plans[j].copy) plans[j].copy = snapshot_cfg_copy(fn, groups, j, plans[j].source, NULL, &remaining);
+            if (!plans[j].copy) plans[j].copy = snapshot_cfg_copy(fn, groups, j, plans[j].source, NULL, NULL, &remaining);
         }
         return plans;
     }
@@ -5745,6 +5745,69 @@ static NativeOrder native_order_plan(Instance *fn, TextOrigin *rows) {
     return plan;
 }
 
+/* On a simple local view, the front-end may have emitted DROP at
+ * the owner's last direct read even though the view is still live.
+ * Prove that the allocation can instead live to the final view DROP.
+ * No source mutation, rebind or escaping use is permitted in between;
+ * the old retained-reference implementation kept exactly this lifetime. */
+static RowLoanEnd row_snapshot_anchor(Instance *fn, TextOrigin *groups, Instruction *view,
+                                      int source, int destination) {
+    RowLoanEnd plan = {0};
+    // Do not move a destruction point also being considered by a
+    // distinct retained-reference elimination in the same owner group.
+    for (Instruction *op = fn->first; op; op = op->next)
+        if (row_owner_copy(op) && !packed_owner_transfer(op) &&
+            (text_origin_root(groups, op->a) == source || text_origin_root(groups, op->dst) == source))
+            return plan;
+    size_t pc = 0, first = 0, last = 0, source_drop = 0;
+    bool straight = true;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        if (op->op == LABEL) op->target->position = pc;
+        if (op == view) { first = pc; continue; }
+        bool dst = snapshot_group_access(groups, fn->slots, op->dst, argument_outputs(op), destination);
+        bool a = snapshot_group_access(groups, fn->slots, op->a, argument_inputs(op), destination);
+        int bn = op->op == VIEW ? 2 : op->op == DB_WRITE ? (int)op->imm :
+                 op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+        int cn = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+        bool other = snapshot_group_access(groups, fn->slots, op->b, bn, destination) ||
+                     snapshot_group_access(groups, fn->slots, op->c, cn, destination);
+        if (!dst && !a && !other) continue;
+        if (!first || other) return (RowLoanEnd){0};
+        if (dst && !a && op->op == DROP) plan.loan_drop = op;
+        else if ((a && !dst && (op->op == LENGTH || op->op == CHECK_INDEX || op->op == ROW_GET)) ||
+                 (dst && a && row_owner_copy(op))) plan.loan_drop = NULL;
+        else return (RowLoanEnd){0};
+        last = pc;
+    }
+    if (!first || !last || !plan.loan_drop) return (RowLoanEnd){0};
+    pc = 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        bool inside = pc > first && pc < last;
+        if (!inside && op != view && op->target && op->op != LABEL &&
+            op->target->position > first && op->target->position < last) return (RowLoanEnd){0};
+        if (!inside) continue;
+        if (op->op == LABEL || (op->target && !op->reasons)) straight = false;
+        if (op->pins || op->resource || op->tail || op->profile != view->profile ||
+            op->op == POINTER_SET || (op->callee && op->callee->pointers && op->callee->pointers->writes)) return (RowLoanEnd){0};
+        bool dst = snapshot_group_access(groups, fn->slots, op->dst, argument_outputs(op), source);
+        bool a = snapshot_group_access(groups, fn->slots, op->a, argument_inputs(op), source);
+        if (dst && !a && op->op == DROP && op->dst == view->a && straight && !plan.source_drop &&
+            !op->target && !op->reasons && !op->inactive) {
+            plan.source_drop = op;
+            source_drop = pc;
+            continue;
+        }
+        if (dst || (a && (source_drop || (op->op != LENGTH && op->op != CHECK_INDEX && op->op != ROW_GET)))) return (RowLoanEnd){0};
+        if (source_drop && (op->op == FINISH || op->op == PROPAGATE ||
+            (op->target && op->op != LABEL && !op->reasons &&
+             (op->target->position <= first || op->target->position >= last)))) return (RowLoanEnd){0};
+    }
+    if (!plan.source_drop) return (RowLoanEnd){0};
+    return plan;
+}
+
 static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget, bool allow_views) {
     if (fn->resources || fn->needs_cleanup || fn->receiver_result || fn->pin_slots ||
         fn->external_imports || fn->external_variant || fn->function->inlining == INLINE_CALL) return;
@@ -5778,11 +5841,14 @@ static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget,
     Instruction **views = NULL;
     unsigned char *view_kind = NULL;
     int *anchors = NULL;
+    RowLoanEnd *snapshot_ends = NULL;
     if (allow_views) {
         if (fn->has_handlers) return;
         views = allocate((size_t)fn->slots * sizeof(*views));
         view_kind = allocate((size_t)fn->slots);
         anchors = allocate((size_t)fn->slots * sizeof(*anchors));
+        snapshot_ends = allocate((size_t)fn->slots * sizeof(*snapshot_ends));
+        unsigned *children = allocate((size_t)fn->slots * sizeof(*children));
         bool any = false;
         for (Instruction *op = fn->first; op; op = op->next) {
             if (op->op != VIEW || !text_origin_marked(groups, op->a)) continue;
@@ -5791,6 +5857,7 @@ static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget,
             // statically known source shape.
             if (source == root || layouts[root] || !layouts[source]) return;
             views[root] = op;
+            ++children[source];
             layouts[root] = layouts[source];
             groups[root].whole = true;
             any = true;
@@ -5807,7 +5874,12 @@ static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget,
             if (views[source] && !view_kind[source]) return;
             int anchor = view_kind[source] == SLICE_BORROW ? anchors[source] : op->a;
             int anchor_root = text_origin_root(groups, anchor);
-            bool copy = snapshot_cfg_copy(fn, groups, root, anchor_root, op, &remaining);
+            if (!views[source] && children[source] == 1 && !children[root] && instructions <= remaining / 3) {
+                remaining -= 3 * instructions;
+                snapshot_ends[root] = row_snapshot_anchor(fn, groups, op, source, root);
+            }
+            bool copy = snapshot_cfg_copy(fn, groups, root, anchor_root, op, snapshot_ends[root].source_drop, &remaining);
+            if (copy) snapshot_ends[root] = (RowLoanEnd){0};
             view_kind[root] = copy ? SLICE_COPY : SLICE_BORROW;
             anchors[root] = copy ? op->dst : anchor;
         }
@@ -5874,6 +5946,17 @@ static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget,
             }
         }
         return;
+    }
+    if (snapshot_ends) for (int j = 1; j < fn->slots; ++j) {
+        Instruction *drop = snapshot_ends[j].source_drop, *after = snapshot_ends[j].loan_drop;
+        if (!drop) continue;
+        Instruction **link = &fn->first;
+        while (*link && *link != drop) link = &(*link)->next;
+        if (!*link) fatal("lost statically extended row slice source");
+        *link = drop->next;
+        drop->next = after->next;
+        after->next = drop;
+        if (fn->last == after) fn->last = drop;
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
         if (!loans[j] || !ends[j].source_drop) continue;
