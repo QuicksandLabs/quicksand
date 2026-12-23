@@ -75,10 +75,13 @@ void read_field(Check *s, Token *site, Ref field) {
 }
 
 void store_field(Check *s, Token *site, Variable *root, Ref base, Ref dest, Ref input) {
+    if (string(dest.type) && !text_view_type(dest.type) && text_view_type(input.type))
+        error(site, "string view cannot be stored in a whole string field; use copy(view)");
     uint64_t mask = 0;
     if (root == s->receiver && base.slot == root->ref.slot && base.type == root->ref.type &&
         is_constructor(s->instance->function)) mask = field_bit(root, dest);
     while (root->owner) root = root->owner;
+    inherit_text_view_origins(&root->ref, input);
     emit(s, site, MUTATE_BINDING, root->ref.slot, 0, 0, mask);
     emit(s, site, COPY, dest.slot, input.slot, 0, input.type);
 }

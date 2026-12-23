@@ -43,6 +43,9 @@ static void protect_iteration(Check *s, Token *site, int base, unsigned depth, L
 static void write_element(Check *s, Token *t, Ref base, Ref item, int index, unsigned flags, unsigned outcomes) {
     if ((item.type & LIST) || row_record(base.type)) protect_iteration(s, t, base.slot, 1, NULL);
     if (string(base.type)) require_text_access(s, t, base, TEXT_WRITE);
+    else if ((base.type & LIST) && string(element(base.type)) &&
+             !text_view_type(element(base.type)) && item.text_view)
+        error(t, "string view cannot be stored in a whole string list; use copy(view)");
     emit(s, t, MUTATE_BINDING, base.slot, 0, 0, 0);
     Instruction *store = row_record(base.type) ? row_update(s, t, base, SET, item.slot, index, flags) :
                          emit(s, t, SET, base.slot, item.slot, index, list_info(base.type) | flags);
@@ -83,6 +86,7 @@ static void set_element(Check *s, Node *n, Variable *var, bool stream) {
     }
     Ref item = row && n->kind == ASSIGN ? row_value(s, n->b, old.type) : assign_operand(s, n, old);
     var->borrowed = previous;
+    if ((base.type & LIST) && item.text_view) inherit_text_view_origins(&var->ref, item);
     ParallelLoop *parallel = s->instance->function->parallel;
     if (parallel && parallel->output && var->name == parallel->output) {
         if (relative || stream || place->b->kind != IDENT || !is(place->b->token, parallel->index->text) ||
@@ -98,7 +102,7 @@ static void set_element(Check *s, Node *n, Variable *var, bool stream) {
 
 void store_value(Check *s, Variable *var, Token *name, Node *source, Ref v) {
     if (string(v.type)) {
-        if (var->ref.text_view && !v.text_view) error(name, "reassignment changes a string view binding; use a separate whole string");
+        if (var->ref.text_view && !v.text_view && !text_view_type(v.type)) error(name, "reassignment changes a string view binding; use a separate whole string");
         if (v.text_view && var->ref.access != TEXT_READ)
             error(name, "string views are immutable; use copy(view)");
         if (!v.text_view) var->ref.text_owner = v.text_owner;
@@ -106,7 +110,14 @@ void store_value(Check *s, Variable *var, Token *name, Node *source, Ref v) {
             var->ref.text_view = true;
             var->ref.text_owner = v.text_owner;
             var->ref.text_epoch = v.text_epoch;
+            var->ref.text_origins = v.text_origins;
         }
+    }
+    if (v.contains_views || var->ref.contains_views) {
+        var->ref.contains_views = v.contains_views;
+        var->ref.text_owner = v.text_owner;
+        var->ref.text_epoch = v.text_epoch;
+        var->ref.text_origins = v.text_origins;
     }
     if (pointer_type(v.type)) pointer_binding(s, name, var, v);
     if (source && s->loans && !var->owner && !var->path && !var->collection)
@@ -311,6 +322,7 @@ static void set_nested(Check *s, Node *n, bool stream) {
         fallible(s, emit(s, t, access, old.slot, place.target.slot, index.slot, list_info(place.target.type) | flags), PANIC);
     }
     Ref item = assign_operand(s, n, old);
+    inherit_text_view_origins(&place.root->ref, item);
     mutate_list(s, t, &place, SET, item.slot, index.slot, flags | (stream ? STREAM_STORE : 0), ERROR | PANIC);
 }
 
@@ -565,11 +577,13 @@ static bool return_statement(Check *s, Node *n) {
     } else {
         if (f->test) error(n->token, "test cannot return a value");
         if (f->result_access) require_text_access(s, n->token, result, f->result_access);
-        if (string(result.type)) {
+        if (string(result.type) || result.contains_views) {
             s->instance->result_text_view |= result.text_view;
             int slot = 1;
             for (int j = 0; j < f->count && j < 64; ++j) {
                 if (slot == result.text_owner) s->instance->text_result_aliases |= UINT64_C(1) << j;
+                for (TextViewOrigin *at = result.text_origins; at; at = at->next)
+                    if (slot == at->owner) s->instance->text_result_aliases |= UINT64_C(1) << j;
                 slot += value_slots(s->instance->args[j]);
             }
         }

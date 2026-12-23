@@ -18,6 +18,24 @@ int slots(Check *s, Token *t, int count) {
     return slot;
 }
 
+static uint64_t physical_operation_type(Opcode op, uint64_t imm) {
+    switch (op) {
+    case CLONE:
+        if ((imm & ~(uint64_t)(255 | LIST_LEVELS)) == 0) return physical_text_leaf((Type)imm);
+        return imm;
+    case PRINT: case DISPLAY: case TRANSCODE: case GET: case CHECK_INDEX: case SET:
+    case VIEW: case NEW_LIST: case APPEND: case EXTEND: case INSERT: case REMOVE:
+    case POP: case SORT: case REVERSE: case FIND: case COUNT: case REDUCE:
+    case COMPARE: case IF_COMPARE: case SUBSTRING: case PREFETCH: case ARRAY_STORAGE:
+    case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT:
+        return (imm & ~UINT64_C(255)) | (physical_text_leaf((Type)imm & 255) & 255);
+    case STRING_OP:
+        return (imm & ~UINT64_C(0xff00)) | ((uint64_t)(physical_text_leaf((Type)(imm >> 8) & 255) & 255) << 8);
+    default:
+        return imm;
+    }
+}
+
 Instruction *emit(Check *s, Token *t, Opcode op, int dst, int a, int b, uint64_t imm) {
     if (op == COPY && dst && a && imm >= 256 && s->instance->pointers)
         copy_pointers(s, t, dst, a, (Type)imm);
@@ -42,7 +60,7 @@ Instruction *emit(Check *s, Token *t, Opcode op, int dst, int a, int b, uint64_t
     i->dst = dst;
     i->a = a;
     i->b = b;
-    i->imm = imm;
+    i->imm = physical_operation_type(op, imm);
     if (s->exclusive && op < KEEP_ALIVE && !row_operation(i)) observe_access(s, i);
     if (s->encoding) check_encoding(s, i);
     if (s->guards && (op == INVOKE || op == DB_WRITE || op == DB_BEGIN))
@@ -137,15 +155,15 @@ bool captured_name(Check *s, Token *name) {
     return false;
 }
 
-static void observe_text_view(Check *s, Variable *view, Token *site) {
-    if (!view->ref.text_view || !view->ref.text_owner) return;
+static void observe_text_origin(Check *s, Variable *view, Token *site, uint16_t source, unsigned epoch) {
+    if (!source) return;
     for (Variable *owner = s->vars; owner; owner = owner->next) {
-        if (owner == view || owner->ref.slot != view->ref.text_owner) continue;
-        if (owner->written_at > view->ref.text_epoch)
+        if (owner == view || owner->ref.slot != source) continue;
+        if (owner->written_at > epoch)
             error(site, "string view '%s' cannot be used after its source '%s' changed; copy(view) first",
                   view->name->text, owner->name->text);
         for (Loop *loop = s->loop; loop; loop = loop->outer) {
-            if (view->ref.text_epoch > loop->entry_clock) continue;
+            if (epoch > loop->entry_clock) continue;
             bool outside = false;
             for (Variable *at = loop->scope; at; at = at->next)
                 if (at == view) { outside = true; break; }
@@ -155,11 +173,18 @@ static void observe_text_view(Check *s, Variable *view, Token *site) {
                 if (read->owner == owner) { found = true; break; }
             if (found) continue;
             TextViewRead *read = allocate(sizeof(*read));
-            *read = (TextViewRead){loop->text_reads, site, owner, view->ref.text_epoch};
+            *read = (TextViewRead){loop->text_reads, site, owner, epoch};
             loop->text_reads = read;
         }
         return;
     }
+}
+
+void observe_text_view(Check *s, Variable *view, Token *site) {
+    if (!view->ref.text_view && !view->ref.contains_views) return;
+    observe_text_origin(s, view, site, view->ref.text_owner, view->ref.text_epoch);
+    for (TextViewOrigin *origin = view->ref.text_origins; origin; origin = origin->next)
+        observe_text_origin(s, view, site, origin->owner, origin->epoch);
 }
 
 void finish_text_view_loop(Loop *loop) {
@@ -372,8 +397,9 @@ Ref join_result(Check *s, Join *join, Token *t, Type taint) {
         else if (borrowed_record(type)) join_borrowed(s, t, result, arm->value);
         else if (string(type) && arm->value.text_view) {
             if (!result.text_view) result = immutable_text_view(s, result, arm->value);
-            else if (result.text_owner != arm->value.text_owner) result.text_owner = 0;
+            else inherit_text_view_origins(&result, arm->value);
         }
+        if (arm->value.contains_views) inherit_text_view_origins(&result, arm->value);
         Instruction *store = arm->store;
         store->dst = join->condition ? slots(s, t, 1) : dst;
         if (!arm->literal) merge_value(store, type);

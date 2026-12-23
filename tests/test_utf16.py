@@ -96,7 +96,7 @@ raw("a\\xc2\\x85b\\xe2\\x80\\xa8c\\nd")
     def test_unicode_lines_ownership_and_failure(self):
         self.output("""
 mut growable(utf8) text = "a\u0085b\u2028c"
-let parts = text.lines()
+let parts = [copy(part) for part in text.lines()]
 text[0] = 'X'
 text += "!"
 print(parts.join("|"), text)

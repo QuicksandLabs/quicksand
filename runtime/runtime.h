@@ -1,6 +1,8 @@
 #ifndef QS_RUNTIME_H
 #define QS_RUNTIME_H
 
+#define QS_RUNTIME_PHYSICAL_TYPES 1
+
 #include "numeric.h"
 #include "heap_layout.h"
 #include "row_layout.h"

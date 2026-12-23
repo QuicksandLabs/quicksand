@@ -114,7 +114,11 @@ Type type_concrete_join(Type a, Type b, Token *where) {
         error(where, "cannot combine indexed and direct pointer results");
     if (!a || a == NEVER) return b;
     if (!b || b == NEVER) return a;
-    if ((a | b) & TAINT) return type_concrete_join(unqualified(a), unqualified(b), where) | TAINT;
+    if ((a | b) & TAINT) return type_concrete_join(a & ~TAINT, b & ~TAINT, where) | TAINT;
+    if (string(a) && string(b) && (text_view_type(a) || text_view_type(b))) {
+        Type common = type_concrete_join(whole_text_type(a), whole_text_type(b), where);
+        return immutable_text_type(common);
+    }
     if (type_concrete_subtype(a, b)) return b;
     if (type_concrete_subtype(b, a)) return a;
     if (integer(a) && integer(b)) {
@@ -624,7 +628,7 @@ static Type text_method_representation(TypeSolver *s, const TypeOperation *op, T
         type_reason_add(s, op->evaluation, 1u << E_MEMORY);
         type_effect_add(s, op->evaluation, 1u << EFFECT_ALLOC, false);
     }
-    return edge ? BOOL | (receiver & TAINT) : receiver;
+    return edge ? BOOL | (receiver & TAINT) : trim ? immutable_text_type(receiver) : whole_text_type(receiver);
 }
 
 static Type list_mutation_representation(TypeSolver *s, const TypeOperation *op, Type receiver, bool constrain) {
@@ -883,7 +887,7 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
     bool right_scalar = integer(right) || floating(right) || unqualified(right) == BOOL;
     if (!left_scalar || (op->binary && !right_scalar)) {
         if (op->binary && string(left) && string(right)) {
-            if (op->op == ADD) return type_concrete_join(left, right, op->site);
+            if (op->op == ADD) return whole_text_type(type_concrete_join(left, right, op->site));
             if (op->op >= EQ && op->op <= GE) {
                 Type comparable = type_concrete_join(left, right, op->site);
                 return BOOL | (comparable & TAINT);
@@ -1313,7 +1317,7 @@ static void solve_slice(TypeSolver *s, TypeTermId source, TypeTermId target, Tok
         unsupported(site, "this sliced sequence in principal inference");
     TypeTermId result = slice->result;
     slice->indexed = true;
-    TypeTermId storage = type_freeze_shape(s, source, site);
+    TypeTermId storage = string(type) ? type_atom(s, immutable_text_type(type), site) : type_freeze_shape(s, source, site);
     type_require_subtype(s, storage, result, site);
 }
 
@@ -1555,6 +1559,12 @@ static void solve_copy_effect(TypeSolver *s, TypeTermId source, TypeTermId targe
     TypeTerm value = *type_term(s, source);
     EffectRowId effects = type_term(s, target)->effects;
     s->nodes[target].term.indexed = true;
+    if (s->nodes[target].term.exact_result) {
+        TypeTermId result = s->nodes[target].term.result;
+        TypeTermId actual = (value.kind == ATOM_SHAPE || value.kind == LITERAL_SHAPE) && text_view_type(value.atom)
+                            ? type_atom(s, whole_text_type(value.atom), site) : type_freeze_shape(s, source, site);
+        type_require_subtype(s, actual, result, site);
+    }
     if (value.kind == TUPLE_SHAPE) {
         for (unsigned j = 0; j < value.count; ++j)
             type_require_copy(s, type_arguments_of(&value)[j], effects, site);
@@ -2406,6 +2416,17 @@ void type_require_copy(TypeSolver *s, TypeTermId operand, EffectRowId effects, T
     s->nodes[id].term.field = site;
     s->nodes[id].term.effects = effects;
     type_require_subtype(s, operand, id, site);
+}
+
+TypeTermId type_copy_result(TypeSolver *s, TypeTermId operand, EffectRowId effects, Token *site) {
+    TypeTermId result = type_variable(s, site);
+    TypeTermId id = shape(s, COPY_EFFECT_SHAPE, site);
+    s->nodes[id].term.field = site;
+    s->nodes[id].term.effects = effects;
+    s->nodes[id].term.exact_result = true;
+    s->nodes[id].term.result = result;
+    type_require_subtype(s, operand, id, site);
+    return result;
 }
 
 void type_require_layout(TypeSolver *s, TypeTermId operand, Token *site) {

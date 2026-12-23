@@ -45,6 +45,7 @@ static void allocation(Check *s, Token *t) {
 Ref transcode(Check *s, Token *t, Ref v, Type type) {
     type |= v.type & TAINT;
     if (type == v.type) return v;
+    if (wide_string(type) && wide_string(v.type)) return convert(s, t, v, type, false);
     bool wide = wide_string(type);
     bool ascii = unqualified(type) == ASCII;
     if (v.known && !s->unevaluated) {
@@ -118,7 +119,7 @@ Ref text_addition(Check *s, Node *n, Type expected) {
     chain->operator = parent;
     s->chain = prev;
     if (nested || !chain->count) return result;
-    return concatenate(s, n->token, chain->values, (int)chain->count, result.type, s->growing == n);
+    return concatenate(s, n->token, chain->values, (int)chain->count, whole_text_type(result.type), s->growing == n);
 }
 
 Ref materialize_text(Check *s, Token *t, Ref a) {
@@ -263,7 +264,7 @@ Ref interpolate(Check *s, Node *n) {
     int count = (int)parts.count;
     int base = arguments(s, n->token, parts.values, count);
     char *types = allocate(parts.count);
-    for (int j = 0; j < count; ++j) types[j] = (char)parts.values[j].type;
+    for (int j = 0; j < count; ++j) types[j] = (char)physical_text_leaf(parts.values[j].type);
     int dst = slots(s, n->token, 1);
     size_t blocks = fixed ? (capacity + 15) / 16 : 0;
     Instruction *op = emit(s, n->token, TEXT_FORMAT, dst, base, 0, parts.count | (blocks << 16));
@@ -279,6 +280,7 @@ Ref interpolate(Check *s, Node *n) {
 }
 
 Ref text_sum(Check *s, Token *t, Ref a, Ref b, Type type) {
+    type = whole_text_type(type);
     if (s->chain && s->chain->operator == t) {
         if (!s->chain->count) add_part(s->chain, a);
         add_part(s->chain, b);
@@ -310,7 +312,9 @@ Ref text_product(Check *s, Token *t, Ref a, Ref b, bool grow) {
             if (grow) return reference(text.slot, type);
             int dst = slots(s, t, 1);
             emit(s, t, COPY, dst, text.slot, 0, type);
-            return reference(dst, type);
+            Ref result = reference(dst, type);
+            inherit_text_view_origins(&result, text);
+            return result;
         }
     }
     if (text.known && count.known && !s->unevaluated) {
@@ -337,12 +341,42 @@ Ref text_product(Check *s, Token *t, Ref a, Ref b, bool grow) {
     return reference(dst, type);
 }
 
+static void add_text_origin(Ref *result, uint16_t owner, unsigned epoch) {
+    if (!owner) return;
+    if (!result->text_owner) {
+        result->text_owner = owner;
+        result->text_epoch = epoch;
+        return;
+    }
+    if (result->text_owner == owner) {
+        if (result->text_epoch > epoch) result->text_epoch = epoch;
+        return;
+    }
+    for (TextViewOrigin *at = result->text_origins; at; at = at->next)
+        if (at->owner == owner && at->epoch <= epoch) return;
+    TextViewOrigin *origin = allocate(sizeof(*origin));
+    *origin = (TextViewOrigin){result->text_origins, owner, epoch};
+    result->text_origins = origin;
+}
+
+void inherit_text_view_origins(Ref *result, Ref source) {
+    if (!source.text_view && !source.contains_views) return;
+    if (!result->text_view) result->contains_views = true;
+    add_text_origin(result, source.text_owner, source.text_epoch);
+    for (TextViewOrigin *at = source.text_origins; at; at = at->next)
+        add_text_origin(result, at->owner, at->epoch);
+}
+
 Ref immutable_text_view(Check *s, Ref result, Ref source) {
     if (!string(result.type)) return result;
+    result.type = immutable_text_type(result.type);
     result.text_view = true;
     result.access = TEXT_READ;
-    result.text_owner = source.text_owner ? source.text_owner : (uint16_t)source.slot;
-    result.text_epoch = source.text_view ? source.text_epoch : s->write_clock;
+    if (source.text_view) inherit_text_view_origins(&result, source);
+    else {
+        result.text_owner = source.text_owner ? source.text_owner : (uint16_t)source.slot;
+        result.text_epoch = s->write_clock;
+    }
     return result;
 }
 

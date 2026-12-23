@@ -132,6 +132,7 @@ TypeTermId type_table_shape(TypeSolver *s, TypeTermId key, TypeTermId item, bool
 void type_check_indexes(TypeSolver *s, bool concrete);
 void type_require_layout(TypeSolver *s, TypeTermId operand, Token *site);
 void type_require_copy(TypeSolver *s, TypeTermId operand, EffectRowId effects, Token *site);
+TypeTermId type_copy_result(TypeSolver *s, TypeTermId operand, EffectRowId effects, Token *site);
 void type_require_printable(TypeSolver *s, TypeTermId operand, Module *scope, Token *site);
 void type_require_capture_write(TypeSolver *s, TypeTermId operand, Token *site);
 bool type_plain_list(Type type);

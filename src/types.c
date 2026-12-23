@@ -13,7 +13,7 @@ static const char *const names[] = {
 
 Type type_name(const char *name) {
     switch (*name) {
-    case 'a': return !strcmp(name, "ascii") ? ASCII : UNKNOWN;
+    case 'a': return !strcmp(name, "ascii") ? ASCII : !strcmp(name, "ascii_view") ? ASCII_VIEW : UNKNOWN;
     case 'b': return !strcmp(name, "bool") ? BOOL : UNKNOWN;
     case 'c': return !strcmp(name, "char") ? U8 : UNKNOWN;
     case 'd': return !strcmp(name, "double") ? F64 : vector_name(name);
@@ -23,12 +23,15 @@ Type type_name(const char *name) {
     case 'v': return !strcmp(name, "void") ? VOID : UNKNOWN;
     case 's':
         if (!strcmp(name, "str")) return STR;
+        if (!strcmp(name, "str_view")) return STR_VIEW;
         if (!strcmp(name, "short")) return I16;
         if (!strcmp(name, "size_t")) return U64;
         break;
     case 'u':
         if (!strcmp(name, "utf8")) return UTF8;
         if (!strcmp(name, "utf16")) return UTF16;
+        if (!strcmp(name, "utf8_view")) return UTF8_VIEW;
+        if (!strcmp(name, "utf16_view")) return UTF16_VIEW;
         if (!strcmp(name, "uint8")) return U8;
         if (!strcmp(name, "uint16")) return U16;
         if (!strcmp(name, "uint32")) return U32;
@@ -76,7 +79,8 @@ const char *type_string(Type t) {
                       t & CONST_POINTER ? "const " : "", type_string(pointee(t)), t & OPTIONAL_POINTER ? "?" : "");
     if (t & SIZE_ARGUMENT) return format("%u", t & ~SIZE_ARGUMENT);
     if ((t & TYPE_VARIABLE) || open_table(t)) return pattern_name(NULL, t);
-    if (t & TAINT) return format("tainted %s", type_string(unqualified(t)));
+    if (t & TAINT) return format("tainted %s", type_string(t & ~TAINT));
+    if (text_view_type(t)) return format("%s_view", type_string(whole_text_type(t)));
     if (table_type(t)) {
         const char *key = type_string(table_key(t));
         if (table_item(t)) return format("%s(%s, %s)", t & FLAT_TABLE ? "FlatDict" : "dict", key,
@@ -250,7 +254,11 @@ Ref convert(Check *s, Token *t, Ref v, Type target, bool cast) {
         (string(v.type) && string(target) && type_concrete_subtype(v.type, target))) {
         if (record(target) && !record(target)->count && !record(target)->view_of &&
             unqualified(v.type) != unqualified(target)) return constant(s, t, target, 0);
-        if (string(target) && unqualified(v.type) != unqualified(target)) v.access = TEXT_READ;
+        if (string(target)) {
+            if (unqualified(v.type) != unqualified(target)) v.access = TEXT_READ;
+            if (v.text_view || text_view_type(v.type)) target = immutable_text_type(target);
+            if (text_view_type(target) && !v.text_view) return immutable_text_view(s, reference(v.slot, target), v);
+        }
         v.type = target;
         return v;
     }

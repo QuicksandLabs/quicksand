@@ -124,7 +124,9 @@ void bind_reverse_iterator(Check *s, Node *assignment) {
     state->item = state->result = element(base.type);
     state->index = reference(slots(s, name, 1), I64);
     emit(s, name, LENGTH, state->index.slot, state->sequence.slot, 0, 0);
-    Variable *variable = declare(s, name, reference(state->sequence.slot, UNKNOWN), true);
+    Ref binding = reference(state->sequence.slot, UNKNOWN);
+    inherit_text_view_origins(&binding, state->sequence);
+    Variable *variable = declare(s, name, binding, true);
     variable->generator = state;
     emit(s, name, WRITE_BINDING, variable->ref.slot, 0, 0, 0);
 }
@@ -138,12 +140,14 @@ static Ref pull_reverse(Check *s, Token *site, StoredGenerator *state, Label *em
                         .index = (uint16_t)state->index.slot,
                         .collection_type = state->sequence.type,
                         .ref = reference(0, state->item)};
+    inherit_text_view_origins(&element.ref, state->sequence);
     return iteration_item(s, site, &element);
 }
 
 static Ref pull_generator(Check *s, Token *site, Variable *variable, Label *empty) {
     StoredGenerator *state = variable->generator;
     variable->used = true;
+    observe_text_view(s, variable, site);
     emit(s, site, READ_BINDING, 0, variable->ref.slot, 0, 0);
     if (state->sequence.slot) return pull_reverse(s, site, state, empty);
     Node *generator = state->expression;

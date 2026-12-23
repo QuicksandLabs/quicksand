@@ -297,9 +297,24 @@ const char *record_name(Record *r) {
     return (char *)b.data;
 }
 
+static bool contains_text_views(Type type, unsigned depth) {
+    if (depth == MAX_DEPTH) return true;
+    if (text_view_type(list_leaf(type))) return true;
+    Record *r = record(list_leaf(type));
+    if (!r) return false;
+    for (int j = 0; j < r->count; ++j)
+        if (contains_text_views(r->fields[j].type, depth + 1)) return true;
+    return false;
+}
+
+bool type_contains_text_views(Type type) {
+    return contains_text_views(type, 0);
+}
+
 Ref field_ref(Ref v, Field field) {
     Ref result = reference(v.slot + field.offset, field.type | (v.type & TAINT));
     result.shape = field.shape;
+    if (type_contains_text_views(result.type)) inherit_text_view_origins(&result, v);
     return result;
 }
 
@@ -371,6 +386,7 @@ Ref snapshot(Check *s, Token *name, Ref input, bool clone) {
     if (clone && input.shape) {
         Ref copy = fixed_copy(s, name, input, input.shape);
         if (string(copy.type)) {
+            copy.type = whole_text_type(copy.type);
             copy.access = TEXT_WRITE;
             copy.text_view = false;
             copy.text_owner = 0;
@@ -382,8 +398,9 @@ Ref snapshot(Check *s, Token *name, Ref input, bool clone) {
     if (clone && linear(input.type)) error(name, "cannot copy a linear value");
     if (clone && string(input.type)) {
         int dst = slots(s, name, 1);
-        fallible(s, emit(s, name, CLONE, dst, input.slot, 0, input.type), ERROR);
-        Ref result = reference(dst, input.type);
+        Type whole = whole_text_type(input.type);
+        fallible(s, emit(s, name, CLONE, dst, input.slot, 0, whole), ERROR);
+        Ref result = reference(dst, whole);
         result.access = TEXT_GROW;
         return result;
     }
@@ -555,6 +572,8 @@ Ref aggregate(Check *s, Node *n, Record *r) {
         } else if (shape) v = fixed_value(s, arg->a, expected, shape, ROW_DEFAULT);
         else v = value(s, arg->a, expected);
         if (infer) check_argument(s, model, j, v.type, bindings, arg->token);
+        if (!infer && expected && string(expected) && !text_view_type(expected) && text_view_type(v.type))
+            error(arg->token, "string view cannot be stored in a whole string field; use copy(view)");
         if (record(v.type) && record(v.type)->capability)
             error(arg->token, "cannot store a scoped capability in an aggregate");
         if (!provided) ++count;
@@ -591,6 +610,7 @@ Ref aggregate(Check *s, Node *n, Record *r) {
         emit(s, t, COPY, dst + r->fields[j].offset, v.slot, 0, v.type);
     }
     Ref object = reference(dst, r->type);
+    for (int j = prefix; j < count; ++j) inherit_text_view_origins(&object, values[j]);
     if (r->constrained) check_object(s, t, object, values);
     return object;
 }

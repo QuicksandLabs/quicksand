@@ -111,6 +111,7 @@ enum {
     F32, F64, ASCII, UTF8, STR, NEVER, UNION_SLOT,
     VF2, VF3, VF4, VF8, VD2, VD3, VD4, VI2, VI3, VI4, VM2, VM3, VM4, VM8,
     VF16 = 50, VD8, VM16, ATOMIC_REF,
+    ASCII_VIEW, UTF8_VIEW, STR_VIEW, UTF16_VIEW,
     WRAP = 32, UTF16 = WRAP | STR, LIST = 64, TAINT = 128
 };
 
@@ -331,8 +332,36 @@ static inline unsigned list_reserve(unsigned info) {
     return (info & ~LIST_LEVELS) >> 8;
 }
 
+static inline bool text_view_type(Type type) {
+    Type raw = type & ~TAINT;
+    return raw >= ASCII_VIEW && raw <= UTF16_VIEW;
+}
+
+static inline Type whole_text_type(Type t) {
+    Type raw = t & ~TAINT;
+    if (raw == UTF16_VIEW) return UTF16 | (t & TAINT);
+    if (raw >= ASCII_VIEW && raw <= STR_VIEW) return (ASCII + raw - ASCII_VIEW) | (t & TAINT);
+    return t;
+}
+
+static inline Type physical_text_leaf(Type t) {
+    Type leaf = t & (255u & ~LIST);
+    return (t & ~(255u & ~LIST)) | whole_text_type(leaf);
+}
+
+static inline Type immutable_text_type(Type t) {
+    Type raw = whole_text_type(t) & ~TAINT;
+    if (raw == UTF16) return UTF16_VIEW | (t & TAINT);
+    if (raw >= ASCII && raw <= STR) return (ASCII_VIEW + raw - ASCII) | (t & TAINT);
+    return t;
+}
+
 static inline Type unqualified(Type t) {
+#ifdef QS_RUNTIME_PHYSICAL_TYPES
     return t & ~TAINT;
+#else
+    return whole_text_type(t) & ~TAINT;
+#endif
 }
 
 static inline bool vector_type(Type t) {
@@ -355,7 +384,7 @@ static inline int vector_lanes(Type t) {
     static const int lanes[] = {2, 3, 4, 8, 2, 3, 4, 2, 3, 4, 2, 3, 4, 8};
     Type base = unqualified(t);
     if (base >= VF16) return base == VD8 ? 8 : 16;
-    return lanes[base - VF2];
+    return base >= VF2 && base <= VM8 ? lanes[base - VF2] : 0;
 }
 
 static inline unsigned vector_bytes(Type t) {

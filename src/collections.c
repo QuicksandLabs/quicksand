@@ -95,6 +95,7 @@ Ref literal_list(Check *s, Node *n, Type expected, uint32_t shape, uint8_t polic
     }
     for (int i = 0; i < count; ++i) {
         Ref item = convert(s, n->token, items[i], ty, false);
+        inherit_text_view_origins(&result, item);
         if (row) row_instruction(s, n->token, row, ROW_APPEND, result.slot, item.slot, 0, 0);
         else {
             Instruction *add = emit(s, n->token, APPEND, result.slot, item.slot, 0, list_info(list));
@@ -136,7 +137,9 @@ Ref collection(Check *s, Node *n, Type expected) {
         int dst = slots(s, n->token, 1);
         unsigned flags = list_info(base.type) | (relative ? RELATIVE : 0);
         fallible(s, emit(s, n->token, GET, dst, base.slot, index.slot, flags), PANIC);
-        return reference(dst, element(base.type));
+        Ref result = reference(dst, element(base.type));
+        if (result.text_view || result.contains_views) inherit_text_view_origins(&result, base);
+        return result;
     }
     int dst = slots(s, n->token, 1);
     int args = slots(s, n->token, 2);
@@ -197,7 +200,9 @@ Ref iteration_item(Check *s, Token *t, Variable *v) {
     int dst = slots(s, t, 1);
     Instruction *op = emit(s, t, GET, dst, base, v->index, list_info(v->collection_type));
     if (path && path->count) fallible(s, op, PANIC);
-    return reference(dst, v->ref.type);
+    Ref result = reference(dst, v->ref.type);
+    inherit_text_view_origins(&result, v->ref);
+    return result;
 }
 
 static ListPlace *iteration_path(Check *s, Node *receiver) {
@@ -304,6 +309,8 @@ static Ref copy_yield(Check *s, Token *name, Ref value, Type taint) {
     if (is(name, "_")) return (Ref){0};
     Ref binding = reference(slots(s, name, value_slots(value.type)), value.type | taint);
     emit(s, name, COPY, binding.slot, value.slot, 0, binding.type);
+    inherit_text_view_origins(&binding, value);
+    if (binding.text_view) binding.access = TEXT_READ;
     return binding;
 }
 
@@ -465,6 +472,7 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     s->clause_loop = false;
     Label *source_step = consumer && consumer->invariants ? label() : loop.step;
     s->loop = &loop;
+    if (source) observe_text_view(s, source, t);
     Label *start = label();
     start->alignment = n->alignment;
     invariants(s, consumer ? consumer : n);
@@ -519,7 +527,9 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
         int dst = slots(s, t, 1);
         bool readonly = string(base.type) ? base.access == TEXT_READ : source && source->immutable;
         readonly = s->instance->function->parallel || (!range && readonly);
-        Variable *var = declare(s, n->name, reference(dst, item), readonly);
+        Ref binding = reference(dst, item);
+        if (binding.text_view || binding.contains_views || record(binding.type)) inherit_text_view_origins(&binding, base);
+        Variable *var = declare(s, n->name, binding, readonly || binding.text_view);
         var->parameter = true;
         if (range) emit(s, t, COPY, dst, index.slot, 0, item);
         else if (view_list(base.type)) {
@@ -585,6 +595,7 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
             Ref v = row_record(expected) ? row_value(s, output->a, element(expected)) :
                     value(s, output->a, expected & LIST ? element(expected) : UNKNOWN);
             result.type = list_type(output->token, v.type) | taint;
+            inherit_text_view_origins(&result, v);
             Record *row = row_record(result.type);
             if (row) {
                 row_creation(s, make, row, output == s->row_source ? s->row_layout : 0, 0);

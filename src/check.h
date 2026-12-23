@@ -8,6 +8,12 @@
 #include "numeric.h"
 #include "type_solver.h"
 
+typedef struct TextViewOrigin {
+    struct TextViewOrigin *next;
+    uint16_t owner;
+    unsigned epoch;
+} TextViewOrigin;
+
 typedef struct {
     int slot;
     Type type;
@@ -16,9 +22,10 @@ typedef struct {
         uint8_t access;
         uint8_t merged;
     };
-    bool zero_literal : 1, unit_literal : 1, text_view : 1;
+    bool zero_literal : 1, unit_literal : 1, text_view : 1, contains_views : 1;
     uint16_t text_owner;
     unsigned text_epoch;
+    TextViewOrigin *text_origins;
     uint32_t shape;
     union {
         uint64_t bits;
@@ -182,7 +189,8 @@ static inline bool pure_clause(Check *s) {
 }
 
 static inline Ref reference(int slot, Type type) {
-    return (Ref){.slot = slot, .type = type};
+    return (Ref){.slot = slot, .type = type, .text_view = text_view_type(type),
+                 .contains_views = (type & LIST) && text_view_type(list_leaf(type))};
 }
 
 static inline Record *borrowed_record(Type type) {
@@ -221,7 +229,10 @@ Ref interpolate(Check *s, Node *n);
 Ref format_value(Check *s, Token *t, Ref v);
 Ref temporary_value(Check *s, Node *n, Type expected);
 bool text_update(Check *s, Node *n, Variable *var);
+void observe_text_view(Check *, Variable *, Token *);
 void finish_text_view_loop(Loop *loop);
+void inherit_text_view_origins(Ref *result, Ref source);
+bool type_contains_text_views(Type type);
 Ref immutable_text_view(Check *s, Ref result, Ref source);
 void require_text_access(Check *s, Token *at, Ref text, unsigned access);
 Ref transcode(Check *s, Token *t, Ref v, Type type);

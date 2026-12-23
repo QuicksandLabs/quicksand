@@ -1675,8 +1675,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             if (!arg || arg->next || arg->name || arg->mode || arg->a->kind == SPREAD)
                 unsupported(n->token, "these copy arguments in principal inference");
             TypeTermId value = expression_type(s, scope, arg->a, depth + 1);
-            type_require_copy(s->solver, value, scope->effects, n->token);
-            return type_freeze_shape(s->solver, value, n->token);
+            return type_copy_result(s->solver, value, scope->effects, n->token);
         }
         bool panic = builtin_named(scope->function, scope->locals, n, "panic");
         if (panic || builtin_named(scope->function, scope->locals, n, "err")) {
@@ -1917,7 +1916,10 @@ static void print_shape(const Inference *s, unsigned id) {
         break;
     case LAYOUT_SHAPE: printf("value layout"); break;
     case CAPTURE_WRITE_SHAPE: printf("mutable scalar or plain record capture"); break;
-    case COPY_EFFECT_SHAPE: printf("copyable representation"); break;
+    case COPY_EFFECT_SHAPE:
+        printf("copyable representation");
+        if (t->exact_result) { printf(" -> "); print_shape(s, t->result); }
+        break;
     case PRINTABLE_SHAPE: printf("printable representation"); break;
     case REST_TUPLE_SHAPE: printf("%s rest tuple", t->member ? "keyword" : "positional"); break;
     case TEXT_CAPACITY_SHAPE:

@@ -6,7 +6,7 @@ class ImmutableTextViews(CompilerCase):
         for example in ('v[0] = 65', 'v += "!"', 'v *= 2'):
             self.reject(f's = "abc"\nv = s[:]\n{example}', "string views are immutable")
         self.reject('s = "abc"\nmutable(str) v = s[:]', "string views are immutable")
-        self.reject('s = "abc"\nv = s[:]\nv = "x"', "reassignment changes a string view binding")
+        self.reject('s = "abc"\nv = s[:]\nv = "x"\nv += "!"', "string views are immutable")
         self.output('s = "abc"\nv = s[:1]\nv = s[1:]\nprint(v)', "bc\n")
         self.output('''
 s = "abc"
@@ -70,3 +70,58 @@ noinline inspect(str s, int lo, int hi) heap(0) {
 }
 inspect("abcdef", 2, 5)
 ''', "cde 3 99\n")
+
+    def test_distinct_view_element_and_field_types(self):
+        self.reject('s = "abc"\nxs = [s[:]]\nx = xs[0]\nx += "!"', "string views are immutable")
+        self.reject('dataclass Item { str part }\ns = "abc"\nx = Item(s[:])', "string view cannot be stored")
+        self.reject('dataclass Item { str_view part }\ns = "abc"\nx = Item(s[:])\np = x.part\np += "!"', "string views are immutable")
+        self.output("""
+dataclass Item { str_view part }
+s = "abc"
+x = Item(s[1:])
+print(x.part, [x.part, s[:1]])
+""", "bc [bc, a]\n")
+
+    def test_aggregate_view_owners_and_split(self):
+        self.reject('s = "abc"\na = [s[:]]\ns += "!"\nprint(a)', "cannot be used after its source")
+        self.reject('s = "abc"\nt = "def"\na = [s[:], t[:]]\nt += "!"\nprint(a)', "cannot be used after its source")
+        self.reject('dataclass Item { str_view part }\ns = "abc"\nx = Item(s[:])\ns += "!"\nprint(x.part)', "cannot be used after its source")
+        self.reject('s = "a,b"\nparts = s.split(",")\ns += "!"\nprint(parts)', "cannot be used after its source")
+        self.reject('s = "a,b"\nparts = s.split(",")\np = parts[0]\np += "!"', "string views are immutable")
+        self.output('''
+s = "a,b"
+parts = [copy(p) for p in s.split(",")]
+s += "!"
+print(parts.join("|"), s)
+''', "a|b a,b!\n")
+
+    def test_returned_aggregate_retains_origin(self):
+        self.reject('noinline f(str s) { return [s[:]] }\ns = "abc"\na = f(s)\ns += "!"\nprint(a)', "cannot be used after its source")
+        self.output('''
+noinline f(str s) { return [s[:]] }
+a = f("abc")
+print(a)
+''', "[abc]\n")
+
+    def test_generic_copy_returns_whole_string(self):
+        self.output("""
+owned(x) { return copy(x) }
+s = "abc"
+v = s[1:]
+a = owned(v)
+a += "!"
+print(v, a)
+""", "bc bc!\n")
+        self.source("owned(x) { return copy(x) }")
+        self.assertIn(b"copyable representation", self.command("lower", "--principal", "owned").stdout)
+
+    def test_validation_keeps_view_identity_and_encoding(self):
+        self.reject('s = "abc"\nv = utf8(s[:])\nv += "!"', "string views are immutable")
+        self.reject('utf16 s = "abc"\nv = utf16_view(s[:])\nv += "!"', "string views are immutable")
+        self.output('''
+s = "abc"
+v = utf8(s[:])
+wide = utf16(v)
+wide += "!"
+print(v, wide)
+''', "abc abc!\n")

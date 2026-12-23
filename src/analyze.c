@@ -119,11 +119,15 @@ static void lower_body(Program *program, Instance *instance, int depth) {
         if (f->parallel && f->params[i].name != f->parallel->output) var->immutable = true;
         var->ref.shape = parameter_shape(instance, i);
         var->keywords = f->params[i].rest == KEYWORD_REST;
+        if (type_contains_text_views(var->ref.type) && !string(var->ref.type)) {
+            var->ref.contains_views = true;
+            var->ref.text_owner = (uint16_t)slot;
+        }
         if (string(var->ref.type)) {
             if (!instance->text_access) instance->text_access = allocate((size_t)f->count);
             Param param = f->params[i];
             instance->text_access[i] = param.copy ? TEXT_READ : param.text_access;
-            var->ref.access = param.type ? param.text_access : param.copy ? TEXT_GROW : TEXT_FORWARD + i;
+            var->ref.access = var->ref.text_view ? TEXT_READ : param.type ? param.text_access : param.copy ? TEXT_GROW : TEXT_FORWARD + i;
             if (!param.copy) var->ref.text_owner = (uint16_t)slot;
         }
     }

@@ -345,6 +345,10 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
             args[i] = snapshot(s, n->token, args[i], true);
         if (param.text_access && view && view->view_of)
             require_text_access(s, n->token, args[i], param.text_access);
+        if (string(param.type) && !text_view_type(param.type) && text_view_type(args[i].type)) {
+            if (param.text_access && !param.copy) error(n->token, "string views are immutable; use copy(view)");
+            args[i].type = types[i] = param.type;
+        }
         if (!param.captured) {
             Variable *argument = declare_argument(s, param.name, args[i]);
             argument->atomic = param.atomic;
@@ -438,17 +442,28 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
     if (pointer_type(result.type)) result.pointer = returned;
     else if (borrowed_record(result.type)) returned_fields(s, n->token, result, returned);
     result.access = f->result_access;
-    if (string(result.type)) {
-        bool result_view = instance->result_text_view;
-        Ref origin = {0};
+    if (string(result.type) || type_contains_text_views(result.type)) {
+        bool result_view = instance->result_text_view || result.text_view;
+        bool aggregate_views = !string(result.type) && type_contains_text_views(result.type);
         for (int j = 0; j < f->count && j < 64; ++j) {
             if (!(instance->text_result_aliases & (UINT64_C(1) << j))) continue;
             result_view |= args[j].text_view;
-            if (!origin.slot) origin = args[j];
-            else if (origin.slot != args[j].slot) origin.text_owner = origin.slot = 0;
         }
-        if (result_view) result = immutable_text_view(s, result, origin);
-        else result.text_owner = origin.text_owner;
+        if (result_view) {
+            result.type = immutable_text_type(result.type);
+            result.text_view = true;
+            result.access = TEXT_READ;
+        }
+        if (aggregate_views) result.contains_views = true;
+        for (int j = 0; j < f->count && j < 64; ++j) {
+            if (!(instance->text_result_aliases & (UINT64_C(1) << j))) continue;
+            Ref origin = args[j];
+            if (result_view || aggregate_views) {
+                if (string(origin.type) && !origin.text_view)
+                    origin = immutable_text_view(s, reference(origin.slot, origin.type), origin);
+                inherit_text_view_origins(&result, origin);
+            } else if (!result.text_owner) result.text_owner = origin.text_owner;
+        }
     }
     return result;
 }
@@ -1219,6 +1234,7 @@ Ref call(Check *s, Node *n, Type expected) {
         if (!string(v.type)) v = format_value(s, name, v);
         if (unqualified(v.type) != STR) v.access = TEXT_READ;
         v.type = constructor | (v.type & TAINT);
+        if (v.text_view || text_view_type(constructor)) return immutable_text_view(s, v, v);
         return v;
     }
     if (string(constructor)) {
@@ -1229,7 +1245,8 @@ Ref call(Check *s, Node *n, Type expected) {
         Type type = constructor | (v.type & TAINT);
         if (type_concrete_subtype(v.type, type)) return convert(s, name, v, type, false);
         fallible(s, emit(s, name, STRING_OP, dst, v.slot, 0, VALIDATE | (type << 8)), ERROR);
-        return reference(dst, type);
+        Ref result = reference(dst, type);
+        return v.text_view || text_view_type(type) ? immutable_text_view(s, result, v) : result;
     }
     if (is(name, "copy")) {
         Ref v = single_argument(s, n, expected);
@@ -1250,11 +1267,11 @@ static Ref string_method(Check *s, Node *n, Ref v) {
             constant_work(s, t, length * width);
             unsigned char *data = allocate(length * width + width);
             reverse_text(data, (const unsigned char *)v.text->text, length, v.type);
-            return text_value(s, t, v.type, (char *)data, length);
+            return text_value(s, t, whole_text_type(v.type), (char *)data, length);
         }
         int dst = slots(s, t, 1);
         fallible(s, emit(s, t, STRING_OP, dst, v.slot, 0, TEXT_REVERSED | (v.type << 8)), ERROR);
-        return reference(dst, v.type);
+        return reference(dst, whole_text_type(v.type));
     }
     static const char *const names[] = {
         "upper", "lower", "strip", "lstrip", "rstrip", "startswith", "endswith",
@@ -1265,11 +1282,11 @@ static Ref string_method(Check *s, Node *n, Ref v) {
     if (op > LINES) error(t, "unknown method '%s' on %s", t->text, type_string(v.type));
     if (op == JOIN ? !string(element(v.type)) || !(v.type & LIST) : !string(v.type))
         error(t, "invalid receiver for '%s'", t->text);
-    Type result = op == JOIN ? element(v.type) : v.type;
+    Type result = op == JOIN ? whole_text_type(element(v.type)) : whole_text_type(v.type);
     Ref arg = {0}, extra = {0};
     if (op <= LOWER || op == LINES) {
         if (n->b) error(t, "expected no arguments");
-        if (op == LINES) result |= LIST;
+        if (op == LINES) result = immutable_text_type(result) | LIST;
     } else if (op <= RSTRIP) {
         if (n->b) arg = single_argument(s, n, v.type);
     } else if (op == JOIN && !n->b) {
@@ -1282,7 +1299,7 @@ static Ref string_method(Check *s, Node *n, Ref v) {
         if (n->b->next) extra = value(s, n->b->next->a, op == SPLIT ? I32 : v.type);
         else if (op == REPLACE) error(t, "replace requires a replacement");
         else extra = constant(s, t, I32, UINT64_MAX);
-        if (op == SPLIT) result |= LIST;
+        if (op == SPLIT) result = immutable_text_type(result) | LIST;
     } else {
         arg = single_argument(s, n, result);
         if (op == STARTS || op == ENDS) {
@@ -1302,7 +1319,12 @@ static Ref string_method(Check *s, Node *n, Ref v) {
     i->c = extra.slot;
     if (unqualified(result) != BOOL) fallible(s, i, ERROR);
     Ref out = reference(dst, result);
-    return op >= STRIP && op <= RSTRIP ? immutable_text_view(s, out, v) : out;
+    if (op >= STRIP && op <= RSTRIP) return immutable_text_view(s, out, v);
+    if (op == SPLIT || op == LINES) {
+        Ref view_source = immutable_text_view(s, reference(v.slot, v.type), v);
+        inherit_text_view_origins(&out, view_source);
+    }
+    return out;
 }
 
 static bool list_mutator(Token *t) {
@@ -1341,6 +1363,9 @@ static Ref change_list(Check *s, Node *n) {
             if (!n->b || n->b->next || n->b->name) error(t, "expected one positional argument");
             item = row_value(s, n->b->a, element(v.type));
         } else item = single_argument(s, n, extend ? v.type : element(v.type));
+        if (!extend && string(element(v.type)) && !text_view_type(element(v.type)) && item.text_view)
+            error(t, "string view cannot be stored in a whole string list; use copy(view)");
+        inherit_text_view_origins(&place.root->ref, item);
         mutate_list(s, t, &place, extend ? EXTEND : APPEND, item.slot, 0, 0, ERROR);
     } else if (is(t, "sort") || is(t, "reverse")) {
         if (n->b && is(t, "reverse")) error(t, "expected no arguments");
