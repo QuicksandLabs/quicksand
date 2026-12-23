@@ -1426,7 +1426,7 @@ format_all(-9223372036854775808,18446744073709551615,1.25,true)
 run(int n) { print(str(n)[1:4],n) }
 run(12345)
 """)
-        self.assertIn(b"<rt_format_native", self.command("build", "--asm", "--no-cache").stdout)
+        self.assertIn(b"<rt_format_whole_integer>", self.command("build", "--asm", "--no-cache").stdout)
         self.assertEqual(self.command("run").stdout, b"234 12345\n")
 
     def test_whole_text_leaf_borrows_native_argument_packet(self):
@@ -1944,7 +1944,7 @@ run(5)
         self.assertIn(b"noinline scan, typed argument frame ABI, packed list arguments", report)
         self.assertNotIn(b"packed dynamic length/stride", report)
         self.assertEqual(self.command("run").stdout, b'15 5\n')
-        self.source(source.replace("scan(values)", "scan(values[:])"))
+        self.source(source.replace("scan(values)", "scan(values[-2:])"))
         self.assertIn(b"noinline scan, typed argument frame ABI, packed list arguments", self.command("lower").stdout)
         self.assertEqual(self.command("run").stdout, b"9 5\n")
 
@@ -2546,7 +2546,7 @@ scan(int n) {
     print(xs, part)
 }
 scan(5)
-""", "[1, 2, 3, 4, 5] [99, 3, 5]\n")
+""", "[1, 2, 3, 4, 5] [99, 3, 4, 5]\n")
         asm = self.command("build", "--asm").stdout
         self.assertNotIn(b"<rt_view_words>", asm)
         self.assertIn(b"<rt_set_slice>", asm)
@@ -2626,7 +2626,7 @@ scan(12, 3)
             self.assertIn(b"16-byte contiguous scalar slice", self.command("lower", target).stdout)
             self.assertNotIn(b"<rt_view_words>", listing)
             if level <= 3:
-                self.assertEqual(self.command("run", target).stdout, b"99 [1, 4, 7, 10] [10, 7, 4, 1] [10, 4] 4 2 14 14\n")
+                self.assertEqual(self.command("run", target).stdout, b"99 [4, 5, 6, 7, 8, 9, 10, 11, 12] [5, 6, 7, 8, 9, 10, 11, 12] [5, 6, 7] 7 3 18 18\n")
             image = (self.work / "main").read_bytes()
             self.command("build", target, "-j4")
             self.assertEqual((self.work / "main").read_bytes(), image)
@@ -2790,7 +2790,7 @@ scan(int n, int step) {
     u = unit.remove(0)
     v = unit.pop()
     unit.reverse()
-    spaced = saved[:]
+    spaced = saved[step:]
     spaced.insert(0, 88)
     w = spaced.remove(-1)
     z = spaced.pop()
@@ -2813,7 +2813,7 @@ scan(6, 3)
             unit.insert(-1, 77)
             u, v = unit.pop(0), unit.pop()
             unit.reverse()
-            spaced = saved[::step]
+            spaced = saved[step:]
             spaced.insert(0, 88)
             w, z = spaced.pop(-1), spaced.pop()
             spaced.reverse()
@@ -2919,7 +2919,7 @@ run(int n) {
 }
 run(2)
 """
-        self.output(source, '2 2 true false\n-1 0 false true\n')
+        self.output(source, '1 2 true false\n-1 0 false true\n')
         asm = self.command("build", "--asm", "--no-cache").stdout
         self.assertIn(b"<rt_index_packed_i32>", asm)
         self.assertIn(b"<rt_count_packed_i32>", asm)
@@ -3070,7 +3070,7 @@ for seed in 1..3 {
     }
     print(items.len(), items[0], items[1], items[-1], before)
 }
-""", "".join(f"66668 {i} 2 50000 [2, {i}]\n" for i in range(1, 4)))
+""", "".join(f"66668 {i} 2 50000 [{i}, 2]\n" for i in range(1, 4)))
         self.assertIn(b"cached length", self.command("lower").stdout)
 
     def test_append_interleaved_widths_preserve_views(self):

@@ -139,7 +139,7 @@ Ref collection(Check *s, Node *n, Type expected) {
         return reference(dst, element(base.type));
     }
     int dst = slots(s, n->token, 1);
-    int args = slots(s, n->token, 3);
+    int args = slots(s, n->token, 2);
     Node *bounds[] = {n->b, n->c};
     unsigned flags = row_record(base.type) ? LIST : list_info(base.type);
     unsigned negative[] = {RELATIVE, REL_END};
@@ -153,7 +153,6 @@ Ref collection(Check *s, Node *n, Type expected) {
         if (relative) flags |= negative[i];
         emit(s, bounds[i]->token, COPY, args + i, bound.slot, 0, bound.type);
     }
-    emit(s, n->token, CONSTANT, args + 2, 0, 0, 1);
     bool encoded = unqualified(base.type) == UTF8 || wide_string(base.type);
     fallible(s, emit(s, n->token, VIEW, dst, base.slot, args, flags), PANIC | (encoded ? ERROR : 0));
     return reference(dst, base.type);

@@ -902,7 +902,7 @@ static void whole_text_comparisons(State *s) {
 static void borrowed_text_spans(State *s) {
     static const unsigned char utf8[] = {'h', 195, 169, 'l', 'l', 'o'};
     TextBytes viewed = {0};
-    const int64_t valid[] = {0, 3, 1}, split[] = {3, 2, 1}, empty[] = {3, 3, 1};
+    const int64_t valid[] = {0, 3}, split[] = {3, 2}, empty[] = {3, 3};
     assert(rt_view_text_span(s, &viewed, utf8, sizeof(utf8), valid, UTF8) == OK);
     assert(viewed.address == (uintptr_t)utf8 && viewed.length == 3);
     TextBytes preserved = viewed;
@@ -966,7 +966,7 @@ static void owned_text_slices(State *s) {
     TextBytes part = {(uintptr_t)utf8, sizeof(utf8)};
     unsigned char *whole = NULL;
     PackedSlice first = {0}, second = {0};
-    const int64_t valid[] = {0, 3, 1}, nested[] = {1, 3, 1}, split[] = {2, 3, 1};
+    const int64_t valid[] = {0, 3}, nested[] = {1, 3}, split[] = {2, 3};
     assert(rt_concat_text_spans(s, &whole, &part, 1) == OK);
     const size_t used = s->heap;
     Allocation *owner = whole_text_owner(whole);
@@ -1865,7 +1865,7 @@ static void compact_slices(void) {
                              (mask & 4 ? OMIT_START : 0) | (mask & 8 ? OMIT_END : 0);
             for (size_t low = 0; low < sizeof(endpoints) / sizeof(*endpoints); ++low)
                 for (size_t high = 0; high < sizeof(endpoints) / sizeof(*endpoints); ++high) {
-                    const int64_t bounds[] = {endpoints[low], endpoints[high], 1};
+                    const int64_t bounds[] = {endpoints[low], endpoints[high]};
                     PackedSlice typed = {0};
                     Value old = {0};
                     int expected = rt_view_words(&ref, &old, &generic, bounds, flags);
@@ -1892,7 +1892,7 @@ static void compact_slices(void) {
                 }
         }
         PackedSlice selected = {0}, nested = {0};
-        const int64_t middle[] = {2, 8, 1}, tail[] = {1, 4, 1};
+        const int64_t middle[] = {2, 8}, tail[] = {1, 4};
         assert(!rt_view_packed(&s, &selected, &root, middle, type));
         assert(!rt_view_slice(&s, &nested, &selected, tail, type));
         assert(selected.length == 6 && selected.offset == 2 * width);
@@ -1902,7 +1902,7 @@ static void compact_slices(void) {
         assert(!rt_view_words(&ref, &old_nested, &old_selected, tail, type));
         Allocation *first = selected.allocation;
         assert(reference_count(first) == 3 && reference_count(generic.owner) == 3);
-        const int64_t bad[] = {-1, 2, 1};
+        const int64_t bad[] = {-1, 2};
         PackedSlice prior = nested;
         assert(rt_view_slice(&s, &nested, &selected, bad, type) == PANIC && s.problem == P_INDEX);
         assert(nested.allocation == prior.allocation && nested.offset == prior.offset && nested.length == prior.length);
@@ -3233,15 +3233,15 @@ static void ownership(State *s) {
     assert(string_value.owner->references == 1025);
     assert(!rt_extend(s, &list, &list, NULL, LIST | STR));
     assert((uintptr_t)data(list) % ALLOCATION_ALIGNMENT == 0);
-    Value bounds[] = {number(0), number(1024), number(1)};
+    Value bounds[] = {number(0), number(1024)};
     unsigned flags = LIST | STR;
     assert(!rt_view(s, &slice, &list, bounds, flags));
     assert(slice.length == 1024 && slice.stride == (int64_t)sizeof(Value));
     Value typed = {0};
-    assert(!rt_view_words(s, &typed, &list, (const int64_t[]){0, 1024, 1}, flags));
+    assert(!rt_view_words(s, &typed, &list, (const int64_t[]){0, 1024}, flags));
     assert(typed.bits == slice.bits && typed.owner == slice.owner && typed.length == slice.length &&
            typed.stride == slice.stride);
-    assert(rt_view_words(s, &typed, &list, (const int64_t[]){-1, 0, 1}, flags) == PANIC && s->problem == P_INDEX);
+    assert(rt_view_words(s, &typed, &list, (const int64_t[]){-1, 0}, flags) == PANIC && s->problem == P_INDEX);
     assert(typed.bits == slice.bits && typed.owner == slice.owner && typed.length == slice.length);
     rt_catch(s, NULL);
     release(typed);

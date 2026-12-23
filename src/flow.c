@@ -145,7 +145,7 @@ static void validate(Instance *fn, Instruction *i) {
     else if (i->op == OPEN_VIEW) results = value_slots(i->imm);
     else if (i->op == DB_READ || i->op == DB_OPEN) results = (int)i->imm;
     else if (i->op == DB_WRITE) other = (int)i->imm;
-    else if (i->op == VIEW) other = 3;
+    else if (i->op == VIEW) other = 2;
     if (i->dst < 0 || i->dst > fn->slots - results || i->a < 0 || i->a > fn->slots - args ||
         i->b < 0 || i->b > fn->slots - other || i->c < 0 || i->c > fn->slots - third)
         error(i->token, "internal error, invalid frame range in '%s'", fn->function->name->text);

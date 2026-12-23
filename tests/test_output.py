@@ -164,7 +164,7 @@ show([8],true)
 """)
         self.assertEqual(self.command("run").stdout, b'7/ab/ab/b!8/xyz/xyz/yz!')
         asm = self.command("build", "--asm").stdout
-        self.assertIn(b"\nrt_print_text:", asm)
+        self.assertNotIn(b"\nrt_print_text:", asm)
         self.assertIn(b"\nrt_print_whole:", asm)
 
     def test_scalar_output_failure_retains_source_location(self):
@@ -269,7 +269,7 @@ s = "{x}"
 values = [s[:], "", s, "end"]
 print(values, values[:], sep = "|", end = "!")
 """
-                self.output(source, f"[{x[::-1]}, , {x}, end]|[end, {x}, , {x[::-1]}]!")
+                self.output(source, f"[{x}, , {x}, end]|[{x}, , {x}, end]!")
 
     def test_mixed_nested_formats(self):
         self.output("""

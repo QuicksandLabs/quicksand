@@ -126,7 +126,6 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         if (!wide_string(type) && unqualified(type) != UTF8) f->views = true;
         pair = true;
         note(f, op->b + 1);
-        note(f, op->b + 2);
         break;
     }
     case POINTER_ADDRESS: {
@@ -221,16 +220,6 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
 
 static void assign(Risc *e, RFunction *f) {
     for (Instruction *op = f->first; op; op = op->next) observe(e, f, op);
-    if (f->views && !e->strided) {
-        for (Instruction *op = f->first; op; op = op->next) {
-            if (op->op != VIEW) continue;
-            RSlot step = f->slots[op->b + 2];
-            if (!step.constant || step.bits != 1) {
-                e->strided = true;
-                break;
-            }
-        }
-    }
     int n = native_body(f->instance)->slots;
     unsigned next = 0, limit = f->calls ? 10 : 8;
     if (!f->calls) {

@@ -1890,19 +1890,19 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         Storage source = e->function->storage[op->a];
         if ((source.text_home != TEXT_HOME_OWNED && source.text_home != TEXT_HOME_SLICE) || e->coverage)
             fatal("invalid owned text slice");
-        unsigned reserve = op->scratch ? 0 : 32;
+        unsigned reserve = op->scratch ? 0 : 16;
         if (reserve > e->function->call_stack_bytes || e->temporary_stack) fatal("invalid owned text slice bounds");
         adjust_frame(e, reserve, true);
         e->temporary_stack = reserve;
         if (reserve)
-            for (int j = 0; j < 3; ++j) {
+            for (int j = 0; j < 2; ++j) {
                 load_scalar(e, AX, op->b + j);
                 encode(e, 0x48, 0x89);
                 address_bytes(e, SP, AX, (unsigned)j * 8);
             }
         else {
             unsigned first = displacement(e, op->b);
-            if (displacement(e, op->b + 1) != first + 8 || displacement(e, op->b + 2) != first + 16)
+            if (displacement(e, op->b + 1) != first + 8)
                 fatal("noncontiguous owned text bounds");
         }
         location(e, op->token);
@@ -1935,19 +1935,19 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             frame_access(e, 0x89, DX, dst + 8);
             return;
         }
-        unsigned reserve = op->scratch ? 0 : 32;
+        unsigned reserve = op->scratch ? 0 : 16;
         if (reserve > e->function->call_stack_bytes || e->temporary_stack) fatal("invalid borrowed text slice bounds");
         adjust_frame(e, reserve, true);
         e->temporary_stack = reserve;
         if (reserve)
-            for (int j = 0; j < 3; ++j) {
+            for (int j = 0; j < 2; ++j) {
                 load_scalar(e, AX, op->b + j);
                 encode(e, 0x48, 0x89);
                 address_bytes(e, SP, AX, (unsigned)j * 8);
             }
         else {
             unsigned first = displacement(e, op->b);
-            if (displacement(e, op->b + 1) != first + 8 || displacement(e, op->b + 2) != first + 16)
+            if (displacement(e, op->b + 1) != first + 8)
                 fatal("noncontiguous borrowed text bounds");
         }
         location(e, op->token);
@@ -1966,9 +1966,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (op->op == VIEW && e->function->storage[op->dst].borrowed_list) {
         Storage source = e->function->storage[op->a], destination = e->function->storage[op->dst];
         if (!source.borrowed_list || borrowed_fixed_count(source) || e->coverage) fatal("invalid borrowed scalar subview");
-        bool unit_step = !source.dynamic_slice && !destination.dynamic_slice &&
-                         source.slice_stride == destination.slice_stride;
-        if (unit_step && (op->imm & (OMIT_START | OMIT_END)) == (OMIT_START | OMIT_END)) {
+        if (!source.packed || !destination.packed || source.dynamic_slice || destination.dynamic_slice)
+            fatal("noncontiguous borrowed list layout");
+        if ((op->imm & (OMIT_START | OMIT_END)) == (OMIT_START | OMIT_END)) {
             unsigned dst = displacement(e, op->dst);
             borrowed_span_words(e, op->a, destination.slice_stride, element_bytes(element(instruction_type(op->imm))));
             frame_access(e, 0x89, AX, dst);
@@ -1976,19 +1976,19 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             if (destination.length_reg) move_scalar(e, destination.length_reg, DX, false);
             return;
         }
-        unsigned reserve = op->scratch ? 0 : 32;
+        unsigned reserve = op->scratch ? 0 : 16;
         if (reserve > e->function->call_stack_bytes || e->temporary_stack) fatal("invalid borrowed slice bounds");
         adjust_frame(e, reserve, true);
         e->temporary_stack = reserve;
         if (reserve)
-            for (int j = 0; j < 3; ++j) {
+            for (int j = 0; j < 2; ++j) {
                 load_scalar(e, AX, op->b + j);
                 encode(e, 0x48, 0x89);
                 address_bytes(e, SP, AX, (unsigned)j * 8);
             }
         else {
             unsigned first = displacement(e, op->b);
-            if (displacement(e, op->b + 1) != first + 8 || displacement(e, op->b + 2) != first + 16)
+            if (displacement(e, op->b + 1) != first + 8)
                 fatal("noncontiguous borrowed slice bounds");
         }
         location(e, op->token);
@@ -1999,8 +1999,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         else address(e, CX, op->b);
         load_constant(e, 8, (unsigned)op->imm);
         load_slice_stride(e, 9, op->a);
-        invoke_helper(e, op, destination.dynamic_slice ? rt_view_borrowed_dynamic :
-                                  unit_step ? rt_view_borrowed_unit_step : rt_view_borrowed);
+        invoke_helper(e, op, rt_view_borrowed_unit_step);
         adjust_frame(e, reserve, false);
         e->temporary_stack = 0;
         check(e, op->target);
@@ -2009,7 +2008,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     if (op->op == VIEW && !e->coverage && op->scratch) {
         unsigned first = displacement(e, op->b);
-        if (displacement(e, op->b + 1) != first + 8 || displacement(e, op->b + 2) != first + 16)
+        if (displacement(e, op->b + 1) != first + 8)
             fatal("noncontiguous packed slice bounds");
         location(e, op->token);
         runtime_context(e, op);
@@ -2022,20 +2021,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             Storage source = e->function->storage[op->a];
             if (!source.list_home && !source.slice_home) fatal("invalid compact slice source");
             Storage destination = e->function->storage[op->dst];
-            if (destination.dynamic_slice) {
-                if (source.dynamic_slice) routine = transfer ? rt_move_view_dynamic_slice : rt_view_dynamic_slice;
-                else if (source.slice_home) {
-                    load_slice_stride(e, 9, op->a);
-                    routine = transfer ? rt_move_view_dynamic_static : rt_view_dynamic_static;
-                } else routine = transfer ? rt_move_view_dynamic_packed : rt_view_dynamic_packed;
-            } else if (source.dynamic_slice) fatal("static slice from dynamic source");
-            else if (source.packed && destination.packed)
-                routine = source.slice_home ? (transfer ? rt_move_view_slice : rt_view_slice) :
-                                              (transfer ? rt_move_view_packed : rt_view_packed);
-            else if (source.slice_home) {
-                load_slice_stride(e, 9, op->a);
-                routine = transfer ? rt_move_view_strided_slice : rt_view_strided_slice;
-            } else routine = transfer ? rt_move_view_strided_packed : rt_view_strided_packed;
+            if (source.dynamic_slice || destination.dynamic_slice || !source.packed || !destination.packed)
+                fatal("noncontiguous scalar slice layout");
+            routine = source.slice_home ? (transfer ? rt_move_view_slice : rt_view_slice) :
+                                          (transfer ? rt_move_view_packed : rt_view_packed);
         }
         invoke_helper(e, op, routine);
         check(e, op->target);

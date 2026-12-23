@@ -427,6 +427,18 @@ theorem variableArgumentPacketAdjacent (index pairs : Nat) (pair : Bool) :
     (index + 1 + pairs + (if pair then 1 else 0)) * 8 := by
   cases pair <;> simp <;> omega
 
+theorem contiguousSliceCountBounds (first last length : Nat)
+    (startBound : first ≤ length) (endBound : last ≤ length) :
+    first + (last - first) ≤ length := by
+  omega
+
+theorem contiguousSliceElement (first last length index width : Nat)
+    (startBound : first ≤ length) (endBound : last ≤ length)
+    (inSlice : index < last - first) :
+    (first + index + 1) * width ≤ length * width := by
+  have position : first + index + 1 ≤ length := by omega
+  exact Nat.mul_le_mul_right width position
+
 theorem borrowedContiguousSpanAccess (owner header offset first index count length width : Nat)
     (window : first + count ≤ length) (inside : index < count) :
     (owner + header + offset + first * width) + index * width + width =

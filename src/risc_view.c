@@ -92,19 +92,6 @@ void r_view(Risc *e, RFunction *f, Instruction *op) {
     unsigned flags = (unsigned)op->imm;
     Type type = instruction_type(flags);
     bool wide = wide_string(type), encoded = wide || unqualified(type) == UTF8;
-    bool reverse = flags & REL_STEP;
-    RSlot step = f->slots[op->b + 2];
-    bool one = step.constant && step.bits == 1;
-    if (reverse && (encoded || one)) fatal("invalid reverse slice");
-    if (!one) {
-        r_move(e, RR_T4, r_read(e, f, op->b + 2, 0, RR_T4));
-        Label *invalid = r_failure(e, op->token, P_STRIDE);
-        if (encoded) {
-            r_step(e, RR_T5, RR_T4, -1);
-            r_branch(e, RC_NE, RR_T5, RR_ZERO, invalid);
-        } else if (reverse) r_branch(e, RC_GE, RR_T4, RR_ZERO, invalid);
-        else r_branch(e, RC_GE, RR_ZERO, RR_T4, invalid);
-    }
     if (!(flags & OMIT_START)) {
         r_move(e, RR_T2, r_read(e, f, op->b, 0, RR_T2));
         r_branch(e, flags & RELATIVE ? RC_GE : RC_LT, RR_T2, RR_ZERO, r_failure(e, op->token, P_INDEX));
@@ -115,15 +102,15 @@ void r_view(Risc *e, RFunction *f, Instruction *op) {
     }
     r_move(e, RR_T0, r_read(e, f, op->a, 0, RR_T0));
     r_move(e, RR_T1, r_length(e, f, op->a, RR_T1));
-    bound(e, RR_T2, reverse, flags & RELATIVE, flags & OMIT_START, true);
-    bound(e, RR_T3, reverse, flags & REL_END, flags & OMIT_END, false);
+    bound(e, RR_T2, false, flags & RELATIVE, flags & OMIT_START, true);
+    bound(e, RR_T3, false, flags & REL_END, flags & OMIT_END, false);
     if (encoded) {
         Label *invalid = r_failure(e, op->token, E_ENCODING);
         if (e->strided && !wide) r_stride(e, f, op->a, RR_T4);
         boundary(e, RR_T2, wide, invalid);
         boundary(e, RR_T3, wide, invalid);
     }
-    view_data(e, f, op, reverse, wide, one || encoded);
+    view_data(e, f, op, false, wide, true);
 }
 
 static void saved(Risc *e, bool restore) {

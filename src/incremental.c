@@ -883,7 +883,7 @@ static bool decode_ir(Incremental *inc, Instance *i, Reuse *saved, unsigned cpu)
                     op->b != (op->imm & GROW_TEXT ? op->dst : 0))) return false;
             }
             if (op->dst > slots - dst || op->a > slots - args ||
-                (op->op == VIEW && op->b > slots - 3)) return false;
+                (op->op == VIEW && op->b > slots - 2)) return false;
         }
         if (pc) ops[pc - 1].next = op;
     }

@@ -584,22 +584,13 @@ static bool text_argument_range(TextOrigin *groups, int slots, int first, int co
     return false;
 }
 
-static int32_t packet_view_step(Instance *i, Instruction *op, Instruction **definitions);
-static Instruction **view_word_definitions(Instance *i);
-
-static Instruction **text_view_definitions(Instance *i) {
-    for (Instruction *op = i->first; op; op = op->next)
-        if (op->op == VIEW && string(instruction_type(op->imm))) return view_word_definitions(i);
-    return NULL;
-}
-
-static bool candidate_text_view(Instance *i, Instruction *op, Instruction **definitions) {
+static bool candidate_text_view(Instance *i, Instruction *op, bool text_views) {
     if (!text_view_shape(op) ||
         !(op->a > i->arguments || candidate_text_slot(i, op->a)) || op->a >= i->slots ||
         op->dst <= i->arguments || op->dst >= i->slots || op->c) return false;
     if (text_trim_shape(op))
         return !op->b || ((op->b > i->arguments || candidate_text_slot(i, op->b)) && op->b < i->slots);
-    return op->b > i->arguments && op->b < i->slots - 2 && packet_view_step(i, op, definitions) == 1;
+    return text_views && op->b > i->arguments && op->b < i->slots - 1;
 }
 
 static bool whole_reason_slot(Instance *i, Instruction *op, TextOrigin **origins, bool owned);
@@ -608,7 +599,6 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
                               bool local_views, unsigned char *layout_kinds) {
     uint64_t mask = i->typed_text_arguments;
     if (!mask && !i->typed_text_result && !results && !local_views) return true;
-    Instruction **definitions = text_views ? text_view_definitions(i) : NULL;
     TextOrigin *groups = allocate((size_t)i->slots * sizeof(*groups));
     TextOrigin *aliases = allocate((size_t)i->slots * sizeof(*aliases));
     TextOrigin *failure_origins = NULL;
@@ -638,7 +628,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
         if (candidate_whole_copy(i, op)) {
             text_origin_link(groups, op->a, op->dst);
             text_origin_link(aliases, op->a, op->dst);
-        } else if (candidate_text_view(i, op, definitions)) {
+        } else if (candidate_text_view(i, op, text_views)) {
             text_origin_link(groups, op->a, op->dst);
             if (text_trim_shape(op) && op->b) text_origin_link(groups, op->a, op->b);
         }
@@ -650,7 +640,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
         kinds[text_origin_root(aliases, j)] = 1;
     }
     for (Instruction *op = i->first; op; op = op->next) {
-        if (local_views && candidate_text_view(i, op, definitions)) text_origin_mark(groups, op->dst);
+        if (local_views && candidate_text_view(i, op, text_views)) text_origin_mark(groups, op->dst);
         if (text_result_call(op)) {
             if (!whole_owner || op->dst <= i->arguments || op->dst >= i->slots || argument_outputs(op) != 1) return false;
             text_origin_mark(groups, op->dst);
@@ -670,7 +660,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
             int root = text_origin_root(aliases, op->dst);
             unsigned parts = whole_join_parts(i, op);
             bool binary = whole_binary_text(i, op);
-            if (whole_owner && candidate_text_view(i, op, definitions)) {
+            if (whole_owner && candidate_text_view(i, op, text_views)) {
                 unsigned char source = kinds[text_origin_root(aliases, op->a)];
                 unsigned char kind = source == 1 ? 1 : source == 2 || source == 3 ? 3 : 0;
                 if (!kind || (kinds[root] && kinds[root] != kind)) return false;
@@ -694,7 +684,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
             aliases[op->dst].defined = true;
         }
         int other = op->op == DB_WRITE ? (int)op->imm :
-                    op->op == VIEW || op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+                    op->op == VIEW ? 2 : op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
         int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
         bool a = text_argument_range(groups, i->slots, op->a, argument_inputs(op));
         bool b = text_argument_range(groups, i->slots, op->b, other);
@@ -718,7 +708,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
         if (whole_owner && whole_binary_text(i, op) && a && b) continue;
         if (whole_owner && (native_text_transform(i, op) || native_repeat(i, op)) && a && !b) continue;
         if (whole_owner && candidate_whole_copy(i, op) && a && !b) continue;
-        if (whole_owner && candidate_text_view(i, op, definitions) && a &&
+        if (whole_owner && candidate_text_view(i, op, text_views) && a &&
             (text_trim_shape(op) ? (!op->b || b) : !b)) continue;
         if (whole_owner && direct_argument_edge(op) && a && !b && op->callee->typed_text_arguments) {
             int count = argument_inputs(op);
@@ -817,7 +807,7 @@ static bool read_packed_arguments(Instance *i, ArgumentGraph *graph) {
         if (op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE || op->op == DROP) continue;
         bool a = packed_argument_range(i, groups, op->a, argument_inputs(op));
         int other = op->op == DB_WRITE ? (int)op->imm :
-                    op->op == VIEW || op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+                    op->op == VIEW ? 2 : op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
         int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
         bool b = packed_argument_range(i, groups, op->b, other);
         if (packed_argument_range(i, groups, op->c, third)) return false;
@@ -880,7 +870,7 @@ static bool read_packed_results(Instance *i, ArgumentGraph *graph, bool incoming
         bool dst = text_argument_range(groups, i->slots, op->dst, argument_outputs(op));
         bool a = text_argument_range(groups, i->slots, op->a, argument_inputs(op));
         int other = op->op == DB_WRITE ? (int)op->imm :
-                    op->op == VIEW || op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+                    op->op == VIEW ? 2 : op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
         int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
         bool b = text_argument_range(groups, i->slots, op->b, other);
         if (text_argument_range(groups, i->slots, op->c, third)) return false;
@@ -913,44 +903,6 @@ static bool read_packed_results(Instance *i, ArgumentGraph *graph, bool incoming
         if (text_argument_member(groups, j) &&
             (!groups[j].defined || !groups[text_origin_root(groups, j)].result)) return false;
     return true;
-}
-
-static int32_t packet_view_step(Instance *i, Instruction *op, Instruction **definitions) {
-    if (!definitions || op->op != VIEW) return 0;
-    int slot = op->b + 2;
-    for (unsigned depth = 0; depth < 8 && slot > i->arguments && slot < i->slots; ++depth) {
-        Instruction *definition = definitions[slot];
-        if (!definition) return false;
-        if (definition->op == CONSTANT) {
-            int64_t step = signed_bits(definition->imm);
-            return step < -(int64_t)MAX_HEAP || step > MAX_HEAP ||
-                   (step < 0 && !(op->imm & REL_STEP)) ? 0 : (int32_t)step;
-        }
-        if (definition->op != COPY || definition->target || definition->reasons ||
-            value_slots(definition->imm) != 1) return false;
-        slot = definition->a;
-    }
-    return false;
-}
-
-static Instruction **view_word_definitions(Instance *i) {
-    bool views = false;
-    for (Instruction *op = i->first; op; op = op->next)
-        if (op->op == VIEW && (scalar_list_type(instruction_type(op->imm)) || string(instruction_type(op->imm)))) views = true;
-    if (!views) return NULL;
-    Instruction **definitions = allocate((size_t)i->slots * sizeof(*definitions));
-    bool *written = allocate((size_t)i->slots * sizeof(*written));
-    for (Instruction *op = i->first; op; op = op->next) {
-        if (!op->dst || op->op >= KEEP_ALIVE || op->op == DROP) continue;
-        int count = argument_outputs(op);
-        if (op->dst < 0 || op->dst >= i->slots || count < 0 || count > i->slots - op->dst)
-            return NULL;
-        for (int j = op->dst; j < op->dst + count; ++j) {
-            definitions[j] = written[j] || count != 1 ? NULL : op;
-            written[j] = true;
-        }
-    }
-    return definitions;
 }
 
 static TextOrigin *packed_argument_origins(Instance *i) {
@@ -1065,7 +1017,6 @@ static bool frame_argument_types(Instance *i) {
 
 static TextOrigin *text_origins(Instance *i, bool text_views) {
     if (i->pointers || i->resources) return NULL;
-    Instruction **definitions = text_views ? text_view_definitions(i) : NULL;
     TextOrigin *origins = allocate((size_t)i->slots * sizeof(*origins));
     for (int j = 0; j < i->slots; ++j) origins[j].parent = j;
     for (int j = 1; j <= i->arguments; ++j) {
@@ -1079,7 +1030,7 @@ static TextOrigin *text_origins(Instance *i, bool text_views) {
             dst->defined = true;
             text_origin_link(origins, op->a, op->dst);
         } else if (text_trim_shape(op) || (op->op == VIEW && string(instruction_type(op->imm)) &&
-                   packet_view_step(i, op, definitions) == 1)) {
+                   text_views)) {
             dst->defined = true;
             text_origin_link(origins, op->a, op->dst);
         } else if (text_result_call(op)) {
@@ -1121,7 +1072,6 @@ static bool *text_span_shapes(Instance *i, bool include_views, Range *ranges) {
     int *heads = allocate(slots * sizeof(*heads));
     int *queue = allocate(slots * sizeof(*queue));
     TextShapeEdge *edges = allocate(((size_t)copies + 1) * sizeof(*edges));
-    Instruction **definitions = views && include_views ? text_view_definitions(i) : NULL;
     size_t begin = 0, end = 0;
     unsigned edge = 0;
     for (int j = 1; j <= i->arguments; ++j)
@@ -1135,7 +1085,7 @@ static bool *text_span_shapes(Instance *i, bool include_views, Range *ranges) {
             heads[op->a] = (int)edge;
         } else if (((include_views && text_result_call(op) && op->callee->typed_text_result == TEXT_HOME_SLICE) ||
                     (views && text_view_shape(op) &&
-                     ((include_views && (text_trim_shape(op) || packet_view_step(i, op, definitions) == 1)) ||
+                     (include_views ||
                       (ranges && ranges[op->dst].text_view && !ranges[op->dst].text_slice)))) && !spans[op->dst]) {
             spans[op->dst] = true;
             queue[end++] = op->dst;
@@ -1844,7 +1794,7 @@ static void fixed(Range *ranges, Instruction *op, bool layout) {
         src = value_slots(op->imm);
     pin_layout(ranges, op->dst, dst, layout);
     pin_layout(ranges, op->a, src, layout);
-    pin_layout(ranges, op->b, op->op == DB_WRITE ? (int)op->imm : (op->op == VIEW || (op->op == THREAD_START && op->b)) ? 3 : 1, layout);
+    pin_layout(ranges, op->b, op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 : (op->op == THREAD_START && op->b) ? 3 : 1, layout);
     pin_layout(ranges, op->c, path_indices(op) ? (int)path_indices(op) : 1, layout);
 }
 
@@ -2120,7 +2070,7 @@ static void project_borrowed_packets(Instance *fn, Range *ranges, bool lists, bo
     for (Instruction *op = fn->first; op; op = op->next) {
         if (op->op == DROP || op->op >= KEEP_ALIVE) continue;
         int other = op->op == DB_WRITE ? (int)op->imm :
-                    op->op == VIEW || op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+                    op->op == VIEW ? 2 : op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
         int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
         if (!packet_use_range(uses, fn->slots, op->dst, argument_outputs(op), op, true) ||
             !packet_use_range(uses, fn->slots, op->a, argument_inputs(op), op, false) ||
@@ -2526,7 +2476,7 @@ static void borrow_local_text_views(Instance *fn, int operations) {
         record_text_loan(fn, groups, loans, op->dst, argument_outputs(op), pc, true, op->op == DROP);
         record_text_loan(fn, groups, loans, op->a, argument_inputs(op), pc, false, false);
         int other = op->op == DB_WRITE ? (int)op->imm :
-                    op->op == VIEW || op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+                    op->op == VIEW ? 2 : op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
         int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
         record_text_loan(fn, groups, loans, op->b, other, pc, false, false);
         record_text_loan(fn, groups, loans, op->c, third, pc, false, false);
@@ -2546,7 +2496,6 @@ static void borrow_local_text_views(Instance *fn, int operations) {
 }
 
 static void mark_text_views(Instance *fn, Range *ranges) {
-    Instruction **definitions = text_view_definitions(fn);
     bool incoming = false;
     for (Instruction *op = fn->first; op; op = op->next) incoming |= text_result_call(op);
     unsigned char *kinds = allocate((size_t)fn->slots);
@@ -2557,7 +2506,7 @@ static void mark_text_views(Instance *fn, Range *ranges) {
     for (int j = 1; j < fn->slots; ++j)
         if (kinds[j] == 3) ranges[j].text_slice = true;
     for (Instruction *op = fn->first; op; op = op->next)
-        if (candidate_text_view(fn, op, definitions) && kinds[op->dst]) ranges[op->dst].text_view = true;
+        if (candidate_text_view(fn, op, true) && kinds[op->dst]) ranges[op->dst].text_view = true;
 }
 
 static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf, bool *drops, bool whole_text) {
@@ -2778,7 +2727,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                         if (ranges[op->dst].text_view) ranges[op->b].text_use = true;
                         else ranges[op->b].pinned = true;
                     }
-                } else for (int j = 0; j < 3; ++j) {
+                } else for (int j = 0; j < 2; ++j) {
                     Range *bound = &ranges[op->b + j];
                     touch(bound, pc, block, weight, false);
                     if (op->b + j > fn->arguments) bound->compact_word = true;
@@ -3061,32 +3010,32 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         for (Instruction *op = fn->first; op; op = op->next) {
             if (op->op != VIEW) continue;
             bool compact = op->b > fn->arguments;
-            for (int j = 0; j < 3; ++j) {
+            for (int j = 0; j < 2; ++j) {
                 Range *r = &ranges[op->b + j];
                 compact &= r->compact_word && !r->pinned && !r->group && r->scalar;
             }
             if (!compact)
-                for (int j = 0; j < 3; ++j) ranges[op->b + j].compact_word = false;
+                for (int j = 0; j < 2; ++j) ranges[op->b + j].compact_word = false;
         }
         for (Instruction *op = fn->first; op; op = op->next) {
             if (op->op != VIEW) continue;
             bool compact = true;
-            for (int j = 0; j < 3; ++j) compact &= ranges[op->b + j].compact_word;
-            for (int j = 0; j < 3; ++j) {
+            for (int j = 0; j < 2; ++j) compact &= ranges[op->b + j].compact_word;
+            for (int j = 0; j < 2; ++j) {
                 Range *r = &ranges[op->b + j];
                 r->compact_word = compact;
                 r->pinned = true;
             }
             op->scratch = compact;
-            if (text_range_home(fn->storage[op->dst]) && !compact && fn->call_stack_bytes < 32)
-                fn->call_stack_bytes = 32;
+            if (text_range_home(fn->storage[op->dst]) && !compact && fn->call_stack_bytes < 16)
+                fn->call_stack_bytes = 16;
         }
     }
     if (whole_owner && packed_lists) {
         packed_list_homes(fn, ranges);
         for (Instruction *op = fn->first; op; op = op->next) {
-            if (op->op == VIEW && fn->storage[op->dst].borrowed_list && !op->scratch && fn->call_stack_bytes < 32)
-                fn->call_stack_bytes = 32;
+            if (op->op == VIEW && fn->storage[op->dst].borrowed_list && !op->scratch && fn->call_stack_bytes < 16)
+                fn->call_stack_bytes = 16;
             if (packed_reduction(op) && !compact_list_storage(&fn->storage[op->a])) ranges[op->dst].pinned = true;
             int mutated = packed_mutation_list(op);
             if (mutated && !compact_list_storage(&fn->storage[mutated])) {
@@ -3676,7 +3625,7 @@ static void select_fixed_arrays(Instance *fn, Range *ranges, Program *program) {
         }
         int output = argument_outputs(op), input = argument_inputs(op);
         int other = op->op == DB_WRITE ? (int)op->imm :
-                    op->op == VIEW || op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+                    op->op == VIEW ? 2 : op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
         int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
         bool origin_definition = fixed_array_origin(fn, op);
         bool drop = op->op == DROP && !op->target && !op->reasons && !op->pins;
@@ -3963,7 +3912,7 @@ static void select_raw_task_handles(Instance *fn, Range *ranges, Program *p) {
         if (await && argument_inputs(op) == 1 &&
             !raw_task_range(raw, fn->slots, op->dst, argument_outputs(op)) && !op->b && !op->c) continue;
         int other = op->op == DB_WRITE ? (int)op->imm :
-                    op->op == VIEW || op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+                    op->op == VIEW ? 2 : op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
         int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
         if (raw_task_range(raw, fn->slots, op->dst, argument_outputs(op)) ||
             raw_task_range(raw, fn->slots, op->a, argument_inputs(op)) ||
@@ -3988,7 +3937,7 @@ static void outgoing_frames(Instance *fn) {
                  (op->imm >> 16 ? TEXT_HOME_STATIC : TEXT_HOME_OWNED))
             bytes = (unsigned)typed_argument_bytes(native_format_words(op));
         else if (op->op == VIEW && (fn->storage[op->dst].borrowed_list ||
-                                      text_range_home(fn->storage[op->dst])) && !op->scratch) bytes = 32;
+                                      text_range_home(fn->storage[op->dst])) && !op->scratch) bytes = 16;
         else if (op->op == TEXT_JOIN && fn->storage[op->dst].text_home == TEXT_HOME_OWNED && !whole_join_direct(fn, op))
             bytes = whole_join_stack(fn, op);
         else if (op->op == TASK_SPAWN && op->callee->task_word_packet)

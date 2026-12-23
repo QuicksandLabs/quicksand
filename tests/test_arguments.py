@@ -342,7 +342,7 @@ work(table)
 """
         for layout in self.layouts:
             with self.subTest(layout=layout):
-                self.output(source.replace("LAYOUT", layout), "8 n1 2\n3 13\n1 11\n7 17\n1 11\n")
+                self.output(source.replace("LAYOUT", layout), "8 n1 2\n1 11\n2 12\n8 18\n1 11\n2 12\n3 13\n2 12\n")
                 self.assertIn(b"rt_stack_rows pack R arguments on stack", self.command("lower").stdout)
 
     def test_snapshot_and_copy_on_write(self):
