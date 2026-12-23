@@ -1485,9 +1485,22 @@ noinline consume() {
 consume()
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_transcode_native>", listing)
+        self.assertIn(b"<rt_lines_view_list_header16_owned>", listing)
+        self.assertNotIn(b"<rt_transcode>", listing)
+        self.assertEqual(self.command("run", stdin=b"1\n").stdout, b"1\n")
+        self.source("""
+noinline consume() {
+    line = read_line(stdin)
+    wide = utf16(line)
+    print(wide.lines())
+}
+consume()
+""")
+        listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertIn(b"<rt_transcode>", listing)
         self.assertNotIn(b"<rt_transcode_native>", listing)
-        self.assertEqual(self.command("run", stdin=b"1\n").stdout, b"1\n")
+        self.assertEqual(self.command("run", stdin=b"1\n").stdout, b"[1]\n")
 
     def test_native_interpolation_packet_mixed_scalars_and_borrowed_text(self):
         self.source("""
