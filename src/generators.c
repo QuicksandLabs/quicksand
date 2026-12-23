@@ -22,8 +22,9 @@ static void capture(Check *s, StoredGenerator *state, Token *name) {
         if (is(name, state->names[j]->text)) return;
     Variable *v = lookup(s, name, false);
     if (!v || v->generator || v->owner || v->collection || v->payload ||
-        (!integer(v->ref.type) && !floating(v->ref.type) && unqualified(v->ref.type) != BOOL))
-        unsupported(name, "capturing a name other than a number or bool variable in a stored generator");
+        (!integer(v->ref.type) && !floating(v->ref.type) && unqualified(v->ref.type) != BOOL &&
+         !byte_string(v->ref.type)))
+        unsupported(name, "capturing a name other than a number, bool or string variable in a stored generator");
     v->generator_capture = true;
     if (state->count == MAX_ARGS) error(name, "too many captures in a stored generator");
     state->names[state->count] = v->name;
@@ -51,6 +52,11 @@ static void check_closed(Check *s, StoredGenerator *state, Node *n, Token *index
     case CHAIN:
         check_closed(s, state, n->a, index, depth + 1);
         for (Node *part = n->b; part; part = part->next) check_closed(s, state, part->a, index, depth + 1);
+        return;
+    case INTERPOLATE:
+        for (Node *part = n->a; part; part = part->next)
+            if (part->kind != LITERAL || (part->token->kind != PART && part->token->kind != TAIL))
+                check_closed(s, state, part, index, depth + 1);
         return;
     case TUPLE:
         for (Node *part = n->a; part; part = part->next) {
