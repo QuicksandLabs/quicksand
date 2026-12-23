@@ -146,13 +146,14 @@ static void fixed_array_copy(Risc *e, RFunction *f, int dst, int src) {
         out.array_type != in.array_type) fatal("incompatible fixed array homes");
     if (out.array_root == in.array_root) return;
     if (out.array_count <= 4) {
+        RRegister base = r_read(e, f, src, 0, RR_T1);
         for (unsigned j = 0; j < out.array_count; ++j) {
-            r_memory(e, true, width, RR_T0, RR_SP, in.offset + j * width);
+            r_memory(e, true, width, RR_T0, base, j * width);
             r_memory(e, false, width, RR_T0, RR_SP, out.offset + j * width);
         }
         return;
     }
-    r_step(e, RR_T0, RR_SP, (int)in.offset);
+    r_move(e, RR_T0, r_read(e, f, src, 0, RR_T0));
     r_step(e, RR_T1, RR_SP, (int)out.offset);
     r_load(e, RR_T2, out.array_count);
     Label *loop = r_label();
@@ -198,7 +199,8 @@ static void fixed_array_storage(Risc *e, RFunction *f, Instruction *op) {
 }
 
 static void fixed_array_position(Risc *e, RFunction *f, Instruction *op,
-                                 RSlot array, unsigned width, bool relative) {
+                                 int source, unsigned width, bool relative) {
+    RSlot array = f->slots[source];
     RRegister index = r_read(e, f, op->b, 0, RR_T0);
     if (relative || (op->reasons & (1u << P_INDEX))) {
         r_load(e, RR_T1, array.array_count);
@@ -214,17 +216,18 @@ static void fixed_array_position(Risc *e, RFunction *f, Instruction *op,
         r_shift(e, LEFT, RR_T0, index, (unsigned)__builtin_ctz(width));
         index = RR_T0;
     }
-    r_step(e, RR_T3, RR_SP, (int)array.offset);
+    r_move(e, RR_T3, r_read(e, f, source, 0, RR_T3));
     r_binary(e, ADD, RR_T3, RR_T3, index);
 }
 
 static void fixed_array_index(Risc *e, RFunction *f, Instruction *op) {
     bool store = op->op == SET, address = op->op == POINTER_VIEW;
-    RSlot array = f->slots[store ? op->dst : op->a];
+    int source = store ? op->dst : op->a;
+    RSlot array = f->slots[source];
     Type item = element(array.array_type);
     unsigned width = element_bytes(item);
     bool relative = (op->imm & (address ? UINT64_C(0x80000000) : RELATIVE)) != 0;
-    fixed_array_position(e, f, op, array, width, relative);
+    fixed_array_position(e, f, op, source, width, relative);
     if (op->op == CHECK_INDEX) return;
     if (address) {
         r_write(e, f, op->dst, 0, RR_T3);
@@ -270,7 +273,7 @@ static void fixed_array_reduce(Risc *e, RFunction *f, Instruction *op) {
     Label *loop = r_label(), *done = r_label();
     Label *fail = sum && (op->reasons & (1u << P_OVERFLOW)) ?
                   r_failure(e, op->token, P_OVERFLOW) : NULL;
-    r_step(e, RR_T0, RR_SP, (int)array.offset);
+    r_move(e, RR_T0, r_read(e, f, op->a, 0, RR_T0));
     r_load(e, RR_T1, sum ? array.array_count : array.array_count - 1);
     if (sum) r_load(e, RR_T2, 0);
     else {

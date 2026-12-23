@@ -96,6 +96,42 @@ match overflow8(120) { ok(v) => print(v) panic(e) => print(e) }
                 self.assertEqual(self.build(target)[0], image)
                 self.expect(target, expected)
 
+    def test_large_fixed_array_readonly_argument_abi(self):
+        self.source("""
+noinline sum5(int a[5],int n) { return a[n]+sum(a) }
+noinline relay(int a[5],int n) { return sum5(a,n) }
+noinline calc(int n) { int a[5]=[n,2,3,4,5]; return relay(a,1)+a[0] }
+generic N
+noinline measure(int xs[N],int n) { return xs[n] + N }
+noinline lots(int a,int b,int c,int d,int e,int f,int g,int h,int xs[5]) {
+    return a+b+c+d+e+f+g+h+xs[4]
+}
+noinline more(int n) {
+    int a[5]=[n,2,3,4,5]
+    return lots(1,2,3,4,5,6,7,8,a)+measure(a,2)+a[0]
+}
+noinline bounds(int n) { int a[5]=[9,2,3,4,5]; return relay(a,n) }
+print(calc(7))
+print(more(7))
+match calc(2147483647) { ok(v) => print(v) panic(e) => print(e) }
+match bounds(5) { ok(v) => print(v) panic(e) => print(e) }
+""")
+        expected = b"30\n56\nIntegerOverflow\nOutOfBounds\n"
+        self.assertEqual(self.command("run").stdout, expected)
+        for target in TARGETS:
+            with self.subTest(target=target):
+                image, listing = self.build(target, "--asm", "--no-cache")
+                self.assertEqual(self.build(target)[0], image)
+                self.expect(target, expected)
+                stack = self.command("stack", "--target=" + target).stdout
+                self.assertIn(b"sum5: frame 0 bytes", stack)
+                self.assertIn(b"relay: frame 48 bytes", stack)
+                self.assertIn(b"calc: frame 112 bytes", stack)
+                lower = self.command("lower", "--target=" + target).stdout
+                self.assertIn(b"one-word fixed-array argument, static extent", lower)
+                relay = listing.split(b"\nrelay:\n", 1)[1].split(b"\nsum5:\n", 1)[0]
+                self.assertNotIn(b" ldr w" if target == "aarch64" else b" lwu ", relay)
+
     def test_quantity_abi_and_shared_product_kernel(self):
         self.output("""
 int64(ms) panic relay(int64(ms) wait) { return wait + 1ms }

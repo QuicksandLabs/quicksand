@@ -10,8 +10,8 @@ typedef struct {
     unsigned offset, uses;
     uint32_t array_count, array_root;
     Type array_type;
-    uint8_t reg, fp, real, definitions;
-    bool constant, written, pair, addressed;
+    uint8_t reg, fp, real, definitions, packet_reads;
+    bool constant, written, pair, addressed, array_indirect, array_packet;
 } RSlot;
 
 typedef struct {

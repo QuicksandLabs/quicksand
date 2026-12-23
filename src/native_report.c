@@ -8,6 +8,8 @@
 #include "native_target.h"
 #include "rows.h"
 #include "risc_float.h"
+#include "risc_frame.h"
+#include "generic.h"
 
 void native_forms(Program *p) {
     if (p->arch != ARCH_AMD64) {
@@ -391,7 +393,15 @@ static const char *risc_real_operation(Program *p, Instruction *op) {
 const char *native_decision(Program *p, Instruction *op) {
     if (p->arch != ARCH_AMD64) {
         switch (op->op) {
-        case INVOKE: return inline_call(op) ? "inline" : p->arch == ARCH_AARCH64 ? "bl" : "jal or jalr";
+        case INVOKE:
+            if (op->callee && !inline_call(op))
+                for (int j = 0; j < op->callee->function->count; ++j) {
+                    Type type = op->callee->args[j];
+                    if (r_fixed_array_type(type) && !op->callee->function->params[j].copy &&
+                        (uint64_t)parameter_shape(op->callee, j) * element_bytes(element(type)) > 16)
+                        return "one-word fixed-array argument, static extent";
+                }
+            return inline_call(op) ? "inline" : p->arch == ARCH_AARCH64 ? "bl" : "jal or jalr";
         case MATH: case INTRINSIC: return risc_real_operation(p, op);
         case ARRAY_STORAGE:
             if (!op->contract && (stack_type(op) & LIST) && list_depth(stack_type(op)) == 1 &&
