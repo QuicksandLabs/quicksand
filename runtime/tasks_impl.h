@@ -79,6 +79,9 @@ static inline Value *task_result_address(Task *task) {
     return (Value *)(void *)((unsigned char *)task->values + task->arguments);
 #elif defined(QS_TASK_HEADERS_ONLY)
     return (Value *)(void *)((unsigned char *)task->values + (task->arguments & ~TASK_ARGUMENT_REASON_HEADERS));
+#elif defined(QS_TASK_NO_HEADERS)
+    return (Value *)(void *)((unsigned char *)task->values +
+                            (task->arguments & ~(TASK_WORDS | TASK_ARGUMENT_REASON_VALUES)));
 #else
     return (Value *)(void *)((unsigned char *)task->values + task_argument_bytes(task->arguments));
 #endif
@@ -103,7 +106,7 @@ static inline Value *task_reason_values(Task *task) {
 }
 
 static inline const unsigned char **task_reason_headers(Task *task) {
-#ifdef QS_TASK_CODES_ONLY
+#if defined(QS_TASK_CODES_ONLY) || defined(QS_TASK_NO_HEADERS)
     (void)task;
     return NULL;
 #else
@@ -114,11 +117,13 @@ static inline const unsigned char **task_reason_headers(Task *task) {
 
 
 static void capture_task_diagnostic(Task *task, State *s) {
+#if !defined(QS_TASK_CODES_ONLY) && !defined(QS_TASK_NO_HEADERS)
     if (!s->tag && !s->secondary.tag) {
         if (s->reason.owner) release(s->reason);
         if (s->secondary.reason.owner) release(s->secondary.reason);
         return;
     }
+#endif
     task->error = (TaskDiagnostic){s->tag, s->line, s->problem, false};
     task->secondary = (TaskDiagnostic){s->secondary.tag, s->secondary.line, s->secondary.problem,
                                      s->secondary.more};
@@ -431,7 +436,12 @@ int rt_scheduler_close(State *s, Value *handle, Value *node) {
 static inline __attribute__((always_inline)) int spawn_task(State *s, void *handle, const void *input,
                                                             Entry entry, unsigned layout, bool words, bool raw_handle) {
     TaskScope *group = s->tasks;
-    unsigned count = task_argument_count(layout), results = task_result_count(layout, words);
+    unsigned count = task_argument_count(layout);
+#if defined(QS_TASK_NO_HEADERS) || defined(QS_TASK_CODES_ONLY)
+    unsigned results = task_result_count(layout, false);
+#else
+    unsigned results = task_result_count(layout, words);
+#endif
     const Value *args = input;
 #else
 int rt_task_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned layout) {
@@ -459,6 +469,8 @@ int rt_task_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned la
 #elif defined(QS_TASK_HEADERS_ONLY)
     if (layout & TASK_LAYOUT_REASON_VALUES) return failure(s, E_DENIED);
     const TaskReasonLayout reasons = layout & TASK_LAYOUT_REASON_HEADERS ? TASK_REASON_HEADERS : TASK_REASON_CODES;
+#elif defined(QS_TASK_NO_HEADERS)
+    const TaskReasonLayout reasons = !words || (layout & TASK_LAYOUT_REASON_VALUES) ? TASK_REASON_VALUES : TASK_REASON_CODES;
 #else
     bool headers = words && (layout & TASK_LAYOUT_REASON_HEADERS);
     bool values = !words || (layout & TASK_LAYOUT_REASON_VALUES);

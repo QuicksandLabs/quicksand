@@ -239,7 +239,7 @@ class Verification(unittest.TestCase):
             for width, command in zip((0, 1, 2, 4, 8), direct_arrays):
                 self.assertIn(f"DIRECT_WIDTH={width}", command)
                 self.assertIn("--unsigned-overflow-check", command)
-            relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, formats, *views, search, wide_search, scalar_search, comparison, mutation, divide, relation, encoding, spread, outputs, effects, points, rounding, units, borrow_pointer, copy_snapshot, task_layout, validation, trim8, trim16, replace, repeat, ownership, lifetime = [cmd for cmd in all_commands if cmd[-1] != "tests/verification/direct_array.c"]
+            relocation, risc, heap, rows, frames, origins, dependencies, join, result, packets, cells, borrowed_windows, borrowed_text_windows, text_loans, formats, *views, search, wide_search, scalar_search, comparison, mutation, divide, relation, encoding, spread, outputs, effects, points, rounding, units, borrow_pointer, copy_snapshot, task_layout, task_reason, validation, trim8, trim16, replace, repeat, ownership, lifetime = [cmd for cmd in all_commands if cmd[-1] != "tests/verification/direct_array.c"]
             size = int(relocation[relocation.index("-D") + 1].split("=")[1])
             self.assertEqual(size, 32 if large else 8)
             self.assertGreater(int(relocation[relocation.index("--unwind") + 1]), size)
@@ -303,6 +303,9 @@ class Verification(unittest.TestCase):
             self.assertIn("--unsigned-overflow-check", copy_snapshot)
             self.assertEqual(task_layout[-1], "tests/verification/task_layout.c")
             self.assertIn("--unsigned-overflow-check", task_layout)
+            self.assertEqual(task_reason[-1], "tests/verification/task_reason.c")
+            self.assertIn("--unsigned-overflow-check", task_reason)
+            self.assertIn("--multi-property", task_reason)
             self.assertIn("--unsigned-overflow-check", spread)
             self.assertEqual(validation[-1], "tests/verification/utf8_validation.c")
             self.assertIn("--unsigned-overflow-check", validation)

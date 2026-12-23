@@ -1643,7 +1643,7 @@ static void select_word_task_packets(Program *p) {
         }
         i->compact_visit = 0;
     }
-    bool custom = false, owned = false;
+    bool custom = false, owned = false, static_reason = false;
     for (Instance *i = p->instances; i; i = i->next) {
         if (!i->task_word_packet) continue;
         TaskReasonStorage storage = task_custom_reasons(i, 0);
@@ -1651,6 +1651,7 @@ static void select_word_task_packets(Program *p) {
         i->task_reason_owned = storage == TASK_REASON_OWNED;
         custom |= i->task_reason_values;
         owned |= i->task_reason_owned;
+        static_reason |= storage == TASK_REASON_STATIC;
     }
     for (Instance *i = p->instances; i; i = i->next) i->compact_visit = 0;
     for (Instance *i = p->instances; i; i = i->next) {
@@ -1662,8 +1663,11 @@ static void select_word_task_packets(Program *p) {
         }
         if (typed) reset_task_storage(i);
     }
-    if (p->task_word_packets == TASK_RUNTIME_WORDS && !owned)
-        p->task_word_packets = custom ? TASK_RUNTIME_HEADERS : TASK_RUNTIME_CODES;
+    if (p->task_word_packets == TASK_RUNTIME_WORDS) {
+        if (!owned) p->task_word_packets = custom ? TASK_RUNTIME_HEADERS : TASK_RUNTIME_CODES;
+        else if (!static_reason) p->task_word_packets = TASK_RUNTIME_WORD_VALUES;
+    } else if (p->task_word_packets == TASK_RUNTIME_MIXED && !static_reason)
+        p->task_word_packets = TASK_RUNTIME_MIXED_VALUES;
 }
 
 void select_typed_arguments(Program *p) {

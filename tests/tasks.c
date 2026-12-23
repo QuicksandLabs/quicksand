@@ -135,8 +135,7 @@ static int word_header_custom(State *s, Value *out, Value *args) {
     (void)out;
     (void)args;
     static const struct { size_t length; char text[12]; } message = {11, "task detail"};
-    Value reason = bytes(message.text, (int64_t)message.length);
-    return rt_fail(s, NULL, &reason, NULL, P_CUSTOM);
+    return rt_fail_static_header(s, (const unsigned char *)&message, P_CUSTOM);
 }
 
 static int remote_header_custom(State *s, Value *out, Value *args) {
@@ -403,6 +402,29 @@ void task_tests(State *s, unsigned workers) {
     assert(rt_scheduler_close_words(s, &handle, &node) == PANIC);
     assert(s->problem == P_ZERO && s->line == 93);
     rt_catch(s, NULL);
+    drain_heap(s);
+    assert(!frame.duties && !s->tasks && !s->heap && !s->stack);
+    assert(!rt_scheduler_open_values_mixed(s, &handle, &count, &node, MAX_STACK));
+    uint64_t values_handle = 0;
+    assert(!rt_task_spawn_values_word_raw(s, &values_handle, pair, word_pair, (1u << 16) | 2));
+    assert(!rt_task_spawn_values_mixed(s, &child, mixed, value_pair, (1u << 16) | 2));
+    TaskWord values_result = rt_task_await_values_word_raw(s, &values_handle);
+    assert(!values_result.status && values_result.bits == 16 && !values_handle);
+    Value value_result = {0};
+    assert(!rt_task_await_values_mixed(s, &value_result, &child) && value_result.bits == 42);
+    assert(rt_task_spawn_values_word_raw(s, &values_handle, pair, word_header_custom,
+                                        VALUE_TASK | TASK_LAYOUT_REASON_HEADERS) == ERROR);
+    assert(s->problem == E_DENIED && !values_handle);
+    rt_catch(s, NULL);
+    assert(!rt_scheduler_close_values_mixed(s, &handle, &node));
+    drain_heap(s);
+    assert(!frame.duties && !s->tasks && !s->heap && !s->stack);
+    assert(!rt_scheduler_open_values_only(s, &handle, &count, &node, MAX_STACK));
+    assert(!rt_task_spawn_values_raw(s, &values_handle, pair, word_custom, VALUE_TASK | TASK_LAYOUT_REASON_VALUES));
+    values_result = rt_task_await_values_raw(s, &values_handle);
+    assert(values_result.status == PANIC && s->problem == P_CUSTOM && !values_handle);
+    rt_catch(s, NULL);
+    assert(!rt_scheduler_close_values_only(s, &handle, &node));
     drain_heap(s);
     assert(!frame.duties && !s->tasks && !s->heap && !s->stack);
     assert(!rt_scheduler_open_headers_only(s, &handle, &count, &node, MAX_STACK));

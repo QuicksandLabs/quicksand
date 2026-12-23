@@ -15,6 +15,8 @@ int main(void) {
                       (headers ? TASK_LAYOUT_REASON_HEADERS : 0) | (state ? TASK_STATE : 0);
     assert(task_argument_count(layout) == arguments);
     assert(task_result_count(layout, words) == results);
+    if (!headers) assert(task_result_count(layout, false) == results);
+    else assert(task_result_count(layout, false) != 1);
     size_t args = task_payload_bytes(arguments, 0, words);
     size_t payload = task_payload_bytes(arguments, results, words);
     assert(args <= payload && payload <= 2 * MAX_STACK);

@@ -280,8 +280,11 @@ apply (sched=Scheduler()) {
         original_image=(self.work / "main").read_bytes()
         self.source(mixed)
         self.assertEqual(self.command("run").stdout,b"cache! again!\n7 9\n")
-        self.assertIn(b"<rt_task_spawn_mixed>",self.command("build","--asm").stdout)
-        self.assertIn(b"<rt_task_spawn_word_raw>",self.command("build","--asm").stdout)
+        listing=self.command("build","--asm").stdout
+        self.assertIn(b"<rt_task_spawn_values_mixed>",listing)
+        self.assertIn(b"<rt_task_spawn_values_word_raw>",listing)
+        self.assertNotIn(b"<rt_task_spawn_mixed>",listing)
+        self.assertNotIn(b"<rt_task_spawn_word_raw>",listing)
         warm=(self.work / "main").read_bytes()
         self.command("build","--no-cache")
         self.assertEqual((self.work / "main").read_bytes(),warm)

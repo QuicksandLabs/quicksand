@@ -25,6 +25,33 @@
 #include <limits.h>
 #include <string.h>
 
+typedef struct {
+    size_t open, close, spawn, spawn_word, spawn_raw, await, await_word, await_raw;
+} TaskRuntimeHelpers;
+
+static const TaskRuntimeHelpers task_helpers[TASK_RUNTIME_COUNT] = {
+    [TASK_RUNTIME_GENERIC] = {rt_scheduler_open, rt_scheduler_close, rt_task_spawn, 0, 0, rt_task_await, 0, 0},
+    [TASK_RUNTIME_MIXED_VALUES] = {
+        rt_scheduler_open_values_mixed, rt_scheduler_close_values_mixed, rt_task_spawn_values_mixed,
+        rt_task_spawn_values_word, rt_task_spawn_values_word_raw, rt_task_await_values_mixed,
+        rt_task_await_values_word, rt_task_await_values_word_raw},
+    [TASK_RUNTIME_MIXED] = {
+        rt_scheduler_open_words, rt_scheduler_close_words, rt_task_spawn_mixed,
+        rt_task_spawn_word, rt_task_spawn_word_raw, rt_task_await_mixed, rt_task_await_word, rt_task_await_word_raw},
+    [TASK_RUNTIME_WORD_VALUES] = {
+        rt_scheduler_open_values_only, rt_scheduler_close_values_only, 0,
+        rt_task_spawn_values_only, rt_task_spawn_values_raw, 0, rt_task_await_values_only, rt_task_await_values_raw},
+    [TASK_RUNTIME_WORDS] = {
+        rt_scheduler_open_words_only, rt_scheduler_close_words_only, 0,
+        rt_task_spawn_words_only, rt_task_spawn_words_raw, 0, rt_task_await_words_only, rt_task_await_words_raw},
+    [TASK_RUNTIME_HEADERS] = {
+        rt_scheduler_open_headers_only, rt_scheduler_close_headers_only, 0,
+        rt_task_spawn_headers_only, rt_task_spawn_headers_raw, 0, rt_task_await_headers_only, rt_task_await_headers_raw},
+    [TASK_RUNTIME_CODES] = {
+        rt_scheduler_open_codes_only, rt_scheduler_close_codes_only, 0,
+        rt_task_spawn_codes_only, rt_task_spawn_codes_raw, 0, rt_task_await_codes_only, rt_task_await_codes_raw}
+};
+
 typedef struct Table {
     Record *receiver, *contract;
     size_t offset;
@@ -2358,23 +2385,21 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         check(e, op->target);
         return;
     }
-    case TASK_AWAIT:
+    case TASK_AWAIT: {
         if (!op->callee->task_word_packet) break;
         location(e, op->token);
         runtime_context(e, op);
         address(e, SI, op->a);
         bool raw_handle = e->function->storage[op->a].raw_task;
-        invoke_helper(e, op, e->word_tasks == TASK_RUNTIME_CODES ?
-                      (raw_handle ? rt_task_await_codes_raw : rt_task_await_codes_only) :
-                      e->word_tasks == TASK_RUNTIME_HEADERS ?
-                      (raw_handle ? rt_task_await_headers_raw : rt_task_await_headers_only) :
-                      e->word_tasks == TASK_RUNTIME_WORDS ?
-                      (raw_handle ? rt_task_await_words_raw : rt_task_await_words_only) :
-                      (raw_handle ? rt_task_await_word_raw : rt_task_await_word));
+        const TaskRuntimeHelpers *task = &task_helpers[e->word_tasks];
+        size_t helper = raw_handle ? task->await_raw : task->await_word;
+        if (!helper) fatal("scalar await without native task layout");
+        invoke_helper(e, op, helper);
         encode(e, 0x85, 0xd2);
         branch(e, 0x85, op->target);
         store_scalar(e, op->dst, AX);
         return;
+    }
     case TASK_SPAWN: {
         Instance *worker = op->callee;
         unsigned layout = (unsigned)worker->arguments | ((unsigned)worker->results << 16);
@@ -2412,17 +2437,11 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             load_constant(e, 9, stack);
         }
         if (simulated && worker->task_word_packet) fatal("typed task in simulation");
-        if (e->word_tasks >= TASK_RUNTIME_WORDS && !simulated && !worker->task_word_packet)
-            fatal("managed task in scalar-only scheduler");
-        invoke_helper(e, op, simulated ? rt_sim_spawn : worker->task_word_packet ?
-                      (e->word_tasks == TASK_RUNTIME_CODES ?
-                       (e->function->storage[op->dst].raw_task ? rt_task_spawn_codes_raw : rt_task_spawn_codes_only) :
-                       e->word_tasks == TASK_RUNTIME_HEADERS ?
-                       (e->function->storage[op->dst].raw_task ? rt_task_spawn_headers_raw : rt_task_spawn_headers_only) :
-                       e->word_tasks == TASK_RUNTIME_WORDS ?
-                       (e->function->storage[op->dst].raw_task ? rt_task_spawn_words_raw : rt_task_spawn_words_only) :
-                       (e->function->storage[op->dst].raw_task ? rt_task_spawn_word_raw : rt_task_spawn_word)) :
-                      e->word_tasks ? rt_task_spawn_mixed : rt_task_spawn);
+        const TaskRuntimeHelpers *task = &task_helpers[e->word_tasks];
+        size_t helper = simulated ? rt_sim_spawn : worker->task_word_packet ?
+                        (e->function->storage[op->dst].raw_task ? task->spawn_raw : task->spawn_word) : task->spawn;
+        if (!helper) fatal("task arguments do not match scheduler layout");
+        invoke_helper(e, op, helper);
         if (worker->task_word_packet) {
             adjust_frame(e, packet_reserve, false);
             e->temporary_stack = 0;
@@ -2560,17 +2579,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (op->op == POOL_NEW && op->node_layout) selected = rt_pool_new_owned;
     if (op->op == NODE_FREE && op->imm) selected = rt_node_free_owned;
     if (e->word_tasks) {
-        if (op->op == SCHED_OPEN) selected = e->word_tasks == TASK_RUNTIME_CODES ? rt_scheduler_open_codes_only :
-            e->word_tasks == TASK_RUNTIME_HEADERS ? rt_scheduler_open_headers_only :
-            e->word_tasks == TASK_RUNTIME_WORDS ? rt_scheduler_open_words_only : rt_scheduler_open_words;
-        else if (op->op == SCHED_CLOSE) selected = e->word_tasks == TASK_RUNTIME_CODES ? rt_scheduler_close_codes_only :
-            e->word_tasks == TASK_RUNTIME_HEADERS ? rt_scheduler_close_headers_only :
-            e->word_tasks == TASK_RUNTIME_WORDS ? rt_scheduler_close_words_only : rt_scheduler_close_words;
-        else if (op->op == TASK_AWAIT) {
-            if (e->word_tasks >= TASK_RUNTIME_WORDS && !sim_threads(e->function))
-                fatal("managed await in scalar-only scheduler");
-            selected = rt_task_await_mixed;
-        }
+        const TaskRuntimeHelpers *task = &task_helpers[e->word_tasks];
+        if (op->op == SCHED_OPEN) selected = task->open;
+        else if (op->op == SCHED_CLOSE) selected = task->close;
+        else if (op->op == TASK_AWAIT) selected = task->await;
     }
     if (op->op == SCHED_OPEN && sim_threads(e->function)) selected = rt_sim_open;
     if (op->op == SCHED_CLOSE && sim_threads(e->function)) selected = rt_sim_close;

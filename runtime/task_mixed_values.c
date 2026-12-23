@@ -1,0 +1,11 @@
+#define QS_TASK_WORD_PACKETS
+#define QS_TASK_NO_HEADERS
+#define rt_scheduler_open rt_scheduler_open_values_mixed
+#define rt_scheduler_close rt_scheduler_close_values_mixed
+#define rt_task_spawn rt_task_spawn_values_mixed
+#define rt_task_spawn_word rt_task_spawn_values_word
+#define rt_task_spawn_word_raw rt_task_spawn_values_word_raw
+#define rt_task_await rt_task_await_values_mixed
+#define rt_task_await_word rt_task_await_values_word
+#define rt_task_await_word_raw rt_task_await_values_word_raw
+#include "tasks_impl.h"
