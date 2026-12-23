@@ -39,11 +39,11 @@ static void boundary(Risc *e, RRegister offset, bool wide, Label *invalid) {
     r_bind(e, valid);
 }
 
-static void view_data(Risc *e, RFunction *f, Instruction *op, bool wide) {
+static void view_data(Risc *e, RFunction *f, Instruction *op, unsigned width) {
     Label *empty = r_label(), *done = r_label();
     r_binary(e, SUB, RR_T3, RR_T3, RR_T2);
     r_branch(e, RC_GE, RR_ZERO, RR_T3, empty);
-    if (wide) r_shift(e, LEFT, RR_T2, RR_T2, 1);
+    if (width > 1) r_shift(e, LEFT, RR_T2, RR_T2, (unsigned)__builtin_ctz(width));
     r_binary(e, ADD, RR_T0, RR_T0, RR_T2);
     r_jump(e, done);
     r_bind(e, empty);
@@ -57,13 +57,17 @@ void r_view(Risc *e, RFunction *f, Instruction *op) {
     unsigned flags = (unsigned)op->imm;
     Type type = instruction_type(flags);
     bool wide = wide_string(type), encoded = wide || unqualified(type) == UTF8;
+    bool scalar = r_fixed_array_type(type);
+    unsigned width = scalar ? element_bytes(element(type)) : wide ? 2 : 1;
     if (!(flags & OMIT_START)) {
         r_move(e, RR_T2, r_read(e, f, op->b, 0, RR_T2));
-        r_branch(e, flags & RELATIVE ? RC_GE : RC_LT, RR_T2, RR_ZERO, r_failure(e, op->token, P_INDEX));
+        if (!scalar || (op->reasons & (1u << P_INDEX)))
+            r_branch(e, flags & RELATIVE ? RC_GE : RC_LT, RR_T2, RR_ZERO, r_failure(e, op->token, P_INDEX));
     }
     if (!(flags & OMIT_END)) {
         r_move(e, RR_T3, r_read(e, f, op->b + 1, 0, RR_T3));
-        r_branch(e, flags & REL_END ? RC_GE : RC_LT, RR_T3, RR_ZERO, r_failure(e, op->token, P_INDEX));
+        if (!scalar || (op->reasons & (1u << P_INDEX)))
+            r_branch(e, flags & REL_END ? RC_GE : RC_LT, RR_T3, RR_ZERO, r_failure(e, op->token, P_INDEX));
     }
     r_move(e, RR_T0, r_read(e, f, op->a, 0, RR_T0));
     r_move(e, RR_T1, r_length(e, f, op->a, RR_T1));
@@ -74,7 +78,7 @@ void r_view(Risc *e, RFunction *f, Instruction *op) {
         boundary(e, RR_T2, wide, invalid);
         boundary(e, RR_T3, wide, invalid);
     }
-    view_data(e, f, op, wide);
+    view_data(e, f, op, width);
 }
 
 static void saved(Risc *e, bool restore) {

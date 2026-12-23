@@ -1,5 +1,6 @@
 #include "risc_frame.h"
 #include "direct_array_layout.h"
+#include "text_loan.h"
 #include "generic.h"
 #include "risc_float.h"
 #include "native_ops.h"
@@ -118,6 +119,18 @@ static void array_home(Risc *e, RFunction *f, Instruction *op, Type type, uint32
     ++slot->uses;
 }
 
+static void scalar_span_home(Risc *e, RFunction *f, Instruction *op, Type type, unsigned root) {
+    RSlot *slot = f->slots + op->dst;
+    if (!root || !r_fixed_array_type(type) || slot->array_count ||
+        (slot->written && (slot->span_type != type || slot->span_root != root)))
+        r_unsupported(e, op->token, "changing the native scalar slice origin");
+    slot->span_type = type;
+    slot->span_root = root;
+    slot->written = slot->pair = true;
+    slot->constant = false;
+    ++slot->uses;
+}
+
 static bool last_fixed_move(RFunction *f, Instruction *op) {
     Instruction *drop = op->next;
     return f->slots[op->a].definitions == 1 && f->slots[op->dst].definitions == 1 &&
@@ -212,6 +225,18 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
     case TEXT: case TEXT16: pair = true; break;
     case VIEW: {
         Type type = instruction_type(op->imm);
+        RSlot source = f->slots[op->a];
+        if (r_fixed_array_type(type) && !op->contract &&
+            (source.array_count || source.span_type)) {
+            Type previous = source.array_count ? source.array_type : source.span_type;
+            if (type != previous) r_unsupported(e, op->token, "this scalar slice element layout");
+            scalar_span_home(e, f, op, type, source.array_count ? source.array_root : source.span_root);
+            note(f, op->a);
+            note(f, op->b);
+            note(f, op->b + 1);
+            if (op->target) e->recover = f->calls = f->handlers = true;
+            return;
+        }
         if (!string(type)) r_unsupported(e, op->token, "this sequence view");
         if (!wide_string(type) && unqualified(type) != UTF8) f->views = true;
         pair = true;
@@ -285,6 +310,16 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         if (op->target) e->recover = f->calls = f->handlers = true;
         return;
     case COPY:
+        if (f->slots[op->a].span_type) {
+            RSlot source = f->slots[op->a];
+            if (source.span_type != (Type)op->imm)
+                r_unsupported(e, op->token, "converting a scalar slice");
+            if (op->a != op->dst) {
+                scalar_span_home(e, f, op, source.span_type, source.span_root);
+                note(f, op->a);
+            }
+            return;
+        }
         if (f->slots[op->a].array_count) {
             RSlot source = f->slots[op->a];
             if (source.array_type != (Type)op->imm)
@@ -319,7 +354,8 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
     case REDUCE: {
         RSlot source = f->slots[op->a];
         unsigned method = (unsigned)(op->imm >> 8) & 255;
-        if (!source.array_count || !integer(element(source.array_type)) ||
+        Type type = source.array_count ? source.array_type : source.span_type;
+        if (!type || !integer(element(type)) ||
             (op->imm >> 16) || (method != SUM && method != MINIMUM && method != MAXIMUM))
             r_unsupported(e, op->token, "this fixed array reduction");
         break;
@@ -348,6 +384,7 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         if (callee->incoming > f->outgoing) f->outgoing = callee->incoming;
         for (int j = 0; j < op->callee->arguments; ++j) {
             RSlot actual = f->slots[op->a + j], formal = callee->slots[j + 1];
+            if (actual.span_type) r_unsupported(e, op->token, "this scalar slice call layout");
             if (formal.array_count && (actual.array_type != formal.array_type ||
                                          actual.array_count != formal.array_count))
                 r_unsupported(e, op->token, "this fixed array call layout");
@@ -365,7 +402,8 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
     note(f, op->c);
     if (op->dst) {
         RSlot *slot = f->slots + op->dst;
-        if (slot->array_count) r_unsupported(e, op->token, "overwriting a fixed scalar array");
+        if (slot->array_count || slot->span_type)
+            r_unsupported(e, op->token, "overwriting a native scalar collection");
         if (!f->calls) {
             Type type = UNKNOWN;
             if (op->op == MATH || op->op == UNIT_SCALE) type = unqualified(op->imm & 255);
@@ -384,6 +422,93 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
     }
 }
 
+typedef struct {
+    int first, last, write, end;
+    bool blocked;
+} RSpanLoan;
+
+static bool scalar_span_read(Opcode op) {
+    switch (op) {
+    case VIEW: case COPY: case LENGTH: case GET: case CHECK_INDEX:
+    case ITER_BEGIN: case ITER_END: case ITER_LOAD: case ITER_NEXT: case REDUCE:
+        return true;
+    default: return false;
+    }
+}
+
+static bool is_scalar_span(RFunction *f, int slot) {
+    return slot > 0 && slot < native_body(f->instance)->slots && f->slots[slot].span_type;
+}
+
+static void span_use(RFunction *f, RSpanLoan *loans, int slot, int pc) {
+    if (slot <= 0 || slot >= native_body(f->instance)->slots || !f->slots[slot].span_type) return;
+    RSpanLoan *loan = loans + f->slots[slot].span_root;
+    if (!loan->first) loan->first = pc;
+    loan->last = pc;
+}
+
+/* Each scalar slice names one compiler-known array payload. Check its
+ * lexical generation using the same bounded rewind/interval rule as
+ * local native text loans. A DROP of an inline array has no runtime
+ * action; actual writes to that payload, even through last-use aliases,
+ * are the events that may invalidate the view. Reject unmodelled pointer
+ * mutations or escaping slices rather than add a runtime owner. */
+static void prove_scalar_spans(Risc *e, RFunction *f) {
+    int n = native_body(f->instance)->slots;
+    bool any = false;
+    for (int j = 1; j < n; ++j) any |= f->slots[j].span_type != 0;
+    if (!any) return;
+    if (f->instance->pointers) r_unsupported(e, f->instance->function->name, "scalar slices with pointer aliases");
+    RSpanLoan *loans = allocate((size_t)n * sizeof(*loans));
+    int operations = 1;
+    for (Instruction *op = f->first; op; op = op->next) {
+        ++operations;
+        if (op->op == LABEL) op->target->position = (size_t)operations;
+        if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || omitted_check(op)) continue;
+        if ((is_scalar_span(f, op->a) && !scalar_span_read(op->op)) ||
+            is_scalar_span(f, op->b) || is_scalar_span(f, op->c) ||
+            (is_scalar_span(f, op->dst) && op->op != VIEW && op->op != COPY))
+            r_unsupported(e, op->token, "this scalar slice operation");
+        span_use(f, loans, op->dst, operations);
+        span_use(f, loans, op->a, operations);
+        span_use(f, loans, op->b, operations);
+        span_use(f, loans, op->c, operations);
+    }
+    int *rewind = allocate(((size_t)operations + 1) * sizeof(*rewind));
+    for (int j = 1; j <= f->instance->arguments; ++j)
+        if (f->slots[j].array_count && loans[j].first) loans[j].write = 1;
+    int pc = 1;
+    for (Instruction *op = f->first; op; op = op->next) {
+        ++pc;
+        if (op->target && op->op != LABEL) {
+            if (!op->target->position || op->target->position > (size_t)operations)
+                r_unsupported(e, op->token, "this scalar slice control-flow edge");
+            if (op->target->position < (size_t)pc)
+                rewind[op->target->position] = pc;
+        }
+        if (omitted_check(op) || op->op == DROP || op->op == IF_TAG ||
+            op->op == IF_REASON || !op->dst) continue;
+        RSlot target = f->slots[op->dst];
+        if (!target.array_count) continue;
+        RSpanLoan *loan = loans + target.array_root;
+        if (!loan->first) continue;
+        if (op->op == COPY && f->slots[op->a].array_root == target.array_root) continue;
+        // SET and array construction/copy are the only accepted writes
+        // to inline scalar arrays in this backend.
+        if (op->op != COPY && op->op != SET && op->op != ARRAY_STORAGE)
+            r_unsupported(e, op->token, "this scalar slice owner mutation");
+        text_loan_owner_event(loan->first, loan->last, pc, false, &loan->write, &loan->end, &loan->blocked);
+    }
+    text_loan_rewinds(rewind, operations);
+    for (int j = 1; j < n; ++j) {
+        RSpanLoan loan = loans[j];
+        if (loan.first && (loan.blocked ||
+            !text_loan_interval(loan.first, loan.last, loan.write, loan.end,
+                                rewind[loan.write], rewind[loan.last])))
+            r_unsupported(e, f->instance->function->name, "a scalar slice requiring an independent snapshot");
+    }
+}
+
 static void assign(Risc *e, RFunction *f) {
     // A move may share one payload only when both slot definitions are
     // unique. A later reinitialization must not overwrite the moved value.
@@ -393,6 +518,7 @@ static void assign(Risc *e, RFunction *f) {
         packet_reads(f, op);
     }
     for (Instruction *op = f->first; op; op = op->next) observe(e, f, op);
+    prove_scalar_spans(e, f);
     int n = native_body(f->instance)->slots;
     for (int j = 1; j < n; ++j)
         if (f->slots[j].array_packet && f->slots[j].uses != 2)

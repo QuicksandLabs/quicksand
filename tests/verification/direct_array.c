@@ -45,6 +45,23 @@ int main(void) {
         assert(payload <= bytes && bytes - payload < 16 && bytes % 16 == 0 && bytes <= MAX_STACK);
         assert((payload + 7) / 8 * 8 <= bytes);
         if (index < count) assert(index * width + width <= payload);
+        /* Contiguous borrowed spans clip both endpoints to the
+         * statically known owner extent. Empty spans preserve the base;
+         * a nested span can only address bytes inside that payload. */
+        size_t start = nondet_size_t(), stop = nondet_size_t();
+        if (start > count) start = count;
+        if (stop > count) stop = count;
+        size_t length = stop > start ? stop - start : 0;
+        size_t offset = length ? start * width : 0;
+        assert(offset <= payload && length * width <= payload - offset);
+        size_t child_start = nondet_size_t(), child_stop = nondet_size_t();
+        if (child_start > length) child_start = length;
+        if (child_stop > length) child_stop = length;
+        size_t child_length = child_stop > child_start ? child_stop - child_start : 0;
+        size_t child_offset = offset + (child_length ? child_start * width : 0);
+        assert(child_offset <= payload && child_length * width <= payload - child_offset);
+        if (index < child_length)
+            assert(child_offset + index * width + width <= payload);
         // A relative negative index is represented as a machine word.
         // Valid distances map back into the payload; an excessive distance
         // remains a high unsigned value and fails the same bounds check.

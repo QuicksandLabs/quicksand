@@ -422,6 +422,7 @@ const char *native_decision(Program *p, Instruction *op) {
             return op->cell_type ? "direct native cell access" : NULL;
         case POINTER_EQUAL: return "compare native addresses";
         case VIEW:
+            if (r_fixed_array_type(instruction_type(op->imm))) return "16-byte borrowed contiguous scalar slice";
             if (wide_string(instruction_type(op->imm))) return "UTF-16 view, check surrogate boundaries";
             if (unqualified(instruction_type(op->imm)) == UTF8) return "UTF-8 view, check code point boundaries";
             return byte_string(instruction_type(op->imm)) ? "contiguous byte view" : NULL;

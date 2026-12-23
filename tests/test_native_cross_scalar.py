@@ -96,6 +96,96 @@ match overflow8(120) { ok(v) => print(v) panic(e) => print(e) }
                 self.assertEqual(self.build(target)[0], image)
                 self.expect(target, expected)
 
+    def test_borrowed_contiguous_scalar_array_spans(self):
+        self.source("""
+noinline measure(int n,int end) {
+    int16 a[5]=[-3,4,-5,6,7]
+    view=a[n:end]
+    inner=view[:2]
+    total=0
+    for v in view { total += (int)v }
+    return total + (int)sum(inner) + view.len()
+}
+print(measure(1,4),measure(0,5),measure(4,2),measure(5,99))
+match measure(-1,4) {ok(v)=>print(v) panic(e)=>print(e)}
+noinline get(int n,int index) {
+    int8 a[5]=[-1,2,-3,4,5]
+    view=a[n:]
+    return (int)view[index]+(int)view[-1]
+}
+noinline bounds(int n,int stop) {
+    int8 a[5]=[-1,2,-3,4,5]
+    view=a[n:stop]
+    return (int)(view.min() ?? 0)+(int)(view.max() ?? 0)
+}
+noinline after(int n) {
+    int16 a[5]=[-3,4,-5,6,7]
+    view=a[1:]
+    v=view[0]
+    a[n]=9
+    return (int)v+(int)a[n]
+}
+print(get(1,1),bounds(1,4),bounds(4,3),after(1))
+match get(1,5) {ok(v)=>print(v) panic(e)=>print(e)}
+noinline readbig(int a[6],int n) {
+    s=a[n:-1]
+    return sum(s)+s.len()
+}
+noinline readsmall(int16 a[4],int n) {
+    s=a[-3:n]
+    return (int)sum(s)+s.len()
+}
+noinline maincalc(int n) {
+    int a[6]=[1,2,3,4,5,6]
+    int16 b[4]=[1,2,3,4]
+    return readbig(a,n)+readsmall(b,n)
+}
+noinline limits(int n) {
+    uint64 a[3]=[2,3,4]
+    s=a[-20:20]
+    t=s[n:40]
+    return sum(t)
+}
+print(maincalc(2),limits(0),limits(2),limits(99))
+noinline real_span(int n,double a) {
+    double b[4]=[1.0,a,3.0,4.0]
+    s=b[n:]
+    return s[0]+s[-1]
+}
+noinline branch(bool b,int n) {
+    int a[5]=[1,2,3,4,5]
+    s=a[1:]
+    if b { return sum(s) }
+    return s[n]
+}
+print(real_span(1,2.5),branch(true,0),branch(false,2))
+""")
+        expected = b"7 15 0 0\nOutOfBounds\n2 1 0 13\nOutOfBounds\n18 9 4 0\n6.5 14 4\n"
+        self.assertEqual(self.command("run").stdout, expected)
+        for target in TARGETS:
+            with self.subTest(target=target):
+                image, _ = self.build(target, "--no-cache", "-j1")
+                self.assertEqual(self.build(target, "-j4")[0], image)
+                self.expect(target, expected)
+                lower = self.command("lower", "--target=" + target).stdout
+                self.assertIn(b"16-byte borrowed contiguous scalar slice", lower)
+
+    def test_scalar_slice_snapshot_requires_independent_storage(self):
+        self.source("""
+noinline snapshot(int n) {
+    int a[3]=[1,2,3]
+    v=a[:]
+    a[n]=9
+    return v[0]
+}
+print(snapshot(0))
+""")
+        self.assertEqual(self.command("run").stdout, b"1\n")
+        for target in TARGETS:
+            with self.subTest(target=target):
+                error = self.command("build", "--target=" + target, status=1).stderr
+                self.assertIn(b"scalar slice requiring an independent snapshot", error)
+
     def test_large_fixed_array_readonly_argument_abi(self):
         self.source("""
 noinline sum5(int a[5],int n) { return a[n]+sum(a) }
