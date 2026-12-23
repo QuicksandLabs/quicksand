@@ -6,6 +6,18 @@
 
 _Static_assert(sizeof(Storage) <= 16, "typed storage planning remains compact");
 
+static void storage_flags(void) {
+    for (unsigned reg = 0; reg < 16; ++reg) {
+        Storage slot = {.length_reg = reg, .raw_task = true, .list_home = true,
+                        .slice_home = true, .dynamic_slice = true};
+        assert(slot.length_reg == reg && slot.raw_task && slot.list_home &&
+               slot.slice_home && slot.dynamic_slice);
+        slot.raw_task = false;
+        assert(slot.length_reg == reg && !slot.raw_task && slot.list_home &&
+               slot.slice_home && slot.dynamic_slice);
+    }
+}
+
 static unsigned char *fresh(size_t size, unsigned char value) {
     unsigned char *data = allocate(size);
     assert((uintptr_t)data % _Alignof(max_align_t) == 0);
@@ -75,6 +87,7 @@ static void parallel_pages(void) {
 }
 
 int main(void) {
+    storage_flags();
     for (size_t trial = 0; trial < 16; ++trial) {
         mixed(65536 + trial);
         mixed(65536 * (trial + 1));
