@@ -116,24 +116,6 @@ int rt_new_unique_packed(State *s, PackedList *dst, unsigned info) {
     return OK;
 }
 
-/* Compilation selected an independent snapshot at slice formation.
- * Allocate one unique contiguous payload, never retain or relocate the
- * source owner. On failure the destination and source remain unchanged. */
-int rt_snapshot_unique_span(State *s, PackedList *dst, const unsigned char *data, size_t length,
-                             const int64_t *bounds, unsigned flags) {
-    SliceWindow window;
-    Reason reason = contiguous_window((uint32_t)length, bounds[0], bounds[1], flags, &window);
-    if (reason != R_OK) return failure(s, reason);
-    unsigned width = element_bytes(element(instruction_type(flags)));
-    size_t bytes = (size_t)window.length * width;
-    Allocation *owner = bytes ? acquire_unique(s, bytes) : NULL;
-    if (bytes && !owner) return failure(s, E_MEMORY);
-    if (bytes) move_bytes(owner->data, data + (size_t)window.first * width, bytes);
-    release_unique_packed(*dst);
-    *dst = (PackedList){owner, window.length};
-    return OK;
-}
-
 int rt_clone_unique_packed(State *s, PackedList *dst, const PackedList *src, Type type) {
     size_t length = src->length, width = element_bytes(element(type));
     Allocation *owner = length ? acquire_unique(s, length * width) : NULL;
