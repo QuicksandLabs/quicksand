@@ -191,8 +191,8 @@ static const char *instruction(Program *p, Instruction *op) {
     case POINTER_EQUAL: return "compare borrowed elements";
     case SCHED_OPEN: return "open scheduler";
     case SCHED_CLOSE: return "finish scheduler";
-    case TASK_SPAWN: return "spawn task";
-    case TASK_AWAIT: return "await task";
+    case TASK_SPAWN: return op->callee->task_word_packet ? "spawn task, scalar word packet" : "spawn task";
+    case TASK_AWAIT: return op->callee->task_word_packet ? "await task, scalar word result" : "await task";
     case THREAD_START: return "start OS thread";
     case THREAD_JOIN: return "join OS thread";
     case IF_CPU: return "CPU dispatch test";

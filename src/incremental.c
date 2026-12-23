@@ -1069,6 +1069,7 @@ static void instance_shape(Program *p, Instance *i) {
     if (i->accounted_calls) hash_string(&h, "accounted-native-calls");
     if (i->static_stack) hash_string(&h, "closed-static-stack-unaccounted-native");
     if (i->typed_register_result) hash_string(&h, "typed-register-result-forward");
+    if (i->task_word_packet) hash_string(&h, "scalar-task-word-packet");
     if (i->typed_register_arguments) hash_string(&h, "typed-register-arguments");
     if (i->typed_register_arguments) hash_bytes(&h, &i->typed_register_arguments, sizeof(i->typed_register_arguments));
     hash_bytes(&h, &i->typed_text_borrowed, sizeof(i->typed_text_borrowed));
@@ -1133,6 +1134,9 @@ static void instance_key(Program *p, Instance *i) {
             hash_bytes(&h, &op->op, sizeof(op->op));
             hash_field(&h, op->node_layout, node_layout_bytes(op->node_layout->count));
         }
+        if (p->task_word_packets && (op->op == SCHED_OPEN || op->op == SCHED_CLOSE ||
+                                    op->op == TASK_SPAWN || op->op == TASK_AWAIT))
+            hash_string(&h, "mixed-task-runtime");
         size_t count = target_count(op);
         if (!count && !op->discharged && !op->narrow) continue;
         if (op->op == THREAD_START || op->op == PAR_FOR)

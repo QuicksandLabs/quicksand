@@ -1,3 +1,4 @@
+#include "task_layout.h"
 #include "unit.h"
 #include "text_repeat_layout.h"
 #include "argument_layout.h"
@@ -2330,15 +2331,39 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         check(e, op->target);
         return;
     }
+    case TASK_AWAIT:
+        if (!op->callee->task_word_packet) break;
+        location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->a);
+        invoke_helper(e, op, rt_task_await_word);
+        encode(e, 0x85, 0xd2);
+        branch(e, 0x85, op->target);
+        store_scalar(e, op->dst, AX);
+        return;
     case TASK_SPAWN: {
         Instance *worker = op->callee;
         unsigned layout = (unsigned)worker->arguments | ((unsigned)worker->results << 16);
-        if (owned_type(worker->result) || record(worker->result) || worker->needs_cleanup || has_pending_tasks(worker) ||
+        if (owned_type(worker->result) || (record(worker->result) && !worker->task_word_packet) ||
+            worker->needs_cleanup || has_pending_tasks(worker) ||
             (worker->reason_mask & ((1u << E_CUSTOM) | (1u << P_CUSTOM)))) layout |= TASK_STATE;
+        unsigned packet_reserve = 0;
+        if (worker->task_word_packet) {
+            packet_reserve = (unsigned)typed_argument_packet_bytes(0, (size_t)worker->arguments);
+            if (packet_reserve > e->function->call_stack_bytes || e->temporary_stack) fatal("invalid scalar task packet");
+            adjust_frame(e, packet_reserve, true);
+            e->temporary_stack = packet_reserve;
+            for (int j = 0; j < worker->arguments; ++j) {
+                load_scalar(e, AX, op->a + j);
+                encode(e, 0x48, 0x89);
+                address_bytes(e, SP, AX, (unsigned)j * WHOLE_SLOT_SIZE);
+            }
+        }
         location(e, op->token);
         runtime_context(e, op);
         address(e, SI, op->dst);
-        address(e, DX, op->a);
+        if (worker->task_word_packet) encode(e, 0x48, 0x89, 0xe2);
+        else address(e, DX, op->a);
         encode(e, 0x48, 0x8d, 0x0d);
         patch(e)->instance = worker;
         encode(e, 0x41, 0xb8);
@@ -2349,7 +2374,13 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             size_t stack = worker->stack_bound > MAX_STACK - reserve ? MAX_STACK : worker->stack_bound + reserve;
             load_constant(e, 9, stack);
         }
-        invoke_helper(e, op, simulated ? rt_sim_spawn : rt_task_spawn);
+        if (simulated && worker->task_word_packet) fatal("typed task in simulation");
+        invoke_helper(e, op, simulated ? rt_sim_spawn : worker->task_word_packet ? rt_task_spawn_word :
+                                      e->word_tasks ? rt_task_spawn_mixed : rt_task_spawn);
+        if (worker->task_word_packet) {
+            adjust_frame(e, packet_reserve, false);
+            e->temporary_stack = 0;
+        }
         check(e, op->target);
         return;
     }
@@ -2482,6 +2513,11 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (op->op == NODE_NEW && op->node_layout) selected = rt_node_new_owned;
     if (op->op == POOL_NEW && op->node_layout) selected = rt_pool_new_owned;
     if (op->op == NODE_FREE && op->imm) selected = rt_node_free_owned;
+    if (e->word_tasks) {
+        if (op->op == SCHED_OPEN) selected = rt_scheduler_open_words;
+        else if (op->op == SCHED_CLOSE) selected = rt_scheduler_close_words;
+        else if (op->op == TASK_AWAIT) selected = rt_task_await_mixed;
+    }
     if (op->op == SCHED_OPEN && sim_threads(e->function)) selected = rt_sim_open;
     if (op->op == SCHED_CLOSE && sim_threads(e->function)) selected = rt_sim_close;
     if (op->op == TASK_AWAIT && sim_threads(e->function)) selected = rt_sim_await;
@@ -2673,7 +2709,8 @@ void upper_report(Program *program, Instance *instance) {
     for (Instruction *op = i->first; op; op = op->next) {
         if (!vector_op(op) || vector_bytes(op->imm & 255) < 32) continue;
         Encoder e = {.cpu = program->library ? 1 : program->cpu, .function = i,
-                     .frame_base = uses_pin(i, PIN_BX) ? SP : BX, .reporting = true};
+                     .frame_base = uses_pin(i, PIN_BX) ? SP : BX, .reporting = true,
+                     .word_tasks = program->task_word_packets};
         e.frame_mode = native_frame(i);
         if (e.frame_mode >= BORROWED_ARGUMENTS) e.frame_base = SP;
         operations(&e, i);
@@ -3019,6 +3056,7 @@ static void encode_instance(Program *p, Instance *i) {
     part->scalar_input_offset = p->scalar_input_offset;
     if (p->coverage) part->coverage = cover_plan(p->coverage, i);
     part->threaded = p->threaded;
+    part->word_tasks = p->task_word_packets;
     part->numa = p->numa;
     part->auto_text = !p->explicit_target && part->cpu >= 3;
     Instance *body = native_body(i);
@@ -3196,7 +3234,7 @@ static void link_instance(Program *p, Encoder *e, Instance **entries, size_t mas
 static Encoder emit_program(Program *p) {
     parallel(p, encode_instance);
     Encoder e = {.dispatches = p->dispatches, .cpu = p->library ? 1 : p->cpu, .footprint = &p->footprint,
-                 .threaded = p->threaded, .numa = p->numa, .global_bytes = p->global_bytes};
+                 .threaded = p->threaded, .numa = p->numa, .global_bytes = p->global_bytes, .word_tasks = p->task_word_packets};
     if (p->scalar_input_offset)
         e.global_bytes = p->scalar_input_offset + ((sizeof(ScalarInput) + 7u) & ~(size_t)7u);
     char *profile = p->scalar_image ? format("qs unverified x86-64-v%u", p->cpu) :

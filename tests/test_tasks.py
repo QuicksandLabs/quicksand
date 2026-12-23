@@ -68,6 +68,77 @@ run(int count) {
 print(run(1), run(3))
 """, "1 9\n")
 
+    def test_native_scalar_task_packets_and_managed_fallback(self):
+        program = """
+noinline worker(int a,int b) { return a+b }
+noinline managed(str value) { return value+"!" }
+noinline broken(int n) { if n<0 {panic("bad")}; return n }
+apply (sched=Scheduler(threads=WORKERS)) {
+    text=spawn managed("value")
+    a=spawn worker(3,4)
+    b=spawn worker(7,8)
+    print(await a,await text,await b)
+    bad=spawn broken(-1)
+    good=spawn broken(7)
+    match await bad { panic(e)=>print(e) }
+    print(await good)
+}
+"""
+        for count in (1,3):
+            self.source(program.replace("WORKERS",str(count)))
+            self.assertEqual(self.command("run","--no-cache").stdout,b"7 value! 15\nbad\n7\n")
+            listing=self.command("build","--asm","--no-cache","--target=x86-64-v3").stdout
+            self.assertIn(b"<rt_task_spawn_word>",listing)
+            self.assertIn(b"<rt_task_await_word>",listing)
+            self.assertTrue(b"<rt_task_spawn_mixed>" in listing, "managed task did not use the mixed scheduler")
+            self.assertNotIn(b"<rt_task_spawn>",listing)
+            lower=self.command("lower").stdout
+            self.assertIn(b"spawn task, scalar word packet",lower)
+            self.assertIn(b"await task, scalar word result",lower)
+            self.assertEqual(self.command("run", "--numa", "--no-cache").stdout,b"7 value! 15\nbad\n7\n")
+        self.source("""
+noinline worker(int a,int b) { return a+b }
+print(worker(1,2))
+apply (sched=Scheduler()) {
+    a=spawn worker(3,4)
+    b=spawn worker(7,8)
+    print(await a,await b)
+}
+""")
+        self.assertEqual(self.command("run").stdout,b"3\n7 15\n")
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertNotIn(b"<rt_task_spawn_word>",asm)
+
+    def test_scalar_task_packet_cache_transition(self):
+        source = """
+noinline managed(str text) { return text + "!" }
+noinline worker(int a,int b) { return a+b }
+apply (sched=Scheduler()) {
+    first=spawn managed("cache")
+    second=spawn managed("again")
+    START
+    print(await first,await second)
+    END
+}
+"""
+        original = source.replace("START", "").replace("END", "")
+        mixed = source.replace("START", "a=spawn worker(3,4); b=spawn worker(4,5)").replace("END", "print(await a,await b)")
+        self.source(original)
+        self.assertEqual(self.command("run").stdout,b"cache! again!\n")
+        self.assertIn(b"<rt_task_spawn>",self.command("build","--asm").stdout)
+        original_image=(self.work / "main").read_bytes()
+        self.source(mixed)
+        self.assertEqual(self.command("run").stdout,b"cache! again!\n7 9\n")
+        self.assertIn(b"<rt_task_spawn_mixed>",self.command("build","--asm").stdout)
+        self.assertIn(b"<rt_task_spawn_word>",self.command("build","--asm").stdout)
+        warm=(self.work / "main").read_bytes()
+        self.command("build","--no-cache")
+        self.assertEqual((self.work / "main").read_bytes(),warm)
+        self.source(original)
+        self.assertEqual(self.command("run").stdout,b"cache! again!\n")
+        self.command("build")
+        self.assertEqual((self.work / "main").read_bytes(),original_image)
+
     def test_specialization_and_tuple_results(self):
         self.output("""
 identity(x) { return x }

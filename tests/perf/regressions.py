@@ -121,6 +121,42 @@ int total=0
 for i in 1..{loops} {{ if work(i) {{ total++ }} }}
 print(total)
 """, f"{loops}\n".encode()),
+        "task-scalar-packets": Case(f"""
+noinline worker(int a,int b) {{return a+b}}
+int64 total=0
+apply (sched=Scheduler()) {{
+    for i in 1..{loops} {{
+        a=spawn worker(i,1)
+        b=spawn worker(i,2)
+        total+=await a+await b
+    }}
+}}
+print(total)
+""", f"{loops*(loops+1)+3*loops}\n".encode()),
+        "task-scalar-threaded": Case(f"""
+noinline worker(int a,int b) {{return a+b}}
+int64 total=0
+apply (sched=Scheduler(threads=3)) {{
+    for i in 1..{max(1,loops//4)} {{
+        a=spawn worker(i,1)
+        b=spawn worker(i,2)
+        total+=await a+await b
+    }}
+}}
+print(total)
+""", f"{max(1,loops//4)*(max(1,loops//4)+4)}\n".encode()),
+        "task-managed-packets": Case(f"""
+noinline worker(str input) {{return input}}
+int64 total=0
+apply (sched=Scheduler()) {{
+    for i in 1..{loops} {{
+        a=spawn worker("abc")
+        b=spawn worker("defg")
+        total+=(await a).len()+(await b).len()
+    }}
+}}
+print(total)
+""", f"{7*loops}\n".encode()),
         "quantity-scale-frames": Case(f"""
 noinline floor_it(int64(ms) t) {{ return (int64)t.to(s,floor) }}
 int64 total=0

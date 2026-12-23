@@ -18,6 +18,8 @@
 #include "fixed_lifetime.h"
 #include "fixed_span_inline.h"
 #include "generic.h"
+#include "context.h"
+#include "task_layout.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -1518,9 +1520,76 @@ static void choose_typed_layouts(Program *p, bool results, bool text_views) {
     }
 }
 
+static bool scalar_task_worker(Instance *i) {
+    Function *f = i->function;
+    if (!i->retained || i->exported || i->external_variant || i->entry_dispatch || i->thread_entry || i->profile ||
+        i->pointers || i->resources || i->needs_cleanup || i->arrays || i->scalar_locals || i->recursive ||
+        i->tail_loop || i->tail_slots || i->receiver_result || f->receiver || f->test || f->inlining == INLINE_CALL ||
+        i->arguments != f->count || i->arguments > MAX_ARGS || i->results != 1 || !abi_scalar(unit_storage(i->result)))
+        return false;
+    for (int j = 0; j < f->count; ++j)
+        if (!abi_scalar(unit_storage(i->args[j]))) return false;
+    bool result = false;
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (op->pins || op->tail || inline_call(op) || op->op == PIN || op->op == UNPIN || op->op == ARRAY_STORAGE ||
+            (op->op == LABEL && expand_loop(op->target))) return false;
+        if (op->op == FINISH && op->a) {
+            if (!direct(op) || op->split_result || value_slots(op->imm) != 1 ||
+                !abi_scalar(unit_storage(op->imm))) return false;
+            result = true;
+        }
+    }
+    return result;
+}
+
+static void reset_task_storage(Instance *i) {
+    if (!i->storage) return;
+    i->storage = NULL;
+    i->saved = i->frame_bytes = i->full_slots = i->whole_slots = i->static_text_slots =
+        i->borrowed_span_words = i->packed_slots = i->dynamic_slice_slots = i->call_stack_bytes = 0;
+    i->reads_cpu = 0;
+}
+
+static void select_word_task_packets(Program *p) {
+    for (Instance *i = p->instances; i; i = i->next) i->compact_visit = scalar_task_worker(i);
+    for (Instance *i = p->instances; i; i = i->next) {
+        for (Resource *r = i->resources; r; r = r->next)
+            if (r->cleanup) r->cleanup->compact_visit = 0;
+        bool simulated = sim_threads(i) != 0;
+        for (Instruction *op = i->first; op; op = op->next) {
+            for (size_t j = 0; j < target_count(op); ++j) {
+                Instance *target = target_at(op, j);
+                if (!target->compact_visit) continue;
+                if (!simulated && !op->pins && !op->dispatch && op->op == TASK_SPAWN)
+                    target->compact_visit = 2;
+                else if (simulated || op->pins || op->dispatch || op->op != TASK_AWAIT)
+                    target->compact_visit = 0;
+            }
+        }
+    }
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (i->compact_visit == 2) {
+            i->task_word_packet = i->typed_arguments = true;
+            p->task_word_packets = true;
+            reset_task_storage(i);
+        }
+        i->compact_visit = 0;
+    }
+    for (Instance *i = p->instances; i; i = i->next) {
+        for (Instruction *op = i->first; op; op = op->next) {
+            if ((op->op == TASK_SPAWN || op->op == TASK_AWAIT) && op->callee->task_word_packet) {
+                reset_task_storage(i);
+                break;
+            }
+        }
+    }
+}
+
 void select_typed_arguments(Program *p) {
     if (p->arch == ARCH_AMD64 && !p->coverage)
         for (Instance *i = p->instances; i; i = i->next) prove_repeat_sources(i);
+    if (p->arch == ARCH_AMD64 && p->has_tasks && !p->coverage && !p->testing && !p->library && !p->cpu_regions)
+        select_word_task_packets(p);
     if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library || p->has_tasks ||
         p->contexts || p->cpu_regions || !mixed_argument_program(p)) return;
     bool any_result = false, text_views = false, text_signatures = false;
@@ -2796,6 +2865,15 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 if (op->dst && (abi_scalar(op->callee->result) || scalar_aggregate_result(op->callee)))
                     for (int j = 0; j < op->callee->results; ++j)
                         touch(&ranges[op->dst + j], pc, block + 1, weight, true);
+            } else if (op->op == TASK_SPAWN && op->callee->task_word_packet) {
+                unsigned outgoing = (unsigned)typed_argument_packet_bytes(0, (size_t)op->callee->arguments);
+                if (fn->call_stack_bytes < outgoing) fn->call_stack_bytes = outgoing;
+                for (int j = 0; j < op->callee->arguments; ++j)
+                    touch(&ranges[op->a + j], pc, block, weight, false);
+                ranges[op->dst].pinned = true;
+            } else if (op->op == TASK_AWAIT && op->callee->task_word_packet) {
+                ranges[op->a].pinned = true;
+                touch(&ranges[op->dst], pc, block + 1, weight, true);
             } else if (op->op == INVOKE && op->callee->typed_arguments) {
                 unsigned outgoing = (unsigned)typed_argument_packet_bytes(typed_pair_arguments(op->callee),
                                                                           (size_t)op->callee->arguments);
@@ -3989,6 +4067,8 @@ static void outgoing_frames(Instance *fn) {
                                       text_range_home(fn->storage[op->dst])) && !op->scratch) bytes = 32;
         else if (op->op == TEXT_JOIN && fn->storage[op->dst].text_home == TEXT_HOME_OWNED && !whole_join_direct(fn, op))
             bytes = whole_join_stack(fn, op);
+        else if (op->op == TASK_SPAWN && op->callee->task_word_packet)
+            bytes = (unsigned)typed_argument_packet_bytes(0, (size_t)op->callee->arguments);
         else if (op->op == INVOKE && op->callee->compact_call) bytes = scalar_call_stack(op->callee);
         else if (op->op == INVOKE && op->callee->typed_arguments && !typed_argument_direct(fn, op))
             bytes = (unsigned)typed_argument_packet_bytes(typed_pair_arguments(op->callee), (size_t)op->callee->arguments);

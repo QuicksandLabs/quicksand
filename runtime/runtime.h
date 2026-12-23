@@ -426,7 +426,15 @@ int rt_stack_probe(State *s, size_t size);
 ScalarCallResult rt_stack_probe_scalar(State *s, size_t size);
 int rt_scheduler_open(State *s, Value *handle, Value *count, Value *node, unsigned stack);
 int rt_scheduler_close(State *s, Value *handle, Value *node);
+int rt_scheduler_open_words(State *s, Value *handle, Value *count, Value *node, unsigned stack);
+int rt_scheduler_close_words(State *s, Value *handle, Value *node);
+int rt_task_spawn_mixed(State *s, Value *handle, Value *args, Entry entry, unsigned layout);
+int rt_task_await_mixed(State *s, Value *out, Value *handle);
 int rt_task_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned layout);
+int rt_task_spawn_word(State *s, Value *handle, const uint64_t *args, Entry entry, unsigned layout);
+typedef struct { uint64_t bits; unsigned status; } TaskWord;
+_Static_assert(sizeof(TaskWord) == 16 && offsetof(TaskWord, status) == 8, "scalar task result registers");
+TaskWord rt_task_await_word(State *s, Value *handle);
 int rt_task_await(State *s, Value *out, Value *handle);
 #ifdef QS_THREADS
 int rt_thread_parallel(State *s, Value *dst, Value *args, Entry fn, uint64_t layout, uint64_t plan);

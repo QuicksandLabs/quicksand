@@ -659,4 +659,15 @@ theorem unitRoundedMagnitudeFits (quotient limit : Nat) (increment : Bool)
 theorem unitRoundHalfCompare (remainder denominator : Nat) (bound : remainder ≤ denominator) :
     remainder > denominator - remainder ↔ 2 * remainder > denominator := by omega
 
+theorem taskWordPayloadQuarter (arguments results : Nat) :
+    4 * ((arguments + results) * 8) = (arguments + results) * 32 := by omega
+
+theorem taskWordResultOffset (arguments resultIndex results : Nat)
+    (inBounds : resultIndex < results) :
+    arguments * 8 + resultIndex * 8 + 8 ≤ (arguments + results) * 8 := by omega
+
+theorem taskWordArgumentOffset (arguments results argumentIndex : Nat)
+    (inBounds : argumentIndex < arguments) :
+    argumentIndex * 8 + 8 ≤ arguments * 8 ∧ arguments * 8 ≤ (arguments + results) * 8 := by omega
+
 end Quicksand
