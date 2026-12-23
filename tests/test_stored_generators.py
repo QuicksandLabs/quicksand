@@ -79,10 +79,9 @@ h = (10 / (n - 2) for n in 1..3 if n != 2)
 print(h.next(), h.next())
 """, "created\n-10.0\nDivisionByZero\ndone\n-10.0 10.0\n")
         self.reject("factor = 2\ng = (n * factor for n in 1..3)\nfactor = 3", "cannot change 'factor' after a stored generator captured it")
-        self.reject("xs = [1]\ng = (n + xs.len() for n in 1..3)", "a value other than numbers, bools and plain records or tuples of them")
+        self.reject("xs = [1]\ng = (n + xs.len() for n in 1..3)", "a value other than numbers, bools, strings and plain records or tuples of them")
         self.reject("t = \"a\"\ng = (t == \"a\" for n in 1..3)", "capturing a name other than a number or bool variable")
         self.reject("g = (n for n in 1..3 if n)", "condition requires bool")
-        self.reject('g = ("text" for n in 1..3)', "a value other than numbers, bools and plain records or tuples of them")
 
 
     def test_captures_and_computed_bounds(self):
@@ -134,6 +133,23 @@ print(flags.next() ?? (0, false), flags.next() ?? (0, false), flags.next() ?? (-
         self.reject("g = (i for i in 1..2)\nfor a, b in g { print(a) }", "multiple loop variables require a generator of tuples")
         self.reject("g = ((i, i) for i in 1..2)\nfor a, b, c in g { print(a) }", "expected 2 loop variables for this tuple")
         self.reject("g = ((x = i, y = i) for i in 1..2)\nprint(g.next() ?? (x = 0, y = 0))", "plain records or tuples of them")
+
+    def test_string_yields(self):
+        self.output("""
+dataclass Tag { str name; int n }
+
+labels(int n) {
+    let names = ("item " + str(i) for i in 1..n)
+    print(names.next() ?? "none")
+    for name in names { print(name.upper()) }
+    let tags = (Tag("t" + str(i), i) for i in 1..2)
+    for tag in tags { print(tag.name, tag.n) }
+    let pairs = ((str(i), i * i) for i in 1..2)
+    for text, square in pairs { print(text + "=" + str(square)) }
+}
+
+labels(3)
+""", "item 1\nITEM 2\nITEM 3\nt1 1\nt2 2\n1=1\n2=4\n")
 
     def test_for_continues_from_the_stored_cursor(self):
         source = """

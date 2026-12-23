@@ -39,7 +39,8 @@ static void check_closed(Check *s, StoredGenerator *state, Node *n, Token *index
         capture(s, state, n->token);
         return;
     case LITERAL:
-        if (n->token->kind == NUMBER || n->token->kind == REAL || is(n->token, "true") || is(n->token, "false"))
+        if (n->token->kind == NUMBER || n->token->kind == REAL || n->token->kind == STRING || is(n->token, "true") ||
+            is(n->token, "false"))
             return;
         break;
     case UNARY: case BINARY: case CONDITIONAL:
@@ -68,7 +69,7 @@ static void check_closed(Check *s, StoredGenerator *state, Node *n, Token *index
     default:
         break;
     }
-    unsupported(n->token, "a value other than numbers, bools and plain records or tuples of them in a stored generator");
+    unsupported(n->token, "a value other than numbers, bools, strings and plain records or tuples of them in a stored generator");
 }
 
 static Check generator_scope(Check *s, StoredGenerator *state, Token *index, Ref value) {
@@ -83,7 +84,7 @@ static Check generator_scope(Check *s, StoredGenerator *state, Token *index, Ref
 }
 
 static bool plain_yield(Type type) {
-    if (integer(type) || floating(type) || unqualified(type) == BOOL) return true;
+    if (integer(type) || floating(type) || unqualified(type) == BOOL || byte_string(type)) return true;
     Record *r = record(type);
     if (!r || r->tag_type || r->callable || r->view_of || r->capability || r->destroyers || r->borrows ||
         r->links || r->pool || r->refinement || r->quantity)
@@ -105,7 +106,7 @@ static Type result_type(Check *s, StoredGenerator *state, Node *generator, Type 
     if (generator->c) predicate(&scope, generator->c);
     Type result = value(&scope, generator->a, UNKNOWN).type;
     if (!plain_yield(result))
-        unsupported(generator->a->token, "a stored generator yield other than numbers, bools and plain records or tuples of them");
+        unsupported(generator->a->token, "a stored generator yield other than numbers, bools, strings and plain records or tuples of them");
     return result;
 }
 
