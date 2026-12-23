@@ -6,6 +6,34 @@ class PrincipalInference(CompilerCase):
         self.source(source)
         return self.command("lower", "--principal", name, status=status)
 
+    def test_closed_scalar_summaries_preserve_typed_and_builtin_outcomes(self):
+        self.source("""
+struct Bad { int code }
+leaf(int x) {
+    if x < 0 { return err(Bad(x)) }
+    if x == 0 { return none }
+    return x
+}
+relay(int x) { return leaf(x) }
+consume(int x) {
+    return match relay(x) {
+        ok(n) => n
+        none => 17
+        err(Bad e) => e.code
+    }
+}
+emit(int x) { print(x); return x }
+quiet(int x) {
+    return match emit(x) { ok(n) => n, err(WriteFailed) => -1 }
+}
+print(consume(-2), consume(0), consume(9), quiet(5))
+""")
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"5\n-2 17 9 5\n")
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+
     def test_machine_selection_and_placement_directives_keep_lexical_types(self):
         self.source("""
 divide(int x) { isel {avoid:[div]} { return floordiv(x, 7) } }

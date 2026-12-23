@@ -260,6 +260,77 @@ static TypeTermId remember_callable(Inference *s, TypeTermId arrow, Function *f,
     return arrow;
 }
 
+typedef struct PrincipalSummary {
+    Type result;
+    unsigned effects, reasons, deferred;
+    bool open;
+    size_t payload_count;
+    OutcomeAlternative payloads[];
+} PrincipalSummary;
+
+static bool summary_scalar(Type type) {
+    return integer(type) || floating(type) || unqualified(type) == BOOL;
+}
+
+static bool closed_summary_declaration(Program *p, Function *f) {
+    if (p->skip_type_seed || p->contexts || p->cpu_regions || p->library ||
+        f->implicit || f->test || f->receiver || f->owner || f->captures || f->scheme ||
+        f->targets || f->result_names || f->transaction || f->parallel ||
+        f->count > MAX_ARGS || (f->constraint && (f->constraint->settings || f->constraint->mocks)))
+        return false;
+    for (int j = 0; j < f->count; ++j) {
+        Param *param = &f->params[j];
+        if (!summary_scalar(param->type) || param->value || param->copy || param->reference ||
+            param->rest || param->shape || param->atomic) return false;
+    }
+    return true;
+}
+
+static bool closed_summary_arguments(Program *p, Function *f, const Type *args, Context *context) {
+    if (context || !closed_summary_declaration(p, f)) return false;
+    for (int j = 0; j < f->count; ++j)
+        if (args[j] != f->params[j].type) return false;
+    return true;
+}
+
+static TypeTermId instantiate_closed_summary(Inference *s, Function *f, Token *site) {
+    const PrincipalSummary *summary = f->principal_summary;
+    TypeTermId args[MAX_ARGS];
+    for (int j = 0; j < f->count; ++j)
+        args[j] = type_atom(s->solver, f->params[j].type, site);
+    EffectRowId effects = type_effect_row(s->solver, site);
+    type_effect_add(s->solver, effects, summary->effects, summary->open);
+    type_reason_add(s->solver, effects, summary->reasons);
+    type_reason_defer(s->solver, effects, summary->deferred);
+    for (size_t j = 0; j < summary->payload_count; ++j)
+        type_payload_add(s->solver, effects, summary->payloads[j].family,
+                         type_atom(s->solver, summary->payloads[j].payload, site), site);
+    return type_function(s->solver, args, (unsigned)f->count,
+                         type_atom(s->solver, summary->result, site), effects, site);
+}
+
+static void remember_closed_summary(Inference *s, Function *f, const Type *args, Context *context,
+                                    Type result, EffectRowId effects) {
+    if (s->cyclic || f->principal_summary || !closed_summary_arguments(s->program, f, args, context) ||
+        (!summary_scalar(result) && result != VOID && result != NEVER)) return;
+    size_t count = 0;
+    for (const TypeOutcomeTerm *payload = type_payloads(s->solver, effects); payload; payload = payload->next) {
+        if (!type_single_atom(s->solver, payload->payload)) return;
+        ++count;
+    }
+    PrincipalSummary *summary = allocate(sizeof(*summary) + count * sizeof(*summary->payloads));
+    summary->result = result;
+    summary->effects = type_effects(s->solver, effects, &summary->open);
+    summary->reasons = type_reasons(s->solver, effects);
+    summary->deferred = type_deferred_reasons(s->solver, effects);
+    summary->payload_count = count;
+    size_t j = 0;
+    for (const TypeOutcomeTerm *payload = type_payloads(s->solver, effects); payload; payload = payload->next)
+        summary->payloads[j++] = (OutcomeAlternative){.family = payload->family,
+            .payload = type_single_atom(s->solver, payload->payload)};
+    f->principal_summary = summary;
+}
+
 static TypeTermId named_type(Inference *s, const PrincipalScope *scope, Function *f, Token *site,
                              unsigned depth) {
     for (const PrincipalScope *current = scope; current; current = current->parent) {
@@ -274,6 +345,11 @@ static TypeTermId named_type(Inference *s, const PrincipalScope *scope, Function
         }
         return *current->cycle;
     }
+    // A fully closed scalar signature is itself a solved algebraic scheme.
+    // Instantiate its result and effects rather than recursively rebuilding
+    // its entire dependency graph at every use.
+    if (s->concrete && f->principal_summary && closed_summary_declaration(s->program, f))
+        return instantiate_closed_summary(s, f, site);
     return infer_function(s, f, scope, depth + 1, NULL, NULL);
 }
 
@@ -4172,7 +4248,9 @@ static Type call_shape(Program *p, Function *f, const Type *args, const Type *si
         type_function_nominal(s.solver, closure.arrow, nominal->type);
     }
     if (recursive) *recursive = s.cyclic;
-    return type_result_representation(s.solver, scheme.result, f->name);
+    Type result = type_result_representation(s.solver, scheme.result, f->name);
+    remember_closed_summary(&s, f, args, context, result, scheme.effects);
+    return result;
 }
 
 void principal_check_call(Program *p, Function *f, const Type *args, const Type *bindings) {
@@ -4192,6 +4270,84 @@ static Type solve_result_seed(TypeSolver *solver, void *context) {
     return call_shape(seed->program, seed->function, seed->args, seed->sizes, seed->context, solver, seed->recursive);
 }
 
+typedef struct SummaryDependency {
+    Function *function;
+    struct SummaryDependency *next;
+} SummaryDependency;
+
+typedef struct SummaryFrame {
+    Function *function;
+    SummaryDependency *pending;
+    struct SummaryFrame *parent;
+} SummaryFrame;
+
+static void scan_summary_calls(Program *p, Function *f, Node *nodes, SummaryDependency **list, unsigned depth) {
+    if (depth >= 4 * MAX_DEPTH) return;
+    for (Node *n = nodes; n; n = n->next) {
+        if (n->kind == CALL || n->kind == METHOD) {
+            // A direct name may be shadowed by a local; an over-approximated
+            // dependency only schedules an unnecessary independent summary.
+            Function *callee = plain_call(f, NULL, n);
+            if (callee && closed_summary_declaration(p, callee) &&
+                !callee->principal_summary && !callee->principal_summary_tried) {
+                SummaryDependency *entry = allocate(sizeof(*entry));
+                *entry = (SummaryDependency){callee, *list};
+                *list = entry;
+            }
+        }
+        Node *children[] = {n->a, n->b, n->c, n->d, n->bound, n->invariants};
+        for (unsigned j = 0; j < sizeof(children) / sizeof(*children); ++j)
+            if (children[j]) scan_summary_calls(p, f, children[j], list, depth + 1);
+    }
+}
+
+static SummaryFrame *summary_frame(Program *p, Function *f, SummaryFrame *parent) {
+    SummaryFrame *frame = allocate(sizeof(*frame));
+    *frame = (SummaryFrame){.function = f, .parent = parent};
+    f->principal_summary_visiting = true;
+    scan_summary_calls(p, f, function_body(p, f), &frame->pending, 0);
+    scan_summary_calls(p, f, f->contracts, &frame->pending, 0);
+    return frame;
+}
+
+static void try_closed_summary(Program *p, Function *f) {
+    Type args[MAX_ARGS];
+    for (int j = 0; j < f->count; ++j) args[j] = f->params[j].type;
+    Failure *failure = allocate(sizeof(*failure));
+    Failure *previous = catch_errors(failure);
+    if (setjmp(failure->resume)) {
+        catch_errors(previous);
+        if (!failure->location.source) fatal("%s", failure->message);
+        return;
+    }
+    ResultSeed seed = {p, f, args, NULL, NULL, NULL};
+    (void)type_solver_with_local(solve_result_seed, &seed);
+    catch_errors(previous);
+}
+
+static void prepare_closed_summaries(Program *p, Function *root) {
+    // A long acyclic source call graph should not consume the structural
+    // nesting budget or one giant type graph. Work bottom-up, each solver
+    // seeing fresh instances of already solved closed scalar schemes.
+    // Cyclic or non-closed dependencies retain ordinary constraint solving.
+    SummaryFrame *frame = summary_frame(p, root, NULL);
+    while (frame) {
+        if (frame->pending) {
+            Function *callee = frame->pending->function;
+            frame->pending = frame->pending->next;
+            if (!callee->principal_summary && !callee->principal_summary_tried &&
+                !callee->principal_summary_visiting)
+                frame = summary_frame(p, callee, frame);
+            continue;
+        }
+        Function *f = frame->function;
+        f->principal_summary_visiting = false;
+        f->principal_summary_tried = true;
+        if (!f->principal_summary) try_closed_summary(p, f);
+        frame = frame->parent;
+    }
+}
+
 Type principal_result_seed(Program *p, Function *f, const Type *args, const Type *size_inputs,
                            Context *context, bool *recursive, const char **gap) {
     *recursive = false;
@@ -4205,11 +4361,20 @@ Type principal_result_seed(Program *p, Function *f, const Type *args, const Type
             "declaration outside the current principal result inference";
         return UNKNOWN;
     }
+    if (f->principal_summary && closed_summary_arguments(p, f, args, context))
+        return f->principal_summary->result;
     Failure *failure = allocate(sizeof(*failure));
     Failure *previous = catch_errors(failure);
     if (setjmp(failure->resume)) {
         catch_errors(previous);
         if (!failure->location.source) fatal("%s", failure->message);
+        if (!f->principal_summary_tried && closed_summary_arguments(p, f, args, context) &&
+            (strstr(failure->message, "principal inference nesting limit") ||
+             strstr(failure->message, "type solver term limit") ||
+             strstr(failure->message, "type solver constraint limit"))) {
+            prepare_closed_summaries(p, f);
+            if (f->principal_summary) return f->principal_summary->result;
+        }
         if (gap) *gap = format("%s:%u: %s", failure->location.source->path,
                                failure->location.line, failure->message);
         *recursive = false;

@@ -234,6 +234,7 @@ struct Function {
     bool test, implicit, explicit_locals, transaction, cpu_regions, all_variants, single_thread, waitfree, lemma;
     uint8_t inlining, result_access, rest, keywords, placement;
     bool optimize_size, host_fp, addresses, captures_resolved, moves_captures;
+    bool principal_summary_visiting, principal_summary_tried;
     struct SectionSlot *section;
     Token *example;
     Token *heap, *stack, *recursion;
@@ -246,6 +247,7 @@ struct Function {
     Node *body, *contracts, *targets;
     Function *owner;
     Record *value_type;
+    struct PrincipalSummary *principal_summary;
     Function *next;
 };
 
