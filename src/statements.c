@@ -97,6 +97,16 @@ static void set_element(Check *s, Node *n, Variable *var, bool stream) {
 }
 
 void store_value(Check *s, Variable *var, Token *name, Node *source, Ref v) {
+    if (string(v.type)) {
+        if (v.text_view && var->ref.access != TEXT_READ)
+            error(name, "string views are immutable; use copy(view)");
+        if (!v.text_view) var->ref.text_owner = v.text_owner;
+        if (v.text_view) {
+            var->ref.text_view = true;
+            var->ref.text_owner = v.text_owner;
+            var->ref.text_epoch = v.text_epoch;
+        }
+    }
     if (pointer_type(v.type)) pointer_binding(s, name, var, v);
     if (source && s->loans && !var->owner && !var->path && !var->collection)
         track_view(s, var, captured_views(s, source, v));
@@ -440,9 +450,11 @@ static void assignment(Check *s, Node *n) {
         var->explicit_mut = n->mode == 2;
         var->row_layout = v.shape ? 0 : n->row_layout;
         if (string(binding.type)) {
+            if (v.text_view && n->text_access) error(name, "string views are immutable; use copy(view)");
             if ((n->mode == 3 || (var->immutable && n->mode != 1)) && n->text_access)
                 error(name, "constant string cannot be mutable or growable");
-            var->ref.access = declared || var->immutable || v.shape ? n->text_access : TEXT_GROW;
+            var->ref.access = v.text_view ? TEXT_READ :
+                              declared || var->immutable || v.shape ? n->text_access : TEXT_GROW;
             if (var->ref.access != TEXT_READ) var->ref.known = false;
         }
         store_value(s, var, name, v.shape ? NULL : n->b, v);
@@ -552,6 +564,14 @@ static bool return_statement(Check *s, Node *n) {
     } else {
         if (f->test) error(n->token, "test cannot return a value");
         if (f->result_access) require_text_access(s, n->token, result, f->result_access);
+        if (string(result.type)) {
+            s->instance->result_text_view |= result.text_view;
+            int slot = 1;
+            for (int j = 0; j < f->count && j < 64; ++j) {
+                if (slot == result.text_owner) s->instance->text_result_aliases |= UINT64_C(1) << j;
+                slot += value_slots(s->instance->args[j]);
+            }
+        }
         s->returned = true;
         type_add_lower_bound(&s->return_bounds, result.type, n->token);
         if (!s->instance->result) s->instance->result = s->return_bounds.representation;

@@ -717,6 +717,8 @@ static bool decode_ir(Incremental *inc, Instance *i, Reuse *saved, unsigned cpu)
     unsigned reasons = (unsigned)read_number(&r, UINT_MAX);
     bool compact_raw_safe = read_number(&r, 1) != 0;
     uint8_t *access = read_access(&r, i, NULL);
+    bool result_text_view = read_number(&r, 1) != 0;
+    uint64_t text_result_aliases = read_number(&r, UINT64_MAX);
     size_t count = read_number(&r, MAX_TOKENS);
     int expected = 0;
     for (int j = 0; j < i->function->count; ++j) expected += value_slots(i->args[j]);
@@ -918,6 +920,8 @@ static bool decode_ir(Incremental *inc, Instance *i, Reuse *saved, unsigned cpu)
     i->results = results;
     i->reason_mask = reasons;
     i->text_access = access;
+    i->result_text_view = result_text_view;
+    i->text_result_aliases = text_result_aliases;
     i->arrays = arrays;
     i->format_bounds = formats;
     if (!restore_leaf_layout(i, registers)) {
@@ -982,6 +986,8 @@ void save_checks(Program *p, Instance *i) {
     put_number(&b, i->reason_mask);
     put_number(&b, i->compact_raw_safe);
     write_access(&b, i, i->text_access);
+    put_number(&b, i->result_text_view);
+    put_number(&b, i->text_result_aliases);
     put_number(&b, count);
     for (Instruction *op = i->first; op; op = op->next) {
         put_number(&b, op->op | (op->encoding << 8));
@@ -1075,6 +1081,8 @@ static void instance_shape(Program *p, Instance *i) {
     if (i->typed_register_arguments) hash_bytes(&h, &i->typed_register_arguments, sizeof(i->typed_register_arguments));
     hash_bytes(&h, &i->typed_text_borrowed, sizeof(i->typed_text_borrowed));
     hash_bytes(&h, &i->typed_text_result, sizeof(i->typed_text_result));
+    hash_bytes(&h, &i->result_text_view, sizeof(i->result_text_view));
+    hash_bytes(&h, &i->text_result_aliases, sizeof(i->text_result_aliases));
     hash_bytes(&h, &i->typed_text_arguments, sizeof(i->typed_text_arguments));
     hash_bytes(&h, &i->typed_text_spans, sizeof(i->typed_text_spans));
     hash_bytes(&h, &i->typed_list_arguments, sizeof(i->typed_list_arguments));

@@ -16,7 +16,9 @@ typedef struct {
         uint8_t access;
         uint8_t merged;
     };
-    bool zero_literal : 1, unit_literal : 1;
+    bool zero_literal : 1, unit_literal : 1, text_view : 1;
+    uint16_t text_owner;
+    unsigned text_epoch;
     uint32_t shape;
     union {
         uint64_t bits;
@@ -211,6 +213,7 @@ Ref interpolate(Check *s, Node *n);
 Ref format_value(Check *s, Token *t, Ref v);
 Ref temporary_value(Check *s, Node *n, Type expected);
 bool text_update(Check *s, Node *n, Variable *var);
+Ref immutable_text_view(Check *s, Ref result, Ref source);
 void require_text_access(Check *s, Token *at, Ref text, unsigned access);
 Ref transcode(Check *s, Token *t, Ref v, Type type);
 char *encoded_literal(Check *s, Token *t, Type type, uint64_t *length);

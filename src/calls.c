@@ -438,6 +438,18 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
     if (pointer_type(result.type)) result.pointer = returned;
     else if (borrowed_record(result.type)) returned_fields(s, n->token, result, returned);
     result.access = f->result_access;
+    if (string(result.type)) {
+        bool result_view = instance->result_text_view;
+        Ref origin = {0};
+        for (int j = 0; j < f->count && j < 64; ++j) {
+            if (!(instance->text_result_aliases & (UINT64_C(1) << j))) continue;
+            result_view |= args[j].text_view;
+            if (!origin.slot) origin = args[j];
+            else if (origin.slot != args[j].slot) origin.text_owner = origin.slot = 0;
+        }
+        if (result_view) result = immutable_text_view(s, result, origin);
+        else result.text_owner = origin.text_owner;
+    }
     return result;
 }
 
@@ -1289,7 +1301,8 @@ static Ref string_method(Check *s, Node *n, Ref v) {
     Instruction *i = emit(s, t, STRING_OP, dst, v.slot, arg.slot, op | (v.type << 8));
     i->c = extra.slot;
     if (unqualified(result) != BOOL) fallible(s, i, ERROR);
-    return reference(dst, result);
+    Ref out = reference(dst, result);
+    return op >= STRIP && op <= RSTRIP ? immutable_text_view(s, out, v) : out;
 }
 
 static bool list_mutator(Token *t) {

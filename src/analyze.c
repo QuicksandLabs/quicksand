@@ -87,6 +87,8 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->resources = NULL;
     instance->fold_work = 0;
     instance->text_access = NULL;
+    instance->result_text_view = false;
+    instance->text_result_aliases = 0;
     instance->reason_mask = 0;
     instance->active = true;
     instance->slots = 1;
@@ -122,6 +124,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
             Param param = f->params[i];
             instance->text_access[i] = param.copy ? TEXT_READ : param.text_access;
             var->ref.access = param.type ? param.text_access : param.copy ? TEXT_GROW : TEXT_FORWARD + i;
+            if (!param.copy) var->ref.text_owner = (uint16_t)slot;
         }
     }
     instance->arguments = instance->slots - 1;

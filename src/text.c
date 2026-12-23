@@ -337,8 +337,18 @@ Ref text_product(Check *s, Token *t, Ref a, Ref b, bool grow) {
     return reference(dst, type);
 }
 
+Ref immutable_text_view(Check *s, Ref result, Ref source) {
+    if (!string(result.type)) return result;
+    result.text_view = true;
+    result.access = TEXT_READ;
+    result.text_owner = source.text_view ? source.text_owner : (uint16_t)source.slot;
+    result.text_epoch = source.text_view ? source.text_epoch : s->write_clock;
+    return result;
+}
+
 void require_text_access(Check *s, Token *at, Ref text, unsigned access) {
     if (s->unevaluated) return;
+    if (text.text_view && access) error(at, "string views are immutable; use copy(view)");
     if (text.access >= TEXT_FORWARD) {
         uint8_t *need = s->instance->text_access + (text.access - TEXT_FORWARD);
         if (*need < access) *need = (uint8_t)access;

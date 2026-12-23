@@ -616,6 +616,8 @@ struct Instance {
     const uint32_t *sizes;
     const Type *callable_types;
     uint8_t *text_access;
+    uint64_t text_result_aliases;
+    bool result_text_view;
     Type result, receiver_result, seed_result;
     unsigned outcomes, reason_mask;
     unsigned direct_effects, effects;

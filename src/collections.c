@@ -155,7 +155,8 @@ Ref collection(Check *s, Node *n, Type expected) {
     }
     bool encoded = unqualified(base.type) == UTF8 || wide_string(base.type);
     fallible(s, emit(s, n->token, VIEW, dst, base.slot, args, flags), PANIC | (encoded ? ERROR : 0));
-    return reference(dst, base.type);
+    Ref result = reference(dst, base.type);
+    return string(base.type) ? immutable_text_view(s, result, base) : result;
 }
 
 static void branch_if(Check *s, Token *t, Operator op, Ref a, Ref b, Label *target) {

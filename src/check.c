@@ -142,6 +142,12 @@ Variable *lookup(Check *s, Token *name, bool required) {
         if (is(name, v->name->text)) {
             if (required) {
                 if (v->generator) error(name, "a stored generator cannot escape its binding; use .next()");
+                if (v->ref.text_view && v->ref.text_owner)
+                    for (Variable *owner = s->vars; owner; owner = owner->next)
+                        if (owner != v && owner->ref.slot == v->ref.text_owner &&
+                            owner->written_at > v->ref.text_epoch)
+                            error(name, "string view '%s' cannot be used after its source '%s' changed; copy(view) first",
+                                  name->text, owner->name->text);
                 if (v->atomic) error(name, "use an atomic operation on '%s'", name->text);
                 if (v->fuel) error(name, "a work allowance can only be used with apply (budget = ...)");
                 v->used = true;
@@ -205,6 +211,7 @@ Variable *declare(Check *s, Token *name, Ref v, bool immutable) {
 
 void writable(Check *s, Variable *v, Token *t, bool resize) {
     if (v->generator) error(t, "a stored generator cannot be replaced");
+    if (v->ref.text_view) error(t, "string views are immutable; use copy(view)");
     if (v->capture) unsupported(t, "assigning to a captured variable inside a lambda");
     if (v->captured) unsupported(t, format("changing '%s' after a lambda captured it", v->name->text));
     if (v->payload) emit(s, t, READ_BINDING, 0, v->payload, 0, PAYLOAD_USE);
@@ -337,6 +344,10 @@ Ref join_result(Check *s, Join *join, Token *t, Type taint) {
     for (JoinArm *arm = join->first; arm; arm = arm->next) {
         if (pointer_type(type)) join_pointer(t, &result, arm->value);
         else if (borrowed_record(type)) join_borrowed(s, t, result, arm->value);
+        else if (string(type) && arm->value.text_view) {
+            if (!result.text_view) result = immutable_text_view(s, result, arm->value);
+            else if (result.text_owner != arm->value.text_owner) result.text_owner = 0;
+        }
         Instruction *store = arm->store;
         store->dst = join->condition ? slots(s, t, 1) : dst;
         if (!arm->literal) merge_value(store, type);

@@ -370,7 +370,11 @@ static void clone_fields(Check *s, Token *t, Ref v) {
 Ref snapshot(Check *s, Token *name, Ref input, bool clone) {
     if (clone && input.shape) {
         Ref copy = fixed_copy(s, name, input, input.shape);
-        if (string(copy.type)) copy.access = TEXT_WRITE;
+        if (string(copy.type)) {
+            copy.access = TEXT_WRITE;
+            copy.text_view = false;
+            copy.text_owner = 0;
+        }
         return copy;
     }
     if (clone && record(input.type) && record(input.type)->capability)
@@ -386,7 +390,11 @@ Ref snapshot(Check *s, Token *name, Ref input, bool clone) {
     input.slot = dst;
     if (clone) {
         clone_fields(s, name, input);
-        if (string(input.type)) input.access = TEXT_GROW;
+        if (string(input.type)) {
+            input.access = TEXT_GROW;
+            input.text_view = false;
+            input.text_owner = 0;
+        }
     }
     return input;
 }
