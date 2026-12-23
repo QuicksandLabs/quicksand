@@ -232,10 +232,31 @@ Type declared_operator_result(Module *module, Token *site, Operator op, Type lef
     return result;
 }
 
+static Ref contains_method(Check *s, Token *t, Ref item, Ref collection) {
+    Record *r = record(collection.type);
+    if (!r || r->view_of || r->capability || r->callable) return (Ref){0};
+    Token name = *t;
+    name.text = "contains";
+    name.length = 8;
+    Function *f = find_method(r, &name);
+    if (!f || operator_function(f) || updates_receiver(f) || f->count != 2 || (f->module != s->module && private_name(f->name)))
+        return (Ref){0};
+    Node syntax = {.token = t};
+    Ref result = invoke_values(s, &syntax, f, collection, &item);
+    if (result.type == NEVER) return result;
+    if (unqualified(result.type) != BOOL) error(t, "a contains method used by 'in' must return bool");
+    result.type |= (item.type | collection.type) & TAINT;
+    return is(t, "not") ? math_op(s, t, NOT, result, (Ref){0}) : result;
+}
+
 Ref user_operation(Check *s, Token *t, unsigned code, Ref a, Ref b) {
     Ref args[2];
     bool negate;
     Function *f = choose_user_operation(s->module, t, code, a, b, args, &negate);
+    if (!f && code == CONTAINS) {
+        Ref found = contains_method(s, t, a, b);
+        if (found.type) return found;
+    }
     if (!f) {
         if (code == EQ || code == NE || code >= UPDATE_BASE) return (Ref){0};
         if (code == LT && (is(t, "sort") || is(t, "sorted")))
