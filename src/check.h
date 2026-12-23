@@ -468,6 +468,8 @@ ListPlace list_place(Check *s, Node *receiver, ListUse use);
 Ref iteration_item(Check *s, Token *t, Variable *v);
 void mutate_list(Check *s, Token *t, ListPlace *place, Opcode kind, int a, int b, unsigned flags, unsigned outcomes);
 Ref method(Check *s, Node *n, Type expected);
+bool reverse_iterator_expression(Node *n);
+void bind_reverse_iterator(Check *s, Node *assignment);
 void bind_range_generator(Check *s, Node *assignment);
 Ref next_range_generator(Check *s, Node *n, Variable *variable);
 bool iterate_stored_generator(Check *s, Node *loop);

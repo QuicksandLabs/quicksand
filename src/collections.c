@@ -375,6 +375,13 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     bool table = false;
     Node *second = collect || sum || consumer || (quantify && output != n) ? n->d : n->kind == EACH ? n->a : NULL;
     Node *receiver = n->b;
+    bool reverse = reverse_iterator_expression(receiver);
+    if (reverse) {
+        if (receiver->b) error(receiver->name, "reverse_iter expects no arguments");
+        if (n->alignment || n->unroll || n->peel || n->interleave || (s->switching && s->switching->b == n))
+            unsupported(receiver->name, "optimization directives on reverse iteration");
+        receiver = receiver->a;
+    }
     if (receiver->kind == METHOD && !receiver->b &&
         (is(receiver->name, "items") || is(receiver->name, "keys") || is(receiver->name, "values")) &&
         (table_type(stored_type(s, receiver->a)) || (second && is(receiver->name, "items"))))
@@ -405,6 +412,8 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
         if (!views) path = iteration_path(s, receiver);
         base = path ? path->target : views ? views->ref : value(s, receiver, UNKNOWN);
         table = table_type(base.type);
+        if (reverse && (!sequence(base.type) || view_list(base.type)))
+            error(t, "reverse_iter requires a list or string");
         if (!table && !sequence(base.type)) error(t, "expected a range, list or string, dictionary or set");
         if (table && (n->unroll || (n->kind == EACH && (n->peel || n->interleave))))
             error(t, "loop directives require a counted range or a sequential collection");
@@ -423,6 +432,12 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
         begin = emit(s, t, CONSTANT, index.slot, 0, 0, 0);
         limit = reference(slots(s, t, 1), table ? BOOL : I64);
         if (!table) end = emit(s, t, LENGTH, limit.slot, base.slot, 0, 0);
+        if (reverse) {
+            begin->op = LENGTH;
+            begin->a = base.slot;
+            end->op = CONSTANT;
+            end->a = 0;
+        }
     }
     Instruction *make = NULL;
     if (collect && s->clause_result) {
@@ -455,7 +470,7 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     if (table) {
         emit(s, t, TABLE_STEP, limit.slot, base.slot, index.slot, 0);
         jump(s, t, IF_FALSE, limit.slot, loop.end);
-    } else branch_if(s, t, range ? GT : GE, index, limit, loop.end);
+    } else branch_if(s, t, reverse ? LE : range ? GT : GE, index, limit, loop.end);
     Instruction *entry = s->instance->last;
     unsigned previous_index = s->instance->reason_mask & (1u << P_INDEX);
     loop_header(s, &loop, start);
@@ -469,7 +484,35 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     start->first_slot = (uint16_t)s->instance->slots;
     if (loop_directive(start)) s->instance->last->token = t;
     charge_iteration(s, consumer ? NULL : n->bound, remaining, true);
+    if (reverse) {
+        Ref one = constant(s, t, I64, 1);
+        emit(s, t, MATH, index.slot, index.slot, one.slot, I64 | (SUB << 8));
+    }
     if (table) table_bindings(s, &loop, n, receiver, second, base, index, source);
+    else if (reverse) {
+        if (linear(item)) error(t, "a reverse iterator cannot yield linear values");
+        if (second || !is(n->name, "_")) {
+            Variable projection = {.path = path, .collection = (uint16_t)base.slot, .index = (uint16_t)index.slot,
+                                   .collection_type = base.type, .ref = reference(0, item)};
+            Ref yielded = iteration_item(s, t, &projection);
+            if (!second) {
+                Ref binding = copy_yield(s, n->name, yielded, item & TAINT);
+                declare(s, n->name, binding, false)->parameter = true;
+            } else {
+                Record *tuple = record(yielded.type);
+                int count = 1;
+                for (Node *extra = second; extra; extra = extra->next) ++count;
+                if (!tuple || !tuple->tuple || tuple->count != count)
+                    error(second->token, "reverse iterator destructuring requires a matching tuple");
+                for (int j = 0; j < count; ++j) {
+                    Token *name = j ? second->token : n->name;
+                    if (j) second = second->next;
+                    Ref binding = copy_yield(s, name, field_ref(yielded, tuple->fields[j]), item & TAINT);
+                    if (binding.slot) declare(s, name, binding, false)->parameter = true;
+                }
+            }
+        }
+    }
     else if (second) tuple_bindings(s, n, second, base, index.slot, source);
     else if (!is(n->name, "_")) {
         int dst = slots(s, t, 1);
@@ -570,6 +613,8 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     if (table) {
         emit(s, t, TABLE_STEP, limit.slot, base.slot, index.slot, 0);
         jump(s, t, IF_TRUE, limit.slot, start);
+    } else if (reverse) {
+        branch_if(s, t, GT, index, limit, start);
     } else if (!range && stable && read_only_iteration(end->next, entry, base, index)) {
         begin->op = ITER_BEGIN;
         begin->a = base.slot;

@@ -1617,6 +1617,12 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                 !(n->kind == CALL && n->a->kind == IDENT && local_binding(scope->locals, n->a->token)))
                 error(spawn->token, "spawn requires a named function call or a lambda binding");
         }
+        if (n->kind == METHOD && reverse_iterator_expression(n)) {
+            if (n->b) error(n->name, "reverse_iter expects no arguments");
+            TypeTermId item = principal_element(s, scope, n->a, NULL, depth + 1);
+            EffectRowId effects = type_effect_row(s->solver, n->name);
+            return type_iterable_shape(s->solver, item, effects, true, n->name);
+        }
         if (n->kind == METHOD && n->a->kind == IDENT && quantity(n->a->type)) {
             Quantity *q = quantity(n->a->type);
             if (!is(n->name, "parse") || !integer(q->scalar)) error(n->name, "expected an integer quantity parser");
@@ -1674,11 +1680,12 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         if (builtin_named(scope->function, scope->locals, n, "list") ||
             builtin_named(scope->function, scope->locals, n, "sum")) {
             Node *arg = n->b;
-            if (!arg || arg->next || arg->name || arg->mode || arg->a->kind != GENERATOR)
+            if (!arg || arg->next || arg->name || arg->mode ||
+                (arg->a->kind != GENERATOR && !reverse_iterator_expression(arg->a)))
                 unsupported(n->token, "this collection builtin call in principal inference");
             bool sum = is(n->a->token, "sum");
             unsigned item;
-            if (sum) {
+            if (sum && arg->a->kind == GENERATOR) {
                 unsigned generator = principal_generator(s, scope, arg->a, depth + 1, true);
                 item = type_variable(s->solver, arg->token);
                 unsigned iterable = type_iterable_shape(s->solver, item, scope->effects, false, arg->token);

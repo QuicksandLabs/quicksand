@@ -1162,6 +1162,14 @@ Ref call(Check *s, Node *n, Type expected) {
     }
     if (is(name, "join")) return thread_call(s, n, name);
     if (math_member(name)) return native_call(s, n, expected);
+    if ((is(name, "list") || is(name, "sum")) && n->b && reverse_iterator_expression(n->b->a)) {
+        if (n->b->next || n->b->name || n->b->mode)
+            error(name, "reverse iterator consumption expects one positional argument");
+        Token *item = hidden_token(name, "reverse item");
+        Node expression = {.kind = IDENT, .token = item};
+        Node generator = {.kind = GENERATOR, .token = name, .name = item, .a = &expression, .b = n->b->a};
+        return is(name, "list") ? collect_generator(s, &generator, expected) : each(s, &generator, UNKNOWN);
+    }
     if (is(name, "list")) {
         if (!n->b || n->b->name || n->b->next || n->b->a->kind != GENERATOR)
             error(name, "list requires one generator expression");

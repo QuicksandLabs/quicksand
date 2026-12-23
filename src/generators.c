@@ -4,11 +4,11 @@
 typedef struct StoredGenerator {
     Type item, result;
     Node *expression;
-    Ref index, end, active;
+    Ref index, end, active, sequence;
 } StoredGenerator;
 
 static Ref local_slot(Check *s, Token *site, Ref value) {
-    Ref slot = reference(slots(s, site, 1), value.type);
+    Ref slot = reference(slots(s, site, value_slots(value.type)), value.type);
     emit(s, site, COPY, slot.slot, value.slot, 0, slot.type);
     return slot;
 }
@@ -102,10 +102,50 @@ void bind_range_generator(Check *s, Node *assignment) {
     emit(s, name, WRITE_BINDING, variable->ref.slot, 0, 0, 0);
 }
 
+bool reverse_iterator_expression(Node *n) {
+    return n && n->kind == METHOD && is(n->name, "reverse_iter") && is(n->token, ".");
+}
+
+void bind_reverse_iterator(Check *s, Node *assignment) {
+    Node *iterator = assignment->b;
+    Token *name = assignment->a->token;
+    if (iterator->b) error(iterator->name, "reverse_iter expects no arguments");
+    if (s->comptime_budget || pure_clause(s))
+        unsupported(name, "a stored reverse iterator outside an executable body");
+    if (assignment->type || assignment->bound || assignment->name || assignment->row_layout ||
+        (assignment->mode && assignment->mode != 1))
+        unsupported(name, "an annotated or reassignable stored reverse iterator binding");
+    Ref base = value(s, iterator->a, UNKNOWN);
+    if (!sequence(base.type) || view_list(base.type))
+        error(iterator->name, "reverse_iter requires a list or string");
+    if (linear(element(base.type))) error(iterator->name, "a reverse iterator cannot yield linear values");
+    StoredGenerator *state = allocate(sizeof(*state));
+    state->sequence = snapshot(s, name, base, false);
+    state->item = state->result = element(base.type);
+    state->index = reference(slots(s, name, 1), I64);
+    emit(s, name, LENGTH, state->index.slot, state->sequence.slot, 0, 0);
+    Variable *variable = declare(s, name, reference(state->sequence.slot, UNKNOWN), true);
+    variable->generator = state;
+    emit(s, name, WRITE_BINDING, variable->ref.slot, 0, 0, 0);
+}
+
+static Ref pull_reverse(Check *s, Token *site, StoredGenerator *state, Label *empty) {
+    jump(s, site, IF_FALSE, state->index.slot, empty);
+    charge_work(s, site);
+    Ref one = constant(s, site, I64, 1);
+    emit(s, site, MATH, state->index.slot, state->index.slot, one.slot, I64 | (SUB << 8));
+    Variable element = {.collection = (uint16_t)state->sequence.slot,
+                        .index = (uint16_t)state->index.slot,
+                        .collection_type = state->sequence.type,
+                        .ref = reference(0, state->item)};
+    return iteration_item(s, site, &element);
+}
+
 static Ref pull_generator(Check *s, Token *site, Variable *variable, Label *empty) {
     StoredGenerator *state = variable->generator;
     variable->used = true;
     emit(s, site, READ_BINDING, 0, variable->ref.slot, 0, 0);
+    if (state->sequence.slot) return pull_reverse(s, site, state, empty);
     Node *generator = state->expression;
     Label *pull = label(), *evaluate = label(), *done = label();
     Label *filtered = generator->c ? label() : NULL;
