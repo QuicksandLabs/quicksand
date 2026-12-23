@@ -593,7 +593,31 @@ static Ref selected_form(Check *s, Node *n, Type expected) {
     return result;
 }
 
+static Ref range_contains(Check *s, Node *n, Label *target, Opcode branch, int preference) {
+    Node *range = n->b->a;
+    Token *t = n->b->token;
+    Ref item = value(s, n->a, UNKNOWN);
+    item = preserve_operand(s, t, item, range->a);
+    Ref low = operand(s, range->a, item.type);
+    item = preserve_operand(s, t, item, range->b);
+    Ref high = operand(s, range->b, item.type);
+    Ref above = compare(s, t, LE, low, item);
+    Ref below = compare(s, t, LE, item, high);
+    Ref result = reference(slots(s, t, 1), BOOL | ((above.type | below.type) & TAINT));
+    Label *done = label();
+    emit(s, t, COPY, result.slot, above.slot, 0, BOOL);
+    jump(s, t, IF_FALSE, result.slot, done);
+    emit(s, t, COPY, result.slot, below.slot, 0, BOOL);
+    bind_label(s, done);
+    if (target) jump_predicate(s, t, branch, n, result, target, preference);
+    return result;
+}
+
 static Ref chain(Check *s, Node *n, Label *target, Opcode branch, int preference) {
+    if (n->b->mode == CONTAINS && n->b->a->kind == RANGE) {
+        if (n->b->next) error(n->b->next->token, "a range membership test cannot be chained");
+        return range_contains(s, n, target, branch, preference);
+    }
     if (s->coverage_member) {
         Ref observed = coverage_comparison(s, n);
         if (observed.type) {
