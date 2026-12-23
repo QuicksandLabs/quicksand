@@ -1646,6 +1646,30 @@ static void typed_view_lists(State *s) {
     assert(!allocate_value(s, &text, 5, STR));
     memcpy(data(text), "a,,b,", 5);
     text.length = 5;
+    PackedList borrowed = {0};
+    assert(!rt_split_borrowed_view_list_header(s, &borrowed, text.owner->data,
+                                              data(separator), (size_t)separator.length, signed_bits(limit.bits)));
+    assert(borrowed.length == 4 && reference_count(text.owner) == 1);
+    TextBytes first;
+    memcpy(&first, borrowed.allocation->data, sizeof(first));
+    assert(first.length == 1 && first.address == (uintptr_t)data(text));
+    TextBytes extracted = {0};
+    assert(!rt_get_borrowed_view_span(s, &extracted, &borrowed, 2, LIST | STR));
+    assert(extracted.length == 1 && *(const unsigned char *)extracted.address == 'b');
+    unsigned char *borrowed_join = NULL;
+    assert(!rt_join_borrowed_view_list_header(s, &borrowed_join, &borrowed, data(separator), 1));
+    assert(whole_text_length(borrowed_join) == 5 && !memcmp(whole_text_chars(borrowed_join), data(text), 5));
+    rt_drop_whole_text(&borrowed_join);
+    size_t borrowed_used = s->heap, borrowed_prior = *heap_limit(s);
+    *heap_limit(s) = borrowed_used;
+    Allocation *held_borrowed = borrowed.allocation;
+    assert(rt_split_borrowed_view_list_header(s, &borrowed, text.owner->data, data(separator), 1, -1) == ERROR);
+    assert(borrowed.allocation == held_borrowed && borrowed.length == 4 && s->heap == borrowed_used &&
+           reference_count(text.owner) == 1 && s->problem == E_MEMORY);
+    rt_catch(s, NULL);
+    *heap_limit(s) = borrowed_prior;
+    rt_drop_packed(&borrowed);
+    assert(reference_count(text.owner) == 1);
     assert(!rt_split_view_list(s, &list, &text, data(separator), (size_t)separator.length, signed_bits(limit.bits)));
     assert(list.length == 4 && reference_count(text.owner) == 2);
     assert(!rt_split_view_list_header_owned(s, &list, text.owner->data, data(separator), (size_t)separator.length, signed_bits(limit.bits)));

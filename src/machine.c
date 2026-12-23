@@ -982,10 +982,11 @@ static void get_view_span(Encoder *e, Instruction *op) {
     _Static_assert(VIEW_LIST_CELL == 16, "packed text view cell");
     encode(e, 0x48, 0xc1, 0xe1, 4);
     encode(e, 0x48, 0x8b);
-    element_address(e, AX, DX, 0, (unsigned)view_list_address_offset(0));
+    unsigned offset = e->function->storage[op->a].view_list_borrowed_source ? ALLOCATION_HEADER : (unsigned)view_list_address_offset(0);
+    element_address(e, AX, DX, 0, offset);
     frame_access(e, 0x89, AX, destination);
     encode(e, 0x48, 0x8b);
-    element_address(e, AX, DX, 0, (unsigned)view_list_address_offset(0) + sizeof(uintptr_t));
+    element_address(e, AX, DX, 0, offset + sizeof(uintptr_t));
     frame_access(e, 0x89, AX, destination + sizeof(uintptr_t));
 }
 

@@ -552,6 +552,7 @@ typedef struct {
     bool narrow : 1, packed : 1, vector : 1, inherited_layout : 1, memory_operand : 1, zero_offset : 1, text_wide : 1, fixed_array : 1;
     union {
         uint64_t immediate;
+        bool view_list_borrowed_source;
         struct { uint32_t slice_width; uint32_t fixed_count; };
         Instruction *literal, *fixed_origin;
         struct {

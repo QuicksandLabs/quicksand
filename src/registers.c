@@ -4117,7 +4117,7 @@ static void view_span_use(TextOrigin *groups, LocalTextLoan *loans, int slot, in
 
 enum { VIEW_LIST_STATIC_SOURCE = 1, VIEW_LIST_OWNED_SOURCE = 2, VIEW_LIST_OTHER_SOURCE = 4 };
 
-static void view_list_source_kinds(Instance *fn, unsigned char *kinds) {
+static void view_list_source_kinds(Instance *fn, unsigned char *kinds, int *roots, int *anchors) {
     TextOrigin local_groups[32], *groups = local_groups;
     size_t slots = (size_t)fn->slots;
     if (slots > 32) groups = allocate(slots * sizeof(*groups));
@@ -4132,10 +4132,16 @@ static void view_list_source_kinds(Instance *fn, unsigned char *kinds) {
         unsigned char kind = home == TEXT_HOME_OWNED ? VIEW_LIST_OWNED_SOURCE :
                              home == TEXT_HOME_STATIC || home == TEXT_HOME_LITERAL ? VIEW_LIST_STATIC_SOURCE :
                              VIEW_LIST_OTHER_SOURCE;
-        kinds[text_origin_root(groups, op->dst)] |= kind;
+        int root = text_origin_root(groups, op->dst);
+        kinds[root] |= kind;
+        if (!anchors[root]) anchors[root] = op->a;
+        else if (anchors[root] != op->a) anchors[root] = -1;
     }
-    for (int j = 1; j < fn->slots; ++j)
-        if (fn->storage[j].view_list_home) kinds[j] = kinds[text_origin_root(groups, j)];
+    for (int j = 1; j < fn->slots; ++j) {
+        if (!fn->storage[j].view_list_home) continue;
+        roots[j] = text_origin_root(groups, j);
+        kinds[j] = kinds[roots[j]];
+    }
 }
 
 static void view_list_spans(Instance *fn, Range *ranges) {
@@ -4143,31 +4149,44 @@ static void view_list_spans(Instance *fn, Range *ranges) {
     int operations = 0;
     for (Instruction *op = fn->first; op; op = op->next) {
         ++operations;
-        if (view_span_get(fn, op)) any = true;
+        if (view_span_get(fn, op) || (op->op == STRING_OP && fn->storage[op->dst].view_list_home)) any = true;
     }
     if (!any) return;
     size_t slots = (size_t)fn->slots;
     TextOrigin local_groups[32], *groups = local_groups;
-    LocalTextLoan local_loans[32], local_owners[32], *loans = local_loans, *owners = local_owners;
-    unsigned char local_widths[32], local_list_kinds[32], local_sources[32];
-    unsigned char *widths = local_widths, *list_kinds = local_list_kinds, *sources = local_sources;
+    LocalTextLoan local_loans[32], local_owners[32], local_lists[32];
+    LocalTextLoan *loans = local_loans, *owners = local_owners, *lists = local_lists;
+    unsigned char local_widths[32], local_list_kinds[32], local_sources[32], local_safe[32];
+    unsigned char *widths = local_widths, *list_kinds = local_list_kinds, *sources = local_sources, *safe = local_safe;
+    int local_roots[32], local_anchors[32], local_view_roots[32];
+    int *roots = local_roots, *anchors = local_anchors, *view_roots = local_view_roots;
     int local_rewind[128], *rewind = local_rewind;
     if (slots > 32) {
         groups = allocate(slots * sizeof(*groups));
         loans = allocate(slots * sizeof(*loans));
         owners = allocate(slots * sizeof(*owners));
+        lists = allocate(slots * sizeof(*lists));
         widths = allocate(slots);
         list_kinds = allocate(slots);
         sources = allocate(slots);
+        safe = allocate(slots);
+        roots = allocate(slots * sizeof(*roots));
+        anchors = allocate(slots * sizeof(*anchors));
+        view_roots = allocate(slots * sizeof(*view_roots));
     } else {
         memset(groups, 0, slots * sizeof(*groups));
         memset(loans, 0, slots * sizeof(*loans));
         memset(owners, 0, slots * sizeof(*owners));
+        memset(lists, 0, slots * sizeof(*lists));
         memset(widths, 0, slots);
         memset(list_kinds, 0, slots);
         memset(sources, 0, slots);
+        memset(safe, 0, slots);
+        memset(roots, 0, slots * sizeof(*roots));
+        memset(anchors, 0, slots * sizeof(*anchors));
+        memset(view_roots, 0, slots * sizeof(*view_roots));
     }
-    view_list_source_kinds(fn, list_kinds);
+    view_list_source_kinds(fn, list_kinds, roots, anchors);
     size_t rewind_bytes = ((size_t)operations + 1) * sizeof(*rewind);
     if (operations >= 128) rewind = allocate(rewind_bytes);
     else memset(rewind, 0, rewind_bytes);
@@ -4181,15 +4200,26 @@ static void view_list_spans(Instance *fn, Range *ranges) {
             rewind[op->target->position] = pc;
         if (op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
         if (op->op == DROP) {
-            if (fn->storage[op->dst].view_list_home && !owners[op->dst].drop)
-                owners[op->dst].drop = pc;
+            if ((fn->storage[op->dst].view_list_home || fn->storage[op->dst].text_home == TEXT_HOME_OWNED) &&
+                !owners[op->dst].drop) owners[op->dst].drop = pc;
             continue;
         }
-        if (op->dst && fn->storage[op->dst].view_list_home) {
-            LocalTextLoan *owner = &owners[op->dst];
-            if (owner->write) owner->blocked = true;
-            owner->write = pc;
+        if (op->dst) for (int j = 0; j < argument_outputs(op); ++j) {
+            int slot = op->dst + j;
+            if (fn->storage[slot].view_list_home || fn->storage[slot].text_home == TEXT_HOME_OWNED) {
+                LocalTextLoan *owner = &owners[slot];
+                if (owner->write) owner->blocked = true;
+                owner->write = pc;
+            }
+            if (roots[slot]) {
+                LocalTextLoan *loan = &lists[roots[slot]];
+                if (!loan->first) loan->first = pc;
+                loan->last = pc;
+            }
         }
+        if (roots[op->a]) lists[roots[op->a]].last = pc;
+        if (roots[op->b]) lists[roots[op->b]].last = pc;
+        if (roots[op->c]) lists[roots[op->c]].last = pc;
         if (view_span_get(fn, op)) {
             int root = text_origin_root(groups, op->dst);
             LocalTextLoan *loan = &loans[root];
@@ -4199,6 +4229,8 @@ static void view_list_spans(Instance *fn, Range *ranges) {
             if (widths[root] && widths[root] != width) groups[root].blocked = true;
             widths[root] = (unsigned char)width;
             sources[root] |= list_kinds[op->a];
+            if (!view_roots[root]) view_roots[root] = roots[op->a];
+            else if (view_roots[root] != roots[op->a]) view_roots[root] = -1;
             groups[op->dst].defined = groups[op->dst].whole = true;
             view_span_use(groups, loans, op->dst, pc);
             fixed_block_range(groups, fn->slots, op->a, 1);
@@ -4238,6 +4270,32 @@ static void view_list_spans(Instance *fn, Range *ranges) {
             groups[j].blocked = true;
     text_origin_finish(groups, fn->slots);
     text_loan_rewinds(rewind, operations);
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (!roots[op->a]) continue;
+        if (op->op == STRING_OP && (op->imm & 255) == JOIN && fn->storage[op->dst].text_home != TEXT_HOME_OWNED)
+            lists[roots[op->a]].blocked = true;
+        if (op->op != GET) continue;
+        int list = roots[op->a];
+        LocalTextLoan *loan = &lists[list];
+        if (!view_span_get(fn, op)) {
+            loan->blocked = true;
+            continue;
+        }
+        int root = text_origin_root(groups, op->dst);
+        if (!text_origin_whole(groups, op->dst) || view_roots[root] != list) loan->blocked = true;
+        else if (loans[root].last > loan->last) loan->last = loans[root].last;
+    }
+    for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+        if (roots[j] != j || lists[j].blocked) continue;
+        if (list_kinds[j] == VIEW_LIST_STATIC_SOURCE) { safe[j] = true; continue; }
+        if (list_kinds[j] != VIEW_LIST_OWNED_SOURCE || anchors[j] <= 0) continue;
+        LocalTextLoan *loan = &lists[j], *owner = &owners[anchors[j]];
+        safe[j] = !loan->blocked && !owner->blocked &&
+                  text_loan_interval(loan->first, loan->last, owner->write, owner->drop,
+                                     rewind[owner->write], rewind[loan->last]);
+    }
+    for (int j = fn->arguments + 1; j < fn->slots; ++j)
+        if (roots[j] && safe[roots[j]]) fn->storage[j].view_list_borrowed_source = true;
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
         if (!text_origin_whole(groups, j)) continue;
         int root = text_origin_root(groups, j);
@@ -4247,7 +4305,8 @@ static void view_list_spans(Instance *fn, Range *ranges) {
         bool borrowed = !loan->blocked && !owner->blocked &&
                         text_loan_interval(loan->first, loan->last, owner->write, owner->drop,
                                            rewind[owner->write], rewind[loan->last]);
-        if (borrowed || sources[root] == VIEW_LIST_STATIC_SOURCE) fn->storage[j].text_home = TEXT_HOME_SPAN;
+        if (borrowed || sources[root] == VIEW_LIST_STATIC_SOURCE || (view_roots[root] > 0 && safe[view_roots[root]]))
+            fn->storage[j].text_home = TEXT_HOME_SPAN;
         else continue;
         fn->storage[j].text_wide = widths[root] == 2;
         ranges[j].pinned = true;
@@ -4337,7 +4396,12 @@ void assign_storage(Instance *fn, Program *program) {
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
-        if (!fn->storage[j].view_list_home) continue;
+        if (!fn->storage[j].view_list_home || !fn->storage[j].view_list_borrowed_source) continue;
+        fn->storage[j].offset = (unsigned)packed_slot_offset(fn->full_slots, fn->whole_slots, fn->packed_slots++);
+        fn->storage[j].zero_offset = !fn->storage[j].offset;
+    }
+    for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+        if (!fn->storage[j].view_list_home || fn->storage[j].view_list_borrowed_source) continue;
         fn->storage[j].offset = (unsigned)packed_slot_offset(fn->full_slots, fn->whole_slots,
                                                            fn->packed_slots + fn->view_list_slots++);
         fn->storage[j].zero_offset = !fn->storage[j].offset;

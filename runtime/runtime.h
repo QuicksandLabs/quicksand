@@ -676,6 +676,16 @@ int rt_split_view_list16(State *s, TextViewList *dst, Value *text, const unsigne
 int rt_lines_view_list(State *s, TextViewList *dst, Value *text);
 int rt_lines_view_list8(State *s, TextViewList *dst, Value *text);
 int rt_lines_view_list16(State *s, TextViewList *dst, Value *text);
+int rt_split_borrowed_view_list_header(State *s, PackedList *dst, const unsigned char *header, const unsigned char *separator, size_t length, int64_t limit);
+int rt_split_borrowed_view_list_header_target(State *s, PackedList *dst, const unsigned char *header, const unsigned char *separator, size_t length, int64_t limit);
+int rt_split_borrowed_view_list_header_auto(State *s, PackedList *dst, const unsigned char *header, const unsigned char *separator, size_t length, int64_t limit);
+int rt_split_borrowed_view_list_header16(State *s, PackedList *dst, const unsigned char *header, const unsigned char *separator, size_t length, int64_t limit);
+int rt_lines_borrowed_view_list_header(State *s, PackedList *dst, const unsigned char *header);
+int rt_lines_borrowed_view_list_header8(State *s, PackedList *dst, const unsigned char *header);
+int rt_lines_borrowed_view_list_header16(State *s, PackedList *dst, const unsigned char *header);
+int rt_get_borrowed_view_span(State *s, TextBytes *dst, const PackedList *list, uint64_t index, unsigned flags);
+int rt_join_borrowed_view_list_header(State *s, unsigned char **dst, const PackedList *list, const unsigned char *separator, size_t length);
+int rt_join_borrowed_view_list_header16(State *s, unsigned char **dst, const PackedList *list, const unsigned char *separator, size_t length);
 int rt_split_view_list_header_owned(State *s, TextViewList *dst, const unsigned char *header, const unsigned char *separator, size_t length, int64_t limit);
 int rt_split_view_list_header_owned_target(State *s, TextViewList *dst, const unsigned char *header, const unsigned char *separator, size_t length, int64_t limit);
 int rt_split_view_list_header_owned_auto(State *s, TextViewList *dst, const unsigned char *header, const unsigned char *separator, size_t length, int64_t limit);

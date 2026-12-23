@@ -1140,7 +1140,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (op->op == DROP && e->function->storage[op->dst].view_list_home) {
         if (op->pins) preserve_pins(e, op->pins, false);
         address(e, DI, op->dst);
-        invoke_helper(e, op, rt_drop_view_list);
+        invoke_helper(e, op, e->function->storage[op->dst].view_list_borrowed_source ? rt_drop_packed : rt_drop_view_list);
         return;
     }
     if (op->op == COPY && e->function->storage[op->dst].view_list_home) {
@@ -1148,7 +1148,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (op->pins) preserve_pins(e, op->pins, false);
         address(e, DI, op->dst);
         address(e, SI, op->a);
-        invoke_helper(e, op, transfer ? rt_move_view_list : rt_copy_view_list);
+        bool borrowed = e->function->storage[op->dst].view_list_borrowed_source;
+        if (borrowed != e->function->storage[op->a].view_list_borrowed_source) fatal("mixed view list source ownership");
+        invoke_helper(e, op, borrowed ? (transfer ? rt_move_packed : rt_copy_packed) :
+                                       (transfer ? rt_move_view_list : rt_copy_view_list));
         return;
     }
     if (op->op == DROP && e->function->storage[op->dst].slice_home) {
@@ -2616,30 +2619,39 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         unsigned source = e->function->storage[op->a].text_home;
         if (source == TEXT_HOME_SPAN || source == TEXT_HOME_SLICE)
             fatal("view list source needs an owning or static header");
-        unsigned group = source == TEXT_HOME_OWNED ? 1 : source ? 2 : 0;
+        unsigned group = e->function->storage[op->dst].view_list_borrowed_source ? 3 :
+                         source == TEXT_HOME_OWNED ? 1 : source ? 2 : 0;
         unsigned encoding = wide_string(text) ? 2 : text == UTF8 ? 1 : 0;
         if ((op->imm & 255) == SPLIT) {
             static const size_t splits[][4] = {
                 {rt_split_view_list, rt_split_view_list_target, rt_split_view_list_auto, rt_split_view_list16},
                 {rt_split_view_list_header_owned, rt_split_view_list_header_owned_target, rt_split_view_list_header_owned_auto, rt_split_view_list_header16_owned},
-                {rt_split_view_list_header_static, rt_split_view_list_header_static_target, rt_split_view_list_header_static_auto, rt_split_view_list_header16_static}
+                {rt_split_view_list_header_static, rt_split_view_list_header_static_target, rt_split_view_list_header_static_auto, rt_split_view_list_header16_static},
+                {rt_split_borrowed_view_list_header, rt_split_borrowed_view_list_header_target, rt_split_borrowed_view_list_header_auto, rt_split_borrowed_view_list_header16}
             };
             selected = splits[group][encoding == 2 ? 3 : text_variant(e, narrow_helper(e, op))];
         } else {
             static const size_t lines[][3] = {
                 {rt_lines_view_list, rt_lines_view_list8, rt_lines_view_list16},
                 {rt_lines_view_list_header_owned, rt_lines_view_list_header8_owned, rt_lines_view_list_header16_owned},
-                {rt_lines_view_list_header_static, rt_lines_view_list_header8_static, rt_lines_view_list_header16_static}
+                {rt_lines_view_list_header_static, rt_lines_view_list_header8_static, rt_lines_view_list_header16_static},
+                {rt_lines_borrowed_view_list_header, rt_lines_borrowed_view_list_header8, rt_lines_borrowed_view_list_header16}
             };
             selected = lines[group][encoding];
         }
     } else if (op->op == GET && e->function->storage[op->a].view_list_home) {
         unsigned home = e->function->storage[op->dst].text_home;
-        selected = home == TEXT_HOME_SPAN ? rt_get_view_span : rt_get_view_list;
+        if (e->function->storage[op->a].view_list_borrowed_source) {
+            if (home != TEXT_HOME_SPAN) fatal("borrowed view element escaped its native span");
+            selected = rt_get_borrowed_view_span;
+        } else selected = home == TEXT_HOME_SPAN ? rt_get_view_span : rt_get_view_list;
     } else if (op->op == STRING_OP && (op->imm & 255) == JOIN && e->function->storage[op->a].view_list_home) {
         bool wide = wide_string((op->imm >> 8) & ~LIST);
         bool header = e->function->storage[op->dst].text_home == TEXT_HOME_OWNED;
-        selected = header ? (wide ? rt_join_view_list_header16 : rt_join_view_list_header) :
+        if (e->function->storage[op->a].view_list_borrowed_source) {
+            if (!header) fatal("borrowed view join escaped its native header");
+            selected = wide ? rt_join_borrowed_view_list_header16 : rt_join_borrowed_view_list_header;
+        } else selected = header ? (wide ? rt_join_view_list_header16 : rt_join_view_list_header) :
                             (wide ? rt_join_view_list16 : rt_join_view_list);
     } else selected = select_helper(e, op, helpers[op->op]);
     if (op->op == NODE_NEW && op->node_layout) selected = rt_node_new_owned;

@@ -7,8 +7,12 @@ enum { VIEW_LIST_PREFIX = sizeof(uintptr_t), VIEW_LIST_CELL = 2 * sizeof(uintptr
 
 _Static_assert(sizeof(uintptr_t) == 8, "native 64-bit text view list layout");
 
+static inline size_t borrowed_view_list_payload(size_t count) {
+    return count * VIEW_LIST_CELL;
+}
+
 static inline size_t view_list_payload(size_t count) {
-    return VIEW_LIST_PREFIX + count * VIEW_LIST_CELL;
+    return VIEW_LIST_PREFIX + borrowed_view_list_payload(count);
 }
 
 static inline size_t view_list_address_offset(size_t index) {

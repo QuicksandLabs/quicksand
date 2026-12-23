@@ -820,8 +820,16 @@ static void drop_after(Instruction *after, int slot) {
     after->next = op;
 }
 
-static bool straight_text_loan(Instruction *op) {
-    return op->op == VIEW && string(instruction_type(op->imm)) && op->a && op->dst && !op->c;
+enum { LOCAL_TEXT_VIEW = 1, LOCAL_TEXT_VIEWS = 2 };
+
+static unsigned straight_text_loan(Instruction *op) {
+    if (!op->a || !op->dst) return 0;
+    if (op->op == VIEW && string(instruction_type(op->imm)) && !op->c) return LOCAL_TEXT_VIEW;
+    if (op->op != STRING_OP || !string(op->imm >> 8)) return 0;
+    unsigned method = op->imm & 255;
+    if (method == SPLIT || method == LINES) return LOCAL_TEXT_VIEWS;
+    if (method >= STRIP && method <= RSTRIP) return LOCAL_TEXT_VIEW;
+    return 0;
 }
 
 static bool straight_text_step(Instruction *op) {
@@ -834,7 +842,8 @@ static bool straight_text_step(Instruction *op) {
     case MATH: case CHECK_INDEX: case CHECK_SCOPE: case FINISH:
         return true;
     case STRING_OP:
-        return string(op->imm >> 8) && ((op->imm & 255) == STARTS || (op->imm & 255) == ENDS);
+        return straight_text_loan(op) || ((op->imm & 255) == JOIN) ||
+               (string(op->imm >> 8) && ((op->imm & 255) == STARTS || (op->imm & 255) == ENDS));
     default:
         return op->op >= KEEP_ALIVE;
     }
@@ -851,6 +860,7 @@ static void straight_text_anchors(Graph *g, Instance *fn) {
     size_t slots = (size_t)fn->slots;
     unsigned char *defs = allocate(slots);
     int *anchors = allocate(slots * sizeof(*anchors));
+    unsigned char *kinds = allocate(slots);
     for (int j = 1; j <= fn->arguments; ++j) defs[j] = 1;
     for (Instruction *op = fn->first; op; op = op->next) {
         if (op->op >= KEEP_ALIVE || !op->dst) continue;
@@ -859,16 +869,24 @@ static void straight_text_anchors(Graph *g, Instance *fn) {
     }
     for (Instruction *op = fn->first; op; op = op->next) {
         if (op->op >= KEEP_ALIVE) continue;
-        if (op->op == FINISH && op->a && anchors[op->a]) return;
+        if (op->op == FINISH && op->a)
+            for (int j = 0; j < value_slots(op->imm); ++j)
+                if (anchors[op->a + j]) return;
         if (op->dst && defs[op->dst] != 1) {
             if (op->a && anchors[op->a]) return;
             continue;
         }
-        if (straight_text_loan(op)) {
+        unsigned kind = straight_text_loan(op);
+        if (kind) {
             if (defs[op->a] != 1 || !g->index[op->a]) continue;
             anchors[op->dst] = anchors[op->a] ? anchors[op->a] : op->a;
-        } else if (op->op == COPY && string(op->imm) && op->a && anchors[op->a]) {
+            kinds[op->dst] = (unsigned char)kind;
+        } else if (op->op == GET && kinds[op->a] == LOCAL_TEXT_VIEWS) {
             anchors[op->dst] = anchors[op->a];
+            kinds[op->dst] = LOCAL_TEXT_VIEW;
+        } else if (op->op == COPY && sequence(op->imm) && op->a && anchors[op->a]) {
+            anchors[op->dst] = anchors[op->a];
+            kinds[op->dst] = kinds[op->a];
         }
     }
     g->text_anchors = anchors;
