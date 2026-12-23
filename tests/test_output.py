@@ -105,6 +105,23 @@ show(300)
         finally:
             os.close(writer)
 
+    def test_plain_row_print_loan_failure_keeps_reason_and_cleanup(self):
+        self.source("""
+struct Row { int x; double y }
+soa xs=[Row(1,2.5),Row(3,4.5)]
+print(xs,xs[0])
+""")
+        listing=self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_new_unique_rows>", listing)
+        self.assertNotIn(b"<rt_rows_", listing)
+        reader, writer = os.pipe()
+        try:
+            os.close(reader)
+            result=subprocess.run([self.work / "main"], stdout=writer, stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual((result.returncode, result.stderr), (1,b"err at line 4: WriteFailed\n"))
+        finally:
+            os.close(writer)
+
     def test_scalar_print_arguments_do_not_require_full_value_slots(self):
         self.source("""
 show(list(int) values, int n) {

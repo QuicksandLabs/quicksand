@@ -959,3 +959,12 @@ theorem nativeSoABackwardsGrowth (used oldCapacity newCapacity earlier width lat
   have h3 := Nat.mul_le_mul_right later growth
   rw [Nat.mul_add] at h2
   omega
+
+-- The lifetime of one local owner plus its overlapping read-only loan
+-- is one continuous interval. A deferred static destruction point has
+-- the same allocation liveness as the former retained reference.
+theorem nativeRowLoanLifetime (born directEnd loanBorn loanEnd pc : Nat)
+    (ownerAlive : born ≤ loanBorn ∧ loanBorn ≤ directEnd) :
+    ((born ≤ pc ∧ pc < directEnd) ∨ (loanBorn ≤ pc ∧ pc < loanEnd)) ↔
+    (born ≤ pc ∧ pc < max directEnd loanEnd) := by
+  omega

@@ -726,7 +726,7 @@ static inline bool typed_fixed_argument(Instance *i, int index) {
 }
 
 static inline uint32_t borrowed_fixed_count(Storage slot) {
-    return slot.borrowed_list ? slot.fixed_count : 0;
+    return slot.borrowed_list && slot.packed ? slot.fixed_count : 0;
 }
 
 unsigned typed_list_width(Instance *i, int index);

@@ -2629,7 +2629,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         for (Instruction *op = fn->first; op; op = op->next) {
             int slot = op->op == ROW_GET || op->op == POINTER_VIEW ? op->a :
                        op->op == ROW_SET ? op->dst : 0;
-            if (slot && unique_row_home(fn->storage[slot]))
+            if (slot && native_row_home(fn->storage[slot]))
                 op->text = (char *)fn->storage[slot].row_layout;
         }
     }
@@ -2877,7 +2877,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 if (op->b) touch(&ranges[op->b], pc, block, weight, false);
                 unsigned outgoing = (unsigned)typed_argument_bytes(count);
                 if (fn->call_stack_bytes < outgoing) fn->call_stack_bytes = outgoing;
-            } else if ((op->op == ROW_GET || op->op == ROW_REMOVE) && unique_row_home(fn->storage[op->a])) {
+            } else if ((op->op == ROW_GET || op->op == ROW_REMOVE) && native_row_home(fn->storage[op->a])) {
                 ranges[op->a].pinned = true;
                 if (op->b) touch(&ranges[op->b], pc, block, weight, false);
                 unsigned count = (unsigned)row_slots(op, 0);
@@ -3904,7 +3904,7 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
             if (!unique_row_home(fn->storage[op->dst])) return false;
             break;
         case ROW_GET: case ROW_REMOVE:
-            if (!unique_row_home(fn->storage[op->a])) return false;
+            if (!native_row_home(fn->storage[op->a])) return false;
             break;
         case ROW_CLONE: case ROW_EXTEND:
             if (!unique_row_home(fn->storage[op->dst]) || !unique_row_home(fn->storage[op->a])) return false;
@@ -4141,7 +4141,7 @@ static void outgoing_frames(Instance *fn) {
             bytes = whole_join_stack(fn, op);
         else if ((op->op == ROW_APPEND || op->op == ROW_INSERT || (op->op == ROW_SET && !op->native)) && unique_row_home(fn->storage[op->dst]))
             bytes = (unsigned)typed_argument_bytes((unsigned)row_slots(op, 1));
-        else if ((op->op == ROW_REMOVE || (op->op == ROW_GET && !op->native)) && unique_row_home(fn->storage[op->a]))
+        else if ((op->op == ROW_REMOVE || (op->op == ROW_GET && !op->native)) && native_row_home(fn->storage[op->a]))
             bytes = (unsigned)typed_argument_bytes((unsigned)row_slots(op, 0));
         else if (op->op == TASK_SPAWN && op->callee->task_word_packet)
             bytes = (unsigned)typed_argument_packet_bytes(0, (size_t)op->callee->arguments);
@@ -5532,11 +5532,89 @@ static bool adjacent_row_clone(Instance *fn, Instruction *copy) {
     return true;
 }
 
-static void unique_row_homes(Instance *fn, Range *ranges) {
+/* A read-only row temporary may cross a loop (for example print's
+ * generated row traversal). Require one lexical definition, only
+ * read-only element uses, no incoming edge past formation, and no source
+ * invalidation anywhere in its use interval. The existing front-end
+ * ownership checks still establish that the source is live at formation. */
+typedef struct {
+    Instruction *source_drop, *loan_drop;
+} RowLoanEnd;
+
+static bool row_read_loan(Instance *fn, TextOrigin *groups, Instruction *copy, RowLoanEnd *end) {
+    if (fn->has_handlers || copy->dst <= fn->arguments || copy->dst == copy->a ||
+        copy->target || copy->reasons || copy->pins || copy->resource || copy->inactive) return false;
+    int alias = copy->dst, root = text_origin_root(groups, copy->a);
+    size_t first = 0, last = 0, dropped = 0, pc = 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        if (op->op == LABEL) op->target->position = pc;
+        if (op == copy) { first = pc; continue; }
+        bool dst = op->dst && op->dst <= alias && alias - op->dst < argument_outputs(op);
+        bool a = op->a && op->a <= alias && alias - op->a < argument_inputs(op);
+        int bn = op->op == VIEW ? 2 : op->op == DB_WRITE ? (int)op->imm :
+                 op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+        int cn = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+        if ((op->b && op->b <= alias && alias - op->b < bn) ||
+            (op->c && op->c <= alias && alias - op->c < cn)) return false;
+        if (!dst && !a) continue;
+        if (dst && !a && op->op == DROP && first && !dropped) {
+            dropped = pc;
+            end->loan_drop = op;
+            continue;
+        }
+        if (dst || !first || dropped || op->a != alias ||
+            (op->op != LENGTH && op->op != CHECK_INDEX && op->op != ROW_GET)) return false;
+        last = pc;
+    }
+    if (!first || !last || !dropped || dropped < last) return false;
+    pc = 0;
+    bool straight = true;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        bool inside = pc > first && pc < dropped;
+        if (!inside && op != copy && op->target && op->op != LABEL &&
+            op->target->position > first && op->target->position < dropped) return false;
+        if (!inside) continue;
+        if (op->pins || op->resource || op->tail || op->op == PIN || op->op == UNPIN ||
+            inline_call(op) || (op->op == LABEL && loop_directive(op->target))) return false;
+        if (op->op == POINTER_SET || (op->callee && op->callee->pointers && op->callee->pointers->writes)) return false;
+        if (op->op == LABEL || (op->target && !op->reasons)) straight = false;
+        if (op->op == DROP && op->dst == copy->a && straight && !end->source_drop &&
+            !op->target && !op->reasons && !op->inactive && op->profile == copy->profile) {
+            // A last direct source use may precede its loan's last use.
+            // Extend its static destruction point, not its reference count.
+            end->source_drop = op;
+            continue;
+        }
+        bool source_dst = snapshot_group_access(groups, fn->slots, op->dst, argument_outputs(op), root);
+        bool source_a = snapshot_group_access(groups, fn->slots, op->a, argument_inputs(op), root);
+        if (source_dst || (source_a && (op->op == COPY || op->op == ROW_REMOVE || op->op == ROW_CLONE))) return false;
+        if (source_a && op->op != LENGTH && op->op != CHECK_INDEX && op->op != ROW_GET) return false;
+    }
+    if (end->source_drop) {
+        bool after = false;
+        for (Instruction *op = fn->first; op; op = op->next) {
+            if (op == end->source_drop) { after = true; continue; }
+            if (op == end->loan_drop) break;
+            if (!after) continue;
+            if (op->op == FINISH || op->op == PROPAGATE ||
+                (op->target && op->op != LABEL && !op->reasons &&
+                 (op->target->position <= first || op->target->position >= dropped))) return false;
+            if (snapshot_group_access(groups, fn->slots, op->a, argument_inputs(op), root) &&
+                op->a != alias) return false;
+        }
+    }
+    return true;
+}
+
+static void unique_row_homes(Instance *fn, Range *ranges, unsigned proof_budget) {
     if (fn->resources || fn->needs_cleanup || fn->receiver_result || fn->pin_slots ||
         fn->external_imports || fn->external_variant || fn->function->inlining == INLINE_CALL) return;
     bool found = false;
+    size_t instructions = 0, remaining = proof_budget;
     for (Instruction *op = fn->first; op; op = op->next) {
+        ++instructions;
         if (op->op == PIN || op->op == UNPIN || inline_call(op) ||
             (op->op == LABEL && loop_directive(op->target))) return;
         found |= op->op == ROW_NEW && plain_row_layout((const RowLayout *)row_bytes(op));
@@ -5544,6 +5622,8 @@ static void unique_row_homes(Instance *fn, Range *ranges) {
     if (!found) return;
     TextOrigin *groups = allocate((size_t)fn->slots * sizeof(*groups));
     const RowLayout **layouts = allocate((size_t)fn->slots * sizeof(*layouts));
+    bool *loans = allocate((size_t)fn->slots * sizeof(*loans));
+    RowLoanEnd *ends = allocate((size_t)fn->slots * sizeof(*ends));
     for (int j = 0; j < fn->slots; ++j) groups[j].parent = j;
     for (Instruction *op = fn->first; op; op = op->next)
         if (row_owner_copy(op) || op->op == ROW_CLONE) text_origin_link(groups, op->a, op->dst);
@@ -5570,7 +5650,15 @@ static void unique_row_homes(Instance *fn, Range *ranges) {
                                  op->c && vector_op(op) ? vector_slots(op, 3) : 1);
         if (!dst && !a && !b && !c) continue;
         if (op->pins || op->resource || b || c || path_indices(op)) return;
-        if (dst && a && row_owner_copy(op) && (packed_owner_transfer(op) || adjacent_row_clone(fn, op))) continue;
+        if (dst && a && row_owner_copy(op)) {
+            if (packed_owner_transfer(op)) continue;
+            // Loan/clone interval checks are bounded compiler work.
+            if (instructions > remaining / 4) return;
+            remaining -= 4 * instructions;
+            if (adjacent_row_clone(fn, op)) continue;
+            if (row_read_loan(fn, groups, op, ends + op->dst)) { loans[op->dst] = true; continue; }
+            return;
+        }
         if (dst && a && op->op == ROW_CLONE) continue;
         if (dst && a && op->op == ROW_EXTEND) {
             const RowLayout *out = layouts[text_origin_root(groups, op->dst)], *in = layouts[text_origin_root(groups, op->a)];
@@ -5597,6 +5685,17 @@ static void unique_row_homes(Instance *fn, Range *ranges) {
         }
         return;
     }
+    for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+        if (!loans[j] || !ends[j].source_drop) continue;
+        Instruction *drop = ends[j].source_drop, *after = ends[j].loan_drop;
+        Instruction **link = &fn->first;
+        while (*link && *link != drop) link = &(*link)->next;
+        if (!*link) fatal("lost statically extended row source");
+        *link = drop->next;
+        drop->next = after->next;
+        after->next = drop;
+        if (fn->last == after) fn->last = drop;
+    }
     for (Instruction **link = &fn->first; *link;) {
         Instruction *op = *link;
         if (row_owner_copy(op) && text_origin_marked(groups, op->dst) &&
@@ -5607,7 +5706,9 @@ static void unique_row_homes(Instance *fn, Range *ranges) {
     }
     for (int j = fn->arguments + 1; j < fn->slots; ++j) {
         if (!text_origin_marked(groups, j)) continue;
-        fn->storage[j].list_home = fn->storage[j].unique_owner = true;
+        fn->storage[j].list_home = true;
+        fn->storage[j].unique_owner = !loans[j];
+        fn->storage[j].borrowed_list = loans[j];
         fn->storage[j].row_layout = (const char *)layouts[text_origin_root(groups, j)];
         ranges[j].pinned = ranges[j].length_mutated = true;
     }
@@ -5634,7 +5735,7 @@ void assign_storage(Instance *fn, Program *program) {
     bool header_lists = program->arch == ARCH_AMD64 && !program->coverage && !program->testing &&
                         header_list_homes(fn, ranges);
     if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing)
-        unique_row_homes(fn, ranges);
+        unique_row_homes(fn, ranges, program->proof_budget);
     LoopWindow *loops;
     bool leaf = true, drops = false;
     bool vectors = usage(fn, ranges, &loops, &leaf, &drops, program->arch == ARCH_AMD64 && !program->coverage);

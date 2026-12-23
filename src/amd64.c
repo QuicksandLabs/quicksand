@@ -1441,7 +1441,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         store_view(e, op->dst);
         return;
     }
-    bool row_read = (op->op == ROW_GET || op->op == ROW_REMOVE) && unique_row_home(e->function->storage[op->a]);
+    bool row_read = (op->op == ROW_GET || op->op == ROW_REMOVE) && native_row_home(e->function->storage[op->a]);
     bool row_write = (op->op == ROW_SET || op->op == ROW_INSERT) && unique_row_home(e->function->storage[op->dst]);
     if (row_read || row_write) {
         int owner = row_read ? op->a : op->dst;
@@ -1636,6 +1636,16 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (op->pins) preserve_pins(e, op->pins, false);
         address(e, DI, op->dst);
         invoke_helper(e, op, rt_drop_slice);
+        return;
+    }
+    if (op->op == COPY && e->function->storage[op->dst].borrowed_list &&
+        native_row_home(e->function->storage[op->dst])) {
+        if (!unique_row_home(e->function->storage[op->a])) fatal("row loan requires proven local owner");
+        unsigned src = displacement(e, op->a), dst = displacement(e, op->dst);
+        frame_access(e, 0x8b, AX, src);
+        frame_access(e, 0x8b, DX, src + 8);
+        frame_access(e, 0x89, AX, dst);
+        frame_access(e, 0x89, DX, dst + 8);
         return;
     }
     if (op->op == COPY && e->function->storage[op->dst].borrowed_list) {

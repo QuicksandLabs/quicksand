@@ -83,6 +83,11 @@ static inline bool unique_row_home(Storage slot) {
     return slot.list_home && slot.unique_owner && !slot.packed;
 }
 
+static inline bool native_row_home(Storage slot) {
+    return unique_row_home(slot) || (slot.list_home && slot.borrowed_list && !slot.packed);
+}
+
+
 void require_row(Token *site, Record *r);
 char *row_layout_data(Check *s, Token *site, Record *r, uint8_t policy);
 void row_creation(Check *s, Instruction *op, Record *r, uint8_t layout, unsigned capacity);

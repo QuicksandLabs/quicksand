@@ -244,6 +244,25 @@ print(xs[0].x, xs[0].y, xs[1].x, xs[1].y)
                 self.assertNotIn(b"rt_rows_get", report)
                 self.assertNotIn(b"copy on write", report)
 
+    def test_read_only_row_print_loans_end_before_mutation(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.source(f"""
+struct Row {{ int x; double y }}
+{layout} xs=[Row(1,2.5),Row(3,4.5)]
+print(xs)
+xs[0].x=9
+print(xs,xs[0])
+""")
+                self.assertEqual(self.command("run").stdout,
+                    b"[Row(x=1, y=2.5), Row(x=3, y=4.5)]\n[Row(x=9, y=2.5), Row(x=3, y=4.5)] Row(x=9, y=2.5)\n")
+                asm=self.command("build", "--asm", "--no-cache").stdout
+                self.assertIn(b"<rt_new_unique_rows>", asm)
+                self.assertNotIn(b"<rt_rows_", asm)
+                self.assertNotIn(b"<rt_copy_packed>", asm)
+                report=self.command("lower").stdout
+                self.assertIn(b"16-byte compile-time read-only row loan", report)
+
     def test_native_soa_growth_preserves_overlapping_columns_in_emitted_binary(self):
         self.source("""
 struct Row { uint8 id; double v; int x }

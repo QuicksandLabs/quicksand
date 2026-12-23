@@ -1720,7 +1720,7 @@ static void emit_machine_op(Encoder *e, Instruction *op) {
             unsigned base = displacement(e, op->a);
             position(e, op, base);
             memory(e, 0x8b, DX, base);
-            scale = unique_row_home(e->function->storage[op->a]) ?
+            scale = native_row_home(e->function->storage[op->a]) ?
                 unique_row_address(e, layout, leaf.column, base, &offset) :
                 row_layout_address(e, layout, leaf.column, NULL, &offset);
             offset += leaf.offset;

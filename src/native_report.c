@@ -440,7 +440,9 @@ void native_report(Program *p, Instance *i) {
             else if (op->op == ROW_EXTEND) name = "extend native unique rows";
         }
 
-        if (i->storage && unique_row_home(i->storage[op->a])) {
+        if (op->op == COPY && i->storage && i->storage[op->dst].borrowed_list &&
+            native_row_home(i->storage[op->dst])) name = "16-byte compile-time read-only row loan";
+        if (i->storage && native_row_home(i->storage[op->a])) {
             if (op->op == ROW_GET && !op->native) name = "read plain aggregate through native scalar row packet";
             else if (op->op == ROW_REMOVE) name = "remove into native scalar row packet";
         }
