@@ -1,10 +1,11 @@
 """Kernel-check concrete final ELF bytes against a narrow Rattle model predicate.
 
 This is not full C16 evidence. It kernel-checks a conditional model program
-theorem for literal and closed checked arithmetic exits and a canonical
-positive-int noinline identity, checked increment, binary sum or conditional minimum call with a valid loaded state, one or three
-mapped private stack words, passed syscalls and a passive world. Compiler correctness and
-other executions/source constructs remain open.
+theorem for literal and closed checked arithmetic exits, canonical positive-int
+noinline identity, checked increment and binary sum calls, and signed-int
+conditional minimum calls. The theorems assume a valid loaded state, one or
+three mapped private stack words, passed syscalls and a passive world.
+Compiler correctness and other executions/source constructs remain open.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -87,7 +88,7 @@ def source_binary_sum(source):
     return a, b
 
 
-CHOOSE_SOURCE = re.compile(rb"noinline choose\(int x, int y\) \{ return x if x<y else y \}\nmain\(\) \{ return choose\(([1-9][0-9]{0,9}),([1-9][0-9]{0,9})\) \}\n?")
+CHOOSE_SOURCE = re.compile(rb"noinline choose\(int x, int y\) \{ return x if x<y else y \}\nmain\(\) \{ return choose\((0|-?[1-9][0-9]{0,9}),(0|-?[1-9][0-9]{0,9})\) \}\n?")
 
 
 def source_choose(source):
@@ -95,8 +96,8 @@ def source_choose(source):
     if not match:
         raise ValueError("unsupported conditional minimum call source")
     a, b = int(match[1]), int(match[2])
-    if not 0 < a < (1 << 31) or not 0 < b < (1 << 31):
-        raise ValueError("conditional minimum outside positive int range")
+    if not -(1 << 31) <= a < (1 << 31) or not -(1 << 31) <= b < (1 << 31):
+        raise ValueError("conditional minimum outside signed int range")
     return a, b
 
 
@@ -409,15 +410,33 @@ def cases(compiler, work):
                     (data[:223], (a, b), False, "reject_binary_sum_truncated", source, ("binary_sum",)),
                 ])
     for target in TARGETS:
-        for a, b in ((1, 2), (2, 1), (42, 42), (2147483647, 1), (1, 2147483647)):
+        for a, b in ((1, 2), (2, 1), (42, 42), (2147483647, 1), (1, 2147483647),
+                     (-1, 2), (2, -1), (-2, -1), (-1, -2), (-2147483648, 2147483647),
+                     (2147483647, -2147483648), (-2147483648, -2147483648),
+                     (0, 1), (1, 0), (0, 0), (0, -1), (-1, 0)):
             source = f"noinline choose(int x, int y) {{ return x if x<y else y }}\nmain() {{ return choose({a},{b}) }}\n".encode()
-            name = f"choose_{target[-2:]}_{a}_{b}"
+            name = f"choose_{target[-2:]}_{str(a).replace('-', 'neg')}_{str(b).replace('-', 'neg')}"
             q = work / f"{name}.q"
             q.write_bytes(source)
             image = work / name
             run([compiler, "build", q, "-o", image, f"--target={target}"], env=env, cwd=work)
             data = image.read_bytes()
             result.append((data, source_choose(source), True, name, source, ("choose",)))
+            if target == "x86-64-v3" and (a, b) == (-2147483648, 2147483647):
+                result.extend([
+                    (changed(data, 179, 0xc6), (a,b), False, "reject_signed_choose_argument_register", source, ("choose",)),
+                    (changed(data, 183, 0x7f), (a,b), False, "reject_signed_choose_argument_sign", source, ("choose",)),
+                    (changed(data, 190, 0), (a,b), False, "reject_signed_choose_relative_call", source, ("choose",)),
+                    (data, (-2147483649,b), False, "reject_signed_choose_out_of_range",
+                     source.replace(b"-2147483648", b"-2147483649"), ("choose",)),
+                ])
+            if target == "x86-64-v3" and (a, b) == (0, 1):
+                result.extend([
+                    (changed(data, 178, 0xf6), (a,b), False, "reject_zero_choose_register", source, ("choose",)),
+                    (changed(data, 201, 0x7c), (a,b), False, "reject_zero_choose_branch", source, ("choose",)),
+                    (data, (a,b), False, "reject_zero_choose_noncanonical_source",
+                     source.replace(b"choose(0,1)", b"choose(-0,1)"), ("choose",)),
+                ])
             if target == "x86-64-v3" and (a, b) == (2, 1):
                 for label, offset, value in (
                     ("first_arg", 178, 3), ("second_arg", 183, 2),

@@ -50,7 +50,7 @@ theorem signedGE32All (x y : BitVec 32) (f : Flags) :
     · simp [hx,hy,d,h,show ¬ (y : BitVec 32).toInt ≤ (x : BitVec 32).toInt by omega]
     · simp [hx,hy,d,h,show (y : BitVec 32).toInt ≤ (x : BitVec 32).toInt by omega]
 
-theorem signedGE32 (a b : Int) (ha : 0 ≤ a) (hb : 0 ≤ b)
+theorem signedGE32 (a b : Int) (ha : -2147483648 ≤ a) (hb : -2147483648 ≤ b)
     (ba : a ≤ 2147483647) (bb : b ≤ 2147483647) (f : Flags) :
     Cond.greaterOrEqual.holds (compareFlags (Bits.ofInt 32 a) (Bits.ofInt 32 b) f) = decide (b ≤ a) := by
   rw [signedGE32All]
@@ -94,7 +94,7 @@ theorem cmpJge (slot : Fin n) {dst src : Gpr} {a b : Int} {rel : U64}
     (inside : target ≤ I.file.size)
     (first : Bits.zext 32 (g.get dst) = Bits.ofInt 32 a)
     (second : Bits.zext 32 (g.get src) = Bits.ofInt 32 b)
-    (ha : 0 ≤ a) (hb : 0 ≤ b) (ba : a ≤ 2147483647) (bb : b ≤ 2147483647)
+    (ha : -2147483648 ≤ a) (hb : -2147483648 ≤ b) (ba : a ≤ 2147483647) (bb : b ≤ 2147483647)
     (yes : b ≤ a → CallEnds X I target g old)
     (no : a < b → CallEnds X I (offset+3+2) g old) :
     CallEnds X I offset g old := by

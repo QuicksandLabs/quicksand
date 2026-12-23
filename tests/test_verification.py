@@ -28,8 +28,11 @@ class Verification(unittest.TestCase):
     def test_choose_source_witness_and_certificate(self):
         source=b"noinline choose(int x, int y) { return x if x<y else y }\nmain() { return choose(42,17) }\n"
         self.assertEqual(source_choose(source),(42,17))
+        self.assertEqual(source_choose(source.replace(b"42,17",b"0,17")),(0,17))
+        self.assertEqual(source_choose(source.replace(b"42,17",b"-2147483648,2147483647")),(-2147483648,2147483647))
         for invalid in (source.replace(b"42,17",b"2147483648,17"),source.replace(b"x<y",b"x>y"),
-                        source.replace(b"42,17",b"0,17"),source+b"print(1)\n"):
+                        source.replace(b"42,17",b"-2147483649,17"),
+                        source.replace(b"42,17",b"-0,17"),source+b"print(1)\n"):
             with self.assertRaises(ValueError):
                 source_choose(invalid)
         term=fixture(bytes([0,255,42]),(42,17),True,"minimum",source,("choose",))

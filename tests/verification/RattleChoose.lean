@@ -14,31 +14,56 @@ def chooseBody : List (Nat × Instr) :=
     (2, jgeRel 5#64), (3, mov32 .r10 .r8), (2, jmpRel 3#64),
     (3, mov32 .r10 .r9), (3, moveSigned32 .rax .r10), (1, nearRet)]
 
-def chooseEntry : List (Nat × Instr) := (5, callRel (-60#64)) :: unaryExitCode
+def chooseArgLen (n : Int) : Nat := if n < 0 then 7 else if n = 0 then 2 else 5
+
+def chooseArgInstr (r : Gpr) (n : Int) : Instr :=
+  if n < 0 then .move (.mov .b64 (.reg (.low r) (.imm (Bits.ofInt 64 n))))
+  else if n = 0 then X86.User.alu .xor .b32 r r
+  else movImm32 r (Bits.ofInt 32 n)
+
+def chooseArgValue (n : Int) : U64 := if n < 0 then Bits.ofInt 64 n else Bits.zext 64 (Bits.ofInt 32 n)
+
+def chooseMainCallOffset (a b : Int) : Nat := 177 + chooseArgLen a + chooseArgLen b
+def chooseMainRetOffset (a b : Int) : Nat := chooseMainCallOffset a b + 5
+def chooseBodyOffset (a b : Int) : Nat := ((chooseMainRetOffset a b + 2 + 15) / 16) * 16
+def chooseEntryOffset (a b : Int) : Nat := chooseBodyOffset a b + 23
+def chooseExitOffset (a b : Int) : Nat := chooseEntryOffset a b + 5
+
+def relativeOffset (start target : Nat) : U64 := Bits.ofNat 64 target - Bits.ofNat 64 start
+
+def chooseMain (a b : Int) : List (Nat × Instr) :=
+  [(1, pushReg .rbx), (chooseArgLen a, chooseArgInstr .rdi a),
+    (chooseArgLen b, chooseArgInstr .rsi b),
+    (5, callRel (relativeOffset (chooseMainRetOffset a b) (chooseBodyOffset a b))),
+    (1, popReg .rbx), (1, nearRet)]
+
+def chooseEntry (a b : Int) : List (Nat × Instr) :=
+  (5, callRel (relativeOffset (chooseExitOffset a b) 176)) :: unaryExitCode
 
 def chooseCode (f : File) (a b : Int) : Prop :=
-  portableAt f 176 (sumMain a b) ∧ portableAt f 208 chooseBody ∧ portableAt f 231 chooseEntry
+  portableAt f 176 (chooseMain a b) ∧ portableAt f (chooseBodyOffset a b) chooseBody ∧
+  portableAt f (chooseEntryOffset a b) (chooseEntry a b)
 
 instance (f : File) (a b : Int) : Decidable (chooseCode f a b) := by
   unfold chooseCode
   infer_instance
 
-def chooseShape (f : File) (e : Elf) : Prop :=
-  e.kind = .dyn ∧ e.entry = 231 ∧ e.phdr = 64 ∧ e.phnum = 2 ∧
+def chooseShape (f : File) (e : Elf) (a b : Int) : Prop :=
+  e.kind = .dyn ∧ e.entry = chooseEntryOffset a b ∧ e.phdr = 64 ∧ e.phnum = 2 ∧
   e.interpreter = none ∧ e.executableStack = false ∧ e.emptySegments = [] ∧
   e.segments = [⟨0, f.size, 0, f.size, true, false, true⟩]
 
-instance (f : File) (e : Elf) : Decidable (chooseShape f e) := by
+instance (f : File) (e : Elf) (a b : Int) : Decidable (chooseShape f e a b) := by
   unfold chooseShape
   infer_instance
 
 def ValidChoose (source image : List Byte) (a b : Int) : Prop :=
-  (0 < a ∧ 0 < b ∧ a ≤ 2147483647 ∧ b ≤ 2147483647) ∧
+  (-2147483648 ≤ a ∧ -2147483648 ≤ b ∧ a ≤ 2147483647 ∧ b ≤ 2147483647) ∧
   (source = chooseSourceBytes a b ∨ source = chooseSourceBytes a b ++ [10#8]) ∧
   let f := File.ofList image
   match Elf.parse f with
   | none => False
-  | some e => chooseShape f e ∧ chooseCode f a b
+  | some e => chooseShape f e a b ∧ chooseCode f a b
 
 instance (source image : List Byte) (a b : Int) : Decidable (ValidChoose source image a b) := by
   unfold ValidChoose
@@ -48,21 +73,70 @@ instance (source image : List Byte) (a b : Int) : Decidable (ValidChoose source 
 def checkChoose (source image : List Byte) (a b : Int) : Bool :=
   decide (ValidChoose source image a b)
 
+theorem low32OfInt (n : Int) : Bits.zext 32 (Bits.ofInt 64 n) = Bits.ofInt 32 n := by
+  apply BitVec.eq_of_toNat_eq
+  simp [Bits.zext, Bits.ofInt]
+  omega
+
+theorem low8OfInt (n : Int) : Bits.zext 8 (Bits.ofInt 32 n) = Bits.ofInt 8 n := by
+  apply BitVec.eq_of_toNat_eq
+  simp [Bits.zext, Bits.ofInt]
+  omega
+
+theorem chooseSignedStatus (n : Int) :
+    (Bits.zext 64 (Bits.zext 32 (Bits.sext 64 (Bits.ofInt 32 n)))).slice 0 8 =
+      Bits.ofInt 8 n := by
+  rw [sextRoundtrip32]
+  simp only [Bits.slice, Bits.zext, BitVec.ushiftRight_zero]
+  rw [BitVec.setWidth_setWidth_of_le _ (by decide : 8 ≤ 64)]
+  exact low8OfInt n
+
+theorem ipRelative {slots : Nat} (I : CallImage slots) (start target : Nat) :
+    I.ip start + (Bits.ofNat 64 target - Bits.ofNat 64 start) = I.ip target := by
+  simp only [CallImage.ip, Bits.ofNat, BitVec.ofNat_add, BitVec.sub_eq_add_neg]
+  calc
+    _ = (BitVec.ofNat 64 I.base + BitVec.ofNat 64 target) +
+        (BitVec.ofNat 64 start + -BitVec.ofNat 64 start) := by ac_rfl
+    _ = _ := by simp [BitVec.add_right_neg]
+
+theorem chooseArgLow (n : Int) : Bits.zext 32 (chooseArgValue n) = Bits.ofInt 32 n := by
+  unfold chooseArgValue
+  split
+  · exact low32OfInt n
+  · exact zextRoundtrip32 _
+
+theorem chooseArgSets (reg : Gpr) (n : Int) :
+    Sets (chooseArgInstr reg n) reg (fun _ => chooseArgValue n) := by
+  by_cases neg : n < 0
+  · simp only [chooseArgInstr, chooseArgValue, neg, if_true]
+    exact Sets.movImm
+  · by_cases zero : n = 0
+    · subst n
+      simpa [chooseArgInstr, chooseArgValue, Bits.ofInt, Bits.zext] using
+        (Sets.xor32Self (g := reg))
+    · simp [chooseArgInstr, chooseArgValue, neg, zero]
+      exact Sets.movImm32
+
+theorem chooseMainBeforeBody (a b : Int) :
+    chooseMainRetOffset a b + 2 ≤ chooseBodyOffset a b := by
+  unfold chooseBodyOffset
+  omega
+
 variable {ω : Type} {X : ExitSetting ω} {I : CallImage 3}
 variable {a b : Int} {g : Table Gpr U64} {old : Fin 3 → List Byte}
 
 theorem chooseMainReturn
-    (mainReturn : portableAt I.file 192 [(1, popReg .rbx), (1, nearRet)])
-    (exitCode : portableAt I.file 236 unaryExitCode)
-    (exitInside : 236 ≤ I.file.size)
+    (mainReturn : portableAt I.file (chooseMainRetOffset a b) [(1, popReg .rbx), (1, nearRet)])
+    (exitCode : portableAt I.file (chooseExitOffset a b) unaryExitCode)
+    (exitInside : chooseExitOffset a b ≤ I.file.size)
     (rsp : g.get .rsp = I.addr 1)
     {saved : U64} (savedWord : old unarySlot1 = saved.toBytes)
-    (outerReturn : old unarySlot2 = (I.ip 236).toBytes)
+    (outerReturn : old unarySlot2 = (I.ip (chooseExitOffset a b)).toBytes)
     (status : (Bits.zext 64 (Bits.zext 32 (g.get .rax))).slice 0 8 = X.status) :
-    CallEnds X I 192 g old := by
-  refine CallEnds.pop (I := I) (offset := 192) (size := 1) (reg := .rbx)
+    CallEnds X I (chooseMainRetOffset a b) g old := by
+  refine CallEnds.pop (I := I) (offset := chooseMainRetOffset a b) (size := 1) (reg := .rbx)
     (slot := unarySlot1) (portableHead mainReturn) rsp savedWord ?_
-  refine CallEnds.ret (I := I) (offset := 193) (size := 1) (target := 236)
+  refine CallEnds.ret (I := I) (offset := chooseMainRetOffset a b + 1) (size := 1) (target := chooseExitOffset a b)
     (slot := unarySlot2) (portableHead mainReturn.2.2) ?_ exitInside outerReturn ?_
   · simp [Table.get_set, unarySlot1, unarySlot2, I.addrNext]
   refine unaryExitEnds exitCode ?_ ?_
@@ -72,98 +146,104 @@ theorem chooseMainReturn
 theorem chooseReturn (code : chooseCode I.file a b)
     (rsp : g.get .rsp = I.addr 0)
     (selected : g.get .r10 = Bits.zext 64 (Bits.ofInt 32 (min a b)))
-    (innerReturn : old unarySlot0 = (I.ip 192).toBytes)
+    (innerReturn : old unarySlot0 = (I.ip (chooseMainRetOffset a b)).toBytes)
     {saved : U64} (savedWord : old unarySlot1 = saved.toBytes)
-    (outerReturn : old unarySlot2 = (I.ip 236).toBytes)
-    (status : X.status = Bits.ofInt 8 (min a b)) (hn : 0 ≤ min a b) :
-    CallEnds X I 227 g old := by
+    (outerReturn : old unarySlot2 = (I.ip (chooseExitOffset a b)).toBytes)
+    (status : X.status = Bits.ofInt 8 (min a b)) :
+    CallEnds X I (chooseBodyOffset a b + 19) g old := by
   have body := code.2.1.2.2.2.2.2.2.2.2.2.2.2.2.2.2
   have entry := code.2.2
   have main := code.1
-  have hi : 243 ≤ I.file.size := entry.2.2.2.2.2.2.2.2.1
-  refine CallEnds.set (I := I) (offset := 227) (size := 3) (reg := .rax)
+  have hi : chooseExitOffset a b + 7 ≤ I.file.size := entry.2.2.2.2.2.2.2.2.1
+  have bodyBound : chooseBodyOffset a b + 35 ≤ I.file.size := by simpa [chooseExitOffset, chooseEntryOffset] using hi
+  have before := chooseMainBeforeBody a b
+  refine CallEnds.set (I := I) (offset := chooseBodyOffset a b + 19) (size := 3) (reg := .rax)
     (slot := unarySlot0) (portableHead body) Sets.movSign32 ?_
-  refine CallEnds.ret (I := I) (offset := 230) (size := 1) (target := 192)
+  refine CallEnds.ret (I := I) (offset := chooseBodyOffset a b + 22) (size := 1) (target := chooseMainRetOffset a b)
     (slot := unarySlot0) (portableHead body.2.2) ?_ (by omega) innerReturn ?_
   · simpa [Table.get_set, unarySlot0] using rsp
   refine chooseMainReturn main.2.2.2.2.2.2.2.2 entry.2.2 (by omega) ?_ savedWord outerReturn ?_
   · simp [Table.get_set, unarySlot0, I.addrNext]
   · rw [status]
     simp only [Table.get_set', reduceCtorEq, if_true, if_false, selected, zextRoundtrip32]
-    simpa using binarySumStatus (min a b) 0 (by omega)
+    exact chooseSignedStatus (min a b)
 
 theorem chooseBodyEnds (code : chooseCode I.file a b)
     (rsp : g.get .rsp = I.addr 0)
-    (first : g.get .rdi = Bits.zext 64 (Bits.ofInt 32 a))
-    (second : g.get .rsi = Bits.zext 64 (Bits.ofInt 32 b))
-    (innerReturn : old unarySlot0 = (I.ip 192).toBytes)
+    (first : Bits.zext 32 (g.get .rdi) = Bits.ofInt 32 a)
+    (second : Bits.zext 32 (g.get .rsi) = Bits.ofInt 32 b)
+    (innerReturn : old unarySlot0 = (I.ip (chooseMainRetOffset a b)).toBytes)
     {saved : U64} (savedWord : old unarySlot1 = saved.toBytes)
-    (outerReturn : old unarySlot2 = (I.ip 236).toBytes)
+    (outerReturn : old unarySlot2 = (I.ip (chooseExitOffset a b)).toBytes)
     (status : X.status = Bits.ofInt 8 (min a b))
-    (ha : 0 ≤ a) (hb : 0 ≤ b) (ba : a ≤ 2147483647) (bb : b ≤ 2147483647) :
-    CallEnds X I 208 g old := by
+    (ha : -2147483648 ≤ a) (hb : -2147483648 ≤ b) (ba : a ≤ 2147483647) (bb : b ≤ 2147483647) :
+    CallEnds X I (chooseBodyOffset a b) g old := by
   have body := code.2.1
-  have hi : 243 ≤ I.file.size := code.2.2.2.2.2.2.2.2.2.2.1
-  refine CallEnds.set (I := I) (offset := 208) (size := 3) (reg := .r8)
+  have hi : chooseExitOffset a b + 7 ≤ I.file.size := code.2.2.2.2.2.2.2.2.2.2.1
+  have bodyBound : chooseBodyOffset a b + 35 ≤ I.file.size := by simpa [chooseExitOffset, chooseEntryOffset] using hi
+  refine CallEnds.set (I := I) (offset := chooseBodyOffset a b) (size := 3) (reg := .r8)
     (slot := unarySlot0) (portableHead body) Sets.mov ?_
-  refine CallEnds.set (I := I) (offset := 211) (size := 3) (reg := .r9)
+  refine CallEnds.set (I := I) (offset := chooseBodyOffset a b + 3) (size := 3) (reg := .r9)
     (slot := unarySlot0) (portableHead body.2.2) Sets.mov ?_
-  have cmp : portableAt I.file 214 [(3, cmpReg32 .r8 .r9), (2, jgeRel 5#64)] :=
+  have cmp : portableAt I.file (chooseBodyOffset a b + 6) [(3, cmpReg32 .r8 .r9), (2, jgeRel 5#64)] :=
     ⟨body.2.2.2.2.1, body.2.2.2.2.2.1, body.2.2.2.2.2.2.1,
       body.2.2.2.2.2.2.2.1, trivial⟩
-  refine CallEnds.cmpJge (I := I) (offset := 214) (target := 224) (slot := unarySlot0)
+  refine CallEnds.cmpJge (I := I) (offset := chooseBodyOffset a b + 6) (target := chooseBodyOffset a b + 16) (slot := unarySlot0)
     (rel := 5#64) cmp ?_ (by omega) ?_ ?_ ha hb ba bb ?_ ?_
   · simp only [CallImage.ip, BitVec.ofNat_add, BitVec.add_assoc]; rfl
-  · simp only [Table.get_set', reduceCtorEq, if_true, if_false, first, zextRoundtrip32]
-  · simp only [Table.get_set', reduceCtorEq, if_true, if_false, second, zextRoundtrip32]
+  · simp only [Table.get_set', reduceCtorEq, if_true, if_false, first]
+  · simp only [Table.get_set', reduceCtorEq, if_true, if_false, second]
   · intro ge
-    refine CallEnds.set (I := I) (offset := 224) (size := 3) (reg := .r10)
+    refine CallEnds.set (I := I) (offset := chooseBodyOffset a b + 16) (size := 3) (reg := .r10)
       (slot := unarySlot0) (portableHead body.2.2.2.2.2.2.2.2.2.2.2.2) Sets.mov32 ?_
-    refine chooseReturn code ?_ ?_ innerReturn savedWord outerReturn status (by omega)
+    refine chooseReturn code ?_ ?_ innerReturn savedWord outerReturn status
     · simpa [Table.get_set] using rsp
-    · simp only [Table.get_set', reduceCtorEq, if_true, if_false, second, zextRoundtrip32, show min a b = b by omega]
+    · simp only [Table.get_set', reduceCtorEq, if_true, if_false, second, show min a b = b by omega]
   · intro lt
-    refine CallEnds.set (I := I) (offset := 219) (size := 3) (reg := .r10)
+    refine CallEnds.set (I := I) (offset := chooseBodyOffset a b + 11) (size := 3) (reg := .r10)
       (slot := unarySlot0) (portableHead body.2.2.2.2.2.2.2.2) Sets.mov32 ?_
-    refine CallEnds.jump (I := I) (offset := 222) (size := 2) (target := 227)
+    refine CallEnds.jump (I := I) (offset := chooseBodyOffset a b + 14) (size := 2) (target := chooseBodyOffset a b + 19)
       (rel := 3#64) (slot := unarySlot0) (portableHead body.2.2.2.2.2.2.2.2.2.2) ?_ (by omega) ?_
     · simp only [CallImage.ip, BitVec.ofNat_add, BitVec.add_assoc]; rfl
-    refine chooseReturn code ?_ ?_ innerReturn savedWord outerReturn status (by omega)
+    refine chooseReturn code ?_ ?_ innerReturn savedWord outerReturn status
     · simpa [Table.get_set] using rsp
-    · simp only [Table.get_set', reduceCtorEq, if_true, if_false, first, zextRoundtrip32, show min a b = a by omega]
+    · simp only [Table.get_set', reduceCtorEq, if_true, if_false, first, show min a b = a by omega]
 
 theorem chooseEnds (code : chooseCode I.file a b) (rsp : g.get .rsp = I.addr 3)
     (status : X.status = Bits.ofInt 8 (min a b))
-    (ha : 0 ≤ a) (hb : 0 ≤ b) (ba : a ≤ 2147483647) (bb : b ≤ 2147483647) :
-    CallEnds X I 231 g old := by
+    (ha : -2147483648 ≤ a) (hb : -2147483648 ≤ b) (ba : a ≤ 2147483647) (bb : b ≤ 2147483647) :
+    CallEnds X I (chooseEntryOffset a b) g old := by
   have entry := code.2.2
   have main := code.1
-  have hi : 243 ≤ I.file.size := entry.2.2.2.2.2.2.2.2.1
-  refine CallEnds.call (I := I) (offset := 231) (size := 5) (target := 176)
-    (rel := -60#64) (slot := unarySlot2) (portableHead entry) ?_ ?_ (by omega) ?_
+  have hi : chooseExitOffset a b + 7 ≤ I.file.size := entry.2.2.2.2.2.2.2.2.1
+  have bodyBound : chooseBodyOffset a b + 35 ≤ I.file.size := by simpa [chooseExitOffset, chooseEntryOffset] using hi
+  have before := chooseMainBeforeBody a b
+  have mainStart : 176 ≤ chooseMainRetOffset a b := by unfold chooseMainRetOffset chooseMainCallOffset; omega
+  refine CallEnds.call (I := I) (offset := chooseEntryOffset a b) (size := 5) (target := 176)
+    (rel := relativeOffset (chooseExitOffset a b) 176) (slot := unarySlot2) (portableHead entry) ?_ ?_ (by omega) ?_
   · simpa [unarySlot2, I.addrNext] using rsp
-  · simp only [CallImage.ip, BitVec.ofNat_add, BitVec.add_assoc]; rfl
+  · exact ipRelative I (chooseExitOffset a b) 176
   refine CallEnds.push (I := I) (offset := 176) (size := 1) (reg := .rbx)
     (slot := unarySlot1) (portableHead main) ?_ ?_
   · simp [Table.get_set, unarySlot2, unarySlot1, I.addrNext]
-  refine CallEnds.set (I := I) (offset := 177) (size := 5) (reg := .rdi)
-    (slot := unarySlot1) (portableHead main.2.2) Sets.movImm32 ?_
-  refine CallEnds.set (I := I) (offset := 182) (size := 5) (reg := .rsi)
-    (slot := unarySlot1) (portableHead main.2.2.2.2) Sets.movImm32 ?_
-  refine CallEnds.call (I := I) (offset := 187) (size := 5) (target := 208)
-    (rel := 16#64) (slot := unarySlot0) (portableHead main.2.2.2.2.2.2) ?_ ?_ (by omega) ?_
+  refine CallEnds.set (I := I) (offset := 177) (size := chooseArgLen a) (reg := .rdi)
+    (slot := unarySlot1) (portableHead main.2.2) (chooseArgSets .rdi a) ?_
+  refine CallEnds.set (I := I) (offset := 177 + chooseArgLen a) (size := chooseArgLen b) (reg := .rsi)
+    (slot := unarySlot1) (portableHead main.2.2.2.2) (chooseArgSets .rsi b) ?_
+  refine CallEnds.call (I := I) (offset := chooseMainCallOffset a b) (size := 5) (target := chooseBodyOffset a b)
+    (rel := relativeOffset (chooseMainRetOffset a b) (chooseBodyOffset a b)) (slot := unarySlot0) (portableHead main.2.2.2.2.2.2) ?_ ?_ (by omega) ?_
   · simp [Table.get_set, unarySlot0, unarySlot1, I.addrNext]
-  · simp only [CallImage.ip, BitVec.ofNat_add, BitVec.add_assoc]; rfl
+  · exact ipRelative I (chooseMainRetOffset a b) (chooseBodyOffset a b)
   refine chooseBodyEnds (saved := g.get .rbx) code ?_ ?_ ?_ ?_ ?_ ?_ status ha hb ba bb
   · simp [Table.get_set, unarySlot0]
-  · simp [Table.get_set]
-  · simp [Table.get_set]
+  · simpa [Table.get_set] using chooseArgLow a
+  · simpa [Table.get_set] using chooseArgLow b
   · rfl
   · rfl
   · rfl
 
 def ChooseProgramTheorem (source image : List Byte) (a b : Int) : Prop :=
-  ((0 < a ∧ 0 < b ∧ a ≤ 2147483647 ∧ b ≤ 2147483647) ∧
+  ((-2147483648 ≤ a ∧ -2147483648 ≤ b ∧ a ≤ 2147483647 ∧ b ≤ 2147483647) ∧
     (source = chooseSourceBytes a b ∨ source = chooseSourceBytes a b ++ [10#8])) ∧
   ∀ {ω : Type} {boot : Boot} {launch : Launch} {x : ProcessImage} {config : UserConfig}
     {W : World interface ω} {world : ω} {bottom : Nat},
@@ -191,7 +271,7 @@ theorem checkedChooseProgram {source image : List Byte} {a b : Int}
   refine loadedCallTotal loaded shape.2.2.2.2.2.2.2 shape.2.1 static apart aligned low before lo hi
     passes writes exits output quiet initial ?_
   intro old
-  exact chooseEnds code rsp rfl (by have := valid.1.1; omega) (by have := valid.1.2.1; omega)
+  exact chooseEnds code rsp rfl valid.1.1 valid.1.2.1
     valid.1.2.2.1 valid.1.2.2.2
 
 end Quicksand.FinalImage
