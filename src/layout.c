@@ -241,15 +241,16 @@ static const char *column_name(Record *r, int j) {
     return name ? name->text : format(".%d", j);
 }
 
-static void row_summary(Instruction *op, size_t line) {
+static void row_summary(Instruction *op, size_t line, bool unique) {
     const RowLayout *layout = (const RowLayout *)row_bytes(op);
     Record *r = op->contract;
-    printf("%s   %s:%u   descriptor %u bytes   alignment 8\n",
-           type_string(r->type | LIST), op->token->source->path, op->token->line, SLOT_SIZE);
+    printf("%s   %s:%u   %s %u bytes   alignment 8\n",
+           type_string(r->type | LIST), op->token->source->path, op->token->line,
+           unique ? "native statically owned row list" : "descriptor", unique ? 16 : SLOT_SIZE);
     if (!layout->block) printf("  soa   %u bytes per row   capacity multiple %u", layout->pitch, layout->quantum);
     else if (layout->block == 1) printf("  aos   stride %u", layout->pitch);
     else printf("  aosoa(%u)   block stride %u", layout->block, layout->pitch);
-    printf("   storage prefix %u bytes\n", MANAGED_PREFIX);
+    printf("   storage prefix %u bytes\n", unique ? 0 : MANAGED_PREFIX);
     for (int j = 0; j < (int)layout->count; ++j) {
         const RowColumn *c = layout->columns + j;
         const char *name = r->tag_type ? j ? format("payload %d", j) : "tag" : column_name(r, j);
@@ -298,7 +299,7 @@ static void collection_layout(Program *p, Instance *i, bool advice) {
     for (Instruction *op = i->first; op; op = op->next) {
         if (op->inactive) continue;
         if (!advice && (op->op == ROW_NEW || (op->op == ARRAY_STORAGE && op->contract)))
-            row_summary(op, target_line(p));
+            row_summary(op, target_line(p), i->storage && unique_row_home(i->storage[op->dst]));
         if (advice && op->op == LABEL && op->target->counted) row_advice(op);
         if (op->op >= TABLE_NEW && op->op <= TABLE_EQUAL) tables = true;
         if (advice || op->op != NEW_LIST) continue;

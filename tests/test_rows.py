@@ -240,8 +240,9 @@ print(xs[0].x, xs[0].y, xs[1].x, xs[1].y)
             with self.subTest(layout=layout):
                 self.output(source.replace("LAYOUT", layout), "1 4 8 2\n")
                 report = self.command("lower").stdout
-                self.assertEqual(report.count(b"indexed field store"), 6)
+                self.assertEqual(report.count(b"native indexed field store, statically unique row owner"), 6)
                 self.assertNotIn(b"rt_rows_get", report)
+                self.assertNotIn(b"copy on write", report)
 
     def test_tuple_updates_nested_row_constraints_once(self):
         prefix = """

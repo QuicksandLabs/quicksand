@@ -509,19 +509,23 @@ static void literal_address(Encoder *e, unsigned reg, const char *text, size_t n
     literal_units(e, reg, text, n, 1);
 }
 
-static void row_literal(Encoder *e, Instruction *op) {
-    char *layout = row_bytes(op);
+static void row_literal_data(Encoder *e, const char *layout) {
     RowLiteral *literal = e->rows;
     while (literal && literal->layout != layout) literal = literal->next;
     if (!literal) {
         padding(&e->data, _Alignof(RowLayout));
         literal = allocate(sizeof(*literal));
-        *literal = (RowLiteral){layout, e->data.size, e->rows};
+        *literal = (RowLiteral){(char *)layout, e->data.size, e->rows};
         e->rows = literal;
-        append(&e->data, layout, row_metadata(op));
+        const RowLayout *row = (const RowLayout *)layout;
+        append(&e->data, layout, row_layout_size(row->count, row->slots));
     }
     encode(e, 0x48, 0x8d, 0x15);
     patch(e)->data = literal->offset;
+}
+
+static void row_literal(Encoder *e, Instruction *op) {
+    row_literal_data(e, row_bytes(op));
 }
 
 unsigned displacement(Encoder *e, int slot) {
@@ -1435,6 +1439,41 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         frame_access(e, 0x8b, AX, src);
         frame_access(e, 0x8b, CX, src + 16);
         store_view(e, op->dst);
+        return;
+    }
+    if (unique_row_home(e->function->storage[op->dst]) &&
+        (op->op == ROW_NEW || op->op == ROW_APPEND || op->op == ROW_CLEAR || op->op == ROW_REVERSE)) {
+        const char *raw = e->function->storage[op->dst].row_layout;
+        const RowLayout *layout = (const RowLayout *)raw;
+        unsigned reserve = op->op == ROW_APPEND ? (unsigned)typed_argument_bytes(layout->slots) : 0;
+        if (reserve > e->function->call_stack_bytes || e->temporary_stack)
+            fatal("invalid native row argument packet");
+        if (op->op == ROW_CLEAR) {
+            address(e, DI, op->dst);
+            invoke_helper(e, op, rt_drop_unique_packed);
+            return;
+        }
+        adjust_frame(e, reserve, true);
+        e->temporary_stack = reserve;
+        if (op->op == ROW_APPEND) for (unsigned j = 0; j < layout->slots; ++j) {
+            load_scalar(e, AX, op->a + (int)j);
+            encode(e, 0x48, 0x89);
+            address_bytes(e, SP, AX, j * sizeof(uint64_t));
+        }
+        if (op->reasons) location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, op->dst);
+        row_literal_data(e, raw);
+        if (op->op == ROW_NEW) {
+            load_constant(e, CX, (unsigned)op->imm);
+            invoke_helper(e, op, rt_new_unique_rows);
+        } else if (op->op == ROW_APPEND) {
+            encode(e, 0x48, 0x89, 0xe1);
+            invoke_helper(e, op, rt_push_unique_rows);
+        } else invoke_helper(e, op, rt_reverse_unique_rows);
+        adjust_frame(e, reserve, false);
+        e->temporary_stack = 0;
+        if (op->reasons) check(e, op->target);
         return;
     }
     if (e->function->storage[op->dst].header_list_home) {

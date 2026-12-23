@@ -118,6 +118,16 @@ int64 total=0
 for i in 1..{loops} {{ total+=(int64)inc(p) }}
 print(*p,total,xs[2])
 """, f"{loops+2} {2*loops+loops*(loops+1)//2} {loops+2}\n".encode()),
+        **{f"native-row-owner-{layout}": Case(f"""
+struct Row {{ int x; int y; uint16 z }}
+{layout} xs=[Row(0,1,0)]
+for i in 1..{loops} {{ xs.append(Row(i,i*2,(uint16)(i & 65535))) }}
+xs.reverse()
+int64 total=0
+for i in 0..{loops} {{ total+=(int64)xs[i].y }}
+print(total,xs[0].x,xs.len())
+""", f"{1+loops*(loops+1)} {loops} {loops+1}\n".encode())
+           for layout in ("aos", "soa", "aosoa(4)")},
         **{f"native-row-pointer-{layout}": Case(f"""
 struct Pair {{ int x; int y }}
 noinline inc(int *p) {{ *p+=1; return *p }}

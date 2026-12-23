@@ -48,6 +48,29 @@ static inline size_t row_capacity(const RowLayout *layout, size_t payload) {
     return layout->block ? units * layout->block : units & ~(size_t)(layout->quantum - 1);
 }
 
+/* A plain, statically owned row list has no managed prefix. Its shape
+ * is a compile-time constant and capacity comes from the allocator extent. */
+static inline size_t plain_row_payload(const RowLayout *layout, size_t capacity) {
+    if (!capacity) return 0;
+    if (capacity > MAX_LENGTH) return SIZE_MAX;
+    size_t block = layout->block, mask = layout->quantum - 1;
+    size_t units = block ? (capacity + block - 1) / block : (capacity + mask) & ~mask;
+    return units > MAX_HEAP / layout->pitch ? SIZE_MAX : units * layout->pitch;
+}
+
+static inline size_t plain_row_capacity(const RowLayout *layout, size_t payload) {
+    size_t units = payload / layout->pitch;
+    return layout->block ? units * layout->block : units & ~(size_t)(layout->quantum - 1);
+}
+
+static inline size_t plain_row_column(const RowLayout *layout, size_t capacity,
+                                      size_t row, unsigned field) {
+    const RowColumn *column = layout->columns + field;
+    size_t block = layout->block;
+    if (!block) return capacity * column->offset + row * column->width;
+    return (row / block) * layout->pitch + column->offset + (row & (block - 1)) * column->width;
+}
+
 static inline size_t array_payload(const RowLayout *layout, Type type, size_t count) {
     if (layout) return row_payload(layout, count);
     if (string(type)) return TEXT_PREFIX + (count + 1) * text_width(type);

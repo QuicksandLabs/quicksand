@@ -570,6 +570,7 @@ typedef struct {
         struct { bool view_list_borrowed_source, view_list_unique, view_list_alias; };
         struct { uint32_t slice_width; uint32_t fixed_count; };
         Instruction *literal, *fixed_origin;
+        const char *row_layout;
         struct {
             int base;
             unsigned displacement;

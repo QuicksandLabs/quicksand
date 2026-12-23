@@ -4,6 +4,7 @@
 #include "text_repeat_layout.h"
 #include "unit_scale.h"
 #include "cpu.h"
+#include "scalar_cell.h"
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
@@ -3791,6 +3792,61 @@ static void text_edits(State *s) {
     s->limit = MAX_HEAP;
 }
 
+static void unique_plain_rows(State *s, unsigned block) {
+    RowLayout *layout = calloc(1, row_layout_size(3, 3));
+    assert(layout);
+    unsigned span = block ? block : 1;
+    // Include non-power-of-two pitches, mixed leaf widths and alignment.
+    *layout = (RowLayout){block, block ? (block == 1 ? 24 : 16 * block) : 14, 3, 3, 8, 0, 0};
+    layout->columns[0] = (RowColumn){0, 4, 0, 1, 4};
+    layout->columns[1] = (RowColumn){block == 1 ? 8 : 4 * span, 8, 1, 1, 8};
+    layout->columns[2] = (RowColumn){block == 1 ? 16 : 12 * span, 2, 2, 1, 2};
+    RowLeaf *leaves = (RowLeaf *)(void *)(layout->columns + 3);
+    leaves[0] = (RowLeaf){I32, 0, 0, 0};
+    leaves[1] = (RowLeaf){F64, 1, 0, 0};
+    leaves[2] = (RowLeaf){U16, 2, 0, 0};
+    PackedList list = {0};
+    assert(!rt_new_unique_rows(s, &list, layout, 1));
+    // Cross heap classes and direct growth, including SoA relocation.
+    for (unsigned j = 0; j < 6000; ++j) {
+        uint64_t row[] = {j, bits_real((double)j + .5), j + 3};
+        assert(!rt_push_unique_rows(s, &list, layout, row));
+        assert(list.length == j + 1);
+    }
+    size_t capacity = plain_row_capacity(layout, payload_bytes(list.allocation));
+    assert(capacity >= list.length && list.length == 6000);
+    assert(!(list.allocation->extent & MANAGED_LIST));
+    list.allocation->references = UINT32_C(0x12345678);
+    for (unsigned j = 0; j < 6000; ++j) {
+        const unsigned char *data = packed_data(&list);
+        assert(scalar_cell_bits(data + plain_row_column(layout, capacity, j, 0), I32) == j);
+        assert(scalar_cell_bits(data + plain_row_column(layout, capacity, j, 1), F64) == bits_real((double)j + .5));
+        assert(scalar_cell_bits(data + plain_row_column(layout, capacity, j, 2), U16) == j + 3);
+    }
+    assert(!rt_reverse_unique_rows(s, &list, layout));
+    assert(list.allocation->references == UINT32_C(0x12345678));
+    for (unsigned j = 0; j < 6000; ++j) {
+        const unsigned char *data = packed_data(&list);
+        unsigned k = 5999 - j;
+        assert(scalar_cell_bits(data + plain_row_column(layout, capacity, j, 0), I32) == k);
+        assert(scalar_cell_bits(data + plain_row_column(layout, capacity, j, 1), F64) == bits_real((double)k + .5));
+        assert(scalar_cell_bits(data + plain_row_column(layout, capacity, j, 2), U16) == k + 3);
+    }
+    uint64_t end[] = {77, bits_real(9.5), 12};
+    while (list.length < capacity) assert(!rt_push_unique_rows(s, &list, layout, end));
+    Allocation *before = list.allocation;
+    size_t used = s->heap;
+    s->limit = used;
+    assert(rt_push_unique_rows(s, &list, layout, end) == ERROR && s->problem == E_MEMORY);
+    assert(list.allocation == before && list.length == capacity && s->heap == used);
+    assert(scalar_cell_bits(packed_data(&list) + plain_row_column(layout, capacity, 0, 0), I32) == 5999);
+    rt_catch(s, NULL);
+    s->limit = MAX_HEAP;
+    rt_drop_unique_packed(&list);
+    assert(!list.allocation && !list.length && !s->heap);
+    free(layout);
+}
+
 static RowLayout *sample_layout(unsigned block) {
     RowLayout *layout = calloc(1, row_layout_size(3, 4));
     assert(layout);
@@ -4196,6 +4252,9 @@ int main(void) {
     unique_whole_strings(&s);
     unique_scalar_lists(&s);
     unique_header_lists(&s);
+    unique_plain_rows(&s, 1);
+    unique_plain_rows(&s, 0);
+    unique_plain_rows(&s, 4);
     packed_list_layout(&s);
     scalar_list_search();
     scalar_list_mutations();

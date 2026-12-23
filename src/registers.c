@@ -2624,7 +2624,15 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 if (op->dispatch->targets[j]->function->inlining == INLINE_CALL)
                     error(op->token, "cannot inline a dynamically dispatched call");
     }
-    if (rows) plan_rows(fn);
+    if (rows) {
+        plan_rows(fn);
+        for (Instruction *op = fn->first; op; op = op->next) {
+            int slot = op->op == ROW_GET || op->op == POINTER_VIEW ? op->a :
+                       op->op == ROW_SET ? op->dst : 0;
+            if (slot && unique_row_home(fn->storage[slot]))
+                op->text = (char *)fn->storage[slot].row_layout;
+        }
+    }
     if (whole_text && (text_views || slice_results)) mark_text_views(fn, ranges);
     LoopWindow *loops = NULL;
     int pc = 0;
@@ -2861,6 +2869,13 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             } else if (op->op == GET && fn->storage[op->a].view_list_home) {
                 ranges[op->dst].pinned = ranges[op->a].pinned = true;
                 touch(&ranges[op->b], pc, block, weight, false);
+            } else if (op->op == ROW_APPEND && unique_row_home(fn->storage[op->dst])) {
+                ranges[op->dst].pinned = true;
+                const RowLayout *layout = (const RowLayout *)fn->storage[op->dst].row_layout;
+                for (unsigned j = 0; j < layout->slots; ++j)
+                    touch(&ranges[op->a + (int)j], pc, block, weight, false);
+                unsigned outgoing = (unsigned)typed_argument_bytes(layout->slots);
+                if (fn->call_stack_bytes < outgoing) fn->call_stack_bytes = outgoing;
             } else if (whole_owner && op->op == APPEND && fn->storage[op->dst].header_list_home) {
                 ranges[op->dst].pinned = true;
                 ranges[op->a].text_use = true;
@@ -3205,7 +3220,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         r->available = 0;
         int origin = r->origin;
         bool local = origin > fn->arguments && origin < j;
-        if (!fn->storage[j].slice_home && !fn->storage[j].borrowed_list)
+        if (!fn->storage[j].slice_home && !fn->storage[j].borrowed_list && !unique_row_home(fn->storage[j]))
             fn->storage[j].packed = fn->storage[j].list_home || origin == CREATED_LIST || (local && fn->storage[origin].packed);
         fn->storage[j].inherited_layout = !fn->storage[j].borrowed_list &&
             (origin == RETURNED_LIST || (local && fn->storage[origin].inherited_layout));
@@ -3876,6 +3891,12 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
         case ARRAY_STORAGE:
             if (!fn->storage[op->dst].fixed_array) return false;
             break;
+        case ROW_NEW: case ROW_APPEND: case ROW_CLEAR: case ROW_REVERSE: case ROW_SET:
+            if (!unique_row_home(fn->storage[op->dst])) return false;
+            break;
+        case ROW_GET:
+            if (!unique_row_home(fn->storage[op->a]) || !op->native) return false;
+            break;
         case NEW_LIST:
             if (!compact_list_storage(&fn->storage[op->dst]) && !fn->storage[op->dst].header_list_home) return false;
             break;
@@ -4106,6 +4127,8 @@ static void outgoing_frames(Instance *fn) {
                                       text_range_home(fn->storage[op->dst])) && !op->scratch) bytes = 16;
         else if (op->op == TEXT_JOIN && fn->storage[op->dst].text_home == TEXT_HOME_OWNED && !whole_join_direct(fn, op))
             bytes = whole_join_stack(fn, op);
+        else if (op->op == ROW_APPEND && unique_row_home(fn->storage[op->dst]))
+            bytes = (unsigned)typed_argument_bytes(((const RowLayout *)fn->storage[op->dst].row_layout)->slots);
         else if (op->op == TASK_SPAWN && op->callee->task_word_packet)
             bytes = (unsigned)typed_argument_packet_bytes(0, (size_t)op->callee->arguments);
         else if (op->op == INVOKE && op->callee->compact_call) bytes = scalar_call_stack(op->callee);
@@ -5458,6 +5481,87 @@ static bool typed_outcome_leaf(Instance *fn, Program *p) {
     return true;
 }
 
+/* A closed local plain-row owner can use the same two-word ownership
+ * home as scalar lists. Only a statically known layout and ownership
+ * transfers are admitted; representation cannot change on a CFG edge. */
+static bool plain_row_layout(const RowLayout *layout) {
+    if (!layout || layout->managed || layout->inline_bytes || !layout->slots || !layout->pitch) return false;
+    const RowLeaf *leaves = row_leaves(layout);
+    for (unsigned j = 0; j < layout->slots; ++j) {
+        RowLeaf leaf = leaves[j];
+        if (leaf.shape || !(integer(leaf.type) || floating(leaf.type) || unqualified(leaf.type) == BOOL))
+            return false;
+    }
+    return true;
+}
+
+static bool row_owner_copy(Instruction *op) {
+    return op->op == COPY && row_record((Type)op->imm) && op->a && op->dst && !op->b && !op->c;
+}
+
+static void unique_row_homes(Instance *fn, Range *ranges) {
+    if (fn->resources || fn->needs_cleanup || fn->receiver_result || fn->pin_slots ||
+        fn->external_imports || fn->external_variant || fn->function->inlining == INLINE_CALL) return;
+    bool found = false;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->op == PIN || op->op == UNPIN || inline_call(op) ||
+            (op->op == LABEL && loop_directive(op->target))) return;
+        found |= op->op == ROW_NEW && plain_row_layout((const RowLayout *)row_bytes(op));
+    }
+    if (!found) return;
+    TextOrigin *groups = allocate((size_t)fn->slots * sizeof(*groups));
+    const RowLayout **layouts = allocate((size_t)fn->slots * sizeof(*layouts));
+    for (int j = 0; j < fn->slots; ++j) groups[j].parent = j;
+    for (Instruction *op = fn->first; op; op = op->next)
+        if (row_owner_copy(op)) text_origin_link(groups, op->a, op->dst);
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->op != ROW_NEW) continue;
+        const RowLayout *layout = (const RowLayout *)row_bytes(op);
+        int root = text_origin_root(groups, op->dst);
+        if (!plain_row_layout(layout)) return;
+        const RowLayout *old = layouts[root];
+        if (old && (old->slots != layout->slots || old->count != layout->count ||
+                    memcmp(old, layout, row_layout_size(layout->count, layout->slots)))) return;
+        layouts[root] = layout;
+        groups[root].whole = true;
+    }
+    for (int j = 1; j <= fn->arguments; ++j)
+        if (text_origin_marked(groups, j)) return;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        bool dst = cell_group_range(groups, fn->slots, op->dst, argument_outputs(op));
+        bool a = cell_group_range(groups, fn->slots, op->a, argument_inputs(op));
+        int bn = op->op == VIEW ? 2 : op->op == DB_WRITE ? (int)op->imm :
+                 op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+        bool b = cell_group_range(groups, fn->slots, op->b, bn);
+        bool c = cell_group_range(groups, fn->slots, op->c, path_indices(op) ? (int)path_indices(op) :
+                                 op->c && vector_op(op) ? vector_slots(op, 3) : 1);
+        if (!dst && !a && !b && !c) continue;
+        if (op->pins || op->resource || b || c || path_indices(op)) return;
+        if (dst && a && row_owner_copy(op) && packed_owner_transfer(op)) continue;
+        if (dst && !a) {
+            switch (op->op) {
+            case ROW_NEW: case ROW_APPEND: case ROW_CLEAR: case ROW_REVERSE: case DROP: continue;
+            case ROW_SET: if (row_column(op) >= 0 && scalar(row_operand(op))) continue; break;
+            default: break;
+            }
+        } else if (a && !dst) {
+            switch (op->op) {
+            case LENGTH: case CHECK_INDEX: continue;
+            case ROW_GET: if (row_column(op) >= 0 && scalar(row_operand(op))) continue; break;
+            case POINTER_VIEW: if (op->native_cell && projected_width(op->imm) == 1) continue; break;
+            default: break;
+            }
+        }
+        return;
+    }
+    for (int j = fn->arguments + 1; j < fn->slots; ++j) {
+        if (!text_origin_marked(groups, j)) continue;
+        fn->storage[j].list_home = fn->storage[j].unique_owner = true;
+        fn->storage[j].row_layout = (const char *)layouts[text_origin_root(groups, j)];
+        ranges[j].pinned = ranges[j].length_mutated = true;
+    }
+}
+
 void assign_storage(Instance *fn, Program *program) {
     fn->typed_text_borrowed = false;
     fn->outcome_leaf = typed_outcome_leaf(fn, program);
@@ -5478,6 +5582,8 @@ void assign_storage(Instance *fn, Program *program) {
                       view_list_homes(fn, ranges);
     bool header_lists = program->arch == ARCH_AMD64 && !program->coverage && !program->testing &&
                         header_list_homes(fn, ranges);
+    if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing)
+        unique_row_homes(fn, ranges);
     LoopWindow *loops;
     bool leaf = true, drops = false;
     bool vectors = usage(fn, ranges, &loops, &leaf, &drops, program->arch == ARCH_AMD64 && !program->coverage);

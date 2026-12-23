@@ -429,6 +429,13 @@ void native_report(Program *p, Instance *i) {
     if (i->lowered) printf("  expanded to %u operations\n", i->lowered->count);
     for (Instruction *op = i->first; op; op = op->next) {
         const char *name = native_decision(p, op);
+        if (i->storage && unique_row_home(i->storage[op->dst])) {
+            if (op->op == ROW_NEW) name = "16-byte statically owned row list, no managed prefix";
+            else if (op->op == ROW_APPEND) name = "append from native scalar row packet";
+            else if (op->op == ROW_SET) name = "native indexed field store, statically unique row owner";
+            else if (op->op == ROW_REVERSE) name = "reverse plain row list, statically unique owner";
+        }
+
         if (op->op == FAIL && op->a && i->storage && (op->imm == P_CUSTOM || op->imm == E_CUSTOM) &&
             (i->storage[op->a].text_home == TEXT_HOME_STATIC || i->storage[op->a].text_home == TEXT_HOME_LITERAL))
             name = "static failure reason header";

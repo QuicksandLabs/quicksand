@@ -1254,6 +1254,14 @@ static void write_element(Encoder *e, Instruction *op) {
                       (op->imm & STREAM_STORE) != 0);
         return;
     }
+    if (op->op == ROW_SET && unique_row_home(e->function->storage[op->dst])) {
+        position(e, op, base);
+        memory(e, 0x8b, DX, base);
+        unsigned offset;
+        int scale = row_address(e, op, NULL, &offset);
+        write_numeric(e, op->a, row_operand(op), scale, offset, false);
+        return;
+    }
     Cold *c = slow_path(e, op, R_OK);
     if (op->op == ROW_SET) {
         position(e, op, base);
@@ -1712,7 +1720,9 @@ static void emit_machine_op(Encoder *e, Instruction *op) {
             unsigned base = displacement(e, op->a);
             position(e, op, base);
             memory(e, 0x8b, DX, base);
-            scale = row_layout_address(e, layout, leaf.column, NULL, &offset);
+            scale = unique_row_home(e->function->storage[op->a]) ?
+                unique_row_address(e, layout, leaf.column, base, &offset) :
+                row_layout_address(e, layout, leaf.column, NULL, &offset);
             offset += leaf.offset;
         } else {
             scale = indexed_address(e, op);

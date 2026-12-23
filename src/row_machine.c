@@ -55,7 +55,8 @@ static void multiply(Encoder *e, unsigned reg, unsigned factor) {
     }
 }
 
-int row_layout_address(Encoder *e, const RowLayout *layout, unsigned field, Label *shared, unsigned *offset) {
+static int layout_address(Encoder *e, const RowLayout *layout, unsigned field, Label *shared,
+                          bool unique, unsigned base, unsigned *offset) {
     _Static_assert(MANAGED_PREFIX + ALLOCATION_HEADER <= 128, "short row displacement");
     const RowColumn *column = layout->columns + field;
     if (shared) {
@@ -67,15 +68,33 @@ int row_layout_address(Encoder *e, const RowLayout *layout, unsigned field, Labe
     int scale = indexed ? __builtin_ctz(width) : 0;
     if (!layout->block) {
         if (column->offset) {
-            encode(e, 0x8b, 0x42, (unsigned char)(ROW_CAPACITY_OFFSET - MANAGED_PREFIX));
+            if (unique) {
+                // Allocation extent is authoritative, not a row header.
+                encode(e, 0x8b, 0x42, 4, 0x25);
+                word(e, ALLOCATION_PAYLOAD);
+                unsigned pitch = layout->pitch;
+                if (!(pitch & (pitch - 1))) {
+                    if (pitch > 1) encode(e, 0xc1, 0xe8, __builtin_ctz(pitch));
+                } else {
+                    // The high half of n*ceil(2^64/pitch) equals floor(n/pitch):
+                    // n<=MAX_HEAP and pitch<=UINT32_MAX make n*pitch<2^64.
+                    load_constant(e, DX, UINT64_MAX / pitch + 1);
+                    encode(e, 0x48, 0xf7, 0xe2, 0x48, 0x89, 0xd0);
+                    frame_access(e, 0x8b, DX, base);
+                }
+                if (layout->quantum > 1) {
+                    encode(e, 0x25);
+                    word(e, ~(uint32_t)(layout->quantum - 1));
+                }
+            } else encode(e, 0x8b, 0x42, (unsigned char)(ROW_CAPACITY_OFFSET - MANAGED_PREFIX));
             multiply(e, AX, column->offset);
             encode(e, 0x48, 0x01, 0xc2);
         }
-        *offset = 0;
+        *offset = unique ? ALLOCATION_HEADER : 0;
         if (!indexed) multiply(e, CX, width);
         return scale;
     }
-    *offset = column->offset;
+    *offset = column->offset + (unique ? ALLOCATION_HEADER : 0);
     if (layout->block == 1) {
         if (layout->pitch <= 8 && !(layout->pitch & (layout->pitch - 1))) return __builtin_ctz(layout->pitch);
         multiply(e, CX, layout->pitch);
@@ -97,6 +116,18 @@ int row_layout_address(Encoder *e, const RowLayout *layout, unsigned field, Labe
     return scale;
 }
 
+int row_layout_address(Encoder *e, const RowLayout *layout, unsigned field, Label *shared, unsigned *offset) {
+    return layout_address(e, layout, field, shared, false, 0, offset);
+}
+
+int unique_row_address(Encoder *e, const RowLayout *layout, unsigned field, unsigned base, unsigned *offset) {
+    return layout_address(e, layout, field, NULL, true, base, offset);
+}
+
 int row_address(Encoder *e, Instruction *op, Label *shared, unsigned *offset) {
-    return row_layout_address(e, (const RowLayout *)op->text, (unsigned)row_column(op), shared, offset);
+    int slot = op->op == ROW_GET ? op->a : op->dst;
+    const RowLayout *layout = (const RowLayout *)op->text;
+    if (unique_row_home(e->function->storage[slot]))
+        return unique_row_address(e, layout, (unsigned)row_column(op), displacement(e, slot), offset);
+    return row_layout_address(e, layout, (unsigned)row_column(op), shared, offset);
 }

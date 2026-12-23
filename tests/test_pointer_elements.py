@@ -331,6 +331,33 @@ print(inc(p),*q,p==r,p==q,disjoint(p,q),xs)
                     self.assertIn(b"store native cell", report)
                     self.assertIn(b"1-word register arguments", report)
 
+    def test_native_plain_row_owner_growth_and_reversal(self):
+        for layout in ("aos", "soa", "aosoa(4)", "aosoa(simd)"):
+            with self.subTest(layout=layout):
+                self.source("""
+struct Row { int x; int y; uint16 z }
+""" + INC + f"""
+n=read_int(stdin)
+{layout} xs=[Row(1,2,3),Row(4,5,6)]
+for i in 1..n {{ xs.append(Row(i,i*2,(uint16)i)) }}
+p=&xs[-1].y
+xs[-1].z=8
+print(inc(p),xs[-1].y,xs[-1].z,xs.len())
+xs.reverse()
+print(*p,xs[0].x,xs[0].y,xs[0].z)
+""")
+                for target in ("v1", "v3"):
+                    self.assertEqual(self.command("run", "--target="+target, stdin=b"9000\n").stdout,
+                                     b"18001 18001 8 9002\n2 9000 18001 8\n")
+                    asm = self.command("build", "--asm", "--no-cache", "--target="+target).stdout
+                    for helper in (b"<rt_new_unique_rows>", b"<rt_push_unique_rows>", b"<rt_reverse_unique_rows>"):
+                        self.assertIn(helper, asm)
+                    for legacy in (b"<rt_rows_", b"<rt_project_", b"<rt_copy_packed>"):
+                        self.assertNotIn(legacy, asm)
+                    report = self.command("lower", "--target="+target).stdout
+                    self.assertIn(b"16-byte statically owned row list, no managed prefix", report)
+                    self.assertIn(b"native indexed field store, statically unique row owner", report)
+
     def test_whole_row_and_returned_leaf(self):
         for layout in ("", "aos"):
             with self.subTest(layout=layout):

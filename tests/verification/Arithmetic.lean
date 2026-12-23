@@ -870,3 +870,80 @@ theorem sharedViewBorrowSourceAlive (external aliases escaped : Nat) (live : 0 <
   have positive : aliases ≠ 0 := by omega
   simp [sharedViewSourceRefs, positive]
   omega
+
+-- Arithmetic refinement for native SoA extent-derived capacity.
+theorem rowCapacityReciprocal (n d m base : Nat)
+    (dPos : 0 < d)
+    (roundedUp : base ≤ d * m) (roundedBound : d * m < base + d)
+    (extentBound : n * d < base) :
+    n * m / base = n / d := by
+  have lo : d * (n / d) ≤ n := by
+    have h := Nat.div_add_mod n d
+    omega
+  have hi : n + 1 ≤ d * (n / d + 1) := by
+    have h := Nat.div_add_mod n d
+    have r := Nat.mod_lt n dPos
+    rw [Nat.mul_add, Nat.mul_one]
+    omega
+  have loScaled : d * ((n / d) * base) ≤ d * (n * m) := by
+    calc
+      d * ((n / d) * base) = (d * (n / d)) * base := by ac_rfl
+      _ ≤ n * base := Nat.mul_le_mul_right base lo
+      _ ≤ n * (d * m) := Nat.mul_le_mul_left n roundedUp
+      _ = d * (n * m) := by ac_rfl
+  have hiScaled : d * (n * m) < d * ((n / d + 1) * base) := by
+    calc
+      d * (n * m) = n * (d * m) := by ac_rfl
+      _ ≤ n * (base + d) := Nat.mul_le_mul_left n (Nat.le_of_lt roundedBound)
+      _ = n * base + n * d := Nat.mul_add n base d
+      _ < n * base + base := Nat.add_lt_add_left extentBound _
+      _ = (n + 1) * base := by rw [Nat.add_mul, Nat.one_mul]
+      _ ≤ (d * (n / d + 1)) * base := Nat.mul_le_mul_right base hi
+      _ = d * ((n / d + 1) * base) := by ac_rfl
+  have low : (n / d) * base ≤ n * m := by
+    apply Nat.le_of_mul_le_mul_right (c := d) _ dPos
+    simpa [Nat.mul_comm d] using loScaled
+  have high : n * m < (n / d + 1) * base := by
+    apply Nat.lt_of_mul_lt_mul_right (a := d)
+    simpa [Nat.mul_comm d] using hiScaled
+  exact Nat.div_eq_of_lt_le low high
+
+theorem rowExtentCapacity (n d : Nat) (dBig : 1 < d)
+    (nBound : n ≤ 2^28) (dBound : d < 2^32) :
+    n * ((2^64 - 1) / d + 1) / 2^64 = n / d := by
+  apply rowCapacityReciprocal
+  · omega
+  · have h := Nat.div_add_mod (2^64 - 1) d
+    have r := Nat.mod_lt (2^64 - 1) (by omega : 0 < d)
+    rw [Nat.mul_add, Nat.mul_one]
+    omega
+  · have h := Nat.div_add_mod (2^64 - 1) d
+    rw [Nat.mul_add, Nat.mul_one]
+    omega
+  · have h : n * d ≤ 2^28 * 2^32 :=
+      Nat.mul_le_mul nBound (Nat.le_of_lt dBound)
+    omega
+
+theorem nativeSoAColumnFits (capacity row offset width pitch leaf bytes : Nat)
+    (rowBound : row < capacity) (columnBound : offset + width ≤ pitch)
+    (leafBound : leaf + bytes ≤ width) :
+    capacity * offset + row * width + leaf + bytes ≤ capacity * pitch := by
+  have h1 : (row + 1) * width ≤ capacity * width :=
+    Nat.mul_le_mul_right width (by omega)
+  have h2 : capacity * (offset + width) ≤ capacity * pitch :=
+    Nat.mul_le_mul_left capacity columnBound
+  rw [Nat.add_mul, Nat.one_mul] at h1
+  rw [Nat.mul_add] at h2
+  omega
+
+theorem nativeBlockedRowColumnFits (units groups lane block offset width pitch leaf bytes : Nat)
+    (groupBound : groups < units) (laneBound : lane < block)
+    (columnBound : offset + block * width ≤ pitch)
+    (leafBound : leaf + bytes ≤ width) :
+    groups * pitch + offset + lane * width + leaf + bytes ≤ units * pitch := by
+  have h1 : (lane + 1) * width ≤ block * width :=
+    Nat.mul_le_mul_right width (by omega)
+  have h2 : (groups + 1) * pitch ≤ units * pitch :=
+    Nat.mul_le_mul_right pitch (by omega)
+  rw [Nat.add_mul, Nat.one_mul] at h1 h2
+  omega
