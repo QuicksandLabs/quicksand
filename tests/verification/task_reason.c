@@ -25,4 +25,14 @@ int main(void) {
     assert(capture_reason_header(E_MEMORY, reason, &header) && !header);
     restored = reason_header_value(NULL);
     assert(!restored.bits && !restored.length && !restored.owner);
+    _Alignas(Allocation) unsigned char block[sizeof(Allocation) + TEXT_PREFIX + 9] = {0};
+    unsigned char *owned = block + offsetof(Allocation, data);
+    __builtin_memcpy(owned, &length, TEXT_PREFIX);
+    restored = reason_owned_header_value(owned);
+    assert(restored.owner == (Allocation *)(void *)block);
+    assert(restored.bits == (uintptr_t)(owned + TEXT_PREFIX));
+    assert(restored.length == (int64_t)length && restored.stride == 1);
+    restored = reason_owned_header_value(NULL);
+    assert(!restored.bits && !restored.length && !restored.owner);
+
 }

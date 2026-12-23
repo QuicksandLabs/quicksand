@@ -496,6 +496,7 @@ void release_rows(Allocation *p, const RowLayout *layout);
 void replace(Value *slot, Value v);
 int rt_fail_code(State *s, Reason problem);
 int rt_fail_static_header(State *s, const unsigned char *header, Reason problem);
+int rt_fail_owned_header(State *s, const unsigned char *header, Reason problem);
 ScalarCallResult rt_fail_code_scalar(State *s, Reason problem);
 void rt_catch_discard(State *s);
 

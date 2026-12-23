@@ -680,6 +680,37 @@ second(flag, value) { return first(flag, value) }
         self.source(source + "print(second(false, true))")
         self.assertEqual(self.command("run", "--check-principal", "second").stdout, b"true\ntrue\n")
 
+    def test_resource_guards_are_deferred_and_handlers_remove_them(self):
+        source = """
+bool panic(StackOverflow) limited(bool flag) stack(1024) { return flag }
+bool plain(bool flag) heap(0, static) { return flag }
+bool err(TooDeep) recurse(bool flag) recursion(2) {
+    if flag { return true }
+    return recurse(flag)
+}
+bool wrapped(bool flag) { return limited(flag) }
+bool handled(bool flag) {
+    match limited(flag) { ok(value)=>{ return value } panic(StackOverflow _)=>{ return false } }
+}
+"""
+        report=self.report(source,"limited").stdout
+        self.assertIn(b"deferred reasons panic(StackOverflow)",report)
+        self.assertNotIn(b"  outcomes",report)
+        self.assertIn(b"deferred reasons err(OutOfMemory)",self.report(source,"plain").stdout)
+        self.assertIn(b"deferred reasons err(TooDeep)",self.report(source,"recurse").stdout)
+        self.assertIn(b"deferred reasons panic(StackOverflow)",self.report(source,"wrapped").stdout)
+        report=self.report(source,"handled").stdout
+        self.assertNotIn(b"deferred reasons",report)
+        self.assertNotIn(b"  effects",report)
+        self.source(source+"print(plain(true),wrapped(true),handled(false),recurse(true))\nmatch recurse(false) {err(e)=>print(e)}")
+        self.assertEqual(self.command("run","--check-principal","recurse").stdout,b"true true false true\nTooDeep\n")
+        self.assertEqual(self.command("run","--check-principal","limited").stdout,b"true true false true\nTooDeep\n")
+        self.assertEqual(self.command("run","--check-principal","plain").stdout,b"true true false true\nTooDeep\n")
+        self.assertEqual(self.command("run","--check-principal","handled").stdout,b"true true false true\nTooDeep\n")
+        # An unresolved symbolic guard does not bypass the native resource proof.
+        self.source("int small() stack(0) {return 1}\nprint(small())")
+        self.assertIn(b"panic",self.command("check","--check-principal","small",status=1).stderr)
+
     def test_effect_rows_do_not_execute_or_charge_a_returned_function_value(self):
         source = """
 observe(flag) { print(flag); return flag }

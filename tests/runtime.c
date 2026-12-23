@@ -598,6 +598,34 @@ static void diagnostic_payload(State *s) {
     assert(rt_fail_code(s, E_INTEGER) == ERROR);
     rt_catch_discard(s);
     assert(!s->tag && s->problem == R_OK && !s->reason.owner && !s->heap);
+    unsigned char *header = NULL, *alias = NULL;
+    assert(reserve_whole_text(s, &header, 4, 4));
+    size_t length = 4;
+    memcpy(header, &length, TEXT_PREFIX);
+    memcpy(whole_text_chars(header), "oops", length + 1);
+    Allocation *owner = whole_text_owner(header);
+    rt_copy_whole_text(&alias, &header);
+    assert(reference_count(owner) == 2);
+    assert(rt_fail_owned_header(s, header, E_CUSTOM) == ERROR);
+    assert(reference_count(owner) == 3 && s->reason.owner == owner && s->reason.length == 4);
+    assert(rt_fail_owned_header(s, header, P_CUSTOM) == PANIC);
+    assert(reference_count(owner) == 3);
+    rt_drop_whole_text(&header);
+    rt_drop_whole_text(&alias);
+    assert(reference_count(owner) == 1 && s->heap);
+    text = (Value){0};
+    rt_catch(s, &text);
+    assert(text.owner == owner && text.length == 4 && !memcmp(data(text), "oops", 4));
+    assert(reference_count(owner) == 1 && !s->reason.owner);
+    release(text);
+    text = (Value){0};
+    assert(!s->heap);
+    assert(reserve_whole_text(s, &header, 0, 0));
+    assert(rt_fail_owned_header(s, header, P_CUSTOM) == PANIC && s->reason.length == 0);
+    rt_drop_whole_text(&header);
+    rt_catch_discard(s);
+    assert(!s->heap && !s->reason.owner && !s->tag);
+
 }
 
 static void restricted_input(State *s) {

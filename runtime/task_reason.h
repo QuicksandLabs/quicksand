@@ -18,4 +18,11 @@ static inline Value reason_header_value(const unsigned char *header) {
     return header ? bytes(header + TEXT_PREFIX, (int64_t)whole_text_length(header)) : (Value){0};
 }
 
+/* The compiler only selects this for an allocation-backed whole byte string. */
+static inline Value reason_owned_header_value(const unsigned char *header) {
+    Value reason = reason_header_value(header);
+    reason.owner = whole_text_owner(header);
+    return reason;
+}
+
 #endif

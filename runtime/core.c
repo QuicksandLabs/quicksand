@@ -383,6 +383,15 @@ int rt_fail_static_header(State *s, const unsigned char *header, Reason problem)
     return (int)s->tag;
 }
 
+int rt_fail_owned_header(State *s, const unsigned char *header, Reason problem) {
+    if (!custom_reason(problem)) return failure(s, problem);
+    Value reason = reason_owned_header_value(header);
+    s->problem = problem;
+    s->tag = problem == P_CUSTOM ? PANIC : ERROR;
+    replace(&s->reason, retain(reason));
+    return (int)s->tag;
+}
+
 int rt_fail(State *s, Value *unused, Value *reason, Value *other, unsigned problem) {
     (void)unused;
     (void)other;

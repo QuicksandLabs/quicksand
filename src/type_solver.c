@@ -33,7 +33,7 @@ typedef struct EffectFlow {
 typedef struct {
     EffectFlow *uses;
     Token *limit, *reason_limit;
-    unsigned mask, allowed, reasons, allowed_reasons;
+    unsigned mask, allowed, reasons, deferred_reasons, allowed_reasons;
     bool open;
 } EffectRow;
 
@@ -325,13 +325,23 @@ unsigned type_reasons(const TypeSolver *s, EffectRowId row) {
     return s->rows[row].reasons;
 }
 
+/* Guard-related outcomes depend on later value/resource proofs. Keep them
+   separate from established reasons, including when a handler forwards them. */
+void type_reason_defer(TypeSolver *s, EffectRowId row, unsigned reasons) {
+    s->rows[row].deferred_reasons |= reasons;
+}
+
+unsigned type_deferred_reasons(const TypeSolver *s, EffectRowId row) {
+    return s->rows[row].deferred_reasons & ~s->rows[row].reasons;
+}
+
 void type_effect_limit(TypeSolver *s, EffectRowId row, unsigned allowed, Token *site) {
     s->rows[row].allowed = allowed;
     s->rows[row].limit = site;
 }
 
 unsigned type_effects(const TypeSolver *s, EffectRowId row, bool *open) {
-    *open = s->rows[row].open;
+    *open = s->rows[row].open || type_deferred_reasons(s, row);
     const EffectRow *r = &s->rows[row];
     return r->mask | (r->reasons & PANIC_MASK ? 1u << EFFECT_PANIC : 0);
 }
@@ -361,13 +371,13 @@ static void solve_callable_effects(TypeSolver *s) {
 
 static void solve_effect_rows(TypeSolver *s) {
     if (!s->row_count) return;
-    /* Inclusion only adds known labels or an open tail. Cycles converge without
+    /* Inclusion only adds known labels, deferred reason labels or an open tail. Cycles converge without
        treating an unbound callback as pure or executing any of its code. */
     EffectRowId queue[SOLVER_TYPES];
     bool pending[SOLVER_TYPES] = {0};
     unsigned head = 0, length = 0;
     for (EffectRowId id = 0; id < s->row_count; ++id) {
-        if (!s->rows[id].mask && !s->rows[id].reasons && !s->rows[id].open) continue;
+        if (!s->rows[id].mask && !s->rows[id].reasons && !s->rows[id].deferred_reasons && !s->rows[id].open) continue;
         queue[length++] = id;
         pending[id] = true;
     }
@@ -379,11 +389,14 @@ static void solve_effect_rows(TypeSolver *s) {
         const EffectRow *from = &s->rows[id];
         for (const EffectFlow *flow = from->uses; flow; flow = flow->next) {
             EffectRow *into = &s->rows[flow->into];
-            unsigned reasons = principal_forward_reasons(from->reasons, flow->handled, flow->replaced, flow->replacement);
+            PrincipalReasons reasons = principal_forward_reason_pair((PrincipalReasons){from->reasons, from->deferred_reasons},
+                                                flow->handled, flow->replaced, flow->replacement);
             unsigned mask = from->mask;
-            if (!(mask & ~into->mask) && !(reasons & ~into->reasons) && (!from->open || into->open)) continue;
+            if (!(mask & ~into->mask) && !(reasons.known & ~into->reasons) &&
+                !(reasons.deferred & ~into->deferred_reasons) && (!from->open || into->open)) continue;
             into->mask |= mask;
-            into->reasons |= reasons;
+            into->reasons |= reasons.known;
+            into->deferred_reasons |= reasons.deferred;
             into->open |= from->open;
             if (pending[flow->into]) continue;
             pending[flow->into] = true;

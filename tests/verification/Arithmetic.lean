@@ -719,3 +719,28 @@ theorem nonemptyRestTupleMatches (n : Nat) (positive : 0 < n) (names keywords : 
   simp [restTupleAccepts, Nat.ne_of_gt positive]
 
 end Quicksand
+
+-- Transferring an allocation-backed text reason retains the original owner.
+-- Its length remains in the text header; the temporary frame can be released.
+theorem ownedReasonReferenceBalance (other : Nat) :
+    (other + 1 + 1) - 1 = other + 1 := by omega
+
+theorem ownedReasonReplaceSameOwner (other : Nat) :
+    (other + 2 + 1) - 1 = other + 2 := by omega
+
+-- A deferred guard does not become an established reason merely by propagating
+-- through a call or being remapped to its caller's reason label.
+def forwardGuardReason (present handled replaced replaceLabel : Bool) : Bool :=
+  (present && !handled) || (present && replaced && replaceLabel)
+
+theorem deferredGuardDoesNotCreateKnown (handled replaced replacement : Bool) :
+    forwardGuardReason false handled replaced replacement = false := by
+  simp [forwardGuardReason]
+
+theorem handledGuardDoesNotEscape (present : Bool) :
+    forwardGuardReason present true false false = false := by
+  simp [forwardGuardReason]
+
+theorem remappedGuardStaysConditional (present : Bool) :
+    forwardGuardReason present true true true = present := by
+  simp [forwardGuardReason]

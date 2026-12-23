@@ -2782,7 +2782,7 @@ static void symbolic_predicate_clause(void *state, const FlowBinding *locals, No
         type_reason_add(solver, scope.effects, 1u << reason);
     } else if (clause->a->kind != LITERAL || !is(clause->a->token, "true")) {
         // Range analysis and proof can still discharge a nonconstant runtime clause.
-        type_effect_add(solver, scope.effects, 0, true);
+        type_reason_defer(solver, scope.effects, 1u << reason);
     }
 }
 
@@ -2866,7 +2866,7 @@ static ResultFlow symbolic_precheck(void *state, const FlowBinding *bindings, No
             if (part->a->kind == LITERAL && is(part->a->token, "false"))
                 type_reason_add(s->solver, scope.effects, 1u << P_PRECHECK);
             else if (part->a->kind != LITERAL || !is(part->a->token, "true"))
-                type_effect_add(s->solver, scope.effects, 0, true);
+                type_reason_defer(s->solver, scope.effects, 1u << P_PRECHECK);
         }
     }
     return collect_flow(&symbolic_driver, driver, scope.function, scope.locals, n->b->a, depth + 1, loops);
@@ -3168,7 +3168,7 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
         (f->result && f->result != VOID && !principal_atom(f->result) && !callable_view_rule(f->result)) ||
         (!captures && f->captures) || (f->result_names && !outputs) || f->targets ||
         (f->constraint && (f->constraint->settings || f->constraint->mocks)) ||
-        f->heap || f->stack || f->recursion || f->count > MAX_ARGS)
+        f->count > MAX_ARGS)
         unsupported(f->name, "this declaration in principal inference");
     TypeTermId *cycle = allocate(sizeof(*cycle));
     PrincipalScope scope = {.function = f, .parent = parent, .cycle = cycle, .dimensions = dimensions,
@@ -3177,6 +3177,15 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
         type_effect_limit(s->solver, scope.effects, f->constraint->allowed, f->constraint->effects);
     if (f->result || f->outcomes || (f->scheme && f->scheme->result))
         type_reason_limit(s->solver, scope.effects, declared_reasons(f), f->name);
+    // Resource ceilings are checked after specialization and final frame/heap
+    // analysis. They contribute conditional outcomes, not unconditional ones;
+    // a proved guard can disappear and a remaining guard must be checked by
+    // the ordinary compilation pipeline against the declared outcome bound.
+    if (f->heap) type_reason_defer(s->solver, scope.effects, 1u << E_MEMORY);
+    if (f->stack) type_reason_defer(s->solver, scope.effects, 1u << P_STACK);
+    if (f->recursion) type_reason_defer(s->solver, scope.effects,
+                                      1u << (f->reason_mask & (1u << E_DEEP) ? E_DEEP : P_DEPTH));
+
     int visible = f->count - f->captures;
     TypeTermId formals[MAX_ARGS];
     if (f->scheme) {
@@ -3975,6 +3984,15 @@ void principal_type(Program *p, const char *name) {
             if (reasons & (1u << code))
                 printf(" %s(%s)", code < P_COUNT ? "panic" : "err", reason_name(code));
         printf("\n");
+    }
+    unsigned deferred = type_deferred_reasons(s->solver, type->effects);
+    if (deferred) {
+        printf("  deferred reasons");
+        for (Reason code = P_OVERFLOW; code < R_ABSENT; ++code)
+            if (deferred & (1u << code))
+                printf(" %s(%s)", code < P_COUNT ? "panic" : "err", reason_name(code));
+        if (deferred & ABSENT_MASK) printf(" none");
+        printf(" (requires later proof)\n");
     }
     for (const TypeEquality *same = type_equalities(s->solver); same; same = same->next) {
         printf("  same ");

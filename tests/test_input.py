@@ -456,7 +456,8 @@ noinline fail(int n) { panic("dynamic " + str(n)) }
 match fail(read_int(stdin)) { panic(e) => print(e) }
 """)
         self.assertEqual(self.command("run", stdin=b"42\n").stdout, b"dynamic 42\n")
-        self.assertIn(b"<rt_fail>", self.command("build","--asm").stdout)
+        self.assertIn(b"<rt_fail_owned_header>", self.command("build","--asm").stdout)
+        self.assertNotIn(b"<rt_fail>", self.command("build","--asm").stdout)
 
     def test_descriptor_free_scalar_limit_and_failure(self):
         self.source("""

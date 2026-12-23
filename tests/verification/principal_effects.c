@@ -20,6 +20,13 @@ int main(void) {
     assert(principal_forward_reasons(latent, outcomes, 0, 0) == 0);
     uint32_t after_spawn = previous | principal_forward_reasons(latent, outcomes, 0, 0);
     assert(after_spawn == previous);
+    PrincipalReasons pair = principal_forward_reason_pair((PrincipalReasons){incoming, worker}, handled, replaced, replacement);
+    assert(pair.known == result);
+    assert(pair.deferred == principal_forward_reasons(worker, handled, replaced, replacement));
+    PrincipalReasons only_deferred = principal_forward_reason_pair((PrincipalReasons){0, latent}, handled, replaced, replacement);
+    assert(only_deferred.known == 0);
+    PrincipalReasons caught = principal_forward_reason_pair((PrincipalReasons){incoming, latent}, outcomes, 0, 0);
+    assert(caught.deferred == 0 && !(caught.known & outcomes));
     uint32_t after_await = after_spawn | principal_forward_reasons(latent, handled, 0, 0);
     assert((after_await & previous) == previous);
     assert((after_await & latent & ~handled) == (latent & ~handled));

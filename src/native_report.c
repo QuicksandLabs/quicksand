@@ -441,6 +441,8 @@ void native_report(Program *p, Instance *i) {
         if (op->op == FAIL && op->a && i->storage && (op->imm == P_CUSTOM || op->imm == E_CUSTOM) &&
             (i->storage[op->a].text_home == TEXT_HOME_STATIC || i->storage[op->a].text_home == TEXT_HOME_LITERAL))
             name = "static failure reason header";
+        else if (op->op == FAIL && op->a && i->storage && (op->imm == P_CUSTOM || op->imm == E_CUSTOM) &&
+                 i->storage[op->a].text_home == TEXT_HOME_OWNED) name = "owned failure reason header";
         else if (native_format_words(op) && i->storage && i->storage[op->dst].text_home ==
             (op->imm >> 16 ? TEXT_HOME_STATIC : TEXT_HOME_OWNED))
             name = op->imm >> 16 ? "interpolate using native packet and fixed stack buffer" :

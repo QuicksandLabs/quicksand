@@ -174,6 +174,8 @@ void type_replace_reasons(TypeSolver *s, EffectRowId from, EffectRowId into,
 void type_reason_add(TypeSolver *s, EffectRowId row, unsigned reasons);
 void type_reason_limit(TypeSolver *s, EffectRowId row, unsigned allowed, Token *site);
 unsigned type_reasons(const TypeSolver *s, EffectRowId row);
+void type_reason_defer(TypeSolver *s, EffectRowId row, unsigned reasons);
+unsigned type_deferred_reasons(const TypeSolver *s, EffectRowId row);
 void type_effect_limit(TypeSolver *s, EffectRowId row, unsigned allowed, Token *site);
 unsigned type_effects(const TypeSolver *s, EffectRowId row, bool *open);
 void type_solve(TypeSolver *s);

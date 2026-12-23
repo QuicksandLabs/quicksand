@@ -49,11 +49,35 @@ match dynamic(-2) { panic(e)=>print(e) }
         self.assertEqual(report.count(b"static failure reason header"),2)
         asm=self.command("build","--no-cache","--asm").stdout
         self.assertIn(b"<rt_fail_static_header>",asm)
-        self.assertIn(b"<rt_fail>",asm)
+        self.assertIn(b"<rt_fail_owned_header>",asm)
+        self.assertNotIn(b"<rt_fail>",asm)
         stack=self.command("stack","--no-cache").stdout.decode()
         for name in ("literal:","choose:"):
             frame=int(next(line.split()[2] for line in stack.splitlines() if line.startswith(name+" frame ")))
             self.assertLessEqual(frame,224)
+
+    def test_owned_failure_reasons_retain_header_and_fallback_for_views(self):
+        self.output("""
+noinline make(int n) { return "value "+str(n) }
+noinline fail(int n) { msg=make(n); err(msg) }
+match fail(42) { err(e)=>print(e) }
+match fail(-7) { err(e)=>print(e) }
+""", "value 42\nvalue -7\n")
+        report=self.command("lower","--no-cache").stdout
+        self.assertIn(b"whole-text result",report)
+        self.assertIn(b"owned failure reason header",report)
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_fail_owned_header>",asm)
+        self.assertNotIn(b"<rt_fail>",asm)
+        self.output("""
+noinline sliced(int n) { msg="value "+str(n); panic(msg[6:]) }
+noinline borrowed(str msg) { panic(msg) }
+match sliced(42) { panic(e)=>print(e) }
+match borrowed("literal") { panic(e)=>print(e) }
+""", "42\nliteral\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_fail>",asm)
+        self.assertNotIn(b"<rt_fail_owned_header>",asm)
 
     def test_mixed_gpr_sse_overflow_and_full_arity(self):
         for count in [1, 2, 6, 13, 14, 15, 16, 17, 18, 19, 20, 31, 63, 64]:

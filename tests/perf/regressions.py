@@ -33,6 +33,14 @@ def workloads(size):
     index_total = 12 * blocks * blocks - blocks + 8 * blocks * min(tail, 2) + sum(range(1, min(tail, 2) + 1))
     checksum = (index_total * 1664525 + selected * 1013904223) & 0x7fffffff
     return {
+        "owned-failure-headers": Case(f"""
+noinline failure(int n) {{ if n>0 {{err("value="+str(n))}}; return n }}
+int64 total=0
+for i in 1..{loops} {{
+    match failure(i) {{err(e)=>total+=e.len()}}
+}}
+print(total)
+""", f"{6*loops+sum(loops-10**d+1 for d in range(len(str(loops))))}\n".encode()),
         "static-failure-headers": Case(f"""
 noinline failure(int n) {{ if n<0 {{panic("reason")}}; return n }}
 int64 total=0

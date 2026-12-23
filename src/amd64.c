@@ -2222,12 +2222,13 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     case FAIL:
         if (op->a && (op->imm == P_CUSTOM || op->imm == E_CUSTOM)) {
             unsigned home = e->function->storage[op->a].text_home;
-            if (home == TEXT_HOME_LITERAL || home == TEXT_HOME_STATIC) {
+            if (home == TEXT_HOME_LITERAL || home == TEXT_HOME_STATIC || home == TEXT_HOME_OWNED) {
                 location(e, op->token);
                 runtime_context(e, op);
                 whole_text_pointer(e, SI, op->a);
                 load_constant(e, DX, op->imm);
-                invoke_helper(e, op, rt_fail_static_header);
+                if (home == TEXT_HOME_OWNED) invoke_helper(e, op, rt_fail_owned_header);
+                else invoke_helper(e, op, rt_fail_static_header);
                 branch(e, 0, op->target);
                 return;
             }
