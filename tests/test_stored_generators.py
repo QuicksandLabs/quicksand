@@ -45,7 +45,7 @@ print(max.next() ?? 0)
         ]:
             with self.subTest(extra=extra):
                 self.reject(prefix + extra, message)
-        self.reject("xs = [1, 2]\n" "g = (x for x in xs)", "scalar over a literal integer range")
+        self.reject("xs = [1, 2]\n" "g = (x for x in xs)", "scalar over an integer range")
 
 
     def test_stored_range_computation_and_filter_are_lazy(self):
@@ -77,10 +77,26 @@ match g.next() { none => print("done") }
 h = (10 / (n - 2) for n in 1..3 if n != 2)
 print(h.next(), h.next())
 """, "created\n-10.0\nDivisionByZero\ndone\n-10.0 10.0\n")
-        self.reject("factor = 2\ng = (n * factor for n in 1..3)", "capturing a name")
+        self.reject("factor = 2\ng = (n * factor for n in 1..3)\nfactor = 3", "cannot change 'factor' after a stored generator captured it")
+        self.reject("xs = [1]\ng = (n + xs.len() for n in 1..3)", "non-scalar expression")
+        self.reject("t = \"a\"\ng = (t == \"a\" for n in 1..3)", "capturing a name other than a number or bool variable")
         self.reject("g = (n for n in 1..3 if n)", "condition requires bool")
         self.reject('g = ("text" for n in 1..3)', "non-scalar expression")
 
+
+    def test_captures_and_computed_bounds(self):
+        self.output("""
+scale(int k, int n) {
+    g = (x * k for x in 1..n if x % 2 == 1)
+    print(g.next(), g.next())
+    for rest in g { print("rest", rest) }
+}
+scale(10, 7)
+base = 100
+flag = true
+h = (base + y if flag else 0 for y in 0..base - 99)
+print(h.next(), h.next(), h.next() ?? -1)
+""", "10 30\nrest 50\nrest 70\n100 101 -1\n")
 
     def test_for_continues_from_the_stored_cursor(self):
         source = """

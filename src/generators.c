@@ -5,6 +5,9 @@ typedef struct StoredGenerator {
     Type item, result;
     Node *expression;
     Ref index, end, active;
+    Token *names[MAX_ARGS];
+    Ref captures[MAX_ARGS];
+    unsigned count;
 } StoredGenerator;
 
 static Ref local_slot(Check *s, Token *site, Ref value) {
@@ -13,29 +16,39 @@ static Ref local_slot(Check *s, Token *site, Ref value) {
     return slot;
 }
 
-static bool literal_bound(Node *n) {
-    return literal(n) && (n->kind == UNARY ? n->a : n)->token->kind == NUMBER;
+static void capture(Check *s, StoredGenerator *state, Token *name) {
+    for (unsigned j = 0; j < state->count; ++j)
+        if (is(name, state->names[j]->text)) return;
+    Variable *v = lookup(s, name, false);
+    if (!v || v->generator || v->owner || v->collection || v->payload ||
+        (!integer(v->ref.type) && !floating(v->ref.type) && unqualified(v->ref.type) != BOOL))
+        unsupported(name, "capturing a name other than a number or bool variable in a stored generator");
+    v->generator_capture = true;
+    if (state->count == MAX_ARGS) error(name, "too many captures in a stored generator");
+    state->names[state->count] = v->name;
+    state->captures[state->count++] = local_slot(s, name, lookup(s, name, true)->ref);
 }
 
-static void check_closed(Node *n, Token *index, unsigned depth) {
+static void check_closed(Check *s, StoredGenerator *state, Node *n, Token *index, unsigned depth) {
     if (!n) return;
     if (depth >= MAX_DEPTH) error(n->token, "stored generator expression too deep");
     switch (n->kind) {
     case IDENT:
         if (is(n->token, index->text)) return;
-        unsupported(n->token, "capturing a name in a stored generator");
+        capture(s, state, n->token);
+        return;
     case LITERAL:
         if (n->token->kind == NUMBER || n->token->kind == REAL || is(n->token, "true") || is(n->token, "false"))
             return;
         break;
     case UNARY: case BINARY: case CONDITIONAL:
-        check_closed(n->a, index, depth + 1);
-        check_closed(n->b, index, depth + 1);
-        check_closed(n->c, index, depth + 1);
+        check_closed(s, state, n->a, index, depth + 1);
+        check_closed(s, state, n->b, index, depth + 1);
+        check_closed(s, state, n->c, index, depth + 1);
         return;
     case CHAIN:
-        check_closed(n->a, index, depth + 1);
-        for (Node *part = n->b; part; part = part->next) check_closed(part->a, index, depth + 1);
+        check_closed(s, state, n->a, index, depth + 1);
+        for (Node *part = n->b; part; part = part->next) check_closed(s, state, part->a, index, depth + 1);
         return;
     default:
         break;
@@ -43,16 +56,18 @@ static void check_closed(Node *n, Token *index, unsigned depth) {
     unsupported(n->token, "a non-scalar expression in a stored generator");
 }
 
-static Check generator_scope(Check *s, Token *index, Ref value) {
+static Check generator_scope(Check *s, StoredGenerator *state, Token *index, Ref value) {
     Check scope = *s;
     scope.vars = NULL;
     scope.loans = NULL;
     scope.receivers = (ReceiverRange){0};
+    for (unsigned j = 0; j < state->count; ++j)
+        declare(&scope, state->names[j], state->captures[j], true)->parameter = true;
     declare(&scope, index, value, true)->parameter = true;
     return scope;
 }
 
-static Type result_type(Check *s, Node *generator, Type item) {
+static Type result_type(Check *s, StoredGenerator *state, Node *generator, Type item) {
     Instance scratch = {.function = s->instance->function, .slots = s->instance->slots};
     Check check = *s;
     check.instance = &scratch;
@@ -60,7 +75,7 @@ static Type result_type(Check *s, Node *generator, Type item) {
     check.handler = NULL;
     check.handled = 0;
     Ref probe = reference(slots(&check, generator->name, 1), item);
-    Check scope = generator_scope(&check, generator->name, probe);
+    Check scope = generator_scope(&check, state, generator->name, probe);
     if (generator->c) predicate(&scope, generator->c);
     Type result = value(&scope, generator->a, UNKNOWN).type;
     if (!integer(result) && !floating(result) && unqualified(result) != BOOL)
@@ -77,12 +92,12 @@ void bind_range_generator(Check *s, Node *assignment) {
         (assignment->mode && assignment->mode != 1))
         unsupported(name, "an annotated or reassignable stored generator binding");
     Node *range = generator->b;
-    if (generator->d || is(generator->name, "_") || range->kind != RANGE ||
-        !literal_bound(range->a) || !literal_bound(range->b))
-        unsupported(generator->token, "storing a generator other than a scalar over a literal integer range");
+    if (generator->d || is(generator->name, "_") || range->kind != RANGE)
+        unsupported(generator->token, "storing a generator other than a scalar over an integer range");
     if (lookup(s, generator->name, false)) error(generator->name, "cannot shadow '%s'", generator->name->text);
-    check_closed(generator->a, generator->name, 0);
-    check_closed(generator->c, generator->name, 0);
+    StoredGenerator *state = allocate(sizeof(*state));
+    check_closed(s, state, generator->a, generator->name, 0);
+    check_closed(s, state, generator->c, generator->name, 0);
     Ref lo = value(s, range->a, UNKNOWN);
     Ref hi = value(s, range->b, UNKNOWN);
     Type item = type_concrete_join(lo.type, hi.type, range->token);
@@ -90,9 +105,8 @@ void bind_range_generator(Check *s, Node *assignment) {
     Type counter = width(item) < 64 ? I64 : item;
     lo = convert(s, range->token, lo, counter, false);
     hi = convert(s, range->token, hi, counter, false);
-    StoredGenerator *state = allocate(sizeof(*state));
     state->item = item;
-    state->result = result_type(s, generator, item);
+    state->result = result_type(s, state, generator, item);
     state->expression = generator;
     state->index = local_slot(s, name, lo);
     state->end = local_slot(s, name, hi);
@@ -119,7 +133,7 @@ static Ref pull_generator(Check *s, Token *site, Variable *variable, Label *empt
     emit(s, site, MATH, state->index.slot, state->index.slot, one.slot, state->index.type | (ADD << 8));
     bind_label(s, evaluate);
     emit(s, site, CONSTANT, state->active.slot, 0, 0, 0);
-    Check scope = generator_scope(s, generator->name, item);
+    Check scope = generator_scope(s, state, generator->name, item);
     if (filtered) branch_condition(&scope, generator->token, IF_FALSE, generator->c, filtered, 0);
     Ref yielded = value(&scope, generator->a, UNKNOWN);
     Ref result = local_slot(s, site, yielded);
