@@ -2,7 +2,7 @@
 
 This is not full C16 evidence. It kernel-checks a conditional model program
 theorem for literal and closed checked arithmetic exits and a canonical
-positive-int noinline identity, checked increment or binary sum call with a valid loaded state, one or three
+positive-int noinline identity, checked increment, binary sum or conditional minimum call with a valid loaded state, one or three
 mapped private stack words, passed syscalls and a passive world. Compiler correctness and
 other executions/source constructs remain open.
 """
@@ -22,7 +22,7 @@ LEAN_COMMIT = "819816b2e0a3bf405af45ae5c7af2491d8f5bee6"
 TARGETS = ("x86-64-v1", "x86-64-v2", "x86-64-v3", "x86-64-v4")
 PROOF_MODULES = ("RattleFinal", "RattleExecution", "RattleExitPlan", "RattleArithmetic",
                  "RattleCallRules", "RattleCallPlan", "RattleIdentity", "RattleUnaryPlan",
-                 "RattleIncrementRules", "RattleIncrement", "RattleBinarySum")
+                 "RattleIncrementRules", "RattleIncrement", "RattleBinarySum", "RattleBranchRules", "RattleChoose")
 SOURCE = re.compile(rb"main\(\) \{ return (-?(?:0|[1-9][0-9]*)) \}\n?")
 
 
@@ -84,6 +84,19 @@ def source_binary_sum(source):
     a, b = int(match[1]), int(match[2])
     if not 0 < a or not 0 < b or a + b >= (1 << 31):
         raise ValueError("binary sum outside checked int range")
+    return a, b
+
+
+CHOOSE_SOURCE = re.compile(rb"noinline choose\(int x, int y\) \{ return x if x<y else y \}\nmain\(\) \{ return choose\(([1-9][0-9]{0,9}),([1-9][0-9]{0,9})\) \}\n?")
+
+
+def source_choose(source):
+    match = CHOOSE_SOURCE.fullmatch(source)
+    if not match:
+        raise ValueError("unsupported conditional minimum call source")
+    a, b = int(match[1]), int(match[2])
+    if not 0 < a < (1 << 31) or not 0 < b < (1 << 31):
+        raise ValueError("conditional minimum outside positive int range")
     return a, b
 
 
@@ -180,6 +193,18 @@ def fixture(bytes_, literal, accepted, name, source=None, expression=None):
         raise ValueError("image outside this small validator's scope")
     values = ", ".join(f"{b}#8" for b in bytes_)
     term = f"def {name} : List X86.Byte := [{values}]\n"
+    if expression == ("choose",):
+        if source is None:
+            raise ValueError("conditional minimum witness requires source bytes")
+        a, b = literal
+        source_values = ", ".join(f"{byte}#8" for byte in source)
+        predicate = f"checkChoose [{source_values}] {name} ({a}) ({b})"
+        if accepted:
+            return term + (f"theorem {name}_checked : {predicate} = true := by decide +kernel\n"
+                           f"theorem {name}_execution : ChooseProgramTheorem [{source_values}] "
+                           f"{name} ({a}) ({b}) := checkedChooseProgram {name}_checked\n"
+                           f"#print axioms {name}_execution\n")
+        return term + f"example : {predicate} = false := by decide +kernel\n"
     if expression == ("binary_sum",):
         if source is None:
             raise ValueError("binary sum witness requires source bytes")
@@ -383,6 +408,35 @@ def cases(compiler, work):
                      source.replace(b"sum_two(40,2)", b"sum_two(2147483647,1)"), ("binary_sum",)),
                     (data[:223], (a, b), False, "reject_binary_sum_truncated", source, ("binary_sum",)),
                 ])
+    for target in TARGETS:
+        for a, b in ((1, 2), (2, 1), (42, 42), (2147483647, 1), (1, 2147483647)):
+            source = f"noinline choose(int x, int y) {{ return x if x<y else y }}\nmain() {{ return choose({a},{b}) }}\n".encode()
+            name = f"choose_{target[-2:]}_{a}_{b}"
+            q = work / f"{name}.q"
+            q.write_bytes(source)
+            image = work / name
+            run([compiler, "build", q, "-o", image, f"--target={target}"], env=env, cwd=work)
+            data = image.read_bytes()
+            result.append((data, source_choose(source), True, name, source, ("choose",)))
+            if target == "x86-64-v3" and (a, b) == (2, 1):
+                for label, offset, value in (
+                    ("first_arg", 178, 3), ("second_arg", 183, 2),
+                    ("comparison", 215, 0x31), ("comparison_register", 216, 0xc9),
+                    ("conditional_jump", 217, 0x7c), ("conditional_target", 218, 4),
+                    ("unreached_move", 221, 0xc3), ("join_jump", 223, 2),
+                    ("reached_move", 226, 0xcb), ("return", 230, 0x90),
+                    ("call_main", 232, 0),
+                ):
+                    result.append((changed(data, offset, value), (a, b), False,
+                                   "reject_choose_" + label, source, ("choose",)))
+                result.extend([
+                    (data, (a,b), False, "reject_choose_source", source.replace(b"x<y", b"x>y"), ("choose",)),
+                    (data, (a,b), False, "reject_choose_extra", source+b"print(1)\n", ("choose",)),
+                    (data, (a,b+1), False, "reject_choose_wrong_arg", source, ("choose",)),
+                    (data[:230], (a,b), False, "reject_choose_truncated", source, ("choose",)),
+                    (data, (2147483648,1), False, "reject_choose_out_of_range",
+                     source.replace(b"choose(2,1)", b"choose(2147483648,1)"), ("choose",)),
+                ])
     return result
 
 
@@ -422,7 +476,7 @@ def prove_batch(trials, lean, work, env, certificate=None, profile=None, replay=
         reports.append(f"PASS {name}: {'valid' if accepted else 'rejected'} sha256={digest(data)}")
     path = work / f"{trials[0][3]}.lean"
     contents = ((profile_header(profile) if profile is not None else "") +
-                "import RattleArithmetic\nimport RattleIdentity\nimport RattleIncrement\nimport RattleBinarySum\nopen Quicksand.FinalImage\n"
+                "import RattleArithmetic\nimport RattleIdentity\nimport RattleIncrement\nimport RattleBinarySum\nimport RattleChoose\nopen Quicksand.FinalImage\n"
                 "set_option maxRecDepth 4096\nset_option maxHeartbeats 4000000\n" + "".join(terms)).encode("utf-8")
     if replay is not None and replay.read_bytes() != contents:
         raise ValueError("stale or mismatched certificate: exact source, image, profile and checker must match")
@@ -437,23 +491,24 @@ def prove_batch(trials, lean, work, env, certificate=None, profile=None, replay=
 
 
 def check_profile_replay(trials, lean, work, env):
-    first = next(t for t in trials if t[3] == "identity_v1_42")
-    image, value, accepted, _, source, *expression = first
-    pair = [(image, value, accepted, "profile_identity", source, *expression)]
-    old = work / "profile-v1-certificate.lean"
-    fresh = work / "profile-v2-certificate.lean"
-    prove_batch(pair, lean, work, env, old, "x86-64-v1")
-    prove_batch(pair, lean, work, env, profile="x86-64-v1", replay=old)
-    try:
-        prove_batch(pair, lean, work, env, profile="x86-64-v2", replay=old)
-    except ValueError as error:
-        if "stale or mismatched certificate" not in str(error):
-            raise
-    else:
-        raise AssertionError("profile-only change accepted stale certificate")
-    prove_batch(pair, lean, work, env, fresh, "x86-64-v2")
-    prove_batch(pair, lean, work, env, profile="x86-64-v2", replay=fresh)
-    print(f"PASS profile replay: same source/image {digest(image)}, stale v1 rejected under v2, fresh v2 kernel-checked", flush=True)
+    for case, label in (("identity_v1_42", "identity"), ("choose_v1_2_1", "choose")):
+        first = next(t for t in trials if t[3] == case)
+        image, value, accepted, _, source, *expression = first
+        pair = [(image, value, accepted, f"profile_{label}", source, *expression)]
+        old = work / f"profile-{label}-v1-certificate.lean"
+        fresh = work / f"profile-{label}-v2-certificate.lean"
+        prove_batch(pair, lean, work, env, old, "x86-64-v1")
+        prove_batch(pair, lean, work, env, profile="x86-64-v1", replay=old)
+        try:
+            prove_batch(pair, lean, work, env, profile="x86-64-v2", replay=old)
+        except ValueError as error:
+            if "stale or mismatched certificate" not in str(error):
+                raise
+        else:
+            raise AssertionError("profile-only change accepted stale certificate")
+        prove_batch(pair, lean, work, env, fresh, "x86-64-v2")
+        prove_batch(pair, lean, work, env, profile="x86-64-v2", replay=fresh)
+        print(f"PASS {label} profile replay: same source/image {digest(image)}, stale v1 rejected under v2, fresh v2 kernel-checked", flush=True)
 
 
 def main():
@@ -505,8 +560,11 @@ def main():
                         try:
                             trials = [(image, source_binary_sum(source), True, "supplied_image", source, ("binary_sum",))]
                         except ValueError:
-                            expr, result = source_arithmetic(source)
-                            trials = [(image, result, True, "supplied_image", source, expr)]
+                            try:
+                                trials = [(image, source_choose(source), True, "supplied_image", source, ("choose",))]
+                            except ValueError:
+                                expr, result = source_arithmetic(source)
+                                trials = [(image, result, True, "supplied_image", source, expr)]
             print(f"source SHA256 {digest(source)}; image SHA256 {digest(image)}; requested profile {args.profile}", flush=True)
         else:
             trials = cases(args.compiler.resolve(), work)
@@ -518,7 +576,7 @@ def main():
                     print(report, flush=True)
         if not args.source:
             check_profile_replay(trials, lean, work, env)
-        print(f"{len(trials)} exact-byte model checks; literal, closed checked arithmetic, and canonical noinline identity/increment/binary sum calls have conditional model theorems; C16 remains open")
+        print(f"{len(trials)} exact-byte model checks; literal, closed checked arithmetic, and canonical noinline identity/increment/binary sum/conditional minimum calls have conditional model theorems; C16 remains open")
 
 
 if __name__ == "__main__":
