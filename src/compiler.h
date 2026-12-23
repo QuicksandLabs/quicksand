@@ -145,6 +145,18 @@ typedef struct LinkPair {
     NodeLayout *owned;
 } LinkPair;
 
+typedef struct TypeFunction {
+    Token *name, *params, *body, *end;
+    struct TypeFunction *next;
+} TypeFunction;
+
+typedef struct RefinementScope {
+    unsigned count;
+    Token **names;
+    Node **values;
+    Type *types;
+} RefinementScope;
+
 struct Record {
     Token *name;
     Module *module;
@@ -169,6 +181,7 @@ struct Record {
     struct CallableEntry *entries;
     Context *callable_context;
     Node *invariants, *refinement;
+    RefinementScope *refinement_scope;
     Token *self;
     unsigned method_count;
     bool transferable, view_capture, distinct;
@@ -219,7 +232,7 @@ struct Function {
     uint8_t reason_order[R_COUNT];
     bool test, implicit, explicit_locals, transaction, cpu_regions, all_variants, single_thread, waitfree, lemma;
     uint8_t inlining, result_access, rest, keywords, placement;
-    bool optimize_size, host_fp, addresses, captures_resolved;
+    bool optimize_size, host_fp, addresses, captures_resolved, moves_captures;
     struct SectionSlot *section;
     Token *example;
     Token *heap, *stack, *recursion;
@@ -274,6 +287,7 @@ struct Module {
     Function **names;
     size_t name_count, name_capacity;
     struct TypeRules *type_rules;
+    struct TypeFunction *type_functions;
     Record *records;
     Function *functions, *lemmas, *lambdas;
     Scope *defaults;

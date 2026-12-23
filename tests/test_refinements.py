@@ -50,11 +50,50 @@ match read("") {
 """, "<ANA> 3 ana! [dee, benjamin, cy] true\nempty refused\n")
         for source, message in [
             (name + 'let Name n = "toolongname"', '"toolongname" does not meet the condition of Name'),
-            (name + "f(str s) {\n    let Name n = s\n    return n\n}\nprint(f(\"x\"))",
-             "converting str to Name requires a checked cast, such as (Name) value"),
+            (name + "f(str s) {\n    let Name n = s\n    return n\n}\nfor w in [\"x\", \"\"] { print(f(w)) }",
+             "cannot prove that this str meets the condition of Name here"),
         ]:
             with self.subTest(source=source):
                 self.reject(source, message)
+
+    def test_proven_conversions_need_no_cast(self):
+        self.output(PORT + """
+type Name = str where self.len() > 0
+type Small = int where self < 100
+open_port(Port p) { return p }
+check(int n, str s) {
+    mut total = 0
+    if n >= 1 && n <= 65535 { total += open_port(n) }
+    if n > 0 && n < 50 {
+        let Port a = n
+        let Small b = a
+        total += b
+    }
+    if s.len() > 0 {
+        let Name word = s
+        print(word)
+    }
+    return total
+}
+mut Port p = 80
+p += 1
+for n in [7, 0, 70000] { print(check(n, "w" if n > 0 else "")) }
+print(p)
+""", "w\n14\n0\nw\n0\n81\n")
+
+    def test_refined_and_base_values_join(self):
+        self.output(PORT + """
+open_port(Port p) { return p }
+g(int n) {
+    if n >= 1 && n <= 65535 { return open_port(n) }
+    return 0
+}
+pick(bool c) {
+    let Port p = 80
+    return p if c else 0
+}
+print(g(5), g(0), pick(true), pick(false))
+""", "5 0 80 0\n")
 
     def test_failed_cast_panics_at_the_cast(self):
         self.fails(PORT + "to_port(int n) {\n    return (Port) n\n}\nprint(to_port(70000))", "InvariantFailed")
@@ -63,9 +102,9 @@ match read("") {
         for source, message in [
             (PORT + "open_port(Port p) { print(p) }\nopen_port(0)", "0 does not meet the condition of Port"),
             (PORT + "let Port p = Port(70000)", "70000 does not meet the condition of Port"),
-            (PORT + "f(int n) {\n    let Port p = n\n    return p\n}\nprint(f(3))",
-             "converting int to Port requires a checked cast, such as (Port) value"),
-            (PORT + "mut Port p = 80\np += 1", "converting int to Port requires a checked cast"),
+            (PORT + "f(int n) {\n    let Port p = n\n    return p\n}\nfor v in [3, 0] { print(f(v)) }",
+             "cannot prove that this int meets the condition of Port here, check it first or use a checked cast"),
+            (PORT + "mut Port p = 65535\np += 1", "cannot prove that this int meets the condition of Port"),
             ("type X = int where self + 1\nlet X v = 3", "condition requires bool"),
             ("type X = bool where self\n", "refinement types over bool"),
             ("type X = int | double where self > 0\n", "a refinement type needs a single base type"),
@@ -103,6 +142,52 @@ print(refund(orders[0]), refund(orders[1]), twice(user), user == 7, m * 2.0, ord
             (IDS + "let list(OrderId) orders = [1]", "int becomes OrderId only by a cast"),
             (IDS + "let o = (OrderId) 0", "0 does not meet the condition of OrderId"),
             ("distinct type Flags = list(int)\n", "refinement types over list(int)"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
+
+
+BOUNDED = """comptime Bounded(generic T, T low, T high) type {
+    return T where low <= self && self <= high
+}
+"""
+
+
+class ComptimeTypeFunctions(CompilerCase):
+    def test_bounded_types(self):
+        self.output(BOUNDED + """
+comptime Short(int n) type {
+    return str where self.len() <= n
+}
+type Percent = Bounded(int, 0, 100)
+type Hour = Bounded(int, 0, 23)
+type Unit = Bounded(double, 0.0, 1.0)
+type Code = Short(3)
+show(Percent p, Hour h) { return p + h }
+to_hour(int x) { return (Hour) x }
+let n = 7
+let Unit u = 0.25
+let Code c = "abc"
+print(show(50, 23), show((Percent) n, to_hour(n * 3)), u * 2.0, c)
+match to_hour(24) {
+    ok(h) => print(h)
+    panic(InvariantFailed _) => print("24 is not an hour")
+}
+""", "73 28 0.5 abc\n24 is not an hour\n")
+
+    def test_rejections(self):
+        for source, message in [
+            (BOUNDED + "type Percent = Bounded(int, 0, 100)\nshow(Percent p) { print(p) }\nshow(150)",
+             "150 does not meet the condition of Percent"),
+            (BOUNDED + "type P = Bounded(int, 0)\n", "'Bounded' needs more arguments"),
+            (BOUNDED + "type P = Bounded(int, 0, 1, 2)\n", "too many arguments for 'Bounded'"),
+            (BOUNDED + "f(int n) { return n }\ntype P = Bounded(int, 0, f(3))\nlet P x = 1\nprint(x)",
+             "comptime requires a deterministic constant expression"),
+            (BOUNDED + "distinct type Id = Bounded(long long, 1, 999)\nlet Id j = 6",
+             "int becomes Id only by a cast"),
+            ("comptime Sorted(generic T) type {\n    return list(T) where self.is_sorted()\n}\ntype S = Sorted(int)\n",
+             "a comptime type function result built from a generic parameter"),
+            ("comptime square(int n) int {\n    return n * n\n}\n", "comptime"),
         ]:
             with self.subTest(source=source):
                 self.reject(source, message)

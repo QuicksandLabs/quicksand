@@ -347,7 +347,9 @@ Ref compare(Check *s, Token *t, Operator op, Ref a, Ref b) {
     a = refined_value(a);
     b = refined_value(b);
     Record *left = record(list_leaf(a.type)), *right = record(list_leaf(b.type));
-    if ((left && left->callable) || (right && right->callable)) error(t, "function values cannot be compared");
+    if ((left && left->callable) || (right && right->callable) || callable_view_rule(list_leaf(a.type)) ||
+        callable_view_rule(list_leaf(b.type)))
+        error(t, "function values cannot be compared");
     if (op != CONTAINS && (quantity(a.type) || quantity(b.type))) return quantity_operation(s, t, op, a, b);
     if (pointer_type(a.type) || pointer_type(b.type)) {
         if (pointer_type(a.type)) a = pointer_value(s, a);

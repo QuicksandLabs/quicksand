@@ -114,6 +114,34 @@ static bool direct_receiver(Check *s, Node *n, Function *f) {
     return count == f->count;
 }
 
+bool owned_state(Record *r, int j) {
+    Function *f = r->callable;
+    return f && f->moves_captures && f->params[f->count - f->captures + j].reference &&
+           !pointer_type(r->fields[j].type);
+}
+
+Type capture_argument_type(Record *r, int j) {
+    Type type = r->fields[j].type;
+    return owned_state(r, j) ? borrow_pointer_type(type, 0, false, false) : type;
+}
+
+static Ref owned_capture(Check *s, Node *n, Token *field) {
+    Node *callee = n->kind == CALL ? n->a : NULL;
+    if (s->virtual_self)
+        unsupported(n->token, "a function type for a move closure that changes what it captured, call it by name");
+    if (!callee || callee->kind != IDENT)
+        unsupported(n->token, "calling a move closure that changes what it captured other than through its name");
+    Variable *v = lookup(s, callee->token, false);
+    if (!v || v->immutable)
+        error(callee->token, "calling '%s' changes the values its move closure owns, so it needs a mut binding",
+              callee->token->text);
+    Node *path = allocate(sizeof(Node));
+    *path = (Node){.kind = FIELD, .token = field, .a = callee, .name = field};
+    Node *address = allocate(sizeof(Node));
+    *address = (Node){.kind = ADDRESS_OF, .token = callee->token, .a = path};
+    return value(s, address, UNKNOWN);
+}
+
 Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first, Node *thread) {
     Record *value = s->callee_value;
     Ref callee = s->callee_ref;
@@ -286,6 +314,11 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
     }
     for (int j = 0; value && j < value->count; ++j) {
         int index = f->count - f->captures + j;
+        if (owned_state(value, j)) {
+            args[index] = owned_capture(s, n, value->fields[j].name);
+            types[index] = args[index].type;
+            continue;
+        }
         args[index] = field_ref(callee, value->fields[j]);
         if (pointer_type(args[index].type)) args[index] = pointer_value(s, args[index]);
         types[index] = value->fields[j].type;
@@ -545,7 +578,8 @@ Ref table_items(Check *s, Node *n, Ref source) {
 }
 
 static void print_value(Check *s, Token *t, int display, Ref v) {
-    if (record(list_leaf(v.type)) && record(list_leaf(v.type))->callable) error(t, "cannot print a function value");
+    if ((record(list_leaf(v.type)) && record(list_leaf(v.type))->callable) || callable_view_rule(list_leaf(v.type)))
+        error(t, "cannot print a function value");
     if (pointer_type(v.type)) error(t, "cannot print a safe pointer, dereference it first");
     v = refined_value(v);
     Quantity *q = quantity(v.type);
@@ -1032,7 +1066,13 @@ Ref function_value(Check *s, Token *site, Function *f) {
         if (v->generator) error(name, "a stored generator cannot be captured");
         Node *read = allocate(sizeof(Node));
         *read = (Node){.kind = IDENT, .token = name};
-        if (param->reference && !v->reference) {
+        bool owned = param->reference && f->moves_captures && !v->reference;
+        if (owned) {
+            Token *write = v->immutable ? capture_write(f, name, true) : NULL;
+            if (write) error(write, "cannot change immutable binding '%s'", name->text);
+            v->changed = true;
+        }
+        if (param->reference && !v->reference && !owned) {
             Token *write = v->immutable ? capture_write(f, name, true) : NULL;
             if (write) error(write, "cannot change immutable binding '%s'", name->text);
             Node *address = allocate(sizeof(Node));
@@ -1043,7 +1083,7 @@ Ref function_value(Check *s, Token *site, Function *f) {
             lookup(s, name, true);
             values[j] = v->ref;
         } else values[j] = value(s, read, UNKNOWN);
-        if (param->reference) continue;
+        if (param->reference && !owned) continue;
         if (!capturable(values[j].type))
             unsupported(name, format("capturing a %s variable in a lambda", type_string(values[j].type)));
         for (Loop *loop = s->loop; loop; loop = loop->outer) {
@@ -1569,6 +1609,8 @@ Ref method(Check *s, Node *n, Type expected) {
         int index = r->tag_type || r->capability ? -1 : lookup_field(r, t);
         Record *stored = index < 0 ? NULL : record(r->fields[index].type);
         if (stored && stored->callable) return invoke_value(s, n, field_value(s, v, t), NULL);
+        if (index >= 0 && !f && callable_view_rule(r->fields[index].type))
+            return call_view(s, n, field_value(s, v, t));
         if (index >= 0 && !f)
             error(t, "field '%s' of %s holds %s, not a function value", t->text, record_name(r),
                   type_string(r->fields[index].type));

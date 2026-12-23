@@ -3,7 +3,7 @@
 #include "lean.h"
 #include "quartz.h"
 
-static void prove(Check *s, Node *clause, Token *site) {
+static void prove(Check *s, Node *clause, Token *site, const char *unproven) {
     Instance *owner = s->instance;
     Instance scratch = {
         .function = owner->function, .slots = owner->slots, .arguments = owner->arguments,
@@ -19,7 +19,8 @@ static void prove(Check *s, Node *clause, Token *site) {
     Obligation *goal = allocate(sizeof(Obligation));
     *goal = (Obligation){
         .clause = clause, .site = site, .first = scratch.first, .base = owner->slots, .limit = scratch.slots,
-        .result = result.slot, .reason = s->contract, .budget = check.proof_remaining, .next = owner->proofs
+        .result = result.slot, .reason = s->contract, .unproven = unproven, .budget = check.proof_remaining,
+        .next = owner->proofs
     };
     if (clause->kind == ASSERT && clause->b) {
         goal->quartz = allocate(sizeof(QuartzClause));
@@ -41,7 +42,7 @@ static void clause_at(Check *s, Node *clause, Reason reason, Token *site, bool c
                       Token *failing) {
     Reason previous = s->contract;
     s->contract = reason;
-    if (clause->mode) prove(s, clause, site);
+    if (clause->mode) prove(s, clause, site, violation);
     else {
         bool compound = !constant && compound_condition(clause->a);
         Label *passed = label();

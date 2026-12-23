@@ -265,6 +265,7 @@ void writable(Check *s, Variable *v, Token *t, bool resize) {
     if (v->ref.text_view && !resize) error(t, "string views are immutable; use copy(view)");
     if (v->capture) unsupported(t, "assigning to a captured variable inside a lambda");
     if (v->captured) unsupported(t, format("changing '%s' after a lambda captured it", v->name->text));
+    if (v->generator_capture) error(t, "cannot change '%s' after a stored generator captured it", v->name->text);
     if (v->payload) emit(s, t, READ_BINDING, 0, v->payload, 0, PAYLOAD_USE);
     if (v->owner) writable(s, v->owner, t, true);
     if (v->immutable && (resize || !string(v->ref.type) || v->ref.access == TEXT_READ))

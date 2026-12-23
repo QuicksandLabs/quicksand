@@ -988,8 +988,15 @@ for a, b in ((x, y + z) for x in 1..3 for y in 1..2 for z in [100, 200]) {
 print(n)
 for w in (a + b for a in ["x", "y"] for b in ["1", "2"]) { for c in [1, 2] { if c == 2 { break } }; print(w) }
 """, "10\n20\n40\n60\n1 101\n1 201\n1 102\n2 101\n2 201\n7\nx1\nx2\ny1\ny2\n")
-        self.reject("for v in (x for x in 1..2 for y in 1..2) bound(3) { print(v) }",
-                    "a bound or invariant on a loop over more than one for clause")
+        self.output("""
+scan(int n) {
+    for p in (x * 10 + y for x in 1..2 for y in 1..2) bound(n) { print(p) }
+}
+scan(4)
+match scan(3) { panic(e) => print(e) }
+""", "11\n12\n21\n22\n11\n12\n21\nLoopBoundExceeded\n")
+        self.reject("mut n = 0\nfor v in (x for x in 1..2 for y in 1..2) invariant n >= 0 { n += v }",
+                    "an invariant on a loop over more than one for clause")
 
     def test_eager_comprehensions_consume_generators_in_order(self):
         source = """

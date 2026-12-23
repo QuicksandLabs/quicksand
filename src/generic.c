@@ -309,7 +309,7 @@ static Type require_callable(Check *s, TypeRule *rule, Type type, Token *site) {
         error(site, "%s takes %d argument%s but %s passes %d", name, visible, visible == 1 ? "" : "s",
               bound, signature->count);
     Type args[MAX_ARGS];
-    for (int j = 0; j < f->captures; ++j) args[visible + j] = r->fields[j].type;
+    for (int j = 0; j < f->captures; ++j) args[visible + j] = capture_argument_type(r, j);
     Type *bindings = f->scheme && f->scheme->count ? allocate(f->scheme->count * sizeof(Type)) : NULL;
     for (int j = 0; j < visible; ++j) {
         Param param = f->params[j];

@@ -17,6 +17,7 @@ struct Obligation {
     int base, limit, result;
     unsigned budget;
     Reason reason;
+    const char *unproven;
     bool constant;
     ProofState state, pending;
     Obligation *next;

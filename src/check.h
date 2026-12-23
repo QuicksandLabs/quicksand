@@ -50,7 +50,8 @@ typedef struct Variable {
     Ref ref, entry;
     bool immutable, used, borrowed, parameter, fuel, explicit_mut, changed, output;
     uint8_t collection_access, pin, row_layout;
-    bool released : 1, keywords : 1, expired : 1, pattern_copy : 1, captured : 1, capture : 1, reference : 1;
+    bool released : 1, keywords : 1, expired : 1, pattern_copy : 1, captured : 1, capture : 1, reference : 1,
+         generator_capture : 1;
     unsigned written_at;
     uint8_t atomic;
     uint16_t collection, index, column, payload;
@@ -148,6 +149,7 @@ struct Check {
     Receivers *capture_owners;
     Ref *clause_result;
     Instruction *clause_make;
+    Ref *clause_remaining;
     bool clause_loop;
     Node *sort_key;
     bool sort_reverse;
@@ -277,6 +279,8 @@ void checked_separation(Check *s, Node *test);
 struct Pointer *pointer_call(Check *s, Node *call, Instance *target, Ref *arguments,
                              const uint16_t *origins, bool indirect);
 Ref take_address(Check *s, Node *n);
+bool owned_state(Record *r, int j);
+Type capture_argument_type(Record *r, int j);
 Ref dereference(Check *s, Node *n);
 bool indirect_field(Node *n);
 void pointer_assign(Check *s, Node *n);

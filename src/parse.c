@@ -187,6 +187,76 @@ static void refinement_alias(Parser *p, TypeRule *rule) {
     rule->end = p->at;
 }
 
+static TypeFunction *type_function(Module *module, Token *name) {
+    for (TypeFunction *f = module->type_functions; f; f = f->next)
+        if (is(name, f->name->text)) return f;
+    return NULL;
+}
+
+static Type function_parameter_type(Parser *p, Token **names, Type *types, unsigned count) {
+    for (unsigned j = 0; j < count; ++j) {
+        if (is(p->at, names[j]->text) && (is(ahead(p, 1), ",") || is(ahead(p, 1), ")") ||
+                                          ahead(p, 1)->kind == NAME)) {
+            ++p->at;
+            return types[j];
+        }
+    }
+    return parse_type(p);
+}
+
+static void type_function_alias(Parser *p, TypeRule *rule, TypeFunction *f) {
+    Token *site = p->at++;
+    expect(p, "(");
+    Parser header = *p;
+    header.at = f->params;
+    Token *names[MAX_ARGS];
+    Type generics[MAX_ARGS];
+    unsigned count = 0;
+    RefinementScope *scope = allocate(sizeof(RefinementScope));
+    scope->names = allocate(MAX_ARGS * sizeof(Token *));
+    scope->values = allocate(MAX_ARGS * sizeof(Node *));
+    scope->types = allocate(MAX_ARGS * sizeof(Type));
+    while (!is(header.at, ")")) {
+        if (count + scope->count) {
+            expect(&header, ",");
+            if (!take(p, ",")) error(p->at, "'%s' needs more arguments", site->text);
+        }
+        if (count + scope->count == MAX_ARGS) error(header.at, "too many parameters");
+        if (take(&header, "generic")) {
+            names[count] = name(&header, false);
+            generics[count++] = parse_type(p);
+            continue;
+        }
+        Type type = function_parameter_type(&header, names, generics, count);
+        if (!integer(type) && !floating(type) && !string(type) && unqualified(type) != BOOL)
+            unsupported(header.at, "a comptime type function parameter of this type");
+        scope->types[scope->count] = type;
+        scope->names[scope->count] = name(&header, false);
+        scope->values[scope->count++] = expression(p, 1);
+    }
+    if (!is(p->at, ")")) error(p->at, "too many arguments for '%s'", site->text);
+    ++p->at;
+    Parser body = *p;
+    body.at = f->body;
+    expect(&body, "{");
+    expect(&body, "return");
+    for (Token *t = body.at + 1; t < f->end && !one_of(t, "where }"); ++t)
+        for (unsigned j = 0; j < count; ++j)
+            if (is(t, names[j]->text)) unsupported(t, "a comptime type function result built from a generic parameter");
+    Type base = function_parameter_type(&body, names, generics, count);
+    rule->types = allocate(sizeof(Type));
+    rule->types[0] = base;
+    rule->count = 1;
+    if (is(body.at, "where") || rule->distinct) {
+        refinement_alias(&body, rule);
+        record(rule->types[0])->refinement_scope = scope;
+    } else if (scope->count) {
+        error(body.at, "a comptime type function without a where clause cannot use value parameters");
+    }
+    if (!is(body.at, "}") || body.at + 1 != f->end) error(body.at, "a comptime type function body is one return");
+    rule->end = p->at;
+}
+
 static void resolve_alias(Parser *p, TypeRule *rule) {
     if (rule->end || rule->kind != TYPE_LIST) return;
     if (rule->resolving) error(rule->name, "cyclic type alias '%s'", rule->name->text);
@@ -196,8 +266,12 @@ static void resolve_alias(Parser *p, TypeRule *rule) {
     alias.at = rule->name + 1;
     alias.function = NULL;
     expect(&alias, "=");
-    type_choices(&alias, rule, type_list_group(&alias));
-    if (is(alias.at, "where") || rule->distinct) refinement_alias(&alias, rule);
+    TypeFunction *f = alias.at->kind == NAME && is(ahead(&alias, 1), "(") ? type_function(p->module, alias.at) : NULL;
+    if (f) type_function_alias(&alias, rule, f);
+    else {
+        type_choices(&alias, rule, type_list_group(&alias));
+        if (is(alias.at, "where") || rule->distinct) refinement_alias(&alias, rule);
+    }
     if (!boundary(&alias)) error(alias.at, "expected a type list or a type alias");
     --p->depth;
     rule->resolving = false;
@@ -329,7 +403,7 @@ static Type base_type(Parser *p) {
         int count = 0;
         do {
             if (count == MAX_ARGS) error(p->at, "too many tuple fields");
-            Type type = parse_type(p);
+            Type type = function_type_ahead(p, p->at) ? function_view(p) : parse_type(p);
             if (type == VOID) error(t, "void tuple element");
             fields[count].type = type;
             if (p->at->kind == NAME) fields[count].name = name(p, false);
@@ -875,7 +949,9 @@ static bool named_allocator(Parser *p) {
 
 static bool lambda_header(Parser *p) {
     Token *open = p->at;
-    if (!is(open, "(") || open == p->module->tokens.data || !one_of(open - 1, "= ( , [ return")) return false;
+    if (!is(open, "(") || open == p->module->tokens.data || !one_of(open - 1, "= ( , [ return move")) return false;
+    if (is(open - 1, "move") && (open - 1 == p->module->tokens.data || !one_of(open - 2, "= ( , [ return")))
+        return false;
     int depth = 0, braces = 0;
     bool has_default = false;
     Token *close = open;
@@ -897,13 +973,14 @@ static bool lambda_header(Parser *p) {
            last->kind == STRING || last->kind == CHARACTER || (has_default && !braces && one_of(last, ") ] }"));
 }
 
-static Node *lambda(Parser *p) {
+static Node *lambda(Parser *p, bool moves) {
     Token *open = p->at;
     Function *owner = p->function;
     Function *f = allocate(sizeof(Function));
     f->module = p->module;
     f->start = open;
     f->owner = owner;
+    f->moves_captures = moves;
     f->name = allocate(sizeof(Token));
     *f->name = *open;
     f->name->kind = NAME;
@@ -941,7 +1018,12 @@ static Node *lambda(Parser *p) {
 
 static Node *primary(Parser *p) {
     Token *t = p->at;
-    if (lambda_header(p)) return lambda(p);
+    if (is(t, "move") && is(ahead(p, 1), "(")) {
+        ++p->at;
+        if (lambda_header(p)) return lambda(p, true);
+        --p->at;
+    }
+    if (lambda_header(p)) return lambda(p, false);
     if (is(t, "new") && ((ahead(p, 1)->kind == NAME && is(ahead(p, 2), "{")) || named_allocator(p))) {
         ++p->at;
         Node *n = node(NEW_NODE, t);
@@ -2905,6 +2987,25 @@ static void collect_types(Parser *p) {
             if (start != p->at && is(start - 1, "private")) --start;
             declare_type_rule(p->module, t + 1, TYPE_LIST, start, last)->distinct = distinct;
             t = last;
+        } else if (is(t, "comptime") && t + 2 < p->end && t[1].kind == NAME && is(t + 2, "(") &&
+                   (t == p->at || t->newline || one_of(t - 1, "; }"))) {
+            Token *close = after_parentheses(t + 2, p->end);
+            if (!close || close + 1 >= p->end || !is(close, "type") || !is(close + 1, "{")) continue;
+            Token *last = close + 1;
+            int level = 1;
+            while (level && last + 1 < p->end) {
+                ++last;
+                if (is(last, "{")) ++level;
+                if (is(last, "}")) --level;
+            }
+            if (level) error(t, "unclosed comptime type function");
+            for (TypeFunction *other = p->module->type_functions; other; other = other->next)
+                if (is(other->name, t[1].text)) error(t + 1, "duplicate comptime type function '%s'", t[1].text);
+            TypeFunction *f = allocate(sizeof(TypeFunction));
+            *f = (TypeFunction){.name = t + 1, .params = t + 3, .body = close + 1, .end = last + 1,
+                                .next = p->module->type_functions};
+            p->module->type_functions = f;
+            t = last;
         } else if (is(t, "interface") && is(t + 2, "{")) {
             Token *start = t;
             if (t != p->at && one_of(t - 1, "explicit sealed unsafe")) --start;
@@ -2938,7 +3039,7 @@ static void collect_types(Parser *p) {
 
 static void add_field(Parser *p, Record *r, bool hidden) {
     if (r->count == MAX_ARGS) error(p->at, "too many fields");
-    Type type = parse_type(p);
+    Type type = function_type_ahead(p, p->at) ? function_view(p) : parse_type(p);
     if (type == VOID) error(p->at, "void record field");
     Function *owner = generic_record(r) ? p->function : NULL;
     uint32_t shape = string(type) && is(p->at, "[") ? declared_shape(p, owner) : 0;
@@ -3372,6 +3473,11 @@ Module *parse(Program *program, char *path, Token *site) {
             *cell = (AtomicCell){.name = subject, .value = n->a, .type = n->type, .next = m->atomics};
             m->atomics = cell;
             terminate(p);
+        } else if (is(p->at, "comptime") && ahead(p, 1)->kind == NAME && is(ahead(p, 2), "(") &&
+                   type_function(m, ahead(p, 1))) {
+            p->at = type_function(m, ahead(p, 1))->end;
+            terminate(p);
+            subject = NULL;
         } else if ((is(p->at, "distinct") && is(ahead(p, 1), "type")) ||
                    (is(p->at, "type") && ahead(p, 1)->kind == NAME)) {
             if (take(p, "distinct") && ahead(p, 1)->kind != NAME) error(p->at, "expected a type name");

@@ -39,6 +39,10 @@ static void describe_cells(Token *site, RowLeaf *leaves, Field field, unsigned c
         *leaves = (RowLeaf){type, (uint16_t)column, (uint16_t)offset, field.shape};
         return;
     }
+    if (r->view_of && callable_view_rule(type)) {
+        *leaves = (RowLeaf){type, (uint16_t)column, (uint16_t)offset, 0};
+        return;
+    }
     if (r->tag_type || r->view_of || r->capability || r->destroyers)
         unsupported(site, "union, borrowed or linear values inside collection rows");
     if (!r->count) *leaves = (RowLeaf){U8, (uint16_t)column, (uint16_t)offset, 0};

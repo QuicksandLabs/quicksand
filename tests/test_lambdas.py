@@ -785,11 +785,9 @@ print(keep((v) { return v * 2 }))
              "cannot convert double to int implicitly"),
             ("run(fn(str) -> str f) { return f(\"a\") }\nprint(run((s) { return s * 2 }))",
              "add 'err' to its result"),
-            ("dataclass Box {\n    fn(int) -> int f\n}\nprint(1)",
-             "a function type outside a parameter, result, local binding or list element"),
             ("fn(int) -> int make(int k) { return (v) { return v * 1.5 + k } }\nprint(make(1)(1))",
              "the lambda at 1:37 returns double but fn(int) -> int requires int"),
-            ("run((int, fn(int) -> int) pair) { return 1 }\nprint(1)",
+            ("run(dict(str, fn(int) -> int) table) { return 1 }\nprint(1)",
              "a function type outside a parameter, result, local binding or list element"),
             ("run(fn(int) -> int * f) { return 1 }\nprint(1)", "a pointer result in a function type"),
         ]:
@@ -1677,7 +1675,7 @@ class NestedFunctionTypes(CompilerCase):
             ("dbl(double v) { return v * 2 }\n" + use + "print(use((b) { return dbl }))",
              "'dbl' returns double but fn(int) -> int panic requires int"),
             ("let k = 2\nlet fn(bool) -> fn(int) -> int panic d = (b) { return (v) { return v + k } }\nprint(d(true)(4))",
-             "returning a function value that captures variables"),
+             "returning or storing a function value that captures variables"),
             ("inc(int v) { return v + 1 }\nrun(fn(fn(int) -> int, int) -> int h) { return h(inc, 1) }\n"
              "print(run((g, x) { return g(x) }))",
              "'inc' can propagate an outcome that fn(int) -> int does not declare, add 'panic' to its result"),
@@ -2339,3 +2337,198 @@ class CallableFields(CompilerCase):
             images.append((self.work / "main").read_bytes())
         self.assertEqual(images[0], images[1])
         self.assertEqual(images[0], images[2])
+
+
+MOVE_CLOSURES = """
+dataclass Point { int x; int y }
+
+counter(int start) {
+    mut n = start
+    return move () {
+        n += 1
+        return n
+    }
+}
+
+fn() -> int panic stepper(int start) {
+    mut n = start
+    return move () {
+        n += 10
+        return n
+    }
+}
+
+walker(int step) {
+    mut p = Point(0, 0)
+    return move (int dx) {
+        p.x += dx * step
+        p.y += 1
+        return p.x + p.y
+    }
+}
+
+apply_twice(f, x) { return f(f(x)) }
+
+use(fn(int) -> int panic f) { return f(1) }
+
+run() {
+    mut c = counter(0)
+    mut d = c
+    print(c(), c(), d(), c())
+    mut s = stepper(5)
+    print(s(), s())
+    mut w = walker(10)
+    print(w(1), w(2), w(0))
+    let k = 5
+    mut acc = 0
+    mut add = move (int v) {
+        acc += v + k
+        return acc
+    }
+    print(add(1), add(2), acc, apply_twice(add, 1), add(0))
+    print(use(move (int v) { return v + k }))
+}
+
+run()
+"""
+
+
+class MoveClosures(CompilerCase):
+    def test_move_closures_own_and_update_their_captures(self):
+        expected = "1 2 1 3\n15 25\n11 32 33\n6 13 0 43 18\n6\n"
+        self.output(MOVE_CLOSURES, expected)
+        self.command("fmt")
+        self.assertIn("return move (int dx) {", self.path.read_text())
+        self.command("fmt", "--check")
+        self.assertEqual(self.command("run").stdout, expected.encode())
+
+    def test_rejections(self):
+        make = "counter() {\n    mut n = 0\n    return move () {\n        n += 1\n        return n\n    }\n}\n"
+        for source, message in [
+            (make + "let c = counter()\nprint(c())", "calling 'c' changes the values its move closure owns"),
+            (make + "print(counter()())", "calling a move closure that changes what it captured other than through"),
+            (make + "mut fn() -> int panic f = counter()\nprint(f())",
+             "a function type for a move closure that changes what it captured"),
+            ("f() {\n    let n = 0\n    mut g = move () { n += 1; return n }\n    print(g())\n}\nf()",
+             "cannot change immutable binding 'n'"),
+            ("f() {\n    mut n = 0\n    mut g = move () { n += 1; return n }\n    n = 4\n    print(g())\n}\nf()",
+             "changing 'n' after a lambda captured it"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
+
+
+FUNCTION_FIELDS = """
+dataclass Button { str label; fn(int) -> int panic on_click }
+dataclass Panel { Button ok; Button cancel; int clicks }
+
+inc(int v) { return v + 1 }
+
+make(str name) { return Button(name, (v) { return v * 2 }) }
+
+press(Button b, int v) { return b.on_click(v) }
+
+run() {
+    mut b = Button("plus", inc)
+    print(press(b, 4), make("dbl").on_click(5))
+    b.on_click = (v) { return v - 100 }
+    print(b.on_click(1))
+    mut p = Panel(b, make("no"), 0)
+    p.clicks += p.ok.on_click(200) + p.cancel.on_click(3)
+    print(p.clicks, p.ok.label)
+    p.cancel = Button("again", inc)
+    print(p.cancel.on_click(1))
+}
+
+run()
+"""
+
+
+class FunctionFields(CompilerCase):
+    def test_records_hold_and_call_function_values(self):
+        expected = "5 10\n-99\n106 plus\n2\n"
+        self.output(FUNCTION_FIELDS, expected)
+        self.command("fmt")
+        self.assertIn("str label; fn(int) -> int panic on_click", self.path.read_text())
+        self.command("fmt", "--check")
+        self.assertEqual(self.command("run").stdout, expected.encode())
+
+    def test_lists_of_records_with_function_fields(self):
+        self.output("""
+dataclass Op { str name; fn(int, int) -> int panic run; int weight }
+dataclass Slot { Op op; bool on }
+
+add(int a, int b) { return a + b }
+sub(int a, int b) { return a - b }
+
+total(list(Op) ops, int a, int b) {
+    mut t = 0
+    for op in ops { t += op.run(a, b) * op.weight }
+    return t
+}
+
+main_run() {
+    mut list(Op) ops = [Op("add", add, 1), Op("sub", sub, 2)]
+    ops.append(Op("mul", (a, b) { return a * b }, 3))
+    print(total(ops, 5, 3))
+    ops[0].run = (a, b) { return 100 }
+    ops[1] = Op("max", (a, b) { return a if a > b else b }, 1)
+    print(total(ops, 5, 3), ops[2].name, ops[2].weight, ops[2].run(2, 2))
+    mut by_weight = copy(ops)
+    by_weight.sort(key=(o) { return o.weight })
+    for o in by_weight { print(o.name, o.run(7, 2)) }
+    let last = ops.pop()
+    print(last.name, last.run(3, 3), ops.len())
+    mut list(Slot) slots = [Slot(Op("s", sub, 1), true)]
+    slots.append(Slot(ops[0], false))
+    for s in slots { print(s.op.name, s.op.run(9, 4), s.on) }
+    let head = ops[0:1]
+    print(head[0].run(1, 1))
+    let list(list(Op)) grid = [ops, [Op("z", add, 0)]]
+    print(grid[1][0].run(20, 22), grid[0][1].name)
+}
+
+main_run()
+""", "57\n150 mul 3 4\nadd 100\nmax 7\nmul 14\nmul 9 2\ns 5 true\nadd 100 false\n100\n42 max\n")
+
+    def test_rejections(self):
+        button = "dataclass B { fn(int) -> int panic f }\n"
+        for source, message in [
+            (button + "b = B((v) { return v })\nprint(b)", "cannot print a function value"),
+            (button + "b = B((v) { return v })\nprint(b == b)", "function values cannot be compared"),
+            (button + "b = B((v) { return v })\nprint(f\"{b}\")", "cannot format a dynamic view"),
+            (button + "f(int k) {\n    let b = B((v) { return v + k })\n    print(b.f(1))\n}\nf(2)",
+             "returning or storing a function value that captures variables"),
+            (button + "b = B((v) { return v })\nprint(b.f(true))", "bool"),
+        ]:
+            with self.subTest(source=source):
+                self.reject(source, message)
+
+
+TUPLE_FUNCTIONS = """
+inc(int v) { return v + 1 }
+
+run((str, fn(int) -> int panic) pair, int v) { return pair.1(v) }
+
+(str, fn(int) -> int panic) pick(bool up) {
+    if up { return ("up", inc) }
+    return ("down", (v) { return v - 1 })
+}
+
+print(run(("a", inc), 4))
+let (str, fn(int) -> int panic) t = pick(false)
+print(t.0, t.1(10))
+let name, f = pick(true)
+print(name, f(10))
+let list((str, fn(int) -> int panic)) all = [pick(true), pick(false), ("same", (v) { return v })]
+for n, g in all {
+    let h = g
+    print(n, g(0), h(5))
+}
+for p in all { print(p.0, p.1(1)) }
+"""
+
+
+class TupleFunctions(CompilerCase):
+    def test_tuples_hold_function_values(self):
+        self.output(TUPLE_FUNCTIONS, "5\ndown 9\nup 11\nup 1 6\ndown -1 4\nsame 0 5\nup 2\ndown 0\nsame 1\n")
