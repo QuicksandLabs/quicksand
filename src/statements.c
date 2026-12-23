@@ -466,6 +466,8 @@ static void assignment(Check *s, Node *n) {
         var->row_layout = v.shape ? 0 : n->row_layout;
         if (string(binding.type)) {
             if (v.text_view && n->text_access) error(name, "string views are immutable; use copy(view)");
+            if (v.text_view && declared && !text_view_type(declared))
+                error(name, "string view cannot initialize a whole string binding; use a view type or copy(view)");
             if ((n->mode == 3 || (var->immutable && n->mode != 1)) && n->text_access)
                 error(name, "constant string cannot be mutable or growable");
             var->ref.access = v.text_view ? TEXT_READ :

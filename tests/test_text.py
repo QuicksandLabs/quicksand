@@ -339,7 +339,10 @@ noinline demo(str a, str b) {
 demo("a","bc")
 """
         self.reject(source, "string view cannot replace a whole string binding")
+        self.reject(source.replace("mut str other = a\n    other = view", "let str other = view"),
+                    "string view cannot initialize a whole string binding")
         self.output(source.replace("other = view", "other = copy(view)"), "bc\n")
+        self.output(source.replace("mut str other = a\n    other = view", "let str_view other = view"), "bc\n")
 
     def test_access_qualifiers(self):
         self.output("""
