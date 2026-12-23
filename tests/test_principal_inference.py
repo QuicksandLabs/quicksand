@@ -72,6 +72,28 @@ print(step(Add(),5),step(Sub(),7),step(End(),99))
         self.source(f"choose(uint64 n) {{ goto [{', '.join(labels)}][n]\n{arms}\n}}\nprint(choose(0),choose(366))")
         self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"1234 1600\n")
 
+    def test_comptime_expression_has_no_runtime_evaluation_effects(self):
+        source = """
+tile() { return comptime isqrt(target.cache.l2.size / (3 * sizeof(float))) }
+dynamic() { return cpu.here.page.size + cpu.page.size }
+main() { print(tile(), dynamic()) }
+"""
+        self.source(source)
+        for cpu, tile in (("zen5", 295), ("generic", 104), ("icelake", 209), ("alderlake", 330)):
+            with self.subTest(cpu=cpu):
+                expected = f"{tile} 8192\n".encode()
+                self.assertEqual(self.command("run", "--require-algebraic-result", "--cpu=" + cpu).stdout, expected)
+                self.command("build", "--no-type-seed", "--no-cache", "--cpu=" + cpu)
+                reference = (self.work / "main").read_bytes()
+                self.command("build", "--require-algebraic-result", "--no-cache", "--cpu=" + cpu)
+                self.assertEqual(reference, (self.work / "main").read_bytes())
+        report = self.report(source, "tile").stdout
+        self.assertIn(b"uint64", report)
+        self.assertNotIn(b"effects", report)
+        self.assertNotIn(b"reasons", report)
+        self.source("bad(int n) { return comptime n+1 }\nprint(bad(1))")
+        self.assertIn(b"deterministic constant", self.command("check", status=1).stderr)
+
     def test_vector_lane_types_arithmetic_masks_and_intrinsics_infer(self):
         self.source("""
 work(float4 a, float4 b) {

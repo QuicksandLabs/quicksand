@@ -1715,6 +1715,16 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         type_effect_add(s->solver, scope->effects, 0, true);
         return result;
     }
+    case COMPTIME: {
+        // Type the expression through the same algebraic constraints, but
+        // do not attach its evaluation effects to the runtime body. The
+        // deterministic constant evaluator subsequently proves the value
+        // and rejects any operation or failure that cannot be folded.
+        PrincipalScope evaluation = *scope;
+        evaluation.effects = type_effect_row(s->solver, n->token);
+        evaluation.early_return = NULL;
+        return expression_type(s, &evaluation, n->a, depth + 1);
+    }
     case MEASURE: {
         TypeTermId operand;
         Type type = n->type;
