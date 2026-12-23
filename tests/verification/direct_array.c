@@ -26,6 +26,18 @@ int main(void) {
         assert(payload <= bytes && bytes - payload < 16 && bytes % 16 == 0 && bytes <= MAX_STACK);
         assert((payload + 7) / 8 * 8 <= bytes);
         if (index < count) assert(index * width + width <= payload);
+        // A relative negative index is represented as a machine word.
+        // Valid distances map back into the payload; an excessive distance
+        // remains a high unsigned value and fails the same bounds check.
+        size_t distance = nondet_size_t();
+        if (distance > 0 && distance <= SIZE_MAX / 2 + 1) {
+            size_t effective = (size_t)(((__uint128_t)SIZE_MAX + 1 - distance + count) & SIZE_MAX);
+            if (distance <= count) {
+                assert(effective == count - distance);
+                assert(effective < count);
+                assert(effective * width + width <= payload);
+            } else assert(effective >= count);
+        }
     }
 #else
     size_t width = nondet_size_t();

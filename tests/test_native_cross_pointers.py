@@ -63,6 +63,55 @@ update(&row)
 print(row.g0.f0, row.g0.f1, row.g6.f38, row.g6.f39, *last(&row))
 """, "7 1 278 290 290\n")
 
+    def test_fixed_array_element_addresses(self):
+        self.source("""
+noinline inc(int8 *p, int8 x) { *p += x; return *p }
+noinline int8 *forward(int8 *p) { return p }
+noinline read(const int8 *p) { return *p }
+noinline work(int n,int8 x) {
+    int8 a[5]=[-1,2,-3,4,5]
+    p=&a[n]
+    before=read(p)
+    after=inc(forward(p),x)
+    print(before,after,a[n],a[0],a[1],a[4],p==&a[n],p==&a[3],sizeof(p))
+    return after
+}
+work(2,7)
+work(3,-2)
+match work(7,1) { ok(v) => print(v) panic(e) => print(e) }
+match work(-1,1) { ok(v) => print(v) panic(e) => print(e) }
+noinline f64(double *p, double v) { *p = v; return *p }
+noinline unsigned_write(uint16 *p,uint16 v) { *p = v; return *p }
+noinline bit(bool *p) { *p = !*p; return *p }
+noinline other(int n,double value) {
+    double a[3]=[1.25,2.5,3.75]
+    uint16 b[3]=[1,65535,3]
+    bool c[3]=[true,false,true]
+    print(f64(&a[n],value),a[0],a[2],unsigned_write(&b[n],513),b[0],b[2],bit(&c[n]),c[0],c[2])
+    print(unsigned_write(&b[-1],65500),b[2])
+}
+other(1,9.5)
+""")
+        expected = (b"-3 4 4 -1 2 5 true false 8\n4 2 2 -1 2 5 true true 8\n"
+                    b"OutOfBounds\nOutOfBounds\n9.5 1.25 3.75 513 1 3 true true true\n65500 65500\n")
+        self.assertEqual(self.command("run").stdout, expected)
+        for target in TARGETS:
+            with self.subTest(target=target):
+                image, listing = self.build(target, "--asm", "--no-cache")
+                self.assertEqual(self.build(target)[0], image)
+                self.expect(target, expected)
+                lower = self.command("lower", "--target=" + target).stdout
+                self.assertIn(b"one-word native cell address, no projection descriptor", lower)
+                self.assertIn(b"direct native cell access", lower)
+                self.assertNotIn(b"rt_project", listing)
+
+    def test_fixed_array_borrow_cannot_escape(self):
+        self.source("bad(int n) { int a[3]=[1,2,3]; return &a[n] }")
+        for target in TARGETS:
+            with self.subTest(target=target):
+                result = self.command("check", "--target=" + target, status=1)
+                self.assertIn(b"cannot return a pointer into local value", result.stderr)
+
     def reject_storage(self, program):
         self.source(program)
         for target in TARGETS:

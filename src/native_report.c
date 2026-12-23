@@ -401,6 +401,13 @@ const char *native_decision(Program *p, Instruction *op) {
             return NULL;
         case REDUCE:
             return (instruction_type(op->imm) & LIST) ? "direct fixed-array integer reduction" : NULL;
+        case POINTER_VIEW:
+            if (!op->contract && op->cell_extent && op->cell_extent <= 8)
+                return "one-word native cell address, no projection descriptor";
+            return NULL;
+        case POINTER_GET: case POINTER_SET:
+            return op->cell_type ? "direct native cell access" : NULL;
+        case POINTER_EQUAL: return "compare native addresses";
         case VIEW:
             if (wide_string(instruction_type(op->imm))) return "UTF-16 view, check surrogate boundaries";
             if (unqualified(instruction_type(op->imm)) == UTF8) return "UTF-8 view, check code point boundaries";

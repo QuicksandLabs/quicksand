@@ -197,16 +197,12 @@ static void fixed_array_storage(Risc *e, RFunction *f, Instruction *op) {
     }
 }
 
-static void fixed_array_index(Risc *e, RFunction *f, Instruction *op) {
-    bool store = op->op == SET;
-    int source = store ? op->dst : op->a;
-    RSlot array = f->slots[source];
-    Type item = element(array.array_type);
-    unsigned width = element_bytes(item);
+static void fixed_array_position(Risc *e, RFunction *f, Instruction *op,
+                                 RSlot array, unsigned width, bool relative) {
     RRegister index = r_read(e, f, op->b, 0, RR_T0);
-    if ((op->imm & RELATIVE) || (op->reasons & (1u << P_INDEX))) {
+    if (relative || (op->reasons & (1u << P_INDEX))) {
         r_load(e, RR_T1, array.array_count);
-        if (op->imm & RELATIVE) {
+        if (relative) {
             r_binary(e, ADD, RR_T0, index, RR_T1);
             index = RR_T0;
         }
@@ -220,6 +216,20 @@ static void fixed_array_index(Risc *e, RFunction *f, Instruction *op) {
     }
     r_step(e, RR_T3, RR_SP, (int)array.offset);
     r_binary(e, ADD, RR_T3, RR_T3, index);
+}
+
+static void fixed_array_index(Risc *e, RFunction *f, Instruction *op) {
+    bool store = op->op == SET, address = op->op == POINTER_VIEW;
+    RSlot array = f->slots[store ? op->dst : op->a];
+    Type item = element(array.array_type);
+    unsigned width = element_bytes(item);
+    bool relative = (op->imm & (address ? UINT64_C(0x80000000) : RELATIVE)) != 0;
+    fixed_array_position(e, f, op, array, width, relative);
+    if (op->op == CHECK_INDEX) return;
+    if (address) {
+        r_write(e, f, op->dst, 0, RR_T3);
+        return;
+    }
     if (store) {
         r_memory(e, false, width, r_read(e, f, op->a, 0, RR_T2), RR_T3, 0);
         return;
@@ -227,6 +237,27 @@ static void fixed_array_index(Risc *e, RFunction *f, Instruction *op) {
     RRegister dst = r_destination(f, op->dst, RR_T2);
     r_memory(e, true, width, dst, RR_T3, 0);
     if (integer(item) && !unsigned_type(item) && width < 8) r_extend(e, dst, dst, width * 8, false);
+    r_write(e, f, op->dst, 0, dst);
+}
+
+static void fixed_cell(Risc *e, RFunction *f, Instruction *op) {
+    RRegister dst = r_destination(f, op->dst, RR_T2);
+    if (op->op == POINTER_EQUAL) {
+        RRegister a = r_read(e, f, op->a, 0, RR_T0);
+        RRegister b = r_read(e, f, op->b, 0, RR_T1);
+        r_set(e, op->imm ? RC_NE : RC_EQ, dst, a, b);
+    } else {
+        unsigned width = element_bytes(op->cell_type);
+        if (op->op == POINTER_SET) {
+            RRegister base = r_read(e, f, op->dst, 0, RR_T0);
+            r_memory(e, false, width, r_read(e, f, op->a, 0, RR_T1), base, 0);
+            return;
+        }
+        RRegister base = r_read(e, f, op->a, 0, RR_T0);
+        r_memory(e, true, width, dst, base, 0);
+        if (integer(op->cell_type) && !unsigned_type(op->cell_type) && width < 8)
+            r_extend(e, dst, dst, width * 8, false);
+    }
     r_write(e, f, op->dst, 0, dst);
 }
 
@@ -393,7 +424,8 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
         if (f->slots[op->a].array_count) fixed_array_index(e, f, op);
         else index_text(e, f, op);
         break;
-    case SET: fixed_array_index(e, f, op); break;
+    case SET: case POINTER_VIEW: fixed_array_index(e, f, op); break;
+    case POINTER_GET: case POINTER_SET: case POINTER_EQUAL: fixed_cell(e, f, op); break;
     case REDUCE: fixed_array_reduce(e, f, op); break;
     case POINTER_ADDRESS: case POINTER_OFFSET: case POINTER_LOAD: case POINTER_STORE:
         pointer(e, f, op);

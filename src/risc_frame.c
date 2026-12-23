@@ -35,7 +35,8 @@ static bool plain_group(Type type) {
 static bool basic(Type type) {
     type = unit_storage(type);
     if (record(type) && record(type)->callable) return !record(type)->count;
-    if (pointer_type(type)) return !(type & INDEX_POINTER) && plain_group(pointee(type));
+    if (pointer_type(type))
+        return type & INDEX_POINTER ? scalar_word(pointee(type)) : plain_group(pointee(type));
     return scalar_word(type) || string(type);
 }
 
@@ -167,6 +168,27 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         }
         break;
     }
+    case POINTER_VIEW: {
+        RSlot source = f->slots[op->a];
+        if (!source.array_count || op->contract || op->scratch ||
+            source.array_type != (Type)(op->imm & ~UINT64_C(0x80000000)) ||
+            op->cell_extent != element_bytes(element(source.array_type)))
+            r_unsupported(e, op->token, "this indexed pointer origin");
+        break;
+    }
+    case POINTER_GET: case POINTER_SET:
+        if (!op->cell_type || !scalar_word(op->cell_type) || op->imm || op->scratch)
+            r_unsupported(e, op->token, "this indexed pointer cell");
+        if (op->op == POINTER_SET) {
+            note(f, op->dst);
+            note(f, op->a);
+            // Direct scalar cell stores cannot allocate or fail.
+            if (op->reasons & ~(1u << E_MEMORY))
+                r_unsupported(e, op->token, "this indexed pointer store failure");
+            return;
+        }
+        break;
+    case POINTER_EQUAL: break;
     case POINTER_LOAD: case POINTER_OFFSET: case POINTER_STORE:
         if (op->imm > INT32_MAX / 8) fatal("invalid pointer field offset");
         break;
