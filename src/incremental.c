@@ -1111,6 +1111,7 @@ static void instance_shape(Program *p, Instance *i) {
     if (i->accounted_calls) hash_string(&h, "accounted-native-calls");
     if (i->static_stack) hash_string(&h, "closed-static-stack-unaccounted-native");
     if (i->typed_register_result) hash_string(&h, "typed-register-result-forward");
+    if (i->typed_managed_register_result) hash_string(&h, "managed-native-register-result");
     if (i->task_word_packet) hash_string(&h, "scalar-task-word-packet");
     if (i->typed_register_arguments) hash_string(&h, "typed-register-arguments");
     if (i->typed_register_arguments) hash_bytes(&h, &i->typed_register_arguments, sizeof(i->typed_register_arguments));

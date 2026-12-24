@@ -600,7 +600,7 @@ static bool register_cell_leaf(const Instance *i) {
 }
 
 static bool saved_result_register(Instance *i, bool leaf) {
-    return (!i->typed_register_result || (i->typed_plain_packet && !leaf)) && !i->outcome_leaf;
+    return (!i->typed_register_result || ((i->typed_plain_packet || i->typed_managed_register_result) && !leaf)) && !i->outcome_leaf;
 }
 
 static unsigned frame_header(Instance *i, bool leaf) {
@@ -1066,7 +1066,7 @@ static unsigned native_loop_alignment(const Instruction *head) {
 // sequence of native-frame drops cannot run cleanup or be entered separately.
 static Instruction *forwarded_register_finish(Encoder *e, Instruction *op) {
     if (e->coverage || e->reporting || e->function->preserve_ymm ||
-        !e->function->typed_register_result || e->function->typed_plain_packet || op->op != INVOKE ||
+        !e->function->typed_register_result || (e->function->typed_plain_packet || e->function->typed_managed_register_result) || op->op != INVOKE ||
         !op->callee->typed_register_result || op->dispatch || op->tail || op->pins ||
         op->inactive || op->profile || !op->dst || e->function->storage[op->dst].reg) return NULL;
     Instruction *next = op->next;
@@ -1612,7 +1612,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     bool view_span = op->op == GET && !op->pins && e->function->storage[op->a].view_list_home &&
                      e->function->storage[op->dst].text_home == TEXT_HOME_SPAN;
-    if (op->op == FINISH && e->function->typed_plain_packet && e->function->typed_register_result) {
+    if (op->op == FINISH && (e->function->typed_plain_packet || e->function->typed_managed_register_result) && e->function->typed_register_result) {
         if (!op->a || e->function->results != 1)
             fatal("invalid native register result");
         // A full frame keeps the result in a callee-saved register
@@ -4605,7 +4605,7 @@ static void function(Encoder *e, Instance *i) {
             } else helper(e, e->cleanup ? rt_leave : rt_leave_plain);
         }
         typed_outcome_exit(e, i);
-        if (i->typed_plain_packet && i->typed_register_result)
+        if ((i->typed_plain_packet || i->typed_managed_register_result) && i->typed_register_result)
             encode(e, 0x4c, 0x89, 0xea); // mov rdx, r13
     }
     adjust_frame(e, leaf ? frame + header : frame, false);

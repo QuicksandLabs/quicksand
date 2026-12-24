@@ -187,6 +187,65 @@ int main(void) {
                        cwd=self.work, check=True, timeout=15)
         subprocess.run([self.work / "packets"], check=True, timeout=5)
 
+    def test_managed_argument_full_frame_register_result(self):
+        self.source("""
+noinline measure(list(int) xs, int index) heap(0,static) { return xs[index]+xs.len() }
+noinline length(str text, int n) heap(4096) { tmp = "x"*n; return text.len()+tmp.len() }
+xs = [37,42]
+print(measure(xs,0), length("abc",2),xs)
+match measure(xs,2) { panic(e) => print(e) }
+match length("abc",100000) { err(e) => print(e) }
+print(measure(xs,1),length("a",3))
+""")
+        report = self.command("lower").stdout
+        for name in (b"measure",b"length"):
+            self.assertRegex(report, rb"noinline " + name + rb", typed argument frame ABI[^\n]*, register scalar result")
+            code = self.code(name.decode())
+            self.assertIn("mov rdx, r13", code)
+            self.assertNotIn("<rt_result>", code)
+        self.command("build", "--no-cache")
+        image = (self.work / "main").read_bytes()
+        self.command("build", "-j4")
+        self.assertEqual(image, (self.work / "main").read_bytes())
+        self.assertEqual(self.command("run").stdout, b"39 5 [37, 42]\nOutOfBounds\nOutOfMemory\n44 4\n")
+        if not shutil.which("cc"):
+            return
+        self.native_entries({name: int(self.code(name).split()[0],16) for name in ("measure","length")})
+        (self.work / "managed.c").write_text("""
+#include "runtime.h"
+#include <assert.h>
+#include <stddef.h>
+#include <string.h>
+typedef struct { unsigned status; uint64_t bits; } NativeResult;
+_Static_assert(sizeof(NativeResult)==16 && offsetof(NativeResult,bits)==8,"register result");
+extern NativeResult measure(State *, void *, const uint64_t *);
+extern NativeResult length(State *, void *, const uint64_t *);
+int main(void) {
+    State s = {.limit=MAX_HEAP,.stack_limit=MAX_STACK};
+    int32_t xs[]={37,42};
+    uint64_t packet[]={(uintptr_t)xs,2,0};
+    NativeResult r=measure(&s,0,packet);
+    assert(r.status==OK && r.bits==39 && !s.stack && !s.heap && !s.frame);
+    packet[2]=2;
+    r=measure(&s,0,packet);
+    assert(r.status==PANIC && s.problem==P_INDEX && !s.stack && !s.heap && !s.frame);
+    assert(xs[0]==37 && xs[1]==42 && packet[0]==(uintptr_t)xs && packet[1]==2);
+    s=(State){.limit=MAX_HEAP,.stack_limit=MAX_STACK};
+    struct { size_t length; unsigned char text[4]; } text={3,"abc"};
+    uint64_t args[]={(uintptr_t)&text,2};
+    r=length(&s,0,args);
+    assert(r.status==OK && r.bits==5 && !s.stack && !s.heap && !s.frame);
+    args[1]=100000;
+    r=length(&s,0,args);
+    assert(r.status==ERROR && s.problem==E_MEMORY && !s.stack && !s.heap && !s.frame);
+    assert(text.length==3 && !memcmp(text.text,"abc",4) && args[0]==(uintptr_t)&text);
+}
+""")
+        subprocess.run(["cc", "-std=c17", "-O2", "-Wall", "-Wextra", "-Werror",
+                        "-I", ROOT / "src", "-I", ROOT / "runtime", "code.S", "managed.c", "-o", "managed"],
+                       cwd=self.work, check=True, timeout=15)
+        subprocess.run([self.work / "managed"], check=True, timeout=5)
+
     def test_native_explicit_text_copy_result_entry(self):
         if not shutil.which("cc"):
             self.skipTest("a C compiler is unavailable")

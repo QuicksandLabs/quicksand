@@ -749,6 +749,7 @@ struct Instance {
     uint64_t typed_text_arguments, typed_list_arguments, typed_text_spans, typed_fixed_arguments, typed_table_arguments;
     uint64_t typed_product_text, typed_product_owned, typed_product_lists; /* disjoint native leaves; owned is a text subset */
     bool typed_plain_packet; /* direct plain-call arguments and native result words */
+    bool typed_managed_register_result; /* scalar result saved across managed-argument resource frames */
     Dispatch *entry_dispatch;
     Resource *resources;
     Storage *storage, *row_plan;
@@ -1120,6 +1121,8 @@ void select_native_product_results(Program *program);
 void select_native_cells(Program *program);
 void select_accounted_frames(Program *program);
 void select_static_stack_guards(Program *program);
+bool managed_register_candidates(Program *program);
+void select_managed_register_results(Program *program);
 void select_typed_register_results(Program *program);
 void verify_compact_call(Instance *instance);
 void prepare_compact_body(Instance *instance);

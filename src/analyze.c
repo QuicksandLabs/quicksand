@@ -78,6 +78,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->arrays = instance->repeated_arrays = instance->format_bounds = false;
     instance->tail_slots = 0;
     instance->tail_loop = instance->compact_call = instance->typed_arguments = instance->typed_text_borrowed = instance->typed_text_unique_result = instance->typed_list_result = instance->typed_list_unique_result = instance->typed_piece_result = instance->compact_raw_known = instance->compact_raw_safe = instance->accounted_calls = instance->static_stack = instance->typed_register_result = instance->task_word_packet = instance->task_reason_values = instance->task_reason_owned = false;
+    instance->typed_managed_register_result = false;
     instance->typed_register_arguments = 0;
     instance->typed_table_result = TABLE_RESULT_NONE;
     instance->typed_text_arguments = instance->typed_list_arguments = instance->typed_text_spans = instance->typed_fixed_arguments = instance->typed_table_arguments = 0;
@@ -685,7 +686,8 @@ void analyze(Program *program) {
     bool tables = native_table_call_candidates(program);
     bool text_results = native_unique_text_result_candidates(program);
     bool list_results = native_unique_list_result_candidates(program);
-    if (cells || tables || text_results || list_results || piece_results || post_flow_arguments) {
+    if (cells || tables || text_results || list_results || piece_results || post_flow_arguments ||
+        managed_register_candidates(program)) {
         parallel(program, prepare_instance);
         if (post_flow_arguments) {
             // Borrowed results need exact scheduled owner deaths and
@@ -705,6 +707,7 @@ void analyze(Program *program) {
         if (tables) select_native_table_calls(program);
         if (text_results) select_native_unique_text_results(program);
         if (list_results) select_native_unique_list_results(program);
+        select_managed_register_results(program);
         parallel(program, finish_instance);
     } else parallel(program, check_instance);
     if (program->has_tasks) connect_tasks(program);
