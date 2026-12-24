@@ -190,8 +190,8 @@ struct State {
     unsigned pool_lock, input_lock, output_lock, parallelism;
     bool writing;
     unsigned work_lock;
-    void (*finish_budget_tasks)(State *, WorkBudget *);
 #endif
+    void (*finish_budget_tasks)(State *, WorkBudget *);
 };
 
 struct Region {

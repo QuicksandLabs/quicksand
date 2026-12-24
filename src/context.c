@@ -739,7 +739,7 @@ static void install_scheduler(Check *s, Scope *scope, Ref count) {
     if (!local) return;
     Token *site = b->slot;
     if (s->program->library) unsupported(site, "scheduler in a C library");
-    if (restricted_task(s) || (b->simulated_threads && context_binding(s, BUDGET_SLOT)))
+    if (restricted_task(s))
         error(site, "a scheduler cannot cross a scoped allocator, authority or work budget");
     if (!count.type) count = constant(s, site, I32, b->simulated_threads ? b->simulated_threads : 1);
     if (count.known && (!count.bits || count.bits > THREAD_CORES))
