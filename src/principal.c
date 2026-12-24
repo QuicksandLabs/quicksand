@@ -2330,7 +2330,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         return type_named_tuple_shape(s->solver, fields, names, count, n->token);
     }
     case GENERATOR: case COMPREHENSION: case QUANTIFIER:
-        return principal_generator(s, scope, n, depth, false);
+        return principal_generator(s, scope, n, depth, n->kind == GENERATOR);
     case RANGE: {
         unsigned left = expression_type(s, scope, n->a, depth + 1);
         unsigned right = expression_type(s, scope, n->b, depth + 1);
@@ -2420,6 +2420,15 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         if (indirect) type_effect_add(s->solver, scope->effects, 0, true);
         return result;
     }
+    case PERFORM: {
+        if (scope->contract || scope->in_default) error(n->name, "a contract cannot perform an operation");
+        for (Node *arg = n->b; arg; arg = arg->next) {
+            if (arg->name || arg->a->kind == SPREAD) unsupported(arg->token, "this operation argument in principal inference");
+            expression_type(s, scope, arg->a, depth + 1);
+        }
+        type_effect_add(s->solver, scope->effects, 0, true);
+        return type_variable(s->solver, n->name);
+    }
     case AWAIT: {
         if (scope->contract || scope->in_default || !scope->early_return)
             error(n->token, "a task needs an executable body");
@@ -2436,8 +2445,8 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             if (scope->contract || scope->in_default || !scope->early_return)
                 error(n->token, "a task needs an executable body");
             n = spawn->a;
-            if (!plain_call(scope->function, scope->locals, n) &&
-                !(n->kind == CALL && n->a->kind == IDENT && local_binding(scope->locals, n->a->token)))
+            if ((n->kind != CALL && n->kind != METHOD) || (!plain_call(scope->function, scope->locals, n) &&
+                !(n->kind == CALL && n->a->kind == IDENT && local_binding(scope->locals, n->a->token))))
                 error(spawn->token, "spawn requires a named function call or a lambda binding");
         }
         TypeTermId database_result;
@@ -2542,6 +2551,13 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                     type_effect_include(s->solver, generator->effects, scope->effects, n->name);
                     type_reason_add(s->solver, scope->effects, ABSENT_MASK);
                     return generator->result;
+                }
+                Function *paused = generator_of(type_single_atom(s->solver, local->type));
+                if (paused) {
+                    if (n->b) error(n->name, "a stored generator only supports .next() without arguments");
+                    type_reason_add(s->solver, scope->effects, ABSENT_MASK);
+                    return paused->yield_typed ? type_atom(s->solver, paused->yield_type, n->name)
+                                               : type_variable(s->solver, n->name);
                 }
             }
         }
@@ -2802,6 +2818,13 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             // and the ordinary specialization before code generation.
             if (context_function(&lookup,named) != named)
                 type_effect_add(s->solver,scope->effects,0,true);
+        }
+        if (named && !spawn && named->yields && !named->member && !named->test && !named->implicit &&
+            (n->kind == CALL ? !named->receiver : named->receiver != NULL)) {
+            if (n->kind == METHOD) expression_type(s, scope, n->a, depth + 1);
+            for (Node *arg = n->b; arg; arg = arg->next) expression_type(s, scope, arg->a, depth + 1);
+            prepare_generator(s->program, named, depth + 1);
+            return type_atom(s->solver, generator_type(named), n->token);
         }
         if (!named && n->kind == CALL && n->a->kind == IDENT &&
             scope_parameter(scope->function, n->a->token) < 0 && !local_binding(scope->locals, n->a->token))
@@ -5588,7 +5611,8 @@ static TypeTermId concrete_shape(Inference *s, Type type, Module *scope, Token *
     if ((principal_atom(type) && !lazy) || type == VOID) return type_atom(s->solver, type, site);
     if (view) unsupported(site, "an unbound generic callable view in principal inference");
     Record *r = record(type);
-    if (r && r->type == type && (r->tag_type || r->tuple || r->refinement) && !r->capability && !r->view_of && !r->active)
+    if (r && r->type == type && (r->tag_type || r->tuple || r->refinement || r->generator) && !r->capability && !r->view_of &&
+        !r->active)
         return type_atom(s->solver, type, site);
     if (r && r->type == type && r->callable && !context_has_mocks(r->callable_context) &&
         r->count == r->callable->captures && r->count <= MAX_ARGS) {

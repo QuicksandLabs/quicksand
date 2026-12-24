@@ -540,6 +540,67 @@ Ref invoke_values(Check *s, Node *n, Function *f, Ref receiver, const Ref *value
     return invoke_bound(s, &call_node, f, receiver, values, NULL);
 }
 
+Ref perform_call(Check *s, Node *n) {
+    if (pure_clause(s)) error(n->name, "a contract cannot perform an operation");
+    if (s->yielding && is(n->name, "Yield")) return yield_to_loop(s, n);
+    if (s->resumable && is(n->name, "Yield")) return resumable_yield(s, n);
+    Ref args[MAX_ARGS];
+    int count = 0;
+    for (Node *arg = n->b; arg; arg = arg->next) {
+        if (arg->name || arg->a->kind == SPREAD) unsupported(arg->token, "named or spread operation arguments");
+        args[count] = value(s, arg->a, UNKNOWN);
+        if (linear(args[count].type)) unsupported(arg->token, "passing a linear value to a handler arm");
+        ++count;
+    }
+    HandlerExit saved;
+    Function *arm = perform_arm(s, n, &saved);
+    if (count != arm->count)
+        error(n->name, "'%s' takes %d argument%s here", n->name->text, arm->count, arm->count == 1 ? "" : "s");
+    if (!arm->abortive) {
+        Ref result = invoke_values(s, n, arm, (Ref){0}, args);
+        leave_handler_arm(s, saved);
+        return result;
+    }
+    Binding *b = saved.binding;
+    if (!b->abort || b->abort_instance != s->instance)
+        unsupported(n->name, "an operation whose handler arm may not resume, performed outside the apply block's own body");
+    Token *t = n->name;
+    if (arm->drops) {
+        invoke_values(s, n, arm, (Ref){0}, args);
+        leave_handler_arm(s, saved);
+        for (Variable *v = s->vars; v && v != b->abort_vars; v = v->next)
+            if (linear(v->ref.type)) emit(s, t, END_BINDING, v->ref.slot, 0, 0, 0);
+        leave_guards(s, t, b->abort_guards);
+        jump(s, t, JUMP, 0, b->abort);
+        return reference(0, NEVER);
+    }
+    Label *handler = s->handler, *dropped = label(), *resumed = label(), *absent = label();
+    unsigned handled = s->handled;
+    s->handler = dropped;
+    s->handled |= ABSENT_MASK;
+    Ref result = invoke_values(s, n, arm, (Ref){0}, args);
+    s->handler = handler;
+    s->handled = handled;
+    leave_handler_arm(s, saved);
+    Ref kept = result;
+    if (result.type && result.type != VOID && result.type != NEVER) {
+        kept = reference(slots(s, t, value_slots(result.type)), result.type);
+        emit(s, t, COPY, kept.slot, result.slot, 0, result.type);
+    }
+    jump(s, t, JUMP, 0, resumed);
+    bind_label(s, dropped);
+    jump(s, t, IF_TAG, NONE, absent);
+    jump(s, t, PROPAGATE, 0, handler);
+    bind_label(s, absent);
+    emit(s, t, CATCH, 0, 0, 0, 0);
+    for (Variable *v = s->vars; v && v != b->abort_vars; v = v->next)
+        if (linear(v->ref.type)) emit(s, t, END_BINDING, v->ref.slot, 0, 0, 0);
+    leave_guards(s, t, b->abort_guards);
+    jump(s, t, JUMP, 0, b->abort);
+    bind_label(s, resumed);
+    return kept;
+}
+
 static Token *hidden_token(Token *site, const char *text) {
     Token *name = allocate(sizeof(Token));
     *name = *site;
@@ -582,6 +643,7 @@ static void print_value(Check *s, Token *t, int display, Ref v) {
     if ((record(list_leaf(v.type)) && record(list_leaf(v.type))->callable) || callable_view_rule(list_leaf(v.type)))
         error(t, "cannot print a function value");
     if (pointer_type(v.type)) error(t, "cannot print a safe pointer, dereference it first");
+    if (generator_of(v.type)) error(t, "cannot print a generator, loop over it instead");
     v = refined_value(v);
     Quantity *q = quantity(v.type);
     if (q) {
@@ -1226,6 +1288,11 @@ Ref call(Check *s, Node *n, Type expected) {
             if (!i->qualified && i->module && is(name, i->alias->text)) error(name, "contract requires a pure expression");
     }
     if (f && operator_function(f) && !is(name, "floordiv")) return named_operation(s, n, (Ref){0}, f);
+    Ref inlined;
+    if (f && !operator_function(f) && inline_aborting_value(s, n, f, &inlined)) return inlined;
+    if (f && f->yields && !f->receiver && !f->member && !f->implicit && !f->test && !s->yielding && !s->resumable &&
+        !operation_handled(s, hidden_token(name, "Yield")))
+        return generator_value(s, n, f);
     if (f && !operator_function(f)) return invoke(s, n, f, (Ref){0});
     for (Import *i = s->module->imports; i; i = i->next) {
         if (i->qualified || !is(name, i->alias->text)) continue;
@@ -1247,6 +1314,13 @@ Ref call(Check *s, Node *n, Type expected) {
         if (n->b->next || n->b->name || n->b->mode)
             error(name, "reverse iterator consumption expects one positional argument");
         Token *item = hidden_token(name, "reverse item");
+        Node expression = {.kind = IDENT, .token = item};
+        Node generator = {.kind = GENERATOR, .token = name, .name = item, .a = &expression, .b = n->b->a};
+        return is(name, "list") ? collect_generator(s, &generator, expected) : each(s, &generator, UNKNOWN);
+    }
+    if ((is(name, "list") || is(name, "sum")) && n->b && !n->b->name && !n->b->next && !n->b->mode &&
+        (n->b->a->kind == CALL || n->b->a->kind == METHOD) && yielding_function(s, n->b->a)) {
+        Token *item = hidden_token(name, "yielded item");
         Node expression = {.kind = IDENT, .token = item};
         Node generator = {.kind = GENERATOR, .token = name, .name = item, .a = &expression, .b = n->b->a};
         return is(name, "list") ? collect_generator(s, &generator, expected) : each(s, &generator, UNKNOWN);
@@ -1514,12 +1588,17 @@ static Ref integer_parser(Check *s, Node *n, Type type) {
 
 Ref method(Check *s, Node *n, Type expected) {
     Token *t = n->name;
+    if (!s->yielding && !s->resumable && !is(t, "next") && !operation_handled(s, hidden_token(t, "Yield"))) {
+        Function *paused = yielding_function(s, n);
+        if (paused) return generator_value(s, n, paused);
+    }
     bool named = n->a->kind == IDENT;
     if (named && quantity(n->a->type)) return integer_parser(s, n, n->a->type);
     Variable *list = n->a->kind == INDEX ? named_view_list(s, n->a->a) : NULL;
     if (named || list) {
         Variable *v = named ? lookup(s, n->a->token, false) : list;
         if (v && v->generator) return next_range_generator(s, n, v);
+        if (v && named && generator_of(v->ref.type)) return next_paused_generator(s, n, v);
         if (v && named && pool_layout(v->ref.type)) return reset_arena(s, n, v);
         if (v && v->atomic) return atomic_method(s, n, v, NULL);
         if (!v && named && s->module->atomics) {

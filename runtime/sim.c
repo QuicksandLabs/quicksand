@@ -29,6 +29,7 @@ struct SimTask {
     Entry entry;
     SimTask *parent, *waiting;
     SimTask *first, *last, *before, *after;
+    WorkBudget *lent;
     Activation context;
 #ifdef QS_ASAN
     void *fake_stack;
@@ -46,6 +47,7 @@ struct Simulation {
     Trial *trial;
     uint64_t *clock;
     uint64_t signature;
+    void (*outer_budget_tasks)(State *, WorkBudget *);
     unsigned created, site, lanes, running, sleeping, active, capacity;
 #ifdef QS_ASAN
     SimTask *from;
@@ -244,10 +246,27 @@ static bool sim_stack(State *s, SimTask *task, unsigned limit) {
     return true;
 }
 
+static void sim_finish_budget(State *s, WorkBudget *budget) {
+    Simulation *pool = s->simulation;
+    if (!pool) return;
+    SimTask *parent = pool->current;
+    for (SimTask *task = parent->first; task; task = task->after) {
+        if (task->lent != budget) continue;
+        if (task->phase != SIM_DONE) {
+            sim_pause(pool, parent, SIM_WAITING);
+            parent->waiting = task;
+            sim_point(s, UINT32_MAX - 2);
+            parent->waiting = NULL;
+        }
+        task->lent = NULL;
+    }
+}
+
 static int sim_close(State *s, Value *out, Value *handle) {
     (void)out;
     Simulation *pool = s->simulation;
     sim_drain(s, &pool->root);
+    s->finish_budget_tasks = pool->outer_budget_tasks;
     s->simulation = NULL;
     release((Value){.owner = pool->queues});
     release((Value){.owner = pool->storage});
@@ -264,9 +283,11 @@ int rt_sim_open(State *s, Value *handle, Value *count, Value *node, uint64_t sch
     Trial *trial = (Trial *)s->targets[slot];
     *pool = (Simulation){.state = s, .trial = trial, .clock = trial_clock(trial), .site = (unsigned)schema,
                          .lanes = (unsigned)count->bits, .storage = storage, .current = &pool->root, .active = 1,
-                         .ready = pool->local, .timers = pool->local + SIM_LOCAL, .capacity = SIM_LOCAL};
+                         .ready = pool->local, .timers = pool->local + SIM_LOCAL, .capacity = SIM_LOCAL,
+                         .outer_budget_tasks = s->finish_budget_tasks};
     sim_ready(pool, &pool->root);
     s->simulation = pool;
+    s->finish_budget_tasks = sim_finish_budget;
     *handle = number((uintptr_t)pool);
     rt_track(s, node, handle, sim_close);
     return OK;
@@ -280,7 +301,7 @@ int rt_sim_close(State *s, Value *handle, Value *node) {
 int rt_sim_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned layout, unsigned stack) {
     Simulation *pool = s->simulation;
     unsigned count = layout & UINT16_MAX, results = (layout & ~TASK_STATE) >> 16;
-    if (!pool || s->region || s->authority || s->request || s->budget || !entry || pool->created == UINT32_MAX ||
+    if (!pool || s->region || s->authority || s->request || !entry || pool->created == UINT32_MAX ||
         count > MAX_STACK / sizeof(Value) || results > MAX_STACK / sizeof(Value))
         return failure(s, E_DENIED);
     if (!sim_reserve(pool)) return failure(s, E_MEMORY);
@@ -289,8 +310,9 @@ int rt_sim_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned lay
     SimTask *task = (SimTask *)(void *)storage->data;
     SimTask *parent = pool->current;
     *task = (SimTask){.parent = parent, .entry = entry, .arguments = count, .results = results,
-                      .storage = storage, .before = parent->last};
-    task->context = (Activation){.limit = s->limit, .placement = s->placement, .error.line = s->line};
+                      .storage = storage, .before = parent->last, .lent = s->budget};
+    task->context = (Activation){.limit = s->limit, .budget = s->budget, .placement = s->placement,
+                                 .error.line = s->line};
     if (!sim_stack(s, task, stack)) {
         release((Value){.owner = storage});
         return failure(s, E_MEMORY);

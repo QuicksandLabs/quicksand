@@ -1,0 +1,330 @@
+from support import CompilerCase
+
+
+STUB = """
+class Stub {
+    handle {
+        Ask(x), k => k(x + 1)
+        Note(text), k => {
+            print("note", text)
+            k()
+        }
+    }
+}
+class Doubler {
+    handle {
+        Ask(x), k => k(x * 2)
+    }
+}
+"""
+
+
+class Handlers(CompilerCase):
+    def test_immediate_arms_resume_with_a_value_or_nothing(self):
+        self.output(STUB + """
+work(int n) {
+    perform Note("working")
+    return perform Ask(n) + 100
+}
+apply (stub = Stub()) { print(work(4)) }
+""", "note working\n105\n")
+
+    def test_nearest_handler_that_accepts_the_operation(self):
+        self.output(STUB + """
+work(int n) {
+    perform Note("working")
+    return perform Ask(n)
+}
+apply (stub = Stub()) {
+    print(work(4))
+    apply (twice = Doubler()) { print(work(4)) }
+    print(work(4))
+}
+""", "note working\n5\nnote working\n8\nnote working\n5\n")
+        lowered = self.command("lower").stdout
+        self.assertEqual(lowered.count(b" work(int n)"), 2)
+        self.assertIn(b"stub=Stub@", lowered)
+        self.assertIn(b"twice=Doubler@", lowered)
+
+    def test_arms_compile_to_direct_calls(self):
+        self.source(STUB + """
+noinline ask(int n) { return perform Ask(n) }
+apply (stub = Stub()) { print(ask(4)) }
+""")
+        self.assertEqual(self.command("run").stdout, b"5\n")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"call", listing)
+        self.assertIn(b"<Stub.Ask>", listing)
+
+    def test_arms_instantiate_for_each_argument_type(self):
+        self.output("""
+class Echo {
+    handle {
+        Show(x), k => k(str(x) + "!")
+    }
+}
+apply (echo = Echo()) { print(perform Show(3), perform Show("hi"), perform Show(2.5)) }
+""", "3! hi! 2.5!\n")
+
+    def test_handlers_reach_spawned_tasks_and_test_settings(self):
+        self.output(STUB + """
+#from <sched> import Scheduler
+ask(int n) { return perform Ask(n) }
+apply (stub = Stub()) {
+    apply (sched = Scheduler()) {
+        let a = spawn ask(1)
+        let b = spawn ask(2)
+        print(await a + await b)
+    }
+}
+""", "5\n")
+        self.source(STUB + """
+ask(int n) { return perform Ask(n) }
+test "stubbed" (stub = Stub()) { assert ask(9) == 10 }
+""")
+        self.command("test")
+
+    def test_unhandled_operations_are_rejected(self):
+        self.reject(STUB + "print(perform Ask(1))", "no enclosing handler accepts 'Ask'")
+        self.reject(STUB + "apply (stub = Stub()) { print(perform Missing(1)) }",
+                    "no enclosing handler accepts 'Missing'")
+        self.reject("""
+class Loop {
+    handle {
+        Ask(x), k => k(perform Ask(x))
+    }
+}
+apply (loop = Loop()) { print(perform Ask(1)) }
+""", "no enclosing handler accepts 'Ask'")
+        self.reject(STUB + "apply (stub = Stub()) { print(perform Ask(1, 2)) }", "'Ask' takes 1 argument here")
+
+    def test_arms_that_do_not_resume_end_their_apply_block(self):
+        self.output("""
+class Limit {
+    int left
+    handle {
+        Step(x), k => {
+            if (left == 0) {
+                print("stopped at", x)
+                return
+            }
+            left -= 1
+            k(x * 10)
+        }
+    }
+}
+class Stop {
+    handle {
+        Halt(code), k => { print("halt", code) }
+    }
+}
+apply (lim = Limit(3)) {
+    for i in 1..10 {
+        let v = perform Step(i)
+        print(v)
+    }
+    print("finished")
+}
+print("after")
+apply (lim = Limit(5)) {
+    print(perform Step(1) + perform Step(2))
+    print("done")
+}
+for code in 6..8 {
+    apply (stop = Stop()) {
+        print("before", code)
+        if (code % 2 == 1) { perform Halt(code) }
+        print("kept", code)
+    }
+}
+print("end")
+""", "10\n20\n30\nstopped at 4\nafter\n30\ndone\nbefore 6\nkept 6\nbefore 7\nhalt 7\nbefore 8\nkept 8\nend\n")
+        self.output("""
+class Stop {
+    handle {
+        Halt(code), k => { print("halt", code) }
+        Check(v), k => {
+            if (v > 3) { return }
+            k(v * 2)
+        }
+    }
+}
+step(int i) {
+    let doubled = perform Check(i)
+    print("step", i, doubled)
+    if (i == 2) { return }
+    print("after", i)
+}
+quit(int code) {
+    print("quitting")
+    perform Halt(code)
+}
+apply (stop = Stop()) {
+    for i in 1..9 { step(i) }
+    print("unreached")
+}
+apply (stop = Stop()) {
+    step(1)
+    quit(5)
+    print("unreached")
+}
+print("end")
+""", "step 1 2\nafter 1\nstep 2 4\nstep 3 6\nafter 3\nstep 1 2\nafter 1\nquitting\nhalt 5\nend\n")
+        self.reject("""
+class Stop {
+    handle {
+        Check(v), k => {
+            if (v > 3) { return }
+            k(v * 2)
+        }
+    }
+}
+step(int i) { return perform Check(i) }
+apply (stop = Stop()) {
+    let f = (int j) { return step(j) }
+    print(f(1))
+}
+""", "performed outside the apply block's own body")
+        self.output("""
+class Stop {
+    handle {
+        Check(v), k => {
+            if (v > 3) { return }
+            k(v * 2)
+        }
+    }
+}
+step(int i) {
+    let d = perform Check(i)
+    if (d > 4) { return d + 100 }
+    return d
+}
+twice(int i) { return step(i) + step(i + 1) }
+apply (stop = Stop()) {
+    for i in 1..9 {
+        let x = twice(i)
+        print("got", i, x)
+        if (step(i) > 2 && i < 9) { print("big", i) }
+    }
+    print("not reached")
+}
+print("end")
+""", "got 1 6\ngot 2 110\nbig 2\nend\n")
+        self.reject("""
+class Stop {
+    handle {
+        Halt(code), k => { print("halt", code) }
+    }
+}
+down(int n) {
+    if (n == 0) { perform Halt(1) }
+    down(n - 1)
+}
+apply (stop = Stop()) { down(3) }
+""", "a recursive call reaching a handler arm that may not resume")
+
+    def test_arms_that_do_not_resume_at_once_are_unsupported(self):
+        for arm, message in [
+            ("Ask(x), k => x", "does not end by resuming"),
+            ("Ask(x), k => { k(1); k(2) }", "resumed only as the last statement of its block"),
+            ("Ask(x), k => { if x > 1 { return 3 } k(x) }", "returns only by resuming its continuation"),
+            ("Ask(x), k => { let j = k }", "a continuation used other than to resume it"),
+            ("Ask(x), k => k(x, x)", "resumed with at most one value"),
+        ]:
+            with self.subTest(arm=arm):
+                self.reject("class H {\n    handle {\n        " + arm + "\n    }\n}\n"
+                            "apply (h = H()) { print(perform Ask(1)) }", message)
+
+    def test_handler_declaration_errors(self):
+        self.reject("class H {\n    handle {\n        A(), k => k(1)\n        A(), k => k(2)\n    }\n}\n",
+                    "duplicate handler arm 'A'")
+        self.reject("class H {\n    str base\n    handle {\n        A(), k => k(base)\n    }\n}\n"
+                    "apply (h = H(\"x\")) { print(perform A()) }", "handler state other than integer and bool fields")
+        self.reject(STUB + "apply (stub = Stub(1)) { print(1) }", "a handler without fields takes no arguments")
+        self.reject("apply (foo = 3) { print(1) }", "unknown slot 'foo'")
+        self.reject("class Plain { int x }\napply (foo = Plain(1)) { print(1) }", "unknown slot 'foo'")
+        self.reject("apply (clock = 3) { print(1) }", "this implementation slot")
+        self.reject(STUB + "apply (x.stub = Stub()) { print(1) }", "a named or scoped handler override")
+
+    def test_handlers_from_another_module(self):
+        (self.work / "stubs.q").write_text(STUB + "ask(int n) { return perform Ask(n) }\n")
+        self.output('#import "stubs.q" as stubs\napply (s = stubs.Stub()) { print(stubs.ask(1)) }', "2\n")
+        self.output('#from "stubs.q" import Stub, ask\napply (s = Stub()) { print(ask(2)) }', "3\n")
+
+    def test_arms_run_outside_their_own_handler(self):
+        self.output("""
+class Outer {
+    handle {
+        Ask(x), k => k(x * 10)
+    }
+}
+class Wrapper {
+    handle {
+        Ask(x), k => k(perform Ask(x) + 1)
+    }
+}
+apply (outer = Outer()) {
+    apply (wrap = Wrapper()) {
+        print(perform Ask(2), perform Ask(perform Ask(1)))
+    }
+}
+""", "21 111\n")
+
+    def test_effect_bounds_count_unhandled_operations(self):
+        self.reject(STUB + "pure ask(int n) { return perform Ask(n) }\napply (stub = Stub()) { print(ask(4)) }",
+                    "operation 'Ask' is not handled inside 'ask' and exceeds its declared bound")
+        self.reject(STUB + "ask(int n) { return perform Ask(n) }\npure twice(int n) { return ask(n) + ask(n) }\n"
+                    "apply (stub = Stub()) { print(twice(4)) }",
+                    "operation 'Ask' via 'ask' is not handled inside 'twice' and exceeds its declared bound")
+        self.reject(STUB + "effects(fs.read) ask(int n) { return perform Ask(n) }\napply (stub = Stub()) { print(ask(4)) }",
+                    "exceeds its declared bound")
+        self.output(STUB + "ask(int n) { return perform Ask(n) }\n"
+                    "pure local(int n) {\n    apply (stub = Stub()) { return ask(n) }\n}\nprint(local(1))", "2\n")
+
+    def test_handler_fields_keep_state_for_the_apply_block(self):
+        self.output("""
+class FakeClock {
+    int now
+    handle {
+        Now(), k => k(now)
+        Sleep(ms), k => {
+            now += ms
+            k()
+        }
+    }
+}
+class Counter {
+    int calls
+    bool seen
+    handle {
+        Tick(), k => {
+            calls++
+            seen = true
+            k(calls)
+        }
+        Seen(), k => k(seen)
+    }
+}
+wait_twice() {
+    perform Sleep(5)
+    perform Sleep(7)
+    return perform Now()
+}
+apply (clock = FakeClock(100)) { print(wait_twice(), perform Now()) }
+apply (clock = FakeClock(0), count = Counter(0, false)) {
+    print(perform Seen(), wait_twice(), perform Tick(), perform Tick(), perform Seen())
+}
+""", "112 112\nfalse 12 1 2 true\n")
+
+    def test_stateful_handler_limits(self):
+        clock = "class Clock {\n    int now\n    handle {\n        Now(), k => k(now)\n    }\n}\n"
+        self.reject(clock + "apply (a = Clock(1)) {\n    apply (b = Clock(2)) { print(perform Now()) }\n}",
+                    "a stateful handler installed inside another instance of itself")
+        self.reject(clock + "inner() { apply (b = Clock(2)) { return perform Now() } }\n"
+                    "apply (a = Clock(1)) { print(inner()) }",
+                    "a stateful handler installed inside another instance of itself")
+        self.reject("#from <sched> import Scheduler\n" + clock + "now() { return perform Now() }\n"
+                    "apply (a = Clock(1)) {\n    apply (sched = Scheduler()) {\n        let t = spawn now()\n"
+                    "        print(await t)\n    }\n}", "a task under a stateful handler")
+        self.reject("class H {\n    int now\n    handle {\n        Set(now), k => k()\n    }\n}\n",
+                    "an arm parameter cannot shadow the handler field 'now'")

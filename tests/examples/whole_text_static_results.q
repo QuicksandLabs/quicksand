@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // CHECK: <choose>
 noinline choose(bool first) {
     if first { return "alpha" }

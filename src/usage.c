@@ -117,7 +117,7 @@ void report_usage(Program *p) {
                 if (!imports) imports = allocate(bytes);
                 for (size_t k = 0; k < bytes; ++k) imports[k] |= i->import_uses[k];
             }
-            if (!f->test && !trial_generator(f) && !f->implicit && !used)
+            if (!f->test && !trial_generator(f) && !f->implicit && !used && !f->driven)
                 add(&list, f->name, f->receiver ? UNUSED_METHOD : UNUSED_FUNCTION);
             if (f->specializations && explicit_result(f) && (f->outcomes & ~outcomes))
                 add(&list, f->name, EXCESS_OUTCOME);

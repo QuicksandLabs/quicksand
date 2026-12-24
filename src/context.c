@@ -24,6 +24,7 @@ typedef struct Requirement {
     Binding *binding;
     Function *mock;
     struct Requirement *next;
+    Token *operation;
 } Requirement;
 
 struct ContextUse {
@@ -35,6 +36,7 @@ struct ContextUse {
     Context *entered;
     Binding *binding;
     Requirement *requirements;
+    Token *operation;
     unsigned slot;
     ContextUse *next;
 };
@@ -47,7 +49,7 @@ typedef struct Rule {
 struct Context {
     Binding *slots[SLOT_COUNT];
     Binding *pinned[SLOT_COUNT];
-    Rule *qualified;
+    Rule *qualified, *handlers;
     Mock *mocks;
     Context *next;
 };
@@ -94,6 +96,12 @@ Scope *new_scope(Program *p, Module *module, Token *t) {
     scope->token = t;
     all->scopes[all->count++] = scope;
     return scope;
+}
+
+bool builtin_slot(Token *name) {
+    for (unsigned j = 0; j < SLOT_COUNT; ++j)
+        if (is(name, slot_names[j])) return true;
+    return false;
 }
 
 unsigned slot_index(Token *name) {
@@ -163,6 +171,19 @@ Node *work_allowance_input(Node *expr) {
 static void validate_provider(Scope *scope, Binding *b) {
     Node *value = b->expression;
     switch (b->kind) {
+    case HANDLER_SLOT: {
+        Record *r = NULL;
+        if (value && value->kind == CALL && value->a->kind == IDENT && !value->a->name)
+            r = find_record(scope->module, value->a->token);
+        else if (value && value->kind == METHOD && value->a->kind == IDENT) {
+            Module *source = lookup_module(scope->module, value->a->token);
+            if (source) r = find_record(source, value->name);
+        }
+        if (!r || !r->arms) slot_index(b->slot);
+        if (scope == scope->module->defaults) unsupported(b->slot, "a module-level handler");
+        b->handler = r;
+        break;
+    }
     case SCHED_SLOT: {
         if (b->simulated_threads) break;
         if (scope == scope->module->defaults || b->scope) error(b->slot, "a scheduler needs a local apply block");
@@ -283,7 +304,8 @@ void prepare_contexts(Program *p) {
             if (b->scope && !is(b->scope, "*")) b->target = qualified_scope(all, scope, b);
             if (b->target == scope) error(b->slot, "scope cannot override itself");
             for (Binding *other = scope->bindings; other != b; other = other->next) {
-                if (other->kind == b->kind && other->target == b->target && !!other->scope == !!b->scope)
+                if (other->kind == b->kind && other->target == b->target && !!other->scope == !!b->scope &&
+                    (b->kind != HANDLER_SLOT || is(other->slot, b->slot->text)))
                     error(b->slot, "duplicate override for '%s'", b->slot->text);
             }
             validate_provider(scope, b);
@@ -309,17 +331,20 @@ static Binding *qualified(Context *c, Scope *scope, unsigned slot) {
     return NULL;
 }
 
-static bool same_context(Context *a, Context *b) {
-    if (a->mocks != b->mocks) return false;
-    for (unsigned j = 0; j < SLOT_COUNT; ++j)
-        if (a->slots[j] != b->slots[j] || a->pinned[j] != b->pinned[j]) return false;
-    Rule *x = a->qualified, *y = b->qualified;
+static bool same_rules(Rule *x, Rule *y) {
     while (x && y) {
         if (x->binding != y->binding) return false;
         x = x->next;
         y = y->next;
     }
     return x == y;
+}
+
+static bool same_context(Context *a, Context *b) {
+    if (a->mocks != b->mocks) return false;
+    for (unsigned j = 0; j < SLOT_COUNT; ++j)
+        if (a->slots[j] != b->slots[j] || a->pinned[j] != b->pinned[j]) return false;
+    return same_rules(a->qualified, b->qualified) && same_rules(a->handlers, b->handlers);
 }
 
 static Context *intern_context(Contexts *all, Context *candidate) {
@@ -339,8 +364,21 @@ static Context *bind_scope(Program *p, Context *base, Scope *scope) {
         if (t->base == base && t->scope == scope) return t->result;
     Context c = {0};
     if (base) c = *base;
+    if (scope->exit) {
+        for (Rule *r = c.handlers; r; r = r->next) {
+            if (r->binding != scope->exit) continue;
+            c.handlers = r->next;
+            break;
+        }
+    }
     for (Binding *b = scope->bindings; b; b = b->next) {
         unsigned slot = b->kind;
+        if (slot == HANDLER_SLOT) {
+            Rule *r = allocate(sizeof(Rule));
+            *r = (Rule){b, c.handlers};
+            c.handlers = r;
+            continue;
+        }
         if (slot == CPU_SLOT && !b->target && c.slots[slot] && c.slots[slot]->cpu <= b->cpu) continue;
         if (!scope->test && c.pinned[slot]) {
             if ((b->region || slot == CPU_SLOT) && !b->target) c.slots[slot] = b;
@@ -431,12 +469,49 @@ static ContextUse *use(Check *s) {
     return u;
 }
 
+static HandlerArm *handler_arm(Context *c, Token *operation, Binding **binding);
+
+static void note_unhandled(Instance *i, Token *operation, Token *site, Function *via) {
+    for (Unhandled *u = i->unhandled; u; u = u->next)
+        if (is(u->operation, operation->text)) return;
+    Unhandled *u = allocate(sizeof(Unhandled));
+    *u = (Unhandled){operation, site, via, i->unhandled};
+    i->unhandled = u;
+}
+
+static bool handled_outside(Check *s, Token *operation) {
+    Binding *here = NULL, *entry = NULL;
+    handler_arm(s->context, operation, &here);
+    handler_arm(s->instance->context, operation, &entry);
+    return here && here == entry;
+}
+
+bool aborts_here(Check *s) {
+    for (Rule *r = s->program->contexts && s->context ? s->context->handlers : NULL; r; r = r->next)
+        if (r->binding->abort && r->binding->abort_instance == s->instance) return true;
+    return false;
+}
+
+bool aborting_operation(Check *s, Token *operation) {
+    Binding *b = NULL;
+    HandlerArm *arm = s->program->contexts ? handler_arm(s->context, operation, &b) : NULL;
+    return arm && arm->function->abortive && b->abort && b->abort_instance == s->instance;
+}
+
+bool operation_handled(Check *s, Token *operation) {
+    Binding *b = NULL;
+    return s->program->contexts && handler_arm(s->context, operation, &b);
+}
+
 void remember_call(Check *s, Function *original, Instance *callee) {
     if (!s->program->contexts) return;
     ContextUse *u = use(s);
     u->original = original;
     u->callee = callee;
     u->entered = function_context(s->program, callee->function, s->context);
+    Token *site = s->instance->last ? s->instance->last->token : callee->function->name;
+    for (Unhandled *x = callee->unhandled; x; x = x->next)
+        if (handled_outside(s, x->operation)) note_unhandled(s->instance, x->operation, site, original);
 }
 
 void remember_view_call(Check *s, Dispatch *table) {
@@ -473,6 +548,55 @@ static Binding *selected(Context *c, unsigned slot) {
 const Binding *context_principal_binding(Context *context, unsigned slot) {
     if (slot >= SLOT_COUNT) fatal("invalid principal context slot");
     return selected(context,slot);
+}
+
+static HandlerArm *handler_arm(Context *c, Token *operation, Binding **binding) {
+    for (Rule *r = c ? c->handlers : NULL; r; r = r->next) {
+        for (HandlerArm *arm = r->binding->handler->arms; arm; arm = arm->next) {
+            if (!is(arm->operation, operation->text)) continue;
+            if (binding) *binding = r->binding;
+            return arm;
+        }
+    }
+    if (binding) *binding = NULL;
+    return NULL;
+}
+
+static Binding *handler_choice(Context *c, Token *operation) {
+    Binding *b;
+    handler_arm(c, operation, &b);
+    return b;
+}
+
+static Context *bind_scope(Program *p, Context *base, Scope *scope);
+
+Function *perform_arm(Check *s, Node *n, HandlerExit *saved) {
+    Binding *b = NULL;
+    HandlerArm *arm = s->program->contexts ? handler_arm(s->context, n->name, &b) : NULL;
+    if (s->program->contexts) {
+        ContextUse *u = use(s);
+        u->slot = HANDLER_SLOT;
+        u->operation = n->name;
+        u->binding = b;
+    }
+    if (!arm) error(n->name, "no enclosing handler accepts '%s'", n->name->text);
+    if (handled_outside(s, n->name)) note_unhandled(s->instance, n->name, n->name, NULL);
+    if (!b->exit) {
+        Scope *exit = allocate(sizeof(Scope));
+        *exit = (Scope){.module = b->handler->module, .token = b->slot, .exit = b, .index = -1};
+        b->exit = exit;
+    }
+    *saved = (HandlerExit){s->context, s->path, b};
+    ContextPath *path = allocate(sizeof(ContextPath));
+    *path = (ContextPath){b->exit, s->path};
+    s->context = bind_scope(s->program, s->context, b->exit);
+    s->path = path;
+    return arm->function;
+}
+
+void leave_handler_arm(Check *s, HandlerExit saved) {
+    s->context = saved.context;
+    s->path = saved.path;
 }
 
 unsigned sim_threads(Instance *i) {
@@ -536,6 +660,7 @@ static bool same_binding(Binding *x, Binding *y) {
     }
     if (x->kind == BUDGET_SLOT) return true;
     if (x->kind == CPU_SLOT) return x->cpu == y->cpu;
+    if (x->kind == HANDLER_SLOT) return x->handler == y->handler;
     return false;
 }
 
@@ -556,6 +681,9 @@ static bool same_view_context(Context *left, Context *right) {
         a = a->next;
         b = b->next;
     }
+    if (a || b) return false;
+    for (a = left->handlers, b = right->handlers; a && b; a = a->next, b = b->next)
+        if (!same_binding(a->binding, b->binding)) return false;
     return !a && !b;
 }
 
@@ -570,7 +698,8 @@ static bool matches(Program *p, Instance *i, Context *c, MatchPath *path, unsign
         if (u->table) {
             if (!same_view_context(alt, u->entered)) return false;
         } else if (!u->callee) {
-            Binding *choice = u->installation ? installed(alt, u->installation) : selected(alt, u->slot);
+            Binding *choice = u->installation ? installed(alt, u->installation) :
+                              u->slot == HANDLER_SLOT ? handler_choice(alt, u->operation) : selected(alt, u->slot);
             if (!same_binding(choice, u->binding)) return false;
         } else {
             Function *f = resolved(alt, u->original);
@@ -747,7 +876,7 @@ static void install_scheduler(Check *s, Scope *scope, Ref count) {
     if (!local) return;
     Token *site = b->slot;
     if (s->program->library) unsupported(site, "scheduler in a C library");
-    if (restricted_task(s) || (b->simulated_threads && context_binding(s, BUDGET_SLOT)))
+    if (restricted_task(s))
         error(site, "a scheduler cannot cross a scoped allocator, authority or work budget");
     if (!count.type) count = constant(s, site, I32, b->simulated_threads ? b->simulated_threads : 1);
     if (count.known && (!count.bits || count.bits > THREAD_CORES))
@@ -884,6 +1013,10 @@ bool thread_scope(Check *s, Node *n) {
     return exits;
 }
 
+void leave_guards(Check *s, Token *t, Guard *stop) {
+    for (Guard *g = s->guards; g && g != stop; g = g->outer) exit_guard(s, t, g);
+}
+
 void leave_context(Check *s, Token *t, bool loop) {
     for (Guard *g = s->guards; g && (!loop || g->loop == s->loop); g = g->outer)
         exit_guard(s, t, g);
@@ -893,10 +1026,35 @@ Scope *context_scope(Program *p, Node *n) {
     return p->contexts->scopes[n->mode];
 }
 
+bool stateful_handler(Check *s) {
+    for (Rule *r = s->context ? s->context->handlers : NULL; r; r = r->next)
+        if (r->binding->handler->handler_state) return true;
+    return false;
+}
+
+static void install_handler_state(Check *s, Scope *scope) {
+    for (Binding *b = scope->bindings; b; b = b->next) {
+        if (b->kind != HANDLER_SLOT) continue;
+        Record *r = b->handler;
+        if (!r->handler_state) {
+            if (b->expression->b) error(b->expression->token, "a handler without fields takes no arguments");
+            continue;
+        }
+        for (Rule *active = s->context ? s->context->handlers : NULL; active; active = active->next)
+            if (active->binding->handler == r)
+                unsupported(b->slot, "a stateful handler installed inside another instance of itself");
+        Ref object = value(s, b->expression, r->type);
+        if (object.type != r->type) error(b->expression->token, "expected a %s handler", r->name->text);
+        for (int j = 0; j < r->count; ++j)
+            store_handler_state(s, b->slot, r->handler_state[j], field_ref(object, r->fields[j]));
+    }
+}
+
 bool apply_context(Check *s, Node *n) {
     Scope *scope = context_scope(s->program, n);
     Context *saved = s->context;
     Guard *outer = s->guards;
+    install_handler_state(s, scope);
     Ref count = scheduler_count(s, scope);
     enter_restrictions(s, scope);
     ContextPath *path = allocate(sizeof(ContextPath));
@@ -907,7 +1065,28 @@ bool apply_context(Check *s, Node *n) {
     narrow_cpu(s);
     install_allocator(s, scope);
     install_scheduler(s, scope, count);
+    Label *aborted = NULL;
+    Binding *kept[16];
+    unsigned keeping = 0;
+    for (Binding *b = scope->bindings; b; b = b->next) {
+        if (b->kind != HANDLER_SLOT) continue;
+        bool abortive = false;
+        for (HandlerArm *arm = b->handler->arms; arm; arm = arm->next) abortive |= arm->function->abortive;
+        if (!abortive) continue;
+        if (keeping == 16) unsupported(b->slot, "this many handlers whose arms may not resume in one apply");
+        if (!aborted) aborted = label();
+        kept[keeping++] = b;
+        b->abort = aborted;
+        b->abort_instance = s->instance;
+        b->abort_guards = s->guards;
+        b->abort_vars = s->vars;
+    }
     bool exits = statement(s, n->a);
+    if (aborted) {
+        bind_label(s, aborted);
+        exits = false;
+        for (unsigned j = 0; j < keeping; ++j) kept[j]->abort = NULL;
+    }
     while (s->guards != outer) {
         Guard *g = s->guards;
         if (!exits) exit_guard(s, n->token, g);
@@ -960,7 +1139,7 @@ static void describe(Buffer *out, Binding *b, const char *prefix, ContextPositio
         append(out, entry, strlen(entry));
         return;
     }
-    Token *site = b->provider ? b->provider->name : b->expression->token;
+    Token *site = b->provider ? b->provider->name : b->handler ? b->handler->name : b->expression->token;
     const char *entry;
     if (position) {
         entry = format("%s%s%s=%s", out->size ? "," : "", prefix, b->slot->text, position(data, b, site));
@@ -990,16 +1169,18 @@ static bool required(Requirement *head, Binding *b, Function *mock) {
     return false;
 }
 
-static bool require(Instance *i, Binding *b, Function *mock) {
+static bool require(Instance *i, Binding *b, Function *mock, Token *operation) {
     if (!mock) {
         if (same_binding(b, NULL)) return false;
-        if (selected(i->context, b->kind) != b &&
-            (!b->target || qualified(i->context, b->target, b->kind) != b)) return false;
+        if (b->kind == HANDLER_SLOT) {
+            if (handler_choice(i->context, operation) != b) return false;
+        } else if (selected(i->context, b->kind) != b &&
+                   (!b->target || qualified(i->context, b->target, b->kind) != b)) return false;
     }
     Requirement **head = &i->uses->requirements;
     if (required(*head, b, mock)) return false;
     Requirement *r = allocate(sizeof(Requirement));
-    *r = (Requirement){b, mock, *head};
+    *r = (Requirement){b, mock, *head, operation};
     *head = r;
     return true;
 }
@@ -1009,19 +1190,20 @@ bool update_requirements(Instance *i) {
     bool changed = false;
     for (ContextUse *u = i->uses; u; u = u->next) {
         if (!u->callee) {
-            changed |= require(i, u->binding, NULL);
+            changed |= require(i, u->binding, NULL, u->operation);
             continue;
         }
         Instance *target = u->callee;
-        if (target->function != u->original) changed |= require(i, NULL, target->function);
+        if (target->function != u->original) changed |= require(i, NULL, target->function, NULL);
         if (!target->uses || !u->entered) continue;
         for (Requirement *r = target->uses->requirements; r; r = r->next) {
             Binding *b = r->binding;
-            if (b) {
+            if (b && b->kind == HANDLER_SLOT) b = handler_choice(u->entered, r->operation);
+            else if (b) {
                 if (b == selected(target->context, b->kind)) b = selected(u->entered, b->kind);
                 else b = qualified(u->entered, b->target, b->kind);
             }
-            changed |= require(i, b, r->mock);
+            changed |= require(i, b, r->mock, r->operation);
         }
     }
     return changed;
@@ -1042,6 +1224,8 @@ static const char *render_context(Context *c, Requirement *head, bool all, Conte
         if (b && (all || required(head, b, NULL)))
             describe(&out, b, c->pinned[j] == b ? "*." : "", position, data);
     }
+    for (Rule *r = c->handlers; r; r = r->next)
+        if (all || required(head, r->binding, NULL)) describe(&out, r->binding, "", position, data);
     for (Rule *r = c->qualified; r; r = r->next) {
         Binding *b = r->binding;
         if (b != c->slots[b->kind] && (all || required(head, b, NULL)))

@@ -61,6 +61,7 @@ typedef struct Variable {
     struct ListPlace *path;
     Function *bound;
     struct StoredGenerator *generator;
+    Function *stepper;
 } Variable;
 
 typedef enum { LIST_ITERATE, LIST_ASSIGN, LIST_RESIZE } ListUse;
@@ -101,6 +102,7 @@ typedef struct TextViewRead {
 
 typedef struct Loop {
     Label *step, *end;
+    int carried[2], source;
     Node *node;
     Variable *scope, *key, *object;
     Node *field;
@@ -113,6 +115,19 @@ typedef struct Loop {
     unsigned entry_clock;
     TextViewRead *text_reads;
 } Loop;
+
+typedef struct YieldLoop {
+    struct Check *caller;
+    Node *loop;
+    Function *function;
+    Label *end, *exit;
+    struct Guard *guards;
+    Type item;
+    bool typed;
+    struct YieldLoop *outer;
+    void (*each)(struct Check *s, struct YieldLoop *y, Ref item);
+    void *data;
+} YieldLoop;
 
 typedef struct RowEdit RowEdit;
 
@@ -179,6 +194,12 @@ struct Check {
     bool lifting;
     unsigned jump_steps;
     unsigned handled;
+    YieldLoop *yielding;
+    struct Resumable *resumable;
+    struct Check *paused_caller;
+    Function *paused_function;
+    Label *paused_end, *inline_end;
+    struct InlinedCall *inlined;
     OutcomeRow typed_handled;
     int depth, call_depth;
     unsigned statement_depth;
@@ -418,6 +439,7 @@ Type atomic_result(AtomicAction action, Type type);
 bool atomic_can_overflow(AtomicAction action, Type type);
 AtomicOrder atomic_order(Node *arg, AtomicAction action);
 Ref atomic_method(Check *s, Node *n, Variable *v, AtomicCell *cell);
+void store_handler_state(Check *s, Token *site, AtomicCell *cell, Ref value);
 Ref task_expression(Check *s, Node *n);
 Ref begin_task(Check *s, Token *site, Instance *worker, int args, Ref *values);
 void defer_task(Check *s, Token *site, Ref handle);
@@ -515,6 +537,32 @@ void bind_reverse_iterator(Check *s, Node *assignment);
 void bind_range_generator(Check *s, Node *assignment);
 Ref next_range_generator(Check *s, Node *n, Variable *variable);
 bool iterate_stored_generator(Check *s, Node *loop);
+bool iterate_yielding_call(Check *s, Node *loop);
+bool bind_paused_generator(Check *s, Node *assignment, Token *name);
+bool iterate_paused_generator(Check *s, Node *loop);
+Ref generator_value(Check *s, Node *call, Function *f);
+void iterate_generator_value(Check *s, Node *n, Ref made);
+Variable *paused_variable(Check *s, Node *n);
+void drive_paused(Check *s, Variable *variable, YieldLoop *y);
+Function *generator_of(Type type);
+Type generator_type(Function *f);
+void prepare_generator(Program *program, Function *f, int depth);
+Ref next_paused_generator(Check *s, Node *n, Variable *variable);
+bool operation_handled(Check *s, Token *operation);
+void resumable_start(Check *s, Function *step);
+void resumable_finish(Check *s, Function *step);
+Ref resumable_yield(Check *s, Node *perform);
+bool resumable_return(Check *s, Node *n);
+Function *yielding_function(Check *s, Node *call);
+bool pausable_call(Check *s, Node *call);
+bool inline_aborting_call(Check *s, Node *call);
+bool inline_aborting_value(Check *s, Node *call, Function *f, Ref *result);
+bool inline_return(Check *s, Node *n);
+void propagate_yields(Program *program);
+void drive_generator(Check *s, Node *call, Function *f, YieldLoop *y);
+Ref yield_to_loop(Check *s, Node *perform);
+bool generator_return(Check *s, Node *n);
+Ref perform_call(Check *s, Node *n);
 Ref index_value(Check *s, Node *n, bool *relative);
 Ref loop_limit(Check *s, Node *bound, bool *bounded);
 void charge_iteration(Check *s, Node *bound, Ref remaining, bool count_work);

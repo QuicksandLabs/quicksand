@@ -11,8 +11,8 @@ static void normalize_checked(Risc *e, Type type, RRegister value, Label *fail) 
     } else r_extend(e, value, value, bits, unsigned_type(type));
 }
 
-static void arithmetic(Risc *e, Type type, Operator kind, RRegister a, RRegister b,
-                       RRegister dst, Label *fail) {
+void r_arithmetic(Risc *e, Type type, Operator kind, RRegister a, RRegister b,
+                  RRegister dst, Label *fail) {
     bool uns = unsigned_type(type);
     unsigned bits = width(type);
     if (kind == NEG) {
@@ -46,7 +46,7 @@ static void arithmetic(Risc *e, Type type, Operator kind, RRegister a, RRegister
 
 static void saturation(Risc *e, Type type, Operator kind, RRegister a, RRegister b) {
     Label *limit = r_label(), *done = r_label();
-    arithmetic(e, type, kind, a, b, RR_T2, limit);
+    r_arithmetic(e, type, kind, a, b, RR_T2, limit);
     r_jump(e, done);
     r_bind(e, limit);
     bool uns = unsigned_type(type);
@@ -147,13 +147,61 @@ void r_math(Risc *e, RFunction *f, Instruction *op) {
     } else if (kind >= BIT_AND && kind <= BIT_XOR) r_binary(e, kind, dst, a, b);
     else if (kind <= MUL || kind == NEG) {
         if (overflow && (dst == a || dst == b)) dst = RR_T2;
-        arithmetic(e, type, kind, a, b, dst, overflow);
+        r_arithmetic(e, type, kind, a, b, dst, overflow);
     } else r_unsupported(e, op->token, "this arithmetic operator");
+    r_write(e, f, op->dst, 0, dst);
+}
+
+static void fixed_comparison(Risc *e, RFunction *f, Instruction *op, Operator kind) {
+    RSlot left = f->slots[op->a], right = f->slots[op->b];
+    Type type = left.array_count ? left.array_type : left.span_type;
+    Type other = right.array_count ? right.array_type : right.span_type;
+    Type item = element(type);
+    if ((kind != EQ && kind != NE) || !other || element(other) != item ||
+        (!integer(item) && unqualified(item) != BOOL))
+        r_unsupported(e, op->token, "this comparison");
+    unsigned width = element_bytes(item);
+    Label *loop = r_label(), *differ = r_label(), *same = r_label(), *done = r_label();
+    if (left.array_count) r_load(e, RR_T2, left.array_count);
+    else r_move(e, RR_T2, r_length(e, f, op->a, RR_T2));
+    if (right.array_count) r_load(e, RR_T3, right.array_count);
+    else r_move(e, RR_T3, r_length(e, f, op->b, RR_T3));
+    r_branch(e, RC_NE, RR_T2, RR_T3, differ);
+    r_move(e, RR_T0, r_read(e, f, op->a, 0, RR_T0));
+    r_move(e, RR_T1, r_read(e, f, op->b, 0, RR_T1));
+    r_branch(e, RC_EQ, RR_T2, RR_ZERO, same);
+    r_bind(e, loop);
+    r_memory(e, true, width, RR_T3, RR_T0, 0);
+    r_memory(e, true, width, RR_T4, RR_T1, 0);
+    r_branch(e, RC_NE, RR_T3, RR_T4, differ);
+    r_step(e, RR_T0, RR_T0, (int)width);
+    r_step(e, RR_T1, RR_T1, (int)width);
+    r_step(e, RR_T2, RR_T2, -1);
+    r_branch(e, RC_NE, RR_T2, RR_ZERO, loop);
+    r_bind(e, same);
+    if (op->op == IF_COMPARE) {
+        if (kind == EQ) r_jump(e, op->target);
+        else r_jump(e, done);
+        r_bind(e, differ);
+        if (kind == NE) r_jump(e, op->target);
+        r_bind(e, done);
+        return;
+    }
+    RRegister dst = r_destination(f, op->dst, RR_T2);
+    r_load(e, dst, kind == EQ);
+    r_jump(e, done);
+    r_bind(e, differ);
+    r_load(e, dst, kind == NE);
+    r_bind(e, done);
     r_write(e, f, op->dst, 0, dst);
 }
 
 void r_comparison(Risc *e, RFunction *f, Instruction *op) {
     Type type = op->imm & 255;
+    if (f->slots[op->a].array_count || f->slots[op->a].span_type) {
+        fixed_comparison(e, f, op, (Operator)((op->imm >> 8) & 255));
+        return;
+    }
     if (string(type)) {
         r_text_compare(e, f, op);
         return;
@@ -223,7 +271,7 @@ void r_intrinsic(Risc *e, RFunction *f, Instruction *op) {
         }
     } else if (kind >= CHECKED_ADD && kind <= CHECKED_MUL) {
         Label *fail = op->reasons & ABSENT_MASK ? r_failure(e, op->token, R_ABSENT) : NULL;
-        arithmetic(e, type, (Operator)(kind - CHECKED_ADD), a, b, RR_T2, fail);
+        r_arithmetic(e, type, (Operator)(kind - CHECKED_ADD), a, b, RR_T2, fail);
     } else if (kind >= SATURATING_ADD && kind <= SATURATING_MUL)
         saturation(e, type, (Operator)(kind - SATURATING_ADD), a, b);
     else r_integer(e, op, a, b);

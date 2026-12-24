@@ -16,11 +16,7 @@ _Static_assert(sizeof(WorkBudget) == SLOT_SIZE, "native work budget scope layout
 static int return_credit(State *s, Value *unused, Value *meta) {
     (void)unused;
     WorkBudget *scope = (WorkBudget *)(void *)meta;
-#ifdef QS_THREADS
-    // Finish all jobs borrowing the current scope before returning the
-    // credit or allowing its caller-owned stack record to disappear.
     if (s->finish_budget_tasks) s->finish_budget_tasks(s, scope);
-#endif
     uint64_t spent = work_budget_spent(scope);
     *scope->credit -= spent;
     s->budget = scope->parent;

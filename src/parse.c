@@ -1072,6 +1072,14 @@ static Node *primary(Parser *p) {
         return n;
     }
     if (is(t, "become")) error(t, "become is only valid as a tail statement");
+    if (is(t, "perform") && ahead(p, 1)->kind == NAME && is(ahead(p, 2), "(")) {
+        ++p->at;
+        Node *n = node(PERFORM, p->at);
+        n->name = name(p, false);
+        n->b = arguments(p, false);
+        if (p->function && is(n->name, "Yield")) p->function->yields = true;
+        return n;
+    }
     if (take(p, "spawn") || take(p, "await")) {
         Node *n = node(is(t, "spawn") ? SPAWN : AWAIT, t);
         n->a = expression(p, 14);
@@ -1760,7 +1768,8 @@ static Scope *settings(Parser *p, Token *t, bool test) {
             p->function->all_variants = p->function->cpu_regions = p->program->cpu_regions = true;
             continue;
         }
-        b->kind = slot_index(b->slot);
+        b->kind = builtin_slot(b->slot) ? slot_index(b->slot) : HANDLER_SLOT;
+        if (b->kind == HANDLER_SLOT && b->scope) unsupported(first, "a named or scoped handler override");
         if ((b->kind == BUDGET_SLOT || b->kind == AUTHORITY_SLOT) && (b->scope || test))
             error(first, "a restriction cannot be overridden");
         expect(p, "=");
@@ -3204,6 +3213,231 @@ static void linear_header(Parser *p) {
     r->destroyers = head;
 }
 
+static bool resume_call(Node *n, Token *k) {
+    if (n && n->kind == EVAL) n = n->a;
+    return n && n->kind == CALL && n->a && n->a->kind == IDENT && !n->a->name && is(n->a->token, k->text) &&
+           !n->name;
+}
+
+static Node *resumed(Node *call) {
+    if (call->kind == EVAL) call = call->a;
+    Node *result = node(RETURN, call->token);
+    if (!call->b) return result;
+    if (call->b->next || call->b->name || call->b->a->kind == SPREAD)
+        error(call->token, "a continuation is resumed with at most one value");
+    result->a = call->b->a;
+    return result;
+}
+
+static Token *derived_token(Token *site, const char *text);
+
+static void abortive_bare(Node *n) {
+    for (; n; n = n->next) {
+        if (n->kind == LAMBDA) continue;
+        if (n->kind == RETURN && n->a && n->a->kind == LITERAL && is(n->a->token, "none")) n->a = NULL;
+        abortive_bare(n->a);
+        abortive_bare(n->b);
+        abortive_bare(n->c);
+        abortive_bare(n->d);
+    }
+}
+
+static unsigned abortive_arm(Node **link, Token *k, Token *none) {
+    unsigned resumes = 0;
+    for (; *link; link = &(*link)->next) {
+        Node *n = *link;
+        if (n->kind == LAMBDA) continue;
+        if (resume_call(n, k)) {
+            if (n->next) error(n->token, "a continuation is resumed only as the last statement of its block");
+            *link = resumed(n);
+            return resumes + 1;
+        }
+        if (n->kind == RETURN) {
+            if (n->a) error(n->token, "a handler arm returns only by resuming its continuation or with a bare return");
+            n->a = node(LITERAL, none);
+            continue;
+        }
+        resumes += abortive_arm(&n->a, k, none) + abortive_arm(&n->b, k, none) + abortive_arm(&n->c, k, none) +
+                   abortive_arm(&n->d, k, none);
+    }
+    return resumes;
+}
+
+static Function **handler_arms(Parser *p, Record *r, Function **tail) {
+    Token *open = ++p->at;
+    expect(p, "{");
+    if (r->arms) error(open - 1, "duplicate handle block");
+    if (generic_record(r)) unsupported(open - 1, "a handle block in a generic record");
+    HandlerArm **arms = &r->arms;
+    while (!take(p, "}")) {
+        if (take(p, ";")) continue;
+        if (p->at->kind == END) error(open, "unclosed handle block");
+        Token *operation = name(p, false);
+        for (HandlerArm *other = r->arms; other; other = other->next)
+            if (is(other->operation, operation->text)) error(operation, "duplicate handler arm '%s'", operation->text);
+        Function *f = allocate(sizeof(Function));
+        f->start = operation;
+        f->module = p->module;
+        f->name = allocate(sizeof(Token));
+        *f->name = *operation;
+        f->name->text = format("%s.%s", r->name->text, operation->text);
+        f->name->length = (uint32_t)strlen(f->name->text);
+        Function *owner = p->function;
+        p->function = f;
+        if (!is(p->at, "(")) error(p->at, "expected '(' after the operation '%s'", operation->text);
+        parameters(p, f);
+        expect(p, ",");
+        Token *k = name(p, false);
+        expect(p, "=>");
+        Token *first = p->at;
+        Node *last;
+        unsigned resumes = 1;
+        if (is(p->at, "{")) {
+            f->body = block(p);
+            Node **at = &f->body->a;
+            while (*at && (*at)->next) at = &(*at)->next;
+            last = *at;
+            bool leaves = false;
+            unsigned named = 0;
+            for (Token *scan = first; scan < p->at; ++scan) {
+                if (scan->kind == NAME && is(scan, k->text)) ++named;
+                leaves |= is(scan, "return");
+            }
+            if (resume_call(last, k) && named == 1 && !leaves) *at = resumed(last);
+            else {
+                f->abortive = true;
+                resumes = abortive_arm(&f->body->a, k, derived_token(first, "none"));
+                Node *end = f->body->a;
+                while (end && end->next) end = end->next;
+                if (!resumes) {
+                    f->drops = true;
+                    abortive_bare(f->body->a);
+                } else if (!end || end->kind != RETURN) {
+                    Node *dropped = node(RETURN, p->at - 1);
+                    dropped->a = node(LITERAL, derived_token(p->at - 1, "none"));
+                    if (end) end->next = dropped;
+                    else f->body->a = dropped;
+                }
+            }
+        } else {
+            last = expression(p, 1);
+            if (!resume_call(last, k)) unsupported(first, "a handler arm that does not end by resuming its continuation");
+            f->body = node(BLOCK, first);
+            f->body->a = resumed(last);
+        }
+        f->end = p->at;
+        p->function = owner;
+        unsigned uses = 0;
+        for (Token *at = first; at < f->end; ++at)
+            if (at->kind == NAME && is(at, k->text)) ++uses;
+        if (uses != resumes) unsupported(k, "a continuation used other than to resume it");
+        HandlerArm *arm = allocate(sizeof(HandlerArm));
+        *arm = (HandlerArm){.operation = operation, .function = f};
+        *arms = arm;
+        arms = &arm->next;
+        *tail = f;
+        tail = &f->next;
+        terminate(p);
+    }
+    if (!r->arms) error(open, "a handle block needs at least one arm");
+    return tail;
+}
+
+static Token *derived_token(Token *site, const char *text) {
+    Token *t = allocate(sizeof(Token));
+    *t = *site;
+    t->kind = NAME;
+    t->text = (char *)text;
+    t->length = (uint32_t)strlen(text);
+    return t;
+}
+
+static int handler_field(Record *r, Token *name) {
+    if (name->kind != NAME) return -1;
+    for (int j = 0; j < r->count; ++j)
+        if (is(name, r->fields[j].name->text)) return j;
+    return -1;
+}
+
+static Node *state_call(Record *r, int field, Token *site, const char *action, Node *stored) {
+    Node *cell = node(IDENT, derived_token(site, r->handler_state[field]->name->text));
+    Node *call = node(METHOD, derived_token(site, "."));
+    call->a = cell;
+    call->name = derived_token(site, action);
+    Node *order = node(ARGUMENT, site);
+    order->a = node(IDENT, derived_token(site, "relaxed"));
+    if (stored) {
+        call->b = node(ARGUMENT, site);
+        call->b->a = stored;
+        call->b->next = order;
+    } else call->b = order;
+    return call;
+}
+
+static Node *state_access(Record *r, Function *arm, Node *n) {
+    if (!n) return NULL;
+    if (n->kind == LAMBDA) return n;
+    if ((n->kind == ASSIGN || n->kind == UPDATE) && n->a && n->a->kind == IDENT) {
+        int field = handler_field(r, n->a->token);
+        if (field >= 0) {
+            if (n->kind == ASSIGN && (n->type || n->mode || n->name))
+                error(n->a->token, "a handler arm cannot declare a local named after the field '%s'", n->a->token->text);
+            Node *stored = state_access(r, arm, n->b);
+            if (n->kind == UPDATE) {
+                Node *sum = node(BINARY, n->token);
+                sum->mode = n->mode;
+                sum->a = state_call(r, field, n->a->token, "load", NULL);
+                if (stored) sum->b = stored;
+                else {
+                    Token *one = derived_token(n->token, "1");
+                    one->kind = NUMBER;
+                    sum->b = node(LITERAL, one);
+                }
+                stored = sum;
+            }
+            Node *statement = node(EVAL, n->token);
+            statement->a = state_call(r, field, n->a->token, "store", stored);
+            statement->next = n->next ? state_access(r, arm, n->next) : NULL;
+            return statement;
+        }
+    }
+    if (n->kind == IDENT && handler_field(r, n->token) >= 0) {
+        Node *load = state_call(r, handler_field(r, n->token), n->token, "load", NULL);
+        load->next = state_access(r, arm, n->next);
+        return load;
+    }
+    n->a = state_access(r, arm, n->a);
+    n->b = state_access(r, arm, n->b);
+    n->c = state_access(r, arm, n->c);
+    n->d = state_access(r, arm, n->d);
+    n->bound = state_access(r, arm, n->bound);
+    n->next = state_access(r, arm, n->next);
+    return n;
+}
+
+static void handler_state(Parser *p, Record *r) {
+    if (!r->arms || !r->count) return;
+    r->handler_state = allocate((size_t)r->count * sizeof(AtomicCell *));
+    for (int j = 0; j < r->count; ++j) {
+        Field *field = &r->fields[j];
+        Type type = unqualified(field->type);
+        if ((!integer(type) && type != BOOL) || field->shape)
+            unsupported(field->name, "handler state other than integer and bool fields");
+        AtomicCell *cell = allocate(sizeof(AtomicCell));
+        *cell = (AtomicCell){.name = derived_token(field->name, format("%s.%s", r->name->text, field->name->text)),
+                             .type = type, .next = p->module->atomics};
+        p->module->atomics = cell;
+        r->handler_state[j] = cell;
+    }
+    for (HandlerArm *arm = r->arms; arm; arm = arm->next) {
+        Function *f = arm->function;
+        for (int j = 0; j < f->count; ++j)
+            if (handler_field(r, f->params[j].name) >= 0)
+                error(f->params[j].name, "an arm parameter cannot shadow the handler field '%s'", f->params[j].name->text);
+        f->body = state_access(r, f, f->body);
+    }
+}
+
 static Function **record_body(Parser *p, Function **tail, bool hidden) {
     Token *kind = p->at++;
     Token *t = name(p, false);
@@ -3273,6 +3507,10 @@ static Function **record_body(Parser *p, Function **tail, bool hidden) {
             invariants = &(*invariants)->next;
             terminate(p);
             subject = NULL;
+        } else if (is(p->at, "handle") && is(ahead(p, 1), "{")) {
+            if (local) error(first, "a handle block cannot have a visibility modifier");
+            tail = handler_arms(p, r, tail);
+            subject = NULL;
         } else if (is(p->at, "test") || example_header(p) || simulation_header(p)) {
             *tail = method = function(p, NULL, local, subject);
             subject = (*tail)->example;
@@ -3290,6 +3528,7 @@ static Function **record_body(Parser *p, Function **tail, bool hidden) {
             doc_declaration(p->program->documentation, first, p->at, subject, t, method);
     }
     r->defined = true;
+    handler_state(p, r);
     return tail;
 }
 

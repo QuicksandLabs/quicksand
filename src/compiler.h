@@ -55,7 +55,7 @@ typedef enum {
     COMPTIME, CPU_DISPATCH, PRECHECK, RELEASE, TABLE_LITERAL, ISEL, SELECTION_BLOCK, ENCODING_BLOCK,
     SPREAD, OBJECTIVE, GOTO, GOTO_LABEL, BECOME, HOIST, UNSWITCH, APPLY, THREAD_SCOPE, TRANSACTION_BODY,
     PARALLEL_LOOP, SPAWN, AWAIT, ATOMIC_DECL, ADDRESS_OF, DEREFERENCE, NEW_NODE, PROPERTY, ASSUME, EVENT, NOTE, PIN_CASE, LAMBDA,
-    GENERATOR, FOR_CLAUSE
+    GENERATOR, FOR_CLAUSE, PERFORM
 } Kind;
 
 enum { BUILD_LIST, BUILD_DICT, BUILD_SET, BUILD_FLAT_DICT, BUILD_FLAT_SET };
@@ -78,6 +78,7 @@ typedef struct Contexts Contexts;
 typedef struct Scope Scope;
 typedef struct Constraint Constraint;
 typedef struct ContextUse ContextUse;
+typedef struct Unhandled Unhandled;
 typedef struct Pool Pool;
 typedef struct Encoder Encoder;
 typedef struct Cache Cache;
@@ -158,9 +159,18 @@ typedef struct RefinementScope {
     Type *types;
 } RefinementScope;
 
+typedef struct HandlerArm {
+    Token *operation;
+    Function *function;
+    struct HandlerArm *next;
+} HandlerArm;
+
 struct Record {
     Token *name;
     Module *module;
+    HandlerArm *arms;
+    struct Function *generator;
+    struct AtomicCell **handler_state;
     struct Quantity *quantity;
     struct RecordApplication *application;
     Type type, *flat, tag_type;
@@ -233,7 +243,10 @@ struct Function {
     OutcomeRow outcome_row;
     bool test, implicit, explicit_locals, transaction, cpu_regions, all_variants, single_thread, waitfree, lemma;
     uint8_t inlining, result_access, rest, keywords, placement;
-    bool optimize_size, host_fp, addresses, captures_resolved, moves_captures;
+    bool optimize_size, host_fp, addresses, captures_resolved, moves_captures, yields, driven, yield_typed, abortive, drops, inlined;
+    Function *resumable, *step;
+    struct Record *frame, *frame_value;
+    Type yield_type;
     bool principal_summary_visiting, principal_summary_tried;
     struct SectionSlot *section;
     Token *example;
@@ -704,6 +717,12 @@ static inline bool projected_field(const BorrowLayout *layout, unsigned slot) {
     return layout && slot / 8 < layout->size && (layout->bits[slot / 8] & (1u << (slot % 8)));
 }
 
+struct Unhandled {
+    Token *operation, *site;
+    Function *via;
+    Unhandled *next;
+};
+
 struct Instance {
     Function *function;
     Instance *sibling, *folded, *mock_contract;
@@ -741,6 +760,7 @@ struct Instance {
     unsigned direct_effects, effects;
     Context *context;
     ContextUse *uses;
+    Unhandled *unhandled;
     int slots, arguments, results;
     bool active, recursive, reachable, retained, used, exported, external_variant;
     bool needs_cleanup, preserve_ymm, has_cold, has_handlers, has_precheck, packed_result;

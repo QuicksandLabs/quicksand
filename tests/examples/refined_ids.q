@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: score: no alloc
 distinct type UserId = int where self > 0
 distinct type OrderId = int where self > 0

@@ -1052,6 +1052,23 @@ print(count_pairs(3), count_pairs(0), limited(1))
 match limited(2) { panic(e) => print(e) ok(v) => print(v) }
 """, "6 0 1\nInvariantFailed\n")
 
+    def test_generator_chains_over_several_for_clauses(self):
+        self.output("""
+xs = [1, 2]
+for v in (y + 1 for y in (a * b for a in xs for b in xs)) { print(v) }
+print(sum(y for y in (a * b for a in xs for b in xs)))
+print([y for y in (a + b for a in xs for b in xs) if y > 2])
+ys = [1, 2, 3]
+print(list(z * 10 for z in (y for y in (a * b for a in ys if a > 1 for b in ys if b != a) if y > 3)))
+for w in (s.upper() for s in (p + q for p in ["a", "b"] for q in ["x", "y"])) bound(4) { print(w) }
+n = 0
+for v in (y for y in (a + b for a in 1..3 for b in 1..3)) {
+    n += 1
+    if v == 5 { break }
+}
+print(n, {k: k * k for k in (a - b for a in 1..3 for b in 1..a)})
+""", "2\n3\n3\n5\n9\n[3, 3, 4]\n[60, 60]\nAX\nAY\nBX\nBY\n6 {0: 0, 1: 1, 2: 4}\n")
+
     def test_eager_comprehensions_consume_generators_in_order(self):
         source = """
 item(int n) { print("item", n); return n }

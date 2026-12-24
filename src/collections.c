@@ -369,6 +369,113 @@ static Type generator_chain(Check *s, Node *output, Node *first, Type taint, Var
     return generator_binding(s, output->name, output->d, input->a, taint, scope);
 }
 
+static Node *innermost_replaced(Node *output, Node *innermost, Node *replacement) {
+    if (output == innermost) return replacement;
+    Node *copy = allocate(sizeof(Node));
+    *copy = *output;
+    copy->b = innermost_replaced(output->b, innermost, replacement);
+    return copy;
+}
+
+typedef struct {
+    Node *output, *n, *consumer;
+    Ref result;
+    Instruction *make;
+    Type expected;
+    bool list, sum, quantify, universal;
+} YieldCollect;
+
+static void collect_yield(Check *s, YieldLoop *y, Ref item) {
+    YieldCollect *c = y->data;
+    Node *n = c->n, *output = c->output, *second = n->d;
+    Token *t = n->token;
+    Type taint = item.type & TAINT;
+    if (c->quantify) second = NULL;
+    if (second) {
+        Record *tuple = record(item.type);
+        int count = 1;
+        for (Node *extra = second; extra; extra = extra->next) ++count;
+        if (!tuple || !tuple->tuple || tuple->count != count)
+            error(second->token, "generator destructuring requires a matching yielded tuple");
+        for (int j = 0; j < count; ++j) {
+            Token *name = j ? second->token : n->name;
+            if (j) second = second->next;
+            Ref binding = copy_yield(s, name, field_ref(item, tuple->fields[j]), taint);
+            if (binding.slot) declare(s, name, binding, false)->parameter = true;
+        }
+    } else {
+        Ref binding = copy_yield(s, n->name, item, taint);
+        if (binding.slot) declare(s, n->name, binding, false)->parameter = true;
+    }
+    Label *step = s->loop->step;
+    taint = generator_chain(s, output, n, taint, s->loop->scope, step);
+    if (c->quantify) {
+        Reason previous = s->contract;
+        if (!previous || previous == P_ASSERT) s->contract = P_INVARIANT;
+        Ref test = predicate(s, output->a);
+        s->contract = previous;
+        c->result.type |= (test.type | taint) & TAINT;
+        emit(s, output->token, COPY, c->result.slot, test.slot, 0, BOOL);
+        jump(s, output->token, c->universal ? IF_FALSE : IF_TRUE, c->result.slot, y->end);
+        return;
+    }
+    if (output->c) {
+        Ref filter = branch_condition(s, output->token, IF_FALSE, output->c, step, 0);
+        if (output->kind == GENERATOR || output != n) taint |= filter.type & TAINT;
+    }
+    if (c->consumer) {
+        generator_binding(s, c->consumer->name, c->consumer->a, output->a, taint, s->loop->scope);
+        statement(s, c->consumer->d);
+    } else if (c->sum) {
+        Ref yielded = refined_value(value(s, output->a, UNKNOWN));
+        if (!integer(yielded.type) && !floating(yielded.type))
+            error(output->a->token, "sum over a generator requires numeric values");
+        c->result.type = yielded.type | taint;
+        Ref added = math_op(s, output->token, ADD, c->result, yielded);
+        emit(s, output->token, COPY, c->result.slot, added.slot, 0, c->result.type);
+    } else {
+        Type expected = c->expected;
+        Ref v = value(s, output->a, expected & LIST ? element(expected) : UNKNOWN);
+        if (linear(v.type)) unsupported(output->a->token, "collecting linear values from a generator function");
+        Type type = list_type(output->token, v.type) | taint;
+        if (row_record(type)) unsupported(t, "collecting records from a generator function into a row list");
+        if (c->result.type && (c->result.type & ~TAINT) != (type & ~TAINT))
+            error(output->a->token, "a list collected from a generator function needs one element type");
+        c->result.type = type | (c->result.type & TAINT);
+        inherit_text_view_origins(&c->result, v);
+        c->make->imm = list_info(c->result.type);
+        fallible(s, emit(s, output->token, APPEND, c->result.slot, v.slot, 0, list_info(c->result.type)), ERROR);
+    }
+}
+
+static Ref yielding_iteration(Check *s, Node *output, Node *n, Node *consumer, Function *f, Variable *paused,
+                              Type expected, bool materialize) {
+    Token *t = n->token;
+    if (n->a && n->a->kind == FOR_CLAUSE) unsupported(t, "several for clauses over a generator function");
+    if (n->bound || (consumer && (consumer->bound || consumer->invariants)))
+        unsupported(t, "bounds or invariants on a loop over a generator function");
+    bool collect = output->kind == COMPREHENSION || materialize;
+    bool list = collect && (materialize || output->mode == BUILD_LIST);
+    if (collect && !list) unsupported(output->token, "a dictionary or set built from a generator function");
+    YieldCollect c = {.output = output, .n = n, .consumer = consumer, .expected = expected, .list = list,
+                      .quantify = output->kind == QUANTIFIER,
+                      .sum = output->kind == GENERATOR && !materialize && !consumer};
+    c.universal = c.quantify && is(output->token, "every");
+    if (collect) {
+        c.result.slot = slots(s, t, 1);
+        c.make = emit(s, t, NEW_LIST, c.result.slot, 0, 0, 0);
+    } else if (c.quantify || c.sum) {
+        c.result = constant(s, t, c.quantify ? BOOL : UNKNOWN, c.quantify && c.universal);
+        c.result.known = false;
+    }
+    YieldLoop y = {.loop = consumer ? consumer : output, .each = collect_yield, .data = &c};
+    if (paused) drive_paused(s, paused, &y);
+    else drive_generator(s, n->b, f, &y);
+    if (collect && !c.result.type) error(t, "a list collected from a generator function that never yields has no element type");
+    if (c.sum && !y.typed) error(t, "a sum over a generator function that never yields has no type");
+    return c.result;
+}
+
 static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     Node *consumer = n->kind == EACH && n->b->kind == GENERATOR ? n : NULL;
     if (consumer) {
@@ -386,6 +493,10 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
         if (++stages >= MAX_DEPTH) error(n->token, "generator chain too deep");
         n = n->b;
     }
+    Function *driver = n->kind != EACH || consumer ? yielding_function(s, n->b) : NULL;
+    if (driver) return yielding_iteration(s, output, n, consumer, driver, NULL, expected, materialize);
+    Variable *paused = n->kind != EACH || consumer ? paused_variable(s, n->b) : NULL;
+    if (paused) return yielding_iteration(s, output, n, consumer, NULL, paused, expected, materialize);
     Token *t = n->token;
     bool range = n->b->kind == RANGE;
     bool collect = output->kind == COMPREHENSION || materialize;
@@ -434,6 +545,11 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
         table = table_type(base.type);
         if (reverse && (!sequence(base.type) || view_list(base.type)))
             error(t, "reverse_iter requires a list or string");
+        if (!table && !reverse && n->kind == EACH && output == n && !consumer && !n->a && generator_of(base.type)) {
+            iterate_generator_value(s, n, base);
+            leave(s, scope);
+            return result;
+        }
         if (!table && !sequence(base.type)) error(t, "expected a range, list or string, dictionary or set");
         if (table && (n->unroll || (n->kind == EACH && (n->peel || n->interleave))))
             error(t, "loop directives require a counted range or a sequential collection");
@@ -482,7 +598,8 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     s->clause_remaining = NULL;
     Loop loop = {.step = label(), .end = label(), .node = consumer ? consumer : output, .outer = s->loop,
                  .scope = s->vars, .path = path, .clause = s->clause_loop,
-                 .entry_clock = s->write_clock};
+                 .entry_clock = s->write_clock, .carried = {table || reverse ? 0 : index.slot, table || reverse ? 0 : limit.slot},
+                 .source = range ? -1 : table || reverse ? 0 : base.slot};
     s->clause_loop = false;
     Label *source_step = consumer && consumer->invariants ? label() : loop.step;
     s->loop = &loop;
@@ -569,29 +686,31 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
         emit(s, output->token, COPY, result.slot, test.slot, 0, BOOL);
         jump(s, output->token, universal ? IF_FALSE : IF_TRUE, result.slot, loop.end);
     } else if (collect || sum || consumer) {
-        Type taint = generator_chain(s, output, n, item & TAINT, scope, source_step);
-        if (output->c) {
+        Node *clauses = n->a && n->a->kind == FOR_CLAUSE ? n->a : NULL;
+        bool chained = clauses && n != output;
+        Type taint = chained ? item & TAINT : generator_chain(s, output, n, item & TAINT, scope, source_step);
+        if (chained) {
+            if (n->c) taint |= branch_condition(s, n->token, IF_FALSE, n->c, source_step, 0).type & TAINT;
+        } else if (output->c) {
             Ref filter = branch_condition(s, output->token, IF_FALSE, output->c, source_step, 0);
             if (output->kind == GENERATOR || output != n) taint |= filter.type & TAINT;
         }
-        if (output->a && output->a->kind == FOR_CLAUSE && consumer && n == output) {
-            Node clause = *output->a;
+        if (clauses && consumer) {
+            Node clause = *clauses;
             clause.kind = GENERATOR;
             Node inner = *consumer;
-            inner.b = &clause;
+            inner.b = innermost_replaced(output, n, &clause);
             s->clause_loop = true;
             if (consumer->bound) s->clause_remaining = &remaining;
             iteration(s, &inner, expected, materialize);
-        } else if (output->a && output->a->kind == FOR_CLAUSE) {
-            if ((!collect && !sum) || n != output)
-                unsupported(output->a->token, "more than one for clause in a generator that a loop consumes");
-            Node clause = *output->a;
-            clause.kind = output->kind;
-            clause.mode = output->mode;
+        } else if (clauses) {
+            Node clause = *clauses;
+            clause.kind = chained ? GENERATOR : output->kind;
+            clause.mode = chained ? 0 : output->mode;
             result.type |= taint;
             s->clause_result = &result;
             s->clause_make = make;
-            result = iteration(s, &clause, expected, materialize);
+            result = iteration(s, innermost_replaced(output, n, &clause), expected, materialize);
         } else if (consumer) {
             generator_binding(s, consumer->name, consumer->a, output->a, taint, scope);
             charge_iteration(s, consumer->bound, remaining, false);
@@ -640,7 +759,7 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
         jump(s, t, IF_TRUE, limit.slot, start);
     } else if (reverse) {
         branch_if(s, t, GT, index, limit, start);
-    } else if (!range && stable && read_only_iteration(end->next, entry, base, index)) {
+    } else if (!range && stable && !s->resumable && read_only_iteration(end->next, entry, base, index)) {
         begin->op = ITER_BEGIN;
         begin->a = base.slot;
         if (string(base.type)) begin->imm = base.type;

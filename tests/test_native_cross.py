@@ -103,6 +103,179 @@ print(target.arch, target.os, target.vector.bytes)
                 self.assertIn(b".text", layout)
                 self.assertIn(b".rodata", layout)
 
+    def test_global_atomic_loads_and_stores(self):
+        self.output("""
+atomic int count = -7
+atomic int8 small = -3
+atomic uint16 wide = 65000
+atomic bool ready
+noinline int panic(IntegerOverflow) read_all() { return count.load(acquire) + small.load() + wide.load(relaxed) }
+print(read_all(), ready.load())
+count.store(40, release)
+small.store(-100)
+wide.store(7, relaxed)
+ready.store(true)
+print(read_all(), ready.load(), small.load(relaxed))
+""", "64990 false\n-53 true -100\n")
+        for target in TARGETS:
+            with self.subTest(target=target):
+                listing = self.build(target, "--asm")[1]
+                self.assertIn(b"ldar" if target == "aarch64" else b"fence", listing)
+
+    def test_global_atomic_updates_at_each_width(self):
+        self.output("""
+atomic int count = 5
+atomic int8 small = 1
+atomic bool flag
+atomic uint16 wide = 300
+atomic int8 low = -5
+atomic wrap uint8 wraps = 250
+print(count.add(3), count.fetch_add(2), count.sub(1), count.fetch_sub(4), count.load())
+print(count.cas(5, 9), count.cas(5, 10), count.swap(15), count.load())
+print(small.add(2), flag.swap(true), wide.fetch_sub(1), low.sub(3), wraps.add(10))
+print(small.cas(3, 9), low.cas(0, 1), wide.swap(7), small.load(), low.load(), wide.load(), flag.load())
+match small.add(120) { panic(reason) => print(reason) }
+print(small.load())
+""", "8 8 9 9 5\ntrue false 9 15\n3 false 300 -8 4\ntrue false 299 9 -8 7 true\nIntegerOverflow\n9\n")
+
+    def test_plain_records_pass_and_return_by_value(self):
+        self.output("""
+struct Point {
+    int x
+    float y
+}
+struct Big {
+    int a
+    int b
+    float c
+    int8 d
+    Point p
+    Point q
+    bool e
+    int f
+    float g
+    int h
+}
+noinline make(int n) { return Big(n, n * 2, 0.25, 3, Point(n + 1, 1.5), Point(n + 2, 2.5), true, 9, 0.75, 11) }
+noinline total(Big big, int extra, float scale) {
+    return big.a + big.b + big.d + big.p.x + big.q.x + big.f + big.h + extra + (int) (big.c + big.p.y + big.q.y + big.g + scale)
+}
+noinline bump(Big big) {
+    mut out = big
+    out.q.y += 1.0
+    out.h += 100
+    return out
+}
+noinline pair(Point a, Point b, Point c, Point d, Point e, int tail) { return a.x + b.x + c.x + d.x + e.x + tail + (int) (a.y + e.y) }
+leaf(Point p) { return Point(p.x * 3, p.y * 2.0) }
+let b = make(5)
+print(total(b, 7, 0.75))
+let c = bump(b)
+print(c.q.y, c.h, c.e, c.d)
+print(pair(Point(1, 0.5), Point(2, 0.5), Point(3, 0.5), Point(4, 0.5), Point(5, 1.5), 6))
+let l = leaf(Point(4, 1.25))
+print(l.x, l.y)
+""", "63\n3.5 111 true 3\n23\n12 2.5\n")
+
+    def test_records_with_text_fields_pass_by_value(self):
+        self.output("""
+struct Tag {
+    str name
+    int n
+    float w
+}
+noinline label(Tag t, str suffix) { return Tag(t.name, t.n + 1, t.w * 2.0) }
+noinline show(Tag t) { print(t.name, t.n, t.w) }
+let t = label(Tag("box", 3, 0.5), "x")
+show(t)
+""", "box 4 1.0\n")
+
+    def test_local_atomics_and_atomic_pointers(self):
+        self.output("""
+atomic int g = 40
+bump(atomic int *cell, int by) {
+    let before = cell->fetch_add(by)
+    return before, cell->load()
+}
+swap_in(atomic int *cell, int next) { return cell->swap(next), cell->cas(next, next + 1), cell->load() }
+flags(atomic bool *flag) {
+    let was = flag->load()
+    flag->store(true)
+    return was, flag->load()
+}
+demo() {
+    atomic int count = 5
+    atomic int8 small = 1
+    atomic bool flag
+    atomic uint16 wide = 300
+    atomic int32 mid = -7
+    print(count.add(3), count.fetch_add(2), count.sub(1), count.fetch_sub(4), count.load())
+    print(count.cas(5, 9), count.cas(5, 10), count.swap(15), count.load())
+    print(small.add(2), flag.swap(true), wide.fetch_sub(1), mid.sub(3), small.cas(3, 9), small.load(), wide.load(), mid.load())
+    print(bump(&count, 4), bump(&g, 2))
+    print(swap_in(&count, 1), swap_in(&g, 7))
+    atomic bool other
+    print(flags(&other), other.load())
+    match small.add(120) { panic(reason) => print(reason) }
+    print(small.load())
+}
+demo()
+""", "8 8 9 9 5\ntrue false 9 15\n3 false 300 -10 true 9 299 -10\n(15, 19) (40, 42)\n(19, true, 2) (42, true, 8)\n(false, true) true\nIntegerOverflow\n9\n")
+
+    def test_fixed_array_search(self):
+        self.output("""
+noinline probe(int8 values[5], int8 needle) {
+    return values.count(needle), values.index(needle) ?? -1
+}
+noinline wide(uint16 values[3], uint16 needle) { return values.index(needle) ?? 99, values.count(needle) }
+noinline flags(bool values[4]) { return values.count(true), values.index(false) ?? -1 }
+sample(int8 n) {
+    int8 values[5] = [n, -3, 7, -3, n]
+    uint16 big[3] = [65535, 7, 65535]
+    bool marks[4] = [true, true, false, true]
+    return probe(values, -3), probe(values, n), probe(values, 100), wide(big, 65535), wide(big, 3), flags(marks)
+}
+print(sample(5))
+print(sample(-3))
+""", "((2, 1), (2, 0), (0, -1), (0, 2), (99, 0), (3, 2))\n((4, 0), (4, 0), (0, -1), (0, 2), (99, 0), (3, 2))\n")
+
+    def test_fixed_array_equality(self):
+        self.output("""
+noinline same(int8 a[3], int8 b[3]) {
+    if (a == b) { return 1 }
+    if (a != b) { return 2 }
+    return 3
+}
+sample(int8 n) {
+    int8 a[3] = [n, -2, 3]
+    int8 b[3] = [5, -2, 3]
+    bool c[2] = [true, false]
+    bool d[2] = [true, n == 5]
+    return same(a, b), a == b, c == d, c != d
+}
+print(sample(5), sample(4))
+""", "(1, true, false, true) (2, false, true, false)\n")
+
+    def test_handler_state_lives_in_global_cells(self):
+        self.output("""
+class Clock {
+    int now
+    handle {
+        Now(), k => k(now)
+        Sleep(ms), k => {
+            now += ms
+            k()
+        }
+    }
+}
+int panic(IntegerOverflow) wait_twice(int step) {
+    perform Sleep(step)
+    perform Sleep(step)
+    return perform Now()
+}
+apply (clock = Clock(5)) { print(wait_twice(10)) }
+""", "25\n")
+
     def test_constant_status_omits_output_setup(self):
         self.source("int main() { return 232 }")
         for arch in TARGETS:

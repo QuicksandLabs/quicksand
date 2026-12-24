@@ -170,6 +170,14 @@ AtomicOrder atomic_order(Node *arg, AtomicAction op) {
     error(order, "invalid memory order '%s' for this atomic operation", order->text);
 }
 
+void store_handler_state(Check *s, Token *site, AtomicCell *cell, Ref value) {
+    if (s->comptime_budget || s->unevaluated || pure_clause(s))
+        error(site, "installing handler state needs an executable body");
+    value = convert(s, site, value, cell->type, false);
+    Instruction *ins = emit(s, site, ATOMIC_OP, 0, value.slot, 0, cell->type | (ATOM_STORE << 8) | (RELAXED << 16));
+    ins->cell = cell;
+}
+
 Ref atomic_method(Check *s, Node *n, Variable *v, AtomicCell *cell) {
     Token *site = n->name;
     if (s->comptime_budget || s->unevaluated || pure_clause(s))

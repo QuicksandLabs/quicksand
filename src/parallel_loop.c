@@ -132,7 +132,7 @@ static void scan(Captures *c, Node *list, bool reads, unsigned depth) {
             error(n->token, "goto and labels are not allowed in a parallel kernel");
         case RETURN: case BREAK: case BECOME:
             error(n->token, "cannot exit a parallel loop early");
-        case ATOMIC_DECL: case SPAWN: case AWAIT: case THREAD_SCOPE: case APPLY: case TRANSACTION_BODY: case PARALLEL_LOOP:
+        case ATOMIC_DECL: case SPAWN: case AWAIT: case PERFORM: case THREAD_SCOPE: case APPLY: case TRANSACTION_BODY: case PARALLEL_LOOP:
         case WHILE: case FOR: case EACH: case COMPREHENSION: case QUANTIFIER: case GENERATOR:
             unsupported(n->token, "nested loop or scope in a parallel kernel");
         default: break;
@@ -283,6 +283,7 @@ void check_parallel(Check *s, Node *n) {
     if (s->contract || s->unevaluated || s->comptime_budget)
         error(site, "parallel loop requires a runtime context");
     if (restricted_thread(s)) error(site, "a parallel loop cannot cross a scoped allocator, authority or work budget");
+    if (stateful_handler(s)) unsupported(site, "a parallel loop under a stateful handler");
     if (s->program->library) unsupported(site, "parallel loops in C exports");
     Captures c = {.check = s, .loop = loop};
     Ref args[2];

@@ -39,6 +39,7 @@ static bool plain_group(Type type) {
 
 static bool basic(Type type) {
     type = unit_storage(type);
+    if (unqualified(type) == ATOMIC_REF) return true;
     if (record(type) && record(type)->callable) return !record(type)->count;
     if (pointer_type(type))
         return type & INDEX_POINTER ? scalar_word(pointee(type)) : plain_group(pointee(type));
@@ -52,6 +53,26 @@ static _Noreturn void indirect_call(Risc *e, Token *site, Type view) {
 static bool native_packet_leaf(Type type) {
     type = unit_storage(type);
     return scalar_word(type) || string(type);
+}
+
+/* Empty tuples have a real, zero-payload scalar slot. A tagged union
+ * whose variants are all scalar is already normalized by layout into a
+ * tag and ordinary word payloads. Unlike mixed/managed unions these can
+ * travel through the same native packet without a generic descriptor. */
+static Record *frame_packet_record(Type type) {
+    Record *r = product_packet_record(type, native_packet_leaf);
+    if (r) return r;
+    if (vector_type(type) || pointer_type(type)) return NULL;
+    r = record(type);
+    if (!r || !r->flat || r->slots <= 0 || r->slots > MAX_ARGS ||
+        r->base || r->has_subclass || r->dynamic || r->view_of || r->view || r->capability ||
+        r->destroyers || r->worker || r->task || r->callable || r->inline_sizes || r->borrows ||
+        r->links || r->pool || r->view_capture ||
+        !((r->tuple && !r->count) || (r->tag_type && scalar_payloads(r))))
+        return NULL;
+    for (int k = 0; k < r->slots; ++k)
+        if (!scalar_word(unit_storage(r->flat[k]))) return NULL;
+    return r;
 }
 
 static void signature_leaf(Risc *e, RFunction *f, RiscPacket *p, unsigned index,
@@ -81,8 +102,10 @@ static void signature(Risc *e, Instance *i) {
         indirect_call(e, fn->name, i->args[0]);
     if (fn->stack || fn->heap || fn->recursion)
         r_unsupported(e, fn->name, "explicit resource limits");
-    if (i->results != 1 || i->receiver_result ||
-        (!basic(i->result) && i->result != VOID && i->result != NEVER))
+    Record *result = frame_packet_record(unit_storage(i->result));
+    if (i->receiver_result ||
+        (result ? i->results != value_slots(i->result) :
+                  i->results != 1 || (!basic(i->result) && i->result != VOID && i->result != NEVER)))
         r_unsupported(e, fn->name, "this function signature");
     if (i->pointers && i->pointers->links) r_unsupported(e, fn->name, "linked nodes");
     if (i->needs_cleanup || i->thread_entry || i->entry_dispatch)
@@ -94,13 +117,16 @@ static void signature(Risc *e, Instance *i) {
     f->args = allocate((size_t)i->arguments * sizeof(*f->args));
     RiscPacket packet = {0};
     unsigned index = 0;
+    f->result_words = 0;
+    for (int k = 0; result && k < result->slots; ++k)
+        f->result_words += 1 + string(unit_storage(result->flat[k]));
     for (int j = 0; j < fn->count; ++j) {
         Type type = unit_storage(i->args[j]);
         uint32_t count = parameter_shape(i, j);
         size_t payload_words = 0;
         bool array = count && r_fixed_array_type(type) && !fn->params[j].copy &&
                      direct_array_words(count, element_bytes(element(type)), &payload_words);
-        Record *r = product_packet_record(type, native_packet_leaf);
+        Record *r = frame_packet_record(type);
         unsigned width = r ? (unsigned)r->slots : 1;
         if (index > (unsigned)i->arguments || width > (unsigned)i->arguments - index)
             fatal("invalid native argument slot extent");
@@ -116,7 +142,7 @@ static void signature(Risc *e, Instance *i) {
         }
     }
     if (index != (unsigned)i->arguments) fatal("invalid native argument slot count");
-    f->incoming = packet.stack;
+    f->incoming = packet.stack > f->result_words ? packet.stack : f->result_words;
 }
 
 static void note(RFunction *f, int slot) {
@@ -245,6 +271,14 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         if (op->a && string(f->instance->result) && !f->slots[op->a].static_text)
             r_unsupported(e, op->token, "returning nonstatic text in this native subset");
         note(f, op->a);
+        if (op->a && f->result_words) {
+            Record *returned = record(unit_storage(f->instance->result));
+            for (int k = 0; k < returned->slots; ++k) {
+                if (string(unit_storage(returned->flat[k])) && !f->slots[op->a + k].static_text)
+                    r_unsupported(e, op->token, "returning nonstatic text in this native product");
+                if (k) note(f, op->a + k);
+            }
+        }
         return;
     case TEXT: case TEXT16: pair = static_text = true; break;
     case VIEW: {
@@ -375,6 +409,15 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         break;
     case COUNT: case FIND: case SUBSTRING: {
         Type type = instruction_type(op->imm);
+        RSlot source = f->slots[op->a];
+        Type fixed = source.array_count ? source.array_type : source.span_type;
+        if (op->op != SUBSTRING && fixed && op->b) {
+            Type item = element(fixed);
+            if (!integer(item) && unqualified(item) != BOOL) r_unsupported(e, op->token, "this sequence search");
+            note(f, op->a);
+            note(f, op->b);
+            break;
+        }
         if (op->op != SUBSTRING && !string(type)) r_unsupported(e, op->token, "this sequence search");
         if (op->op == COUNT && !op->b) break;
         bool wide = op->op == SUBSTRING ? (op->imm & WIDE_TEXT) != 0 : wide_string(type);
@@ -435,6 +478,41 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         }
         f->calls = true;
         pair = static_text = string(op->callee->result);
+        Record *returned = callee->result_words ? record(unit_storage(op->callee->result)) : NULL;
+        for (int k = 1; op->dst && returned && k < returned->slots; ++k) {
+            RSlot *part = f->slots + op->dst + k;
+            bool text = string(unit_storage(returned->flat[k]));
+            part->static_text = part->written ? part->static_text && text : text;
+            part->written = true;
+            part->constant = false;
+            part->pair |= string(unit_storage(returned->flat[k]));
+            ++part->uses;
+        }
+        if (returned) pair = static_text = string(unit_storage(returned->flat[0]));
+        break;
+    }
+    case ATOMIC_ADDRESS:
+        if (!op->cell) {
+            RSlot *slot = f->slots + op->c;
+            slot->addressed = true;
+            slot->constant = false;
+            ++slot->uses;
+        }
+        break;
+    case ATOMIC_OP: {
+        AtomicAction action = (op->imm >> 8) & 255;
+        Type type = op->imm & 255;
+        unsigned bytes = type == BOOL ? 1 : width(type) / 8;
+        if (type != BOOL && !integer(type)) r_unsupported(e, op->token, "this atomic operation");
+        if ((op->imm & ATOMIC_INDIRECT) && !e->arm && bytes < 4 && action != ATOM_LOAD && action != ATOM_STORE)
+            r_unsupported(e, op->token, "a narrow atomic update through a pointer");
+        if (op->imm & ATOMIC_INDIRECT) note(f, op->c);
+        else if (!op->cell) {
+            RSlot *slot = f->slots + op->c;
+            slot->addressed = true;
+            slot->constant = false;
+            ++slot->uses;
+        }
         break;
     }
     default: r_unsupported(e, op->token, "this operation");
@@ -921,6 +999,16 @@ void r_invoke(Risc *e, RFunction *f, Instruction *op) {
     r_call(e, &callee->entry);
     if (e->recover) r_branch(e, RC_NE, RR_A7, RR_ZERO, e->landing);
     if (!op->dst || op->discarded || op->callee->result == VOID) return;
+    if (callee->result_words) {
+        Record *r = record(unit_storage(op->callee->result));
+        unsigned word = 0;
+        for (int k = 0; k < r->slots; ++k)
+            for (unsigned part = 0; part <= (unsigned)string(unit_storage(r->flat[k])); ++part, ++word) {
+                r_memory(e, true, 8, RR_T0, RR_SP, 8 * word);
+                r_write(e, f, op->dst + k, part, RR_T0);
+            }
+        return;
+    }
     Type result = unqualified(unit_storage(op->callee->result));
     if (floating(result)) {
         r_from_float(e, RR_T0, r_argument_float(e, 0), result == F32);
@@ -930,7 +1018,13 @@ void r_invoke(Risc *e, RFunction *f, Instruction *op) {
 }
 
 void r_result(Risc *e, RFunction *f, Instruction *op) {
-    if (op->a) {
+    if (op->a && f->result_words) {
+        Record *r = record(unit_storage(f->instance->result));
+        unsigned word = 0;
+        for (int k = 0; k < r->slots; ++k)
+            for (unsigned part = 0; part <= (unsigned)string(unit_storage(r->flat[k])); ++part, ++word)
+                r_memory(e, false, 8, r_read(e, f, op->a + k, part, RR_T0), RR_SP, f->frame + 8 * word);
+    } else if (op->a) {
         Type type = unqualified(unit_storage(f->instance->result));
         if (floating(type)) r_copy_real(e, f, op->a, r_argument_float(e, 0), type == F32);
         else r_move(e, RR_A0, r_read(e, f, op->a, 0, RR_T0));

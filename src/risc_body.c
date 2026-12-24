@@ -264,6 +264,39 @@ static void fixed_cell(Risc *e, RFunction *f, Instruction *op) {
     r_write(e, f, op->dst, 0, dst);
 }
 
+static void fixed_array_search(Risc *e, RFunction *f, Instruction *op) {
+    RSlot array = f->slots[op->a];
+    Type item = element(array.array_count ? array.array_type : array.span_type);
+    unsigned width = element_bytes(item), bits = width * 8;
+    bool uns = unsigned_type(item) || unqualified(item) == BOOL, count = op->op == COUNT;
+    Label *loop = r_label(), *next = r_label(), *done = r_label();
+    r_move(e, RR_T4, r_read(e, f, op->b, 0, RR_T4));
+    r_move(e, RR_T0, r_read(e, f, op->a, 0, RR_T0));
+    if (array.array_count) r_load(e, RR_T1, array.array_count);
+    else r_move(e, RR_T1, r_length(e, f, op->a, RR_T1));
+    r_load(e, RR_T2, 0);
+    Label *absent = count ? done : r_label();
+    r_branch(e, RC_EQ, RR_T1, RR_ZERO, absent);
+    r_bind(e, loop);
+    r_memory(e, true, width, RR_T3, RR_T0, 0);
+    if (!uns && width < 8) r_extend(e, RR_T3, RR_T3, bits, false);
+    r_branch(e, RC_NE, RR_T3, RR_T4, next);
+    if (!count) r_jump(e, done);
+    else r_step(e, RR_T2, RR_T2, 1);
+    r_bind(e, next);
+    r_step(e, RR_T0, RR_T0, (int)width);
+    if (!count) r_step(e, RR_T2, RR_T2, 1);
+    r_step(e, RR_T1, RR_T1, -1);
+    r_branch(e, RC_NE, RR_T1, RR_ZERO, loop);
+    if (!count) {
+        r_bind(e, absent);
+        if (op->reasons & ABSENT_MASK) r_jump(e, r_failure(e, op->token, R_ABSENT));
+        else r_load(e, RR_T2, (uint64_t)-1);
+    }
+    r_bind(e, done);
+    r_write(e, f, op->dst, 0, RR_T2);
+}
+
 static void fixed_array_reduce(Risc *e, RFunction *f, Instruction *op) {
     RSlot array = f->slots[op->a];
     Type item = element(array.array_count ? array.array_type : array.span_type);
@@ -380,6 +413,133 @@ static void pointer(Risc *e, RFunction *f, Instruction *op) {
     r_write(e, f, op->dst, 0, dst);
 }
 
+typedef struct {
+    Type type;
+    unsigned bytes, shift;
+    bool masked;
+} Exclusive;
+
+static void exclusive(Risc *e, bool load, unsigned bytes, RRegister value, RRegister status) {
+    unsigned scale = (unsigned)__builtin_ctz(bytes), base = r_physical(e, RR_T0), v = r_physical(e, value);
+    if (e->arm) {
+        if (load) r_word(e, 0x085ffc00 | (scale << 30) | (base << 5) | v);
+        else r_word(e, 0x0800fc00 | (scale << 30) | (r_physical(e, status) << 16) | (base << 5) | v);
+    } else if (load) r_word(e, 0x1600002f | ((scale == 3 ? 3u : 2u) << 12) | (base << 15) | (v << 7));
+    else r_word(e, 0x1a00002f | ((scale == 3 ? 3u : 2u) << 12) | (v << 20) | (base << 15) | (r_physical(e, status) << 7));
+}
+
+static void load_exclusive(Risc *e, Exclusive x) {
+    bool uns = x.type == BOOL || unsigned_type(x.type);
+    if (x.masked) {
+        exclusive(e, true, 4, RR_T4, RR_ZERO);
+        if (x.shift) r_shift(e, R_LSR, RR_T2, RR_T4, x.shift);
+        else r_move(e, RR_T2, RR_T4);
+        r_extend(e, RR_T2, RR_T2, x.bytes * 8, uns);
+        return;
+    }
+    exclusive(e, true, x.bytes, RR_T2, RR_ZERO);
+    if (x.bytes == 8 || (e->arm && uns) || (!e->arm && !uns)) return;
+    r_extend(e, RR_T2, RR_T2, x.bytes * 8, uns);
+}
+
+static void store_exclusive(Risc *e, Exclusive x, RRegister value, Label *retry) {
+    if (x.masked) {
+        uint64_t field = (UINT64_C(1) << (x.bytes * 8)) - 1;
+        r_load(e, RR_T3, ~(field << x.shift));
+        r_binary(e, BIT_AND, RR_T4, RR_T4, RR_T3);
+        r_load(e, RR_T3, field);
+        r_binary(e, BIT_AND, RR_T3, value, RR_T3);
+        if (x.shift) r_shift(e, LEFT, RR_T3, RR_T3, x.shift);
+        r_binary(e, BIT_OR, RR_T4, RR_T4, RR_T3);
+        exclusive(e, false, 4, RR_T4, RR_T3);
+    } else exclusive(e, false, x.bytes, value, RR_T3);
+    r_branch(e, RC_NE, RR_T3, RR_ZERO, retry);
+}
+
+static void atomic_update(Risc *e, RFunction *f, Instruction *op, Type type, unsigned bytes, AtomicAction action,
+                          unsigned low) {
+    Exclusive x = {.type = type, .bytes = bytes, .masked = !e->arm && bytes < 4, .shift = low * 8};
+    if (x.masked) {
+        r_load(e, RR_T3, ~UINT64_C(3));
+        r_binary(e, BIT_AND, RR_T0, RR_T0, RR_T3);
+    }
+    Label *retry = r_label();
+    r_move(e, RR_T1, r_read(e, f, op->a, 0, RR_T1));
+    RRegister dst = op->dst ? r_destination(f, op->dst, RR_T2) : RR_T2;
+    if (action == ATOM_CAS) {
+        r_move(e, RR_IP, r_read(e, f, op->b, 0, RR_IP));
+        r_bind(e, retry);
+        load_exclusive(e, x);
+        Label *differ = r_label(), *done = r_label();
+        r_branch(e, RC_NE, RR_T2, RR_T1, differ);
+        store_exclusive(e, x, RR_IP, retry);
+        r_load(e, dst, 1);
+        r_jump(e, done);
+        r_bind(e, differ);
+        r_load(e, dst, 0);
+        r_bind(e, done);
+        if (op->dst) r_write(e, f, op->dst, 0, dst);
+        return;
+    }
+    bool fetch = action == ATOM_FETCH_ADD || action == ATOM_FETCH_SUB || action == ATOM_SWAP;
+    bool subtract = action == ATOM_SUB || action == ATOM_FETCH_SUB;
+    Label *fail = !(type & WRAP) && (op->reasons & (1u << P_OVERFLOW)) ? r_failure(e, op->token, P_OVERFLOW) : NULL;
+    r_bind(e, retry);
+    load_exclusive(e, x);
+    RRegister next = RR_T1;
+    if (action != ATOM_SWAP) {
+        next = RR_IP;
+        r_arithmetic(e, type, subtract ? SUB : ADD, RR_T2, RR_T1, next, fail);
+    }
+    store_exclusive(e, x, next, retry);
+    if (op->dst) {
+        r_move(e, dst, fetch ? RR_T2 : next);
+        r_write(e, f, op->dst, 0, dst);
+    }
+}
+
+static void global_atomic(Risc *e, RFunction *f, Instruction *op) {
+    Type type = op->imm & 255;
+    AtomicAction action = (op->imm >> 8) & 255;
+    AtomicOrder order = (op->imm >> 16) & 255;
+    unsigned bytes = type == BOOL ? 1 : width(type) / 8, scale = (unsigned)__builtin_ctz(bytes);
+    unsigned low = 0;
+    if (op->cell) {
+        r_global(e, RR_T0, op->cell->offset);
+        low = op->cell->offset & 3;
+    } else if (op->imm & ATOMIC_INDIRECT) r_move(e, RR_T0, r_read(e, f, op->c, 0, RR_T0));
+    else {
+        RSlot slot = f->slots[op->c];
+        if (!slot.addressed || slot.reg) fatal("invalid local atomic home");
+        r_step(e, RR_T0, RR_SP, (int)slot.offset);
+    }
+    unsigned base = r_physical(e, RR_T0);
+    if (action != ATOM_LOAD && action != ATOM_STORE) {
+        atomic_update(e, f, op, type, bytes, action, low);
+        return;
+    }
+    if (action == ATOM_STORE) {
+        RRegister value = r_read(e, f, op->a, 0, RR_T1);
+        if (order == RELAXED || order == ACQUIRE_ORDER) r_memory(e, false, bytes, value, RR_T0, 0);
+        else if (e->arm) r_word(e, 0x089ffc00 | (scale << 30) | (base << 5) | r_physical(e, value));
+        else {
+            r_word(e, 0x0310000f);
+            r_memory(e, false, bytes, value, RR_T0, 0);
+        }
+        return;
+    }
+    RRegister dst = r_destination(f, op->dst, RR_T2);
+    if (order == RELAXED || order == RELEASE_ORDER) r_memory(e, true, bytes, dst, RR_T0, 0);
+    else if (e->arm) r_word(e, 0x08dffc00 | (scale << 30) | (base << 5) | r_physical(e, dst));
+    else {
+        if (order == SEQUENTIAL) r_word(e, 0x0330000f);
+        r_memory(e, true, bytes, dst, RR_T0, 0);
+        r_word(e, 0x0230000f);
+    }
+    if (integer(type) && !unsigned_type(type) && bytes < 8) r_extend(e, dst, dst, bytes * 8, false);
+    r_write(e, f, op->dst, 0, dst);
+}
+
 static bool next_label(Instruction *op) {
     for (Instruction *next = op->next; next && next->op == LABEL; next = next->next)
         if (op->target == next->target) return true;
@@ -431,7 +591,9 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
         break;
     case VIEW: r_view(e, f, op); break;
     case COUNT: case FIND: case SUBSTRING:
-        if (op->op == COUNT && !op->b) count_byte(e, f, op);
+        if (op->op != SUBSTRING && op->b && (f->slots[op->a].array_count || f->slots[op->a].span_type))
+            fixed_array_search(e, f, op);
+        else if (op->op == COUNT && !op->b) count_byte(e, f, op);
         else r_search(e, f, op);
         break;
     case STRING_OP: r_text_method(e, f, op); break;
@@ -477,6 +639,18 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
         break;
     case PROPAGATE: r_jump(e, e->landing); break;
     case DROP: break;
+    case ATOMIC_OP: global_atomic(e, f, op); break;
+    case ATOMIC_ADDRESS: {
+        RRegister dst = r_destination(f, op->dst, RR_T2);
+        if (op->cell) r_global(e, dst, op->cell->offset);
+        else {
+            RSlot slot = f->slots[op->c];
+            if (!slot.addressed || slot.reg) fatal("invalid local atomic home");
+            r_step(e, dst, RR_SP, (int)slot.offset);
+        }
+        r_write(e, f, op->dst, 0, dst);
+        break;
+    }
     default: fatal("invalid native instruction");
     }
 }

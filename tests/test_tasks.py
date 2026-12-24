@@ -983,6 +983,9 @@ apply (sched = Scheduler(threads = 3)) {
             (head + "let k = 2\napply (sched = Scheduler()) {\n    let t = spawn k()\n}",
              "spawn requires a named function call or a lambda binding"),
             ("let f = () { return 1 }\nlet t = spawn f()", "spawn requires a scheduler"),
+            (head + "identity(x) { return x }\npair(int n) {\n    apply (sched = Scheduler()) {\n"
+             "        first = spawn identity\n        return await first\n    }\n}\nprint(pair(1))",
+             "spawn requires a named function call"),
         ]:
             with self.subTest(source=source):
                 self.reject(source, message)

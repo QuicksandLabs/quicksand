@@ -3278,8 +3278,10 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
                 continue;
             }
             Type source = a->term.kind == ATOM_SHAPE ? a->term.atom : UNKNOWN;
+            Function *paused = source ? generator_of(source) : NULL;
             Type element_type = type_plain_list(source) || view_list(source) || string(source) ? element(source) :
-                                table_type(source) ? table_key(source) | table_taint(source) : UNKNOWN;
+                                table_type(source) ? table_key(source) | table_taint(source) :
+                                paused && paused->yield_typed ? paused->yield_type : UNKNOWN;
             if (!element_type) unsupported(bound.site, "this iterable shape in principal inference");
             TypeTermId concrete = type_atom(s, element_type, bound.site);
             type_require_subtype(s, concrete, item, bound.site);

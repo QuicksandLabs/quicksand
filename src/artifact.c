@@ -172,12 +172,22 @@ static bool executable_sections(File f, Elf64_Ehdr h, bool compact, size_t start
 
 static bool risc_program(File f, Elf64_Ehdr h, Artifact wanted) {
     bool arm = wanted.arch == ARCH_AARCH64;
-    if (h.e_phnum != 2 || h.e_shnum || f.size > INT32_MAX || wanted.bss)
+    size_t page = arm ? 65536 : 4096;
+    if ((h.e_phnum != 2 && h.e_phnum != 3) || h.e_shnum || f.size > INT32_MAX)
         return invalid(f, offsetof(Elf64_Ehdr, e_phnum), "invalid native executable layout");
-    if (!segment(f, 0, PT_LOAD, PF_R | PF_X, 0, 0, f.size, f.size, arm ? 65536 : 4096) ||
-        !stack(f, 1)) return false;
+    if (!segment(f, 0, PT_LOAD, PF_R | PF_X, 0, 0, f.size, f.size, page) || !stack(f, h.e_phnum - 1)) return false;
+    size_t globals = 0, global_bytes = 0;
+    if (h.e_phnum == 3) {
+        Elf64_Phdr writable;
+        memcpy(&writable, f.bytes + sizeof(h) + sizeof(writable), sizeof(writable));
+        globals = (f.size + page - 1) & ~(page - 1);
+        global_bytes = writable.p_memsz;
+        if (!global_bytes || global_bytes % 8 || global_bytes > (128u << 20) || (wanted.kind && wanted.bss != global_bytes))
+            return invalid(f, sizeof(h) + sizeof(writable), "invalid writable extent");
+        if (!segment(f, 1, PT_LOAD, PF_R | PF_W, globals, globals, 0, global_bytes, page)) return false;
+    } else if (wanted.bss) return invalid(f, offsetof(Elf64_Ehdr, e_phnum), "invalid native executable layout");
     const char *stamp = arm ? "qs unverified aarch64" : "qs unverified riscv64";
-    size_t start = sizeof(h) + 2 * sizeof(Elf64_Phdr);
+    size_t start = sizeof(h) + h.e_phnum * sizeof(Elf64_Phdr);
     size_t data = wanted.data, len = strlen(stamp) + 1;
     if (!data) {
         data = start + 8;
@@ -198,7 +208,7 @@ static bool risc_program(File f, Elf64_Ehdr h, Artifact wanted) {
         uint64_t to = (uint64_t)op.target;
         if (op.branch && (to < start || to >= end || to % 4))
             return invalid(f, at, "branch outside instruction boundaries");
-        if (op.address && (to < data || to >= f.size))
+        if (op.address && (to < data || to >= f.size) && (!globals || to < globals || to >= globals + global_bytes))
             return invalid(f, at, "invalid constant reference");
     }
     return true;

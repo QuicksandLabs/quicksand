@@ -321,9 +321,37 @@ for n in [20, 30] {
 }
 """
         self.output(source, "78\n78\nOverBudget\nOverBudget\nOverBudget\nOverBudget\n[20, 20]\nOverBudget\n")
-        self.reject("work() { return 1 }\nsim \"budget\" (runs=3, sched=Sim(threads=2)) {\n"
-                    "    apply (budget = Fuel(10)) {\n        a = spawn work()\n        assert await a == 1\n    }\n}",
-                    "a task cannot cross a scoped allocator, authority or work budget")
+
+    def test_simulated_tasks_draw_from_the_parent_balance(self):
+        self.source("""
+work(int n) {
+    mut i = 0
+    while i < n {
+        i++
+    }
+    return i
+}
+split(int n) {
+    apply (budget = Fuel(80)) {
+        a = spawn work(n)
+        b = spawn work(n)
+        return await a + await b
+    }
+}
+sim "shared balance" (runs=20, sched=Sim(threads=2)) {
+    match split(30) {
+        ok(x) => assert x == 60
+        err(OverBudget e) => assert false
+    }
+    match split(45) {
+        ok(x) => assert false
+        err(OverBudget e) => event "over"
+    }
+}
+""")
+        result = self.command("sim", "--seed=1")
+        self.assertIn(b"PASS shared balance (20 cases", result.stdout)
+        self.assertIn(b"event over: 20", result.stdout)
 
     def test_siblings_and_repeated_activation_share_only_unspent_work(self):
         self.output("""

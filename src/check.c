@@ -833,7 +833,8 @@ static Ref lower(Check *s, Node *n, Type expected) {
             if (!units) error(t, "generic size is not yet bound");
             return constant(s, t, I32, units);
         }
-        if (!lookup(s, t, false)) {
+        Variable *named = lookup(s, t, false);
+        if (!named) {
             Function *f = named_function(s, t);
             if (f) return function_value(s, t, f);
         }
@@ -866,6 +867,7 @@ static Ref lower(Check *s, Node *n, Type expected) {
         return chain(s, n, NULL, IF_FALSE, 0);
     }
     case SPAWN: case AWAIT: return task_expression(s, n);
+    case PERFORM: return perform_call(s, n);
     case CALL: return call(s, n, expected);
     case LAMBDA: return function_value(s, t, lambda_function(s->module, t));
     case SPREAD: error(t, "this operation does not accept spread arguments");

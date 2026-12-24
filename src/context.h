@@ -4,6 +4,7 @@
 #include "compiler.h"
 
 enum { RANDOM_SLOT, ALLOC_SLOT, IO_SLOT, BUDGET_SLOT, AUTHORITY_SLOT, CPU_SLOT, SCHED_SLOT, SLOT_COUNT };
+enum { HANDLER_SLOT = SLOT_COUNT };
 
 typedef struct Binding Binding;
 typedef struct Mock Mock;
@@ -14,18 +15,24 @@ struct Binding {
     Scope *target;
     Node *expression;
     Function *provider;
+    Record *handler;
+    Scope *exit;
     Module *source;
     unsigned kind, region, capacity, cpu, simulated_threads;
     Token *threaded;
     struct TaskHandle *handles;
     bool concurrent, runtime, interleave_atomics;
+    struct Label *abort;
+    struct Instance *abort_instance;
+    struct Guard *abort_guards;
+    struct Variable *abort_vars;
     Binding *next;
 };
 
 struct Scope {
     Module *module;
     Token *name, *token;
-    Binding *bindings;
+    Binding *bindings, *exit;
     bool test;
     int index;
 };
@@ -46,6 +53,16 @@ struct Constraint {
 Constraint *constraint(Program *p, Function *f);
 Scope *new_scope(Program *p, Module *module, Token *t);
 unsigned slot_index(Token *name);
+bool builtin_slot(Token *name);
+typedef struct {
+    Context *context;
+    void *path;
+    Binding *binding;
+} HandlerExit;
+
+Function *perform_arm(Check *s, Node *n, HandlerExit *saved);
+void leave_handler_arm(Check *s, HandlerExit saved);
+bool stateful_handler(Check *s);
 void prepare_contexts(Program *p);
 void check_mocks(Program *p, Instance *test);
 Instance *mock_contract(Program *p, Function *f, Type *args, int depth, Context *context, unsigned profile);
@@ -70,6 +87,9 @@ bool restricted_thread(Check *s);
 bool restricted_task(Check *s);
 void enter_context(Check *s);
 void leave_context(Check *s, Token *t, bool loop);
+void leave_guards(Check *s, Token *t, struct Guard *stop);
+bool aborting_operation(Check *s, Token *operation);
+bool aborts_here(Check *s);
 void charge_work(Check *s, Token *t);
 bool work_allowance_constructor(Module *module, Node *expr);
 Node *work_allowance_input(Node *expr);
