@@ -145,6 +145,12 @@ typedef struct {
     int first, past;
 } TupleRange;
 
+typedef struct OutcomeHandler {
+    OutcomeRow patterns, reaching;
+    unsigned families;
+    struct OutcomeHandler *outer;
+} OutcomeHandler;
+
 struct Check {
     Program *program;
     Module *module;
@@ -194,7 +200,7 @@ struct Check {
     Function *paused_function;
     Label *paused_end, *inline_end;
     struct InlinedCall *inlined;
-    OutcomeRow typed_handled;
+    OutcomeHandler *outcomes;
     int depth, call_depth;
     unsigned statement_depth;
     bool rebind_borrows;

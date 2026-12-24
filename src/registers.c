@@ -2732,6 +2732,14 @@ static void mark_text_views(Instance *fn, Range *ranges) {
         if (candidate_text_view(fn, op, true) && kinds[op->dst]) ranges[op->dst].text_view = true;
 }
 
+static void outcome_slots(Range *ranges, Type payload, int slot, int pc, int block, unsigned weight, bool write) {
+    Record *r = record(payload);
+    for (int j = 0; j < r->slots; ++j) {
+        if (owned_type(r->flat[j])) ranges[slot + j].pinned = true;
+        else touch(&ranges[slot + j], pc, block, weight, write);
+    }
+}
+
 static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf, bool *drops, bool whole_text) {
     bool vectors = false, text_views = false, slice_results = fn->typed_text_result == TEXT_HOME_SLICE;
     TextOrigin *failure_origins = NULL;
@@ -2941,11 +2949,9 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 }
             }
             else if (op->op == FAIL && typed_outcome_payload(op)) {
-                for (int j = 0; j < value_slots(typed_outcome_payload(op)); ++j)
-                    touch(&ranges[op->a + j], pc, block, weight, false);
+                outcome_slots(ranges, typed_outcome_payload(op), op->a, pc, block, weight, false);
             } else if (op->op == CATCH && typed_outcome_payload(op)) {
-                if (op->dst) for (int j = 0; j < value_slots(typed_outcome_payload(op)); ++j)
-                    touch(&ranges[op->dst + j], pc, block + 1, weight, true);
+                if (op->dst) outcome_slots(ranges, typed_outcome_payload(op), op->dst, pc, block + 1, weight, true);
             }
             else if (whole_text && op->op == FAIL && (op->imm == P_CUSTOM || op->imm == E_CUSTOM) &&
                      whole_reason_slot(fn, op, &failure_origins, whole_owner)) {
@@ -5739,7 +5745,7 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
  * or shared diagnostic payload is necessary. All accepted instructions
  * are scalar machine operations or terminating typed outcomes. */
 static bool typed_outcome_leaf(Instance *fn, Program *p) {
-    if (!fn->outcome_register || p->arch != ARCH_AMD64 || p->coverage || p->testing ||
+    if (!fn->outcome_register || outcome_row_owns(fn->outcome_active) || p->arch != ARCH_AMD64 || p->coverage || p->testing ||
         fn->resources || fn->needs_cleanup || fn->recursive || fn->pin_slots || fn->pointers ||
         fn->tail_loop || fn->tail_slots || fn->function->stack || fn->function->heap || fn->function->recursion)
         return false;

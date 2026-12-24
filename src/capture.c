@@ -59,7 +59,9 @@ static bool observe(Capture *g, Instruction *op, int depth) {
         if (g->repeated && op->a > op->dst) escape(g, op->a, value_slots(op->imm));
         return alias(g, op->dst, op->a, value_slots(op->imm));
     case VIEW: case TEXT_REPEAT: return alias(g, op->dst, op->a, 1);
-    case FAIL: escape(g, op->a, 1); break;
+    case FAIL:
+        escape(g, op->a, typed_outcome_payload(op) ? value_slots(typed_outcome_payload(op)) : 1);
+        break;
     case STRING_OP:
         switch (op->imm & 255) {
         case STRIP: case RSTRIP: case LSTRIP: case VALIDATE: return alias(g, op->dst, op->a, 1);
@@ -79,7 +81,8 @@ static bool observe(Capture *g, Instruction *op, int depth) {
     case ATOMIC_ADDRESS: case ATOMIC_OP: case SCHED_OPEN: case SCHED_CLOSE: case TASK_AWAIT: break;
     case NODE_WRITE_VALUE: escape(g, op->b, 1); break;
     case TASK_SPAWN: case THREAD_START: escape(g, op->a, call_inputs(op)); break;
-    case THREAD_AVAILABLE: case THREAD_JOIN: case GROUP_ENTER: case GROUP_ADD: case GROUP_EXIT: break;
+    case THREAD_AVAILABLE: case THREAD_JOIN: case GROUP_ENTER: case GROUP_ADD: case GROUP_EXIT:
+    case SAVE_DUTIES: case UNWIND_DUTIES: break;
     case INVOKE: {
         const bool *inputs = op->dispatch || op->tail ? NULL : captured(op->callee, depth + 1);
         const bool *returned = inputs ? op->callee->escapes->returned : NULL;

@@ -1,4 +1,5 @@
 #include "doc.h"
+#include "failure_names.h"
 #include "members.h"
 #include "query_data.h"
 #include "type_labels.h"
@@ -116,18 +117,9 @@ static void description(Buffer *out, Token *first) {
     q_write(out, "</pre>\n");
 }
 
-static void alternatives(Buffer *out, const char *tag, unsigned mask) {
+static void alternatives(Buffer *out, const char *tag, const char *names) {
     q_write(out, tag);
-    if (!mask) return;
-    append(out, "(", 1);
-    bool first = true;
-    for (unsigned j = P_OVERFLOW; j < R_COUNT; ++j) {
-        if (!(mask & (1u << j))) continue;
-        if (!first) q_write(out, " | ");
-        first = false;
-        q_write(out, reason_name(j));
-    }
-    append(out, ")", 1);
+    if (*names) q_write(out, format("(%s)", names));
 }
 
 static const char *signature(Instance *i) {
@@ -148,8 +140,8 @@ static const char *signature(Instance *i) {
     q_write(&out, ") -> ");
     q_write(&out, access_type(i->result, f->result_access));
     if (i->outcomes & NONE) q_write(&out, " none");
-    if (i->outcomes & ERROR) alternatives(&out, " err", i->reason_mask & ERROR_MASK);
-    if (i->outcomes & PANIC) alternatives(&out, " panic", i->reason_mask & PANIC_MASK);
+    if (i->outcomes & ERROR) alternatives(&out, " err", declared_failures(instance_failures(i), ERROR));
+    if (i->outcomes & PANIC) alternatives(&out, " panic", declared_failures(instance_failures(i), PANIC));
     q_write(&out, pointer_summary(f, i));
     return q_finish(&out);
 }

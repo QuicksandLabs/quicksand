@@ -89,5 +89,24 @@ int main(void) {
     assert(outcome_layout((OutcomePayload){16,8}, (OutcomePayload){32,8}, ERROR, false, &layout));
     assert(layout.tag_bytes == 2 && layout.bytes == 40 && layout.payload_offset == 8);
     assert(!outcome_layout((OutcomePayload){UINT32_MAX,8}, (OutcomePayload){0,1}, ERROR, false, &layout));
+
+    uint32_t place = nondet_unsigned(), next = nondet_unsigned();
+    unsigned cell, neighbour;
+    bool owns = outcome_owned_cell(place, &cell);
+    assert(owns == (place % 8 == 0 && place < 384));
+    if (owns) {
+        uint64_t status = tag | outcome_owned_bit(cell);
+        assert(cell * 8 == place);
+        assert((uint16_t)status == tag);
+        assert(outcome_status_owned(status) == UINT64_C(1) << cell);
+        assert(!outcome_status_owned(tag));
+        if (outcome_owned_cell(next, &neighbour)) {
+            uint64_t both = status | outcome_owned_bit(neighbour);
+            assert((uint16_t)both == tag);
+            assert((outcome_status_owned(both) >> cell) & 1);
+            assert((outcome_status_owned(both) >> neighbour) & 1);
+            assert((both == status) == (place == next));
+        }
+    }
     return 0;
 }

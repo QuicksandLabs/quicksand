@@ -1020,10 +1020,26 @@ static HeapBound *inferred(Program *p, Instance *i) {
     return bounds + i->ordinal;
 }
 
+static Token *owned_payload(Instance *i, bool *seen) {
+    if (seen[i->ordinal]) return NULL;
+    seen[i->ordinal] = true;
+    if (outcome_row_owns(i->outcome_active)) return i->function->name;
+    for (Instruction *op = i->first; op; op = op->next)
+        for (size_t j = 0; j < target_count(op); ++j) {
+            Token *site = owned_payload(target_at(op, j), seen);
+            if (site) return site;
+        }
+    return NULL;
+}
+
 void check_heap_bounds(Program *p) {
     for (Instance *i = p->instances; i; i = i->next) {
         Function *f = i->function;
-        if (!f->heap_static || !i->allocation) continue;
+        if (!f->heap_static) continue;
+        Token *payload = owned_payload(i, allocate((size_t)p->instance_count * sizeof(bool)));
+        if (payload)
+            error(payload, "unknown heap bound in '%s', cannot prove heap(%u, static)", f->name->text, f->heap_limit);
+        if (!i->allocation) continue;
         HeapBound *b = inferred(p, i);
         if (b->missing)
             error(b->missing, "unknown heap bound in '%s', cannot prove heap(%u, static)", f->name->text, f->heap_limit);

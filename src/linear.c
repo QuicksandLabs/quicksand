@@ -48,6 +48,8 @@ void link_cleanup(Program *program) {
             if (!r->cleanup) r->cleanup = r->record->failure->specializations;
             if (!r->cleanup) error(r->name, "missing concrete failure destroyer");
             if (linear(r->cleanup->result)) error(r->name, "a failure destroyer cannot return a linear value");
+            if (typed_outcome_return(r->cleanup))
+                unsupported(r->cleanup->function->name, "a typed panic out of a failure destroyer");
         }
     }
 }

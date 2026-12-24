@@ -1,5 +1,5 @@
 #include "principal.h"
-#include "check.h"
+#include "outcomes.h"
 #include "arguments.h"
 #include "incremental.h"
 #include "context.h"
@@ -290,7 +290,7 @@ static TypeTermId remember_callable(Inference *s, TypeTermId arrow, Function *f,
 
 typedef struct PrincipalSummary {
     Type result;
-    unsigned effects, reasons, deferred;
+    unsigned effects, reasons, deferred, hidden;
     bool open;
     size_t payload_count;
     OutcomeAlternative payloads[];
@@ -327,7 +327,8 @@ static TypeTermId instantiate_closed_summary(Inference *s, Function *f, Token *s
     for (int j = 0; j < f->count; ++j)
         args[j] = type_atom(s->solver, f->params[j].type, site);
     EffectRowId effects = type_effect_row(s->solver, site);
-    type_effect_add(s->solver, effects, summary->effects, summary->open);
+    type_effect_add(s->solver, effects, summary->effects, false);
+    if (summary->open) type_effect_open(s->solver, effects, summary->hidden);
     type_reason_add(s->solver, effects, summary->reasons);
     type_reason_defer(s->solver, effects, summary->deferred);
     for (size_t j = 0; j < summary->payload_count; ++j)
@@ -351,6 +352,7 @@ static void remember_closed_summary(Inference *s, Function *f, const Type *args,
     summary->effects = type_effects(s->solver, effects, &summary->open);
     summary->reasons = type_reasons(s->solver, effects);
     summary->deferred = type_deferred_reasons(s->solver, effects);
+    summary->hidden = type_hidden_reasons(s->solver, effects);
     summary->payload_count = count;
     size_t j = 0;
     for (const TypeOutcomeTerm *payload = type_payloads(s->solver, effects); payload; payload = payload->next)
@@ -386,15 +388,14 @@ static void quantity_conversion_effect(TypeSolver *s, TypeTermId actual, TypeTer
     if (formal->kind != ATOM_SHAPE || !quantity(formal->atom)) return;
     const TypeTerm *value = type_term(s, actual);
     Type source = value->kind == ATOM_SHAPE || value->kind == LITERAL_SHAPE ? value->atom : UNKNOWN;
-    if (source != formal->atom && source != NEVER) type_effect_add(s, row, 0, true);
+    if (source != formal->atom && source != NEVER) type_effect_open(s, row, PANIC_MASK);
 }
 
 static TypeTermId symbolic_operation(Inference *s, const PrincipalScope *scope, Operator op,
                                      TypeTermId left, TypeTermId right, bool binary, Token *site) {
     // Bounds, overload bodies, and failure handling depend on checked lowering.
-    type_effect_add(s->solver, scope->effects, 0, true);
     unsigned result = type_operator(s->solver, op, left, right, binary, scope->function->module, site);
-    type_operator_effect_row(s->solver, scope->effects);
+    type_operator_lowered(s->solver, scope->effects);
     return result;
 }
 
@@ -719,7 +720,7 @@ static unsigned finish_term_arguments(Inference *s, const PrincipalScope *scope,
         if (f->params[j].rest == TYPED_REST) {
             actual->filled[j] = true;
             actual->values[j] = type_arguments_of(type_term(s->solver, callee))[j];
-            type_effect_add(s->solver, actual->effects, 0, true);
+            type_effect_open(s->solver, actual->effects, TEXT_FAILURES);
         }
         if (f->params[j].rest == POSITIONAL_REST || f->params[j].rest == KEYWORD_REST) {
             const PrincipalExtras *extras = f->params[j].rest == KEYWORD_REST ? actual->keywords : actual->positional;
@@ -1053,7 +1054,7 @@ static unsigned principal_aggregate(Inference *s, const PrincipalScope *scope, N
                 actual = type_fixed_record_list(s->solver, actual, type_size(s->solver, length, arg->token), arg->token);
                 expected = type_fixed_record_list(s->solver, expected, dimension, arg->token);
             } else if (variable) expected = type_fixed_record_list(s->solver, expected, dimension, arg->token);
-            else type_effect_add(s->solver, scope->effects, 0, true);
+            else type_effect_open(s->solver, scope->effects, TEXT_FAILURES);
             type_require_subtype(s->solver, actual, expected, arg->token);
             continue;
         }
@@ -1214,7 +1215,7 @@ static unsigned principal_generator(Inference *s, const PrincipalScope *scope, N
     }
     if (n->kind == GENERATOR) return type_iterable_shape(s->solver, output, body.effects, true, n->token);
     type_effect_include(s->solver, body.effects, scope->effects, n->token);
-    type_effect_add(s->solver, scope->effects, 0, true);
+    type_effect_open(s->solver, scope->effects, n->kind == QUANTIFIER ? PANIC_MASK : TABLE_FAILURES);
     if (n->kind == QUANTIFIER) {
         type_require_subtype(s->solver, output, type_boolean(), expression->token);
         return type_boolean();
@@ -1248,7 +1249,10 @@ static unsigned principal_table(Inference *s, const PrincipalScope *scope, Node 
             type_require_subtype(s->solver, actual_item, item, entry->b->token);
         }
     }
-    if (n->a) type_effect_add(s->solver, scope->effects, 0, true);
+    if (n->a) {
+        type_effect_open(s->solver, scope->effects, TABLE_FAILURES);
+        type_reason_defer(s->solver, scope->effects, 1u << E_MEMORY);
+    }
     return declared ? declared : type ? type_atom(s->solver, type, n->token) :
                   type_table_shape(s->solver, key, item, dictionary, flat, n->token);
 }
@@ -1274,9 +1278,17 @@ static const FlowBinding *outcome_binding(const PrincipalScope *scope, const Flo
     return binding;
 }
 
+typedef struct {
+    TypeTermId success;
+    EffectRowId effects;
+    OutcomeRow patterns;
+    unsigned named;
+} OutcomeSubject;
+
 static const FlowBinding *outcome_bindings(Inference *s, const PrincipalScope *scope,
-                                            Node *arm, unsigned success) {
+                                            Node *arm, const OutcomeSubject *subject) {
     const FlowBinding *locals = scope->locals;
+    TypeTermId success = subject->success;
     if (arm->b) {
         unsigned index = 0;
         for (Node *field = arm->b->a; field; field = field->next, ++index) {
@@ -1287,30 +1299,31 @@ static const FlowBinding *outcome_bindings(Inference *s, const PrincipalScope *s
         }
     }
     if (arm->name && !is(arm->name, "_")) {
+        bool family = !arm->type && !arm->unread && (arm->mode == ERROR || arm->mode == PANIC);
         unsigned payload = arm->mode == OK ? success : (arm->type >= 256) ?
-            concrete_shape(s, arm->type, scope->function->module, arm->name, 0) :
+            concrete_shape(s, arm->type, scope->function->module, arm->name, 0) : family ?
+            type_payload_binding(s->solver, subject->effects, (unsigned)arm->mode, subject->named,
+                                 subject->patterns, arm->name) :
             type_atom(s->solver, STR, arm->name);
         locals = outcome_binding(scope, locals, arm->name, payload);
     }
     return locals;
 }
 
-static unsigned outcome_subject(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
+static OutcomeSubject outcome_subject(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
     PrincipalScope subject = *scope;
     subject.effects = type_effect_row(s->solver, n->token);
     unsigned success = expression_type(s, &subject, n->a, depth + 1);
-    unsigned handled = 0;
+    unsigned handled = 0, named = 0;
     bool wildcard = false;
     size_t count = 0;
     for (Node *arm = n->b; arm; arm = arm->next) {
         wildcard |= arm->mode == OTHERWISE;
         if (arm->type >= 256) ++count;
-        else {
-            handled |= arm->type ? 1u << arm->type : family_mask(arm->mode);
-            if (!arm->type && (arm->mode == ERROR || arm->mode == PANIC) && arm->name && !is(arm->name, "_"))
-                type_payload_family_binding(s->solver, subject.effects, (unsigned)arm->mode, arm->name);
-        }
+        else if (arm->type) named |= 1u << arm->type;
+        else handled |= family_mask(arm->mode);
     }
+    handled |= named;
     OutcomeAlternative *items = count ? allocate(count * sizeof(*items)) : NULL;
     size_t at = 0;
     for (Node *arm = n->b; arm; arm = arm->next)
@@ -1319,12 +1332,12 @@ static unsigned outcome_subject(Inference *s, const PrincipalScope *scope, Node 
     // A catch-all dispatches success and errors only. Absence and panic still need explicit arms.
     if (wildcard) {
         type_reason_limit(s->solver, subject.effects, ERROR_MASK | handled, n->token);
-        type_payload_limit(s->solver, subject.effects, payloads);
+        type_payload_patterns(s->solver, subject.effects, payloads);
         handled |= ERROR_MASK;
     }
     if (count) type_handle_payloads(s->solver, subject.effects, scope->effects, handled, payloads, n->token);
     else type_handle_reasons(s->solver, subject.effects, scope->effects, handled, n->token);
-    return success;
+    return (OutcomeSubject){success, subject.effects, payloads, named};
 }
 
 static const PrincipalMethod *principal_method(const Inference *s, unsigned receiver, Token *name) {
@@ -1580,7 +1593,7 @@ static TypeTermId principal_address(Inference *s, const PrincipalScope *scope, N
             TypeTermId index = expression_type(s, scope, base->b, depth + 1);
             TypeTermId item = type_variable(solver, site);
             type_require_subtype(solver, value, type_borrow_index(solver, index, item, scope->effects, site), site);
-            type_effect_add(solver, scope->effects, 0, true);
+            type_effect_open(solver, scope->effects, PANIC_MASK);
             value = item;
         }
     }
@@ -1816,7 +1829,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
     case LAMBDA: return principal_lambda(s, scope, n, depth);
     case INTERPOLATE: {
         unsigned result = type_variable(s->solver, n->token);
-        bool empty = true;
+        bool empty = true, built = false;
         for (Node *part = n->a; part; part = part->next) {
             unsigned output;
             if (part->token->kind == PART || part->token->kind == TAIL) {
@@ -1825,12 +1838,14 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             } else {
                 unsigned value = expression_type(s, scope, part, depth + 1);
                 output = type_format_operation(s->solver, value, UNKNOWN, scope->function->module, part->token);
+                built = true;
             }
             empty = false;
             type_require_subtype(s->solver, output, result, part->token);
         }
         if (empty) return type_atom(s->solver, ASCII, n->token);
-        type_effect_add(s->solver, scope->effects, 0, true);
+        type_effect_open(s->solver, scope->effects, built ? TEXT_FAILURES : 0);
+        if (built) type_reason_defer(s->solver, scope->effects, 1u << E_MEMORY);
         return result;
     }
     case NEW_NODE: {
@@ -1918,14 +1933,16 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         if (scope->formals && generic_variable(n->type, scope->function->scheme->count) && !list_depth(n->type)) {
             unsigned source = expression_type(s, scope, n->a, depth + 1);
             unsigned target = generic_layout(s->solver, n->type, scope->formals, n->token);
-            type_effect_add(s->solver, scope->effects, 0, true);
-            return type_dependent_cast_operation(s->solver, source, target, scope->function->module, n->token);
+            TypeTermId value = type_dependent_cast_operation(s->solver, source, target, scope->function->module, n->token);
+            type_operator_lowered(s->solver, scope->effects);
+            return value;
         }
         if (!principal_atom(n->type) || (n->type & LIST) || (record(n->type) && !record(n->type)->refinement && !quantity(n->type)))
             unsupported(n->token, "this explicit cast in principal inference");
         unsigned source = expression_type(s, scope, n->a, depth + 1);
-        type_effect_add(s->solver, scope->effects, 0, true);
-        return type_cast_operation(s->solver, source, n->type, scope->function->module, n->token);
+        TypeTermId value = type_cast_operation(s->solver, source, n->type, scope->function->module, n->token);
+        type_operator_lowered(s->solver, scope->effects);
+        return value;
     }
     case UNARY: {
         if (n->mode == NEG && literal(n) && (!n->a->name || quantity(n->a->type))) return type_literal(s->solver, n);
@@ -2029,7 +2046,10 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             unsigned actual = expression_type(s, scope, value, depth + 1);
             type_require_subtype(s->solver, actual, item, value->token);
         }
-        if (n->a) type_effect_add(s->solver, scope->effects, 0, true);
+        if (n->a) {
+            type_effect_open(s->solver, scope->effects, TEXT_FAILURES);
+            type_reason_defer(s->solver, scope->effects, 1u << E_MEMORY);
+        }
         return type_list_shape(s->solver, item, n->token);
     }
     case TABLE_LITERAL:
@@ -2052,7 +2072,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         unsigned result = type_variable(s->solver, n->token);
         unsigned access = type_slice_shape(s->solver, n, bounds, result);
         type_require_subtype(s->solver, receiver, access, n->token);
-        type_effect_add(s->solver, scope->effects, 0, true);
+        type_effect_open(s->solver, scope->effects, TEXT_FAILURES);
         return result;
     }
     case INDEX: {
@@ -2067,7 +2087,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         unsigned access = type_index_shape_many(s->solver, indices, count, result, false, false,
                                                 scope->effects, scope->function->module, n->token);
         type_require_subtype(s->solver, receiver, access, n->token);
-        type_effect_add(s->solver, scope->effects, 0, true);
+        type_effect_open(s->solver, scope->effects, PANIC_MASK);
         return result;
     }
     case CPU_DISPATCH:
@@ -2085,7 +2105,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         unsigned value = type_variable(s->solver, n->token);
         unsigned access = type_deref_shape(s->solver, value, false, n->token);
         type_require_subtype(s->solver, pointer, access, n->token);
-        type_effect_add(s->solver, scope->effects, 0, true);
+        type_effect_open(s->solver, scope->effects, PANIC_MASK);
         return value;
     }
     case FIELD: {
@@ -2102,7 +2122,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         TypeTermId field = indirect ? type_pointer_field(s->solver, n->name, scope->function->module, result, false) :
                                       type_field(s->solver, n->name, scope->function->module, result, false);
         type_require_subtype(s->solver, receiver, field, n->name);
-        if (indirect) type_effect_add(s->solver, scope->effects, 0, true);
+        if (indirect) type_effect_open(s->solver, scope->effects, PANIC_MASK);
         return result;
     }
     case PERFORM: {
@@ -2199,7 +2219,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                 if (layout->node || layout->owner || n->b)
                     error(n->name, "only an arena supports reset() without arguments");
                 if (!local->writable) error(n->name, "cannot modify an immutable arena");
-                type_effect_add(s->solver, scope->effects, 0, true);
+                type_effect_open(s->solver, scope->effects, PANIC_MASK);
                 return type_atom(s->solver, VOID, n->name);
             }
         }
@@ -2352,7 +2372,8 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             if (!arg || arg->next || arg->name || arg->mode)
                 error(n->token, "str expects one positional argument");
             TypeTermId value = expression_type(s, scope, arg->a, depth + 1);
-            type_effect_add(s->solver, scope->effects, 0, true);
+            type_effect_open(s->solver, scope->effects, TEXT_FAILURES);
+            type_reason_defer(s->solver, scope->effects, 1u << E_MEMORY);
             return type_format_operation(s->solver, value, STR, scope->function->module, n->a->token);
         }
         if (principal_standard_call(scope, n, "stdio", "print"))
@@ -2388,7 +2409,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                 error(n->token, "free expects one node pointer");
             TypeTermId pointer = expression_type(s, scope, arg->a, depth + 1);
             type_require_link_pointer(s->solver, pointer, true, n->token);
-            type_effect_add(s->solver, scope->effects, 0, true);
+            type_effect_open(s->solver, scope->effects, PANIC_MASK);
             return type_atom(s->solver, VOID, n->token);
         }
         if (builtin_named(scope->function, scope->locals, n, "copy")) {
@@ -2403,6 +2424,14 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             Node *arg = n->b;
             if (!arg || arg->next || arg->name || arg->mode || arg->a->kind == SPREAD)
                 unsupported(n->token, "these outcome arguments in principal inference");
+            Token *built_in = constructed_name(n);
+            Type made = built_in && scope_parameter(scope->function, built_in) < 0 &&
+                        !local_binding(scope->locals, built_in) ?
+                        constructed_failure(scope->function->module, built_in, panic ? PANIC : ERROR) : UNKNOWN;
+            if (made >= 256)
+                type_payload_add(s->solver, scope->effects, panic ? PANIC : ERROR, type_atom(s->solver, made, built_in), built_in);
+            else if (made) type_reason_add(s->solver, scope->effects, 1u << made);
+            if (made) return type_atom(s->solver, NEVER, n->token);
             TypeTermId payload = expression_type(s, scope, arg->a, depth + 1);
             Type exact = type_single_atom(s->solver, payload);
             if (string(exact) || arg->a->kind == INTERPOLATE ||
@@ -2436,7 +2465,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
             } else {
                 item = principal_element(s, scope, arg->a, NULL, depth);
             }
-            type_effect_add(s->solver, scope->effects, 0, true);
+            type_effect_open(s->solver, scope->effects, TEXT_FAILURES);
             if (!sum) return type_list_shape(s->solver, item, n->token);
             return type_generator_sum(s->solver, item, scope->effects, scope->function->module, n->a->token);
         }
@@ -2492,7 +2521,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                 else if (is(arg->a->token, "round")) mode = UNIT_ROUND;
                 else error(arg->a->token, "expected floor or round");
             }
-            type_effect_add(s->solver, scope->effects, 0, true);
+            type_effect_open(s->solver, scope->effects, PANIC_MASK);
             TypeTermId result = type_quantity_to(s->solver, callee, unit, mode, scope->function->module, n->name);
             type_operator_effect_row(s->solver, scope->effects);
             return result;
@@ -2544,12 +2573,11 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                 return output;
             }
             // Effects and the concrete implementation are checked by the existing dispatch graph.
-            type_effect_add(s->solver, scope->effects, 0, true);
             result = type_method_operation(s->solver, callee, args, count, scope->function->module,
                                                     n->name, n->token);
             type_method_read_only(s->solver, !principal_writable_root(scope, n->a));
             if (order_reverse) type_method_reverse_option(s->solver);
-            type_operator_effect_row(s->solver, scope->effects);
+            type_operator_lowered(s->solver, scope->effects);
             return result;
         }
         EffectRowId effects = type_effect_row(s->solver, n->token);
@@ -2569,14 +2597,14 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
     case MATCH: {
         if (n->mode || n->name) unsupported(n->token, "this match form in principal inference");
         if (n->type) return principal_pattern_match(s, scope, n, depth);
-        unsigned success = outcome_subject(s, scope, n, depth);
+        OutcomeSubject subject = outcome_subject(s, scope, n, depth);
         unsigned count = 0;
         for (Node *arm = n->b; arm; arm = arm->next) ++count;
         TypeTermId *arms = allocate(count * sizeof(*arms));
         unsigned index = 0;
         for (Node *arm = n->b; arm; arm = arm->next) {
             PrincipalScope branch = *scope;
-            branch.locals = outcome_bindings(s, scope, arm, success);
+            branch.locals = outcome_bindings(s, scope, arm, &subject);
             arms[index++] = expression_type(s, &branch, arm->a, depth + 1);
         }
         return type_match_join(s->solver, arms, count, scope->function->module, n->token);
@@ -3480,7 +3508,7 @@ static bool symbolic_loop_bound(void *state, const FlowBinding *bindings, Node *
     TypeSolver *solver = s->inference->solver;
     unsigned bound = expression_type(s->inference, &scope, n, depth + 1);
     type_require_subtype(solver, bound, type_atom(solver, I64, n->token), n->token);
-    type_effect_add(solver, scope.effects, 0, true);
+    type_effect_open(solver, scope.effects, PANIC_MASK);
     return true;
 }
 
@@ -3650,7 +3678,7 @@ static bool symbolic_parameter_storage(void *state, Token *site, FlowBinding *bi
 static bool symbolic_store(void *state, unsigned src, const FlowBinding *storage, Token *site) {
     SymbolicDriver *s = state;
     if (storage->table_value || storage->iteration_source)
-        type_effect_add(s->inference->solver, s->scope.effects, 0, true);
+        type_effect_open(s->inference->solver, s->scope.effects, TABLE_FAILURES);
     TypeSolver *solver = s->inference->solver;
     if (storage->iteration_source)
         (void)type_iteration_write_operation(solver, storage->iteration_source - 1, s->scope.effects, s->scope.function->module, site);
@@ -3674,7 +3702,7 @@ static bool symbolic_update(void *state, const FlowBinding *locals, Node *n, uns
     if (binding && binding->iteration_source) {
         (void)type_iteration_write_operation(s->inference->solver, binding->iteration_source - 1, scope.effects,
                                              scope.function->module, n->token);
-        type_effect_add(s->inference->solver, scope.effects, 0, true);
+        type_effect_open(s->inference->solver, scope.effects, TEXT_FAILURES);
     }
     const TypeTerm *target = type_term(s->inference->solver, storage);
     if (target->kind == TEXT_CAPACITY_SHAPE || (target->kind == LIST_SHAPE && target->count))
@@ -3784,7 +3812,7 @@ static bool symbolic_write_place_mode(void *state, const FlowBinding *locals, No
         unsigned access = type_index_write_shape(solver, indices, count, value, result, scope.effects,
                                                   scope.function->module, place->token);
         type_require_subtype(solver, receiver, access, place->token);
-        type_effect_add(solver, scope.effects, 0, true);
+        type_effect_open(solver, scope.effects, TABLE_FAILURES);
         return true;
     }
     unsigned storage = symbolic_place(s->inference, &scope, n->a, depth + 1);
@@ -3793,7 +3821,7 @@ static bool symbolic_write_place_mode(void *state, const FlowBinding *locals, No
     if (n->kind == UPDATE)
         value = symbolic_operation(s->inference, &scope, n->mode, storage, value, true, n->token);
     type_require_storage(solver, value, storage, n->token, STORE_ELEMENT);
-    type_effect_add(solver, scope.effects, 0, true);
+    type_effect_open(solver, scope.effects, TEXT_FAILURES);
     return true;
 }
 
@@ -4151,8 +4179,10 @@ static ResultFlow symbolic_match_statement(void *state, const FlowBinding *bindi
     scope.locals = bindings;
     bool pattern_match = n->type != 0;
     if (pattern_match && n->name) unsupported(n->name, "this pattern assignment in principal inference");
-    unsigned success = pattern_match ? expression_type(s, &scope, n->a, depth + 1) :
-                                       outcome_subject(s, &scope, n, depth);
+    OutcomeSubject subject = {0};
+    if (pattern_match) subject.success = expression_type(s, &scope, n->a, depth + 1);
+    else subject = outcome_subject(s, &scope, n, depth);
+    TypeTermId success = subject.success;
     uint64_t target_bit = 0;
     if (n->name) {
         const FlowBinding *target = local_binding(bindings, n->name);
@@ -4177,7 +4207,7 @@ static ResultFlow symbolic_match_statement(void *state, const FlowBinding *bindi
             locals = pattern.scope;
         } else {
             has_success |= arm->mode == OK || arm->mode == OTHERWISE;
-            locals = outcome_bindings(s, &scope, arm, success);
+            locals = outcome_bindings(s, &scope, arm, &subject);
         }
         ResultFlow arm_flow = collect_flow(&symbolic_driver, driver, scope.function, locals, arm->a, depth + 1, loops);
         if (!arm_flow.valid) return (ResultFlow){0};
@@ -4942,8 +4972,7 @@ static void infer_database_operation(void *context, Type receiver, TypeTermId re
         TypeTermId result = type_method_operation(solver, type_atom(solver, receiver, site), call->arguments, 3,
                                                   call->module, call->name, call->site);
         type_method_read_only(solver, call->read_only);
-        type_operator_effect_row(solver, call->effects);
-        type_effect_add(solver, call->effects, 0, true);
+        type_operator_lowered(solver, call->effects);
         type_require_subtype(solver, result, call->result, site);
         return;
     }
@@ -4985,6 +5014,7 @@ static void solve_inference(Inference *s, const TypeTerm *type, Token *site) {
     type_infer_keyword_fallbacks(s->solver, infer_keyword_fallback, s);
     type_infer_database(s->solver, infer_database_operation, s);
     type_solve(s->solver);
+    if (s->concrete) type_close_payload_bindings(s->solver);
     if (s->concrete)
         for (const PrincipalKeywordFallback *entry = s->keyword_fallbacks; entry; entry = entry->next)
             if (!type_term(s->solver, entry->requirement)->indexed)

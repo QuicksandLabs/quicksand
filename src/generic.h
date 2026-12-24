@@ -151,6 +151,7 @@ TypeRule *callable_view_rule(Type type);
 Function *callable_slot(Record *base);
 Function *interface_method(Record *base, Token *name);
 void add_receiver(Check *s, TypeRule *rule, Record *r, Token *site);
+uint64_t view_arguments(const Function *method, const Type *types);
 Instance *interface_call(Check *s, Record *base, Function *method, Type *types, Dispatch **table);
 void complete_dispatch(Program *p);
 Type *type_arguments(Instance *i);

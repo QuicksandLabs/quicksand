@@ -66,27 +66,18 @@ const char *explicit_type(ExplicitScope *scope, Type type) {
     return type_string(type);
 }
 
-static const char *alternatives(unsigned reasons) {
-    Buffer b = {0};
-    for (Reason code = P_OVERFLOW; code < R_ABSENT; ++code) {
-        if (!(reasons & (1u << code))) continue;
-        const char *name = reason_name(code);
-        if (b.size) append(&b, " | ", 3);
-        append(&b, name, strlen(name));
-    }
-    append(&b, "", 1);
-    return (const char *)b.data;
-}
-
-const char *explicit_shape(ExplicitScope *scope, Type type, unsigned outcomes, unsigned reasons) {
+const char *explicit_shape(ExplicitScope *scope, Type type, unsigned outcomes, Failures failures) {
     const char *result = explicit_type(scope, type);
     if (!result) return NULL;
     if (outcomes & NONE) result = format("%s?", result);
     for (unsigned tag = ERROR; tag <= PANIC; tag <<= 1) {
         if (!(outcomes & tag)) continue;
         const char *family = tag == ERROR ? "err" : "panic";
-        unsigned subset = reasons & family_mask(tag);
-        if (scope->level >= 3 && subset) result = format("%s %s(%s)", result, family, alternatives(subset));
+        const char *names = declared_failures(failures, tag);
+        for (size_t j = 0; j < failures.types.count && scope->level >= 3; ++j)
+            if (failures.types.items[j].family == tag && !explicit_type(scope, failures.types.items[j].payload))
+                return NULL;
+        if (scope->level >= 3 && *names) result = format("%s %s(%s)", result, family, names);
         else result = format("%s %s", result, family);
     }
     return result;
@@ -238,16 +229,16 @@ static void header(ExplicitScope *scope) {
     if (scope->notes || scope->open || !f->specializations || scope->project->minimal) return;
     Type type = f->specializations->result;
     unsigned effects = f->specializations->effects, outcomes = f->specializations->outcomes;
-    unsigned reasons = f->specializations->reason_mask;
+    Failures failures = instance_failures(f->specializations);
     bool same_effects = !*context_key(f->specializations), same_result = true;
     for (Instance *i = f->specializations->sibling; i; i = i->sibling) {
         same_effects &= effects == i->effects && !*context_key(i);
         same_result &= type == i->result && outcomes == i->outcomes;
-        if (scope->level >= 3) same_result &= reasons == i->reason_mask;
+        if (scope->level >= 3) same_result &= same_failures(failures, instance_failures(i));
     }
     bool result = explicit_result(f);
     if (same_result && !result) {
-        const char *shape = explicit_shape(scope, type, outcomes, reasons);
+        const char *shape = explicit_shape(scope, type, outcomes, failures);
         if (shape) explicit_insert(scope->file, f->name->start, 2, format("%s ", shape));
     }
     if (same_effects && scope->level >= 3 && (!f->constraint || !f->constraint->effects)) {

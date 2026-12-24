@@ -35,6 +35,7 @@ typedef struct RFailure {
     Label *landing;
     Token *token;
     Reason reason;
+    uint16_t tag;
     struct RFailure *next;
 } RFailure;
 
@@ -64,6 +65,16 @@ static inline RRegister r_destination(RFunction *f, int slot, RRegister scratch)
 
 _Noreturn void r_unsupported(Risc *e, Token *site, const char *feature);
 Label *r_failure(Risc *e, Token *site, Reason reason);
+Label *r_typed_failure(Risc *e, Token *site, uint16_t tag);
+void r_message(Risc *e, unsigned fd, const void *bytes, size_t length);
+void r_print_bool(Risc *e, RRegister value);
+void r_reserve_payload(Risc *e);
+void r_observe_payload(Risc *e, RFunction *f, Instruction *op);
+void r_fail(Risc *e, RFunction *f, Instruction *op);
+void r_catch(Risc *e, RFunction *f, Instruction *op);
+void r_test_outcome(Risc *e, RFunction *f, Instruction *op);
+void r_report_outcome(Risc *e, Label *done);
+void r_output_entry(Risc *e, Label *print, Label *report, bool prints, bool reports);
 void r_arithmetic(Risc *e, Type type, Operator kind, RRegister a, RRegister b, RRegister dst, Label *fail);
 void r_prepare(Risc *e);
 void r_success(Risc *e);

@@ -18,6 +18,7 @@
 #include "trial.h"
 #include "coverage_requirements.h"
 #include "native_ops.h"
+#include "outcomes.h"
 #include "range.h"
 #include "usage.h"
 #include "notebook.h"
@@ -107,6 +108,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     } else if (program->explain_type_seed) {
         instance->principal_gap = "declaration outside the current principal result inference";
     }
+    if (instance->first) ++program->reasons_epoch;
     instance->first = instance->last = NULL;
     instance->resources = NULL;
     instance->fold_work = 0;
@@ -115,7 +117,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->text_result_aliases = 0;
     instance->table_key_result_loans = instance->table_value_result_loans = 0;
     instance->reason_mask = 0;
-    instance->outcome_result = f->outcome_row;
+    if (!instance->outcome_result.count) instance->outcome_result = f->outcome_row;
     instance->outcome_active = (OutcomeRow){0};
     instance->typed_return_mask = instance->legacy_custom_mask = 0;
     instance->outcome_register = instance->outcome_leaf = instance->native_cell_pointers = instance->has_scalar_slices = false;
@@ -263,7 +265,8 @@ static void stabilize_results(Program *program) {
             for (Instruction *op = i->first; op; op = op->next) {
                 if ((op->op != INVOKE && op->op != TASK_AWAIT) || !op->callee) continue;
                 if (op->imm == transfer_type(op->callee) &&
-                    op->writes_receiver == !!op->callee->receiver_result) continue;
+                    op->writes_receiver == !!op->callee->receiver_result &&
+                    !outcomes_changed(program, i, op)) continue;
                 if (rounds > program->instance_count * 16)
                     error(op->token, "recursive results do not converge, annotate '%s'", i->function->name->text);
                 lower_body(program, i, 0);
@@ -419,9 +422,7 @@ static void check_outcomes(Program *program) {
                     if (receiver && receiver->callable) continue;
                     if (base->result && (families(callee->reason_mask) & ~base->outcomes))
                         error(callee->function->name, "dynamic override can propagate an undeclared outcome");
-                    unsigned typed = (base->reason_mask & ERROR_MASK ? ERROR_MASK : 0) |
-                                     (base->reason_mask & PANIC_MASK ? PANIC_MASK : 0);
-                    if (callee->reason_mask & typed & ~base->reason_mask)
+                    if (base->result && failures_exceed(base, plain_reasons(callee), outcome_result_row(callee)))
                         error(callee->function->name, "dynamic override can propagate an undeclared failure type");
                 }
             }
@@ -438,10 +439,14 @@ static void check_outcomes(Program *program) {
                     op->reasons |= call_reasons(op, target_at(op, j));
         }
         i->outcomes = families(i->reason_mask);
-        if (i->mock_contract && (i->reason_mask & ~i->mock_contract->reason_mask))
-            error(f->name, "mock of '%s' can propagate an undeclared outcome", f->name->text);
+        if (i->mock_contract) {
+            Function contract = {.outcome_row = outcome_result_row(i->mock_contract)};
+            if ((i->reason_mask & ~i->mock_contract->reason_mask) ||
+                failures_exceed(&contract, 0, outcome_result_row(i)))
+                error(f->name, "mock of '%s' can propagate an undeclared outcome", f->name->text);
+        }
         if (!explicit_result(f) || (trial_generator(f) && !f->outcomes)) continue;
-        unsigned builtin = i->reason_mask & ~(i->typed_return_mask & ~i->legacy_custom_mask);
+        unsigned builtin = plain_reasons(i);
         for (Reason code = P_OVERFLOW; code < R_ABSENT; ++code) {
             unsigned family = code < P_COUNT ? PANIC : ERROR;
             if (outcome_row_family_count(f->outcome_row, family) && (builtin & ~f->reason_mask & (1u << code)))
@@ -457,13 +462,8 @@ static void check_outcomes(Program *program) {
 }
 
 static void prepare_instance(Program *program, Instance *i) {
-    if (typed_outcome_body(i) && (program->arch != ARCH_AMD64 || program->coverage ||
-        i->resources || i->needs_cleanup || i->pin_slots || i->thread_entry || i->external_variant ||
-        i->function->inlining == INLINE_CALL || i->function->stack || i->function->heap ||
-        i->function->recursion))
+    if (typed_outcome_body(i) && (i->pin_slots || i->thread_entry || i->external_variant))
         unsupported(i->function->name, "typed outcome in this target or constrained frame");
-    if (typed_outcome_return(i) && i == program->main && program->testing)
-        unsupported(i->function->name, "typed root outcomes inside a test launcher");
     if (typed_outcome_return(i)) {
         Type result = unit_storage(i->result);
         bool scalar = result == VOID || result == NEVER || integer(result) || floating(result) || unqualified(result) == BOOL;
@@ -480,7 +480,7 @@ static void prepare_instance(Program *program, Instance *i) {
             }
         }
         OutcomeLayout layout;
-        i->outcome_register = scalar && plain && !i->legacy_custom_mask &&
+        i->outcome_register = scalar && plain && !i->legacy_custom_mask && !i->shared_outcomes &&
             outcome_layout(native_outcome_payload_layout(result), failure, ERROR | PANIC, false, &layout) &&
             layout.bytes <= 16 && layout.payload_bytes <= 8;
     }
@@ -660,6 +660,7 @@ void analyze(Program *program) {
         }
     }
     stabilize_results(program);
+    share_outcomes(program);
     if (program->has_invariants) validate_invariants(program);
     if (program->contexts) resolve_view_calls(program);
     if (program->conformance) prepare_conformance(program);

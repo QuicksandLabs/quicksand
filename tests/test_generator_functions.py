@@ -552,6 +552,107 @@ walk(int n) {
 for x in walk(2) { print(x) }
 """, "an apply inside a generator other than of handlers without state whose arms resume")
 
+    def test_a_match_catches_failures_from_a_generator_body(self):
+        source = """
+int err check(int i) {
+    if i == 2 { return err("bad two") }
+    return i
+}
+counting(int n) {
+    for i in 0..n { perform Yield(check(i)) }
+}
+noinline int panic total(int n) {
+    match sum(counting(n)) { ok(v) => return v err(_) => return -1 }
+}
+noinline doubled(int n) {
+    match [x * 2 for x in counting(n)] { ok(v) => print(v) err(e) => print("list", e) }
+    match every x in counting(n): x < 5 { ok(v) => print(v) err(e) => print("every", e) }
+}
+let few = total(1)
+let many = total(3)
+print(few, many)
+doubled(1)
+doubled(3)
+match total(4) { ok(v) => print("returned", v) }
+"""
+        self.output(source, "1 -1\n[0, 2]\ntrue\nlist bad two\nevery bad two\nreturned -1\n")
+
+    def test_a_match_catches_typed_failures_from_a_generator_body(self):
+        source = """
+struct Broken { int at }
+struct Stopped { int code }
+int err(Broken) panic(Stopped) check(int i) {
+    if i == 2 { return err(Broken(i)) }
+    if i == 7 { panic(Stopped(i * 10)) }
+    return i
+}
+inner(int from, int to) {
+    for i in from..to { perform Yield(check(i)) }
+}
+outer(int from, int to) {
+    inner(from, to)
+    perform Yield(100)
+}
+noinline show(int from, int to) {
+    match sum(outer(from, to)) {
+        ok(v) => print("sum", v)
+        err(Broken b) => print("broken", b.at)
+        panic(Stopped s) => print("stopped", s.code)
+    }
+}
+int err(Broken) panic(Stopped | IntegerOverflow) walk(int from, int to) {
+    int total = 0
+    for v in outer(from, to) { total += v }
+    return total
+}
+show(0, 1)
+show(1, 3)
+show(6, 8)
+match walk(3, 4) { ok(v) => print(v) err(Broken b) => print(b.at) panic(Stopped s) => print(s.code) }
+match walk(1, 3) { ok(v) => print(v) err(Broken b) => print(b.at) panic(Stopped s) => print(s.code) }
+let g = outer(1, 2)
+print(g.next() ?? -1)
+match g.next() { ok(v) => print(v) none => print("none") err(Broken b) => print("held", b.at) }
+"""
+        self.output(source, "sum 101\nbroken 2\nstopped 70\n107\n2\n1\nheld 2\n")
+
+    def test_a_generator_resource_is_rolled_back_or_refused(self):
+        source = """
+linear(commit, fail=rollback) struct Tx {
+    int id
+}
+commit(Tx t) {
+    id = destruct t
+    print("commit", id)
+}
+rollback(Tx t) {
+    id = destruct t
+    match print("rollback", id) { err(_) => {} }
+}
+struct Broken { int at }
+int err(Broken) check(int i) {
+    if i == 2 { return err(Broken(i)) }
+    return i
+}
+counting(int n) {
+    perform Yield(n)
+    tx = Tx(n)
+    print("checked", check(n))
+    commit(tx)
+}
+"""
+        self.output(source + """
+walk(int n) {
+    int total = 0
+    for v in counting(n) { total += v }
+    print("total", total)
+}
+walk(1)
+match walk(2) { ok(_) => print("done") err(Broken b) => print("broken", b.at) err(_) => print("other") }
+""", "checked 1\ncommit 1\ntotal 1\nrollback 2\nbroken 2\n")
+        self.reject(source + "match sum(counting(2)) { ok(v) => print(v) err(_) => print(\"caught\") }\n",
+                    "linear value 'tx' is not ended on this normal path")
+
     def test_stored_generator_limits(self):
         self.reject(COUNTDOWN + "let g = countdown(1)\nprint(g)\n", "cannot print a generator")
         self.reject("gen(int n) {\n    for x in [n, 2] { perform Yield(x) }\n}\nlet g = gen(1)\n"

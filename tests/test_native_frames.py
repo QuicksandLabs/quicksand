@@ -175,7 +175,7 @@ int main(void) {
         if not shutil.which("cc"):
             self.skipTest("a C compiler is unavailable")
         self.source("""
-noinline count_text(str text) { return text.len() }
+noinline count_text(str_view text) { return text.len() }
 run(int n) {
     text = "abcde"
     print(count_text(text),count_text(text[1:n]))

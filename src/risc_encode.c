@@ -186,6 +186,21 @@ void r_extend(Risc *e, RRegister dst, RRegister src, unsigned bits, bool uns) {
     }
 }
 
+void r_field(Risc *e, RRegister dst, RRegister src, unsigned offset, unsigned bits, bool uns) {
+    if (!bits || offset > 63 || bits > 64 - offset) fatal("invalid integer field");
+    if (offset + bits == 64) {
+        if (offset) r_shift(e, uns ? R_LSR : RIGHT, dst, src, offset);
+        else r_move(e, dst, src);
+    } else if (!offset) r_extend(e, dst, src, bits, uns);
+    else if (e->arm)
+        r_word(e, (uns ? 0xd3400000 : 0x93400000) | (offset << 16) | ((offset + bits - 1) << 10) |
+                  (r_physical(e, src) << 5) | r_physical(e, dst));
+    else {
+        r_shift(e, LEFT, dst, src, 64 - offset - bits);
+        r_shift(e, uns ? R_LSR : RIGHT, dst, dst, 64 - bits);
+    }
+}
+
 void r_set(Risc *e, RCondition condition, RRegister dst, RRegister a, RRegister b) {
     unsigned d = r_physical(e, dst), x = r_physical(e, a), y = r_physical(e, b);
     if (condition > RC_GE) fatal("invalid boolean comparison");

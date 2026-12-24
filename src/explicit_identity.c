@@ -79,7 +79,7 @@ static void edge(Hash *hash, const Digest *keys, Instance *target) {
 static void dispatch(Hash *hash, const Digest *keys, Dispatch *set) {
     NUMBERS(hash, set != NULL);
     if (!set) return;
-    NUMBERS(hash, set->base ? set->base->type : 0, set->profile, set->count);
+    NUMBERS(hash, set->base ? set->base->type : 0, set->profile, set->count, set->text_views);
     if (set->contract) hash_string(hash, set->contract->name->text);
     for (size_t i = 0; i < set->count; ++i) {
         if (set->receivers && set->receivers[i]) type_origin(hash, set->receivers[i]->type);

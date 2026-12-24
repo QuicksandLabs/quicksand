@@ -27,6 +27,7 @@ typedef struct {
     unsigned line, before, after, entering, reasons, first;
     unsigned relation;
     bool conditional;
+    OutcomeRow types;
 } Probe;
 
 typedef struct {

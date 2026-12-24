@@ -115,7 +115,7 @@ static void join(Model *m, ModelActor *a, Instruction *op, ModelActor *child, bo
 }
 
 static bool drain(Model *m, ModelActor *a, Instruction *op, unsigned group) {
-    ModelActor *failed = NULL;
+    ModelActor *failed = NULL, *panicked = NULL;
     if (!group) model_error(m, op->token, "invalid worker group");
     charge(m, m->workers, op->token);
     for (unsigned j = 1; j < m->workers; ++j) {
@@ -124,12 +124,18 @@ static bool drain(Model *m, ModelActor *a, Instruction *op, unsigned group) {
         if (child->waiting) child->waiting = false;
         if (!model_done(child)) return false;
         if (!failed && child->reason) failed = child;
+        if (!panicked && child->task && (families(1u << child->reason) & PANIC)) panicked = child;
     }
     for (unsigned j = 1; j < m->workers; ++j) {
         ModelActor *child = &m->actors[j];
         if (child->group == group && (!child->task || child->parent == a->id)) child->joined = true;
     }
-    if (failed) join(m, a, op, failed, true);
+    if (op->op == UNWIND_DUTIES) {
+        if (!panicked || (families(1u << a->reason) & PANIC)) return true;
+        a->reason = panicked->reason;
+        a->failure = panicked->failure;
+        a->message = panicked->message;
+    } else if (failed) join(m, a, op, failed, true);
     return true;
 }
 
@@ -168,7 +174,7 @@ static void call(Model *m, ModelActor *a, Instruction *op) {
 }
 
 static void evaluate(Model *m, ModelActor *a, ModelFrame *f, Instruction *op) {
-    if (typed_outcome_payload(op) || (op->op == INVOKE && typed_outcome_return(op->callee)))
+    if (typed_outcome_payload(op) || (op->op == INVOKE && typed_outcome_call(op)))
         error(op->token, "interleaving model does not yet model typed outcome payloads");
     ModelValue *v = f->slots;
     Type type = instruction_type(op->imm);
@@ -257,6 +263,7 @@ static void evaluate(Model *m, ModelActor *a, ModelFrame *f, Instruction *op) {
     case THREAD_START: case TASK_SPAWN:
         spawn(m, a, op);
         return;
+    case SAVE_DUTIES: return;
     case GROUP_ENTER:
         value = ++m->groups;
         break;
@@ -293,7 +300,7 @@ bool model_ready(Model *m, ModelActor *a) {
             return !a->front || ((op->imm >> 8) & 255) == ATOM_LOAD || delayed_store(op);
         if (a->front && (op->op == THREAD_START || op->op == TASK_SPAWN || op->op == SCHED_OPEN ||
                          op->op == THREAD_JOIN || op->op == TASK_AWAIT || op->op == GROUP_EXIT ||
-                         op->op == SCHED_CLOSE)) return false;
+                         op->op == SCHED_CLOSE || op->op == UNWIND_DUTIES)) return false;
         ModelValue *v = f->slots;
         f->pc = op->next;
         if (op->op == THREAD_JOIN || op->op == TASK_AWAIT) {
@@ -304,14 +311,16 @@ bool model_ready(Model *m, ModelActor *a) {
                 return false;
             }
             join(m, a, op, child, false);
-        } else if (op->op == GROUP_EXIT || op->op == SCHED_CLOSE) {
-            if (!drain(m, a, op, (unsigned)v[op->dst].bits)) {
+        } else if (op->op == GROUP_EXIT || op->op == SCHED_CLOSE || op->op == UNWIND_DUTIES) {
+            bool unwinds = op->op == UNWIND_DUTIES;
+            if (!drain(m, a, op, (unsigned)v[unwinds ? op->a : op->dst].bits)) {
                 f->pc = op;
                 return false;
             }
-            if (op->op == SCHED_CLOSE) {
-                a->lanes = (unsigned)(v[op->a].bits >> 32);
-                a->scheduler = (unsigned)v[op->a].bits;
+            if (op->op == SCHED_CLOSE || (unwinds && op->group->needed)) {
+                uint64_t outer = v[unwinds ? op->b : op->a].bits;
+                a->lanes = (unsigned)(outer >> 32);
+                a->scheduler = (unsigned)outer;
             }
         } else {
             if (op->op == FINISH && !f->parent && a->task) {

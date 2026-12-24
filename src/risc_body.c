@@ -15,7 +15,7 @@ static void literal(Risc *e, RFunction *f, Instruction *op) {
     r_write(e, f, op->dst, 1, RR_T1);
 }
 
-static void print_bool(Risc *e, RRegister value) {
+void r_print_bool(Risc *e, RRegister value) {
     Label *done = r_label();
     r_address(e, RR_A1, e->data.size);
     append(&e->data, "truefalse", 9);
@@ -42,7 +42,7 @@ static void output(Risc *e, RFunction *f, Instruction *op) {
         if (string(type)) {
             r_move(e, RR_A1, a);
             r_move(e, RR_A2, r_read(e, f, op->a, 1, RR_T1));
-        } else if (unqualified(type) == BOOL) print_bool(e, a);
+        } else if (unqualified(type) == BOOL) r_print_bool(e, a);
         else r_unsupported(e, op->token, "printing this type");
         r_load(e, RR_A0, 1);
         if (wide_string(type)) r_call(e, &e->wide_writer);
@@ -618,6 +618,10 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
     case INVOKE: r_invoke(e, f, op); break;
     case FINISH: r_result(e, f, op); break;
     case FAIL:
+        if (typed_outcome_payload(op)) {
+            r_fail(e, f, op);
+            break;
+        }
         if (op->a) {
             r_move(e, RR_T0, r_read(e, f, op->a, 0, RR_T0));
             r_move(e, RR_T1, r_read(e, f, op->a, 1, RR_T1));
@@ -625,10 +629,18 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
         r_jump(e, r_failure(e, op->token, (Reason)op->imm));
         break;
     case IF_TAG: case IF_REASON:
+        if (typed_outcome_payload(op)) {
+            r_test_outcome(e, f, op);
+            break;
+        }
         if (op->a) r_load(e, RR_T0, (unsigned)op->a);
         r_branch(e, RC_EQ, op->op == IF_TAG ? RR_A7 : RR_A6, op->a ? RR_T0 : RR_ZERO, op->target);
         break;
     case CATCH:
+        if (typed_outcome_payload(op)) {
+            r_catch(e, f, op);
+            break;
+        }
         if (op->dst) {
             r_write(e, f, op->dst, 0, RR_A5);
             r_write(e, f, op->dst, 1, RR_A4);

@@ -8,6 +8,11 @@ bool derives(Record *actual, Record *base) {
     return false;
 }
 
+bool outcome_matches(Type pattern, Type payload) {
+    if (pattern == payload) return true;
+    return pattern >= 256 && payload >= 256 && record(pattern) && derives(record(payload), record(pattern));
+}
+
 Record *view_root(Record *r) {
     Record *base = r;
     for (Record *at = r->base; at; at = at->base)
@@ -441,15 +446,17 @@ Dispatch *dispatch(Check *s, Function *method, Record *view, Type *types) {
     Record *base = view->view_of;
     for (int j = 1; j < method->count; ++j)
         if (!method->params[j].type) error(method->name, "dynamic methods require typed arguments");
+    uint64_t text_views = view_arguments(method, types);
     for (Dispatch *d = program->dispatches; d; d = d->next) {
         if (d->contract == method && d->base == base && d->context == s->context &&
-            d->profile == s->profile) return d;
+            d->profile == s->profile && d->text_views == text_views) return d;
     }
     Dispatch *d = allocate(sizeof(Dispatch));
     d->base = base;
     d->profile = s->profile;
     d->contract = method;
     d->context = s->context;
+    d->text_views = text_views;
     d->index = view_root(base)->method_count++;
     d->next = program->dispatches;
     program->dispatches = d;

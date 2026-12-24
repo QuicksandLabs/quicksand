@@ -1,4 +1,4 @@
-#include "check.h"
+#include "outcomes.h"
 #include "links.h"
 #include "arguments.h"
 #include "query.h"
@@ -380,7 +380,7 @@ Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first,
             require_text_access(s, n->token, args[i], param.text_access);
         if (string(param.type) && !text_view_type(param.type) && text_view_type(args[i].type)) {
             if (param.text_access && !param.copy) error(n->token, "string views are immutable; use copy(view)");
-            args[i].type = types[i] = param.type;
+            if (param.copy) args[i].type = types[i] = param.type;
         }
         if (!param.captured) {
             Variable *argument = declare_argument(s, param.name, args[i]);
@@ -576,8 +576,7 @@ Ref perform_call(Check *s, Node *n) {
     }
     Label *handler = s->handler, *dropped = label(), *resumed = label(), *absent = label();
     unsigned handled = s->handled;
-    s->handler = dropped;
-    s->handled |= ABSENT_MASK;
+    open_handler(s, NULL, dropped, ABSENT_MASK);
     Ref result = invoke_values(s, n, arm, (Ref){0}, args);
     s->handler = handler;
     s->handled = handled;
@@ -1350,10 +1349,19 @@ Ref call(Check *s, Node *n, Type expected) {
     if (is(name, "read_line")) return input_call(s, n, 0);
     if (is(name, "read_int")) return input_call(s, n, I32);
     if (is(name, "panic") || is(name, "err")) {
-        Ref msg = single_argument(s, n, UNKNOWN);
+        unsigned outcome = is(name, "panic") ? PANIC : ERROR;
+        Token *built_in = constructed_name(n);
+        Type made = built_in && !lookup(s, built_in, false) ? constructed_failure(s->module, built_in, outcome) : UNKNOWN;
+        if (made && made < 256) {
+            Instruction *failure = emit(s, name, FAIL, 0, 0, 0, 0);
+            failure->reasons = 1u << made;
+            fallible(s, failure, outcome);
+            return reference(0, NEVER);
+        }
+        Ref msg = made ? reference(constant(s, name, I64, 0).slot, made) : single_argument(s, n, UNKNOWN);
         if (msg.type >= 256 && record(msg.type)) {
-            unsigned outcome = is(name, "panic") ? PANIC : ERROR;
             if (s->guards) check_escape(s, name, msg.type, msg.slot);
+            if (plain_outcome_payload(msg.type) && outcome_fields(msg.type)->managed) msg = snapshot(s, name, msg, false);
             fallible(s, emit(s, name, FAIL, 0, msg.slot, 0, (uint64_t)msg.type << 32), outcome);
             return reference(0, NEVER);
         }
@@ -1366,7 +1374,6 @@ Ref call(Check *s, Node *n, Type expected) {
             (msg.text_local_borrow || s->program->arch == ARCH_AMD64))
             error(name, "a string failure requires whole text; use copy(view) to transfer independent owned text");
         if (s->guards) check_escape(s, name, msg.type, msg.slot);
-        unsigned outcome = is(name, "panic") ? PANIC : ERROR;
         fallible(s, emit(s, name, FAIL, 0, msg.slot, 0, outcome), outcome);
         return reference(0, NEVER);
     }

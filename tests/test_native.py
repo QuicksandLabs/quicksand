@@ -1376,7 +1376,7 @@ print(relay("aaaaa"))
 
     def test_native_replacement_utf16_span_arguments_and_alias(self):
         self.source("""
-noinline apply(tainted utf16 text, tainted utf16 query, tainted utf16 replacement) {
+noinline apply(tainted utf16 text, tainted utf16_view query, tainted utf16_view replacement) {
     return text.replace(query,replacement)
 }
 consume() {
@@ -1557,7 +1557,7 @@ consume()
     def test_native_case_encoding_and_subview(self):
         self.source("""
 noinline upper(utf8 text) { return text.upper() }
-noinline lower(utf16 text) { return text.lower() }
+noinline lower(utf16_view text) { return text.lower() }
 noinline raw(str text) { return text.upper() }
 noinline convert(str a, str b) {
     text = a + b
@@ -1814,7 +1814,11 @@ run() {
 }
 run()
 """)
-        self.assertNotIn(b"noinline measure, typed argument frame ABI, borrowed text leaf", self.command("lower").stdout)
+        report = self.command("lower").stdout
+        for text in (b"tainted str text", b"tainted str_view text"):
+            self.assertIn(b"tainted int panic measure(" + text + b", int n)", report)
+        self.assertEqual(report.count(b"noinline measure, typed argument frame ABI, borrowed text leaf"), 1)
+        self.assertIn(b"noinline measure, typed argument frame ABI, 16-byte borrowed text span", report)
         self.assertEqual(self.command("run", stdin=b"abcdef\n").stdout, b'9 9\n')
 
     def test_typed_mixed_argument_packet_contiguous_homes(self):
