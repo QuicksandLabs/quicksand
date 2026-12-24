@@ -8,12 +8,12 @@ _Static_assert(sizeof(Storage) <= 16, "typed storage planning remains compact");
 
 static void storage_flags(void) {
     for (unsigned reg = 0; reg < 16; ++reg) {
-        Storage slot = {.length_reg = reg, .raw_task = true, .list_home = true,
+        Storage slot = {.length_reg = reg, .raw_handle = true, .list_home = true,
                         .slice_home = true};
-        assert(slot.length_reg == reg && slot.raw_task && slot.list_home &&
+        assert(slot.length_reg == reg && slot.raw_handle && slot.list_home &&
                slot.slice_home);
-        slot.raw_task = false;
-        assert(slot.length_reg == reg && !slot.raw_task && slot.list_home &&
+        slot.raw_handle = false;
+        assert(slot.length_reg == reg && !slot.raw_handle && slot.list_home &&
                slot.slice_home);
     }
 }
