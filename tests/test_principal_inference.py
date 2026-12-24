@@ -946,6 +946,36 @@ parse("25ms")
         self.reject('type Port = int where self>0\nlisten(Port p){return p}\n'
                     'bad(){return listen(0)}\nprint(bad())',"does not meet the condition")
 
+    def test_principal_default_inherited_and_invariant_aggregates(self):
+        source="""
+dataclass Span { int start; int end; invariant start<=end }
+dataclass Limited extends Span { int limit; invariant end<=limit }
+struct Positive { int n; prove invariant n>=0 }
+make(int start,int end,int limit) { return Limited(start,end,limit) }
+positive(int n) { if n<0 { return Positive(0) }; return Positive(n) }
+dyn class Carrier { price(int n) { return n } }
+dataclass Bike extends Carrier { int fee; price(int n) { return fee+n } }
+choose(bool flag) { return Bike(3) if flag else Bike(4) }
+print(make(1,2,4),positive(-1),positive(2),choose(true).price(5))
+match make(5,2,4) { panic(InvariantFailed e)=>print(e) ok(_)=>assert false }
+match make(1,5,4) { panic(InvariantFailed e)=>print(e) ok(_)=>assert false }
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        for entry in (b"make: algebraic result Limited",b"positive: algebraic result Positive",
+                      b"choose: algebraic result Bike"):
+            self.assertIn(entry,report)
+        self.assertNotIn(b"inference gap:",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,
+                         b"Limited(start=1, end=2, limit=4) Positive(n=0) Positive(n=2) 8\nInvariantFailed\nInvariantFailed\n")
+        self.command("build","--no-type-seed")
+        image=(self.work/"main").read_bytes()
+        self.command("build","--no-cache")
+        self.assertEqual(image,(self.work/"main").read_bytes())
+        self.source(source.replace("if n<0 { return Positive(0) }; ",""))
+        rejected=self.command("check","--require-algebraic-result",status=1)
+        self.assertIn(b"proof-only clause",rejected.stderr)
+
     def test_principal_refinement_storage_preserves_proof_obligations(self):
         source = """
 type Port = int where 1<=self && self<=65535

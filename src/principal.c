@@ -1057,9 +1057,21 @@ static unsigned principal_aggregate(Inference *s, const PrincipalScope *scope, N
     bool generic = generic_record(result);
     if (!shape || (!generic && result->application && result->application->open) ||
         result->constructor || result->capability || result->view_of || result->pool || result->links ||
-        result->base || result->invariants || (result->tag_type && variant < 0) ||
-        shape->count > MAX_ARGS)
+        (result->tag_type && variant < 0) || shape->count > MAX_ARGS)
         unsupported(call->token, "this aggregate constructor in principal inference");
+    // An inherited default aggregate has the complete inherited field
+    // sequence in its nominal shape. A custom base initializer is a
+    // separate call with a prefix and defaults; it is not an ordinary
+    // field initializer and still requires its own inference rule.
+    if (shape->base && base_constructor(shape, call->token))
+        unsupported(call->token, "this base constructor in principal inference");
+    // Invariants are checked at the actual construction boundary by the
+    // ordinary predicate verifier. Carry the possible typed reason in
+    // the algebraic row without claiming a runtime check for proof-only
+    // clauses or a check the range analysis can discharge.
+    for (Record *at = shape; at; at = at->base)
+        for (Node *clause = at->invariants; clause; clause = clause->next)
+            if (!clause->mode) type_reason_defer(s->solver, scope->effects, 1u << P_INVARIANT);
     TypeTermId formals[MAX_ARGS];
     for (unsigned j = 0; j < MAX_ARGS; ++j) formals[j] = UINT32_MAX;
     Type pattern = UNKNOWN;
