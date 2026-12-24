@@ -62,6 +62,7 @@ typedef struct Variable {
     Function *bound;
     struct StoredGenerator *generator;
     Function *stepper;
+    Token **stepper_args;
 } Variable;
 
 typedef enum { LIST_ITERATE, LIST_ASSIGN, LIST_RESIZE } ListUse;
@@ -102,7 +103,7 @@ typedef struct TextViewRead {
 
 typedef struct Loop {
     Label *step, *end;
-    int carried[2];
+    int carried[2], source;
     Node *node;
     Variable *scope, *key, *object;
     Node *field;
