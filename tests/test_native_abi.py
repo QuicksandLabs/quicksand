@@ -305,7 +305,7 @@ print(parts.len(),alias[0],parts[-1],alias[1].len())
             self.assertIn("<rt_release_unique_packed_frame>", asm)
         self.assertIn(b"OutOfBounds", self.command("run", stdin=b"single\n", status=1).stderr)
 
-    def test_native_header_and_generic_view_sources(self):
+    def test_native_header_and_borrowed_span_sources(self):
         self.source("""
 parts="a,b,c".split(",")
 print(parts.len(),parts[0],parts[-1])
@@ -331,8 +331,11 @@ print(parts.len(),parts[0],parts[-1])
 """)
         self.assertEqual(self.command("run",stdin=b"xa,b,cy\n").stdout,b"3 a c\n")
         asm=self.command("build","--no-cache","--asm").stdout
-        self.assertIn(b"<rt_split_view_list",asm)
+        self.assertIn(b"<rt_split_unique_view_list_span",asm)
+        self.assertIn(b"<rt_unique_input_whole>",asm)
         self.assertNotIn(b"<rt_split_view_list_header",asm)
+        self.assertNotIn(b"<rt_get_view_list>",asm)
+        self.assertNotIn(b"<rt_drop>",asm)
 
     def test_literal_span_split_and_lines_keep_static_source_storage(self):
         self.source("""
@@ -370,7 +373,7 @@ print(parts.len(),utf8(parts[0]),utf8(parts[-1]))
 """)
         self.assertEqual(self.command("run",stdin=b"1\n").stdout,b"3 A C\n")
         asm=self.command("build","--no-cache","--asm").stdout
-        self.assertIn(b"<rt_lines_view_list_span_static16>",asm)
+        self.assertIn(b"<rt_lines_view_list_span_borrowed16>",asm)
         self.assertNotIn(b"<rt_lines_view_list16>",asm)
         # A second, dynamically allocated definition must disqualify the
         # entire source component, even on the branch containing a literal.
@@ -386,7 +389,60 @@ print(parts.len(),parts[0],parts[-1])
         self.assertEqual(self.command("run",stdin=b"0\n1\n").stdout,b"3 a c\n")
         asm=self.command("build","--no-cache","--asm").stdout
         self.assertNotIn(b"<rt_split_unique_view_list_span",asm)
-        self.assertNotIn(b"<rt_split_view_list_span_static",asm)
+        self.assertNotIn(b"<rt_split_view_list_span_borrowed",asm)
+
+    def test_nested_dynamic_spans_keep_source_live_and_bound_delimiters(self):
+        for encoding, conversion, delimiter, width, total in (
+            ("str","read_line(stdin)",'"ab"',4,8),
+            ("utf8","utf8(read_line(stdin))",'"ab"',4,8),
+            ("utf16","utf16(read_line(stdin))",'utf16("ab")',2,6),
+        ):
+            with self.subTest(encoding=encoding):
+                self.source(f"""
+text={conversion}
+first=text[1:-1]
+view=first[:-1]
+parts=view.split({delimiter})
+last=parts[-1]
+print(parts.len(),parts[0],parts[0].len(),view.len())
+print(last,parts.join({delimiter}))
+""")
+                self.assertEqual(self.command("run",stdin="x😀abMabz\n".encode()).stdout,
+                                 f"2 😀 {width} {total}\nMa 😀abMa\n".encode())
+                # The final "b" completing the trailing delimiter lies
+                # just outside the selected span in the same allocation.
+                # UTF-8 validation still uses a retained-result lane.
+                asm=self.command("build","--no-cache","--asm").stdout
+                if encoding != "utf8":
+                    self.assertIn(b"<rt_split_unique_view_list_span",asm)
+                    self.assertIn(b"<rt_unique_input_whole>",asm)
+                    self.assertNotIn(b"<rt_get_view_list>",asm)
+                    self.assertNotIn(b"<rt_drop>",asm)
+                    self.assertNotIn(b"<rt_drop_slice>",asm)
+        for encoding, total in (("str",9),("utf16",7)):
+            with self.subTest(lines=encoding):
+                self.source(f"""
+text={encoding}(read_line(stdin)+"\\r\\nB\\r\\nTail")
+first=text[1:-4]
+view=first[:-1]
+parts=view.lines()
+print(parts.len(),parts[0],parts[-1],view.len())
+""")
+                self.assertEqual(self.command("run",stdin="x😀A\n".encode()).stdout,
+                                 f"2 😀A B {total}\n".encode())
+                asm=self.command("build","--no-cache","--asm").stdout
+                self.assertIn(b"<rt_lines_unique_view_list_span",asm)
+                self.assertNotIn(b"<rt_get_view_list>",asm)
+                self.assertNotIn(b"<rt_drop_slice>",asm)
+        self.source("""
+text=read_line(stdin)
+view=text[1:-1]
+parts=view.split(",")
+last=parts[-1]
+text=read_line(stdin)
+print(last)
+""")
+        self.assertIn(b"cannot be used after its source",self.command("check",status=1).stderr)
 
     def test_native_split_separator_and_limit_packets(self):
         self.source("""
@@ -594,8 +650,18 @@ print(parts.join("/"))
 """)
         self.assertEqual(self.command("run",stdin=b"xa,b,cy\n").stdout,b"a/b/c\n")
         asm=self.command("build","--no-cache","--asm").stdout
-        self.assertIn(b"<rt_join_unique_view_list_header>",asm)
+        self.assertIn(b"<rt_join_unique_borrowed_view_list_header>",asm)
         self.assertNotIn(b"<rt_join_view_list_header>",asm)
+        self.source(r"""
+text=utf16(read_line(stdin))
+view=text[1:-1]
+parts=view.lines()
+print(utf8(parts[0]),utf8(parts.join(utf16("/"))))
+""")
+        self.assertEqual(self.command("run",stdin="xa\u0085by\n".encode()).stdout,b"a a/b\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_join_unique_view_list_header16>",asm)
+        self.assertNotIn(b"<rt_join_view_list_header16>",asm)
         self.source("""
 text=read_line(stdin)
 parts=text.split(",")

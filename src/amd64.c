@@ -3859,7 +3859,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         Type text = unqualified(op->imm >> 8);
         unsigned source = e->function->storage[op->a].text_home;
         if (source == TEXT_HOME_SLICE)
-            fatal("view list source needs a header or a proven literal span");
+            fatal("view list source needs a header or a proven borrowed span");
         unsigned group = e->function->storage[op->dst].view_list_unique ? 4 :
                          e->function->storage[op->dst].view_list_borrowed_source ? 3 :
                          source == TEXT_HOME_OWNED ? 1 : source ? 2 : 0;
@@ -3873,7 +3873,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 {rt_split_unique_view_list_header, rt_split_unique_view_list_header_target, rt_split_unique_view_list_header_auto, rt_split_unique_view_list_header16}
             };
             static const size_t span_splits[][4] = {
-                {rt_split_view_list_span_static, rt_split_view_list_span_static_target, rt_split_view_list_span_static_auto, rt_split_view_list_span_static16},
+                {rt_split_view_list_span_borrowed, rt_split_view_list_span_borrowed_target, rt_split_view_list_span_borrowed_auto, rt_split_view_list_span_borrowed16},
                 {rt_split_borrowed_view_list_span, rt_split_borrowed_view_list_span_target, rt_split_borrowed_view_list_span_auto, rt_split_borrowed_view_list_span16},
                 {rt_split_unique_view_list_span, rt_split_unique_view_list_span_target, rt_split_unique_view_list_span_auto, rt_split_unique_view_list_span16}
             };
@@ -3888,7 +3888,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 {rt_lines_unique_view_list_header, rt_lines_unique_view_list_header8, rt_lines_unique_view_list_header16}
             };
             static const size_t span_lines[][3] = {
-                {rt_lines_view_list_span_static, rt_lines_view_list_span_static8, rt_lines_view_list_span_static16},
+                {rt_lines_view_list_span_borrowed, rt_lines_view_list_span_borrowed8, rt_lines_view_list_span_borrowed16},
                 {rt_lines_borrowed_view_list_span, rt_lines_borrowed_view_list_span8, rt_lines_borrowed_view_list_span16},
                 {rt_lines_unique_view_list_span, rt_lines_unique_view_list_span8, rt_lines_unique_view_list_span16}
             };

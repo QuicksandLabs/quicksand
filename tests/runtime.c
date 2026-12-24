@@ -1902,6 +1902,18 @@ static void typed_view_lists(State *s) {
     *heap_limit(s) = borrowed_prior;
     rt_drop_unique_packed(&literal_parts);
     assert(s->heap == literal_baseline);
+    unsigned char *local_source = NULL;
+    assert(!rt_unique_clone_native_text(s, &local_source, literal, sizeof(literal) - 1));
+    Allocation *local_owner = whole_text_owner(local_source);
+    local_owner->references = 29;
+    literal_slice.address = (uintptr_t)(whole_text_chars(local_source) + 1);
+    assert(!rt_split_unique_view_list_span(s, &literal_parts, &literal_slice, data(separator), 1, -1));
+    assert(!rt_get_borrowed_view_span(s, &extracted, &literal_parts, 2, LIST | STR));
+    assert(extracted.address == (uintptr_t)(whole_text_chars(local_source) + 5));
+    rt_drop_unique_packed(&literal_parts);
+    assert(local_owner->references == 29 && *(const unsigned char *)extracted.address == 'c');
+    rt_drop_unique_whole_text(&local_source);
+    assert(s->heap == literal_baseline);
     const uint16_t literal_wide[] = {'x', 'a', 0x85, 'b', 'y'};
     TextBytes wide_slice = {.address = (uintptr_t)(literal_wide + 1), .length = 3};
     assert(!rt_lines_unique_view_list_span16(s, &literal_parts, &wide_slice));
@@ -1909,7 +1921,7 @@ static void typed_view_lists(State *s) {
     assert(!rt_get_borrowed_view_span(s, &extracted, &literal_parts, 1, LIST | UTF16));
     assert(extracted.address == (uintptr_t)(literal_wide + 3) && extracted.length == 1);
     rt_drop_unique_packed(&literal_parts);
-    assert(!rt_lines_view_list_span_static16(s, &list, &wide_slice));
+    assert(!rt_lines_view_list_span_borrowed16(s, &list, &wide_slice));
     assert(list.length == 2);
     assert(!rt_get_view_list(s, &item, &list, 1, LIST | UTF16));
     assert(!item.owner && item.length == 1 && read_unit16(data(item)) == 'b');

@@ -16,6 +16,14 @@ static inline void text_loan_rewinds(int *rewind, int operations) {
         if (rewind[j] > j) rewind[j] = rewind[rewind[j]];
 }
 
+/* The instruction scan is in program order. The original slice, its
+ * piece-list aliases and each derived element contribute to one owner
+ * interval; dropping a descriptor is not a borrowed-data use. */
+static inline void text_loan_note_use(int position, int *first, int *last) {
+    if (!*first) *first = position;
+    *last = position;
+}
+
 static inline bool text_loan_interval(int first, int last, int write, int drop,
                                       int rewind_write, int rewind_use) {
     return write > 0 && write < first && first <= last &&

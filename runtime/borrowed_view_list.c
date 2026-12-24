@@ -62,9 +62,9 @@ static int split_borrowed_views(State *s, PackedList *dst, TextSpan source, cons
     return OK;
 }
 
-/* Literal-derived spans already have their final pointer/count layout.
- * No header or source allocation is needed to split them. */
-static inline TextSpan literal_span(const TextBytes *span, bool wide) {
+/* Literal-derived spans and compiler-proven local loans both carry
+ * a final pointer/count. No source allocation reference is needed. */
+static inline TextSpan borrowed_source_span(const TextBytes *span, bool wide) {
     return (TextSpan){(const unsigned char *)span->address, (int64_t)span->length, wide ? 2 : 1};
 }
 
@@ -83,8 +83,8 @@ int name(State *s, PackedList *dst, const type *source, const unsigned char *sep
 #define BORROW_SPLIT(suffix, scan, wide) \
     SPLIT_SOURCE(rt_split_borrowed_view_list_header##suffix, unsigned char, header_span(source, wide), scan, wide, false) \
     SPLIT_SOURCE(rt_split_unique_view_list_header##suffix, unsigned char, header_span(source, wide), scan, wide, true) \
-    SPLIT_SOURCE(rt_split_borrowed_view_list_span##suffix, TextBytes, literal_span(source, wide), scan, wide, false) \
-    SPLIT_SOURCE(rt_split_unique_view_list_span##suffix, TextBytes, literal_span(source, wide), scan, wide, true)
+    SPLIT_SOURCE(rt_split_borrowed_view_list_span##suffix, TextBytes, borrowed_source_span(source, wide), scan, wide, false) \
+    SPLIT_SOURCE(rt_split_unique_view_list_span##suffix, TextBytes, borrowed_source_span(source, wide), scan, wide, true)
 BORROW_SPLIT(, find_byte_baseline, false)
 BORROW_SPLIT(_target, find_byte_target, false)
 BORROW_SPLIT(_auto, select_find(s), false)
@@ -118,8 +118,8 @@ int name(State *s, PackedList *dst, const type *source) { \
 #define BORROW_LINES(suffix, wide, find) \
     LINES_SOURCE(rt_lines_borrowed_view_list_header##suffix, unsigned char, header_span(source, wide), wide, find, false) \
     LINES_SOURCE(rt_lines_unique_view_list_header##suffix, unsigned char, header_span(source, wide), wide, find, true) \
-    LINES_SOURCE(rt_lines_borrowed_view_list_span##suffix, TextBytes, literal_span(source, wide), wide, find, false) \
-    LINES_SOURCE(rt_lines_unique_view_list_span##suffix, TextBytes, literal_span(source, wide), wide, find, true)
+    LINES_SOURCE(rt_lines_borrowed_view_list_span##suffix, TextBytes, borrowed_source_span(source, wide), wide, find, false) \
+    LINES_SOURCE(rt_lines_unique_view_list_span##suffix, TextBytes, borrowed_source_span(source, wide), wide, find, true)
 BORROW_LINES(, false, byte_line)
 BORROW_LINES(8, false, utf8_line)
 BORROW_LINES(16, true, utf16_line)

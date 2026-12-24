@@ -721,14 +721,14 @@ int rt_join_borrowed_view_list_header(State *s, unsigned char **dst, const Packe
 int rt_join_unique_borrowed_view_list_header(State *s, unsigned char **dst, const PackedList *list, const unsigned char *separator, size_t length);
 int rt_join_borrowed_view_list_header16(State *s, unsigned char **dst, const PackedList *list, const unsigned char *separator, size_t length);
 int rt_join_unique_borrowed_view_list_header16(State *s, unsigned char **dst, const PackedList *list, const unsigned char *separator, size_t length);
-/* Split/lines from literal-derived contiguous pointer/count storage. */
-int rt_split_view_list_span_static(State *s, TextViewList *dst, const TextBytes *source, const unsigned char *separator, size_t length, int64_t limit);
-int rt_split_view_list_span_static_target(State *s, TextViewList *dst, const TextBytes *source, const unsigned char *separator, size_t length, int64_t limit);
-int rt_split_view_list_span_static_auto(State *s, TextViewList *dst, const TextBytes *source, const unsigned char *separator, size_t length, int64_t limit);
-int rt_split_view_list_span_static16(State *s, TextViewList *dst, const TextBytes *source, const unsigned char *separator, size_t length, int64_t limit);
-int rt_lines_view_list_span_static(State *s, TextViewList *dst, const TextBytes *source);
-int rt_lines_view_list_span_static8(State *s, TextViewList *dst, const TextBytes *source);
-int rt_lines_view_list_span_static16(State *s, TextViewList *dst, const TextBytes *source);
+/* Split/lines from statically proven borrowed pointer/count storage. */
+int rt_split_view_list_span_borrowed(State *s, TextViewList *dst, const TextBytes *source, const unsigned char *separator, size_t length, int64_t limit);
+int rt_split_view_list_span_borrowed_target(State *s, TextViewList *dst, const TextBytes *source, const unsigned char *separator, size_t length, int64_t limit);
+int rt_split_view_list_span_borrowed_auto(State *s, TextViewList *dst, const TextBytes *source, const unsigned char *separator, size_t length, int64_t limit);
+int rt_split_view_list_span_borrowed16(State *s, TextViewList *dst, const TextBytes *source, const unsigned char *separator, size_t length, int64_t limit);
+int rt_lines_view_list_span_borrowed(State *s, TextViewList *dst, const TextBytes *source);
+int rt_lines_view_list_span_borrowed8(State *s, TextViewList *dst, const TextBytes *source);
+int rt_lines_view_list_span_borrowed16(State *s, TextViewList *dst, const TextBytes *source);
 int rt_split_borrowed_view_list_span(State *s, PackedList *dst, const TextBytes *source, const unsigned char *separator, size_t length, int64_t limit);
 int rt_split_borrowed_view_list_span_target(State *s, PackedList *dst, const TextBytes *source, const unsigned char *separator, size_t length, int64_t limit);
 int rt_split_borrowed_view_list_span_auto(State *s, PackedList *dst, const TextBytes *source, const unsigned char *separator, size_t length, int64_t limit);

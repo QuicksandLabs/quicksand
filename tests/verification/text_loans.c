@@ -72,6 +72,24 @@ int main(void) {
             if (end) assert(events[end] != 0 && end > last);
         }
     }
+    // Independently check all direct slice, piece-list and extracted-view
+    // touches in the inclusive interval used for an original owner loan.
+    unsigned uses[LOAN_OPS + 1] = {0};
+    int earliest = 0, latest = 0;
+    for (int k = 1; k <= LOAN_OPS; ++k) {
+        uses[k] = nondet_unsigned() & 7;
+        if (uses[k]) text_loan_note_use(k, &earliest, &latest);
+    }
+    for (int k = 1; k <= LOAN_OPS; ++k) {
+        if (!uses[k]) continue;
+        assert(earliest > 0 && earliest <= k && k <= latest);
+        if (text_loan_interval(earliest, latest, write, drop, closed[write], closed[latest])) {
+            assert(write < k);
+            assert(!drop || k < drop);
+        }
+    }
+    assert((earliest == 0 && latest == 0) ||
+           (earliest > 0 && earliest <= latest && uses[earliest] && uses[latest]));
     int mutation = (int)(nondet_unsigned() % (LOAN_OPS + 1));
     int use = (int)(nondet_unsigned() % (LOAN_OPS + 1));
     if (packed_loan_interval(first, last, write, drop, mutation) && use >= first && use <= last) {
