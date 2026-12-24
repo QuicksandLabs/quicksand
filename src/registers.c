@@ -2070,9 +2070,9 @@ static bool task_word_type(Type type) {
     return task_word_leaf(type) || product_packet_record(type, task_word_leaf) != NULL;
 }
 
-static bool scalar_task_worker(Instance *i) {
+static bool scalar_task_worker(Instance *i, bool pending_test) {
     Function *f = i->function;
-    if (!i->retained || i->exported || i->external_variant || i->entry_dispatch || i->thread_entry || i->profile ||
+    if ((!i->retained && !pending_test) || i->exported || i->external_variant || i->entry_dispatch || i->thread_entry || i->profile ||
         i->pointers || i->resources || i->needs_cleanup || i->arrays || i->scalar_locals || i->recursive ||
         i->tail_loop || i->tail_slots || i->receiver_result || f->receiver || f->test || f->inlining == INLINE_CALL ||
         i->arguments > MAX_ARGS || i->results < 1 || i->results > TASK_MAX_WORD_CELLS || !task_word_type(i->result) ||
@@ -2180,19 +2180,19 @@ static TaskReasonStorage task_custom_reasons(Instance *i, unsigned depth) {
     return storage;
 }
 
-static void select_word_task_packets(Program *p) {
-    for (Instance *i = p->instances; i; i = i->next) i->compact_visit = scalar_task_worker(i);
+static void select_word_task_packets(Program *p, bool simulation_only) {
+    for (Instance *i = p->instances; i; i = i->next)
+        i->compact_visit = (!simulation_only || sim_threads(i)) && scalar_task_worker(i, simulation_only);
     for (Instance *i = p->instances; i; i = i->next) {
         for (Resource *r = i->resources; r; r = r->next)
             if (r->cleanup) r->cleanup->compact_visit = 0;
-        bool simulated = sim_threads(i) != 0;
         for (Instruction *op = i->first; op; op = op->next) {
             for (size_t j = 0; j < target_count(op); ++j) {
                 Instance *target = target_at(op, j);
                 if (!target->compact_visit) continue;
-                if (!simulated && !op->pins && !op->dispatch && op->op == TASK_SPAWN)
+                if ((!simulation_only || sim_threads(i)) && !op->pins && !op->dispatch && op->op == TASK_SPAWN)
                     target->compact_visit = 2;
-                else if (simulated || op->pins || op->dispatch || op->op != TASK_AWAIT)
+                else if (op->pins || op->dispatch || op->op != TASK_AWAIT)
                     target->compact_visit = 0;
             }
         }
@@ -2201,7 +2201,6 @@ static void select_word_task_packets(Program *p) {
         if (i->compact_visit == 2) {
             i->task_word_packet = i->typed_arguments = true;
             if (i->results > 1) i->typed_plain_packet = true;
-            p->task_word_packets = TASK_RUNTIME_WORDS;
             reset_argument_storage(i);
         }
         i->compact_visit = 0;
@@ -2209,15 +2208,23 @@ static void select_word_task_packets(Program *p) {
     bool custom = false, owned = false, static_reason = false, product = false;
     for (Instance *i = p->instances; i; i = i->next) {
         if (!i->task_word_packet) continue;
-        product |= i->results > 1;
         TaskReasonStorage storage = task_custom_reasons(i, 0);
         i->task_reason_values = storage != TASK_REASON_NONE;
         i->task_reason_owned = storage == TASK_REASON_OWNED;
-        custom |= i->task_reason_values;
-        owned |= i->task_reason_owned;
-        static_reason |= storage == TASK_REASON_STATIC;
     }
     for (Instance *i = p->instances; i; i = i->next) i->compact_visit = 0;
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (sim_threads(i)) continue;
+        for (Instruction *op = i->first; op; op = op->next) {
+            if (op->op != TASK_SPAWN || !op->callee->task_word_packet) continue;
+            Instance *worker = op->callee;
+            p->task_word_packets = TASK_RUNTIME_WORDS;
+            product |= worker->results > 1;
+            custom |= worker->task_reason_values;
+            owned |= worker->task_reason_owned;
+            static_reason |= worker->task_reason_values && !worker->task_reason_owned;
+        }
+    }
     for (Instance *i = p->instances; i; i = i->next) {
         bool real = sim_threads(i) == 0, typed = false;
         for (Instruction *op = i->first; op; op = op->next) {
@@ -2508,8 +2515,13 @@ void select_typed_arguments(Program *p) {
     }
     if (p->arch == ARCH_AMD64 && !p->coverage)
         for (Instance *i = p->instances; i; i = i->next) prove_repeat_sources(i);
-    if (p->arch == ARCH_AMD64 && p->has_tasks && !p->coverage && !p->testing && !p->library && !p->cpu_regions)
-        select_word_task_packets(p);
+    if (p->arch == ARCH_AMD64 && p->has_tasks && !p->library && !p->cpu_regions) {
+        bool simulation_only = p->testing || p->coverage;
+        bool simulated_tasks = false;
+        if (simulation_only)
+            for (Instance *i = p->instances; i && !simulated_tasks; i = i->next) simulated_tasks = sim_threads(i) != 0;
+        if (!simulation_only || simulated_tasks) select_word_task_packets(p, simulation_only);
+    }
     if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library || p->has_tasks ||
         p->contexts || p->cpu_regions) return;
     if (!mixed_argument_program(p)) {

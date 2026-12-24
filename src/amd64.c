@@ -3776,9 +3776,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (!op->callee->task_word_packet) break;
         if (!e->function->storage[op->a].raw_task) fatal("boxed task handle reached native await");
         const TaskRuntimeHelpers *task = &task_helpers[e->word_tasks];
+        bool simulated = sim_threads(e->function) != 0;
+        size_t packet = simulated ? rt_sim_await_packet_raw : task->await_packet;
+        size_t scalar = simulated ? rt_sim_await_word_raw : task->await_word;
         if (op->callee->results > 1) {
             unsigned reserve = op->dst ? (unsigned)typed_argument_packet_bytes(0, (unsigned)op->callee->results) : 0;
-            if (reserve > e->function->call_stack_bytes || e->temporary_stack || !task->await_packet)
+            if (reserve > e->function->call_stack_bytes || e->temporary_stack || !packet)
                 fatal("invalid native task result packet");
             adjust_frame(e, reserve, true);
             e->temporary_stack = reserve;
@@ -3788,7 +3791,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             else load_constant(e, SI, 0);
             address(e, DX, op->a);
             load_constant(e, CX, (unsigned)op->callee->results);
-            invoke_helper(e, op, task->await_packet);
+            invoke_helper(e, op, packet);
             if (op->dst) {
                 Label *failed = allocate(sizeof(Label));
                 encode(e, 0x85, 0xc0);
@@ -3809,8 +3812,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         location(e, op->token);
         runtime_context(e, op);
         address(e, SI, op->a);
-        if (!task->await_word) fatal("scalar await without native task layout");
-        invoke_helper(e, op, task->await_word);
+        if (!scalar) fatal("scalar await without native task layout");
+        invoke_helper(e, op, scalar);
         encode(e, 0x85, 0xd2);
         branch(e, 0x85, op->target);
         if (op->dst) store_scalar(e, op->dst, AX);
@@ -3852,10 +3855,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             size_t stack = worker->stack_bound > MAX_STACK - reserve ? MAX_STACK : worker->stack_bound + reserve;
             load_constant(e, 9, stack);
         }
-        if (simulated && worker->task_word_packet) fatal("typed task in simulation");
         const TaskRuntimeHelpers *task = &task_helpers[e->word_tasks];
         if (!e->function->storage[op->dst].raw_task) fatal("boxed task handle reached native spawn");
-        size_t helper = simulated ? rt_sim_spawn_raw : worker->task_word_packet ? task->spawn_word : task->spawn;
+        size_t helper = simulated ? (worker->task_word_packet ? rt_sim_spawn_words_raw : rt_sim_spawn_raw) :
+            worker->task_word_packet ? task->spawn_word : task->spawn;
         if (!helper) fatal("task arguments do not match scheduler layout");
         invoke_helper(e, op, helper);
         if (worker->task_word_packet) {

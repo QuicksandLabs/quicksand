@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 
+void rt_catch(State *, Value *);
 int rt_trial_launch(Entry, const unsigned char *, unsigned, Launch, uintptr_t *);
 void rt_trial_operation(State *, Value *, Value *, Value *, uint64_t, unsigned);
 void rt_trial_sequence(State *, Value *, Value *, Value *, const unsigned char *, unsigned);
@@ -164,6 +165,48 @@ static int sim_outer(State *s, Value *result, Value *args) {
     return OK;
 }
 
+static int sim_word_pair(State *s, uint64_t *out, const uint64_t *args) {
+    sim_point(s, 1);
+    out[0] = args[0] + args[1];
+    out[1] = args[0] * args[1];
+    return OK;
+}
+
+static int sim_word_single(State *s, uint64_t *out, const uint64_t *args) {
+    sim_point(s, 1);
+    *out = *args * 3;
+    return OK;
+}
+
+static int sim_word_failure(State *s, uint64_t *out, const uint64_t *args) {
+    (void)out;
+    (void)args;
+    return failure(s, E_LONG);
+}
+
+static void sim_word_cases(State *s) {
+    uint64_t handle[3] = {UINT64_C(0x123456789abcdef0), 0, UINT64_C(0xfedcba9876543210)};
+    uint64_t input[2] = {7, 9}, output[4] = {31, 32, 33, 34};
+    enum { PRODUCT = 2 | (2 << 16) };
+    assert(!rt_sim_spawn_words_raw(s, handle + 1, input, sim_word_pair, PRODUCT, 65536));
+    assert(rt_sim_await_raw(s, NULL, handle + 1) == ERROR && s->problem == E_DENIED && handle[1]);
+    rt_catch(s, NULL);
+    assert(rt_sim_await_packet_raw(s, output + 1, handle + 1, 1) == ERROR && s->problem == E_DENIED && handle[1]);
+    rt_catch(s, NULL);
+    assert(output[0] == 31 && output[1] == 32 && output[2] == 33 && output[3] == 34);
+    assert(!rt_sim_await_packet_raw(s, output + 1, handle + 1, 2));
+    assert(output[0] == 31 && output[1] == 16 && output[2] == 63 && output[3] == 34);
+    assert(handle[0] == UINT64_C(0x123456789abcdef0) && !handle[1] && handle[2] == UINT64_C(0xfedcba9876543210));
+    assert(!rt_sim_spawn_words_raw(s, handle + 1, input, sim_word_single, SIM_ARGUMENT, 65536));
+    TaskWord result = rt_sim_await_word_raw(s, handle + 1);
+    assert(!result.status && result.bits == 21 && !handle[1]);
+    assert(!rt_sim_spawn_words_raw(s, handle + 1, input, sim_word_failure, PRODUCT, 65536));
+    assert(rt_sim_await_packet_raw(s, output + 1, handle + 1, 2) == ERROR && s->problem == E_LONG && !handle[1]);
+    assert(output[0] == 31 && output[1] == 16 && output[2] == 63 && output[3] == 34);
+    rt_catch(s, NULL);
+    assert(!rt_sim_spawn_words_raw(s, handle + 1, input, sim_word_pair, PRODUCT, 65536));
+}
+
 static int sim_case(State *s, Value *out, Value *args) {
     assert(!out && !args);
     Frame frame = {.stack_limit = MAX_STACK};
@@ -184,12 +227,18 @@ static int sim_case(State *s, Value *out, Value *args) {
     }
     for (unsigned j = SIM_WORKERS; j; --j) {
         Value result = {0};
+        if (j == SIM_WORKERS) {
+            TaskWord denied = rt_sim_await_word_raw(s, handles + j - 1);
+            assert(denied.status == ERROR && s->problem == E_DENIED && handles[j-1]);
+            rt_catch(s, NULL);
+        }
         assert(!rt_sim_await_raw(s, &result, handles + j - 1));
         assert(result.length == 1 && list_value(result, 0, I32).bits == (j - 1) * 3);
         assert(s->line == 51 && s->frame == &frame);
         release(result);
     }
     assert(*trial_clock((Trial *)s->targets[SLOT]) == 7);
+    sim_word_cases(s);
     assert(!rt_sim_close(s, &scheduler, &node));
     assert(!s->simulation && !frame.duties && !s->heap);
     s->frame = NULL;
@@ -219,7 +268,7 @@ static void sim_cases(FILE *input, FILE *output) {
     for (unsigned j = 0; j < SIM_ROUNDS; ++j) {
         assert(fread(&result, sizeof(result), 1, output) == 1);
         assert(result.message == TRIAL_RESULT && !result.status && !result.flags);
-        assert(result.tasks == 2 * SIM_WORKERS && result.draws && result.observations);
+        assert(result.tasks == 2 * SIM_WORKERS + 4 && result.draws && result.observations);
         for (unsigned i = 0; i < result.draws; ++i) {
             TrialDraw draw;
             assert(fread(&draw, sizeof(draw), 1, output) == 1);

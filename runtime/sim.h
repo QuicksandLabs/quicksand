@@ -18,6 +18,9 @@ int rt_sim_open(State *s, Value *handle, Value *count, Value *node, uint64_t sch
 int rt_sim_close(State *s, Value *handle, Value *node);
 int rt_sim_spawn_raw(State *, uint64_t *, Value *, Entry, unsigned, unsigned);
 int rt_sim_await_raw(State *, Value *, uint64_t *);
+int rt_sim_spawn_words_raw(State *, uint64_t *, const uint64_t *, WordEntry, unsigned, unsigned);
+int rt_sim_await_packet_raw(State *, uint64_t *, uint64_t *, unsigned);
+TaskWord rt_sim_await_word_raw(State *, uint64_t *);
 int rt_sim_start(State *s, Value *handle, Value *args, Entry entry, uint64_t layout, const Value *options);
 int rt_sim_join(State *s, Value *out, Value *handle);
 

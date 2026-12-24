@@ -108,6 +108,36 @@ sim "timers" (runs=25,sched=Sim(threads=5)) {
         self.assertEqual(stats["clock"]["matches"], 25 * 6)
         self.assertEqual(stats["scheduling"]["status"], "matched")
 
+    def test_native_scalar_and_product_task_packets(self):
+        self.source("""struct Pair { int a; float b }
+noinline work(Pair p,int d) {
+    if d<0 { panic("bad product") }
+    return p.a+d,p.b*2.0,true,d,9
+}
+noinline scalar(int x) { return x*x }
+noinline managed(str s) { return s+"!" }
+sim "native packets" (runs=25,sched=Sim(threads=4)) {
+    a=spawn work(Pair(3,1.25),4)
+    b=spawn work(Pair(7,2.5),8)
+    c=spawn scalar(6)
+    d=spawn managed("x")
+    bad=spawn work(Pair(1,1.0),-1)
+    x,y,z,u,v=await a
+    assert x==7 && y==2.5 && z && u==4 && v==9
+    assert await c==36
+    e,f,g,h,i=await b
+    assert e==15 && f==5.0 && g && h==8 && i==9
+    assert await d=="x!"
+    match await bad { panic(reason)=>assert reason=="bad product" }
+}
+""")
+        data, _ = self.report("--seed=1", "--no-cache")
+        detail = data["search"][0]["determinism"]
+        self.assertEqual(detail["outcome"]["matches"], 25)
+        self.assertEqual(detail["scheduling"]["status"], "matched")
+        cached, _ = self.report("--seed=1")
+        self.assertEqual(data, cached)
+
     def test_worker_handles_share_simulated_time_and_ownership(self):
         self.source("""worker(int i) { sleep(1ms); return clock.now(),str(i) }
 nested(int i) { t=thread.start(worker,i,core=1); return join(t) }
