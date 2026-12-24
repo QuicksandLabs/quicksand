@@ -446,6 +446,40 @@ make(int n) { return walk(n) }
 for p in make(1) { print("m", p.x + p.y) }
 """, "0 0\n1 1\n2 3\n3 6\n0 0\nrest 1 1\nrest 2 3\nm 0\nm 2\n")
 
+    def test_stored_generators_keep_loop_bounds_across_a_yield(self):
+        self.output("""
+counts(int n) {
+    mut i = 0
+    while (i < n) bound(5) {
+        perform Yield(i)
+        i += 1
+    }
+}
+pairs(int n) {
+    for j in 0..n bound(3) { perform Yield(j * 10) }
+}
+let g = counts(4)
+for x in g { print(x) }
+for x in pairs(2) { print(x) }
+let h = pairs(2)
+for x in h { print("h", x) }
+mut c = counts(5)
+mut t = 0
+for x in c { t += x }
+print(t)
+""", "0\n1\n2\n3\n0\n10\n20\nh 0\nh 10\nh 20\n10\n")
+        self.fails("""
+counts(int n) {
+    mut i = 0
+    while (i < n) bound(5) {
+        perform Yield(i)
+        i += 1
+    }
+}
+let g = counts(7)
+for x in g { print(x) }
+""", "LoopBoundExceeded")
+
     def test_stored_generator_limits(self):
         self.reject(COUNTDOWN + "let g = countdown(1)\nprint(g)\n", "cannot print a generator")
         self.reject("gen(int n) {\n    for x in [n, 2] { perform Yield(x) }\n}\nlet g = gen(1)\n"
