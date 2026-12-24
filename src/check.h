@@ -558,6 +558,7 @@ Function *yielding_function(Check *s, Node *call);
 bool pausable_call(Check *s, Node *call);
 bool inline_aborting_call(Check *s, Node *call);
 bool inline_aborting_value(Check *s, Node *call, Function *f, Ref *result);
+bool resumable_abort(Check *s, Token *site, struct Binding *b, Token *operation);
 bool inline_return(Check *s, Node *n);
 void propagate_yields(Program *program);
 void drive_generator(Check *s, Node *call, Function *f, YieldLoop *y);

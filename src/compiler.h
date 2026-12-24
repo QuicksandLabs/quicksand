@@ -252,6 +252,8 @@ struct Function {
     struct Record *frame, *frame_value;
     Type yield_type;
     short item_at, item_cells;
+    struct Binding *abort_bindings[8];
+    Token *abort_operations[8];
     bool principal_summary_visiting, principal_summary_tried;
     struct SectionSlot *section;
     Token *example;
