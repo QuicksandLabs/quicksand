@@ -976,6 +976,26 @@ match make(1,5,4) { panic(InvariantFailed e)=>print(e) ok(_)=>assert false }
         rejected=self.command("check","--require-algebraic-result",status=1)
         self.assertIn(b"proof-only clause",rejected.stderr)
 
+    def test_principal_linear_receiver_field_read_preserves_ownership_checks(self):
+        source="""
+interface Speaker { str speak() }
+linear(close,fail=cleanup) struct Dog { str name; speak() { return this.name } }
+close(Dog x) { _=destruct x }
+cleanup(Dog x) { _=destruct x }
+d=Dog("Rex")
+list(dyn Speaker) pets=[d,d]
+name=pets[0].speak()
+close(d)
+print(name)
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        self.assertIn(b"speak: algebraic result str",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"Rex\n")
+        self.source(source.replace("name=pets[0].speak()\nclose(d)","close(d)\nname=pets[0].speak()"))
+        rejected=self.command("check","--require-algebraic-result",status=1)
+        self.assertIn(b"use of moved value",rejected.stderr)
+
     def test_principal_property_setter_has_declared_input_and_transactional_outcome(self):
         source="""
 class A {

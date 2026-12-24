@@ -2602,11 +2602,14 @@ static bool solve_nominal_field(TypeSolver *s, const TypeTerm *from, const TypeT
     if (from->kind != ATOM_SHAPE) return false;
     Record *r = record(from->atom);
     if (!r || (r->type != from->atom && !(vector_type(from->atom) && r->type == unqualified(from->atom))) ||
-        r->tag_type || r->capability || r->view_of || r->links || (r->pool && !r->pool->owner) || r->destroyers ||
+        r->tag_type || r->capability || r->view_of || r->links || (r->pool && !r->pool->owner) ||
+        (r->destroyers && request->writable) ||
         (r->application && (record_model(r) == r || r->application->open || r->active))) return false;
     // A nominal invariant does not change the declared field's storage
     // type or access rights. Mutation/observation boundaries still run
-    // the ordinary invariant proof or emit its typed failure.
+    // the ordinary invariant proof or emit its typed failure. Reading a
+    // linear receiver's field likewise preserves its declared type; the
+    // borrow checker still enforces the receiver's live ownership.
     int index = lookup_field(r, request->field);
     if (index < 0 && (r->properties || r->dynamic || r->base)) return false;
     if (index < 0) error(site, "algebraic inference requires field '%s'", request->field->text);
