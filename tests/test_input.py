@@ -317,7 +317,11 @@ show() {
 show()
 """)
         self.assertEqual(self.command("run", stdin=b"owned\n").stdout, b"owned literal\n")
-        self.assertIn(b"<rt_input>", self.command("build", "--asm").stdout)
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_unique_input_whole>",listing)
+        self.assertIn(b"<rt_drop_unique_whole_text>",listing)
+        self.assertNotRegex(listing,rb"<rt_(?:input|copy|move)>")
+        self.assertNotIn(b"<rt_copy_whole_text>",listing)
         self.source("""
 show() {
     first = read_line(stdin)

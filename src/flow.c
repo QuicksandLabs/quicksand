@@ -1617,6 +1617,27 @@ static void text_storage(Instance *fn, Graph *g) {
     if (!(unhandled & (1u << E_MEMORY))) fn->reason_mask &= ~(1u << E_MEMORY);
 }
 
+/* A managed text copy whose new value is immediately dead need not
+ * retain its source at all. Replacing COPY + DROP of that destination
+ * by just DROP preserves clearing any previous destination generation
+ * and leaves the source's independently scheduled destruction intact.
+ * This runs after the ownership/lifetime checks have inserted drops,
+ * before storage groups and their native representations are selected. */
+static void eliminate_dead_text_copies(Instance *fn) {
+    if (fn->resources || fn->graph || fn->pointers) return;
+    Instruction **link = &fn->first;
+    while (*link) {
+        Instruction *op = *link, *drop = op->next;
+        if (op->op == COPY && string((Type)op->imm) && !text_view_type((Type)op->imm) &&
+            op->dst > fn->arguments && op->a && !op->b && !op->c && !op->reasons &&
+            !op->target && !op->contract && !op->resource && drop && drop->op == DROP &&
+            drop->dst == op->dst && !drop->a && !drop->b && !drop->c &&
+            !drop->target && !drop->reasons && drop->profile == op->profile)
+            *link = drop;
+        link = &(*link)->next;
+    }
+}
+
 void check_flow(Instance *fn) {
     if (fn->scalar_locals) lower_scalar_fields(fn);
     bool local_text = expand_copies(fn);
@@ -1652,6 +1673,7 @@ void check_flow(Instance *fn) {
         straight_text_anchors(&g, fn);
         straight_scalar_anchors(&g, fn);
         lifetimes(&g, fn);
+        eliminate_dead_text_copies(fn);
     }
     Instruction **tail = &fn->first;
     size_t pc = 0;
