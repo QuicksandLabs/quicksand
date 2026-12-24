@@ -91,6 +91,13 @@ static inline int64_t find_span(const Pattern *pattern, TextSpan text, int64_t s
     return -1;
 }
 
+static inline uint64_t count_unit16(const unsigned char *base, size_t length, uint16_t unit) {
+    uint64_t count = 0;
+    for (size_t j = 0; j < length; ++j)
+        count += read_unit16(base + j * 2) == unit;
+    return count;
+}
+
 static inline int64_t span_occurrences(TextSpan text, const Pattern *pattern) {
     if (!pattern->needle.length) return text.length + 1;
     int64_t count = 0, start = 0;

@@ -1197,6 +1197,19 @@ static void native_trims(State *s) {
     assert(!s->heap);
 }
 
+static void native_wide_count(State *s) {
+    const unsigned char storage[] = {0xff, 0xe9, 0, 0x34, 0xd8, 0x1e, 0xdd, 0xe9, 0, 0, 0, 0xe9, 0};
+    const unsigned char query[] = {0xe9, 0};
+    const unsigned char pair[] = {0x34, 0xd8, 0x1e, 0xdd};
+    const unsigned char zero[] = {0, 0};
+    assert(rt_count_wide_span(s, storage + 1, 6, query, 1) == 3);
+    assert(rt_count_wide_span(s, storage + 1, 6, pair, 2) == 1);
+    assert(rt_count_wide_span(s, storage + 1, 6, zero, 1) == 1);
+    assert(rt_count_wide_span(s, storage + 1, 6, NULL, 0) == 7);
+    assert(rt_count_wide_span(s, NULL, 0, query, 1) == 0);
+    assert(!s->heap);
+}
+
 static void native_validation(State *s) {
     static const unsigned char valid[] = {'a', 0, 0xc3, 0xa9, 0xf0, 0x90, 0x90, 0xa8};
     static const unsigned char invalid[][4] = {{0xc0, 0x80}, {0xed, 0xa0, 0x80}, {0xf4, 0x90, 0x80, 0x80},
@@ -4438,6 +4451,7 @@ int main(void) {
     native_reversals(&s);
     native_text_copies(&s);
     native_text_edits(&s);
+    native_wide_count(&s);
     native_validation(&s);
     native_trims(&s);
     native_replacements(&s);
