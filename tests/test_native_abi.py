@@ -143,6 +143,48 @@ print(recurse(read_int(stdin)))
         self.assertEqual(failure.stderr, b"err at line 3: Wide {code=17, extra=123456789}\n")
         self.assertEqual(failure.stdout, b"")
 
+    def test_typed_native_outcomes_with_statically_infallible_cleanup(self):
+        source = """linear(close,fail=rollback) struct Ticket { int id }
+atomic int cleaned
+close(Ticket t) {id=destruct t; cleaned.store(id)}
+rollback(Ticket t) {id=destruct t; cleaned.store(id)}
+struct Bad {int code}
+struct Wide {int64 code;int64 extra}
+noinline attempt(int n) {
+    t=Ticket(n)
+    if n<0 {return err(Bad(n))}
+    if n==0 {return panic(Wide(17,42))}
+    close(t)
+    return n
+}
+n=read_int(stdin)
+match attempt(n) {
+    ok(v)=>print(v,cleaned.load())
+    err(Bad b)=>print(b.code,cleaned.load())
+    panic(Wide w)=>print(w.code,w.extra,cleaned.load())
+}
+"""
+        self.source(source)
+        for target in ("v1", "v3"):
+            for value, expected in ((b"-3\n", b"-3 -3\n"), (b"0\n", b"17 42 0\n"),
+                                    (b"9\n", b"9 9\n")):
+                result = self.command("run", "--target="+target, stdin=value)
+                self.assertEqual(result.stdout, expected)
+                self.assertEqual(result.stderr, b"")
+        root = source[:source.index("n=read_int(stdin)")] + "print(attempt(read_int(stdin)))\n"
+        self.source(root)
+        failure = self.command("run", stdin=b"-3\n", status=1)
+        self.assertEqual(failure.stderr, b"err at line 9: Bad {code=-3}\n")
+        fallible = source.replace("rollback(Ticket t) {id=destruct t; cleaned.store(id)}",
+                                  'rollback(Ticket t) {id=destruct t; panic("cleanup")}')
+        self.reject(fallible, "typed outcome across fallible cleanup")
+        released = fallible.replace("    t=Ticket(n)\n", "    t=Ticket(n)\n    close(t)\n").replace(
+            "    close(t)\n    return n", "    return n")
+        self.source(released)
+        self.assertEqual(self.command("run", stdin=b"-3\n").stdout, b"-3 -3\n")
+        self.reject(fallible.replace('panic("cleanup")', 'panic(Bad(id))'),
+                    "typed outcome from a failure destroyer")
+
     def test_unhandled_typed_outcomes_report_native_payload_fields(self):
         self.source("""struct BadOffset { int offset; uint8 code }
 int err(BadOffset) fail(int n) {

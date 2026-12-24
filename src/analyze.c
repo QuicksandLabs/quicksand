@@ -418,6 +418,8 @@ Instance *specialize_layout(Program *program, Function *f, Type *args, int depth
 static void check_outcomes(Program *program) {
     for (Instance *i = program->instances; i; i = i->next) {
         Function *f = i->function;
+        if (typed_outcome_return(i) && f->count && linear(i->args[0]) && record(i->args[0])->failure == f)
+            unsupported(f->name, "typed outcome from a failure destroyer");
         if (f->count && linear(i->args[0]) && record(i->args[0])->failure == f &&
             ((i->reason_mask & (ERROR_MASK | ABSENT_MASK)) || (f->outcomes & (NONE | ERROR))))
             error(f->name, "failure destroyer must not propagate err or none");
@@ -481,7 +483,7 @@ static void check_outcomes(Program *program) {
 
 static void prepare_instance(Program *program, Instance *i) {
     if (typed_outcome_body(i) && (program->arch != ARCH_AMD64 ||
-        i->resources || i->needs_cleanup || i->pin_slots || i->thread_entry || i->external_variant ||
+        i->pin_slots || i->thread_entry || i->external_variant ||
         i->function->inlining == INLINE_CALL))
         unsupported(i->function->name, "typed outcome in this target or constrained frame");
     if (typed_outcome_return(i) && i == program->main && program->testing)

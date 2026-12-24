@@ -1429,7 +1429,13 @@ static void duties(Graph *g, Instance *fn, bool pending) {
                 error(op->token, "cannot overwrite live linear value '%s'", r->name->text);
             if (op->op == FINISH || op->tail || (op->op == END_BINDING && op->dst == r->slot))
                 leaving(r, op->token, false);
-            if (advance(g, &paths, pc, state, false)) leaving(r, op->token, true);
+            unsigned escaping = advance(g, &paths, pc, state, false);
+            if (escaping & fn->typed_return_mask) {
+                if (r->record->task || r->record->worker ||
+                    (r->cleanup && (r->cleanup->reason_mask || typed_outcome_return(r->cleanup))))
+                    unsupported(op->token, "typed outcome across fallible cleanup");
+            }
+            if (escaping) leaving(r, op->token, true);
         }
     }
 }
