@@ -3073,6 +3073,12 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 r->text_use = r->text_literal = true;
                 text_slot_width(fn, ranges, op->dst, (unsigned)text_width(element(instruction_type(op->imm))));
                 touch(&ranges[op->b], pc, block, weight, false);
+            } else if (header_search_list(op) && fn->storage[header_search_list(op)].header_list_home) {
+                int list = header_search_list(op), query = list == op->a ? op->b : op->a;
+                ranges[list].pinned = true;
+                ranges[query].text_use = true;
+                text_slot_width(fn, ranges, query, (unsigned)text_width(element(instruction_type(op->imm))));
+                touch(&ranges[op->dst], pc, block + 1, weight, true);
             } else if ((op->op == POP || op->op == REMOVE) && fn->storage[op->a].header_list_home) {
                 ranges[op->a].pinned = true;
                 Range *r = &ranges[op->dst];
@@ -5763,7 +5769,7 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
             uses[j].definition = op;
             uses[j].position = pc;
         }
-        bool predicate = text_predicate_shape(fn, op);
+        bool predicate = text_predicate_shape(fn, op) || header_search_list(op);
         bool simple_read = op->op == LENGTH || op->op == CHECK_INDEX || header_index_shape(fn, op) || predicate || alias ||
             text_read_shape(op) || (op->op == COUNT && !op->b && byte_string(instruction_type(op->imm))) ||
             (op->op == PARSE_INT && !op->b && !op->c) ||
@@ -5800,6 +5806,12 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
         }
         if (op->op == REVERSE && !op->a && !op->b && !op->c && header_list_type(instruction_type(op->imm)))
             continue;
+        int search = header_search_list(op);
+        if (search) {
+            fixed_block_range(groups, fn->slots, op->dst, argument_outputs(op));
+            fixed_block_range(groups, fn->slots, search == op->a ? op->b : op->a, 1);
+            continue;
+        }
         bool read = op->op == LENGTH || op->op == CHECK_INDEX || header_list_join(uses, op) ||
                     header_index_read(fn, groups, texts, loans, op) ||
                     header_take_result(fn, texts, loans, op) ||
@@ -6824,6 +6836,7 @@ static void unique_whole_text_homes(Instance *fn, size_t budget) {
             continue;
         }
         bool read = whole_text_read(fn, op);
+        if (header_search_list(op) && fn->storage[header_search_list(op)].header_list_home) continue;
         if ((op->op == TABLE_GET || op->op == TABLE_REMOVE) &&
             native_text_key_table_type(native_table_operation(fn->storage, op)) &&
             local_whole_owner(fn, op->b)) continue;

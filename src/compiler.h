@@ -502,6 +502,15 @@ static inline bool packed_comparison(Instruction *op) {
            element_bytes(element(type)) < SLOT_SIZE && op->a && op->b && !op->c;
 }
 
+static inline int header_search_list(Instruction *op) {
+    Type type = instruction_type(op->imm);
+    if (!(type & LIST) || !string(element(type)) || text_view_type(element(type)) ||
+        !op->a || !op->b || op->c) return 0;
+    if (op->op == FIND || op->op == COUNT) return op->a;
+    if (op->op == COMPARE && ((op->imm >> 8) & 255) == CONTAINS) return op->b;
+    return 0;
+}
+
 static inline int packed_search_list(Instruction *op) {
     Type type = instruction_type(op->imm);
     if (!(type & LIST) || element_bytes(element(type)) == SLOT_SIZE || !op->a || !op->b || op->c) return 0;

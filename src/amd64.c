@@ -1930,6 +1930,26 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         }
         fatal("unsupported native owning header list operation");
     }
+    int header_search = header_search_list(op);
+    if (header_search && e->function->storage[header_search].header_list_home) {
+        int query = header_search == op->a ? op->b : op->a;
+        bool wide = wide_string(element(instruction_type(op->imm)));
+        if (op->op == FIND) location(e, op->token);
+        runtime_context(e, op);
+        address(e, SI, header_search);
+        text_span_words(e, query, DX, CX);
+        if (op->op == COMPARE) load_constant(e, 8, (unsigned)op->imm);
+        size_t helper = op->op == FIND ? (wide ? rt_find_header_list_span16 : rt_find_header_list_span) :
+            op->op == COUNT ? (wide ? rt_count_header_list_span16 : rt_count_header_list_span) :
+                              (wide ? rt_contains_header_list_span16 : rt_contains_header_list_span);
+        invoke_helper(e, op, helper);
+        if (op->op == FIND) {
+            encode(e, 0x85, 0xd2);
+            branch(e, 0x85, op->target);
+        }
+        store_scalar(e, op->dst, AX);
+        return;
+    }
     if ((op->op == POP || op->op == REMOVE) && e->function->storage[op->a].header_list_home) {
         bool static_cells = e->function->storage[op->a].header_list_static;
         location(e, op->token);

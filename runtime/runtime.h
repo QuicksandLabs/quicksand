@@ -785,6 +785,12 @@ int rt_remove_header_list(State *, PackedList *, unsigned char **, uint64_t, uns
 int rt_remove_static_header_list(State *, PackedList *, unsigned char **, uint64_t, unsigned);
 int rt_pop_header_list(State *, PackedList *, unsigned char **);
 int rt_pop_static_header_list(State *, PackedList *, unsigned char **);
+ScalarNumber rt_find_header_list_span(State *, const PackedList *, const unsigned char *, size_t);
+ScalarNumber rt_find_header_list_span16(State *, const PackedList *, const unsigned char *, size_t);
+uint64_t rt_count_header_list_span(State *, const PackedList *, const unsigned char *, size_t);
+uint64_t rt_count_header_list_span16(State *, const PackedList *, const unsigned char *, size_t);
+uint64_t rt_contains_header_list_span(State *, const PackedList *, const unsigned char *, size_t, unsigned);
+uint64_t rt_contains_header_list_span16(State *, const PackedList *, const unsigned char *, size_t, unsigned);
 int rt_print_header_list(State *s, const PackedList *list);
 int rt_print_header_list16(State *s, const PackedList *list);
 void rt_drop_header_list(PackedList *list);

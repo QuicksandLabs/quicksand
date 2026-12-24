@@ -2337,6 +2337,13 @@ static void unique_header_lists(State *s) {
     assert(!rt_new_static_header_list(s, &static_list, 0));
     assert(!rt_push_static_header_list(s, &static_list, (unsigned char *)&fixed));
     assert(!rt_push_static_header_list(s, &static_list, (unsigned char *)&fixed));
+    ScalarNumber index_result = rt_find_header_list_span(s, &static_list, (const unsigned char *)"abc", 3);
+    assert(!index_result.reason && !index_result.bits);
+    assert(rt_count_header_list_span(s, &static_list, (const unsigned char *)"abc", 3) == 2);
+    assert(rt_contains_header_list_span(s, &static_list, (const unsigned char *)"abc", 3, 0));
+    assert(rt_contains_header_list_span(s, &static_list, (const unsigned char *)"x", 1, 1u << 16));
+    assert(rt_find_header_list_span(s, &static_list, (const unsigned char *)"x", 1).reason == R_ABSENT);
+    rt_catch(s, NULL);
     assert(!rt_join_unique_header_list(s, &joined, &static_list, (const unsigned char *)"|", 1));
     assert(whole_text_length(joined) == 7 && !memcmp(whole_text_chars(joined), "abc|abc", 7));
     rt_drop_unique_whole_text(&joined);

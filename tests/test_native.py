@@ -1491,6 +1491,45 @@ consume(0)
 """)
         self.assertEqual(self.command("run",stdin=b"a\nb\n").stdout,b"a a 1\n")
 
+    def test_native_header_list_search_uses_typed_queries(self):
+        self.source("""
+noinline inspect(str q) {
+    xs=["a","b","a",""]
+    print(xs.count(q),q in xs,q not in xs)
+}
+noinline find(str q) {
+    xs=["a","b","a",""]
+    return xs.index(q)
+}
+noinline wide(utf16 q) {
+    list(utf16) xs=["é","𐐨","é",""]
+    print(xs.count(q),q in xs,q not in xs)
+}
+noinline wide_find(utf16 q) {
+    list(utf16) xs=["é","𐐨","é",""]
+    return xs.index(q)
+}
+inspect("a")
+inspect("")
+inspect("z")
+print(find("a"),find("z") ?? -1)
+wide(utf16("é"))
+wide(utf16("𐐨"))
+wide(utf16("z"))
+print(wide_find(utf16("𐐨")),wide_find(utf16("z")) ?? -1)
+""")
+        expected = (b"2 true false\n1 true false\n0 false true\n0 -1\n"
+                    b"2 true false\n1 true false\n0 false true\n1 -1\n")
+        for target in ("v1","v3"):
+            flags = ("--target="+target,)
+            self.assertEqual(self.command("run",*flags).stdout,expected)
+            asm = self.command("build","--asm","--no-cache",*flags).stdout
+            for operation in (b"find",b"count",b"contains"):
+                for suffix in (b"",b"16"):
+                    self.assertIn(b"<rt_"+operation+b"_header_list_span"+suffix+b">",asm)
+            for helper in (b"<rt_find>",b"<rt_count>",b"<rt_compare>"):
+                self.assertNotIn(helper,asm)
+
     def test_legacy_aggregate_replacement_reads_typed_spans(self):
         self.source(r"""
 struct Bytes { str text; str query; str replacement }

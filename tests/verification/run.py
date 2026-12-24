@@ -147,6 +147,9 @@ def commands(tool, large):
                "--quiet", "tests/verification/header_list_set.c"]
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind", "12",
                "--quiet", "tests/verification/header_list_take.c"]
+        for width in (1, 2):
+            yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind", "10",
+                   "--quiet", "-D", f"HEADER_SEARCH_WIDTH={width}", "tests/verification/header_list_search.c"]
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check", "--unwind", "6",
                "--quiet", "tests/verification/outcome_layout.c"]
         yield [*checked, "tests/verification/principal_spread.c"]

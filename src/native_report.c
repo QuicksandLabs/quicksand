@@ -530,6 +530,8 @@ void native_report(Program *p, Instance *i) {
             if (op->op == ROW_GET && !op->native) name = "read plain aggregate through native scalar row packet";
             else if (op->op == ROW_REMOVE) name = "remove into native scalar row packet";
         }
+        if (i->storage && header_search_list(op) && i->storage[header_search_list(op)].header_list_home)
+            name = "search native string-header cells with typed query span";
         if (op->op == GET && i->storage && i->storage[op->a].header_list_home)
             name = "native text header cell with compile-time read loan";
         if (op->op == SET && i->storage && i->storage[op->dst].header_list_home)
