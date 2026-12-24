@@ -3816,7 +3816,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         const TaskRuntimeHelpers *task = &task_helpers[e->word_tasks];
         bool simulated = sim_threads(e->function) != 0;
         if (op->callee->typed_text_unique_result) {
-            if (simulated || (e->word_tasks != TASK_RUNTIME_OWNED_TEXT && e->word_tasks != TASK_RUNTIME_TYPED_DROPS &&
+            if ((!simulated && e->word_tasks != TASK_RUNTIME_OWNED_TEXT && e->word_tasks != TASK_RUNTIME_TYPED_DROPS &&
                               e->word_tasks != TASK_RUNTIME_WORD_TYPED_DROPS) ||
                 (op->dst && (e->function->storage[op->dst].text_home != TEXT_HOME_OWNED ||
                              !e->function->storage[op->dst].unique_owner)))
@@ -3826,7 +3826,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             if (op->dst) address(e, SI, op->dst);
             else load_constant(e, SI, 0);
             address(e, DX, op->a);
-            invoke_helper(e, op, e->word_tasks == TASK_RUNTIME_TYPED_DROPS ? rt_task_await_typed_unique_text_raw : task->await);
+            invoke_helper(e, op, simulated ? rt_sim_await_unique_text_raw :
+                          e->word_tasks == TASK_RUNTIME_TYPED_DROPS ? rt_task_await_typed_unique_text_raw : task->await);
             check(e, op->target);
             return;
         }
@@ -3889,9 +3890,11 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             worker->needs_cleanup || has_pending_tasks(worker) ||
             (worker->reason_mask & ((1u << E_CUSTOM) | (1u << P_CUSTOM)) &&
              (!worker->task_word_packet || worker->task_reason_owned))) layout |= TASK_STATE;
-        unsigned packet_reserve = 0;
+        bool simulated = sim_threads(e->function) != 0;
+        unsigned packet_reserve = 0, argument_bytes = 0;
         if (worker->task_word_packet) {
-            packet_reserve = (unsigned)typed_argument_packet_bytes(0, (size_t)worker->arguments);
+            argument_bytes = (unsigned)typed_argument_packet_bytes(0, (size_t)worker->arguments);
+            packet_reserve = argument_bytes + (simulated && worker->typed_text_unique_result ? THREAD_RESULT_ENTRY_BYTES : 0);
             if (packet_reserve > e->function->call_stack_bytes || e->temporary_stack) fatal("invalid scalar task packet");
             adjust_frame(e, packet_reserve, true);
             e->temporary_stack = packet_reserve;
@@ -3913,9 +3916,18 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         else address(e, DX, op->a);
         encode(e, 0x48, 0x8d, 0x0d);
         patch(e)->instance = worker;
+        if (simulated && worker->typed_text_unique_result) {
+            encode(e, 0x48, 0x89);
+            address_bytes(e, SP, CX, argument_bytes);
+            encode(e, 0x48, 0x8d, 0x05);
+            runtime_reference(e, rt_task_transfer_unique_text);
+            encode(e, 0x48, 0x89);
+            address_bytes(e, SP, AX, argument_bytes + WHOLE_SLOT_SIZE);
+            encode(e, 0x48, 0x8d);
+            address_bytes(e, SP, CX, argument_bytes);
+        }
         encode(e, 0x41, 0xb8);
         word(e, layout);
-        bool simulated = sim_threads(e->function) != 0;
         if (simulated) {
             size_t reserve = task_stack_reserve(false);
             size_t stack = worker->stack_bound > MAX_STACK - reserve ? MAX_STACK : worker->stack_bound + reserve;
@@ -3930,7 +3942,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         }
         const TaskRuntimeHelpers *task = &task_helpers[e->word_tasks];
         if (!e->function->storage[op->dst].raw_handle) fatal("boxed task handle reached native spawn");
-        size_t helper = simulated ? (worker->task_word_packet ? rt_sim_spawn_words_raw : rt_sim_spawn_raw) :
+        size_t helper = simulated ? (worker->typed_text_unique_result ? rt_sim_spawn_typed_words_raw :
+                                      worker->task_word_packet ? rt_sim_spawn_words_raw : rt_sim_spawn_raw) :
             worker->task_word_packet ? task->spawn_word : task->spawn;
         if (!helper) fatal("task arguments do not match scheduler layout");
         invoke_helper(e, op, helper);
@@ -4431,8 +4444,13 @@ static Instruction *operation(Encoder *e, Instruction *op) {
         emit_operation(e, op, transfer);
         return forward ? forward : transfer ? op->next : op;
     }
+    bool unique = (op->op == COPY || op->op == TEXT_REPEAT || op->op == STRING_OP) &&
+                  op->dst > 0 && op->dst < e->function->slots && op->a > 0 && op->a < e->function->slots &&
+                  e->function->storage[op->dst].text_home == TEXT_HOME_OWNED &&
+                  e->function->storage[op->dst].unique_owner;
+    bool transfer = unique && (last_copy(e, op) || last_repeat(e, op) || last_validation(e, op));
     Instruction *active = cover_before(e, op);
-    emit_operation(e, active, false);
+    emit_operation(e, active, transfer);
     cover_after(e, op);
     return op;
 }

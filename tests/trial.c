@@ -192,6 +192,43 @@ static int sim_word_failure(State *s, uint64_t *out, const uint64_t *args) {
     return failure(s, E_LONG);
 }
 
+static int sim_word_owned_text(State *s, uint64_t *out, const uint64_t *args) {
+    size_t length = *args & 127;
+    unsigned char *header = NULL;
+    if (!reserve_unique_whole_text(s, &header, length, 128)) return failure(s, E_MEMORY);
+    __builtin_memcpy(header, &length, TEXT_PREFIX);
+    for (size_t j = 0; j < length; ++j) whole_text_chars(header)[j] = (unsigned char)('a' + j % 26);
+    *out = (uintptr_t)header;
+    sim_point(s, 1);
+    return *args >> 63 ? failure(s, E_LONG) : OK;
+}
+
+static void sim_owned_text_cases(State *s) {
+    ThreadResultEntry entry = {.entry = sim_word_owned_text, .transfer = rt_task_transfer_unique_text};
+    uint64_t handle = 0, input = 71;
+    unsigned char *text = NULL;
+    assert(!rt_sim_spawn_typed_words_raw(s, &handle, &input, &entry, SIM_ARGUMENT, 65536));
+    TaskWord wrong = rt_sim_await_word_raw(s, &handle);
+    assert(wrong.status == ERROR && s->problem == E_DENIED && handle);
+    rt_catch(s, NULL);
+    assert(!rt_sim_await_unique_text_raw(s, &text, &handle));
+    assert(!handle && whole_text_length(text) == 71);
+    unsigned char *previous = text;
+    input = UINT64_C(1) << 63 | 91;
+    assert(!rt_sim_spawn_typed_words_raw(s, &handle, &input, &entry, SIM_ARGUMENT, 65536));
+    assert(rt_sim_await_unique_text_raw(s, &text, &handle) == ERROR);
+    assert(!handle && text == previous && s->problem == E_LONG);
+    rt_catch(s, NULL);
+    input = 112;
+    uint64_t layout = (UINT64_C(65536) << 32) | SIM_ARGUMENT | TASK_WORDS | TASK_STATE;
+    assert(!rt_sim_start(s, &handle, &input, (ThreadEntry){.typed = &entry}, layout, NULL));
+    assert(!rt_sim_join(s, &text, &handle));
+    assert(!handle && whole_text_length(text) == 112);
+    for (unsigned j = 0; j < 112; ++j) assert(whole_text_chars(text)[j] == (unsigned char)('a' + j % 26));
+    rt_drop_unique_whole_text(&text);
+    assert(!rt_sim_spawn_typed_words_raw(s, &handle, &input, &entry, SIM_ARGUMENT, 65536));
+}
+
 static void sim_word_cases(State *s) {
     uint64_t handle[3] = {UINT64_C(0x123456789abcdef0), 0, UINT64_C(0xfedcba9876543210)};
     uint64_t input[2] = {7, 9}, output[4] = {31, 32, 33, 34};
@@ -252,6 +289,7 @@ static int sim_case(State *s, Value *out, Value *args) {
     }
     assert(*trial_clock((Trial *)s->targets[SLOT]) == 7);
     sim_word_cases(s);
+    sim_owned_text_cases(s);
     assert(!rt_sim_close(s, &node));
     assert(!s->simulation && !frame.duties && !s->heap);
     s->frame = NULL;
@@ -281,7 +319,7 @@ static void sim_cases(FILE *input, FILE *output) {
     for (unsigned j = 0; j < SIM_ROUNDS; ++j) {
         assert(fread(&result, sizeof(result), 1, output) == 1);
         assert(result.message == TRIAL_RESULT && !result.status && !result.flags);
-        assert(result.tasks == 2 * SIM_WORKERS + 5 && result.draws && result.observations);
+        assert(result.tasks == 2 * SIM_WORKERS + 9 && result.draws && result.observations);
         for (unsigned i = 0; i < result.draws; ++i) {
             TrialDraw draw;
             assert(fread(&draw, sizeof(draw), 1, output) == 1);

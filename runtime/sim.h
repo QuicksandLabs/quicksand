@@ -20,6 +20,8 @@ int rt_sim_spawn_raw(State *, uint64_t *, Value *, Entry, unsigned, unsigned);
 int rt_sim_await_raw(State *, Value *, uint64_t *);
 int rt_sim_spawn_words_raw(State *, uint64_t *, const uint64_t *, WordEntry, unsigned, unsigned);
 int rt_sim_await_packet_raw(State *, uint64_t *, uint64_t *, unsigned);
+int rt_sim_spawn_typed_words_raw(State *, uint64_t *, const uint64_t *, const ThreadResultEntry *, unsigned, unsigned);
+int rt_sim_await_unique_text_raw(State *, unsigned char **, uint64_t *);
 TaskWord rt_sim_await_word_raw(State *, uint64_t *);
 int rt_sim_start(State *, uint64_t *, const void *, ThreadEntry, uint64_t, const ThreadOptions *);
 int rt_sim_join(State *, void *, uint64_t *);

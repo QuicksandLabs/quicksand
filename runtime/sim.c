@@ -29,7 +29,7 @@ struct SimTask {
     uint64_t group_link, wake;
     unsigned id;
     uint16_t phase;
-    bool words;
+    bool words, typed;
     unsigned arguments, results, index, mapped;
     void *mapping, *sp;
     SimEntry entry;
@@ -219,12 +219,23 @@ static Value *sim_values(SimTask *task) {
     return (Value *)(void *)(task + 1);
 }
 
+static uint64_t *sim_words(SimTask *task) {
+    return (uint64_t *)(void *)((unsigned char *)(task + 1) +
+                                (task->typed ? sizeof(TaskResultTransfer) : 0));
+}
+
+static TaskResultTransfer sim_result_transfer(SimTask *task) {
+    TaskResultTransfer transfer;
+    __builtin_memcpy(&transfer, task + 1, sizeof(transfer));
+    return transfer;
+}
+
 static _Noreturn void sim_run(Simulation *pool) {
     sim_reclaim(pool);
     State *s = pool->state;
     SimTask *task = pool->current;
     if (task->words) {
-        uint64_t *arguments = (uint64_t *)(void *)(task + 1);
+        uint64_t *arguments = sim_words(task);
         task->entry.word(s, arguments + task->arguments, arguments);
     } else {
         Value *arguments = sim_values(task);
@@ -320,19 +331,28 @@ int rt_sim_close(State *s, Duty *node) {
 }
 
 static inline __attribute__((always_inline)) int sim_spawn(State *s, uint64_t *handle, const void *args, SimEntry entry,
-                                                              unsigned layout, unsigned stack, bool words) {
+                                                              unsigned layout, unsigned stack, bool words,
+                                                              bool typed) {
     Simulation *pool = s->simulation;
     unsigned count = task_argument_count(layout), results = words ? task_result_count(layout, true) : (layout & ~TASK_STATE) >> 16;
+    TaskResultTransfer transfer = NULL;
+    if (typed) {
+        if (!words || results != 1 || !entry.typed || !entry.typed->entry || !entry.typed->transfer)
+            return failure(s, E_DENIED);
+        transfer = entry.typed->transfer;
+        entry.word = entry.typed->entry;
+    }
     if (!pool || s->region || s->authority || s->request || !(words ? entry.word != NULL : entry.value != NULL) ||
         pool->created == UINT32_MAX || count > MAX_STACK / sizeof(Value) || results > MAX_STACK / sizeof(Value) ||
         (words && results > TASK_MAX_WORD_CELLS))
         return failure(s, E_DENIED);
     if (!sim_reserve(pool)) return failure(s, E_MEMORY);
-    Allocation *storage = acquire_unique(s, sizeof(SimTask) + task_payload_bytes(count, results, words));
+    Allocation *storage = acquire_unique(s, sizeof(SimTask) + task_payload_bytes(count, results, words) +
+                                            (typed ? sizeof(transfer) : 0));
     if (!storage) return failure(s, E_MEMORY);
     SimTask *task = (SimTask *)(void *)storage->data;
     SimTask *parent = pool->current;
-    *task = (SimTask){.parent = parent, .entry = entry, .arguments = count, .results = results, .words = words,
+    *task = (SimTask){.parent = parent, .entry = entry, .arguments = count, .results = results, .words = words, .typed = typed,
                       .before = parent->last, .lent = s->budget};
     task->context = (Activation){.limit = s->limit, .budget = s->budget, .placement = s->placement,
                                  .error.line = s->line};
@@ -343,7 +363,8 @@ static inline __attribute__((always_inline)) int sim_spawn(State *s, uint64_t *h
     task->id = ++pool->created;
     trial_launched(pool->trial, pool->created);
     if (words) {
-        uint64_t *values = (uint64_t *)(void *)(task + 1);
+        if (typed) __builtin_memcpy(task + 1, &transfer, sizeof(transfer));
+        uint64_t *values = sim_words(task);
         const uint64_t *input = args;
         for (unsigned j = 0; j < count; ++j) values[j] = input[j];
         for (unsigned j = 0; j < results; ++j) values[count + j] = 0;
@@ -364,11 +385,16 @@ static inline __attribute__((always_inline)) int sim_spawn(State *s, uint64_t *h
 }
 
 int rt_sim_spawn_raw(State *s, uint64_t *handle, Value *args, Entry entry, unsigned layout, unsigned stack) {
-    return sim_spawn(s, handle, args, (SimEntry){.value = entry}, layout, stack, false);
+    return sim_spawn(s, handle, args, (SimEntry){.value = entry}, layout, stack, false, false);
 }
 
 int rt_sim_spawn_words_raw(State *s, uint64_t *handle, const uint64_t *args, WordEntry entry, unsigned layout, unsigned stack) {
-    return sim_spawn(s, handle, args, (SimEntry){.word = entry}, layout, stack, true);
+    return sim_spawn(s, handle, args, (SimEntry){.word = entry}, layout, stack, true, false);
+}
+
+int rt_sim_spawn_typed_words_raw(State *s, uint64_t *handle, const uint64_t *args,
+                                 const ThreadResultEntry *entry, unsigned layout, unsigned stack) {
+    return sim_spawn(s, handle, args, (SimEntry){.typed = entry}, layout, stack, true, true);
 }
 
 static int sim_await_object(State *s, void *out, SimTask *task) {
@@ -386,8 +412,9 @@ static int sim_await_object(State *s, void *out, SimTask *task) {
     else parent->last = task->before;
     Diagnostic error = task->context.error;
     if (task->words) {
-        if (out && !error.tag) {
-            const uint64_t *results = (uint64_t *)(void *)(task + 1) + task->arguments;
+        if (task->typed) sim_result_transfer(task)(error.tag ? NULL : out, sim_words(task) + task->arguments);
+        else if (out && !error.tag) {
+            const uint64_t *results = sim_words(task) + task->arguments;
             uint64_t *output = out;
             for (unsigned j = 0; j < task->results; ++j) output[j] = results[j];
         }
@@ -427,7 +454,17 @@ int rt_sim_await_raw(State *s, Value *out, uint64_t *handle) {
 int rt_sim_await_packet_raw(State *s, uint64_t *out, uint64_t *handle, unsigned count) {
     Simulation *pool = s->simulation;
     SimTask *task = (SimTask *)(uintptr_t)*handle;
-    if (!pool || !task || task->parent != pool->current || !task->words || task->results != count)
+    if (!pool || !task || task->parent != pool->current || !task->words || task->typed || task->results != count)
+        return failure(s, E_DENIED);
+    int status = sim_await_object(s, out, task);
+    *handle = 0;
+    return status;
+}
+
+int rt_sim_await_unique_text_raw(State *s, unsigned char **out, uint64_t *handle) {
+    Simulation *pool = s->simulation;
+    SimTask *task = (SimTask *)(uintptr_t)*handle;
+    if (!pool || !task || task->parent != pool->current || !task->words || !task->typed)
         return failure(s, E_DENIED);
     int status = sim_await_object(s, out, task);
     *handle = 0;
@@ -453,7 +490,8 @@ int rt_sim_start(State *s, uint64_t *handle, const void *args, ThreadEntry entry
     }
     if (!limit || limit > MAX_STACK) return failure(s, E_MEMORY);
     bool words = ((unsigned)layout & TASK_WORDS) != 0;
-    return sim_spawn(s, handle, args, entry, (unsigned)layout & ~TASK_WORDS, (unsigned)limit, words);
+    bool typed = words && ((unsigned)layout & TASK_STATE);
+    return sim_spawn(s, handle, args, entry, (unsigned)layout & ~TASK_WORDS, (unsigned)limit, words, typed);
 }
 
 int rt_sim_join(State *s, void *out, uint64_t *handle) {

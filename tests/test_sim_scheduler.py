@@ -223,6 +223,32 @@ sim "native thread packets" (runs=25,sched=Sim(threads=4)) {
         self.assertEqual(detail["outcome"]["matches"],25)
         self.assertEqual(detail["scheduling"]["status"],"matched")
 
+    def test_native_unique_worker_results_in_simulation(self):
+        self.source("""
+noinline worker(int n) {if n<0 {panic("bad")}; return "value"+str(n)}
+noinline literal_worker(int n) {return "abc" if n==0 else "defg"}
+noinline identity(str s) {return s}
+sim "native owned worker packets" (runs=25,sched=Sim(threads=4)) {
+    a=spawn worker(7)
+    b=thread.start(worker,9)
+    c=spawn literal_worker(1)
+    d=spawn identity("static")
+    e=thread.start(identity,"static thread")
+    x=await a
+    y=join(b)
+    assert x.len()==6 && y.len()==6
+    assert (await c).len()==4
+    assert (await d).len()==6 && join(e).len()==13
+    bad=thread.start(worker,-1)
+    match join(bad) {err(reason)=>assert reason=="Panicked"}
+    spawn worker(13)
+}
+""")
+        data, _ = self.report("--seed=1","--no-cache")
+        detail=data["search"][0]["determinism"]
+        self.assertEqual(detail["outcome"]["matches"],25)
+        self.assertEqual(detail["scheduling"]["status"],"matched")
+
     def test_worker_handles_share_simulated_time_and_ownership(self):
         self.source("""worker(int i) { sleep(1ms); return clock.now(),str(i) }
 nested(int i) { t=thread.start(worker,i,core=1); return join(t) }

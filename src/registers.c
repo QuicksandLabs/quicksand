@@ -2092,9 +2092,9 @@ static uint64_t worker_text_mask(Instance *i) {
     return mask;
 }
 
-static bool scalar_task_worker(Instance *i, bool pending_test, bool owning) {
+static bool scalar_task_worker(Instance *i, bool pending_test, bool owning, bool allow_text) {
     Function *f = i->function;
-    bool text_result = !pending_test && whole_text_return(i);
+    bool text_result = allow_text && whole_text_return(i);
     if (owning && (!text_result || worker_text_mask(i))) return false;
     if ((!i->retained && !pending_test) || i->exported || i->external_variant || i->entry_dispatch || i->thread_entry || i->profile ||
         i->pointers || i->resources || i->needs_cleanup || i->arrays || i->scalar_locals || i->recursive ||
@@ -2106,7 +2106,7 @@ static bool scalar_task_worker(Instance *i, bool pending_test, bool owning) {
     int slots = 0;
     for (int j = 0; j < f->count; ++j) {
         Type type = i->args[j];
-        bool text = !pending_test && !f->params[j].copy && string(type) && !text_view_type(type);
+        bool text = allow_text && !f->params[j].copy && string(type) && !text_view_type(type);
         if (f->params[j].shape || f->params[j].reference || (!text && !task_word_type(type))) return false;
         slots += value_slots(i->args[j]);
     }
@@ -2371,7 +2371,7 @@ static void select_worker_word_packets(Program *p) {
     if (!any) return;
     for (Instance *i = p->instances; i; i = i->next)
         i->compact_visit = (!simulation_only || sim_threads(i)) && !i->typed_register_result &&
-                           !typed_outcome_return(i) && scalar_task_worker(i, simulation_only, false) ? PACKET_CANDIDATE : 0;
+                           !typed_outcome_return(i) && scalar_task_worker(i, simulation_only, false, !p->coverage || sim_threads(i)) ? PACKET_CANDIDATE : 0;
     for (Instance *i = p->instances; i; i = i->next) {
         for (Resource *r = i->resources; r; r = r->next)
             if (r->cleanup) r->cleanup->compact_visit = 0;
@@ -4529,7 +4529,7 @@ static int *mark_text_views(Instance *fn, Range *ranges, int operations) {
     return pieces;
 }
 
-static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf, bool *drops, bool whole_text) {
+static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf, bool *drops, bool whole_text, bool eliminate_duties) {
     TextOrigin *worker_literals = whole_text ? selected_worker_literal_groups(fn) : NULL;
     bool vectors = false, text_views = false, text_pieces = false, slice_results = fn->typed_text_result == TEXT_HOME_SLICE || fn->typed_text_result == TEXT_HOME_SPAN;
     TextOrigin *failure_origins = NULL;
@@ -4608,7 +4608,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         if (profile != op->profile || capped != capped_vector(op->encoding)) ++block;
         profile = op->profile;
         capped = capped_vector(op->encoding);
-        if (whole_text && (op == empty_consume || empty_duty_pair(op))) {
+        if (eliminate_duties && (op == empty_consume || empty_duty_pair(op))) {
             if (op != empty_consume) empty_consume = op->next;
             else empty_consume = NULL;
             continue;
@@ -4788,7 +4788,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
             } else if ((op->op == TASK_SPAWN && op->callee->task_word_packet) || op->op == THREAD_START) {
                 bool words = op->op == TASK_SPAWN || op->callee->thread_word_packet;
                 unsigned outgoing = words ? (unsigned)typed_argument_packet_bytes(0, (size_t)op->callee->arguments) : 0;
-                if (op->op == THREAD_START && op->callee->typed_text_unique_result) outgoing += THREAD_RESULT_ENTRY_BYTES;
+                if (op->callee->typed_text_unique_result && (op->op == THREAD_START || sim_threads(fn)))
+                    outgoing += THREAD_RESULT_ENTRY_BYTES;
                 if (op->op == THREAD_START && op->b) {
                     outgoing += THREAD_OPTIONS_BYTES;
                     if (whole_text && !op->pins) {
@@ -6545,7 +6546,8 @@ static void outgoing_frames(Instance *fn) {
                     (op->b ? THREAD_OPTIONS_BYTES : 0) +
                     (op->callee->typed_text_unique_result ? THREAD_RESULT_ENTRY_BYTES : 0);
         else if (op->op == TASK_SPAWN && op->callee->task_word_packet)
-            bytes = (unsigned)typed_argument_packet_bytes(0, (size_t)op->callee->arguments);
+            bytes = (unsigned)typed_argument_packet_bytes(0, (size_t)op->callee->arguments) +
+                    (op->callee->typed_text_unique_result && sim_threads(fn) ? THREAD_RESULT_ENTRY_BYTES : 0);
         else if (op->dst && ((op->op == TASK_AWAIT && op->callee->task_word_packet && op->callee->results > 1) ||
                             (op->op == THREAD_JOIN && op->callee->thread_word_packet && !op->callee->typed_text_unique_result)))
             bytes = (unsigned)typed_argument_packet_bytes(0, worker_packet_results(op->callee));
@@ -10577,18 +10579,18 @@ void select_native_unique_text_results(Program *p) {
     }
 }
 
-static bool owned_worker_candidate(Instance *i, Instruction *op) {
-    return (op->op == TASK_SPAWN || op->op == THREAD_START) && !sim_threads(i) &&
+static bool owned_worker_candidate(Program *p, Instance *i, Instruction *op) {
+    return (op->op == TASK_SPAWN || op->op == THREAD_START) && (!(p->testing || p->coverage) || sim_threads(i)) &&
            !op->callee->task_word_packet && !op->callee->thread_word_packet &&
            whole_text_return(op->callee) && !worker_text_mask(op->callee);
 }
 
 bool native_owned_worker_candidates(Program *p) {
-    if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library ||
+    if (p->arch != ARCH_AMD64 || p->library ||
         p->cpu_regions) return false;
     for (Instance *i = p->instances; i; i = i->next)
         for (Instruction *op = i->first; op; op = op->next)
-            if (owned_worker_candidate(i, op)) return true;
+            if (owned_worker_candidate(p, i, op)) return true;
     return false;
 }
 
@@ -10652,14 +10654,14 @@ void select_native_owned_worker_packets(Program *p) {
     enum { OWNED_TASK = 1, OWNED_THREAD = 2, OWNED_WORKER = 3, REJECTED_WORKER = 4 };
     for (Instance *i = p->instances; i; i = i->next)
         for (Instruction *op = i->first; op; op = op->next) {
-            if (!owned_worker_candidate(i, op)) continue;
+            if (!owned_worker_candidate(p, i, op)) continue;
             Instance *worker = op->callee;
             if (op->pins || op->resource || op->dispatch) {
                 worker->compact_visit = REJECTED_WORKER;
                 continue;
             }
             if (!worker->compact_visit && (worker->typed_arguments || worker->typed_text_result ||
-                worker->typed_text_unique_result || !scalar_task_worker(worker, false, true)))
+                worker->typed_text_unique_result || !scalar_task_worker(worker, p->testing || p->coverage, true, true)))
                 worker->compact_visit = REJECTED_WORKER;
             if (worker->compact_visit != REJECTED_WORKER)
                 worker->compact_visit |= op->op == TASK_SPAWN ? OWNED_TASK : OWNED_THREAD;
@@ -10674,7 +10676,7 @@ void select_native_owned_worker_packets(Program *p) {
                 if (op->op != SCHED_CLOSE && op->op != GROUP_EXIT &&
                     (op->pins || op->resource || op->dispatch ||
                      (op->op != TASK_SPAWN && op->op != TASK_AWAIT && op->op != THREAD_START &&
-                      op->op != THREAD_JOIN) || sim_threads(i)))
+                      op->op != THREAD_JOIN) || ((p->testing || p->coverage) && !sim_threads(i))))
                     target->compact_visit = REJECTED_WORKER;
             }
     }
@@ -10738,15 +10740,17 @@ void select_native_owned_worker_packets(Program *p) {
             i->task_reason_owned = storage == TASK_REASON_OWNED;
         }
     for (Instance *i = p->instances; i; i = i->next) i->compact_visit = 0;
-    bool pure = true, words = true;
+    bool pure = true, words = true, real_owned = false;
     for (Instance *i = p->instances; i; i = i->next)
         for (Instruction *op = i->first; op; op = op->next)
             if (op->op == TASK_SPAWN && !sim_threads(i)) {
                 words &= op->callee->task_word_packet;
-                pure &= op->callee->task_word_packet && op->callee->typed_text_unique_result;
+                bool owned = op->callee->task_word_packet && op->callee->typed_text_unique_result;
+                pure &= owned;
+                real_owned |= owned;
             }
-    p->task_word_packets = pure ? TASK_RUNTIME_OWNED_TEXT :
-                           words ? TASK_RUNTIME_WORD_TYPED_DROPS : TASK_RUNTIME_TYPED_DROPS;
+    if (real_owned) p->task_word_packets = pure ? TASK_RUNTIME_OWNED_TEXT :
+                                         words ? TASK_RUNTIME_WORD_TYPED_DROPS : TASK_RUNTIME_TYPED_DROPS;
 }
 
 /* Keep the existing two-word typed list ABI, but choose its destruction
@@ -11133,9 +11137,18 @@ void assign_storage(Instance *fn, Program *program) {
         if (!header_lists) for (int j = fn->arguments + 1; j < fn->slots; ++j)
             header_lists |= fn->storage[j].header_list_home;
     }
+    bool sim_text = false;
+    if (program->arch == ARCH_AMD64 && sim_threads(fn)) {
+        sim_text = fn->typed_text_arguments || fn->typed_text_result || fn->worker_owned_text_slots;
+        for (Instruction *op = fn->first; op && !sim_text; op = op->next)
+            if (worker_packet_edge(op) || op->op == TASK_AWAIT || op->op == THREAD_JOIN)
+                sim_text = (op->callee->task_word_packet || op->callee->thread_word_packet) &&
+                           (op->callee->typed_text_arguments || op->callee->typed_text_result);
+    }
     LoopWindow *loops;
     bool leaf = true, drops = false;
-    bool vectors = usage(fn, ranges, &loops, &leaf, &drops, program->arch == ARCH_AMD64 && !program->coverage);
+    bool vectors = usage(fn, ranges, &loops, &leaf, &drops, program->arch == ARCH_AMD64 && (!program->coverage || sim_text),
+                         program->arch == ARCH_AMD64 && !program->coverage);
     select_static_reason_spans(fn,ranges,program);
     select_fixed_arrays(fn, ranges, program);
     select_raw_task_handles(fn, ranges, program);
@@ -11153,7 +11166,8 @@ void assign_storage(Instance *fn, Program *program) {
                 fatal("view list span lacks a proven source lifetime");
         unique_view_list_homes(fn);
     }
-    if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing) {
+    if (program->arch == ARCH_AMD64 && ((!program->coverage && !program->testing) ||
+        (sim_text && (fn->typed_text_unique_result || fn->worker_owned_text_slots)))) {
         whole_text_borrow_homes(fn);
         unique_whole_text_homes(fn, program->proof_budget);
         unsigned kept = 0;
@@ -11351,7 +11365,7 @@ void assign_storage(Instance *fn, Program *program) {
         fn->storage[j].zero_offset = !fn->storage[j].offset;
     }
     typed_words += fn->unique_whole_slots;
-    fn->typed_text_borrowed = typed_text_leaf(fn);
+    fn->typed_text_borrowed = !program->coverage && typed_text_leaf(fn);
     for (int j = fn->typed_arguments ? 1 : fn->arguments + 1; j < fn->slots; ++j) {
         if ((fn->storage[j].text_home != TEXT_HOME_STATIC && fn->storage[j].text_home != TEXT_HOME_BORROWED_HEADER) ||
             ranges[j].packet_home ||
