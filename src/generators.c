@@ -159,6 +159,7 @@ static Type result_type(Check *s, StoredGenerator *state, Node *generator, Type 
     check.unevaluated = true;
     check.handler = NULL;
     check.handled = 0;
+    check.outcomes = NULL;
     Ref probe = reference(slots(&check, generator->name, value_slots(item)), item);
     Check scope = generator_scope(&check, state, generator->name, probe);
     if (generator->c) predicate(&scope, generator->c);
@@ -253,6 +254,7 @@ static void bind_clause_generator(Check *s, Node *assignment, unsigned count) {
     check.unevaluated = true;
     check.handler = NULL;
     check.handled = 0;
+    check.outcomes = NULL;
     Ref probes[MAX_CLAUSES];
     for (unsigned j = 0; j < count; ++j) {
         ClauseState *c = &state->clauses[j];
@@ -721,7 +723,6 @@ static Check generator_call(Check *s, Node *call, Function *f) {
     g.module = f->module;
     g.vars = g.parameters = g.receiver = NULL;
     g.loop = NULL;
-    g.handler = NULL;
     g.jumps = NULL;
     g.jump_region = NULL;
     g.switching = NULL;

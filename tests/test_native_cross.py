@@ -239,6 +239,36 @@ print(sample(5))
 print(sample(-3))
 """, "((2, 1), (2, 0), (0, -1), (0, 2), (99, 0), (3, 2))\n((4, 0), (4, 0), (0, -1), (0, 2), (99, 0), (3, 2))\n")
 
+    def test_heap_limits_on_functions_that_do_not_allocate(self):
+        self.output("""
+noinline scale(int n) heap(0) {
+    mut total = 0
+    for i in 0..n { total += i * 3 }
+    return total
+}
+noinline pick(int code) heap(64, static) {
+    if (code > 2) { return code * 2 }
+    return -code
+}
+print(scale(4), pick(1), pick(5))
+""", "30 -1 10\n")
+
+    def test_records_holding_pointers_pass_by_value(self):
+        self.output("""
+dataclass Acc { int total }
+dataclass Holder { Acc* p; int k }
+noinline make(Acc* a, int k) { return Holder(a, k) }
+noinline bump(Holder h) {
+    h.p->total += h.k
+    return h.p->total
+}
+mut acc = Acc(1)
+let h = make(&acc, 3)
+print(bump(h), bump(h))
+acc.total = 100
+print(bump(h), acc.total)
+""", "4 7\n103 103\n")
+
     def test_fixed_array_equality(self):
         self.output("""
 noinline same(int8 a[3], int8 b[3]) {

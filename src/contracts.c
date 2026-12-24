@@ -13,6 +13,7 @@ static void prove(Check *s, Node *clause, Token *site, const char *unproven) {
     check.instance = &scratch;
     check.handler = NULL;
     check.handled = 0;
+    check.outcomes = NULL;
     check.proving = true;
     check.proof_remaining = clause->kind == ASSERT && clause->b ? s->program->written_budget : s->program->proof_budget;
     Ref result = predicate(&check, clause->a);
@@ -108,6 +109,7 @@ void check_postconditions(Check *s, Ref result) {
     post.result = result;
     post.handler = NULL;
     post.handled = 0;
+    post.outcomes = NULL;
     for (Node *n = s->instance->function->contracts; n; n = n->next) {
         if (is(n->token, "ensures")) check_clause(&post, n, P_POST);
     }

@@ -1,56 +1,34 @@
 #include "launch.h"
 #include "outcome_entry.h"
-#include "outcome_root.h"
+#include "outcome_report.h"
 
 void rt_report_reason(unsigned status, unsigned line, unsigned problem, const ReasonPayload *payload);
 
-static void report_bytes(const void *p, size_t n) {
-    if (n) rt_output_zf(2, p, n);
+static inline __attribute__((always_inline)) void report_typed(const NativeRootPlan *plan, uint16_t tag, unsigned line,
+                                                               const unsigned char *payload, bool owners) {
+    bool panic = outcome_tag_family(tag) == PANIC;
+    char text[48];
+    report_bytes(NULL, panic ? "panic" : "err", panic ? 5 : 3);
+    report_bytes(NULL, " at line ", 9);
+    report_bytes(NULL, text, decimal(text, line, false));
+    report_bytes(NULL, ": ", 2);
+    if (report_failure(NULL, plan, tag, payload, owners)) report_bytes(NULL, "\n", 1);
+    else report_bytes(NULL, "invalid root outcome tag\n", sizeof("invalid root outcome tag\n") - 1);
 }
 
-static void report_typed(const NativeRootPlan *plan, uint16_t tag, unsigned line, const unsigned char *payload) {
-    const unsigned char *base = (const unsigned char *)plan;
-    for (unsigned j = 0; j < plan->count; ++j) {
-        NativeRootAlternative a = plan->alternatives[j];
-        if (a.tag != tag) continue;
-        bool panic = outcome_tag_family(tag) == PANIC;
-        report_bytes(panic ? "panic" : "err", panic ? 5 : 3);
-        report_bytes(" at line ", 9);
-        char text[48];
-        report_bytes(text, decimal(text, line, false));
-        report_bytes(": ", 2);
-        report_bytes(base + a.name_offset, a.name_length);
-        const NativeRootField *fields = (const NativeRootField *)(const void *)(base + a.fields_offset);
-        if (a.fields) report_bytes(" {", 2);
-        for (unsigned k = 0; k < a.fields; ++k) {
-            NativeRootField f = fields[k];
-            if (k) report_bytes(", ", 2);
-            report_bytes(base + f.name_offset, f.name_length);
-            report_bytes("=", 1);
-            uint64_t bits = scalar_cell_bits(payload + f.offset, f.type);
-            if (f.type == BOOL) report_bytes(bits ? "true" : "false", bits ? 4 : 5);
-            else if (floating(f.type))
-                report_bytes(text, real_text(text, real_bits(bits), f.type == F32));
-            else {
-                bool sign = negative(f.type, bits);
-                report_bytes(text, decimal(text, sign ? -bits : bits, sign));
-            }
-        }
-        if (a.fields) report_bytes("}", 1);
-        report_bytes("\n", 1);
-        return;
-    }
-    // The compiler verified the row; an unknown tag must not be interpreted
-    // as an arbitrary pointer or as a different payload type.
-    report_bytes("qs: invalid root outcome tag\n", sizeof("qs: invalid root outcome tag\n") - 1);
+static void report_test(const NativeRootPlan *plan, const void *verdict) {
+    static const unsigned char end = '\n';
+    rt_output_zf(1, verdict, 5);
+    rt_output_zf(1, (const unsigned char *)plan + plan->name_offset, plan->name_length);
+    rt_output_zf(1, &end, 1);
 }
 
-int rt_typed_launch(uintptr_t entry, const NativeRootPlan *plan, unsigned return_code, Launch layout,
-                    uintptr_t *targets) {
+static inline __attribute__((always_inline)) int typed_launch(uintptr_t entry, const NativeRootPlan *plan,
+                                                              unsigned return_code, Launch layout, Machine *machine,
+                                                              uintptr_t *targets, CpuResolver resolve,
+                                                              bool owners, bool test) {
     State state;
-    launch_state(&state, layout, NULL, targets, NULL);
-    // Startup reserved this exact extra interval for the root destination;
-    // it is not additional stack credit available to generated functions.
+    launch_state(&state, layout, machine, targets, resolve);
     if (plan->stack_extra > state.stack_limit) return 125;
     state.stack_limit -= plan->stack_extra;
     size_t size = plan->register_result ? 1 : plan->payload_bytes ? plan->payload_bytes : 1;
@@ -65,23 +43,74 @@ int rt_typed_launch(uintptr_t entry, const NativeRootPlan *plan, unsigned return
     }
     launch_join(&state);
     int code = return_code ? (int)(result.payload & 255u) : 0;
-    if (result.tag >= OUTCOME_ERROR_TAG) {
+    uint32_t status = (uint32_t)result.tag;
+    if (status >= OUTCOME_ERROR_TAG) {
         const unsigned char *payload = plan->register_result ? (const unsigned char *)&result.payload : scratch;
-        report_typed(plan, (uint16_t)result.tag, state.line, payload);
+        report_typed(plan, (uint16_t)status, state.line, payload, owners);
+        if (owners) release_outcome_cells(payload, outcome_status_owned(result.tag));
         code = 1;
-    } else if (result.tag) {
-        rt_report_reason((unsigned)result.tag, state.line, state.problem, &state.reason);
+    } else if (status) {
+        rt_report_reason(status, state.line, state.problem, &state.reason);
         code = 1;
     }
     if (state.secondary.tag) {
-        report_bytes("secondary ", 10);
+        report_bytes(NULL, "secondary ", 10);
         rt_report_reason(state.secondary.tag, state.secondary.line, state.secondary.problem, &state.secondary.reason);
-        if (state.secondary.more) report_bytes("additional cleanup failures\n", sizeof("additional cleanup failures\n") - 1);
+        if (state.secondary.more) report_bytes(NULL, "additional cleanup failures\n", sizeof("additional cleanup failures\n") - 1);
         code = 1;
     }
+    if (test) report_test(plan, status ? "FAIL " : "PASS ");
     if (!launch_release(&state)) {
-        report_bytes("qs: runtime storage imbalance\n", sizeof("qs: runtime storage imbalance\n") - 1);
+        report_bytes(NULL, "qs: runtime storage imbalance\n", sizeof("qs: runtime storage imbalance\n") - 1);
         return 125;
     }
     return code;
+}
+
+int rt_typed_launch(uintptr_t entry, const NativeRootPlan *plan, unsigned return_code, Launch layout,
+                    uintptr_t *targets) {
+    return typed_launch(entry, plan, return_code, layout, NULL, targets, NULL, false, false);
+}
+
+int rt_typed_owner_launch(uintptr_t entry, const NativeRootPlan *plan, unsigned return_code, Launch layout,
+                         uintptr_t *targets) {
+    return typed_launch(entry, plan, return_code, layout, NULL, targets, NULL, true, false);
+}
+
+static __attribute__((noinline)) int detected_launch(uintptr_t entry, const NativeRootPlan *plan, unsigned mode,
+                                                     Launch layout, Machine *machine, uintptr_t *targets,
+                                                     CpuResolver resolve) {
+    bool test = plan->name_length;
+    if (test && mode && !(machine->facilities & mode)) {
+        report_test(plan, "SKIP ");
+        return 0;
+    }
+    return typed_launch(entry, plan, !test && mode, layout, machine, targets, resolve, true, test);
+}
+
+int rt_typed_test_launch(uintptr_t entry, const NativeRootPlan *plan, unsigned mode, Launch layout,
+                         uintptr_t *targets) {
+    (void)mode;
+    return detected_launch(entry, plan, 0, layout, NULL, targets, NULL);
+}
+
+int rt_typed_dispatch_launch(uintptr_t entry, const NativeRootPlan *plan, unsigned mode, Launch layout,
+                             uintptr_t *targets, CpuResolver resolve) {
+    Machine machine;
+    machine.facilities = cpu_facilities();
+    return detected_launch(entry, plan, mode, layout, &machine, targets, resolve);
+}
+
+int rt_typed_processor_launch(uintptr_t entry, const NativeRootPlan *plan, unsigned mode, Launch layout,
+                              uintptr_t *targets, CpuResolver resolve) {
+    Machine machine;
+    snapshot_processor(&machine);
+    return detected_launch(entry, plan, mode, layout, &machine, targets, resolve);
+}
+
+int rt_typed_machine_launch(uintptr_t entry, const NativeRootPlan *plan, unsigned mode, Launch layout,
+                            uintptr_t *targets, CpuResolver resolve) {
+    Machine machine;
+    snapshot_machine(&machine);
+    return detected_launch(entry, plan, mode, layout, &machine, targets, resolve);
 }

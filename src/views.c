@@ -168,11 +168,20 @@ void add_receiver(Check *s, TypeRule *rule, Record *r, Token *site) {
     for (InterfaceSlot *slot = views->slots; slot; slot = slot->next) schedule(s->program, slot);
 }
 
+uint64_t view_arguments(const Function *method, const Type *types) {
+    uint64_t mask = 0;
+    for (int j = 0; j < method->count; ++j)
+        if (text_view_type(types[j]) && !text_view_type(method->params[j].type)) mask |= UINT64_C(1) << j;
+    return mask;
+}
+
 Instance *interface_call(Check *s, Record *base, Function *method, Type *types, Dispatch **table) {
     InterfaceViews *views = base->interface->views;
+    uint64_t text_views = view_arguments(method, types);
     for (InterfaceSlot *at = views->slots; at; at = at->next) {
         Dispatch *d = &at->table;
-        if (d->contract != method || d->context != s->context || d->profile != s->profile) continue;
+        if (d->contract != method || d->context != s->context || d->profile != s->profile ||
+            d->text_views != text_views) continue;
         *table = d;
         return &at->contract;
     }
@@ -184,6 +193,7 @@ Instance *interface_call(Check *s, Record *base, Function *method, Type *types, 
     d->base = base;
     d->context = s->context;
     d->profile = s->profile;
+    d->text_views = text_views;
     d->index = base->method_count++;
     d->next = s->program->dispatches;
     s->program->dispatches = d;

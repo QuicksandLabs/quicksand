@@ -2,6 +2,7 @@
 #include "coverage_requirements.h"
 #include "trial.h"
 #include "effects.h"
+#include "failure_names.h"
 #include "samples.h"
 #include "type_labels.h"
 #include "native_ops.h"
@@ -88,6 +89,10 @@ static const char *failure(Reason reason) {
     return format("%s.%s", reason < P_COUNT ? "panic" : "err", reason_name(reason));
 }
 
+static const char *typed_failure(OutcomeAlternative item) {
+    return format("%s.%s", item.family == PANIC ? "panic" : "err", type_string(item.payload));
+}
+
 static void condition(Coverage *all, Instance *i, Instruction *op, Probe *probe) {
     const char *kind = "branch", *taken = "true", *other = "false";
     if (op->op == IF_TRUE || op->op == IF_FALSE || op->op == IF_CPU) {
@@ -117,7 +122,9 @@ static void condition(Coverage *all, Instance *i, Instruction *op, Probe *probe)
         }
     } else if (op->op == IF_REASON || op->op == IF_TAG) {
         kind = "handler";
-        const char *test = op->op == IF_REASON ? failure((Reason)op->a) :
+        OutcomeAlternative typed = {.payload = typed_outcome_payload(op), .family = typed_outcome_family(op)};
+        const char *test = op->op == IF_REASON && typed.payload ? typed_failure(typed) :
+            op->op == IF_REASON ? failure((Reason)op->a) :
             op->a == PANIC ? "panic" : op->a == ERROR ? "err" : op->a == NONE ? "none" : "ok";
         taken = format("matched %s", test);
         other = format("skipped %s", test);
@@ -240,11 +247,15 @@ static void instrument(Coverage *all, Instance *i) {
         } else if (op->op == INVOKE || op->reasons) {
             const char *kind = op->op == INVOKE ? "call" : "check";
             bool returns = op->op != FAIL && (op->op != INVOKE || op->callee->result != NEVER);
+            Failures failures = operation_failures(op);
             if (returns) probe.after = observe(all, i, site, kind, "ok");
-            probe.reasons = op->reasons;
+            probe.reasons = failures.reasons;
+            probe.types = failures.types;
             probe.first = all->count;
-            for (unsigned mask = op->reasons; mask; mask &= mask - 1)
+            for (unsigned mask = failures.reasons; mask; mask &= mask - 1)
                 observe(all, i, site, kind, failure((Reason)__builtin_ctz(mask)));
+            for (size_t j = 0; j < failures.types.count; ++j)
+                observe(all, i, site, kind, typed_failure(failures.types.items[j]));
         } else condition(all, i, op, &probe);
         unsigned effect = direct_effect(op) & ~((1u << EFFECT_PANIC) | (1u << EFFECT_ALLOC));
         if (op->op == PRINT) {
@@ -255,7 +266,8 @@ static void instrument(Coverage *all, Instance *i) {
             if (probe.entering || (effect & (effect - 1))) fatal("ambiguous coverage effect");
             probe.entering = observe(all, i, site, "effect", effect_name((unsigned)__builtin_ctz(effect)));
         }
-        if (probe.line || probe.before || probe.after || probe.entering || probe.reasons) {
+        if (probe.line || probe.before || probe.after || probe.entering || probe.reasons ||
+            probe.types.count) {
             Probe *stored = allocate(sizeof(Probe));
             *stored = probe;
             put(&all->originals, op, stored);

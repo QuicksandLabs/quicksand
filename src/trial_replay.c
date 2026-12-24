@@ -13,6 +13,7 @@ Digest trial_outcome(TrialResult result, const unsigned char *text) {
                                  result.secondary, result.secondary_problem, result.secondary_line,
                                  result.secondary_length};
     hash_bytes(&hash, identity, sizeof(identity));
+    if (result.outcome) hash_bytes(&hash, &result.outcome, sizeof(result.outcome));
     if (result.reason || result.secondary_length) hash_field(&hash, text, result.reason + result.secondary_length);
     return hash_end(&hash);
 }

@@ -2,6 +2,7 @@
 #define QS_EXPLICIT_DATA_H
 
 #include "explicit.h"
+#include "failure_names.h"
 #include "server_workspace.h"
 #include "query_trace.h"
 #include <sys/stat.h>
@@ -81,7 +82,7 @@ void explicit_edits(ExplicitProject *project, Program *program, bool notes);
 ExplicitBinding *explicit_binding(ExplicitScope *scope, Token *token);
 Instruction *explicit_call(ExplicitScope *scope, Instance *instance, Node *call);
 const char *explicit_type(ExplicitScope *scope, Type type);
-const char *explicit_shape(ExplicitScope *scope, Type type, unsigned outcomes, unsigned reasons);
+const char *explicit_shape(ExplicitScope *scope, Type type, unsigned outcomes, Failures failures);
 const char *explicit_effects(unsigned effects);
 void explicit_parameters(ExplicitScope *scope);
 const char *explicit_requirement(ExplicitScope *scope, int index);

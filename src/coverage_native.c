@@ -158,7 +158,7 @@ Instruction *cover_before(Encoder *e, Instruction *op) {
         return op;
     }
     counters(e, probe->line, probe->conditional ? 0 : probe->before, probe->entering);
-    if ((!probe->reasons && !probe->conditional) || op->op == LABEL) return op;
+    if ((!probe->reasons && !probe->types.count && !probe->conditional) || op->op == LABEL) return op;
     CoverExit *exit = allocate(sizeof(CoverExit));
     exit->destination = op->target;
     exit->probe = probe;
@@ -177,6 +177,25 @@ void cover_after(Encoder *e, Instruction *op) {
     if (probe && probe->after) counters(e, reversed(probe, op) ? probe->before : probe->after, 0, 0);
 }
 
+static void typed_counters(Encoder *e, Probe *probe, Label *done) {
+    unsigned index = probe->first + (unsigned)__builtin_popcount(probe->reasons);
+    for (size_t j = 0; j < probe->types.count; ++j) {
+        uint16_t tag;
+        if (!outcome_row_tag(e->function->outcome_active, probe->types.items[j], &tag))
+            fatal("covered failure type absent from its frame");
+        Label *other = allocate(sizeof(Label));
+        encode(e, 0x66, 0x81);
+        frame_bytes(e, 7, e->function->outcome_tag_offset + (e->frame_base == SP ? 16 : 0));
+        byte(e, (unsigned char)tag);
+        byte(e, (unsigned char)(tag >> 8));
+        branch(e, 0x85, other);
+        encode(e, 0x48, 0x8b, 0x40, TARGETS_OFFSET);
+        increment(e, index++);
+        branch(e, 0, done);
+        mark(e, other);
+    }
+}
+
 void cover_exits(Encoder *e) {
     for (CoverExit *exit = e->coverage->exits; exit; exit = exit->next) {
         mark(e, &exit->label);
@@ -188,6 +207,7 @@ void cover_exits(Encoder *e) {
         save_state(e);
         Label *done = allocate(sizeof(Label));
         unsigned index = exit->probe->first;
+        typed_counters(e, exit->probe, done);
         for (unsigned mask = exit->probe->reasons; mask; mask &= mask - 1) {
             Label *other = allocate(sizeof(Label));
             encode(e, 0x83, 0x78, 8, __builtin_ctz(mask));

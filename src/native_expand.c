@@ -1,5 +1,6 @@
 #include "pipeline.h"
 #include "native_pins.h"
+#include "outcomes.h"
 #include "coverage.h"
 
 enum { MAX_EXPANSION = 131072, MAX_ENTRY_LANES = 16 };
@@ -135,7 +136,7 @@ static void expand_body(Invocation *call, Instruction *site) {
     size_t pc = 0;
     for (Instruction *i = source->first; i; i = i->next) {
         if (call->parent && !call->checkpoint &&
-            (i->op == ENTER_SCOPE || i->op == OPEN_NODES || i->op == ACQUIRE)) {
+            (i->op == ENTER_SCOPE || i->op == OPEN_NODES || i->op == ACQUIRE || i->op == SCHED_OPEN)) {
             int *slot = &e->checkpoints[e->depth];
             if (!*slot) *slot = reserve(e, site->token, 1);
             call->checkpoint = *slot;
@@ -162,6 +163,7 @@ static void expand_call(Invocation *outer, Instruction *op) {
     use->callee = callee;
     use->next = e->output->calls;
     e->output->calls = use;
+    merge_outcomes(&e->output->body.outcome_active, callee->outcome_active);
     Invocation call = {.expansion = e, .parent = outer, .source = callee, .destination = op->dst,
                        .inactive = outer->inactive || op->inactive, .resume = op->target};
     call.managed = managed_slots(callee);
@@ -605,12 +607,17 @@ static void expand_instance(Program *program, Instance *instance) {
     body->typed_list_unique_result = instance->typed_list_unique_result;
     body->typed_table_result = instance->typed_table_result;
     body->profile = instance->profile;
+    body->outcome_result = instance->outcome_result;
+    body->shared_outcomes = instance->shared_outcomes;
+    body->outcome_register = instance->outcome_register;
+    merge_outcomes(&body->outcome_active, instance->outcome_active);
     Expansion e = {.output = output};
     if (program->coverage) e.coverage = cover_plan(program->coverage, instance);
     Invocation call = {.source = instance, .expansion = &e, .managed = managed_slots(instance)};
     expand_body(&call, instance->first);
     if (e.pins) output->count = lower_pins(body);
     assign_storage(body, program);
+    instance->outcome_leaf = body->outcome_leaf;
     if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing &&
         (body->arrays || body->typed_list_arguments))
         simplify_empty_propagation(body, output->count);

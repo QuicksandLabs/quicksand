@@ -113,6 +113,28 @@ class CodePlacement(CompilerCase):
         self.source(PROGRAM.replace("cold rare", "opt(size) hot rare"))
         self.assertIn(b"code placement  cold -> hot, opt(size)", self.command("build", "--diff").stdout)
 
+    def test_uncalled_declared_copies_are_not_emitted(self):
+        self.source("""noinline sliced(str text) { print(text, text.len()) }
+noinline either(str text) { print(text.len()) }
+noinline helper(str text) { print(text) }
+noinline never(str text) { helper(text) }
+run(int n) {
+    value = "x" + str(n) + "y"
+    sliced(value[1:3])
+    either(value[1:])
+    either(value)
+    helper(value[:2])
+}
+run(42)
+""")
+        report = self.layout()
+        for name, copies in (("sliced", 1), ("either", 2), ("never", 1), ("helper", 2)):
+            self.assertEqual(len(re.findall(rf"\.text\s+{name}\s", report)), copies, name)
+        self.assertEqual(self.command("run").stdout, b"42 2\n3\n4\nx4\n")
+        solved = self.command("lower", "--inference-all").stdout.decode()
+        for copy in ("sliced(str)", "sliced(str_view)", "never(str)", "helper(str)", "helper(str_view)"):
+            self.assertEqual(solved.count(f"\t{copy}\t"), 1, copy)
+
     def test_layout_accounts_for_each_byte_and_source(self):
         self.source(PROGRAM)
         report = self.layout()

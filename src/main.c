@@ -499,7 +499,7 @@ static int compile(Program *program, int argc, char **argv) {
     if (inference_report) {
         unsigned count = 0;
         for (Instance *i = program->instances; i; i = i->next) {
-            if (!i->retained || i->function->implicit || i->function->test ||
+            if ((!i->retained && !i->superseded) || i->function->implicit || i->function->test ||
                 (!inference_all && i->function->name->source != &program->root->source)) continue;
             ++count;
             printf("%s: %s result %s\n", i->function->name->text,

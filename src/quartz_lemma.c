@@ -76,6 +76,7 @@ static Obligation *goal(Check context, Node *clause, QuartzClause *q, Node *meth
     context.instance = &body;
     context.handler = NULL;
     context.handled = 0;
+    context.outcomes = NULL;
     context.proving = true;
     if (f->lemma) {
         for (int j = 0; j < f->count; ++j) {

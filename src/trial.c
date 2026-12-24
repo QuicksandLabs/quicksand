@@ -107,6 +107,10 @@ static uint64_t test_seed(Function *f) {
     return seed;
 }
 
+unsigned trial_slot(Program *p) {
+    return p->trials->slot;
+}
+
 TrialHeader trial_header(Program *p, Instance *i) {
     TrialSuite *suite = p->trials;
     if (suite->launched >= (unsigned)p->instance_count) fatal("invalid test launch count");

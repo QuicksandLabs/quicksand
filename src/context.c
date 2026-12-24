@@ -2,6 +2,7 @@
 #include "native_target.h"
 #include "context_db.h"
 #include "check.h"
+#include "outcomes.h"
 #include "query.h"
 #include "trial.h"
 #include <string.h>
@@ -18,6 +19,9 @@ typedef struct Guard {
     Variable *borrowed;
     struct Guard *outer;
     ThreadGroup *group;
+    Label *handler, *failed;
+    unsigned handled;
+    int checkpoint;
 } Guard;
 
 typedef struct Requirement {
@@ -738,15 +742,33 @@ bool bind_fuel(Check *s, Node *n) {
     return true;
 }
 
+static void open_guard(Check *s, Token *t, Guard *guard) {
+    guard->loop = s->loop;
+    guard->outer = s->guards;
+    s->guards = guard;
+    if (!s->handler) return;
+    guard->checkpoint = slots(s, t, 1);
+    emit(s, t, SAVE_DUTIES, guard->checkpoint, 0, 0, 0)->group = guard->group;
+}
+
+static void watch_guard(Check *s, Guard *guard) {
+    guard->handler = s->handler;
+    guard->handled = s->handled;
+    if (!s->handler) return;
+    guard->failed = label();
+    open_handler(s, NULL, guard->failed, 0);
+}
+
 static void enter_guard(Check *s, Token *t, unsigned kind, Ref arg, Variable *borrowed) {
     Guard *guard = allocate(sizeof(Guard));
     int node = slots(s, t, 2);
-    *guard = (Guard){kind, node, s->instance->slots, s->loop, borrowed, s->guards, NULL};
-    s->guards = guard;
+    *guard = (Guard){.kind = kind, .node = node, .boundary = s->instance->slots, .borrowed = borrowed};
+    open_guard(s, t, guard);
     Instruction *op = emit(s, t, ENTER_SCOPE, node, arg.slot, node + 1, kind);
     op->reasons = 1u << (kind == SCOPE_FUEL ? E_BUDGET : kind == SCOPE_AUTHORITY ? E_DENIED : E_MEMORY);
     if (placed_scope(kind)) op->reasons |= 1u << E_DENIED;
     fallible(s, op, ERROR);
+    watch_guard(s, guard);
 }
 
 static void enter_restrictions(Check *s, Scope *scope) {
@@ -877,8 +899,8 @@ static void install_scheduler(Check *s, Scope *scope, Ref count) {
     Guard *guard = allocate(sizeof(Guard));
     ThreadGroup *group = allocate(sizeof(ThreadGroup));
     group->needed = &b->runtime;
-    *guard = (Guard){.kind = SCOPE_SCHEDULER, .node = slot, .loop = s->loop, .outer = s->guards, .group = group};
-    s->guards = guard;
+    *guard = (Guard){.kind = SCOPE_SCHEDULER, .node = slot, .group = group};
+    open_guard(s, site, guard);
     unsigned stack = b->simulated_threads || (count.known && count.bits == 1) ? 0 : MAX_STACK;
     s->program->has_tasks = true;
     b->concurrent |= stack != 0;
@@ -892,6 +914,7 @@ static void install_scheduler(Check *s, Scope *scope, Ref count) {
     }
     op->reasons = (1u << E_MEMORY) | (1u << E_DENIED);
     fallible(s, op, ERROR);
+    watch_guard(s, guard);
 }
 
 void enter_context(Check *s) {
@@ -943,10 +966,31 @@ static void exit_guard(Check *s, Token *site, Guard *g) {
         emit(s, site, EXIT_SCOPE, g->node, 0, 0, g->kind);
         return;
     }
+    Label *handler = s->handler;
+    unsigned handled = s->handled;
+    s->handler = g->failed;
+    s->handled = g->handled;
     Opcode close = g->kind == SCOPE_SCHEDULER ? SCHED_CLOSE : GROUP_EXIT;
     Instruction *op = emit(s, site, close, g->node, g->node + 1, 0, 0);
     op->group = g->group;
     fallible(s, op, 0);
+    s->handler = handler;
+    s->handled = handled;
+}
+
+static void close_guard(Check *s, Token *site, Guard *g, bool exits) {
+    if (!exits) exit_guard(s, site, g);
+    s->guards = g->outer;
+    if (!g->failed) return;
+    s->handler = g->handler;
+    s->handled = g->handled;
+    Label *done = exits ? NULL : label();
+    if (done) jump(s, site, JUMP, 0, done);
+    bind_label(s, g->failed);
+    int scope = g->group ? g->node : 0;
+    emit(s, site, UNWIND_DUTIES, g->checkpoint, scope, scope ? scope + 1 : 0, 0)->group = g->group;
+    jump(s, site, PROPAGATE, 0, g->handler);
+    if (done) bind_label(s, done);
 }
 
 bool hold_thread(Check *s, Token *site, Ref handle) {
@@ -976,20 +1020,20 @@ bool thread_scope(Check *s, Node *n) {
     if (restricted_thread(s)) error(n->token, "thread.scope requires unrestricted thread creation");
     ThreadGroup *group = allocate(sizeof(ThreadGroup));
     int slot = slots(s, n->token, 2);
-    Guard guard = {.node = slot, .loop = s->loop, .outer = s->guards, .group = group};
-    s->guards = &guard;
+    Guard guard = {.node = slot, .group = group};
     Instance *fn = s->instance;
     Instruction *before = fn->last;
+    open_guard(s, n->token, &guard);
     Instruction *start = emit(s, n->token, GROUP_ENTER, slot, slot + 1, 0, 0);
     start->group = group;
+    watch_guard(s, &guard);
     bool exits = statement(s, n->a);
-    if (!exits) exit_guard(s, n->token, &guard);
-    s->guards = guard.outer;
+    close_guard(s, n->token, &guard, exits);
     Instruction **link = before ? &before->next : &fn->first;
     fn->last = before;
     while (*link) {
         Instruction *op = *link;
-        if ((op->op == GROUP_ENTER || op->op == GROUP_EXIT) && op->group == group) {
+        if ((op->op == GROUP_ENTER || op->op == GROUP_EXIT || duty_checkpoint(op)) && op->group == group) {
             if (!group->count) {
                 *link = op->next;
                 continue;
@@ -1087,9 +1131,8 @@ bool apply_context(Check *s, Node *n) {
     }
     while (s->guards != outer) {
         Guard *g = s->guards;
-        if (!exits) exit_guard(s, n->token, g);
+        close_guard(s, n->token, g, exits);
         if (g->borrowed) g->borrowed->borrowed = false;
-        s->guards = g->outer;
     }
     s->context = saved;
     s->profile = profile;

@@ -67,12 +67,12 @@ int rt_extend16(State *s, Value *dst, Value *src, Value *suffix) {
     return OK;
 }
 
-static bool print_text16_span(const unsigned char *text, size_t length) {
+static bool write_text16_span(int fd, const unsigned char *text, size_t length) {
     unsigned char buffer[256];
     size_t used = 0;
     for (size_t i = 0; i < length;) {
         if (used > sizeof(buffer) - 4) {
-            if (rt_output_zf(1, buffer, used) <= 0) return false;
+            if (rt_output_zf(fd, buffer, used) <= 0) return false;
             used = 0;
         }
         uint32_t scalar;
@@ -81,7 +81,15 @@ static bool print_text16_span(const unsigned char *text, size_t length) {
         used += encode_utf8(buffer + used, scalar);
         i += units;
     }
-    return !used || rt_output_zf(1, buffer, used) > 0;
+    return !used || rt_output_zf(fd, buffer, used) > 0;
+}
+
+static bool print_text16_span(const unsigned char *text, size_t length) {
+    return write_text16_span(1, text, length);
+}
+
+void rt_report_text16(const unsigned char *text, size_t length) {
+    write_text16_span(2, text, length);
 }
 
 int rt_print_native16(State *s, const unsigned char *text, size_t length) {

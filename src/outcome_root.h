@@ -18,7 +18,7 @@ typedef struct {
 } NativeRootAlternative;
 
 typedef struct {
-    uint32_t payload_bytes, stack_extra;
+    uint32_t payload_bytes, stack_extra, name_offset, name_length;
     uint16_t count;
     bool register_result;
     NativeRootAlternative alternatives[];

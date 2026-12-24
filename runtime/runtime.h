@@ -928,6 +928,7 @@ bool write_all(int fd, Value text);
 int rt_output_zf(int fd, const unsigned char *data, size_t length);
 int rt_print_whole(State *s, const unsigned char *header);
 int rt_print_native16(State *s, const unsigned char *text, size_t length);
+void rt_report_text16(const unsigned char *text, size_t length);
 #define NATIVE_TRIM_PROTO(suffix) \
 TextBytes rt_trim_native##suffix(const unsigned char *data, size_t length, unsigned op); \
 TextBytes rt_trim_set_native##suffix(const unsigned char *data, size_t length, \

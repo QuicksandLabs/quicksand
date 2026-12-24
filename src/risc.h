@@ -39,13 +39,14 @@ typedef struct Risc {
     Program *program;
     Buffer code, data, patches;
     Label writer, wide_writer, exit, decimal, real, failed, product;
+    Label report_decimal, report_real;
     Label search[2];
     Label *landing;
     struct RFunction *functions;
     struct RFailure *failures;
-    size_t startup_end, helper_start, globals_at;
+    size_t startup_end, helper_start, globals_at, payload_at;
     bool arm, aligned, writes, prints, prints_real, guard, recover, powers, scales;
-    bool searches[2], prints_wide;
+    bool searches[2], prints_wide, reports, reports_real;
 } Risc;
 
 static inline void r_word(Risc *e, uint32_t word) {
@@ -84,6 +85,7 @@ void r_checked(Risc *e, Operator op, RRegister dst, RRegister a, RRegister b, bo
 void r_step(Risc *e, RRegister dst, RRegister src, int delta);
 void r_shift(Risc *e, unsigned op, RRegister dst, RRegister src, unsigned n);
 void r_extend(Risc *e, RRegister dst, RRegister src, unsigned bits, bool uns);
+void r_field(Risc *e, RRegister dst, RRegister src, unsigned offset, unsigned bits, bool uns);
 void r_set(Risc *e, RCondition condition, RRegister dst, RRegister a, RRegister b);
 void r_memory(Risc *e, bool load, unsigned bytes, RRegister value, RRegister base, unsigned offset);
 void r_neon(Risc *e, RNeon op, unsigned dst, unsigned x, unsigned y);

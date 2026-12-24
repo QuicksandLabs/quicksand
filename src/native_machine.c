@@ -211,6 +211,7 @@ Ref comptime_value(Check *s, Node *n, Type expected) {
     evaluation.instance = &scratch;
     evaluation.handler = NULL;
     evaluation.handled = 0;
+    evaluation.outcomes = NULL;
     evaluation.comptime_budget = &budget;
     Ref result = value(&evaluation, n, expected);
     if (s->proving) s->proof_remaining = evaluation.proof_remaining;

@@ -10,14 +10,24 @@ _Noreturn void r_unsupported(Risc *e, Token *site, const char *feature) {
     error(site, "%s is unavailable on %s", feature, arch_name(e->program->arch));
 }
 
-Label *r_failure(Risc *e, Token *site, Reason reason) {
+static Label *failure_exit(Risc *e, RFailure exit) {
     RFailure *last = e->failures;
-    if (last && last->token == site && last->reason == reason && last->landing == e->landing)
-        return &last->label;
+    if (last && last->token == exit.token && last->reason == exit.reason && last->tag == exit.tag &&
+        last->landing == e->landing) return &last->label;
     RFailure *failure = allocate(sizeof(*failure));
-    *failure = (RFailure){.token = site, .reason = reason, .landing = e->landing, .next = last};
+    exit.landing = e->landing;
+    exit.next = last;
+    *failure = exit;
     e->failures = failure;
     return &failure->label;
+}
+
+Label *r_failure(Risc *e, Token *site, Reason reason) {
+    return failure_exit(e, (RFailure){.token = site, .reason = reason});
+}
+
+Label *r_typed_failure(Risc *e, Token *site, uint16_t tag) {
+    return failure_exit(e, (RFailure){.token = site, .tag = tag});
 }
 
 static bool scalar_word(Type type) {
@@ -49,12 +59,12 @@ static _Noreturn void indirect_call(Risc *e, Token *site, Type view) {
 static Record *flat_record(Type type) {
     type = unit_storage(type);
     Record *r = pointer_type(type) ? NULL : record(type);
-    if (!r || r->callable || r->view_of || r->capability || r->borrows || r->links || !r->flat || vector_type(type) ||
+    if (!r || r->callable || r->view_of || r->capability || r->links || !r->flat || vector_type(type) ||
         value_slots(type) < 1)
         return NULL;
     for (int k = 0; k < r->slots; ++k) {
         Type part = unit_storage(r->flat[k]);
-        if (part == UNION_SLOT || (!scalar_word(part) && !string(part))) return NULL;
+        if (part == UNION_SLOT || (!scalar_word(part) && !string(part) && !(pointer_type(part) && basic(part)))) return NULL;
     }
     return r;
 }
@@ -82,7 +92,7 @@ static void signature(Risc *e, Instance *i) {
     Function *fn = i->function;
     if (fn->receiver && fn->receiver->callable && fn->count && callable_view_rule(i->args[0]))
         indirect_call(e, fn->name, i->args[0]);
-    if (fn->stack || fn->heap || fn->recursion)
+    if (fn->stack || fn->recursion)
         r_unsupported(e, fn->name, "explicit resource limits");
     Record *result = flat_record(i->result);
     if (i->receiver_result ||
@@ -242,6 +252,10 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
     case LABEL: case JUMP: return;
     case IF_REASON: case IF_TAG: case CATCH: case PROPAGATE:
         e->recover = f->calls = f->handlers = true;
+        if (typed_outcome_payload(op)) {
+            r_observe_payload(e, f, op);
+            return;
+        }
         if (op->op != CATCH || !op->dst) return;
         pair = true;
         break;
@@ -250,6 +264,10 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         note(f, op->b);
         return;
     case FAIL:
+        if (typed_outcome_payload(op)) {
+            r_observe_payload(e, f, op);
+            return;
+        }
         if (!op->imm || op->imm >= R_COUNT || !!op->a != (op->imm == P_CUSTOM || op->imm == E_CUSTOM))
             r_unsupported(e, op->token, "this explicit failure");
         if (op->a || op->target) e->recover = true;

@@ -269,27 +269,6 @@ size_t layout_size(Type type, bool alignment) {
     return alignment ? r->alignment : r->bytes;
 }
 
-bool plain_outcome_payload(Type type) {
-    Type scalar = unit_storage(type);
-    if (integer(scalar) || floating(scalar) || unqualified(scalar) == BOOL) return true;
-    Record *r = record(type);
-    if (!r || r->quantity || r->view_of || r->tag_type || r->worker || r->task || r->capability ||
-        r->destroyers || r->constrained || r->invariants || vector_type(type)) return false;
-    value_slots(type);
-    for (int j = 0; j < r->count; ++j)
-        if (r->fields[j].shape || !plain_outcome_payload(r->fields[j].type)) return false;
-    return true;
-}
-
-OutcomePayload native_outcome_payload_layout(Type type) {
-    if (type == VOID || type == NEVER) return (OutcomePayload){0, 1};
-    Record *r = record(type);
-    if (r && type >= 256 && !r->count) return (OutcomePayload){0, 1};
-    size_t bytes = layout_size(type, false), align = layout_size(type, true);
-    if (bytes > UINT32_MAX || align > UINT32_MAX) fatal("typed outcome layout overflow");
-    return (OutcomePayload){(uint32_t)bytes, (uint32_t)align};
-}
-
 bool large_value(Type type) {
     if (vector_type(type)) return false;
     return (type & LIST) || table_type(type) || (string(type) && !text_view_type(type)) ||
@@ -706,6 +685,7 @@ Ref measure_value(Check *s, Node *n) {
         check.unevaluated = true;
         check.handler = NULL;
         check.handled = 0;
+        check.outcomes = NULL;
         Ref operand = value(&check, n->a, UNKNOWN);
         type = operand.type;
         shape = operand.shape;

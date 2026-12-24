@@ -1147,7 +1147,7 @@ print({i:i for i in 1..0}, {i for i in 1..0})
         self.output("""d = {"alpha":1, "beta":2}
 x = "ahpla"
 print(d.get(x[:]) ?? -1, d["__beta!"[2:6]] ?? -1)
-d["xabex"[1:-1]] = 3
+d[copy("xabex"[1:-1])] = 3
 print(d["abe"], d)
 """, '-1 2\n3 {alpha: 1, beta: 2, abe: 3}\n')
 

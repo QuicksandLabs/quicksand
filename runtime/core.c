@@ -81,11 +81,30 @@ typedef struct {
     size_t length;
 } ReasonText;
 
+typedef struct {
+    size_t absent;
+#define REASON_NAME(reason, name) struct { size_t length; char text[(sizeof(name) + 7) & ~(size_t)7]; } reason;
+    REASON_NAMES(REASON_NAME)
+#undef REASON_NAME
+} ReasonNames;
+
+static const ReasonNames reason_names = {
+#define REASON_NAME(reason, name) .reason = {sizeof(name) - 1, name},
+    REASON_NAMES(REASON_NAME)
+#undef REASON_NAME
+};
+
+static const uint16_t reason_places[R_COUNT] = {
+#define REASON_NAME(reason, name) [reason] = offsetof(ReasonNames, reason),
+    REASON_NAMES(REASON_NAME)
+#undef REASON_NAME
+};
+_Static_assert(offsetof(ReasonNames, P_OVERFLOW.text) == offsetof(ReasonNames, P_OVERFLOW) + TEXT_PREFIX,
+               "a built-in failure name has a whole string header");
+
 static __attribute__((noinline)) ReasonText reason_text(unsigned problem) {
-    const char *text = reason_name(problem);
-    size_t length = 0;
-    while (text[length]) ++length;
-    return (ReasonText){text, length};
+    const unsigned char *header = (const unsigned char *)&reason_names + reason_places[problem];
+    return (ReasonText){(const char *)header + TEXT_PREFIX, whole_text_length(header)};
 }
 
 __attribute__((noinline)) Value rt_reason_view(unsigned problem, const ReasonPayload *payload) {
