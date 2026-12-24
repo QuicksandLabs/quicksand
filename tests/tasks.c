@@ -825,7 +825,7 @@ static void check_native_outcomes(State *s, unsigned workers, Duty *node) {
             assert(cells[0] == (int32_t)(j + 100) && cells[1] == (int32_t)(j + 101));
             rt_drop_unique_packed(&value);
         } else {
-            rt_release_reason_owned_native(&s->reason);
+            rt_release_reason_owned_list_native(&s->reason);
             s->reason = (ReasonPayload){0};
         }
         rt_catch_discard(s);

@@ -34,11 +34,6 @@ void release(Value v) {
     reclaim(p);
 }
 
-static inline __attribute__((always_inline)) void release_legacy_reason(const ReasonPayload *reason) {
-    if (reason->view_owner) release((Value){.owner = reason->view_owner});
-    else if (!reason->form && reason->count_or_owned) release_whole_text((unsigned char *)reason->address);
-}
-
 __attribute__((noinline)) void rt_release_reason_payload(const ReasonPayload *reason) {
     release_legacy_reason(reason);
 }
@@ -48,11 +43,11 @@ void rt_release_reason_owned_native(const ReasonPayload *reason) {
         release_legacy_reason(reason);
         return;
     }
-    drop_native_outcome_fields(*reason, release_unique_whole_text, release_unique_packed);
+    drop_native_text_fields(*reason, release_unique_whole_text);
 }
 
 void rt_release_reason_native_only(const ReasonPayload *reason) {
-    if (reason->form == REASON_NATIVE) drop_native_outcome_fields(*reason, release_unique_whole_text, release_unique_packed);
+    if (reason->form == REASON_NATIVE) drop_native_text_fields(*reason, release_unique_whole_text);
 }
 
 // Linked only when the final image cannot produce a custom outcome.

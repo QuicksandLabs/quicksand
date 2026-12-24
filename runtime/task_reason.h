@@ -4,6 +4,11 @@
 #include "runtime.h"
 #include "native_outcome.h"
 
+static inline __attribute__((always_inline)) void release_legacy_reason(const ReasonPayload *reason) {
+    if (reason->view_owner) release((Value){.owner = reason->view_owner});
+    else if (!reason->form && reason->count_or_owned) release_whole_text((unsigned char *)reason->address);
+}
+
 static inline ReasonPayload reason_header_payload(const unsigned char *header, bool owned) {
     return (ReasonPayload){.address = header, .count_or_owned = header && owned};
 }
@@ -69,6 +74,20 @@ static inline bool take_native_text_field(ReasonPayload reason, unsigned offset,
     return take_native_outcome_field(reason, offset, out, WHOLE_SLOT_SIZE);
 }
 
+static inline void drop_native_text_fields(ReasonPayload reason, void (*drop)(unsigned char *)) {
+    const NativeDiagnosticPacket *packet = native_reason_packet(reason);
+    const NativeDiagnosticAlternative *item = packet->alternative;
+    const unsigned char *base = (const unsigned char *)native_diagnostic_plan(item);
+    const NativeDiagnosticField *fields = (const NativeDiagnosticField *)(const void *)(base + item->fields_offset);
+    for (unsigned k = 0; k < item->fields; ++k) {
+        NativeDiagnosticField f = fields[k];
+        if (f.drop_kind != NATIVE_DIAGNOSTIC_DROP_TEXT) continue;
+        unsigned char *header;
+        __builtin_memcpy(&header, packet->data + f.offset, WHOLE_SLOT_SIZE);
+        drop(header);
+    }
+}
+
 static inline __attribute__((always_inline)) void drop_native_outcome_fields(ReasonPayload reason, void (*drop_text)(unsigned char *),
                                                void (*drop_list)(PackedList)) {
     const NativeDiagnosticPacket *packet = native_reason_packet(reason);
@@ -81,7 +100,7 @@ static inline __attribute__((always_inline)) void drop_native_outcome_fields(Rea
             unsigned char *header;
             __builtin_memcpy(&header, packet->data + f.offset, WHOLE_SLOT_SIZE);
             drop_text(header);
-        } else if (f.drop_kind == NATIVE_DIAGNOSTIC_DROP_LIST) {
+        } else if (drop_list && f.drop_kind == NATIVE_DIAGNOSTIC_DROP_LIST) {
             PackedList list;
             __builtin_memcpy(&list, packet->data + f.offset, sizeof(list));
             drop_list(list);

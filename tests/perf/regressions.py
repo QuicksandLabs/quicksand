@@ -141,6 +141,38 @@ apply(sched=Scheduler()) {
 }
 print(total)
 """),
+        "native-owned-list-outcome": Case("""
+struct Bad { list(int) data; int code }
+noinline worker(int n) {
+    if n%2==0 {return err(Bad([n,n+1,n+2],n))}
+    return n
+}
+int64 total=0
+n=read_int(stdin)
+apply(sched=Scheduler()) {
+    for i in 1..n {
+        a=spawn worker(i)
+        match await a {ok(v)=>total+=(int64)v err(Bad b)=>total+=(int64)sum(b.data)+(int64)b.code err(_)=>total-=1}
+    }
+}
+print(total)
+""", f"{loops*(loops+1)//2+3*(loops//2)*(loops//2+2)}\n".encode(),
+             f"{loops}\n".encode(), reference_source="""
+struct Bad { int code }
+noinline worker(int n) {
+    if n%2==0 {return err(Bad(n))}
+    return n
+}
+int64 total=0
+n=read_int(stdin)
+apply(sched=Scheduler()) {
+    for i in 1..n {
+        a=spawn worker(i)
+        match await a {ok(v)=>total+=(int64)v err(Bad b)=>{data=[b.code,b.code+1,b.code+2];total+=(int64)sum(data)+(int64)b.code} err(_)=>total-=1}
+    }
+}
+print(total)
+"""),
         "native-static-typed-task-outcome": Case("""
 struct Bad { str message; int code }
 noinline worker(int n) {

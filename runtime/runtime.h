@@ -600,6 +600,8 @@ void release_rows(Allocation *p, const RowLayout *layout);
 void rt_release_reason_payload(const ReasonPayload *reason);
 void rt_release_reason_owned_native(const ReasonPayload *reason);
 void rt_release_reason_native_only(const ReasonPayload *reason);
+void rt_release_reason_owned_list_native(const ReasonPayload *reason);
+void rt_release_reason_list_native_only(const ReasonPayload *reason);
 #define release_reason_payload rt_release_reason_payload
 static inline void replace_reason_payload(ReasonPayload *slot, ReasonPayload reason) {
     release_reason_payload(slot);

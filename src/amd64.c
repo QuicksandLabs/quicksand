@@ -215,7 +215,9 @@ static unsigned *reason_redirects(Program *program, const RuntimeImage *image, c
     const unsigned pairs[][2] = {
         {rt_fail_code, !native && codes ? rt_fail_code_only : rt_fail_code},
         {rt_release_reason_payload, program->has_owned_native_outcomes ?
-            (!external && !generic && !owned_header ? rt_release_reason_native_only : rt_release_reason_owned_native) :
+            (!external && !generic && !owned_header ?
+                (program->has_native_list_outcomes ? rt_release_reason_list_native_only : rt_release_reason_native_only) :
+                (program->has_native_list_outcomes ? rt_release_reason_owned_list_native : rt_release_reason_owned_native)) :
             native && (external || generic) ? rt_release_reason_payload :
             owned_header ? rt_release_reason_header : rt_release_reason_code},
         {rt_reason_view, native ? rt_reason_view_native_checked : codes ? rt_reason_view_code : rt_reason_view_header},
@@ -5773,7 +5775,7 @@ static void launch(Encoder *e, Instance *i, Program *p, Label *reset) {
         encode(e, 0x4c, 0x8d, 0x0d);
         patch(e)->label = e->resolve_cpu;
     } else if (e->reads_cpu) encode(e, 0x45, 0x31, 0xc9);
-    helper(e, controlled ? trial_helper(e) : typed_root ? rt_typed_launch :
+    helper(e, controlled ? trial_helper(e) : typed_root ? (p->has_native_list_outcomes ? rt_typed_list_launch : rt_typed_launch) :
               launch_helper(e, i == p->main && i->typed_plain_packet));
     encode(e, 0x09, 0xc3);
     if (!controlled && cover_detailed(p)) {
@@ -6029,7 +6031,8 @@ Buffer executable(Program *p) {
     }
     const RuntimeImage *image = runtime_image(&e);
     if (cover_detailed(p) && e.cpu >= 3 && image->avx2[rt_cover_record]) e.features |= ISA_AVX2;
-    unsigned entry_helper = p->main && (typed_outcome_return(p->main) || p->main->diagnostic_result_stride) ? rt_typed_launch :
+    unsigned entry_helper = p->main && (typed_outcome_return(p->main) || p->main->diagnostic_result_stride) ?
+                            (p->has_native_list_outcomes ? rt_typed_list_launch : rt_typed_launch) :
                             p->trials ? trial_helper(&e) : launch_helper(&e, p->main && p->main->typed_plain_packet);
     unsigned slots = trial_slots(p, p->coverage ? cover_slots(p) : p->cpu_tables);
     unsigned start_helper = slots ? rt_target_startup : rt_startup;

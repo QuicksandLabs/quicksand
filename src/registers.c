@@ -11376,7 +11376,8 @@ void select_native_outcome_text_modes(Program *program) {
         }
     for (struct OutcomeTextLayout *layout = layouts; layout; layout = layout->next)
         for (int j = 0; j < layout->record->slots; ++j)
-            if (native_outcome_scalar_list(layout->record->flat[j])) program->has_owned_native_outcomes = true;
+            if (native_outcome_scalar_list(layout->record->flat[j]))
+                program->has_owned_native_outcomes = program->has_native_list_outcomes = true;
     for (OutcomeTextProof *proof = proofs; proof; proof = proof->next) {
         Instance *i = proof->instance;
         TextOrigin *groups = proof->groups;
