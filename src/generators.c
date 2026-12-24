@@ -650,7 +650,7 @@ static void yielding_body(Node *n, unsigned depth) {
     for (; n; n = n->next) {
         if (depth > MAX_DEPTH) error(n->token, "generator function too deeply nested");
         switch (n->kind) {
-        case APPLY: case THREAD_SCOPE: case TRANSACTION_BODY: case PARALLEL_LOOP: case SPAWN: case AWAIT:
+        case THREAD_SCOPE: case TRANSACTION_BODY: case PARALLEL_LOOP: case SPAWN: case AWAIT:
         case GOTO: case GOTO_LABEL: case BECOME: case ATOMIC_DECL:
             unsupported(n->token, "this statement inside a generator function driven by a for loop");
         case LAMBDA: continue;
@@ -1197,7 +1197,7 @@ static void paused_body(Node *n, unsigned depth) {
     for (; n; n = n->next) {
         if (depth > MAX_DEPTH) error(n->token, "generator function too deeply nested");
         switch (n->kind) {
-        case APPLY: case THREAD_SCOPE: case TRANSACTION_BODY: case PARALLEL_LOOP: case SPAWN: case AWAIT:
+        case THREAD_SCOPE: case TRANSACTION_BODY: case PARALLEL_LOOP: case SPAWN: case AWAIT:
         case GOTO: case GOTO_LABEL: case BECOME: case ATOMIC_DECL: case HOIST:
             unsupported(n->token, "this statement inside a stored generator");
         case EACH:
