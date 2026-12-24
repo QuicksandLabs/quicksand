@@ -23,10 +23,10 @@ enum { PRINCIPAL_DEPTH = 64, INLINE_LOCALS = 8 };
 
 typedef struct FlowBinding {
     Token *name;
-    unsigned type;
+    unsigned type, iteration_source; // term ID plus one; zero for ordinary bindings
     const struct FlowBinding *previous;
     Node *constant;
-    bool writable, table_value, fixed, fuel;
+    bool writable, table_value, fixed, fuel, text_readonly;
     uint8_t output;
     Type atomic;
 } FlowBinding;
@@ -1148,7 +1148,8 @@ static unsigned principal_element(Inference *s, const PrincipalScope *scope, Nod
 }
 
 static const FlowBinding *principal_iteration_bindings(Inference *s, const PrincipalScope *scope,
-                                                       unsigned item, Token *first, Node *extra, bool write_value, bool copy_values) {
+                                                       unsigned item, Token *first, Node *extra, bool write_value, bool copy_values,
+                                                       TypeTermId iteration_source) {
     TypeTermId types[MAX_ARGS];
     Token *names[MAX_ARGS] = {first};
     unsigned count = 1;
@@ -1170,9 +1171,10 @@ static const FlowBinding *principal_iteration_bindings(Inference *s, const Princ
             unsupported(name, "this iteration binding in principal inference");
         FlowBinding *binding = allocate(sizeof(*binding));
         bool table_value = write_value && j == 1;
-        bool writable = (table_value || copy_values) && !constant_name(name);
+        bool writable = (table_value || copy_values || iteration_source) && !constant_name(name);
         *binding = (FlowBinding){.name = name, .type = types[j], .previous = locals,
-                                 .writable = writable, .table_value = table_value};
+                                 .writable = writable, .table_value = table_value,
+                                 .iteration_source = iteration_source};
         locals = binding;
     }
     return locals;
@@ -1187,7 +1189,7 @@ static unsigned principal_generator(Inference *s, const PrincipalScope *scope, N
     for (;;) {
         if (depth >= PRINCIPAL_DEPTH) error(clause->token, "principal inference nesting limit reached");
         unsigned item = principal_element(s, &body, clause->b, clause->d, depth);
-        body.locals = principal_iteration_bindings(s, &body, item, clause->name, clause->d, false, false);
+        body.locals = principal_iteration_bindings(s, &body, item, clause->name, clause->d, false, false, 0);
         if (clause->c) {
             unsigned filter = expression_type(s, &body, clause->c, depth + 1);
             type_require_subtype(s->solver, filter, type_boolean(), clause->c->token);
@@ -3064,7 +3066,8 @@ static ResultFlow collect_flow_inner(const FlowDriver *driver, void *driver_stat
             }
             FlowBinding *entry = count < INLINE_LOCALS ? &locals[count++] : allocate(sizeof(*entry));
             *entry = (FlowBinding){.name = name, .type = type, .previous = bindings, .writable = (n->mode == 0 || n->mode == 2) && !constant_name(name),
-                                   .constant = n->mode != 2 && (!n->type || n->type == I32) ? n->b : NULL};
+                                    .constant = n->mode != 2 && (!n->type || n->type == I32) ? n->b : NULL,
+                                   .text_readonly = n->type && !n->text_access};
             bindings = entry;
         } else if (((n->kind == ASSIGN && !n->mode && !n->type && !n->name && !n->bound) || n->kind == UPDATE) &&
                    (n->a->kind == INDEX || n->a->kind == FIELD || n->a->kind == DEREFERENCE) &&
@@ -3157,7 +3160,7 @@ static ResultFlow collect_flow_inner(const FlowDriver *driver, void *driver_stat
                           reverse_iterator_expression(n->b);
             FlowBinding entry = {.name = name, .type = item, .previous = bindings,
                 .writable = copied && !function->parallel && !constant_name(name)};
-            const FlowBinding *scope = n->a ? driver->bind_iteration(driver_state, bindings, item, n) :
+            const FlowBinding *scope = driver->bind_iteration ? driver->bind_iteration(driver_state, bindings, item, n) :
                                             is(name, "_") ? bindings : &entry;
             ResultFlow loop = driver->loop_body ? driver->loop_body(driver_state, scope, n->d->a, depth + 1, loops + 1) :
                                                   collect_flow(driver, driver_state, function, scope, n->d->a, depth + 1, loops + 1);
@@ -3402,8 +3405,30 @@ static const FlowBinding *symbolic_bind_iteration(void *state, const FlowBinding
         write_value = owner && owner->writable && !owner->table_value;
     }
     bool copied = !scope.function->parallel &&
-                  (loop->b->kind == GENERATOR || reverse_iterator_expression(loop->b));
-    return principal_iteration_bindings(s->inference, &scope, item, loop->name, loop->a, write_value, copied);
+                  (loop->b->kind == RANGE || loop->b->kind == GENERATOR || reverse_iterator_expression(loop->b));
+    TypeTermId iteration_source = 0;
+    if (!scope.function->parallel && loop->b->kind == IDENT) {
+        const FlowBinding *owner = local_binding(bindings, loop->b->token);
+        int parameter = scope_parameter(scope.function, loop->b->token);
+        if (owner || parameter >= 0) {
+            TypeTermId source = owner ? owner->type : scope.parameters[parameter];
+            const TypeTerm *shape = type_term(s->inference->solver, source);
+            // Mere read iteration must never force a structural callable
+            // or other open list to materialize a concrete layout.
+            Type concrete = (shape->kind == ATOM_SHAPE || shape->kind == TEXT_CAPACITY_SHAPE) ?
+                shape->atom : UNKNOWN;
+            bool read_only_text = owner ? owner->text_readonly :
+                (string(scope.function->params[parameter].type) && !scope.function->params[parameter].text_access);
+            if (shape->kind == GENERATOR_SHAPE) copied = true;
+            else if (!loop->a && principal_writable_root(&scope, loop->b) &&
+                (shape->kind == LIST_SHAPE || type_plain_list(concrete) ||
+                 (!read_only_text && ((string(concrete) && !text_view_type(concrete)) ||
+                                      (!concrete && shape->kind == VARIABLE_SHAPE)))))
+                iteration_source = source + 1;
+        }
+    }
+    return principal_iteration_bindings(s->inference, &scope, item, loop->name, loop->a,
+                                        write_value, copied, iteration_source);
 }
 
 static bool symbolic_loop_bound(void *state, const FlowBinding *bindings, Node *n, unsigned depth) {
@@ -3578,8 +3603,11 @@ static bool symbolic_parameter_storage(void *state, Token *site, FlowBinding *bi
 
 static bool symbolic_store(void *state, unsigned src, const FlowBinding *storage, Token *site) {
     SymbolicDriver *s = state;
-    if (storage->table_value) type_effect_add(s->inference->solver, s->scope.effects, 0, true);
+    if (storage->table_value || storage->iteration_source)
+        type_effect_add(s->inference->solver, s->scope.effects, 0, true);
     TypeSolver *solver = s->inference->solver;
+    if (storage->iteration_source)
+        (void)type_iteration_write_operation(solver, storage->iteration_source - 1, s->scope.effects, s->scope.function->module, site);
     quantity_conversion_effect(solver, src, storage->type, s->scope.effects);
     const TypeTerm *type = type_term(solver, storage->type);
     if (type->kind == TEXT_CAPACITY_SHAPE || (type->kind == LIST_SHAPE && type->count)) {
@@ -3596,6 +3624,12 @@ static bool symbolic_update(void *state, const FlowBinding *locals, Node *n, uns
     SymbolicDriver *s = state;
     PrincipalScope scope = s->scope;
     scope.locals = locals;
+    const FlowBinding *binding = local_binding(locals, n->a->token);
+    if (binding && binding->iteration_source) {
+        (void)type_iteration_write_operation(s->inference->solver, binding->iteration_source - 1, scope.effects,
+                                             scope.function->module, n->token);
+        type_effect_add(s->inference->solver, scope.effects, 0, true);
+    }
     const TypeTerm *target = type_term(s->inference->solver, storage);
     if (target->kind == TEXT_CAPACITY_SHAPE || (target->kind == LIST_SHAPE && target->count))
         error(n->token, "a fixed collection cannot change size");
@@ -3664,6 +3698,9 @@ static bool symbolic_write_place_mode(void *state, const FlowBinding *locals, No
         const FlowBinding *local = local_binding(locals, root->token);
         if (local && local->table_value)
             unsupported(root->token, "this nested write into an iterated dictionary value in principal inference");
+        if (local && local->iteration_source)
+            (void)type_iteration_write_operation(s->inference->solver, local->iteration_source - 1, scope.effects,
+                                                 scope.function->module, n->token);
         FlowBinding receiver_field;
         bool implicit_field = !local && scope_parameter(scope.function, root->token) < 0 &&
                               symbolic_receiver_storage(s, root->token, &receiver_field);
@@ -5234,7 +5271,7 @@ void principal_type(Program *p, const char *name) {
         const char *kind = op->intrinsic_call ? "intrinsic" : op->method ? "method" : op->text_conversion ? "text conversion" : op->cast_target ? "cast" : op->formatting ? "format" :
                            op->range ? "range" : op->address ? "borrow" : op->predicate_join ? "predicate" :
                            op->join_predicate ? "conditional join" : op->contextual_join ? "contextual join" : (op->generator_sum || op->list_sum) ? "reduction" :
-                           op->prefetch ? "prefetch constraint" : op->stream_store ? "stream storage constraint" : op->disjoint ? "disjoint pointer constraint" : op->label_count ? "goto selector" : op->nullable_choice ? "nullable storage choice" : op->link_presence ? "linked pointer presence proof" : op->quantity_conversion ? "unit conversion" : "operator";
+                           op->prefetch ? "prefetch constraint" : op->stream_store ? "stream storage constraint" : op->iteration_write ? "iteration write constraint" : op->disjoint ? "disjoint pointer constraint" : op->label_count ? "goto selector" : op->nullable_choice ? "nullable storage choice" : op->link_presence ? "linked pointer presence proof" : op->quantity_conversion ? "unit conversion" : "operator";
         const char *label_text = op->method ? op->method->text : op->cast_target ? type_string(op->cast_target) : op->quantity_conversion ? unit_name(op->quantity_unit) : op->site->text;
         printf("  %s %s (", kind, label_text);
         print_shape(s, op->left);

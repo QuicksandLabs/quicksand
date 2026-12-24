@@ -854,6 +854,13 @@ TypeTermId type_stream_operation(TypeSolver *s, TypeTermId base, Module *module,
     return result;
 }
 
+TypeTermId type_iteration_write_operation(TypeSolver *s, TypeTermId base, EffectRowId effects, Module *module, Token *site) {
+    TypeTermId result = type_operator(s, POS, base, 0, false, module, site);
+    s->last_operation->iteration_write = true;
+    type_operator_effect_row(s, effects);
+    return result;
+}
+
 TypeTermId type_prefetch_operation(TypeSolver *s, TypeTermId base, TypeTermId index, bool indexed,
                                       TypeTermId locality, bool has_locality, EffectRowId effects,
                                       Module *module, Token *site) {
@@ -1425,6 +1432,12 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
         if (linked_pointer(left) || linked_pointer(right)) unsupported(op->site, "disjoint on linked graphs");
         return BOOL;
     }
+    if (op->iteration_write) {
+        if (string(left) && !text_view_type(left)) return VOID;
+        if (!type_plain_list(left) || text_view_type(element(left)) || linear(element(left)))
+            error(op->site, "iteration write requires mutable ordinary list or whole-string elements in principal inference");
+        return VOID;
+    }
     if (op->stream_store) {
         if (!stream_type(left))
             error(op->site, "stream requires a list of 32-bit or 64-bit integers or floats");
@@ -1621,7 +1634,7 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
 }
 
 static Function *body_operator_candidate(const TypeSolver *s, const TypeOperation *op, Type *arguments) {
-    if (op->method || op->index_read || op->index_write || op->cast_target || op->formatting || op->range || op->address || op->predicate_join || op->generator_sum || op->list_sum || op->prefetch || op->stream_store || op->disjoint || op->label_count || op->nullable_choice || op->link_presence || op->quantity_conversion || op->contextual_join || op->intrinsic_call) return NULL;
+    if (op->method || op->index_read || op->index_write || op->cast_target || op->formatting || op->range || op->address || op->predicate_join || op->generator_sum || op->list_sum || op->prefetch || op->stream_store || op->iteration_write || op->disjoint || op->label_count || op->nullable_choice || op->link_presence || op->quantity_conversion || op->contextual_join || op->intrinsic_call) return NULL;
     Type left = type_single_atom(s, op->left);
     Type right = op->binary ? type_single_atom(s, op->right) : UNKNOWN;
     left = refined_value((Ref){.type = left}).type;
@@ -1819,6 +1832,11 @@ static bool solve_operations(TypeSolver *s, bool provisional) {
         if (!result) {
             if (solve_operator_body(s, op)) return true;
             continue;
+        }
+        if (op->iteration_write && op->has_evaluation) {
+            Type source = type_single_atom(s, op->left);
+            if (string(source) && unqualified(source) != STR)
+                type_reason_defer(s, op->evaluation, 1u << E_ENCODING);
         }
         if (op->intrinsic_call && op->has_evaluation && result != NEVER) {
             Type operands = UNKNOWN;

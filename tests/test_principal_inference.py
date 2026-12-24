@@ -92,6 +92,39 @@ print(narrow("a\nb"),wide("a\u{2028}b"),raw("a,b"),sliced("xa\nb"),empty([]),set
         self.assertIn(b"at most one positional argument", self.report(
             'bad(list(str) xs) { return xs.join(",", "|") }',"bad",1).stderr)
 
+    def test_iteration_writes_constrain_existing_storage_and_cursor_values(self):
+        source = """
+change(int n) {
+    xs=[i for i in 1..n]
+    for x in xs { x*=2 }
+    for x in xs { x=x+1 }
+    return xs
+}
+scan() heap(0,static) {
+    g=(n*2 for n in 1..6 if n%2==0)
+    seen=0
+    for v in g { v+=1; seen+=v }
+    return seen+(g.next() ?? 0)
+}
+next_word(word) { for x in word { x++ }; return word }
+upgrade(mutable(ascii) word) { for x in word { x++ }; return word }
+s="abcd"
+r=s[:]
+mutable(ascii) a="xyz"
+print(change(4),scan(),next_word(copy(r)),upgrade(a),s,r,a)
+"""
+        self.source(source)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"[3, 5, 7, 9] 27 bcde yz{ abcd abcd xyz\n")
+        self.command("build","--no-type-seed","--no-cache")
+        reference=(self.work/"main").read_bytes()
+        self.command("build","--require-algebraic-result","--no-cache")
+        self.assertEqual(reference,(self.work/"main").read_bytes())
+        self.assertIn(b"store ",self.report(source,"change").stdout)
+        self.source('bad(word) { for x in word { x++ }; return word }\ns="abc"\nprint(bad(s[:]))')
+        self.command("check","--require-algebraic-result",status=1)
+        self.source('bad() { let xs=[1,2]; for x in xs { x++ }; return xs }\nprint(bad())')
+        self.command("check","--require-algebraic-result",status=1)
+
     def test_long_binary_spine_preserves_left_to_right_constraints(self):
         count=64
         params=", ".join(f"int x{i}" for i in range(count))
