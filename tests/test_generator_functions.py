@@ -13,6 +13,22 @@ countdown(int n) {
 
 
 class GeneratorFunctions(CompilerCase):
+    def test_early_return_keeps_the_callers_scopes(self):
+        self.output("""
+gen(int n) {
+    perform Yield(1)
+    if (n > 0) { return }
+    perform Yield(2)
+}
+apply (budget = Fuel(1000)) {
+    for x in gen(1) { print(x) }
+    mut t = 0
+    for i in 0..100 { t += i }
+    print(t)
+}
+print("end")
+""", "1\n5050\nend\n")
+
     def test_for_loop_handles_yield_from_a_named_function(self):
         self.output("""
 evens(list(int) nums) {

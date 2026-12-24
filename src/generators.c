@@ -758,6 +758,7 @@ void drive_generator(Check *s, Node *call, Function *f, YieldLoop *y) {
     if (!y->caller) y->caller = s;
     y->function = f;
     y->end = label();
+    y->guards = s->guards;
     if (!y->exit) y->exit = y->end;
     y->outer = s->yielding;
     g.yielding = y;
@@ -998,7 +999,7 @@ bool generator_return(Check *s, Node *n) {
     if (n->kind == BECOME || n->a) error(n->token, "a generator function driven by a for loop returns no value");
     for (Variable *v = s->vars; v; v = v->next)
         if (linear(v->ref.type)) emit(s, n->token, END_BINDING, v->ref.slot, 0, 0, 0);
-    if (s->guards) leave_context(s, n->token, true);
+    leave_guards(s, n->token, s->yielding->guards);
     jump(s, n->token, JUMP, 0, s->yielding->end);
     return true;
 }

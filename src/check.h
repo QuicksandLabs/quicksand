@@ -122,6 +122,7 @@ typedef struct YieldLoop {
     Node *loop;
     Function *function;
     Label *end, *exit;
+    struct Guard *guards;
     Type item;
     bool typed;
     struct YieldLoop *outer;
