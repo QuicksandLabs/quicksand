@@ -91,6 +91,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     Node *body = function_body(program, f);
     instance->seed_result = UNKNOWN;
     instance->principal_gap = NULL;
+    PrincipalThreadSeed thread_seed = {0};
     if (declared) {
         instance->result = declared;
         if (program->explain_type_seed) instance->principal_gap = "explicitly declared result, not inferred";
@@ -98,9 +99,9 @@ static void lower_body(Program *program, Instance *instance, int depth) {
                (!program->skip_type_seed || program->explain_type_seed)) {
         bool recursive = false;
         instance->seed_result = principal_result_seed(program, f, instance->args, type_arguments(instance), instance->context, &recursive,
-            program->explain_type_seed ? &instance->principal_gap : NULL);
+            program->explain_type_seed ? &instance->principal_gap : NULL, &thread_seed);
         if (instance->seed_result) instance->result = instance->seed_result;
-        else if (program->require_algebraic_result)
+        else if (program->require_algebraic_result && !thread_seed.worker)
             error(f->name, "unresolved algebraic result for '%s': %s", f->name->text,
                   instance->principal_gap ? instance->principal_gap : "no principal representation");
     } else if (program->explain_type_seed) {
@@ -207,6 +208,23 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     if (!declared) {
         Type checked = state.return_bounds.representation ? state.return_bounds.representation :
             state.bare_return || !complete ? VOID : NEVER;
+        if (thread_seed.worker) {
+            // The solver supplied the exact invariant worker signature.
+            // The nominal handle record is interned only when this body
+            // actually specializes that worker; verify its identity now.
+            Record *handle = record(checked);
+            Instance *worker = handle ? handle->worker : NULL;
+            if (worker && !handle->scoped_worker && worker->function == thread_seed.worker &&
+                worker->result == thread_seed.result && worker->profile == instance->profile &&
+                !worker->context && !worker->borrow_layout && !worker->mock_contract &&
+                (unsigned)worker->function->count == thread_seed.count &&
+                (!thread_seed.count || !memcmp(worker->args, thread_seed.args, thread_seed.count * sizeof(Type))))
+                instance->seed_result = checked;
+            else {
+                instance->principal_gap = "principal thread signature did not match the actual worker specialization";
+                if (program->require_algebraic_result) error(f->name, "%s", instance->principal_gap);
+            }
+        }
         // Index-pointer representation is still chosen by the native borrow
         // checker; it is not a difference in the source-level pointee type.
         if (pointer_type(instance->seed_result) && pointer_type(checked) &&
@@ -348,7 +366,7 @@ Instance *specialize_layout(Program *program, Function *f, Type *args, int depth
             if (!i->result && !program->skip_type_seed) {
                 bool recursive = false;
                 Type seed = principal_result_seed(program, f, i->args, type_arguments(i), i->context, &recursive,
-                    program->explain_type_seed ? &i->principal_gap : NULL);
+                    program->explain_type_seed ? &i->principal_gap : NULL, NULL);
                 if (recursive) i->result = i->seed_result = seed;
             }
             if (!i->result) error(f->name, "recursive result is unresolved, annotate '%s'", f->name->text);

@@ -539,4 +539,34 @@ theorem partialVariantJoinCompletion {α : Type} {n : Nat}
         have eq := compatible i a b hl hb
         exact (joined i a (by simp [JoinArguments, hl])).trans eq
 
+/-- A worker handle's nominal identity includes the specialized function,
+argument layout, profile and scope. Its successful result type alone
+cannot name that handle. The C compiler checks the solved signature against
+the actual interned worker before publishing a principal thread result. -/
+structure WorkerSignature (α : Type) where
+  function : Nat
+  arguments : List α
+  result : α
+  profile : Nat
+  stackScope : Bool
+
+/-- Exact signature checks select the same worker when the specialization
+registry interns each admitted key exactly once. This is a model of the
+nominal witness check, not a proof of registry interning or C refinement. -/
+theorem checkedThreadWitnessUnique {α : Type} (registry : Nat → WorkerSignature α)
+    (interned : ∀ a b, registry a = registry b → a = b)
+    (plan : WorkerSignature α) (a b : Nat)
+    (first : registry a = plan) (second : registry b = plan) : a = b :=
+  interned a b (first.trans second.symm)
+
+theorem differentWorkersNotSameHandle {α : Type} (a b : WorkerSignature α)
+    (distinct : a.function ≠ b.function) : a ≠ b := by
+  intro same
+  exact distinct (congrArg WorkerSignature.function same)
+
+theorem differentWorkerArgumentsNotSameHandle {α : Type} (a b : WorkerSignature α)
+    (distinct : a.arguments ≠ b.arguments) : a ≠ b := by
+  intro same
+  exact distinct (congrArg WorkerSignature.arguments same)
+
 end Quicksand.PrincipalConstraints

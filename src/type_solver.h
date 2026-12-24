@@ -32,9 +32,9 @@ typedef struct {
     union { Token *field; const TypeCallArgument *call_arguments; };
     union { Node *literal; Token *const *tuple_names; };
     Module *scope;
-    const struct TypeRule *rule;
+    union { const struct TypeRule *rule; Function *thread_worker; };
     bool writable, fresh, dictionary, flat, member, indexed, integer_index, write_value, fixed_scalar, call_application, borrow_index, exact_result, view_contract, literal_context;
-    bool nominal_join : 1, partial_application : 1, union_argument : 1;
+    bool nominal_join : 1, partial_application : 1, union_argument : 1, thread_global_atomics : 1;
 } TypeTerm;
 
 static inline const TypeTermId *type_arguments_of(const TypeTerm *term) {
@@ -188,6 +188,12 @@ TypeTermId type_fixed_text(TypeSolver *s, Type type, TypeTermId capacity, Token 
 TypeTermId type_iterable_shape(TypeSolver *s, TypeTermId element, EffectRowId effects, bool generator, Token *site);
 TypeTermId type_task_shape(TypeSolver *s, TypeTermId result, EffectRowId effects, Token *site);
 TypeTermId type_thread_shape(TypeSolver *s, TypeTermId result, Token *site);
+void type_task_bind_worker(TypeSolver *s, TypeTermId task, Function *worker, TypeTermId callable);
+TypeTermId type_thread_from_task(TypeSolver *s, TypeTermId task, Token *site, bool global_atomics);
+TypeTermId type_thread_nominal(TypeSolver *s, Type nominal, Function *worker, TypeTermId result,
+                               const TypeTermId *args, unsigned count, Token *site);
+struct PrincipalThreadSeed;
+bool type_thread_result_seed(TypeSolver *s, TypeTermId result, Token *site, struct PrincipalThreadSeed *seed);
 TypeTermId type_contextual_join(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site);
 TypeTermId type_conditional_join(TypeSolver *s, TypeTermId predicate, TypeTermId left,
                                 TypeTermId right, Module *module, Token *site);

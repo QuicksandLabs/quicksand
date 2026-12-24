@@ -41,6 +41,36 @@ moved = handle
 print(join(moved), join(fork(-5)))
 """, "484 25\n")
 
+    def test_principal_thread_result_keeps_actual_worker_identity(self):
+        self.source("""
+square(int x) {return x*x}
+fork(int x) {return thread.start(square,x)}
+relay(int x) {return fork(x)}
+finish(h) {return join(h)}
+print(finish(relay(4)),join(fork(5)))
+""")
+        self.assertEqual(self.command("run").stdout,b"16 25\n")
+        report=self.command("check","--require-algebraic-result","--inference-all").stdout
+        self.assertIn(b"fork: algebraic result Thread(int)",report)
+        self.assertIn(b"relay: algebraic result Thread(int)",report)
+        self.assertIn(b"finish: algebraic result int",report)
+        self.assertNotIn(b"inference gap:",report)
+        self.source("""
+square(int x){return x*x}
+other(int x){return x+1}
+fork(bool b,int x){if b {return thread.start(square,x)}; return thread.start(other,x)}
+print(join(fork(true,3)))
+""")
+        self.assertIn(b"different worker specializations",self.command("check","--require-algebraic-result",status=1).stderr)
+
+        self.source("""
+generic T
+worker(T value){return 1}
+fork(bool b){if b {return thread.start(worker,1)}; return thread.start(worker,"x")}
+print(join(fork(true)))
+""")
+        self.assertIn(b"different worker specializations",self.command("check","--require-algebraic-result",status=1).stderr)
+
     def test_owned_result_spans_slots(self):
         self.output("""
 worker() { return 1, "hi" + "there", [2,3] }

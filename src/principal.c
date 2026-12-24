@@ -43,8 +43,8 @@ static bool principal_atom(Type type) {
         (table_type(type) && !open_type(type)))
         return true;
     Record *view = record(type);
-    return view && view->type == type && (view->view_of || view->tag_type || view->tuple || view->module) &&
-           !view->capability;
+    return view && view->type == type && (view->view_of || view->tag_type || view->tuple || view->module ||
+           (view->worker && !view->scoped_worker)) && !view->capability;
 }
 
 static bool plain_binding(Node *n) {
@@ -1818,6 +1818,29 @@ static Token *principal_thread_member(const PrincipalScope *scope, Node *n) {
     return NULL;
 }
 
+/* A direct address of a global atomic has static storage. Preserve that
+ * fact for the worker's nominal handle; an incoming atomic pointer or a
+ * stack-local address is not assumed to be global. */
+static bool principal_global_worker_atomics(const PrincipalScope *scope, Function *worker, Node *args) {
+    if (!worker || worker->captures || worker->count > MAX_ARGS) return false;
+    bool found[MAX_ARGS] = {0}, any = false;
+    PrincipalArguments position = {0};
+    for (Node *arg = args; arg; arg = arg->next) {
+        if (arg->mode || arg->a->kind == SPREAD) return false;
+        int index = argument_position(worker, &position, arg->name, arg->token);
+        if (index < 0 || index >= worker->count) return false;
+        if (!worker->params[index].atomic) continue;
+        Node *address = arg->a;
+        if (address->kind != ADDRESS_OF || !address->name || local_binding(scope->locals, address->name) ||
+            scope_parameter(scope->function, address->name) >= 0 ||
+            !global_atomic(scope->function->module, address->name)) return false;
+        any = found[index] = true;
+    }
+    for (int j = 0; j < worker->count; ++j)
+        if (worker->params[j].atomic && !found[j]) return false;
+    return any;
+}
+
 static unsigned principal_thread_start(Inference *s, const PrincipalScope *scope, Node *n, Token *site, unsigned depth) {
     Node *first = n->b;
     if (!first || first->name || first->a->kind != IDENT)
@@ -1841,7 +1864,6 @@ static unsigned principal_thread_start(Inference *s, const PrincipalScope *scope
     TypeTermId launched = expression_type(s, scope, &launch, depth + 1);
     const TypeTerm *shape = type_term(s->solver, launched);
     if (shape->kind != TASK_SHAPE) error(site, "expected a worker function or a lambda binding");
-    TypeTermId result = shape->result;
     unsigned options = 0;
     for (Node *option = arg; option; option = option->next) {
         Token *name = option->name;
@@ -1859,7 +1881,8 @@ static unsigned principal_thread_start(Inference *s, const PrincipalScope *scope
     type_effect_add(s->solver, scope->effects, 1u << EFFECT_THREAD, true);
     type_reason_defer(s->solver, scope->effects, (1u << E_MEMORY) | (1u << E_DENIED) |
                       ((options & 1) ? (1u << E_LONG) | (1u << E_ENCODING) : 0));
-    return type_thread_shape(s->solver, result, site);
+    return type_thread_from_task(s->solver, launched, site,
+                                 principal_global_worker_atomics(scope, type_term(s->solver, launched)->thread_worker, worker.b));
 }
 
 static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
@@ -2669,7 +2692,9 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         if (spawn) {
             type_handle_reasons(s->solver, effects, scope->effects, PANIC_MASK | ERROR_MASK | ABSENT_MASK, spawn->token);
             type_effect_add(s->solver, scope->effects, 0, true);
-            return type_task_shape(s->solver, result, effects, spawn->token);
+            TypeTermId task = type_task_shape(s->solver, result, effects, spawn->token);
+            type_task_bind_worker(s->solver, task, named, callee);
+            return task;
         }
         type_effect_include(s->solver, effects, scope->effects, n->token);
         return result;
@@ -4975,6 +5000,14 @@ static TypeTermId concrete_shape(Inference *s, Type type, Module *scope, Token *
         return value;
     }
     Record *pending = record(type);
+    if (pending && pending->type == type && pending->worker && !pending->scoped_worker) {
+        Instance *worker = pending->worker;
+        TypeTermId args[MAX_ARGS];
+        if (worker->function->count > MAX_ARGS) unsupported(site, "this worker signature in principal inference");
+        for (int j = 0; j < worker->function->count; ++j) args[j] = type_atom(s->solver, worker->args[j], site);
+        TypeTermId result = concrete_shape(s, worker->result, scope, site, depth + 1);
+        return type_thread_nominal(s->solver, type, worker->function, result, args, (unsigned)worker->function->count, site);
+    }
     if (pending && pending->type == type && pending->capability)
         return type_atom(s->solver, type, site);
     bool lazy = pending && pending->application && !pending->application->open &&
@@ -5307,7 +5340,7 @@ static Type materialize_closure_plan(Inference *s, ClosureSeed *seed, Context *c
 }
 
 static Type call_shape(Program *p, Function *f, const Type *args, const Type *size_inputs,
-                       Context *context, TypeSolver *solver, bool *recursive) {
+                       Context *context, TypeSolver *solver, bool *recursive, PrincipalThreadSeed *thread) {
     Inference s = {.solver = solver, .program = p, .root = f, .concrete = true};
     TypeTermId captures[MAX_ARGS];
     int visible = f->count - f->captures;
@@ -5372,12 +5405,26 @@ static Type call_shape(Program *p, Function *f, const Type *args, const Type *si
     if (materialize_closure) (void)materialize_closure_plan(&s, &closure, context);
     if (recursive) *recursive = s.cyclic;
     Type result = type_result_representation(s.solver, scheme.result, f->name);
+    if (!result && thread && !s.cyclic && !context && !p->contexts && !p->cpu_regions) {
+        PrincipalThreadSeed candidate = {0};
+        if (type_thread_result_seed(s.solver, scheme.result, f->name, &candidate)) {
+            Function *worker = candidate.worker;
+            bool exact = worker != f && !worker->receiver && !worker->captures && !worker->targets &&
+                !worker->constraint && !(worker->scheme && worker->scheme->dimensions);
+            for (unsigned j = 0; exact && j < candidate.count; ++j) {
+                if (worker->params[j].atomic && candidate.args[j] == ATOMIC_REF && candidate.global_atomics) continue;
+                if (worker->params[j].atomic || worker->params[j].reference || candidate.args[j] == ATOMIC_REF ||
+                    pointer_type(candidate.args[j]) || borrowed_record(candidate.args[j])) exact = false;
+            }
+            if (exact) *thread = candidate;
+        }
+    }
     remember_closed_summary(&s, f, args, context, result, scheme.effects);
     return result;
 }
 
 void principal_check_call(Program *p, Function *f, const Type *args, const Type *bindings) {
-    (void)call_shape(p, f, args, bindings, NULL, type_solver(), NULL);
+    (void)call_shape(p, f, args, bindings, NULL, type_solver(), NULL, NULL);
 }
 
 typedef struct {
@@ -5386,11 +5433,12 @@ typedef struct {
     const Type *args, *sizes;
     Context *context;
     bool *recursive;
+    PrincipalThreadSeed *thread;
 } ResultSeed;
 
 static Type solve_result_seed(TypeSolver *solver, void *context) {
     const ResultSeed *seed = context;
-    return call_shape(seed->program, seed->function, seed->args, seed->sizes, seed->context, solver, seed->recursive);
+    return call_shape(seed->program, seed->function, seed->args, seed->sizes, seed->context, solver, seed->recursive, seed->thread);
 }
 
 typedef struct SummaryDependency {
@@ -5443,7 +5491,7 @@ static void try_closed_summary(Program *p, Function *f) {
         if (!failure->location.source) fatal("%s", failure->message);
         return;
     }
-    ResultSeed seed = {p, f, args, NULL, NULL, NULL};
+    ResultSeed seed = {p, f, args, NULL, NULL, NULL, NULL};
     (void)type_solver_with_local(solve_result_seed, &seed);
     catch_errors(previous);
 }
@@ -5472,8 +5520,9 @@ static void prepare_closed_summaries(Program *p, Function *root) {
 }
 
 Type principal_result_seed(Program *p, Function *f, const Type *args, const Type *size_inputs,
-                           Context *context, bool *recursive, const char **gap) {
+                           Context *context, bool *recursive, const char **gap, PrincipalThreadSeed *thread) {
     *recursive = false;
+    if (thread) *thread = (PrincipalThreadSeed){0};
     if (gap) *gap = NULL;
     if (p->skip_type_seed || context_has_mocks(context) ||
         f->implicit || f->test || f->result || (f->scheme && f->scheme->result)) {
@@ -5488,6 +5537,7 @@ Type principal_result_seed(Program *p, Function *f, const Type *args, const Type
     Failure *previous = catch_errors(failure);
     if (setjmp(failure->resume)) {
         catch_errors(previous);
+        if (thread) *thread = (PrincipalThreadSeed){0};
         if (!failure->location.source) fatal("%s", failure->message);
         if (!f->principal_summary_tried && closed_summary_arguments(p, f, args, context) &&
             (strstr(failure->message, "principal inference nesting limit") ||
@@ -5501,10 +5551,10 @@ Type principal_result_seed(Program *p, Function *f, const Type *args, const Type
         *recursive = false;
         return UNKNOWN;
     }
-    ResultSeed seed = {p, f, args, size_inputs, context, recursive};
+    ResultSeed seed = {p, f, args, size_inputs, context, recursive, thread};
     Type result = type_solver_with_local(solve_result_seed, &seed);
     catch_errors(previous);
-    if (!result && gap) *gap = "principal constraints do not resolve a concrete result representation";
+    if (!result && gap && (!thread || !thread->worker)) *gap = "principal constraints do not resolve a concrete result representation";
     return result;
 }
 

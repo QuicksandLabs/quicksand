@@ -384,6 +384,14 @@ worker(atomic int *p) { return p->add(2) }
 begin() { return thread.start(worker, &value) }
 print(join(begin()), value.load())
 """, "42 42\n")
+        report=self.command("check","--require-algebraic-result","--inference-all").stdout
+        self.assertIn(b"begin: algebraic result Thread(int)",report)
+        self.assertNotIn(b"inference gap:",report)
+        self.reject("""
+worker(atomic int *p) { return p->add(2) }
+begin() { atomic int value=40; return thread.start(worker,&value) }
+print(join(begin()))
+""", "a thread borrowing a stack atomic cannot escape its owner")
 
     def test_borrow_and_await_in_assertion(self):
         self.source("""

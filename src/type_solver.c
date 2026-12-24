@@ -5,6 +5,7 @@
 #include "type_relation_bits.h"
 #include "type_relation_sparse.h"
 #include "principal_effects.h"
+#include "principal.h"
 #include "principal_spread.h"
 #include "sample_layout.h"
 #include "check.h"
@@ -2943,6 +2944,15 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
         if (b->term.kind == THREAD_SHAPE) {
             if (a->term.kind != THREAD_SHAPE)
                 error(bound.site, "join expects a thread handle in principal inference");
+            if (a->term.atom && b->term.atom && a->term.atom != b->term.atom)
+                error(bound.site, "thread handles belong to different worker specializations");
+            if (b->term.thread_worker) {
+                if (!a->term.thread_worker) unsupported(bound.site, "this unresolved nominal thread worker in principal inference");
+                if (a->term.thread_worker != b->term.thread_worker || a->term.count != b->term.count)
+                    error(bound.site, "thread handles belong to different workers");
+                for (unsigned j = 0; j < a->term.count; ++j)
+                    type_require_same(s, type_arguments_of(&a->term)[j], type_arguments_of(&b->term)[j], bound.site);
+            }
             type_require_subtype(s, a->term.result, b->term.result, bound.site);
             continue;
         }
@@ -3539,6 +3549,37 @@ TypeTermId type_task_shape(TypeSolver *s, TypeTermId result, EffectRowId effects
     return id;
 }
 
+void type_task_bind_worker(TypeSolver *s, TypeTermId task, Function *worker, TypeTermId callable) {
+    const TypeTerm *arrow = type_term(s, callable);
+    if (!worker || arrow->kind != FUNCTION_SHAPE || arrow->count != (unsigned)worker->count) return;
+    TypeTerm *term = &s->nodes[task].term;
+    if (term->kind != TASK_SHAPE) fatal("invalid worker launch shape");
+    term->thread_worker = worker;
+    shape_arguments(term, type_arguments_of(arrow), arrow->count);
+}
+
+TypeTermId type_thread_from_task(TypeSolver *s, TypeTermId task, Token *site, bool global_atomics) {
+    TypeTermId id = type_thread_shape(s, type_term(s, task)->result, site);
+    const TypeTerm *launch = type_term(s, task);
+    TypeTerm *term = &s->nodes[id].term;
+    term->thread_worker = launch->thread_worker;
+    term->thread_global_atomics = global_atomics;
+    if (launch->thread_worker) shape_arguments(term, type_arguments_of(launch), launch->count);
+    return id;
+}
+
+TypeTermId type_thread_nominal(TypeSolver *s, Type nominal, Function *worker, TypeTermId result,
+                               const TypeTermId *args, unsigned count, Token *site) {
+    TypeTermId id = type_thread_shape(s, result, site);
+    TypeTerm *term = &s->nodes[id].term;
+    term->atom = nominal;
+    term->thread_worker = worker;
+    for (unsigned j = 0; j < count; ++j)
+        term->thread_global_atomics |= type_term(s, args[j])->atom == ATOMIC_REF;
+    shape_arguments(term, args, count);
+    return id;
+}
+
 TypeTermId type_list_shape(TypeSolver *s, TypeTermId element, Token *site) {
     TypeTermId id = shape(s, LIST_SHAPE, site);
     TypeTerm *t = &s->nodes[id].term;
@@ -4013,7 +4054,7 @@ static Type concrete_lower_bound(const TypeSolver *s, TypeTermId id, unsigned de
     const TypeSlot *slot = &s->nodes[id];
     if (slot->term.kind == ATOM_SHAPE || slot->term.kind == LITERAL_SHAPE ||
         slot->term.kind == RECORD_SHAPE || slot->term.kind == SIZE_SHAPE ||
-        slot->term.kind == TEXT_CAPACITY_SHAPE || slot->term.kind == FUNCTION_SHAPE)
+        slot->term.kind == TEXT_CAPACITY_SHAPE || slot->term.kind == FUNCTION_SHAPE || slot->term.kind == THREAD_SHAPE)
         return slot->term.atom;
     if (slot->term.kind == POINTER_PATTERN_SHAPE) {
         Type item = concrete_lower_bound(s, slot->term.result, depth + 1);
@@ -4105,6 +4146,44 @@ Type type_result_representation(const TypeSolver *s, TypeTermId id, Token *site)
         else type_add_lower_bound(&bounds, concrete, site);
     }
     return bounds.representation ? bounds.representation : bottom ? NEVER : UNKNOWN;
+}
+
+static bool thread_seed_term(TypeSolver *s, TypeTermId id, Token *site, PrincipalThreadSeed *seed) {
+    const TypeTerm *term = type_term(s, id);
+    if (term->kind != THREAD_SHAPE || !term->thread_worker || term->count > MAX_ARGS) return false;
+    PrincipalThreadSeed candidate = {.worker = term->thread_worker, .count = term->count,
+                                     .global_atomics = term->thread_global_atomics};
+    candidate.result = type_result_representation(s, term->result, site);
+    if (!candidate.result) return false;
+    for (unsigned j = 0; j < term->count; ++j) {
+        Type actual = type_single_atom(s, type_arguments_of(term)[j]);
+        if (!actual || actual == NEVER || actual == VOID || open_type(actual)) return false;
+        candidate.args[j] = actual;
+    }
+    if (seed->worker && (seed->worker != candidate.worker || seed->count != candidate.count ||
+                         seed->result != candidate.result || seed->global_atomics != candidate.global_atomics ||
+                         memcmp(seed->args, candidate.args, candidate.count * sizeof(Type))))
+        error(site, "thread result alternatives belong to different worker specializations");
+    *seed = candidate;
+    return true;
+}
+
+bool type_thread_result_seed(TypeSolver *s, TypeTermId result, Token *site, PrincipalThreadSeed *seed) {
+    PrincipalThreadSeed pending = {0};
+    const TypeSlot *slot = &s->nodes[result];
+    if (slot->term.kind != VARIABLE_SHAPE) {
+        if (!thread_seed_term(s, result, site, &pending)) return false;
+    } else {
+        for (unsigned edge = slot->incoming; edge; edge = s->edges[edge].next_in) {
+            TypeTermId lower = s->edges[edge].lower;
+            const TypeTerm *term = type_term(s, lower);
+            if (term->kind == VARIABLE_SHAPE || (term->kind == ATOM_SHAPE && term->atom == NEVER)) continue;
+            if (!thread_seed_term(s, lower, site, &pending)) return false;
+        }
+    }
+    if (!pending.worker) return false;
+    *seed = pending;
+    return true;
 }
 
 Type type_single_atom(const TypeSolver *s, TypeTermId id) {

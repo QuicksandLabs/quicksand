@@ -1945,6 +1945,15 @@ noinline measure(int n,utf16 q) {{
 }}
 print(measure({loops},utf16("𐐨")))
 """,f"{4*loops}\n".encode()),
+        "principal-thread-worker-result": Case(f"""
+worker(int x) {{return x*x}}
+fork(int x) {{return thread.start(worker,x)}}
+relay(int x) {{return fork(x)}}
+finish(h) {{return join(h)}}
+int total=0
+for i in 1..{min(64,loops)} {{total+=finish(relay(i))}}
+print(total)
+""",f"{sum(i*i for i in range(1,min(64,loops)+1))}\n".encode()),
         "principal-partial-variant-join": Case(f"""
 generic T
 union Maybe {{ Present(T value); Missing() }}
