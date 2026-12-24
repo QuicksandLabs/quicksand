@@ -747,6 +747,7 @@ struct Instance {
     uint16_t tail_slots;
     uint8_t reads_cpu, profile, suspension, compact_visit, typed_text_result, typed_table_result, typed_register_arguments;
     uint64_t typed_text_arguments, typed_list_arguments, typed_text_spans, typed_fixed_arguments, typed_table_arguments;
+    uint64_t typed_product_text; /* static whole-text leaves of a flat result packet */
     Dispatch *entry_dispatch;
     Resource *resources;
     Storage *storage, *row_plan;
@@ -1105,6 +1106,8 @@ bool native_piece_result_candidates(Program *program);
 void prepare_native_piece_results(Program *program);
 void select_native_piece_results(Program *program);
 void select_native_unique_list_results(Program *program);
+void prepare_native_product_results(Program *program);
+void select_native_product_results(Program *program);
 void select_native_cells(Program *program);
 void select_accounted_frames(Program *program);
 void select_static_stack_guards(Program *program);

@@ -692,8 +692,10 @@ void analyze(Program *program) {
             // aggregate packets need the expanded per-leaf copies. Select
             // closed ABI components after flow, before frame layout, once.
             if (piece_results) prepare_native_piece_results(program);
+            prepare_native_product_results(program);
             select_typed_arguments(program);
             if (piece_results) select_native_piece_results(program);
+            select_native_product_results(program);
             cells = projected_cell_candidates(program);
             tables = native_table_call_candidates(program);
             text_results = native_unique_text_result_candidates(program);

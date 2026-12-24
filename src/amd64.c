@@ -877,7 +877,7 @@ static void typed_single_word(Encoder *e, Instance *callee, int index, int slot)
 static bool typed_register_packet(Encoder *e, Instruction *op) {
     Instance *callee = op->callee;
     unsigned words = callee->typed_register_arguments;
-    if (!words) return false;
+    if (!words || callee->typed_product_text) return false;
     if (op->pins || op->dispatch || op->tail) fatal("invalid typed register packet");
     int slot = op->a;
     if (callee->arguments == 1) {
@@ -3520,7 +3520,23 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         }
         return;
     case FINISH:
-        if (op->a && (e->function->typed_list_result || e->function->typed_table_result || e->function->typed_piece_result)) {
+        if (op->a && e->function->typed_product_text) {
+            // The caller owns a flat payload of native words. An ignored
+            // result has no storage and needs no destruction for static text.
+            result_address(e);
+            encode(e, 0x48, 0x85, 0xf6);
+            Label *discard = allocate(sizeof(Label));
+            branch(e, 0x84, discard);
+            for (int j = 0; j < e->function->results; ++j) {
+                int slot = op->a + j;
+                if (e->function->typed_product_text & (UINT64_C(1) << j))
+                    whole_text_pointer(e, AX, slot);
+                else load_scalar(e, AX, slot);
+                encode(e, 0x48, 0x89);
+                address_bytes(e, SI, AX, (unsigned)j * sizeof(uint64_t));
+            }
+            mark(e, discard);
+        } else if (op->a && (e->function->typed_list_result || e->function->typed_table_result || e->function->typed_piece_result)) {
             Storage source = e->function->storage[op->a];
             if (e->function->typed_piece_result) {
                 if (!source.view_list_home || !source.view_list_borrowed_source ||
@@ -3778,8 +3794,10 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 return;
             }
             bool direct = typed_argument_direct(e->function, op);
-            unsigned reserve = direct ? 0 : (unsigned)typed_argument_packet_bytes(typed_pair_arguments(op->callee),
-                                                                                  (size_t)op->callee->arguments);
+            unsigned argument_bytes = direct ? 0 : (unsigned)typed_argument_packet_bytes(typed_pair_arguments(op->callee),
+                                                                                         (size_t)op->callee->arguments);
+            bool product = op->callee->typed_product_text && op->dst;
+            unsigned reserve = argument_bytes + (product ? (unsigned)typed_argument_bytes((unsigned)op->callee->results) : 0);
             if (reserve > e->function->call_stack_bytes || e->temporary_stack || op->dispatch)
                 fatal("invalid typed argument frame");
             adjust_frame(e, reserve, true);
@@ -3815,8 +3833,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             }
             runtime_context(e, op);
             if (!op->callee->typed_register_result) {
-                if ((op->callee->typed_text_result || op->callee->typed_list_result || op->callee->typed_table_result ||
-                     op->callee->typed_piece_result) && !op->dst) load_constant(e, SI, 0);
+                if (product) {
+                    encode(e, 0x48, 0x8d);
+                    address_bytes(e, SP, SI, argument_bytes);
+                } else if ((op->callee->typed_text_result || op->callee->typed_list_result || op->callee->typed_table_result ||
+                            op->callee->typed_piece_result || op->callee->typed_product_text) && !op->dst)
+                    load_constant(e, SI, 0);
                 else address(e, SI, op->dst);
             }
             if (op->callee->typed_register_arguments) {
@@ -3828,6 +3850,19 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             else encode(e, 0x48, 0x89, 0xe2);
             typed_call_destination(e, op->callee);
             call_instance(e, op->callee);
+            if (product) {
+                Label *failed = allocate(sizeof(Label));
+                encode(e, 0x85, 0xc0);
+                branch(e, 0x85, failed);
+                for (int j = 0; j < op->callee->results; ++j) {
+                    int slot = op->dst + j;
+                    encode(e, 0x48, 0x8b);
+                    address_bytes(e, SP, AX, argument_bytes + (unsigned)j * sizeof(uint64_t));
+                    store_scalar(e, slot, AX);
+                }
+                encode(e, 0x31, 0xc0);
+                mark(e, failed);
+            }
             adjust_frame(e, reserve, false);
             e->temporary_stack = 0;
             if (op->pins) preserve_pins(e, op->pins, true);

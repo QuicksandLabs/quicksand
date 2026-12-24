@@ -3447,6 +3447,85 @@ print(p[0])
 """)
         self.assertIn(b"cannot be used after its source",self.command("check",status=1).stderr)
 
+    def test_flat_static_text_product_results_and_forwarded_arguments(self):
+        self.source("""
+dataclass Inner { int n; str text }
+dataclass Label { Inner inside; utf16 wide; bool ok; double value }
+noinline make(int n) {
+    if n>0 {return Label(Inner(n,"yes"),utf16("αβ"),true,2.5)}
+    return Label(Inner(n,"no"),utf16("Ω"),false,0.5)
+}
+noinline relay(int n) {return make(n)}
+noinline measure(Label p) {return p.inside.n+p.inside.text.len()+p.wide.len()}
+run(){
+    for i in -1..1 {
+        p=relay(i)
+        print(p.inside.text,p.wide,p.ok,p.value,measure(p))
+    }
+}
+run()
+""")
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run",*flags).stdout,
+                             "no Ω false 0.5 2\nno Ω false 0.5 3\nyes αβ true 2.5 6\n".encode())
+            report=self.command("lower",*flags).stdout
+            for name in (b"make",b"relay"):
+                self.assertIn(b"noinline "+name+b", typed argument frame ABI, flat native scalar/static-text product result",report)
+            self.assertIn(b"noinline measure, typed argument frame ABI",report)
+            asm=self.command("build","--asm","--no-cache",*flags).stdout
+            for helper in (b"rt_result",b"rt_copy",b"rt_drop",b"rt_move",b"rt_copy_whole_text",b"rt_drop_whole_text"):
+                self.assertNotIn(b"<"+helper+b">",asm)
+        self.command("build","--no-cache")
+        cold=(self.work/"main").read_bytes()
+        self.command("build")
+        self.command("build")
+        self.assertEqual((self.work/"main").read_bytes(),cold)
+        self.source("""
+dataclass Pair { int n; str text }
+noinline make() {return Pair(7,"abc")}
+noinline relay() {return make()}
+p=relay()
+print(p.n,p.text)
+""")
+        self.assertEqual(self.command("run").stdout,b"7 abc\n")
+        self.assertEqual(self.command("lower").stdout.count(b"flat native scalar/static-text product result"),2)
+        self.source("""
+dataclass Pair { int n; str text }
+noinline make(int n) { return Pair(10 % n,"ok") }
+noinline run(int n) {p=make(n);return p.n+p.text.len()}
+match run(2) {ok(v)=>print(v) panic(e)=>print(e)}
+match run(0) {ok(v)=>print(v) panic(e)=>print(e)}
+""")
+        self.assertEqual(self.command("run").stdout,b"2\nDivisionByZero\n")
+        self.assertIn(b"flat native scalar/static-text product result",self.command("lower").stdout)
+        self.source("""
+dataclass Pair { int n; str text }
+noinline make(int n) { print(n);return Pair(n,"abc") }
+make(9)
+p=make(7)
+print(p.n,p.text)
+""")
+        self.assertEqual(self.command("run").stdout,b"9\n7\n7 abc\n")
+        self.assertEqual(self.command("lower").stdout.count(b"flat native scalar/static-text product result"),2)
+        self.source("""
+dataclass Pair { int n; tainted str text }
+noinline make(int n) {return Pair(n,copy(read_line(stdin)))}
+p=make(7)
+print(p.n,p.text)
+""")
+        self.assertEqual(self.command("run",stdin=b"abc\n").stdout,b"7 abc\n")
+        self.assertNotIn(b"flat native scalar/static-text product result",self.command("lower").stdout)
+        self.source("""
+dataclass Pair { int n; str text }
+noinline make(int n) {return Pair(n,"abc")}
+p=make(7)
+xs=[p]
+print(xs[0].n,xs[0].text)
+""")
+        self.assertEqual(self.command("run").stdout,b"7 abc\n")
+        self.assertNotIn(b"flat native scalar/static-text product result",self.command("lower").stdout)
+
     def test_unique_multi_origin_borrowed_piece_results(self):
         self.source("""
 noinline choose(tainted str a,tainted str b,bool left) {

@@ -543,6 +543,24 @@ run() {{
 }}
 run()
 """,f"{110*loops} xabc yabc\n".encode(),b"xabc\nyabc\n"),
+        "native-flat-static-product-result": Case(f"""
+dataclass Pair {{ int n; str text }}
+noinline make(int n) {{if n>0 {{return Pair(n,"abc")}};return Pair(n,"xy")}}
+noinline relay(int n) {{return make(n)}}
+tainted int64 total=0
+for i in 1..{loops} {{p=relay(i&1);total+=p.n+p.text.len()}}
+print(total)
+""",f"{4*((loops+1)//2)+2*(loops//2)}\n".encode()),
+        "native-flat-nested-static-product-result": Case(f"""
+dataclass Inner {{ int n; str text }}
+dataclass Label {{ Inner inside; utf16 wide; bool ok; double value }}
+noinline make(int n) {{if n>0 {{return Label(Inner(n,"yes"),utf16("αβ"),true,2.5)}};return Label(Inner(n,"no"),utf16("Ω"),false,0.5)}}
+noinline relay(int n) {{return make(n)}}
+noinline measure(Label p) {{return p.inside.n+p.inside.text.len()+p.wide.len()}}
+tainted int64 total=0
+for i in 1..{loops} {{p=relay(i&1);total+=measure(p)}}
+print(total)
+""",f"{6*((loops+1)//2)+3*(loops//2)}\n".encode()),
         "native-multi-borrowed-view-result": Case(f"""
 noinline choose(tainted str a,tainted str b,tainted bool left) {{if left {{return a[1:]}}; return b[1:]}}
 a=read_line(stdin)

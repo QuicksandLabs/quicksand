@@ -307,6 +307,24 @@ unsigned typed_list_width(Instance *i, int index) {
     return element_bytes(element(packet_argument_type(i, index)));
 }
 
+static bool static_product_leaf(Type type) {
+    return abi_scalar(type) || (string(type) && !text_view_type(type));
+}
+
+static uint64_t static_product_text(Instance *i) {
+    Record *r = product_packet_record(i->result, static_product_leaf);
+    if (!r || r->slots != i->results || r->slots < 2 || r->slots > 64) return 0;
+    uint64_t text = 0;
+    for (int j = 0; j < r->slots; ++j)
+        if (string(r->flat[j])) text |= UINT64_C(1) << j;
+    return text;
+}
+
+static bool product_result_call(Instruction *op) {
+    return direct_argument_edge(op) && op->callee->typed_product_text && op->dst &&
+           !op->pins && !op->resource && !inline_call(op);
+}
+
 static bool table_result_call(Instruction *op) {
     return direct_argument_edge(op) && op->callee->typed_table_result && op->dst;
 }
@@ -526,7 +544,9 @@ static bool static_text_result_span(Instance *i) {
                                      (op->callee->typed_text_result == TEXT_HOME_SPAN && !op->callee->text_result_aliases)));
         int outputs = instruction_output_slots(op);
         for (int j = 0; j < outputs; ++j)
-            text_origin_classify(origins, kinds, op->dst + j, literal ? LITERAL_TEXT_ORIGIN : OTHER_TEXT_ORIGIN);
+            text_origin_classify(origins, kinds, op->dst + j,
+                literal || (product_result_call(op) && (op->callee->typed_product_text & (UINT64_C(1) << j))) ?
+                    LITERAL_TEXT_ORIGIN : OTHER_TEXT_ORIGIN);
     }
     bool returned = false;
     for (Instruction *op = i->first; op; op = op->next) {
@@ -734,7 +754,9 @@ static unsigned char *literal_text_origins(Instance *i, TextOrigin *groups, bool
         if (op->dst <= 0 || op->dst >= i->slots || count > i->slots - op->dst)
             fatal("invalid literal text origin range");
         for (int j = 0; j < count; ++j)
-            text_origin_classify(groups, origins, op->dst + j, kind);
+            text_origin_classify(groups, origins, op->dst + j,
+                product_result_call(op) && (op->callee->typed_product_text & (UINT64_C(1) << j)) ?
+                    LITERAL_TEXT_ORIGIN : kind);
     }
     return origins;
 }
@@ -765,7 +787,9 @@ static bool *external_piece_sources(Instance *i, bool text_views, uint64_t allow
         if (op->dst <= 0 || op->dst >= i->slots || count > i->slots - op->dst)
             fatal("invalid external text origin range");
         for (int j = 0; j < count; ++j)
-            text_origin_classify(origins, kinds, op->dst + j, literal ? LITERAL_TEXT_ORIGIN : OTHER_TEXT_ORIGIN);
+            text_origin_classify(origins, kinds, op->dst + j,
+                literal || (product_result_call(op) && (op->callee->typed_product_text & (UINT64_C(1) << j))) ?
+                    LITERAL_TEXT_ORIGIN : OTHER_TEXT_ORIGIN);
     }
     for (int j = 1; j < i->slots; ++j)
         external[j] = text_origin_external(origins, kinds, j);
@@ -847,7 +871,7 @@ static bool local_piece_join(Instance *i, Instruction *op, const Storage *layout
 static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, bool text_views,
                               bool local_views, unsigned char *layout_kinds, bool *literal_spans, bool dynamic_pieces) {
     uint64_t mask = i->typed_text_arguments;
-    if (!mask && !i->typed_text_result && !results && !local_views) return true;
+    if (!mask && !i->typed_text_result && !i->typed_product_text && !results && !local_views) return true;
     const Storage *piece_layout = local_views && literal_spans ? i->storage : NULL;
     if (graph && (results || mask) && !piece_layout) {
         bool span = mask != 0, pieces = false;
@@ -927,6 +951,22 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
             if (!whole_owner || op->dst <= i->arguments || op->dst >= i->slots || instruction_output_slots(op) != 1) return false;
             text_origin_mark(groups, op->dst);
         }
+        if (product_result_call(op)) {
+            int count = op->callee->results;
+            if (!whole_owner || op->dst <= i->arguments || count != instruction_output_slots(op) ||
+                op->dst >= i->slots || count > i->slots - op->dst) return false;
+            for (uint64_t bits = op->callee->typed_product_text; bits; bits &= bits - 1)
+                text_origin_mark(groups, op->dst + (int)__builtin_ctzll(bits));
+        }
+        if (i->typed_product_text && op->op == FINISH && op->a) {
+            if (!whole_owner || op->imm != i->result || op->split_result || op->a >= i->slots ||
+                i->results > i->slots - op->a) return false;
+            for (uint64_t bits = i->typed_product_text; bits; bits &= bits - 1) {
+                int slot = op->a + (int)__builtin_ctzll(bits);
+                text_origin_mark(groups, slot);
+                aliases[text_origin_root(aliases, slot)].result = true;
+            }
+        }
         if (i->typed_text_result && op->op == FINISH && op->a) {
             if (!whole_owner || !string(op->imm) || op->split_result || op->a >= i->slots) return false;
             text_origin_mark(groups, op->a);
@@ -941,7 +981,18 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
     bool graph_piece_loans = false;
     for (Instruction *op = i->first; op; op = op->next) {
         if (op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE || op->op == DROP) continue;
-        if (text_argument_range(groups, i->slots, op->dst, instruction_output_slots(op))) {
+        if (product_result_call(op)) {
+            for (int j = 0; j < op->callee->results; ++j) {
+                int slot = op->dst + j;
+                bool text = (op->callee->typed_product_text & (UINT64_C(1) << j)) != 0;
+                if (text != text_argument_member(groups, slot)) return false;
+                if (!text) continue;
+                int root = text_origin_root(aliases, slot);
+                if (kinds[root] && kinds[root] != 1) return false;
+                kinds[root] = 1;
+                aliases[slot].defined = true;
+            }
+        } else if (text_argument_range(groups, i->slots, op->dst, instruction_output_slots(op))) {
             if (op->dst <= i->arguments || instruction_output_slots(op) != 1) return false;
             int root = text_origin_root(aliases, op->dst);
             unsigned parts = whole_join_parts(i, op);
@@ -1004,6 +1055,12 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
         }
         if (!a && b && !c && op->op == TABLE_GET && i->typed_table_arguments && i->storage &&
             native_text_key_table_type(native_table_operation(i->storage, op))) continue;
+        if (i->typed_product_text && op->op == FINISH && a && !b && instruction_input_slots(op) == i->results) {
+            for (int j = 0; j < i->results; ++j)
+                if (text_argument_member(groups, op->a + j) != ((i->typed_product_text & (UINT64_C(1) << j)) != 0))
+                    return false;
+            continue;
+        }
         if (i->typed_text_result && op->op == FINISH && a && !b && instruction_input_slots(op) == 1) continue;
         if (whole_owner && a && !b && op->op == FAIL && (op->imm == E_CUSTOM || op->imm == P_CUSTOM) &&
             kinds[text_origin_root(aliases, op->a)] == 2 && instruction_input_slots(op) == 1 &&
@@ -1052,6 +1109,31 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
     for (int j = i->arguments + 1; j < i->slots; ++j)
         if (text_argument_member(groups, j) &&
             (!aliases[j].defined || !kinds[text_origin_root(aliases, j)])) return false;
+    if (i->typed_product_text) {
+        bool returned = false;
+        for (Instruction *op = i->first; op; op = op->next) {
+            if (op->op != FINISH || !op->a) continue;
+            for (uint64_t bits = i->typed_product_text; bits; bits &= bits - 1) {
+                int root = text_origin_root(aliases, op->a + (int)__builtin_ctzll(bits));
+                if (root <= i->arguments || kinds[root] != 1) return false;
+            }
+            returned = true;
+        }
+        if (!returned) return false;
+        for (Instruction *op = i->first; op; op = op->next) {
+            if (!op->dst || op->op == DROP || op->op == IF_TAG || op->op == IF_REASON ||
+                op->op >= KEEP_ALIVE || candidate_whole_copy(i, op)) continue;
+            for (int j = 0; j < instruction_output_slots(op); ++j) {
+                int root = text_origin_root(aliases, op->dst + j);
+                if (!aliases[root].result) continue;
+                if (op->op == TEXT || op->op == TEXT16) continue;
+                if (product_result_call(op) && (op->callee->typed_product_text & (UINT64_C(1) << j))) continue;
+                if (text_result_call(op) && op->callee->typed_text_result == TEXT_HOME_STATIC &&
+                    !op->callee->text_result_aliases) continue;
+                return false; // a borrowed parameter, view or stack buffer is not immortal
+            }
+        }
+    }
     if (i->typed_text_result) {
         bool returned = false;
         for (Instruction *op = i->first; op; op = op->next) {
@@ -1390,6 +1472,12 @@ static TextOrigin *text_origins(Instance *i, bool text_views) {
                    text_views)) {
             dst->defined = true;
             text_origin_link(origins, op->a, op->dst);
+        } else if (product_result_call(op)) {
+            for (int j = 0; j < op->callee->results; ++j) {
+                if (op->callee->typed_product_text & (UINT64_C(1) << j))
+                    dst[j].defined = dst[j].whole = dst[j].result = true;
+                else dst[j].blocked = true;
+            }
         } else if (text_result_call(op)) {
             dst->defined = dst->whole = dst->result = true;
         } else if (op->op == TEXT || op->op == TEXT16 || native_text_transform(i, op) || native_repeat(i, op) || native_replace(i, op) ||
@@ -1513,10 +1601,10 @@ static void select_text_spans(Program *p) {
 
 static bool argument_frame(Instance *i) {
     Function *f = i->function;
-    if ((!i->arguments && !i->typed_text_result && !i->typed_list_result && !i->typed_piece_result) || i->compact_call || i->scalar_locals || i->exported || i->external_variant || i->entry_dispatch ||
+    if ((!i->arguments && !i->typed_text_result && !i->typed_list_result && !i->typed_piece_result && !i->typed_product_text) || i->compact_call || i->scalar_locals || i->exported || i->external_variant || i->entry_dispatch ||
         i->thread_entry || i->profile || i->pointers || i->recursive || i->tail_loop || i->tail_slots ||
         i->receiver_result || f->receiver || f->inlining == INLINE_CALL || f->test || !frame_argument_types(i)) return false;
-    if (i->typed_text_arguments || i->typed_list_arguments || i->typed_text_result || i->typed_list_result || i->typed_piece_result || i->resources || i->needs_cleanup || i->arrays || i->has_handlers ||
+    if (i->typed_text_arguments || i->typed_list_arguments || i->typed_text_result || i->typed_list_result || i->typed_piece_result || i->typed_product_text || i->resources || i->needs_cleanup || i->arrays || i->has_handlers ||
         f->stack || f->heap || f->recursion) return true;
     for (Instruction *op = i->first; op; op = op->next) {
         if (op->op == LABEL || op->op == JUMP || op->op == CHECK_SCOPE || op->op == FINISH ||
@@ -1566,7 +1654,7 @@ static void choose_typed_layouts(Program *p, bool results, bool text_views) {
             i->typed_list_result = false;
         }
         any |= i->typed_arguments;
-        any_text |= i->typed_text_arguments != 0 || i->typed_list_arguments != 0 || i->typed_text_result || i->typed_list_result || i->typed_piece_result;
+        any_text |= i->typed_text_arguments != 0 || i->typed_list_arguments != 0 || i->typed_text_result || i->typed_list_result || i->typed_piece_result || i->typed_product_text;
     }
     if (!any) return;
     unsigned count = 0;
@@ -1582,7 +1670,7 @@ static void choose_typed_layouts(Program *p, bool results, bool text_views) {
             ordinals[count] = i->ordinal;
             i->ordinal = count++;
             for (Instruction *op = i->first; op; op = op->next)
-                if (direct_argument_edge(op) && (op->callee->typed_text_arguments || op->callee->typed_list_arguments || op->callee->typed_text_result || op->callee->typed_list_result || op->callee->typed_piece_result)) ++graph.capacity;
+                if (direct_argument_edge(op) && (op->callee->typed_text_arguments || op->callee->typed_list_arguments || op->callee->typed_text_result || op->callee->typed_list_result || op->callee->typed_piece_result || op->callee->typed_product_text)) ++graph.capacity;
         }
         size_t own = 2 * (size_t)count + 1;
         if (own > SIZE_MAX / sizeof(*graph.edges) ||
@@ -1592,13 +1680,13 @@ static void choose_typed_layouts(Program *p, bool results, bool text_views) {
         graph.edge_count = 1;
         for (Instance *i = p->instances; i; i = i->next) {
             bool incoming = false, incoming_lists = false;
-            if (i->typed_text_arguments || i->typed_list_arguments || i->typed_text_result || i->typed_list_result || i->typed_piece_result) {
+            if (i->typed_text_arguments || i->typed_list_arguments || i->typed_text_result || i->typed_list_result || i->typed_piece_result || i->typed_product_text) {
                 layout_dependency(&graph, layout_node(i), argument_node(i));
                 layout_dependency(&graph, argument_node(i), layout_node(i));
             }
             for (Instruction *op = i->first; op; op = op->next) {
-                if (!text_result_call(op) && !list_result_call(op) && !piece_result_call(op)) continue;
-                incoming |= text_result_call(op) || piece_result_call(op);
+                if (!text_result_call(op) && !list_result_call(op) && !piece_result_call(op) && !product_result_call(op)) continue;
+                incoming |= text_result_call(op) || piece_result_call(op) || product_result_call(op);
                 incoming_lists |= list_result_call(op);
                 layout_dependency(&graph, layout_node(i), argument_node(op->callee));
                 layout_dependency(&graph, argument_node(op->callee), layout_node(i));
@@ -1840,6 +1928,7 @@ bool typed_argument_flow_candidates(Program *p) {
     for (Instance *i = p->instances; i; i = i->next) {
         if (i == p->main) continue;
         if (text_result_signature(i) && text_result_loan_arguments(i)) return true;
+        if (static_product_text(i)) return true;
         bool text = false;
         for (int j = 0; j < i->function->count; ++j) {
             if (managed_packet_record(native_packet_record(i->args[j]))) return true;
@@ -1872,7 +1961,7 @@ void select_typed_arguments(Program *p) {
         p->contexts || p->cpu_regions || !mixed_argument_program(p)) return;
     bool any_result = false, text_views = false, text_signatures = false;
     for (Instance *i = p->instances; i && !text_signatures; i = i->next) {
-        text_signatures = string(i->result);
+        text_signatures = string(i->result) || i->typed_product_text;
         for (int j = 0; j < i->function->count && !text_signatures; ++j) {
             Type type = i->args[j];
             text_signatures = string(type);
@@ -1931,8 +2020,8 @@ void select_typed_arguments(Program *p) {
     if (text_views) select_text_spans(p);
     for (Instance *i = p->instances; i; i = i->next) {
         bool typed_result_used = false;
-        if (any_result)
-            for (Instruction *op = i->first; op; op = op->next) typed_result_used |= text_result_call(op) || list_result_call(op);
+        for (Instruction *op = i->first; op; op = op->next)
+            typed_result_used |= product_result_call(op) || (any_result && (text_result_call(op) || list_result_call(op)));
         if ((i->typed_arguments || typed_result_used) && i->storage) {
             i->storage = NULL;
             i->saved = i->frame_bytes = i->full_slots = i->whole_slots = i->unique_whole_slots = i->static_text_slots = i->borrowed_span_words =
@@ -1940,6 +2029,69 @@ void select_typed_arguments(Program *p) {
             i->reads_cpu = 0;
         }
     }
+}
+
+/* Select a closed direct-call component. A whole-text field is a static
+ * header word only when every definition and every use admits that home.
+ * No generic descriptor or owner state travels in this packet. */
+void prepare_native_product_results(Program *p) {
+    if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library || p->has_tasks ||
+        p->contexts || p->cpu_regions) return;
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (i == p->main || !i->retained || i->resources || i->needs_cleanup || i->pointers ||
+            i->has_handlers || i->directives || i->pin_slots || typed_outcome_body(i)) continue;
+        i->typed_product_text = static_product_text(i);
+    }
+}
+
+void select_native_product_results(Program *p) {
+    bool any = false;
+    for (Instance *i = p->instances; i; i = i->next) any |= i->typed_product_text != 0;
+    if (!any) return;
+    enum { SEEN = 1, BLOCKED = 2 };
+    // The argument/result graph is saturated with provisional product
+    // edges. Removing an edge requires recomputing that graph; never
+    // keep an argument choice that depended on a rejected result packet.
+    for (unsigned pass = 0; pass < 8; ++pass) {
+        for (Instance *i = p->instances; i; i = i->next)
+            if (i->typed_product_text) i->compact_visit = i->typed_arguments ? 0 : BLOCKED;
+        for (Instance *i = p->instances; i; i = i->next) {
+            bool incoming = false;
+            for (Resource *r = i->resources; r; r = r->next)
+                if (r->cleanup && r->cleanup->typed_product_text) r->cleanup->compact_visit |= BLOCKED;
+            for (Instruction *op = i->first; op; op = op->next) {
+                for (size_t j = 0; j < target_count(op); ++j) {
+                    Instance *target = target_at(op, j);
+                    if (!target->typed_product_text) continue;
+                    if (!direct_argument_edge(op) || op->pins || op->resource || inline_call(op) ||
+                        i->resources || i->pointers || i->pin_slots || i->has_handlers || typed_outcome_body(i))
+                        target->compact_visit |= BLOCKED;
+                    else {
+                        target->compact_visit |= SEEN;
+                        incoming |= op->dst != 0;
+                    }
+                }
+            }
+            if (!incoming && !i->typed_product_text) continue;
+            reset_argument_storage(i);
+            if (read_whole_layout(i, NULL, incoming, true, false, NULL, NULL, false)) continue;
+            if (i->typed_product_text) i->compact_visit |= BLOCKED;
+            for (Instruction *op = i->first; op; op = op->next)
+                if (product_result_call(op)) op->callee->compact_visit |= BLOCKED;
+        }
+        bool changed = false;
+        for (Instance *i = p->instances; i; i = i->next) {
+            if (!i->typed_product_text || i->compact_visit == SEEN) continue;
+            i->typed_product_text = 0;
+            changed = true;
+        }
+        if (!changed) return;
+        select_typed_arguments(p);
+        select_native_piece_results(p);
+    }
+    for (Instance *i = p->instances; i; i = i->next) i->typed_product_text = 0;
+    select_typed_arguments(p);
+    select_native_piece_results(p);
 }
 
 void verify_compact_call(Instance *i) {
@@ -3393,7 +3545,7 @@ static bool piece_span_plan(Instance *fn, const unsigned char *kinds, const bool
 
 static int *mark_text_views(Instance *fn, Range *ranges, int operations) {
     bool incoming = false;
-    for (Instruction *op = fn->first; op; op = op->next) incoming |= text_result_call(op) || piece_result_call(op);
+    for (Instruction *op = fn->first; op; op = op->next) incoming |= text_result_call(op) || piece_result_call(op) || product_result_call(op);
     unsigned char *kinds = allocate((size_t)fn->slots);
     bool *literal = NULL;
     for (Instruction *op = fn->first; op; op = op->next)
@@ -3706,7 +3858,21 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                     else if (typed_list_argument(op->callee, j) || typed_table_argument(op->callee, j)) ranges[op->a + j].pinned = true;
                     else touch(&ranges[op->a + j], pc, block, weight, false);
                 }
-                if (op->dst && op->callee->typed_text_result) {
+                if (product_result_call(op)) {
+                    Record *record_type = record(op->callee->result);
+                    outgoing += (unsigned)typed_argument_bytes((unsigned)op->callee->results);
+                    if (fn->call_stack_bytes < outgoing) fn->call_stack_bytes = outgoing;
+                    for (int j = 0; j < op->callee->results; ++j) {
+                        int slot = op->dst + j;
+                        if (op->callee->typed_product_text & (UINT64_C(1) << j)) {
+                            Range *r = &ranges[slot];
+                            text_slot_width(fn, ranges, slot, (unsigned)text_width(record_type->flat[j]));
+                            r->text_use = r->text_literal = true;
+                            if (r->text_owned || r->scalar || r->pinned) r->pinned = true;
+                            else fn->storage[slot].text_home = TEXT_HOME_STATIC;
+                        } else touch(&ranges[slot], pc, block + 1, weight, true);
+                    }
+                } else if (op->dst && op->callee->typed_text_result) {
                     text_slot_width(fn, ranges, op->dst, (unsigned)text_width(op->callee->result));
                     Range *r = &ranges[op->dst];
                     r->text_use = true;
@@ -3716,6 +3882,15 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                     if ((r->text_owned && r->text_literal) || r->scalar || r->pinned) r->pinned = true;
                     else fn->storage[op->dst].text_home = owned ? TEXT_HOME_OWNED : TEXT_HOME_STATIC;
                 } else if (op->dst) pin(ranges, op->dst, call_outputs(op));
+            } else if (op->op == FINISH && fn->typed_product_text && op->a) {
+                Record *record_type = record(fn->result);
+                for (int j = 0; j < fn->results; ++j) {
+                    int slot = op->a + j;
+                    if (fn->typed_product_text & (UINT64_C(1) << j)) {
+                        ranges[slot].text_use = true;
+                        text_slot_width(fn, ranges, slot, (unsigned)text_width(record_type->flat[j]));
+                    } else touch(&ranges[slot], pc, block, weight, false);
+                }
             } else if (op->op == FINISH && fn->typed_piece_result && op->a) {
                 ranges[op->a].pinned = true;
             } else if (whole_owner && op->op == FINISH && fn->typed_text_result && op->a) {
@@ -5118,6 +5293,7 @@ static void outgoing_frames(Instance *fn) {
         else if (op->op == INVOKE && op->callee->compact_call) bytes = scalar_call_stack(op->callee);
         else if (op->op == INVOKE && op->callee->typed_arguments && !typed_argument_direct(fn, op))
             bytes = (unsigned)typed_argument_packet_bytes(typed_pair_arguments(op->callee), (size_t)op->callee->arguments);
+        if (product_result_call(op)) bytes += (unsigned)typed_argument_bytes((unsigned)op->callee->results);
         if (maximum < bytes) maximum = bytes;
     }
     fn->call_stack_bytes = maximum;
@@ -9199,7 +9375,7 @@ static Storage *piece_result_layout(Instance *i) {
             op->op == EXIT_SCOPE || op->op == SCHED_OPEN || op->op == GROUP_ENTER ||
             op->op == OPEN_NODES || (op->op == LABEL && expand_loop(op->target))) return NULL;
         op->native = direct(op);
-        incoming |= text_result_call(op) || piece_result_call(op);
+        incoming |= text_result_call(op) || piece_result_call(op) || product_result_call(op);
     }
     size_t n = (size_t)i->slots;
     Storage *layout = allocate(n * sizeof(*layout)), *old = i->storage;
@@ -9484,6 +9660,16 @@ void assign_storage(Instance *fn, Program *program) {
             (!fn->storage[j].list_home || !fn->storage[j].borrowed_list || fn->storage[j].slice_home ||
              fn->storage[j].slice_width != typed_list_width(fn, j - 1)))
             fatal("packed list argument escaped its borrowed layout");
+    for (Instruction *op = fn->first; op; op = op->next) {
+        uint64_t product = op->op == FINISH && op->a ? fn->typed_product_text :
+                           product_result_call(op) ? op->callee->typed_product_text : 0;
+        int base = op->op == FINISH ? op->a : op->dst;
+        for (; product; product &= product - 1) {
+            unsigned home = fn->storage[base + (int)__builtin_ctzll(product)].text_home;
+            if (home != TEXT_HOME_STATIC && home != TEXT_HOME_LITERAL)
+                fatal("flat result escaped static text home");
+        }
+    }
     for (Instruction *op = fn->first; op; op = op->next) {
         bool returning = fn->typed_text_result && op->op == FINISH;
         int slot = returning ? op->a : text_result_call(op) ? op->dst : 0;

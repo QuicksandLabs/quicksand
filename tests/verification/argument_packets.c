@@ -65,6 +65,20 @@ int main(void) {
     }
     size_t bytes = typed_argument_packet_bytes(mask, PACKET_SLOTS);
     assert(bytes >= words * 8 && bytes <= words * 8 + 8 && bytes % 16 == 0);
+    // A returned flat product occupies only native words after the
+    // argument packet, with disjoint aligned outgoing storage even
+    // when the arguments can be addressed directly (no argument copy).
+    size_t argument_bytes = (nondet_uint64_t() & 1) ? bytes : 0;
+    size_t result_slots = (size_t)(nondet_uint64_t() % 65);
+    size_t reserved = argument_bytes + typed_argument_bytes(result_slots);
+    assert(reserved >= argument_bytes && reserved % 16 == 0);
+    assert(reserved <= typed_argument_bytes(128 + 64));
+    size_t result_slot = (size_t)(nondet_uint64_t() % 64);
+    if (result_slot < result_slots) {
+        size_t offset = argument_bytes + typed_argument_offset(result_slot);
+        assert(offset >= argument_bytes && offset + sizeof(uint64_t) <= reserved);
+        assert(offset % sizeof(uint64_t) == 0);
+    }
     uint64_t high = UINT64_C(1) << 63;
     assert(typed_argument_packet_word(high, 63) == 63);
     assert(typed_argument_packet_word(high, 64) == 65);
