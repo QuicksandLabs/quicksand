@@ -1872,8 +1872,8 @@ snapshot()
 """)
         self.assertEqual(self.command("run",stdin=b"z\na\n").stdout,b"z a\n")
 
-    def test_legacy_aggregate_replacement_reads_typed_spans(self):
-        self.source(r"""
+    def test_aggregate_replacement_native_products_or_typed_spans(self):
+        source=r"""
 struct Bytes { str text; str query; str replacement }
 struct Wide { utf16 text; utf16 query; utf16 replacement }
 noinline change(Bytes b) {
@@ -1886,11 +1886,25 @@ print(change(Bytes("ababa","ab","x")).text)
 print(change(Bytes("a\0b\0","\0","!")).text)
 print(change_wide(Wide("a𐐨b𐐨","𐐨","é")).text)
 match change(Bytes("old","","x")) { err(e) => print(e) ok(v) => print(v.text) }
-""")
+"""
         for target in ("v1","v3"):
-            self.assertEqual(self.command("run","--target="+target).stdout,
-                             "xxa\na!b!\naébé\nEmptySeparator\n".encode())
-            listing = self.command("build","--asm","--no-cache","--target="+target).stdout
+            flags=("--target="+target,)
+            self.source(source)
+            expected="xxa\na!b!\naébé\nEmptySeparator\n".encode()
+            self.assertEqual(self.command("run",*flags).stdout,expected)
+            self.assertEqual(self.command("lower",*flags).stdout.count(b"flat native scalar/unique-text product result"),4)
+            listing = self.command("build","--asm","--no-cache",*flags).stdout
+            self.assertIn(b"<rt_unique_replace_whole",listing)
+            self.assertIn(b"<rt_unique_replace_whole16>",listing)
+            self.assertNotIn(b"<rt_store_replaced_spans",listing)
+            self.source(source+"""
+n=read_int(stdin)
+print(change(Bytes("12 12",str(n),"x")).text)
+print(change_wide(Wide("12 12",utf16(str(n)),"x")).text)
+""")
+            self.assertEqual(self.command("run",*flags,stdin=b"12\n").stdout,expected+b"x x\nx x\n")
+            self.assertNotIn(b"flat native scalar/unique-text product result",self.command("lower",*flags).stdout)
+            listing=self.command("build","--asm","--no-cache",*flags).stdout
             self.assertIn(b"<rt_store_replaced_spans",listing)
             self.assertIn(b"<rt_store_replaced_spans16>",listing)
             for legacy in (b"<rt_replace>",b"<rt_replace16>",b"<rt_replace_auto>",b"<rt_replace_target>"):
