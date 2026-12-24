@@ -87,6 +87,12 @@ static void check_discards(Instance *i) {
 static void check_bound(Instance *i, Function *f) {
     Constraint *bound = f->constraint;
     if (!bound || !bound->effects) return;
+    Unhandled *u = i->unhandled;
+    if (u && u->via)
+        error(u->site, "operation '%s' via '%s' is not handled inside '%s' and exceeds its declared bound",
+              u->operation->text, u->via->name->text, f->name->text);
+    if (u) error(u->site, "operation '%s' is not handled inside '%s' and exceeds its declared bound",
+                 u->operation->text, f->name->text);
     if (!bound->allowed && i->pointers && i->pointers->writes)
         error(f->name, "write through a pointer parameter exceeds the pure bound of '%s'", f->name->text);
     unsigned illegal = i->effects & ~bound->allowed;

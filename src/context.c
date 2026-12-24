@@ -469,12 +469,32 @@ static ContextUse *use(Check *s) {
     return u;
 }
 
+static HandlerArm *handler_arm(Context *c, Token *operation, Binding **binding);
+
+static void note_unhandled(Instance *i, Token *operation, Token *site, Function *via) {
+    for (Unhandled *u = i->unhandled; u; u = u->next)
+        if (is(u->operation, operation->text)) return;
+    Unhandled *u = allocate(sizeof(Unhandled));
+    *u = (Unhandled){operation, site, via, i->unhandled};
+    i->unhandled = u;
+}
+
+static bool handled_outside(Check *s, Token *operation) {
+    Binding *here = NULL, *entry = NULL;
+    handler_arm(s->context, operation, &here);
+    handler_arm(s->instance->context, operation, &entry);
+    return here && here == entry;
+}
+
 void remember_call(Check *s, Function *original, Instance *callee) {
     if (!s->program->contexts) return;
     ContextUse *u = use(s);
     u->original = original;
     u->callee = callee;
     u->entered = function_context(s->program, callee->function, s->context);
+    Token *site = s->instance->last ? s->instance->last->token : callee->function->name;
+    for (Unhandled *x = callee->unhandled; x; x = x->next)
+        if (handled_outside(s, x->operation)) note_unhandled(s->instance, x->operation, site, original);
 }
 
 void remember_view_call(Check *s, Dispatch *table) {
@@ -535,6 +555,7 @@ Function *perform_arm(Check *s, Node *n, HandlerExit *saved) {
         u->binding = b;
     }
     if (!arm) error(n->name, "no enclosing handler accepts '%s'", n->name->text);
+    if (handled_outside(s, n->name)) note_unhandled(s->instance, n->name, n->name, NULL);
     if (!b->exit) {
         Scope *exit = allocate(sizeof(Scope));
         *exit = (Scope){.module = b->handler->module, .token = b->slot, .exit = b, .index = -1};
