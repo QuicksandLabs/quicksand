@@ -3399,10 +3399,6 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         [SET] = rt_set, [VIEW] = rt_view, [LENGTH] = rt_length, [REVERSE] = rt_reverse,
         [POP] = rt_pop, [CLONE] = rt_clone, [STACK_ARGS] = rt_stack_args,
         [ARRAY_STORAGE] = rt_array,
-        [OPEN_NODES] = rt_nodes_open, [CLOSE_NODES] = rt_nodes_close,
-        [NODE_NEW] = rt_node_new, [NODE_FREE] = rt_node_free,
-        [POOL_NEW] = rt_pool_new, [ARENA_RESET] = rt_arena_reset,
-        [NODE_READ_VALUE] = rt_node_read, [NODE_WRITE_VALUE] = rt_node_write,
         [POINTER_VIEW] = rt_project_address, [POINTER_EQUAL] = rt_project_equal,
         [POINTER_GET] = rt_project_get, [POINTER_SET] = rt_project_set,
         [FAIL] = rt_fail, [CATCH] = rt_catch,
@@ -3756,16 +3752,61 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         address(e, 6, op->dst);
         invoke_helper(e, op, rt_consume);
         return;
-    case ENTER_SCOPE:
-        location(e, op->token);
+    case OPEN_NODES: case CLOSE_NODES:
         runtime_context(e, op);
         address(e, SI, op->dst);
+        invoke_helper(e, op, op->op == OPEN_NODES ? rt_nodes_open : rt_nodes_close);
+        return;
+    case NODE_NEW: case POOL_NEW:
+        if (op->pins) preserve_pins(e, op->pins, false);
+        if (op->op == NODE_NEW) address(e, SI, op->a);
+        else load_scalar(e, SI, op->a);
+        location(e, op->token);
+        context(e);
+        if (op->node_layout) {
+            literal_address(e, DX, (const char *)op->node_layout, node_layout_bytes(op->node_layout->count));
+            load_constant(e, CX, op->imm);
+            invoke_helper(e, op, rt_node_new_owned);
+        } else {
+            load_constant(e, DX, op->imm);
+            invoke_helper(e, op, rt_node_new);
+        }
+        encode(e, 0x85, 0xd2);
+        branch(e, 0x85, op->target);
+        store_scalar(e, op->dst, AX);
+        return;
+    case NODE_FREE: case ARENA_RESET:
+        if (op->pins) preserve_pins(e, op->pins, false);
+        load_scalar(e, SI, op->a);
+        context(e);
+        invoke_helper(e, op, op->op == ARENA_RESET ? rt_arena_reset :
+                            op->imm ? rt_node_free_owned : rt_node_free);
+        return;
+    case NODE_READ_VALUE: case NODE_WRITE_VALUE:
+        if (op->op == NODE_READ_VALUE) {
+            runtime_scalar_context(e, op, op->a, 0);
+            address(e, SI, op->dst);
+        } else {
+            if (op->pins) preserve_pins(e, op->pins, false);
+            load_scalar(e, SI, op->a);
+            context(e);
+            address(e, DX, op->b);
+        }
+        load_constant(e, CX, op->imm);
+        invoke_helper(e, op, op->op == NODE_READ_VALUE ? rt_node_read : rt_node_write);
+        return;
+    case ENTER_SCOPE:
         if (op->imm == SCOPE_AUTHORITY || op->imm == SCOPE_FUEL) {
+            location(e, op->token);
+            runtime_context(e, op);
+            address(e, SI, op->dst);
             address(e, DX, op->a);
             address(e, CX, op->b);
             invoke_helper(e, op, op->imm == SCOPE_FUEL ? rt_enter_fuel : rt_authority);
         } else {
-            load_scalar(e, DX, op->a);
+            runtime_scalar_context(e, op, op->a, 0);
+            location(e, op->token);
+            address(e, SI, op->dst);
             load_constant(e, CX, op->imm);
             invoke_helper(e, op, placed_scope((unsigned)op->imm) && e->numa ? rt_numa_enter : rt_enter_region);
         }
@@ -3809,18 +3850,18 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     case SCHED_OPEN: case SCHED_CLOSE: {
         const TaskRuntimeHelpers *task = &task_helpers[e->word_tasks];
         bool simulated = sim_threads(e->function) != 0;
-        location(e, op->token);
-        runtime_context(e, op);
         if (op->op == SCHED_OPEN) {
-            load_scalar(e, AX, op->a);
+            runtime_scalar_context(e, op, op->a, 0);
+            location(e, op->token);
             address(e, SI, op->dst);
-            move_scalar(e, DX, AX, false);
             if (simulated) {
                 load_constant(e, CX, op->trial->ordinal);
                 load_constant(e, 8, op->trial->slot);
             } else load_constant(e, CX, (unsigned)op->imm);
             invoke_helper(e, op, simulated ? rt_sim_open : task->open);
         } else {
+            location(e, op->token);
+            runtime_context(e, op);
             address(e, SI, op->dst);
             invoke_helper(e, op, simulated ? rt_sim_close : task->close);
         }
@@ -4236,8 +4277,6 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     case DB_CAP: case DB_ONLY: case OPEN_VIEW: case LENGTH:
     case TABLE_STEP: case TABLE_CLEAR: case TABLE_EQUAL:
     case TEXT: case TEXT16: case COMPARE: case SUBSTRING: case POINTER_EQUAL:
-    case OPEN_NODES: case CLOSE_NODES: case NODE_FREE: case ARENA_RESET:
-    case NODE_READ_VALUE: case NODE_WRITE_VALUE:
         status = false;
         break;
     default: break;
@@ -4301,9 +4340,6 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                           header ? (wide ? rt_join_view_list_header16 : rt_join_view_list_header) :
                                    (wide ? rt_join_view_list16 : rt_join_view_list);
     } else selected = select_helper(e, op, helpers[op->op]);
-    if (op->op == NODE_NEW && op->node_layout) selected = rt_node_new_owned;
-    if (op->op == POOL_NEW && op->node_layout) selected = rt_pool_new_owned;
-    if (op->op == NODE_FREE && op->imm) selected = rt_node_free_owned;
     if (e->word_tasks) {
         const TaskRuntimeHelpers *task = &task_helpers[e->word_tasks];
         if (op->op == TASK_AWAIT) selected = task->await;
@@ -4378,9 +4414,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         check(e, op->target);
         return;
     }
-    if ((op->op == NODE_NEW || op->op == POOL_NEW) && op->node_layout) {
-        literal_address(e, CX, (const char *)op->node_layout, node_layout_bytes(op->node_layout->count));
-    } else if (op->op == TEXT_FORMAT) {
+    if (op->op == TEXT_FORMAT) {
         literal_address(e, 9, op->text, op->imm & TEXT_PARTS);
         frame_access(e, 0x8d, CX, op->scratch);
     } else if (op->op == ARRAY_STORAGE && (op->imm & PACK_OWNED)) load_constant(e, CX, 0);

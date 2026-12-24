@@ -48,31 +48,26 @@ void rt_nodes_close(State *s, NodeAnchor *anchor) {
     close_nodes(s, NULL, anchor);
 }
 
-int rt_node_new(State *s, Value *dst, NodeAnchor *anchor, Value *unused, unsigned bytes) {
-    (void)unused;
+ScalarNumber rt_node_new(State *s, NodeAnchor *anchor, unsigned bytes) {
     Allocation *allocation = acquire(s, sizeof(NodeBlock) + bytes);
-    if (!allocation) return failure(s, E_MEMORY);
+    if (!allocation) {
+        failure(s, E_MEMORY);
+        return (ScalarNumber){.reason = E_MEMORY};
+    }
     NodeBlock *block = (NodeBlock *)(void *)allocation->data;
     prepend(&anchor->plain, block);
     __builtin_memset(block + 1, 0, bytes);
-    *dst = number((uintptr_t)(block + 1));
-    return OK;
+    return (ScalarNumber){.bits = (uintptr_t)(block + 1)};
 }
 
-void rt_node_free(State *s, Value *unused, Value *address) {
+void rt_node_free(State *s, uintptr_t address) {
     (void)s;
-    (void)unused;
-    NodeBlock *block = (NodeBlock *)(void *)(uintptr_t)(address->bits - sizeof(NodeBlock));
+    NodeBlock *block = (NodeBlock *)(void *)(address - sizeof(NodeBlock));
     unlink_block(block);
 }
 
-int rt_pool_new(State *s, Value *dst, Value *owner, Value *unused, unsigned bytes) {
-    return rt_node_new(s, dst, (NodeAnchor *)(uintptr_t)owner->bits, unused, bytes);
-}
-
-void rt_arena_reset(State *s, Value *unused, Value *owner) {
-    NodeAnchor *anchor = (NodeAnchor *)(uintptr_t)owner->bits;
-    close_nodes(s, unused, anchor);
+void rt_arena_reset(State *s, NodeAnchor *anchor) {
+    close_nodes(s, NULL, anchor);
 }
 
 static Value read_field(const unsigned char *data) {
@@ -88,40 +83,35 @@ static void dispose_node(StoredNode *node) {
     unlink_block(&node->block);
 }
 
-int rt_node_new_owned(State *s, Value *dst, NodeAnchor *anchor, const NodeLayout *layout, unsigned bytes) {
+ScalarNumber rt_node_new_owned(State *s, NodeAnchor *anchor, const NodeLayout *layout, unsigned bytes) {
     Allocation *allocation = acquire(s, sizeof(StoredNode) + bytes);
-    if (!allocation) return failure(s, E_MEMORY);
+    if (!allocation) {
+        failure(s, E_MEMORY);
+        return (ScalarNumber){.reason = E_MEMORY};
+    }
     StoredNode *node = (StoredNode *)(void *)allocation->data;
     prepend(&anchor->owned, &node->block);
     node->layout = layout;
     node->dispose = dispose_node;
     __builtin_memset(node + 1, 0, bytes);
-    *dst = number((uintptr_t)(node + 1));
-    return OK;
+    return (ScalarNumber){.bits = (uintptr_t)(node + 1)};
 }
 
-int rt_pool_new_owned(State *s, Value *dst, Value *owner, const NodeLayout *layout, unsigned bytes) {
-    return rt_node_new_owned(s, dst, (NodeAnchor *)(uintptr_t)owner->bits, layout, bytes);
-}
-
-void rt_node_free_owned(State *s, Value *unused, Value *address) {
+void rt_node_free_owned(State *s, uintptr_t address) {
     (void)s;
-    (void)unused;
-    StoredNode *node = (StoredNode *)(void *)(uintptr_t)(address->bits - sizeof(StoredNode));
+    StoredNode *node = (StoredNode *)(void *)(address - sizeof(StoredNode));
     dispose_node(node);
 }
 
-void rt_node_read(State *s, Value *dst, Value *address, Value *unused, unsigned offset) {
+void rt_node_read(State *s, Value *dst, uintptr_t address, unsigned offset) {
     (void)s;
-    (void)unused;
-    const unsigned char *data = (const unsigned char *)(uintptr_t)address->bits;
+    const unsigned char *data = (const unsigned char *)address;
     replace(dst, retain(read_field(data + offset)));
 }
 
-void rt_node_write(State *s, Value *unused, Value *address, Value *src, unsigned offset) {
+void rt_node_write(State *s, uintptr_t address, Value *src, unsigned offset) {
     (void)s;
-    (void)unused;
-    unsigned char *data = (unsigned char *)(uintptr_t)address->bits + offset;
+    unsigned char *data = (unsigned char *)address + offset;
     Value item = retain(*src), previous = read_field(data);
     __builtin_memcpy(data, &item, sizeof(item));
     release(previous);

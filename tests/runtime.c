@@ -4097,7 +4097,7 @@ static void linked_nodes(void) {
         for (int fail = 0; fail < 2; ++fail) {
             Frame frame;
             NodeAnchor anchor, child;
-            Value nodes[1024];
+            uintptr_t nodes[1024];
             Duty guard;
             assert(!rt_reserve_default(&s, 128, &frame));
             if (region) {
@@ -4107,26 +4107,27 @@ static void linked_nodes(void) {
             Duty *start = frame.duties;
             rt_nodes_open(&s, &anchor);
             for (unsigned j = 0; j < 1024; ++j) {
-                assert(!rt_node_new(&s, nodes + j, &anchor, NULL, 24));
-                assert(!(nodes[j].bits & 7));
-                uint64_t *payload = (uint64_t *)(uintptr_t)nodes[j].bits;
+                ScalarNumber created = rt_node_new(&s, &anchor, 24);
+                assert(!created.reason && created.bits);
+                nodes[j] = created.bits;
+                assert(!(nodes[j] & 7));
+                uint64_t *payload = (uint64_t *)nodes[j];
                 assert(!payload[0] && !payload[1] && !payload[2]);
                 payload[0] = j;
             }
             rt_nodes_open(&s, &child);
             for (unsigned j = 0; j < 768; ++j) {
                 unsigned index = j * 67 % 1024;
-                Value replacement;
-                assert(*(uint64_t *)(uintptr_t)nodes[index].bits == index);
-                rt_node_free(&s, NULL, nodes + index);
-                assert(!rt_node_new(&s, &replacement, &child, NULL, 16));
-                assert(!*(uint64_t *)(uintptr_t)replacement.bits);
+                assert(*(uint64_t *)nodes[index] == index);
+                rt_node_free(&s, nodes[index]);
+                ScalarNumber replacement = rt_node_new(&s, &child, 16);
+                assert(!replacement.reason && replacement.bits && !*(uint64_t *)(uintptr_t)replacement.bits);
             }
             if (fail) {
-                Value missing;
                 size_t prior = *heap_limit(&s);
                 *heap_limit(&s) = 0;
-                assert(rt_node_new(&s, &missing, &child, NULL, 64) == ERROR);
+                ScalarNumber missing = rt_node_new(&s, &child, 64);
+                assert(missing.reason == E_MEMORY && !missing.bits);
                 *heap_limit(&s) = prior;
                 assert(s.problem == E_MEMORY);
                 assert(rt_leave(&s, NULL, 0) == ERROR && s.problem == E_MEMORY);
@@ -4156,37 +4157,37 @@ static void linked_contents(void) {
     for (int fail = 0; fail < 2; ++fail) {
         Frame frame;
         NodeAnchor anchor;
-        Value text = {0}, saved = {0}, first, second;
+        Value text = {0}, saved = {0};
         assert(!rt_reserve_default(&s, 128, &frame));
         rt_nodes_open(&s, &anchor);
-        Value pool = number((uintptr_t)&anchor);
         assert(!allocate_value(&s, &text, 64, STR));
         text.length = 64;
         memset(data(text), 97, 64);
-        assert(!rt_pool_new_owned(&s, &first, &pool, layout, 96));
-        assert(!rt_node_new_owned(&s, &second, &anchor, layout, 96));
-        rt_node_write(&s, NULL, &first, &text, 8);
-        rt_node_write(&s, NULL, &second, &text, 56);
-        rt_node_write(&s, NULL, &first, &text, 8);
+        ScalarNumber first = rt_node_new_owned(&s, &anchor, layout, 96);
+        ScalarNumber second = rt_node_new_owned(&s, &anchor, layout, 96);
+        assert(!first.reason && !second.reason && first.bits && second.bits);
+        rt_node_write(&s, first.bits, &text, 8);
+        rt_node_write(&s, second.bits, &text, 56);
+        rt_node_write(&s, first.bits, &text, 8);
         release(text);
-        rt_node_read(&s, &saved, &first, NULL, 8);
+        rt_node_read(&s, &saved, first.bits, 8);
         assert(saved.length == 64 && data(saved)[0] == 97 && data(saved)[63] == 97);
-        rt_node_free_owned(&s, NULL, &first);
+        rt_node_free_owned(&s, first.bits);
         for (unsigned i = 0; i < 512; ++i) {
-            Value plain, stored;
-            assert(!rt_pool_new(&s, &plain, &pool, NULL, 32));
-            assert(!rt_node_new_owned(&s, &stored, &anchor, layout, 96));
-            rt_node_write(&s, NULL, &stored, &saved, 8);
-            if (i & 1) rt_node_write(&s, NULL, &stored, &saved, 56);
-            if (i % 3 == 0) rt_node_free_owned(&s, NULL, &stored);
-            if (i % 5 == 0) rt_node_free(&s, NULL, &plain);
+            ScalarNumber plain = rt_node_new(&s, &anchor, 32);
+            ScalarNumber stored = rt_node_new_owned(&s, &anchor, layout, 96);
+            assert(!plain.reason && !stored.reason && plain.bits && stored.bits);
+            rt_node_write(&s, stored.bits, &saved, 8);
+            if (i & 1) rt_node_write(&s, stored.bits, &saved, 56);
+            if (i % 3 == 0) rt_node_free_owned(&s, stored.bits);
+            if (i % 5 == 0) rt_node_free(&s, plain.bits);
         }
         if (fail) {
             assert(failure(&s, P_INDEX) == PANIC);
             assert(rt_leave(&s, NULL, 0) == PANIC && s.problem == P_INDEX);
             rt_catch(&s, NULL);
         } else {
-            rt_arena_reset(&s, NULL, &pool);
+            rt_arena_reset(&s, &anchor);
             assert(!anchor.owned && !anchor.plain);
             rt_nodes_close(&s, &anchor);
             assert(!rt_leave(&s, NULL, 0));

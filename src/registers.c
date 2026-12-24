@@ -4810,6 +4810,15 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                         touch(&ranges[op->dst + j], pc, block + 1, weight, true);
             } else if (op->op == SAVE_DUTIES || op->op == UNWIND_DUTIES) {
                 touch(&ranges[op->dst], pc, block, weight, op->op == SAVE_DUTIES);
+            } else if (op->op == NODE_NEW || op->op == POOL_NEW) {
+                if (op->op == NODE_NEW) ranges[op->a].pinned = true;
+                else touch(&ranges[op->a], pc, block, weight, false);
+                touch(&ranges[op->dst], pc, block + 1, weight, true);
+            } else if (op->op == NODE_FREE || op->op == ARENA_RESET) {
+                touch(&ranges[op->a], pc, block, weight, false);
+            } else if (op->op == NODE_READ_VALUE || op->op == NODE_WRITE_VALUE) {
+                touch(&ranges[op->a], pc, block, weight, false);
+                ranges[op->op == NODE_READ_VALUE ? op->dst : op->b].pinned = true;
             } else if (op->op == ENTER_SCOPE || op->op == EXIT_SCOPE) {
                 ranges[op->dst].pinned = true;
                 if (op->op == ENTER_SCOPE) {

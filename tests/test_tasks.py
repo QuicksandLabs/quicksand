@@ -68,6 +68,18 @@ run(int count) {
 print(run(1), run(3))
 """, "1 9\n")
 
+    def test_computed_scheduler_count_is_preserved_across_runtime_entry(self):
+        self.output(self.square + """
+noinline run(int count) {
+    apply (sched = Scheduler(threads = count + 1)) {
+        a = spawn square(count)
+        return await a
+    }
+}
+print(run(0), run(2))
+match run(-1) {err(Denied _)=>print("denied")}
+""", "0 4\ndenied\n")
+
     def test_native_scalar_task_packets_and_managed_fallback(self):
         program = """
 noinline worker(int a,int b) { return a+b }
