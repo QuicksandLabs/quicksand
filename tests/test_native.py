@@ -2625,15 +2625,25 @@ run()
         self.assertEqual(self.command("run", stdin=b"12\n7\n").stdout, b"7\n")
 
     def test_whole_text_forwarding_rejects_owned_escape(self):
-        self.source("""
+        source="""
 noinline echo(str text) { return text }
 noinline outer(str text) { return echo(text).len() }
 print(outer("abc"))
+"""
+        self.source(source)
+        report=self.command("lower").stdout
+        self.assertIn(b"noinline echo, typed argument frame ABI",report)
+        self.assertIn(b"whole-text result (static)",report)
+        self.assertIn(b"noinline outer, typed argument frame ABI, register scalar result",report)
+        self.assertEqual(self.command("run").stdout,b"3\n")
+        self.source(source+"""
+n=read_int(stdin)
+print(outer(str(n)))
 """)
-        report = self.command("lower").stdout
-        self.assertNotIn(b"noinline echo, typed argument frame ABI", report)
-        self.assertNotIn(b"noinline outer, typed argument frame ABI", report)
-        self.assertEqual(self.command("run").stdout, b"3\n")
+        report=self.command("lower").stdout
+        self.assertNotIn(b"noinline echo, typed argument frame ABI",report)
+        self.assertNotIn(b"noinline outer, typed argument frame ABI",report)
+        self.assertEqual(self.command("run",stdin=b"12345\n").stdout,b"3\n5\n")
 
     def test_whole_text_argument_join_and_growing_aliases(self):
         self.source("""
