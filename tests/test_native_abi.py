@@ -1462,6 +1462,28 @@ match borrowed(str(n)) { panic(e)=>print(e) }
             self.command("build",*flags)
             self.assertEqual((self.work/"main").read_bytes(),cold)
 
+    def test_static_failure_header_grounded_through_direct_calls(self):
+        source="""
+noinline fail(str msg) {panic(msg)}
+noinline relay(str msg) {return fail(msg)}
+match relay("hello") {panic(e)=>print(e)}
+match fail("world") {panic(e)=>print(e)}
+"""
+        self.source(source)
+        self.assertEqual(self.command("run").stdout,b"hello\nworld\n")
+        self.assertIn(b"static failure reason header",self.command("lower").stdout)
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_fail_static_header>",asm)
+        self.assertNotIn(b"<rt_fail>",asm)
+        self.source(source+"""
+let n=read_int(stdin)
+match relay(str(n)) {panic(e)=>print(e)}
+""")
+        self.assertEqual(self.command("run",stdin=b"123\n").stdout,b"hello\nworld\n123\n")
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_fail>",asm)
+        self.assertNotIn(b"<rt_fail_static_header>",asm)
+
     def test_mixed_gpr_sse_overflow_and_full_arity(self):
         for count in [1, 2, 6, 13, 14, 15, 16, 17, 18, 19, 20, 31, 63, 64]:
             with self.subTest(count=count):

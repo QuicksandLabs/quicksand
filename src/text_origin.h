@@ -2,6 +2,7 @@
 #define QS_TEXT_ORIGIN_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 typedef struct {
@@ -46,6 +47,11 @@ static inline uint64_t static_argument_intersection(uint64_t current, uint64_t l
 
 static inline uint64_t static_argument_finish(uint64_t current, bool seen) {
     return seen ? current : 0;
+}
+
+/* The caller graph counts every incoming edge exactly once. */
+static inline bool static_argument_arrived(size_t *pending) {
+    return --*pending == 0;
 }
 
 static inline bool text_origin_external(TextOrigin *origins, const unsigned char *kinds, int slot) {

@@ -697,7 +697,8 @@ static unsigned char *caller_literal_origins(Instance *i,TextOrigin **out) {
     for (int j=0;j<i->slots;++j) groups[j].parent=j;
     for (Instruction *op=i->first;op;op=op->next)
         if (text_alias_shape(op)) text_origin_link(groups,op->a,op->dst);
-    for (int j=1;j<=i->arguments;++j) text_origin_classify(groups,kinds,j,OTHER_TEXT_ORIGIN);
+    for (int j=1;j<=i->arguments;++j)
+        text_origin_classify(groups,kinds,j,immortal_text_argument(i,j) ? LITERAL_TEXT_ORIGIN : OTHER_TEXT_ORIGIN);
     for (Instruction *op=i->first;op;op=op->next) {
         if (op->writes_receiver && op->a > 0) {
             int count=instruction_input_slots(op);
@@ -714,57 +715,100 @@ static unsigned char *caller_literal_origins(Instance *i,TextOrigin **out) {
     return kinds;
 }
 
+static bool immortal_text_result_or_reason(Instance *i) {
+    if (i->typed_product_text || whole_text_return(i)) return true;
+    for (Instruction *op=i->first;op;op=op->next)
+        if (op->op == FAIL && (op->imm == E_CUSTOM || op->imm == P_CUSTOM) && !typed_outcome_payload(op))
+            return true;
+    return false;
+}
+
+static uint64_t immortal_argument_candidates(Instance *i) {
+    if (!i->retained || !i->arguments || i->arguments > 64 || i->exported || i->external_variant ||
+        i->entry_dispatch || i->thread_entry || i->recursive || i->tail_slots || i->tail_loop || i->function->receiver ||
+        i->function->captures || i->function->test || i->function->inlining == INLINE_CALL ||
+        i->pointers || i->resources || i->needs_cleanup || i->external_imports || i->directives || i->pin_slots) return 0;
+    uint64_t mask=0;
+    for (int j=0;j<i->arguments;++j) {
+        Type type=packet_argument_type(i,j);
+        if (string(type) && !text_view_type(type)) mask |= UINT64_C(1) << j;
+    }
+    return mask;
+}
+
+/* Ground argument provenance in callers outside the candidate component,
+ * then propagate through direct edges in dependency order. A callee must
+ * intersect all incoming claims before its parameters can certify another
+ * direct call. Unresolved cycles (and everything depending on them) prove
+ * nothing; there is no vacuous self-justification. */
 static void prove_immortal_text_arguments(Program *p) {
     bool any=false;
     for (Instance *i=p->instances;i;i=i->next) {
-        i->immortal_text_arguments=0;
-        i->compact_visit=0;
-        bool reason=false;
-        for (Instruction *op=i->first;op && !reason;op=op->next)
-            reason=op->op == FAIL && (op->imm == E_CUSTOM || op->imm == P_CUSTOM) && !typed_outcome_payload(op);
-        bool whole=whole_text_return(i);
-        if ((!i->typed_product_text && !whole && !reason) || !i->arguments || i->arguments > 64 || i->exported || i->external_variant ||
-            i->entry_dispatch || i->thread_entry || i->recursive || i->tail_slots || i->tail_loop || i->function->receiver ||
-            i->function->captures || i->function->test || i->function->inlining == INLINE_CALL || p->threaded) continue;
-        for (int j=0;j<i->arguments;++j) {
-            Type type=packet_argument_type(i,j);
-            if (!text_view_type(type) && (i->typed_product_text || whole ? string(type) : byte_string(type))) i->immortal_text_arguments |= UINT64_C(1) << j;
-        }
-        any |= i->immortal_text_arguments != 0;
+        i->immortal_text_arguments=immortal_argument_candidates(i);
+        any |= i->immortal_text_arguments && immortal_text_result_or_reason(i);
     }
-    if (!any) return;
+    if (!any || p->threaded) {
+        for (Instance *i=p->instances;i;i=i->next) i->immortal_text_arguments=0;
+        return;
+    }
+    size_t capacity=(size_t)p->instance_count, count=0;
+    unsigned *ordinals=allocate(capacity*sizeof(*ordinals));
+    bool *candidate=allocate(capacity*sizeof(*candidate));
+    size_t *incoming=allocate(capacity*sizeof(*incoming));
+    Instance **queue=allocate(capacity*sizeof(*queue));
     for (Instance *i=p->instances;i;i=i->next) {
+        if (count >= capacity) fatal("invalid immortal argument graph");
+        candidate[count]=i->immortal_text_arguments != 0;
+        ordinals[count]=i->ordinal;
+        i->ordinal=(unsigned)count++;
+    }
+    for (Instance *i=p->instances;i;i=i->next) {
+        for (Resource *r=i->resources;r;r=r->next)
+            if (r->cleanup) r->cleanup->immortal_text_arguments=0;
+        for (Instruction *op=i->first;op;op=op->next)
+            for (size_t edge=0;edge<target_count(op);++edge) {
+                Instance *callee=target_at(op,edge);
+                if (candidate[callee->ordinal]) ++incoming[callee->ordinal];
+            }
+    }
+    size_t begin=0,end=0;
+    for (Instance *i=p->instances;i;i=i->next)
+        if (!incoming[i->ordinal]) {
+            i->immortal_text_arguments=static_argument_finish(i->immortal_text_arguments,false);
+            queue[end++]=i;
+        }
+    while (begin < end) {
+        Instance *i=queue[begin++];
         bool inspected=false;
         TextOrigin *groups=NULL;
         unsigned char *kinds=NULL;
-        for (Resource *r=i->resources;r;r=r->next)
-            if (r->cleanup) r->cleanup->immortal_text_arguments=0;
-        for (Instruction *op=i->first;op;op=op->next) {
+        for (Instruction *op=i->first;op;op=op->next)
             for (size_t edge=0;edge<target_count(op);++edge) {
                 Instance *callee=target_at(op,edge);
-                if (!callee->immortal_text_arguments) continue;
-                if (!direct_argument_edge(op) || op->callee != callee || op->resource || op->pins || inline_call(op) ||
-                    op->a <= 0 || op->a >= i->slots || callee->arguments > i->slots-op->a ||
-                    instruction_input_slots(op) != callee->arguments) {
-                    callee->immortal_text_arguments=static_argument_intersection(callee->immortal_text_arguments,0,false);
-                    continue;
+                if (!candidate[callee->ordinal]) continue;
+                if (callee->immortal_text_arguments) {
+                    bool direct=direct_argument_edge(op) && op->callee == callee && !op->resource && !op->pins &&
+                        !inline_call(op) && op->a > 0 && op->a < i->slots && callee->arguments <= i->slots-op->a &&
+                        instruction_input_slots(op) == callee->arguments;
+                    uint64_t literal=0;
+                    if (direct) {
+                        if (!inspected) { kinds=caller_literal_origins(i,&groups); inspected=true; }
+                        if (kinds)
+                            for (uint64_t bits=callee->immortal_text_arguments;bits;bits&=bits-1) {
+                                unsigned j=(unsigned)__builtin_ctzll(bits);
+                                if (text_origin_literal(groups,kinds,op->a+(int)j)) literal |= UINT64_C(1) << j;
+                            }
+                    }
+                    callee->immortal_text_arguments=static_argument_intersection(callee->immortal_text_arguments,literal,direct);
                 }
-                callee->compact_visit=1;
-                if (!inspected) { kinds=caller_literal_origins(i,&groups); inspected=true; }
-                if (!kinds) { callee->immortal_text_arguments=static_argument_intersection(callee->immortal_text_arguments,0,false); continue; }
-                uint64_t literal=0;
-                for (uint64_t bits=callee->immortal_text_arguments;bits;bits&=bits-1) {
-                    unsigned j=(unsigned)__builtin_ctzll(bits);
-                    if (text_origin_literal(groups,kinds,op->a+(int)j)) literal |= UINT64_C(1) << j;
-                }
-                callee->immortal_text_arguments=static_argument_intersection(callee->immortal_text_arguments,literal,true);
+                if (!incoming[callee->ordinal]) fatal("invalid immortal argument dependency");
+                if (static_argument_arrived(&incoming[callee->ordinal])) queue[end++]=callee;
             }
-        }
     }
-    // An instance with no observed direct caller cannot assume immortal
-    // parameters (e.g. an externally selected entry).
-    for (Instance *i=p->instances;i;i=i->next)
-        i->immortal_text_arguments=static_argument_finish(i->immortal_text_arguments,i->compact_visit != 0);
+    for (Instance *i=p->instances;i;i=i->next) {
+        if (incoming[i->ordinal] || !immortal_text_result_or_reason(i)) i->immortal_text_arguments=0;
+        i->ordinal=ordinals[i->ordinal];
+    }
 }
 
 /* Infer one storage class per returned text leaf. This is a compile-time

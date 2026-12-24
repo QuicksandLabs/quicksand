@@ -2757,6 +2757,14 @@ consume() {{
 }}
 consume()
 """, f"{size}\n".encode(), b"42\n"),
+        "whole-text-static-relay-result-frames": Case(f"""
+noinline str leaf(str msg) {{return msg}}
+noinline str relay1(str msg) {{return leaf(msg)}}
+noinline str relay2(str msg) {{return relay1(msg)}}
+int64 total=0
+for i in 1..{loops} {{ total+=relay2("alpha").len()+relay1("beta").len() }}
+print(total)
+""",f"{9*loops}\n".encode()),
         "whole-text-static-argument-result-frames": Case(f"""
 noinline str choose(str a,str b,bool first) {{ if first {{return a}}; return b }}
 int64 total=0

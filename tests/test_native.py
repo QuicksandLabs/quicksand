@@ -2919,6 +2919,51 @@ print(a,x)
         self.assertEqual(self.command("run").stdout,b"alpha Zlpha\n")
         self.assertNotIn(b"whole-text result (static)",self.command("lower").stdout)
 
+    def test_whole_text_static_result_grounded_through_direct_calls(self):
+        source="""
+noinline str leaf(str msg) {return msg}
+noinline str relay1(str msg) {return leaf(msg)}
+noinline str relay2(str msg) {return relay1(msg)}
+print(relay2("alpha"),relay1("beta"),leaf("gamma"))
+"""
+        for target in ("v1","v2","v3","v4"):
+            flags=("--target="+target,)
+            self.source(source)
+            self.assertEqual(self.command("run",*flags).stdout,b"alpha beta gamma\n")
+            self.assertEqual(self.command("lower",*flags).stdout.count(b"whole-text result (static)"),5)
+            asm=self.command("build","--asm","--no-cache",*flags).stdout
+            for legacy in (b"rt_copy",b"rt_drop",b"rt_move",b"rt_result"):
+                self.assertNotIn(b"<"+legacy+b">",asm)
+            cold=(self.work/"main").read_bytes()
+            self.command("build",*flags)
+            self.assertEqual((self.work/"main").read_bytes(),cold)
+            self.source(source+"""
+let n=read_int(stdin)
+print(relay1(str(n)))
+""")
+            self.assertEqual(self.command("run",*flags,stdin=b"123\n").stdout,b"alpha beta gamma\n123\n")
+            self.assertNotIn(b"whole-text result (static)",self.command("lower",*flags).stdout)
+            self.source(source)
+            self.command("build",*flags)
+            self.assertEqual((self.work/"main").read_bytes(),cold)
+        self.source("""
+noinline str leaf(str msg) {return msg}
+noinline str other(str msg) {return msg}
+noinline str relay(str msg) {return leaf(msg)}
+let n=read_int(stdin)
+let fn(str)->str f=leaf if n>0 else other
+print(relay("alpha"),f(str(n)))
+""")
+        self.assertEqual(self.command("run",stdin=b"2\n").stdout,b"alpha 2\n")
+        self.assertEqual(self.command("run",stdin=b"-2\n").stdout,b"alpha -2\n")
+        self.assertNotIn(b"whole-text result (static)",self.command("lower").stdout)
+        self.source("""
+noinline str tail(str msg,int n) {if n<1 {return msg}; become tail(msg,n-1)}
+print(tail("alpha",3))
+""")
+        self.assertEqual(self.command("run").stdout,b"alpha\n")
+        self.assertNotIn(b"whole-text result (static)",self.command("lower").stdout)
+
     def test_whole_text_static_result_consumed_by_owned_result(self):
         self.source("""
 noinline label() { return "tag" }
