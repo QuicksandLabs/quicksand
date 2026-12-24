@@ -190,6 +190,72 @@ let t = label(Tag("box", 3, 0.5), "x")
 show(t)
 """, "box 4 1.0\n")
 
+    def test_local_atomics_and_atomic_pointers(self):
+        self.output("""
+atomic int g = 40
+bump(atomic int *cell, int by) {
+    let before = cell->fetch_add(by)
+    return before, cell->load()
+}
+swap_in(atomic int *cell, int next) { return cell->swap(next), cell->cas(next, next + 1), cell->load() }
+flags(atomic bool *flag) {
+    let was = flag->load()
+    flag->store(true)
+    return was, flag->load()
+}
+demo() {
+    atomic int count = 5
+    atomic int8 small = 1
+    atomic bool flag
+    atomic uint16 wide = 300
+    atomic int32 mid = -7
+    print(count.add(3), count.fetch_add(2), count.sub(1), count.fetch_sub(4), count.load())
+    print(count.cas(5, 9), count.cas(5, 10), count.swap(15), count.load())
+    print(small.add(2), flag.swap(true), wide.fetch_sub(1), mid.sub(3), small.cas(3, 9), small.load(), wide.load(), mid.load())
+    print(bump(&count, 4), bump(&g, 2))
+    print(swap_in(&count, 1), swap_in(&g, 7))
+    atomic bool other
+    print(flags(&other), other.load())
+    match small.add(120) { panic(reason) => print(reason) }
+    print(small.load())
+}
+demo()
+""", "8 8 9 9 5\ntrue false 9 15\n3 false 300 -10 true 9 299 -10\n(15, 19) (40, 42)\n(19, true, 2) (42, true, 8)\n(false, true) true\nIntegerOverflow\n9\n")
+
+    def test_fixed_array_search(self):
+        self.output("""
+noinline probe(int8 values[5], int8 needle) {
+    return values.count(needle), values.index(needle) ?? -1
+}
+noinline wide(uint16 values[3], uint16 needle) { return values.index(needle) ?? 99, values.count(needle) }
+noinline flags(bool values[4]) { return values.count(true), values.index(false) ?? -1 }
+sample(int8 n) {
+    int8 values[5] = [n, -3, 7, -3, n]
+    uint16 big[3] = [65535, 7, 65535]
+    bool marks[4] = [true, true, false, true]
+    return probe(values, -3), probe(values, n), probe(values, 100), wide(big, 65535), wide(big, 3), flags(marks)
+}
+print(sample(5))
+print(sample(-3))
+""", "((2, 1), (2, 0), (0, -1), (0, 2), (99, 0), (3, 2))\n((4, 0), (4, 0), (0, -1), (0, 2), (99, 0), (3, 2))\n")
+
+    def test_fixed_array_equality(self):
+        self.output("""
+noinline same(int8 a[3], int8 b[3]) {
+    if (a == b) { return 1 }
+    if (a != b) { return 2 }
+    return 3
+}
+sample(int8 n) {
+    int8 a[3] = [n, -2, 3]
+    int8 b[3] = [5, -2, 3]
+    bool c[2] = [true, false]
+    bool d[2] = [true, n == 5]
+    return same(a, b), a == b, c == d, c != d
+}
+print(sample(5), sample(4))
+""", "(1, true, false, true) (2, false, true, false)\n")
+
     def test_handler_state_lives_in_global_cells(self):
         self.output("""
 class Clock {

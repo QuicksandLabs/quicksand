@@ -1,4 +1,4 @@
-// TARGETS: x86-64
+// TARGETS: x86-64 aarch64 riscv64
 // EXPECT: inspect: no alloc, no bounds check
 noinline inspect(int values[4]) {
     return values[0]+values.sum()+values.count(values[2])

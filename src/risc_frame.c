@@ -35,6 +35,7 @@ static bool plain_group(Type type) {
 
 static bool basic(Type type) {
     type = unit_storage(type);
+    if (unqualified(type) == ATOMIC_REF) return true;
     if (record(type) && record(type)->callable) return !record(type)->count;
     if (pointer_type(type))
         return type & INDEX_POINTER ? scalar_word(pointee(type)) : plain_group(pointee(type));
@@ -379,6 +380,15 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         break;
     case COUNT: case FIND: case SUBSTRING: {
         Type type = instruction_type(op->imm);
+        RSlot source = f->slots[op->a];
+        Type fixed = source.array_count ? source.array_type : source.span_type;
+        if (op->op != SUBSTRING && fixed && op->b) {
+            Type item = element(fixed);
+            if (!integer(item) && unqualified(item) != BOOL) r_unsupported(e, op->token, "this sequence search");
+            note(f, op->a);
+            note(f, op->b);
+            break;
+        }
         if (op->op != SUBSTRING && !string(type)) r_unsupported(e, op->token, "this sequence search");
         if (op->op == COUNT && !op->b) break;
         bool wide = op->op == SUBSTRING ? (op->imm & WIDE_TEXT) != 0 : wide_string(type);
@@ -445,12 +455,28 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         if (returned) pair = string(unit_storage(returned->flat[0]));
         break;
     }
+    case ATOMIC_ADDRESS:
+        if (!op->cell) {
+            RSlot *slot = f->slots + op->c;
+            slot->addressed = true;
+            slot->constant = false;
+            ++slot->uses;
+        }
+        break;
     case ATOMIC_OP: {
         AtomicAction action = (op->imm >> 8) & 255;
         Type type = op->imm & 255;
-        (void)action;
-        if (!op->cell || (op->imm & ATOMIC_INDIRECT) || (type != BOOL && !integer(type)))
-            r_unsupported(e, op->token, "this atomic operation");
+        unsigned bytes = type == BOOL ? 1 : width(type) / 8;
+        if (type != BOOL && !integer(type)) r_unsupported(e, op->token, "this atomic operation");
+        if ((op->imm & ATOMIC_INDIRECT) && !e->arm && bytes < 4 && action != ATOM_LOAD && action != ATOM_STORE)
+            r_unsupported(e, op->token, "a narrow atomic update through a pointer");
+        if (op->imm & ATOMIC_INDIRECT) note(f, op->c);
+        else if (!op->cell) {
+            RSlot *slot = f->slots + op->c;
+            slot->addressed = true;
+            slot->constant = false;
+            ++slot->uses;
+        }
         break;
     }
     default: r_unsupported(e, op->token, "this operation");
