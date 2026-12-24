@@ -736,7 +736,7 @@ apply (s = Stop()) {
     drain(walk(5))
     print("after")
 }
-""", "pulling a stored generator whose handler arm may not resume, outside that arm's apply block")
+""", "14:5: error: unsupported feature in this development profile: pulling a stored generator whose handler arm for 'Check' may not resume, outside that arm's apply block")
 
     def test_stored_generator_limits(self):
         self.reject(COUNTDOWN + "let g = countdown(1)\nprint(g)\n", "cannot print a generator")
