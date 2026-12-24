@@ -3755,7 +3755,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     case OPEN_NODES: case CLOSE_NODES:
         runtime_context(e, op);
         address(e, SI, op->dst);
-        invoke_helper(e, op, op->op == OPEN_NODES ? rt_nodes_open : rt_nodes_close);
+        invoke_helper(e, op, op->op == OPEN_NODES ? (op->imm ? rt_nodes_open_owned : rt_nodes_open) : rt_nodes_close);
         return;
     case NODE_NEW: case POOL_NEW:
         if (op->pins) preserve_pins(e, op->pins, false);

@@ -4193,7 +4193,7 @@ static void linked_contents(void) {
         NodeAnchor anchor;
         Value text = {0}, saved = {0};
         assert(!rt_reserve_default(&s, 128, &frame));
-        rt_nodes_open(&s, &anchor);
+        rt_nodes_open_owned(&s, &anchor);
         assert(!allocate_value(&s, &text, 64, STR));
         text.length = 64;
         memset(data(text), 97, 64);

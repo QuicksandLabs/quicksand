@@ -144,7 +144,19 @@ bool bind_pool(Check *s, Node *n, Type declared) {
     LinkGraph *graph = link_graph(s);
     int anchor = slots(s, name, 1);
     LinkRegion *region = allocate(sizeof(*region));
-    *region = (LinkRegion){graph->regions, region_owner(s), anchor, true};
+    if (layout->node) value_slots(layout->node->type);
+    bool owned = layout->node && layout->node->links->owned;
+    if (layout->owner)
+        for (int j = layout->slot + 1; j < r->count; ++j) {
+            PoolLayout *field = pool_layout(r->fields[j].type);
+            if (field) {
+                value_slots(field->node->type);
+                if (field->node->links->owned) owned = true;
+            }
+        }
+    *region = (LinkRegion){.next = graph->regions, .guard = region_owner(s), .anchor = anchor,
+                           .named = true, .owned = owned};
+    pool->anchor_region = region;
     graph->regions = region;
     int handle = base.slot + layout->slot;
     emit(s, name, POINTER_ADDRESS, handle, anchor, 0, U64);
@@ -210,6 +222,7 @@ int pool_anchor(Check *s, Node *n, Record *node, Pool **out) {
     if (pool->region != (unsigned)region_boundary(s))
         error(path->token, "cannot change the allocator of a live pool");
     mutate_owner(s, path->token, pool, base);
+    if (pool->anchor_region && node->links->owned) pool->anchor_region->owned = true;
     *out = pool;
     return load_slot(s, path->token, base, slot);
 }

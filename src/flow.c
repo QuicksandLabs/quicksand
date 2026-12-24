@@ -119,7 +119,7 @@ static void validate(Instance *fn, Instruction *i) {
             fatal("invalid test operation");
         if (i->dst) results = 2;
     } else if (i->op == OPEN_NODES || i->op == CLOSE_NODES) {
-        if (!i->dst || i->a || i->b) fatal("invalid linked node owner");
+        if (!i->dst || i->a || i->b || i->imm > 1) fatal("invalid linked node owner");
         results = 1;
     } else if (i->op == NODE_NEW || i->op == POOL_NEW) {
         if (!i->dst || !i->a || !i->imm || i->imm > MAX_HEAP) fatal("invalid linked node allocation");

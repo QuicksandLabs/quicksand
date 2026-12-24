@@ -105,7 +105,7 @@ Ref allocate_node(Check *s, Node *n) {
         if (!items[j].type && !r->fields[j].inverse)
             error(site, "missing initializer for '%s'", r->fields[j].name->text);
     Pool *pool = NULL;
-    int anchor = n->b ? pool_anchor(s, n, r, &pool) : node_anchor(s, site);
+    int anchor = n->b ? pool_anchor(s, n, r, &pool) : node_anchor(s, site, r->links->owned != NULL);
     Ref result = reference(slots(s, site, 1), POINTER_TYPE | r->type);
     Instruction *op = emit(s, site, pool ? POOL_NEW : NODE_NEW, result.slot, anchor, 0, r->bytes);
     op->node_layout = r->links->owned;
@@ -169,11 +169,10 @@ Ref free_node(Check *s, Node *n) {
     return reference(0, VOID);
 }
 
-static Instruction *lifetime(Instruction **slot, Opcode op, int anchor, Token *site) {
+static void lifetime(Instruction **slot, Opcode op, int anchor, Token *site, bool owned) {
     Instruction *change = allocate(sizeof(*change));
-    *change = (Instruction){.op = op, .token = site, .dst = anchor, .next = *slot};
+    *change = (Instruction){.op = op, .token = site, .dst = anchor, .imm = owned, .next = *slot};
     *slot = change;
-    return change;
 }
 
 void close_nodes(Check *s) {
@@ -181,22 +180,22 @@ void close_nodes(Check *s) {
     LinkGraph *graph = i->pointers->links;
     if (graph && graph->pools) check_pool_outputs(s);
     if (!graph || (!graph->anchor && !graph->regions)) return;
-    if (graph->anchor) lifetime(&i->first, OPEN_NODES, graph->anchor, i->function->name);
+    if (graph->anchor) lifetime(&i->first, OPEN_NODES, graph->anchor, i->function->name, graph->owned);
     for (LinkRegion *r = graph->regions; r; r = r->next)
-        if (!r->guard) lifetime(&i->first, OPEN_NODES, r->anchor, i->function->name);
+        if (!r->guard) lifetime(&i->first, OPEN_NODES, r->anchor, i->function->name, r->owned);
     for (Instruction **slot = &i->first; *slot;) {
         Instruction *op = *slot;
         if (op->tail) error(op->token, "become cannot bypass linked node cleanup");
         if (op->op == FINISH) {
-            if (graph->anchor) lifetime(slot, CLOSE_NODES, graph->anchor, op->token);
+            if (graph->anchor) lifetime(slot, CLOSE_NODES, graph->anchor, op->token, graph->owned);
             for (LinkRegion *r = graph->regions; r; r = r->next)
-                if (!r->guard) lifetime(slot, CLOSE_NODES, r->anchor, op->token);
+                if (!r->guard) lifetime(slot, CLOSE_NODES, r->anchor, op->token, r->owned);
         }
         if (op->op == ENTER_SCOPE || op->op == EXIT_SCOPE) {
             for (LinkRegion *r = graph->regions; r; r = r->next) {
                 if (op->dst != r->guard) continue;
-                if (op->op == ENTER_SCOPE) lifetime(&op->next, OPEN_NODES, r->anchor, op->token);
-                else lifetime(slot, CLOSE_NODES, r->anchor, op->token);
+                if (op->op == ENTER_SCOPE) lifetime(&op->next, OPEN_NODES, r->anchor, op->token, r->owned);
+                else lifetime(slot, CLOSE_NODES, r->anchor, op->token, r->owned);
             }
         }
         slot = &op->next;

@@ -66,6 +66,19 @@ noinline visit(int n) heap(2KiB) {
 }
 print(visit(read_int(stdin)))
 """, f"{(loops+1)**2}\n".encode(), f"{loops}\n".encode()),
+        "native-managed-node-scope": Case("""
+struct Node { str label; Node *? next; Node *? prev; links next <-> prev }
+noinline visit(int n) {
+    nodes = arena()
+    int64 total = 0
+    for i in 1..n {
+        p = new(nodes) Node{str(i)}
+        total += (int64)p->label.len()
+    }
+    return total
+}
+print(visit(read_int(stdin)))
+""", f"{sum(len(str(i)) for i in range(1, loops+1))}\n".encode(), f"{loops}\n".encode()),
         "native-cfg-snapshot-copy": Case(f"""
 xs=[1,2,3,4]
 int64 total=0

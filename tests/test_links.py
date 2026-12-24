@@ -37,6 +37,94 @@ class LinkedNodes(CompilerCase):
         for flags in [(), (), ("--no-cache",)]:
             self.assertEqual(self.command("run", *flags).stdout, b"10\n20\n30\n30\n10\n")
 
+    def test_managed_node_cleanup_selected_for_each_anchor(self):
+        self.output("""
+struct TextNode {
+    str label
+    TextNode *? next
+    TextNode *? prev
+    links next <-> prev
+}
+struct NumberNode {
+    int value
+    NumberNode *? next
+    NumberNode *? prev
+    links next <-> prev
+}
+struct Owner {
+    pool(NumberNode) numbers
+    pool(TextNode) texts
+    TextNode *? head
+}
+noinline push(Owner *owner, int n) {
+    owner->head = new(owner->texts) TextNode{str(n)}
+}
+noinline visit(int n) {
+    owner = Owner()
+    push(&owner, n)
+    p = owner.head
+    if p != none { print(p->label) }
+    a = new(owner.numbers) NumberNode{17}
+    print(a->value)
+}
+visit(42)
+a = new NumberNode{13}
+b = new TextNode{"name"}
+b->label = "changed"
+print(a->value,b->label)
+free(b)
+apply (alloc = pool(4KiB)) {
+    c = new TextNode{"scoped"}
+    print(c->label)
+}
+""", "42\n17\n13 changed\nscoped\n")
+
+    def test_cached_anchor_cleanup_tracks_changed_field_layout(self):
+        source = NODE + """
+noinline visit() {
+    p = new Node{PAYLOAD}
+    print(p->val)
+}
+visit()
+"""
+        for value, expected, managed in [("1", b"1\n", False),
+                                          ('"abc"', b"abc\n", True),
+                                          ("2", b"2\n", False)]:
+            program = source.replace("PAYLOAD", value)
+            if managed:
+                program = program.replace("int val", "str val")
+            self.source(program)
+            listing = self.command("build", "--asm").stdout
+            self.assertEqual(b"<rt_nodes_open_owned>" in listing, managed)
+            self.command("build", "--no-cache", "-o", "fresh")
+            self.assertEqual((self.work / "main").read_bytes(), (self.work / "fresh").read_bytes())
+            self.assertEqual(self.command("run").stdout, expected)
+
+    def test_managed_arena_reset_and_failure_cleanup(self):
+        self.output("""
+struct TextNode {
+    str label
+    TextNode *? next
+    TextNode *? prev
+    links next <-> prev
+}
+noinline fail(int n) heap(4KiB) {
+    nodes = arena()
+    for i in 0..n {
+        p = new(nodes) TextNode{str(i)}
+        assert p->label.len() > 0
+        nodes.reset()
+    }
+    p = new(nodes) TextNode{"ending"}
+    print(p->label)
+    print(p->label[n])
+}
+for i in 0..8 {
+    match fail(10) { panic(OutOfBounds _) => {} }
+}
+print("done")
+""", "ending\n" * 9 + "done\n")
+
     def test_self_ring_insertion_and_automatic_cut(self):
         self.output(NODE + """
 a = new Node{1}

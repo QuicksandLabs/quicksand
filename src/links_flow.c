@@ -7,18 +7,22 @@ LinkGraph *link_graph(Check *s) {
     return info->links;
 }
 
-int node_anchor(Check *s, Token *site) {
+int node_anchor(Check *s, Token *site, bool owned) {
     LinkGraph *graph = link_graph(s);
     int guard = region_owner(s);
     if (guard) {
         for (LinkRegion *r = graph->regions; r; r = r->next)
-            if (!r->named && r->guard == guard) return r->anchor;
+            if (!r->named && r->guard == guard) {
+                r->owned |= owned;
+                return r->anchor;
+            }
         LinkRegion *region = allocate(sizeof(*region));
-        *region = (LinkRegion){graph->regions, guard, slots(s, site, 1), false};
+        *region = (LinkRegion){.next = graph->regions, .guard = guard, .anchor = slots(s, site, 1), .owned = owned};
         graph->regions = region;
         return region->anchor;
     }
     if (!graph->anchor) graph->anchor = slots(s, site, 1);
+    graph->owned |= owned;
     return graph->anchor;
 }
 

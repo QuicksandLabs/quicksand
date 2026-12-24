@@ -4,36 +4,32 @@
 typedef struct StoredNode {
     NodeBlock block;
     const NodeLayout *layout;
-    void (*dispose)(struct StoredNode *);
 } StoredNode;
 
-_Static_assert(sizeof(StoredNode) == 32, "node payload alignment");
+_Static_assert(sizeof(StoredNode) == 24, "node payload alignment");
 
 static void unlink_block(NodeBlock *block) {
     node_chain_remove(block);
     reclaim_unique(allocation_of_payload(block));
 }
 
-static int close_nodes(State *s, void *out, void *payload) {
+static int close_plain_nodes(State *s, void *out, void *payload) {
     NodeAnchor *head = payload;
     (void)s;
     (void)out;
     while (head->plain) unlink_block(head->plain);
-    while (head->owned) {
-        StoredNode *node = (StoredNode *)head->owned;
-        node->dispose(node);
-    }
     return OK;
 }
 
 void rt_nodes_open(State *s, NodeAnchor *anchor) {
-    anchor->plain = anchor->owned = 0;
-    rt_track(s, &anchor->duty, anchor, close_nodes);
+    anchor->plain = anchor->owned = NULL;
+    rt_track(s, &anchor->duty, anchor, close_plain_nodes);
 }
 
 void rt_nodes_close(State *s, NodeAnchor *anchor) {
+    CleanupEntry cleanup = anchor->duty.cleanup;
     rt_consume(s, &anchor->duty);
-    close_nodes(s, NULL, anchor);
+    cleanup(s, NULL, anchor);
 }
 
 ScalarNumber rt_node_new(State *s, NodeAnchor *anchor, unsigned bytes) {
@@ -55,7 +51,7 @@ void rt_node_free(State *s, uintptr_t address) {
 }
 
 void rt_arena_reset(State *s, NodeAnchor *anchor) {
-    close_nodes(s, NULL, anchor);
+    anchor->duty.cleanup(s, NULL, anchor);
 }
 
 static Value read_field(const unsigned char *data) {
@@ -71,6 +67,18 @@ static void dispose_node(StoredNode *node) {
     unlink_block(&node->block);
 }
 
+static int close_owned_nodes(State *s, void *out, void *payload) {
+    NodeAnchor *head = payload;
+    close_plain_nodes(s, out, payload);
+    while (head->owned) dispose_node((StoredNode *)head->owned);
+    return OK;
+}
+
+void rt_nodes_open_owned(State *s, NodeAnchor *anchor) {
+    anchor->plain = anchor->owned = NULL;
+    rt_track(s, &anchor->duty, anchor, close_owned_nodes);
+}
+
 ScalarNumber rt_node_new_owned(State *s, NodeAnchor *anchor, const NodeLayout *layout, unsigned bytes) {
     Allocation *allocation = acquire_unique(s, sizeof(StoredNode) + bytes);
     if (!allocation) {
@@ -80,7 +88,6 @@ ScalarNumber rt_node_new_owned(State *s, NodeAnchor *anchor, const NodeLayout *l
     StoredNode *node = (StoredNode *)(void *)allocation->data;
     node_chain_prepend(&anchor->owned, &node->block);
     node->layout = layout;
-    node->dispose = dispose_node;
     __builtin_memset(node + 1, 0, bytes);
     return (ScalarNumber){.bits = (uintptr_t)(node + 1)};
 }

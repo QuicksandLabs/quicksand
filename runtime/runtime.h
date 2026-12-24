@@ -1089,6 +1089,7 @@ int rt_rows_set_bits(State *s, Value *base, uint64_t bits, uint64_t index, unsig
 int row_projection(State *s, Value *base, Value *value, int64_t index, unsigned slot, bool write);
 int rt_project_address(State *s, Value *dst, Value *base, Value *index, unsigned flags);
 void rt_nodes_open(State *s, NodeAnchor *anchor);
+void rt_nodes_open_owned(State *s, NodeAnchor *anchor);
 void rt_nodes_close(State *s, NodeAnchor *anchor);
 ScalarNumber rt_node_new(State *s, NodeAnchor *anchor, unsigned bytes);
 ScalarNumber rt_node_new_owned(State *s, NodeAnchor *anchor, const NodeLayout *layout, unsigned bytes);

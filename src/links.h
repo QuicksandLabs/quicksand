@@ -21,6 +21,7 @@ typedef struct Pool {
     PoolLayout *layout;
     Variable *owner;
     HeadProof *proofs;
+    struct LinkRegion *anchor_region;
     unsigned parameter, region;
     int markers, empty;
     bool released, verify;
@@ -46,7 +47,7 @@ typedef struct LinkGuard {
 typedef struct LinkRegion {
     struct LinkRegion *next;
     int guard, anchor;
-    bool named;
+    bool named, owned;
 } LinkRegion;
 
 typedef struct LinkGraph {
@@ -55,7 +56,7 @@ typedef struct LinkGraph {
     Pool *pools;
     int anchor;
     uint64_t released;
-    bool release_any, stores_owned;
+    bool release_any, stores_owned, owned;
 } LinkGraph;
 
 void layout_links(Record *r);
@@ -74,7 +75,7 @@ void end_node(Check *s, Token *site, Ref address, bool any);
 void change_node(Check *s, Token *site, Ref address);
 void change_node_storage(Check *s, Token *site, Ref address);
 void compatible_nodes(Token *site, Ref a, Ref b);
-int node_anchor(Check *s, Token *site);
+int node_anchor(Check *s, Token *site, bool owned);
 void link_call(Check *s, Token *site, Instance *target, Ref *arguments);
 void close_nodes(Check *s);
 LinkGraph *link_graph(Check *s);
