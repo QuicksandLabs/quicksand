@@ -1401,11 +1401,15 @@ static unsigned principal_lambda(Inference *s, const PrincipalScope *scope, Node
     for (int j = 0; j < count; ++j) {
         Token *name = names[j];
         Node read = {.kind = IDENT, .token = name};
-        captures[j] = expression_type(s, scope, &read, depth + 1);
-        if (lambda_capture_written(original, name, true))
-            type_require_capture_write(s->solver, captures[j], name);
         const FlowBinding *local = local_binding(scope->locals, name);
         int at = scope_parameter(scope->function, name);
+        if (!local && at >= 0 && scope->function->params[at].reference) {
+            captures[j] = type_variable(s->solver, name);
+            TypeTermId access = type_deref_shape(s->solver, captures[j], false, name);
+            type_require_subtype(s->solver, scope->parameters[at], access, name);
+        } else captures[j] = expression_type(s, scope, &read, depth + 1);
+        if (lambda_capture_written(original, name, true))
+            type_require_capture_write(s->solver, captures[j], name);
         writable[j] = local ? local->writable : at >= 0 && !constant_name(name);
         f->params[visible + j] = (Param){.name = name, .captured = true};
     }
@@ -5083,8 +5087,8 @@ static Type call_shape(Program *p, Function *f, const Type *args, const Type *si
     bool materialize_closure = principal_closure_seed(&s, scheme.result, context, &closure);
     type_check_lists(s.solver, true);
     type_check_operators(s.solver, materialize_closure && closure.latent, closure.latent_row);
-    type_check_indexes(s.solver, true);
-    type_check_stores(s.solver, true);
+    type_check_indexes(s.solver, true, materialize_closure && closure.latent, closure.latent_row);
+    type_check_stores(s.solver, true, materialize_closure && closure.latent, closure.latent_row);
     type_check_same(s.solver, true);
     type_check_literals(s.solver, true);
     if (materialize_closure) {
@@ -5256,8 +5260,8 @@ void principal_type(Program *p, const char *name) {
     const TypeTerm *type = type_term(s->solver, infer_function(s, f, NULL, 0, NULL, NULL));
     solve_inference(s, type, f->name);
     type_check_lists(s->solver, false);
-    type_check_indexes(s->solver, false);
-    type_check_stores(s->solver, false);
+    type_check_indexes(s->solver, false, false, 0);
+    type_check_stores(s->solver, false, false, 0);
     type_check_same(s->solver, false);
     printf("%s(", f->name->text);
     for (int j = 0; j < f->count; ++j) {

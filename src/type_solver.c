@@ -327,6 +327,11 @@ void type_require_store(TypeSolver *s, TypeTermId value, TypeTermId storage, Tok
     type_require_storage(s, value, storage, site, STORE_CONVERTIBLE);
 }
 
+static void require_index_key(TypeSolver *s, TypeTermId key, TypeTermId storage, EffectRowId effects, Token *site) {
+    type_require_store(s, key, storage, site);
+    s->last_store->latent_row_plus_one = effects + 1;
+}
+
 const TypeStore *type_stores(const TypeSolver *s) {
     return s->stores;
 }
@@ -357,7 +362,31 @@ void type_check_literals(TypeSolver *s, bool concrete) {
     }
 }
 
-void type_check_stores(TypeSolver *s, bool concrete) {
+static bool latent_effect_flow(const TypeSolver *s, EffectRowId from, EffectRowId into,
+                               unsigned char *memo, unsigned depth) {
+    if (!memo || from >= s->row_count || into >= s->row_count) return false;
+    if (from == into) return true;
+    if (memo[from]) return memo[from] == 2;
+    if (depth >= MAX_DEPTH || !s->rows[from].uses) return false;
+    memo[from] = 1;
+    for (const EffectFlow *edge = s->rows[from].uses; edge; edge = edge->next)
+        if (!latent_effect_flow(s, edge->into, into, memo, depth + 1)) {
+            memo[from] = 3;
+            return false;
+        }
+    memo[from] = 2;
+    return true;
+}
+
+static unsigned char *latent_effect_memo(const TypeSolver *s, bool latent) {
+    if (!latent) return NULL;
+    unsigned char *memo = allocate(s->row_count);
+    memset(memo, 0, s->row_count);
+    return memo;
+}
+
+void type_check_stores(TypeSolver *s, bool concrete, bool latent, EffectRowId row) {
+    unsigned char *memo = latent_effect_memo(s, latent);
     for (const TypeStore *bound = s->stores; bound; bound = bound->next) {
         Type value = type_single_atom(s, bound->edge.lower);
         Type storage = type_single_atom(s, bound->edge.upper);
@@ -369,7 +398,9 @@ void type_check_stores(TypeSolver *s, bool concrete) {
          * making a later store another lower bound on the initializer's type.
          */
         if (!value || !storage) {
-            if (concrete) unsupported(bound->site, "unresolved mutable storage type in principal inference");
+            if (concrete && !(bound->latent_row_plus_one &&
+                latent_effect_flow(s, bound->latent_row_plus_one - 1, row, memo, 0)))
+                unsupported(bound->site, "unresolved mutable storage type in principal inference");
         } else if (bound->kind != STORE_CONVERTIBLE && text_view_type(value) && string(storage) &&
                    !text_view_type(storage)) {
             const char *message = bound->kind == STORE_REASON ? "a string failure requires whole text" :
@@ -1010,8 +1041,9 @@ const TypeOperation *type_operations(const TypeSolver *s) {
 }
 
 void type_check_operators(TypeSolver *s, bool latent, EffectRowId row) {
+    unsigned char *memo = latent_effect_memo(s, latent);
     for (const TypeOperation *operation = s->operations; operation; operation = operation->next)
-        if (!operation->solved && !(latent && operation->has_evaluation && operation->evaluation == row)) unsupported(operation->site, operation->intrinsic_call ?
+        if (!operation->solved && !(operation->has_evaluation && latent_effect_flow(s, operation->evaluation, row, memo, 0))) unsupported(operation->site, operation->intrinsic_call ?
             "this unresolved math intrinsic in principal inference" : operation->index_read ?
             "this unresolved get operator [] in principal inference" : operation->index_write ?
             "this unresolved set operator [] in principal inference" : operation->method ?
@@ -2135,7 +2167,7 @@ static bool solve_index(TypeSolver *s, const TypeTerm *receiver, TypeTermId id, 
         index->indexed = true;
         TableBounds table = table_bounds(s, receiver, site);
         if (!table.dictionary && !member) error(site, "sets have no indexed values; use membership");
-        type_require_store(s, key, table.key, site);
+        require_index_key(s, key, table.key, effects, site);
         if (!member && !writable) type_reason_add(s, effects, ABSENT_MASK);
         TypeTermId item = member ? type_boolean() : table.item;
         if (write_value) type_require_storage(s, input, item, site, STORE_ELEMENT);
@@ -2164,7 +2196,7 @@ static bool solve_index(TypeSolver *s, const TypeTerm *receiver, TypeTermId id, 
         TypeTermId item = receiver->kind == LIST_SHAPE ? receiver->result :
                           type_atom(s, element(receiver->atom) | (receiver->atom & TAINT), site);
         if (member) {
-            type_require_store(s, key, item, site);
+            require_index_key(s, key, item, effects, site);
             type_require_subtype(s, type_boolean(), result, site);
         } else {
             if (write_value) type_require_storage(s, input, item, site, STORE_ELEMENT);
@@ -3591,7 +3623,8 @@ static bool resolved_callable_shape(const TypeSolver *s, TypeTermId id, unsigned
     return found;
 }
 
-void type_check_indexes(TypeSolver *s, bool concrete) {
+void type_check_indexes(TypeSolver *s, bool concrete, bool latent, EffectRowId row) {
+    unsigned char *memo = latent_effect_memo(s, latent);
     if (concrete)
         for (const ComputedSize *entry = s->dimensions; entry; entry = entry->next)
             if (!entry->solved) unsupported(entry->site, "an unresolved fixed size expression in principal inference");
@@ -3654,13 +3687,14 @@ void type_check_indexes(TypeSolver *s, bool concrete) {
             continue;
         }
         if (access->kind != INDEX_SHAPE) continue;
+        bool deferred = latent_effect_flow(s, access->effects, row, memo, 0);
         for (unsigned j = 0; j < access->count - access->write_value; ++j) {
             Type index = type_single_atom(s, type_arguments_of(access)[j]);
-            if (concrete && (!index || !access->indexed)) unsupported(access->field, "an unresolved index type in principal inference");
+            if (concrete && !deferred && (!index || !access->indexed)) unsupported(access->field, "an unresolved index type in principal inference");
             if (access->integer_index && index && (!integer(index) || (index & WRAP)))
                 error(access->field, "index must be an integer with checked arithmetic in principal inference");
         }
-        if (concrete && !type_single_atom(s, access->result) && !resolved_callable_shape(s, access->result, 0))
+        if (concrete && !deferred && !type_single_atom(s, access->result) && !resolved_callable_shape(s, access->result, 0))
             unsupported(access->field, "an unresolved indexed storage type in principal inference");
     }
 }

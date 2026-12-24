@@ -617,6 +617,37 @@ parse("25ms")
         self.reject('type Port = int where self>0\nlisten(Port p){return p}\n'
                     'bad(){return listen(0)}\nprint(bad())',"does not meet the condition")
 
+    def test_returned_index_constraints_and_mutable_reborrow_remain_principal(self):
+        source = """
+make_lookup(list(int) allowed) { return (v) { return v in allowed } }
+make_read(dict(str,int) stock) { return (k) { return stock[k] ?? -1 } }
+has=make_lookup([2,4,8])
+read=make_read({"pen":3})
+print(has(4),has(5),read("pen"),read("cap"))
+n=1
+double_it=() {
+    twice=() { n*=2 }
+    twice()
+    n+=1
+}
+double_it()
+print(n)
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        self.assertIn(b"make_lookup: algebraic result lambda",report)
+        self.assertIn(b"make_read: algebraic result lambda",report)
+        self.assertNotIn(b"inference gap:",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"true false 3 -1\n3\n")
+        self.command("build","--no-type-seed")
+        reference=(self.work/"main").read_bytes()
+        self.command("build","--no-cache")
+        self.assertEqual(reference,(self.work/"main").read_bytes())
+        for invalid in (source.replace("has(4)",'has("x")'),source.replace('read("pen")','read(5)')):
+            self.source(invalid)
+            result=self.command("check","--require-algebraic-result",status=1)
+            self.assertIn(b"incompatible store type in algebraic inference",result.stderr)
+
     def test_returned_closure_layout_is_principal_not_concrete_fallback(self):
         source = """
 make(int offset) {return (int x,step=offset+x) {return x+step}}

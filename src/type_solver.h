@@ -51,6 +51,7 @@ typedef struct TypeStore {
     Token *site;
     struct TypeStore *next;
     TypeStoreKind kind;
+    unsigned latent_row_plus_one;
 } TypeStore;
 
 typedef struct TypeEquality {
@@ -152,7 +153,7 @@ TypeTermId type_index_shape(TypeSolver *s, TypeTermId index, TypeTermId result, 
 TypeTermId type_table_items(TypeSolver *s, TypeTermId result, Token *site);
 TypeTermId type_slice_shape(TypeSolver *s, Node *slice, const TypeTermId *bounds, TypeTermId result);
 TypeTermId type_table_shape(TypeSolver *s, TypeTermId key, TypeTermId item, bool dictionary, bool flat, Token *site);
-void type_check_indexes(TypeSolver *s, bool concrete);
+void type_check_indexes(TypeSolver *s, bool concrete, bool latent, EffectRowId row);
 void type_require_layout(TypeSolver *s, TypeTermId operand, Token *site);
 void type_require_copy(TypeSolver *s, TypeTermId operand, EffectRowId effects, Token *site);
 TypeTermId type_copy_result(TypeSolver *s, TypeTermId operand, EffectRowId effects, Token *site);
@@ -232,7 +233,7 @@ void type_require_store(TypeSolver *s, TypeTermId value, TypeTermId storage, Tok
 void type_require_storage(TypeSolver *s, TypeTermId value, TypeTermId storage, Token *site, TypeStoreKind kind);
 void type_require_type_list(TypeSolver *s, TypeTermId value, const struct TypeRule *rule, Token *site);
 void type_check_lists(TypeSolver *s, bool concrete);
-void type_check_stores(TypeSolver *s, bool concrete);
+void type_check_stores(TypeSolver *s, bool concrete, bool latent, EffectRowId row);
 void type_check_literals(TypeSolver *s, bool concrete);
 TypeTermId type_operator(TypeSolver *s, Operator op, TypeTermId left, TypeTermId right, bool binary, Module *module, Token *site);
 void type_goto_selector(TypeSolver *s, TypeTermId selector, unsigned labels, EffectRowId effects, Module *module, Token *site);
