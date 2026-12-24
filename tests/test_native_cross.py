@@ -103,6 +103,52 @@ print(target.arch, target.os, target.vector.bytes)
                 self.assertIn(b".text", layout)
                 self.assertIn(b".rodata", layout)
 
+    def test_global_atomic_loads_and_stores(self):
+        self.output("""
+atomic int count = -7
+atomic int8 small = -3
+atomic uint16 wide = 65000
+atomic bool ready
+noinline int panic(IntegerOverflow) read_all() { return count.load(acquire) + small.load() + wide.load(relaxed) }
+print(read_all(), ready.load())
+count.store(40, release)
+small.store(-100)
+wide.store(7, relaxed)
+ready.store(true)
+print(read_all(), ready.load(), small.load(relaxed))
+""", "64990 false\n-53 true -100\n")
+        for target in TARGETS:
+            with self.subTest(target=target):
+                listing = self.build(target, "--asm")[1]
+                self.assertIn(b"ldar" if target == "aarch64" else b"fence", listing)
+
+    def test_unsupported_atomic_updates_are_named(self):
+        self.source("atomic int count\ncount.add(1)\nprint(count.load())\n")
+        for target in TARGETS:
+            with self.subTest(target=target):
+                result = self.command("build", "--target=" + target, status=1)
+                self.assertIn(b"this atomic operation is unavailable on " + target.encode(), result.stderr)
+
+    def test_handler_state_lives_in_global_cells(self):
+        self.output("""
+class Clock {
+    int now
+    handle {
+        Now(), k => k(now)
+        Sleep(ms), k => {
+            now += ms
+            k()
+        }
+    }
+}
+int panic(IntegerOverflow) wait_twice(int step) {
+    perform Sleep(step)
+    perform Sleep(step)
+    return perform Now()
+}
+apply (clock = Clock(5)) { print(wait_twice(10)) }
+""", "25\n")
+
     def test_constant_status_omits_output_setup(self):
         self.source("int main() { return 232 }")
         for arch in TARGETS:

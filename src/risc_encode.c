@@ -40,6 +40,10 @@ void r_address(Risc *e, RRegister dst, size_t data) {
     patch(e, (RPatch){.data = data, .kind = RP_ADDRESS, .a = r_physical(e, dst)});
 }
 
+void r_global(Risc *e, RRegister dst, size_t offset) {
+    patch(e, (RPatch){.data = offset, .kind = RP_ADDRESS, .a = r_physical(e, dst), .b = 1});
+}
+
 static void arm_constant(Risc *e, unsigned dst, uint64_t value) {
     if (!value || value == UINT64_MAX) {
         r_word(e, (value ? 0x92800000 : 0xd2800000) | dst);
