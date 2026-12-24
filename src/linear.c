@@ -73,6 +73,7 @@ void acquire_resource(Check *s, Token *t, Ref v, bool parameter) {
         r->slot = v.slot;
         r->flag = slots(s, t, 1);
         r->destroyer_input = parameter && destroyer(r->record, s->instance->function);
+        if (r->record->worker) typed_thread(s, r->record->worker);
         if ((s->program->contexts || s->program->cpu_regions) && r->record->failure && !r->destroyer_input) {
             Function *f = r->record->failure;
             if (context_function(s, f) != f) unsupported(t, "mocking a linear failure destroyer");
@@ -83,7 +84,9 @@ void acquire_resource(Check *s, Token *t, Ref v, bool parameter) {
         s->instance->resources = r;
     }
     emit(s, t, WRITE_BINDING, v.slot, 0, 0, 0);
-    emit(s, t, ACQUIRE, r->flag, v.slot, 0, v.type)->resource = r;
+    Instruction *op = emit(s, t, ACQUIRE, r->flag, v.slot, 0, v.type);
+    op->resource = r;
+    op->seen_outcomes = r->record->worker && typed_outcome_return(r->record->worker);
 }
 
 void move_resource(Check *s, Token *t, Ref v) {

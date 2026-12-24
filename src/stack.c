@@ -45,12 +45,6 @@ static void mark_cleanup(Program *program, Instance **queue) {
 }
 
 typedef struct {
-    Instance *head, *next;
-    size_t peak;
-    bool seen;
-} Chain;
-
-typedef struct {
     Instance *from;
     unsigned edge;
 } Walk;
@@ -59,9 +53,13 @@ static bool sibling(Instruction *op) {
     return op && op->tail == TAIL_CALL && !op->inactive;
 }
 
-static Chain *tail_chains(Program *program, Instance **order) {
+TailChain *tail_chains(Program *program) {
+    Instance *first = program->instances;
+    while (first && !first->tail_slots) first = first->next;
+    if (!first) return NULL;
     size_t count = (size_t)program->instance_count;
-    Chain *chains = allocate(count * sizeof(Chain));
+    Instance **order = allocate(count * sizeof(*order));
+    TailChain *chains = allocate(count * sizeof(*chains));
     Walk *work = allocate(count * sizeof(Walk));
     size_t done = 0;
     for (Instance *i = program->instances; i; i = i->next) {
@@ -85,7 +83,7 @@ static Chain *tail_chains(Program *program, Instance **order) {
     }
     while (done) {
         Instance *root = order[--done];
-        Chain *group = chains + root->ordinal;
+        TailChain *group = chains + root->ordinal;
         if (group->head) continue;
         group->head = root;
         uint16_t slots = root->tail_slots;
@@ -97,7 +95,7 @@ static Chain *tail_chains(Program *program, Instance **order) {
                 if (!sibling(op)) continue;
                 Instance *child = op->callee;
                 if (slots < child->tail_slots) slots = child->tail_slots;
-                Chain *member = chains + child->ordinal;
+                TailChain *member = chains + child->ordinal;
                 if (member->head) continue;
                 member->head = root;
                 member->next = group->next;
@@ -113,11 +111,11 @@ static Chain *tail_chains(Program *program, Instance **order) {
     return chains;
 }
 
-static Instance *leader(Chain *chains, Instance *i) {
+static Instance *leader(TailChain *chains, Instance *i) {
     return chains ? chains[i->ordinal].head : i;
 }
 
-static Instance *following(Chain *chains, Instance *i) {
+static Instance *following(TailChain *chains, Instance *i) {
     return chains ? chains[i->ordinal].next : NULL;
 }
 
@@ -164,12 +162,7 @@ static Instance *database_callback(Instance *i, DatabaseStack callbacks, Token *
 }
 
 static void measure(Program *program, Instance **queue) {
-    Chain *chains = NULL;
-    for (Instance *i = program->instances; i; i = i->next) {
-        if (!i->tail_slots) continue;
-        chains = tail_chains(program, queue);
-        break;
-    }
+    TailChain *chains = tail_chains(program);
     StackNode *nodes = allocate((size_t)program->instance_count * sizeof(*nodes));
     DatabaseStack callbacks = database_stack(program);
     for (Instance *i = program->instances; i; i = i->next) {
@@ -210,7 +203,7 @@ static void measure(Program *program, Instance **queue) {
                 Instance *parent = leader(chains, via.instance);
                 if (parent == head) continue;
                 if (sibling(via.op)) {
-                    Chain *chain = chains + parent->ordinal;
+                    TailChain *chain = chains + parent->ordinal;
                     if (chain->peak < peak) chain->peak = peak;
                 } else {
                     size_t cost = child_cost(i, via);
@@ -303,8 +296,8 @@ static void risc_stack(Program *program) {
         if (part.peak == SIZE_MAX) printf("unknown");
         else printf("%zu bytes", part.peak);
         if (part.child)
-            printf(", %s call %s at line %u", part.peak == SIZE_MAX ? "unknown" : "limiting",
-                   part.child->function->name->text, part.site->line);
+            printf(", %s %s %s at line %u", part.peak == SIZE_MAX ? "unknown" : "limiting",
+                   part.tail ? "tail jump" : "call", part.child->function->name->text, part.site->line);
         putchar('\n');
     }
     printf("Native stack ceiling %u bytes, recovery reserve %u bytes\n", MAX_STACK, STACK_RECOVERY);

@@ -311,6 +311,144 @@ match one(3) { panic(e) => print(e) }
 print(one(8))
 """, "stop\n9\n")
 
+    typed = """struct Odd { int n }
+struct Even { int n; int twice; str label }
+struct Halt { long code }
+noinline int err(Odd | Even) panic(Halt | IntegerOverflow) odd(int n) {
+    if n == 0 { return err(Odd(n)) }
+    if n == 100 { return 7 }
+    if n == 77 { panic(Halt((long) n * 1000)) }
+    become even(n - 1, n, n + 1, n + 2)
+}
+noinline int err(Odd | Even) panic(Halt | IntegerOverflow) even(int n, int a, int b, int c) {
+    if n == 0 { return err(Even(a, b + c, "even")) }
+    become odd(n - 1)
+}
+show(int n) {
+    match odd(n) {
+        ok(v) => print("ok", v)
+        err(Odd e) => print("odd", e.n)
+        err(Even e) => print("even", e.n, e.twice, e.label)
+        panic(Halt h) => print("halt", h.code)
+    }
+}
+for n in [40, 41, 98, 5000, 79, 100] { show(n) }
+"""
+
+    def test_typed_failures_return_through_sibling_jumps(self):
+        self.output(self.typed, "odd 0\neven 1 5 even\nodd 0\nok 7\nhalt 77000\nok 7\n")
+        first = self.listing()
+        for name in ("odd", "even"):
+            self.assertIn("<rt_tail_begin_outcome>", body(first, name))
+        self.assertNotIn(b"unknown", self.command("stack").stdout)
+        images = []
+        for args in ("-j1", "-j4", "--no-cache"):
+            self.command("build", args)
+            images.append((self.work / "main").read_bytes())
+        self.assertEqual(images[0], images[1])
+        self.assertEqual(images[0], images[2])
+        self.output("""
+struct TooDeep { int level; str why }
+noinline int err(TooDeep) panic sink(int n) {
+    if n == -5 { return err(TooDeep(n, "sank")) }
+    become sink(n - 1)
+}
+match sink(100000) {
+    ok(v) => print(v)
+    err(TooDeep e) => print(e.level, e.why)
+}
+""", "-5 sank\n")
+
+    def test_typed_owned_payload_outlives_every_frame_in_the_chain(self):
+        self.output("""
+struct Bad { str text; list(int) seen }
+noinline str err(Bad | OutOfMemory) panic left(list(int) xs, str s, int n) {
+    if n == 0 { return err(Bad(s + "!", xs)) }
+    if n == 9 { return s + "." }
+    xs.append(n)
+    become right(n - 1, s + "l", xs)
+}
+noinline str err(Bad | OutOfMemory) panic right(int n, str s, list(int) xs) {
+    if n == 0 { return err(Bad(s + "?", xs)) }
+    become left(xs, s + "r", n - 1)
+}
+show(int n) {
+    match left([1, 2], "s", n) {
+        ok(v) => print("ok", v)
+        err(Bad b) => print(b.text, b.seen)
+        err(_) => print("other")
+    }
+}
+for n in [0, 1, 6, 11] { show(n) }
+""", "s! [1, 2]\nsl? [1, 2, 1]\nslrlrlr! [1, 2, 6, 4, 2]\nok slr.\n")
+
+    def test_typed_chain_shares_rows_with_direct_callers(self):
+        self.output("""
+struct A { int n }
+struct B { long x; long y }
+struct C { str s; long z }
+noinline int err(A) leaf(int n) {
+    if n == 3 { return err(A(n)) }
+    return n
+}
+noinline int err(A | B) middle(int n, int k) {
+    if n == 4 { return err(B((long) n, (long) k)) }
+    become leaf(n)
+}
+noinline int err(A | B | C) panic top(int n) {
+    if n == 5 { return err(C("five", (long) 5)) }
+    become middle(n, n * 2)
+}
+noinline int err(C) other(int n) {
+    if n == 6 { return err(C("six", (long) 6)) }
+    return n
+}
+int err(A | B | C) panic pick(int n) { return top(n) + other(n) }
+show(int n) {
+    match pick(n) {
+        ok(v) => print("ok", v)
+        err(A a) => print("A", a.n)
+        err(B b) => print("B", b.x, b.y)
+        err(C c) => print("C", c.s, c.z)
+    }
+    match leaf(n) {
+        ok(v) => print("leaf", v)
+        err(A a) => print("leaf A", a.n)
+    }
+}
+for n in 1..6 { if n != 2 { show(n) } }
+""", "ok 2\nleaf 1\nA 3\nleaf A 3\nB 4 8\nleaf 4\nC five 5\nleaf 5\nC six 6\nleaf 6\n")
+
+    def test_typed_failure_must_be_declared_along_the_chain(self):
+        source = """
+struct A { int n }
+struct B { int n }
+noinline int err(A | B) leaf(int n) { if n < 0 { return err(B(n)) }; return err(A(n)) }
+int err(A) relay(int n) { become leaf(n) }
+match relay(1) {
+    ok(v) => print(v)
+    err(A a) => print(a.n)
+}
+"""
+        self.reject(source, "undeclared error type B")
+
+    def test_typed_failure_reaches_a_test_root_through_a_jump(self):
+        self.source(self.typed.split("show(int n)", 1)[0] + """
+test "typed tail" {
+    match odd(41) {
+        ok(v) => assert v == 0
+        err(Even e) => assert e.twice == 5
+        err(Odd o) => assert o.n == 1
+        panic(Halt h) => assert h.code == 1
+    }
+}
+test "uncaught typed tail" { odd(2) }
+""")
+        run = self.command("test", status=1)
+        self.assertIn(b"PASS typed tail", run.stdout)
+        self.assertIn(b"FAIL uncaught typed tail", run.stdout)
+        self.assertIn(b"Odd", run.stderr)
+
     def test_preserves_logical_entries_in_coverage_and_query(self):
         self.source("""int panic n(int x) {
     if x <= 0 { return x }

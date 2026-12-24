@@ -1430,6 +1430,13 @@ static bool whole_reason_slot(Instance *i, Instruction *op, TextOrigin **origins
     return text_origin_whole(*origins, op->a);
 }
 
+/* A typed failure owns what its payload does; its reason is only a name. */
+static TaskReasonStorage failure_storage(Instance *i, Instruction *op, TextOrigin **origins) {
+    Type payload = typed_outcome_payload(op);
+    bool fixed = payload ? !outcome_fields(payload)->managed : whole_reason_slot(i, op, origins, false);
+    return fixed ? TASK_REASON_STATIC : TASK_REASON_OWNED;
+}
+
 static TaskReasonStorage task_custom_reasons(Instance *i, unsigned depth) {
     enum { VISITING = 1 };
     unsigned custom = (1u << E_CUSTOM) | (1u << P_CUSTOM);
@@ -1446,9 +1453,9 @@ static TaskReasonStorage task_custom_reasons(Instance *i, unsigned depth) {
     }
     for (Instruction *op = i->first; op && storage != TASK_REASON_OWNED; op = op->next) {
         size_t count = target_count(op);
-        if (op->op == FAIL && (op->imm == E_CUSTOM || op->imm == P_CUSTOM)) {
-            if (!whole_reason_slot(i, op, &origins, false)) storage = TASK_REASON_OWNED;
-            else if (storage == TASK_REASON_NONE) storage = TASK_REASON_STATIC;
+        if (op->op == FAIL && ((uint32_t)op->imm == E_CUSTOM || (uint32_t)op->imm == P_CUSTOM)) {
+            TaskReasonStorage failure = failure_storage(i, op, &origins);
+            if (failure > storage) storage = failure;
         } else if ((op->reasons & custom) && !count) storage = TASK_REASON_OWNED;
         for (size_t j = 0; j < count && storage != TASK_REASON_OWNED; ++j) {
             TaskReasonStorage child = task_custom_reasons(target_at(op, j), depth + 1);
@@ -1473,7 +1480,7 @@ static void select_word_task_packets(Program *p) {
                 if (!target->compact_visit) continue;
                 if (!simulated && !op->pins && !op->dispatch && op->op == TASK_SPAWN)
                     target->compact_visit = 2;
-                else if (simulated || op->pins || op->dispatch || op->op != TASK_AWAIT)
+                else if (simulated || op->pins || op->dispatch || (op->op != TASK_AWAIT && !task_arrivals(op)))
                     target->compact_visit = 0;
             }
         }
@@ -1490,6 +1497,7 @@ static void select_word_task_packets(Program *p) {
     for (Instance *i = p->instances; i; i = i->next) {
         if (!i->task_word_packet) continue;
         TaskReasonStorage storage = task_custom_reasons(i, 0);
+        if (typed_task(i) && storage == TASK_REASON_NONE) storage = TASK_REASON_STATIC;
         i->task_reason_values = storage != TASK_REASON_NONE;
         i->task_reason_owned = storage == TASK_REASON_OWNED;
         custom |= i->task_reason_values;
@@ -1511,6 +1519,14 @@ static void select_word_task_packets(Program *p) {
         else if (!static_reason) p->task_word_packets = TASK_RUNTIME_WORD_VALUES;
     } else if (p->task_word_packets == TASK_RUNTIME_MIXED && !static_reason)
         p->task_word_packets = TASK_RUNTIME_MIXED_VALUES;
+}
+
+/* Only one task runtime keeps typed failures; it also runs the others. */
+void select_task_runtime(Program *p) {
+    for (Instance *i = p->instances; i; i = i->next)
+        for (Instruction *op = i->first; op; op = op->next)
+            if (op->op == TASK_SPAWN && typed_task(op->callee) && !sim_threads(i))
+                p->task_word_packets = TASK_RUNTIME_OUTCOMES;
 }
 
 void select_typed_arguments(Program *p) {

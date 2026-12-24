@@ -20,6 +20,7 @@ typedef struct Guard {
     struct Guard *outer;
     ThreadGroup *group;
     Label *handler, *failed;
+    OutcomeHandler *outcomes;
     unsigned handled;
     int checkpoint;
 } Guard;
@@ -641,6 +642,12 @@ Binding *context_binding(Check *s, unsigned slot) {
     return b;
 }
 
+/* State selects real or simulated threads at run time, except for workers
+ * with typed failures: their entry points are chosen for one context. */
+void typed_thread(Check *s, const Instance *worker) {
+    if (typed_outcome_return(worker)) context_binding(s, SCHED_SLOT);
+}
+
 static Context *replay(Program *p, Context *c, ContextPath *path) {
     if (!path) return c;
     return bind_scope(p, replay(p, c, path->outer), path->scope);
@@ -756,16 +763,19 @@ static void open_guard(Check *s, Token *t, Guard *guard) {
     guard->loop = s->loop;
     guard->outer = s->guards;
     s->guards = guard;
-    if (!s->handler) return;
+    if (!s->handler && !unwinds_tasks(guard->group)) return;
     guard->checkpoint = slots(s, t, 1);
     emit(s, t, SAVE_DUTIES, guard->checkpoint, 0, 0, 0)->group = guard->group;
 }
 
 static void watch_guard(Check *s, Guard *guard) {
     guard->handler = s->handler;
+    guard->outcomes = s->outcomes;
     guard->handled = s->handled;
-    if (!s->handler) return;
+    if (!guard->checkpoint) return;
     guard->failed = label();
+    guard->failed->landing = true;
+    if (guard->group) guard->group->landing = true;
     open_handler(s, NULL, guard->failed, 0);
 }
 
@@ -891,6 +901,14 @@ static Ref scheduler_count(Check *s, Scope *scope) {
     return (Ref){0};
 }
 
+static SchedulerTasks *scheduler_tasks(Instance *i, Token *site) {
+    for (SchedulerTasks *known = i->schedulers; known; known = known->next)
+        if (known->site == site) return known;
+    SchedulerTasks *tasks = allocate(sizeof(*tasks));
+    *tasks = (SchedulerTasks){.site = site, .next = i->schedulers};
+    return i->schedulers = tasks;
+}
+
 static void install_scheduler(Check *s, Scope *scope, Ref count) {
     if (!scope) return;
     Binding *b = selected(s->context, SCHED_SLOT);
@@ -909,6 +927,8 @@ static void install_scheduler(Check *s, Scope *scope, Ref count) {
     Guard *guard = allocate(sizeof(Guard));
     ThreadGroup *group = allocate(sizeof(ThreadGroup));
     group->needed = &b->runtime;
+    group->tasks = scheduler_tasks(s->instance, site);
+    group->outside = s->handler;
     *guard = (Guard){.kind = SCOPE_SCHEDULER, .node = slot, .group = group};
     open_guard(s, site, guard);
     unsigned stack = b->simulated_threads || (count.known && count.bits == 1) ? 0 : MAX_STACK;
@@ -971,21 +991,29 @@ bool restricted_task(Check *s) {
     return false;
 }
 
+/* Closing a scope fails into the handlers that were open around it. */
+static void fail_outside(Check *s, const Guard *g, Instruction *op) {
+    Label *handler = s->handler;
+    OutcomeHandler *outcomes = s->outcomes;
+    unsigned handled = s->handled;
+    s->handler = g->failed;
+    s->outcomes = g->outcomes;
+    s->handled = g->handled;
+    fallible(s, op, 0);
+    s->handler = handler;
+    s->outcomes = outcomes;
+    s->handled = handled;
+}
+
 static void exit_guard(Check *s, Token *site, Guard *g) {
     if (!g->group) {
         emit(s, site, EXIT_SCOPE, g->node, 0, 0, g->kind);
         return;
     }
-    Label *handler = s->handler;
-    unsigned handled = s->handled;
-    s->handler = g->failed;
-    s->handled = g->handled;
     Opcode close = g->kind == SCOPE_SCHEDULER ? SCHED_CLOSE : GROUP_EXIT;
     Instruction *op = emit(s, site, close, g->node, g->node + 1, 0, 0);
     op->group = g->group;
-    fallible(s, op, 0);
-    s->handler = handler;
-    s->handled = handled;
+    fail_outside(s, g, op);
 }
 
 static void close_guard(Check *s, Token *site, Guard *g, bool exits) {
@@ -998,9 +1026,20 @@ static void close_guard(Check *s, Token *site, Guard *g, bool exits) {
     if (done) jump(s, site, JUMP, 0, done);
     bind_label(s, g->failed);
     int scope = g->group ? g->node : 0;
-    emit(s, site, UNWIND_DUTIES, g->checkpoint, scope, scope ? scope + 1 : 0, 0)->group = g->group;
+    Instruction *op = emit(s, site, UNWIND_DUTIES, g->checkpoint, scope, scope ? scope + 1 : 0, 0);
+    op->group = g->group;
+    if (unwinds_tasks(g->group)) {
+        op->reasons = g->group->tasks->unwinding.reasons;
+        fallible(s, op, 0);
+    }
     jump(s, site, PROPAGATE, 0, g->handler);
     if (done) bind_label(s, done);
+}
+
+/* Every return already closed the scopes a test's settings opened. A failure
+ * that leaves the test still has to receive what their tasks report. */
+void finish_context(Check *s) {
+    while (s->guards) close_guard(s, s->instance->function->name, s->guards, true);
 }
 
 bool hold_thread(Check *s, Token *site, Ref handle) {
@@ -1011,6 +1050,7 @@ bool hold_thread(Check *s, Token *site, Ref handle) {
     move_resource(s, site, handle);
     emit(s, site, GROUP_ADD, guard->node, handle.slot, 0, 0)->group = guard->group;
     add_worker(guard->group, record_type->worker);
+    typed_thread(s, record_type->worker);
     return true;
 }
 
@@ -1050,7 +1090,7 @@ bool thread_scope(Check *s, Node *n) {
             }
             if (op->op == GROUP_EXIT) {
                 op->reasons = (1u << E_PANICKED) | (1u << E_MEMORY);
-                fn->reason_mask |= op->reasons & ~op->handled;
+                fail_outside(s, &guard, op);
             }
         }
         fn->last = op;

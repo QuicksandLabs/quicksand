@@ -675,6 +675,70 @@ apply (sched = Scheduler()) { spawn work(3) }
         for actual in sizes[1:]:
             self.assertLessEqual(actual, sizes[0] + 16)
 
+    def test_caught_immediate_task_becomes_the_call(self):
+        source = """noinline int err panic check(int n) {
+    if n == 1 { err("one") }
+    if n == 2 { panic("two") }
+    return 10 * n
+}
+noinline int err panic run(int n, int threads) {
+    apply (sched = Scheduler(ARGS)) {
+        list(str) held = [f"held {n}"]
+        a = spawn check(n)
+        b = a
+        first = match await b {
+            ok(v) => v
+            err(e) => held[0].len() + e.len()
+        }
+        match await spawn check(first) {
+            ok(v) => return v + held.len()
+            err(e) => return -1
+            panic(p) => return -p.len()
+        }
+    }
+}
+show(int n) {
+    match run(n, 1) {
+        ok(v) => print("ok", v)
+        err(e) => print("err", e)
+        panic(p) => print("panic", p)
+    }
+}
+show(0)
+show(1)
+show(2)
+show(3)
+"""
+        for arguments, direct in (("", True), ("threads = threads", False), ("threads = 2", False)):
+            with self.subTest(arguments=arguments):
+                self.source(source.replace("ARGS", arguments))
+                listing = self.command("build", "--asm").stdout
+                self.assertEqual(b"\nrt_task_" in listing or b"\nrt_scheduler_" in listing, not direct)
+                self.assertEqual(self.command("run").stdout, b"ok 1\nok 91\npanic two\nok 301\n")
+
+    def test_task_stays_queued_when_work_separates_it_from_its_await(self):
+        self.source("""noinline int err work(int n) {
+    print("work", n)
+    if n > 1 { err("large") }
+    return n
+}
+apply (sched = Scheduler()) {
+    a = spawn work(2)
+    b = spawn work(1)
+    match await b {
+        ok(v) => print("b", v)
+        err(e) => print("b", e)
+    }
+    print("between")
+    match await a {
+        ok(v) => print("a", v)
+        err(e) => print("a", e)
+    }
+}
+""")
+        self.assertIn(b"\nrt_task_", self.command("build", "--asm").stdout)
+        self.assertEqual(self.command("run").stdout, self.command("run", "--no-cache").stdout)
+
     def test_empty_scheduler_has_no_startup_cost(self):
         self.source('print("hello")')
         self.command("build")

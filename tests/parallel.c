@@ -7,6 +7,7 @@
 
 void rt_catch(State *s, Value *dst);
 void task_tests(State *s, unsigned workers);
+void outcome_task_tests(State *s, unsigned workers);
 
 typedef struct {
     State child;
@@ -199,6 +200,8 @@ void parallel_tests(void) {
         assert(s.thread_bytes && s.parallel);
         s.stop_parallel(&s);
         task_tests(&s, workers);
+        limit = started + 1000;
+        outcome_task_tests(&s, workers);
         if (workers == 3) {
             Frame frame = {.stack_limit = MAX_STACK};
             s.frame = &frame;

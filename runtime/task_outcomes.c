@@ -1,0 +1,8 @@
+#define QS_TASK_WORD_PACKETS
+#define QS_TASK_OUTCOMES
+#define rt_scheduler_open rt_scheduler_open_outcomes
+#define rt_scheduler_close rt_scheduler_close_outcomes
+#define rt_task_await rt_task_await_outcomes
+#define rt_task_await_word rt_task_await_outcomes_word
+#define rt_task_await_word_raw rt_task_await_outcomes_word_raw
+#include "tasks_impl.h"

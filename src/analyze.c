@@ -213,6 +213,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
         check_postconditions(&state, reference(0, VOID));
         emit(&state, f->name, FINISH, 0, 0, 0, VOID);
     }
+    finish_context(&state);
     if (!declared) {
         Type checked = state.return_bounds.representation ? state.return_bounds.representation :
             state.bare_return || !complete ? VOID : NEVER;
@@ -263,9 +264,11 @@ static void stabilize_results(Program *program) {
             }
             if (i->no_calls) continue;
             for (Instruction *op = i->first; op; op = op->next) {
-                if ((op->op != INVOKE && op->op != TASK_AWAIT) || !op->callee) continue;
-                if (op->imm == transfer_type(op->callee) &&
-                    op->writes_receiver == !!op->callee->receiver_result &&
+                bool result = (op->op == INVOKE || op->op == TASK_AWAIT) && op->callee;
+                if (!result && !worker_boundary(op) && op->op != ACQUIRE && op->op != SCHED_OPEN && !task_arrivals(op))
+                    continue;
+                if ((!result || (op->imm == transfer_type(op->callee) &&
+                                 op->writes_receiver == !!op->callee->receiver_result)) &&
                     !outcomes_changed(program, i, op)) continue;
                 if (rounds > program->instance_count * 16)
                     error(op->token, "recursive results do not converge, annotate '%s'", i->function->name->text);
@@ -275,6 +278,7 @@ static void stabilize_results(Program *program) {
             }
         }
         ++rounds;
+        if (!changed && !program->pending_slots && program->has_tasks) changed = update_task_results(program);
     } while (changed || program->pending_slots);
 }
 
@@ -462,7 +466,7 @@ static void check_outcomes(Program *program) {
 }
 
 static void prepare_instance(Program *program, Instance *i) {
-    if (typed_outcome_body(i) && (i->pin_slots || i->thread_entry || i->external_variant))
+    if (typed_outcome_body(i) && (i->pin_slots || i->external_variant))
         unsupported(i->function->name, "typed outcome in this target or constrained frame");
     if (typed_outcome_return(i)) {
         Type result = unit_storage(i->result);
@@ -660,16 +664,17 @@ void analyze(Program *program) {
         }
     }
     stabilize_results(program);
-    share_outcomes(program);
     if (program->has_invariants) validate_invariants(program);
     if (program->contexts) resolve_view_calls(program);
     if (program->conformance) prepare_conformance(program);
     link_cleanup(program);
     if (program->has_tasks) resolve_tasks(program);
+    share_outcomes(program);
     resolve_stack_arguments(program);
     infer_table_result_loans(program);
     if (compact_calls_allowed(program)) select_compact_calls(program);
     select_typed_arguments(program);
+    if (program->has_tasks) select_task_runtime(program);
     bool cells = projected_cell_candidates(program);
     bool tables = native_table_call_candidates(program);
     bool text_results = native_unique_text_result_candidates(program);

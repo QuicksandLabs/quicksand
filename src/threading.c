@@ -121,6 +121,7 @@ Ref begin_thread(Check *s, Token *site, Instance *worker, int args, Node *option
     Instruction *op = emit(s, site, THREAD_START, dst, args, config, type);
     op->reasons = reasons;
     worker_inputs(op, worker, values);
+    typed_thread(s, worker);
     fallible(s, op, ERROR);
     return reference(dst, type);
 }
@@ -135,6 +136,7 @@ static Ref join_thread(Check *s, Node *n, Token *site) {
     Instruction *op = emit(s, site, THREAD_JOIN, dst, handle.slot, 0, r->worker->result);
     op->callee = r->worker;
     op->reasons = (1u << E_PANICKED) | (1u << E_MEMORY);
+    typed_thread(s, r->worker);
     fallible(s, op, ERROR);
     Ref result = reference(dst, r->worker->result);
     result.access = r->worker->function->result_access;
@@ -222,7 +224,8 @@ Ref begin_task(Check *s, Token *site, Instance *worker, int args, Ref *values) {
 
 void defer_task(Check *s, Token *site, Ref handle) {
     move_resource(s, site, handle);
-    defer_orphan(record(handle.type));
+    TaskHandle *task = record(handle.type)->task;
+    add_worker(task->owner, task->worker);
 }
 
 ThreadGroup *task_group(Type type) {
@@ -231,7 +234,8 @@ ThreadGroup *task_group(Type type) {
 
 void defer_orphan(Record *type) {
     TaskHandle *task = type->task;
-    add_worker(task->owner, task->worker);
+    if (!task->owner->orphans) task->owner->orphans = allocate(sizeof(ThreadGroup));
+    add_worker(task->owner->orphans, task->worker);
 }
 
 static Ref await_task(Check *s, Node *n, Binding *scheduler) {
@@ -304,20 +308,20 @@ static bool immediate(Instance *worker, unsigned depth) {
     return true;
 }
 
+// A spawn that becomes the awaited call can no longer fail, so only the
+// await's handler applies.
 static Instruction *immediate_await(Instruction *start) {
     int handle = start->dst;
     for (Instruction *op = start->next; op; op = op->next) {
         switch (op->op) {
-        case ACQUIRE: case CONSUME: case READ_BINDING: case WRITE_BINDING: case MOVE_BINDING:
+        case ACQUIRE: case CONSUME: case READ_BINDING: case WRITE_BINDING: case MOVE_BINDING: case SAVE_DUTIES:
             break;
         case COPY:
             if (op->a != handle || op->imm != start->imm) return NULL;
             handle = op->dst;
             break;
         case TASK_AWAIT:
-            if (op->a != handle || op->callee != start->callee || op->target != start->target ||
-                op->profile != start->profile || op->handled != start->handled) return NULL;
-            return op;
+            return op->a == handle && op->callee == start->callee && op->profile == start->profile ? op : NULL;
         default: return NULL;
         }
     }

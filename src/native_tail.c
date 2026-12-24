@@ -20,8 +20,6 @@ void tail_transfer(Check *s, Node *n, Ref result) {
         op->dst != result.slot || op->imm != result.type)
         error(n->token, "become requires a direct call in tail position");
     Instance *target = op->callee;
-    if (typed_outcome_body(source) || typed_outcome_return(target))
-        unsupported(n->token, "typed outcome in a tail transfer");
     Function *f = target->function;
     if (f->inlining == INLINE_CALL) error(n->token, "become cannot call an inline target");
     if (linear(result.type)) error(n->token, "become cannot return a linear value");

@@ -18,15 +18,15 @@ Failures instance_failures(const Instance *i) {
 }
 
 Failures operation_failures(Instruction *op) {
-    unsigned markers = typed_outcome_marker(ERROR) | typed_outcome_marker(PANIC);
     Failures out = {.reasons = op->reasons};
     if (op->op == FAIL && typed_outcome_payload(op)) {
-        out.reasons &= ~markers;
+        out.reasons &= ~OUTCOME_MARKERS;
         add_outcome_alternative(&out.types, (OutcomeAlternative){.payload = typed_outcome_payload(op),
                                                                  .family = typed_outcome_family(op)});
-    } else if (op->op == INVOKE && op->callee) {
-        out.reasons &= ~markers | call_text_failures(op);
+    } else if (outcome_edge(op)) {
+        // Without a typed failure the markers can only stand for text.
         out.types = payload_types(call_outcomes(op));
+        if (out.types.count) out.reasons &= ~OUTCOME_MARKERS | call_text_failures(op);
     }
     return out;
 }

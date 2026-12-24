@@ -53,7 +53,11 @@ static const TaskRuntimeHelpers task_helpers[TASK_RUNTIME_COUNT] = {
         rt_task_spawn_headers_only, rt_task_spawn_headers_raw, 0, rt_task_await_headers_only, rt_task_await_headers_raw},
     [TASK_RUNTIME_CODES] = {
         rt_scheduler_open_codes_only, rt_scheduler_close_codes_only, 0,
-        rt_task_spawn_codes_only, rt_task_spawn_codes_raw, 0, rt_task_await_codes_only, rt_task_await_codes_raw}
+        rt_task_spawn_codes_only, rt_task_spawn_codes_raw, 0, rt_task_await_codes_only, rt_task_await_codes_raw},
+    [TASK_RUNTIME_OUTCOMES] = {
+        rt_scheduler_open_outcomes, rt_scheduler_close_outcomes, rt_task_spawn_outcomes,
+        rt_task_spawn_outcomes_word, rt_task_spawn_outcomes_word_raw, rt_task_await_outcomes,
+        rt_task_await_outcomes_word, rt_task_await_outcomes_word_raw}
 };
 
 typedef struct Table {
@@ -69,7 +73,7 @@ typedef struct RowLiteral {
 } RowLiteral;
 
 enum {
-    PAGE = 4096, TAIL_PREFIX = 18, RUNTIME_FETCH_ALIGNMENT = 8, RUNTIME_ALIGN_THRESHOLD = 64
+    PAGE = 4096, TAIL_PREFIX = 18, TYPED_TAIL_PREFIX = 21, RUNTIME_FETCH_ALIGNMENT = 8, RUNTIME_ALIGN_THRESHOLD = 64
 };
 
 static void padding(Buffer *b, size_t alignment) {
@@ -543,11 +547,15 @@ void call_instance(Encoder *e, Instance *i) {
     patch(e)->instance = i;
 }
 
+static unsigned tail_prefix(const Instance *i) {
+    return typed_outcome_indirect(i) ? TYPED_TAIL_PREFIX : TAIL_PREFIX;
+}
+
 void jump_instance(Encoder *e, Instance *i) {
     byte(e, 0xe9);
     Patch *p = patch(e);
     p->instance = i;
-    if (!e->scalar && i->tail_slots) p->data = TAIL_PREFIX;
+    if (!e->scalar && i->tail_slots) p->data = tail_prefix(i);
 }
 
 static void address(Encoder *e, unsigned reg, int slot) {
@@ -604,7 +612,11 @@ static bool register_cell_leaf(const Instance *i) {
 static unsigned frame_header(Instance *i, bool leaf) {
     if (i->outcome_leaf || (leaf && register_cell_leaf(i))) return 0; // no calls or alignment-sensitive spills
     return (leaf ? 0 : FRAME_HEADER) + typed_frame_padding(i->saved, i->typed_register_result || i->outcome_leaf) +
-           (i->tail_slots ? 16 : 0) + (typed_outcome_indirect(i) ? 16 : 0);
+           frame_links(i);
+}
+
+static unsigned tail_exchange(const Instance *i) {
+    return FRAME_HEADER + (typed_outcome_indirect(i) ? 8 : 0);
 }
 
 static bool saved_frame_base(const Instance *i) {
@@ -699,14 +711,15 @@ static void tail_call(Encoder *e, Instruction *op) {
     context(e);
     encode(e, 0x48, 0x89, 0xe6);
     load_constant(e, DX, i->full_slots);
-    frame_access(e, 0x8b, CX, i->frame_bytes + FRAME_HEADER);
+    frame_access(e, 0x8b, CX, i->frame_bytes + tail_exchange(i));
     address(e, 8, op->a);
     load_constant(e, 9, count);
     helper(e, rt_tail_leave);
     check(e, e->leave);
     context(e);
     result_address(e);
-    frame_access(e, 0x8b, CX, i->frame_bytes + FRAME_HEADER);
+    frame_access(e, 0x8b, CX, i->frame_bytes + tail_exchange(i));
+    if (typed_outcome_indirect(i)) frame_access(e, 0x8b, 8, i->frame_bytes + FRAME_HEADER);
     encode(e, 0x48, 0x8d, 0x51, SLOT_SIZE);
     adjust_frame(e, i->frame_bytes + frame_header(i, false), false);
     restore_registers(e, i);
@@ -1248,17 +1261,21 @@ static void release_outcome(Encoder *e) {
     helper(e, rt_outcome_release);
 }
 
-static void typed_call_destination(Encoder *e, Instruction *op) {
-    if (!typed_outcome_call(op)) return;
+static void outcome_destination(Encoder *e, Instruction *op, unsigned reg) {
     if (!e->function->outcome_active.count) fatal("typed call lacks caller-owned native payload storage");
     store_outcome_tag(e, 0);
-    if (!outcome_register_call(op)) frame_access(e, 0x8d, 8, e->function->outcome_payload_offset);
+    if (!outcome_register_call(op)) frame_access(e, 0x8d, reg, e->function->outcome_payload_offset);
+}
+
+static void typed_call_destination(Encoder *e, Instruction *op) {
+    if (typed_outcome_call(op)) outcome_destination(e, op, 8);
 }
 
 static void typed_call_tag(Encoder *e, Instruction *op) {
     if (!typed_outcome_call(op)) return;
     OutcomeRow row = native_call_row(op);
-    bool registers = outcome_register_call(op), leaf = !op->dispatch && op->callee->outcome_leaf;
+    bool registers = outcome_register_call(op), leaf = registers && op->callee->outcome_leaf;
+    bool shared = op->dispatch || typed_worker(op)->shared_outcomes;
     Label *done = allocate(sizeof(Label));
     // Success and legacy builtin outcomes do not run the typed remapping.
     encode(e, 0x3d);
@@ -1295,11 +1312,11 @@ static void typed_call_tag(Encoder *e, Instruction *op) {
     }
     for (size_t j = 0; j < row.count; ++j) {
         OutcomeAlternative item = row.items[j];
-        if (!item.payload) continue;
+        if (!delivers_outcome(op, item)) continue;
         uint16_t tag, active;
         if (!outcome_row_tag(row, item, &tag)) fatal("invalid callee outcome row");
         if (!outcome_row_tag(e->function->outcome_active, item, &active)) {
-            if (op->dispatch || !op->callee->shared_outcomes) fatal("typed outcome absent from active native row");
+            if (!shared) fatal("typed outcome absent from active native row");
             continue;
         }
         Label *next = allocate(sizeof(Label));
@@ -1367,17 +1384,21 @@ static void leaf_outcome_return(Encoder *e, unsigned tag, Type payload, int slot
     branch(e, 0, e->status_leave);
 }
 
-static void superseded_outcome(Encoder *e, Instance *i) {
-    Buffer names = {0};
-    for (size_t j = 0; j < i->outcome_active.count; ++j) {
-        OutcomeAlternative item = i->outcome_active.items[j];
-        if (item.family != ERROR) continue;
+static void outcome_names(Buffer *names, OutcomeRow row, unsigned family) {
+    for (size_t j = 0; j < row.count; ++j) {
+        OutcomeAlternative item = row.items[j];
+        if (item.family != family) continue;
         const char *name = item.payload ? type_string(item.payload) : reason_name(item.builtin);
         size_t length = strlen(name);
-        append(&names, &length, TEXT_PREFIX);
-        append(&names, name, length + 1);
-        padding(&names, TEXT_PREFIX);
+        append(names, &length, TEXT_PREFIX);
+        append(names, name, length + 1);
+        padding(names, TEXT_PREFIX);
     }
+}
+
+static void superseded_outcome(Encoder *e, Instance *i) {
+    Buffer names = {0};
+    outcome_names(&names, i->outcome_active, ERROR);
     if (!names.size) return;
     Label *kept = allocate(sizeof(Label));
     encode(e, 0x83, 0xf8, PANIC);
@@ -1446,6 +1467,80 @@ static void typed_outcome_exit(Encoder *e, Instance *i) {
     }
     encode(e, 0x0f, 0x0b); // Impossible unhandled alternative.
     mark(e, done);
+}
+
+static unsigned row_payload_bytes(OutcomeRow row) {
+    unsigned bytes = 0;
+    for (size_t j = 0; j < row.count; ++j) {
+        if (!row.items[j].payload) continue;
+        unsigned size = native_outcome_payload_layout(row.items[j].payload).bytes;
+        if (size > bytes) bytes = size;
+    }
+    return bytes;
+}
+
+static unsigned joined_payload_bytes(Encoder *e, const Instruction *op) {
+    OutcomeRow row = native_call_row(op);
+    unsigned bytes = 0;
+    for (size_t j = 0; j < row.count; ++j) {
+        uint16_t tag;
+        if (!delivers_outcome(op, row.items[j]) ||
+            !outcome_row_tag(e->function->outcome_active, row.items[j], &tag)) continue;
+        unsigned size = native_outcome_payload_layout(row.items[j].payload).bytes;
+        if (size > bytes) bytes = size;
+    }
+    return bytes;
+}
+
+static void worker_plan(Encoder *e, unsigned reg, const Instance *worker, uint64_t layout) {
+    OutcomeRow row = native_outcome_row(worker);
+    Buffer names = {0}, blob = {0};
+    outcome_names(&names, row, ERROR);
+    WorkerPlan plan = {.layout = layout, .panics = (uint32_t)names.size,
+                       .bytes = (row_payload_bytes(row) + OUTCOME_CELL - 1u) & ~(OUTCOME_CELL - 1u)};
+    outcome_names(&names, row, PANIC);
+    append(&blob, &plan, sizeof(plan));
+    append(&blob, names.data, names.size);
+    padding(&e->data, _Alignof(WorkerPlan));
+    literal_address(e, reg, (const char *)blob.data, blob.size);
+}
+
+static void helper_address(Encoder *e, unsigned reg, unsigned target) {
+    encode(e, reg >= 8 ? 0x4c : 0x48, 0x8d, 0x05 | (reg & 7) << 3);
+    Patch *pointer = patch(e);
+    pointer->helper = true;
+    pointer->data = target;
+}
+
+static bool typed_threads(const Encoder *e) {
+    return e->threaded && !sim_threads(e->function);
+}
+
+/* An image without a reachable start has no thread runtime to call. */
+static bool unstarted_thread(Encoder *e) {
+    if (typed_threads(e) || sim_threads(e->function)) return false;
+    encode(e, 0x0f, 0x0b);
+    return true;
+}
+
+/* The simulated join in State already knows a typed worker's layout. */
+static void join_address(Encoder *e, bool typed) {
+    if (typed && typed_threads(e)) helper_address(e, CX, rt_thread_drop_outcome);
+    else encode(e, 0x48, 0x8b, 0x4f, THREAD_JOIN_OFFSET);
+}
+
+static bool typed_group(const ThreadGroup *group) {
+    for (unsigned j = 0; j < group->count; ++j)
+        if (typed_outcome_return(group->entries[j])) return true;
+    return false;
+}
+
+static void join_outcome(Encoder *e, Instruction *op, unsigned target) {
+    load_constant(e, CX, joined_payload_bytes(e, op));
+    typed_call_destination(e, op);
+    invoke_helper(e, op, target);
+    typed_call_tag(e, op);
+    check(e, op->target);
 }
 
 static void native_probe_pointer(Encoder *e, Instruction *op, unsigned reg, Type type, bool nullable) {
@@ -3593,12 +3688,20 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             state_operand(e, 0x8b, AX, 0);
             superseded_outcome(e, e->function);
         }
+        if (typed_outcome_call(op)) {
+            runtime_context(e, op);
+            address(e, SI, op->a);
+            load_constant(e, DX, joined_payload_bytes(e, op));
+            frame_access(e, 0x8d, CX, e->function->outcome_payload_offset);
+            invoke_helper(e, op, rt_scheduler_failure);
+            typed_call_tag(e, op);
+        }
         return;
     case ACQUIRE:
         runtime_context(e, op);
         address(e, 6, op->dst);
         address(e, 2, op->a);
-        if (op->resource->record->worker) encode(e, 0x48, 0x8b, 0x4f, THREAD_JOIN_OFFSET);
+        if (op->resource->record->worker) join_address(e, typed_outcome_return(op->resource->record->worker));
         else {
             encode(e, 0x48, 0x8d, 0x0d);
             patch(e)->instance = op->resource->cleanup;
@@ -3615,7 +3718,13 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         runtime_context(e, op);
         address(e, SI, op->dst);
         address(e, DX, op->a);
-        if (op->op == GROUP_ENTER) encode(e, 0x48, 0x8b, 0x4f, THREAD_JOIN_OFFSET);
+        if (op->op == GROUP_ENTER) join_address(e, typed_group(op->group));
+        if (op->op == GROUP_EXIT && typed_outcome_call(op)) {
+            if (unstarted_thread(e)) return;
+            helper_address(e, 9, typed_threads(e) ? rt_thread_join_outcome : rt_sim_join_outcome);
+            join_outcome(e, op, rt_group_exit_outcome);
+            return;
+        }
         invoke_helper(e, op, op->op == GROUP_ENTER ? rt_group_enter :
                              op->op == GROUP_EXIT ? rt_group_exit : rt_group_add);
         if (op->op == GROUP_EXIT) check(e, op->target);
@@ -3640,8 +3749,28 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         check(e, op->target);
         return;
     }
-    case TASK_AWAIT: {
-        if (!op->callee->task_word_packet) break;
+    case SCHED_CLOSE: case TASK_AWAIT: {
+        bool simulated = sim_threads(e->function) != 0;
+        if (typed_outcome_call(op)) {
+            location(e, op->token);
+            runtime_context(e, op);
+            if (op->op == TASK_AWAIT && op->callee->task_word_packet) {
+                address(e, SI, op->a);
+                load_constant(e, DX, joined_payload_bytes(e, op));
+                outcome_destination(e, op, CX);
+                invoke_helper(e, op, rt_task_await_outcome_word);
+                typed_call_tag(e, op);
+                check(e, op->target);
+                store_scalar(e, op->dst, DX);
+                return;
+            }
+            address(e, SI, op->dst);
+            address(e, DX, op->a);
+            join_outcome(e, op, op->op == TASK_AWAIT ? simulated ? rt_sim_await_outcome : rt_task_await_outcome :
+                                simulated ? rt_sim_close_outcome : rt_scheduler_close_outcome);
+            return;
+        }
+        if (op->op == SCHED_CLOSE || !op->callee->task_word_packet) break;
         location(e, op->token);
         runtime_context(e, op);
         address(e, SI, op->a);
@@ -3683,17 +3812,18 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         else address(e, DX, op->a);
         encode(e, 0x48, 0x8d, 0x0d);
         patch(e)->instance = worker;
-        encode(e, 0x41, 0xb8);
-        word(e, layout);
-        bool simulated = sim_threads(e->function) != 0;
-        if (simulated) {
-            size_t reserve = task_stack_reserve(false);
-            size_t stack = worker->stack_bound > MAX_STACK - reserve ? MAX_STACK : worker->stack_bound + reserve;
-            load_constant(e, 9, stack);
+        bool simulated = sim_threads(e->function) != 0, typed = typed_task(worker);
+        size_t reserve = task_stack_reserve(false);
+        size_t stack = !simulated ? 0 : worker->stack_bound > MAX_STACK - reserve ? MAX_STACK : worker->stack_bound + reserve;
+        if (typed) worker_plan(e, simulated ? 8 : 9, worker, layout | (uint64_t)stack << 32);
+        else if (simulated || e->word_tasks == TASK_RUNTIME_OUTCOMES) load_constant(e, 9, stack);
+        if (!typed || !simulated) {
+            encode(e, 0x41, 0xb8);
+            word(e, layout);
         }
-        if (simulated && worker->task_word_packet) fatal("typed task in simulation");
+        if (simulated && worker->task_word_packet) fatal("scalar task packet in simulation");
         const TaskRuntimeHelpers *task = &task_helpers[e->word_tasks];
-        size_t helper = simulated ? rt_sim_spawn : worker->task_word_packet ?
+        size_t helper = simulated ? typed ? rt_sim_spawn_outcome : rt_sim_spawn : worker->task_word_packet ?
                         (e->function->storage[op->dst].raw_task ? task->spawn_raw : task->spawn_word) : task->spawn;
         if (!helper) fatal("task arguments do not match scheduler layout");
         invoke_helper(e, op, helper);
@@ -3712,13 +3842,24 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         encode(e, 0x48, 0x8d, 0x0d);
         patch(e)->instance = op->callee;
         size_t stack = op->callee->stack_bound;
-        encode(e, 0x49, 0xb8);
-        word(e, (unsigned)op->callee->arguments | ((unsigned)op->callee->results << 16));
-        word(e, stack && stack < MAX_STACK ? (unsigned)stack : MAX_STACK);
+        unsigned layout = (unsigned)op->callee->arguments | ((unsigned)op->callee->results << 16);
+        stack = stack && stack < MAX_STACK ? stack : MAX_STACK;
+        bool typed = typed_outcome_return(op->callee);
+        if (typed) worker_plan(e, 8, op->callee, layout | (uint64_t)stack << 32);
+        else {
+            encode(e, 0x49, 0xb8);
+            word(e, layout);
+            word(e, (unsigned)stack);
+        }
         if (op->b) address(e, 9, op->b);
         else encode(e, 0x45, 0x31, 0xc9);
-        encode(e, 0xff, 0x57, THREAD_SPAWN_OFFSET);
-        if (op->pins) preserve_pins(e, op->pins, true);
+        if (typed) {
+            if (unstarted_thread(e)) return;
+            invoke_helper(e, op, typed_threads(e) ? rt_thread_start_outcome : rt_sim_start_outcome);
+        } else {
+            encode(e, 0xff, 0x57, THREAD_SPAWN_OFFSET);
+            if (op->pins) preserve_pins(e, op->pins, true);
+        }
         check(e, op->target);
         return;
     }
@@ -3727,8 +3868,16 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         runtime_context(e, op);
         address(e, SI, op->dst);
         address(e, DX, op->a);
-        encode(e, 0xff, 0x57, THREAD_JOIN_OFFSET);
-        if (op->pins) preserve_pins(e, op->pins, true);
+        if (typed_outcome_call(op)) {
+            if (unstarted_thread(e)) return;
+            join_outcome(e, op, typed_threads(e) ? rt_thread_join_outcome : rt_sim_join_outcome);
+            return;
+        }
+        if (typed_outcome_return(op->callee) && typed_threads(e)) invoke_helper(e, op, rt_thread_drop_outcome);
+        else {
+            encode(e, 0xff, 0x57, THREAD_JOIN_OFFSET);
+            if (op->pins) preserve_pins(e, op->pins, true);
+        }
         check(e, op->target);
         return;
     case INVOKE:
@@ -4196,11 +4345,13 @@ static void function(Encoder *e, Instance *i) {
     if (leaf && !i->static_stack) leaf_guard(e, budget);
     if (i->tail_slots) {
         size_t first = e->code.size;
+        bool typed = typed_outcome_indirect(i);
+        if (typed) encode(e, 0x4d, 0x89, 0xc1);
         encode(e, 0x41, 0xb8);
         word(e, i->tail_slots);
         encode(e, 0x48, 0x8d, 0x0d, 5, 0, 0, 0, 0xe9);
-        runtime_reference(e, rt_tail_begin);
-        if (e->code.size - first != TAIL_PREFIX) fatal("invalid tail entry offset");
+        runtime_reference(e, typed ? rt_tail_begin_outcome : rt_tail_begin);
+        if (e->code.size - first != tail_prefix(i)) fatal("invalid tail entry offset");
     }
     if (saved_frame_base(i)) byte(e, 0x53);
     if (!leaf_state_in_di(i)) encode(e, 0x41, 0x54);
@@ -4217,11 +4368,10 @@ static void function(Encoder *e, Instance *i) {
         load_constant(e, SI, budget);
         adjust_frame(e, header, true);
         if (typed_outcome_indirect(i)) {
-            if (i->tail_slots) fatal("typed outcome cannot use a tail frame");
             encode(e, 0x4c, 0x89);
             address_bytes(e, SP, 8, FRAME_HEADER);
         }
-        if (i->tail_slots) encode(e, 0x48, 0x89, 0x4c, 0x24, FRAME_HEADER);
+        if (i->tail_slots) encode(e, 0x48, 0x89, 0x4c, 0x24, tail_exchange(i));
         encode(e, 0x48, 0x89, 0xe2);
         if (f->heap || f->stack || f->recursion) {
             encode(e, 0x48, 0x8d, 0x0d);
@@ -4253,7 +4403,7 @@ static void function(Encoder *e, Instance *i) {
             load_constant(e, DX, i->arguments);
             load_constant(e, CX, i->full_slots);
             if (i->tail_slots) {
-                frame_access(e, 0x8b, 8, i->frame_bytes + FRAME_HEADER);
+                frame_access(e, 0x8b, 8, i->frame_bytes + tail_exchange(i));
                 helper(e, rt_tail_enter);
             } else helper(e, i->receiver_result ? rt_take_arguments : rt_enter);
             if (text_slots) {
@@ -4459,7 +4609,7 @@ static bool restore_fragment(Encoder *part, Instance *i) {
             if (!next) return false;
             Instruction *op = calls[--next];
             p->instance = op->op == ACQUIRE ? op->resource->cleanup : op->callee;
-            if (!part->scalar && op->tail == TAIL_CALL && p->instance->tail_slots) p->data = TAIL_PREFIX;
+            if (!part->scalar && op->tail == TAIL_CALL && p->instance->tail_slots) p->data = tail_prefix(p->instance);
         } else if (kind == PATCH_HELPER) {
             p->helper = true;
             p->data = read_number(&r, RT_COUNT - 1);
@@ -4757,15 +4907,7 @@ static unsigned root_launch_helper(const Encoder *e, Instance *i) {
 }
 
 static unsigned root_payload_bytes(Instance *i) {
-    unsigned bytes = 0;
-    if (!typed_outcome_return(i)) return 0;
-    OutcomeRow row = native_outcome_row(i);
-    for (size_t j = 0; j < row.count; ++j) {
-        if (!row.items[j].payload) continue;
-        unsigned size = native_outcome_payload_layout(row.items[j].payload).bytes;
-        if (size > bytes) bytes = size;
-    }
-    return bytes;
+    return typed_outcome_return(i) ? row_payload_bytes(native_outcome_row(i)) : 0;
 }
 
 static unsigned root_stack_extra(Instance *i) {
@@ -4834,9 +4976,10 @@ static unsigned launch_profile(Program *p) {
         if (bound > peak) peak = bound;
     }
     unsigned size = ((unsigned)peak + STACK_GRANULE - 1u) & ~(STACK_GRANULE - 1u);
-    if (extra > MAX_STACK || size > MAX_STACK - extra)
+    // The launcher keeps a root failure beside the stack the program may use.
+    if (extra > MAX_STACK)
         error(p->main ? p->main->function->name : p->instances->function->name,
-              "root typed outcome and native frames exceed the stack ceiling");
+              "root typed outcome exceeds the stack ceiling");
     size += extra;
     return size | p->cpu | (p->reads_input ? START_READER : 0);
 }

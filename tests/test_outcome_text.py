@@ -321,6 +321,27 @@ print(check(read_int(stdin)))
 """)
         self.uncaught(7, "err at line 3: Gone {name=one word}\n")
 
+    def test_uncaught_failure_of_unbounded_recursion(self):
+        source = """struct Deep { int n; str text }
+noinline int err panic down(int n) {
+    if n == 0 { return err(Deep(n, "bottom")) }
+    if n == -7 { return n }
+    return down(n - 1) + 1
+}
+"""
+        self.source(source + "print(down(read_int(stdin)))\n")
+        for depth in (0, 5, 500):
+            self.uncaught(depth, "err at line 3: Deep {n=0, text=bottom}\n")
+        self.uncaught(100000000, "panic at line 5: StackOverflow\n")
+        self.outputs({-3: "-3\n"})
+        self.source(source + """test "typed" { assert down(500) == 1 }
+test "deep" { assert down(100000000) == 1 }
+test "plain" { assert down(-3) == -3 }
+""")
+        result = self.command("test", status=1)
+        self.assertEqual(result.stdout, b"FAIL typed\nFAIL deep\nPASS plain\n")
+        self.assertEqual(result.stderr, b"err at line 3: Deep {n=0, text=bottom}\npanic at line 5: StackOverflow\n")
+
     def test_stored_text_must_be_whole(self):
         source = """struct Gone { str name }
 int err(Gone | OutOfMemory) panic(OutOfBounds) check(str s, int n) {

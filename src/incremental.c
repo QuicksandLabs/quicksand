@@ -1205,6 +1205,7 @@ static void instance_key(Program *p, Instance *i) {
                             p->task_word_packets == TASK_RUNTIME_WORDS ? "word-header-task-runtime" :
                             p->task_word_packets == TASK_RUNTIME_WORD_VALUES ? "word-values-task-runtime" :
                             p->task_word_packets == TASK_RUNTIME_MIXED_VALUES ? "mixed-values-task-runtime" :
+                            p->task_word_packets == TASK_RUNTIME_OUTCOMES ? "outcome-task-runtime" :
                             "mixed-header-task-runtime");
         if (op->op == TASK_SPAWN && op->callee->task_word_packet && op->callee->task_reason_values)
             hash_string(&h, "task-custom-reason-values");

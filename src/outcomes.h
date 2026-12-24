@@ -26,6 +26,7 @@ void merge_outcomes(OutcomeRow *row, OutcomeRow added);
 bool note_typed_outcome(Check *s, Token *site, OutcomeAlternative item);
 OutcomeRow call_outcomes(Instruction *op);
 unsigned call_text_failures(Instruction *op);
+unsigned worker_reasons(Program *p, Instance *worker);
 uint8_t seen_reasons(unsigned text_failures);
 bool failures_exceed(const Function *contract, unsigned reasons, OutcomeRow row);
 void share_outcomes(Program *p);

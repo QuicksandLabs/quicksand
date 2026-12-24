@@ -10,6 +10,7 @@
 #include "number_text.h"
 #include "scalar_input.h"
 #include "scalar_cell.h"
+#include "outcome_layout.h"
 
 typedef struct Allocation Allocation;
 typedef struct Segment Segment;
@@ -136,12 +137,17 @@ typedef struct {
 
 typedef int (*Entry)(State *, Value *, Value *);
 typedef int (*TailEntry)(State *, Value *, Value *, Value *);
+typedef uint64_t (*TypedTailEntry)(State *, Value *, Value *, Value *, unsigned char *);
+typedef uint64_t (*OutcomeJoin)(State *, Value *, uint64_t *, unsigned, unsigned char *);
 
 #ifdef QS_THREADS
 typedef int (*ThreadSpawn)(State *, Value *, Value *, Entry, uint64_t, const Value *);
 int rt_thread_start(State *s, Value *handle, Value *args, Entry fn, uint64_t layout, const Value *options)
     __attribute__((visibility("hidden")));
 int rt_thread_join(State *s, Value *out, Value *handle) __attribute__((visibility("hidden")));
+int rt_thread_start_outcome(State *s, uint64_t *handle, Value *args, Entry fn, const WorkerPlan *plan, const Value *options);
+uint64_t rt_thread_join_outcome(State *s, Value *out, uint64_t *handle, unsigned bytes, unsigned char *payload);
+int rt_thread_drop_outcome(State *s, Value *out, Value *handle);
 #endif
 
 typedef struct PageCache {
@@ -462,6 +468,9 @@ int rt_task_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned la
 int rt_task_spawn_word(State *s, Value *handle, const uint64_t *args, Entry entry, unsigned layout);
 typedef struct { uint64_t bits; unsigned status; } TaskWord;
 _Static_assert(sizeof(TaskWord) == 16 && offsetof(TaskWord, status) == 8, "scalar task result registers");
+/* The status keeps the register that every typed call returns it in. */
+typedef struct { uint64_t status, bits; } OutcomeWord;
+_Static_assert(sizeof(OutcomeWord) == 16 && offsetof(OutcomeWord, bits) == 8, "typed task result registers");
 TaskWord rt_task_await_word(State *s, Value *handle);
 int rt_task_spawn_word_raw(State *s, uint64_t *handle, const uint64_t *args, Entry entry, unsigned layout);
 TaskWord rt_task_await_word_raw(State *s, uint64_t *handle);
@@ -502,6 +511,20 @@ int rt_task_spawn_values_raw(State *s, uint64_t *handle, const uint64_t *args, E
 TaskWord rt_task_await_values_raw(State *s, uint64_t *handle);
 int rt_task_await_values_discard(State *s, Value *out, Value *handle);
 int rt_task_await(State *s, Value *out, Value *handle);
+int rt_scheduler_open_outcomes(State *s, Value *handle, Value *count, Value *node, unsigned stack);
+int rt_scheduler_close_outcomes(State *s, Value *handle, Value *node);
+uint64_t rt_scheduler_close_outcome(State *s, uint64_t *handle, Value *node, unsigned bytes, unsigned char *payload);
+uint64_t rt_scheduler_failure(State *s, uint64_t *handle, unsigned bytes, unsigned char *payload);
+int rt_task_spawn_outcomes(State *s, Value *handle, Value *args, Entry entry, unsigned layout, const WorkerPlan *plan);
+int rt_task_spawn_outcomes_word(State *s, Value *handle, const uint64_t *args, Entry entry, unsigned layout,
+                                const WorkerPlan *plan);
+int rt_task_spawn_outcomes_word_raw(State *s, uint64_t *handle, const uint64_t *args, Entry entry, unsigned layout,
+                                    const WorkerPlan *plan);
+int rt_task_await_outcomes(State *s, Value *out, Value *handle);
+uint64_t rt_task_await_outcome(State *s, Value *out, uint64_t *handle, unsigned bytes, unsigned char *payload);
+OutcomeWord rt_task_await_outcome_word(State *s, uint64_t *handle, unsigned bytes, unsigned char *payload);
+TaskWord rt_task_await_outcomes_word(State *s, Value *handle);
+TaskWord rt_task_await_outcomes_word_raw(State *s, uint64_t *handle);
 #ifdef QS_THREADS
 int rt_thread_parallel(State *s, Value *dst, Value *args, Entry fn, uint64_t layout, uint64_t plan);
 bool publish_value(Value value);
@@ -563,6 +586,7 @@ int rt_leave_view_lists(State *s, Value *frame, size_t slots, size_t whole, size
 int rt_leave_view_lists_plain(State *s, Value *frame, size_t slots, size_t views);
 int rt_leave_view_lists_whole(State *s, Value *frame, size_t slots, size_t whole, size_t views);
 int rt_tail_begin(State *s, Value *dst, Value *args, TailEntry fn, unsigned slots);
+uint64_t rt_tail_begin_outcome(State *s, Value *dst, Value *args, TypedTailEntry fn, unsigned slots, unsigned char *payload);
 int rt_tail_leave(State *s, Value *frame, size_t slots, Value *exchange, Value *args, unsigned count);
 void cleanup_entry(State *s, Entry run, Value *value);
 void rt_track(State *s, Value *node, Value *value, Entry cleanup);

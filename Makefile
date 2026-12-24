@@ -28,7 +28,7 @@ RUNTIME = $(patsubst runtime/%.c,build/rt-%.o,$(wildcard runtime/*.c)) build/rt-
 V3 = $(patsubst build/rt-vector.o,build/v3-vector.o,$(RUNTIME))
 TEAM = $(patsubst runtime/%.c,build/mt-%.o,$(wildcard runtime/*.c)) build/rt-number_text.o build/linux.o
 TEAM_V3 = $(patsubst build/mt-vector.o,build/mtv3-vector.o,$(TEAM))
-PLACED = heap.o team.o thread.o placement.o tasks.o task_word_tasks.o task_words_only.o task_codes_only.o task_headers_only.o task_mixed_values.o task_words_values.o
+PLACED = heap.o team.o thread.o placement.o tasks.o task_word_tasks.o task_words_only.o task_codes_only.o task_headers_only.o task_mixed_values.o task_words_values.o task_outcomes.o
 NUMA = $(filter-out $(addprefix build/rt-,$(PLACED)),$(RUNTIME)) $(addprefix build/numa-,$(PLACED))
 NUMA_TEAM = $(filter-out $(addprefix build/mt-,$(PLACED)),$(TEAM)) $(addprefix build/numt-,$(PLACED))
 IMAGES = build/base.o build/avx2.o build/team.o build/team_avx2.o \
@@ -318,7 +318,7 @@ RUNTIME_TEST = tests/runtime.c tests/tables.c tests/samples.c tests/trial.c test
 
 RUNTIME_HEADERS = $(wildcard runtime/*.h) src/parallel.h src/table_layout.h src/row_layout.h src/number_text.h src/unicode.h src/text_edit.h src/search.h src/text_view_list_layout.h src/heap_layout.h \
 	src/types.h src/numeric.h src/native_fma.h src/native_integer.h src/native_machine.h src/cpu.h src/sample_layout.h \
-	src/trial_layout.h src/foreign.h src/task_layout.h
+	src/trial_layout.h src/foreign.h src/task_layout.h src/outcome_layout.h
 
 build/placement-test: tests/numa.c $(NUMA) $(RUNTIME_HEADERS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -DQS_NUMA -Iruntime $(filter %.c %.o,$^) -Wl,--wrap=linux_call -o $@
@@ -348,12 +348,12 @@ race: build/team-race build/compiler-memory-race build/qs-race
 	QS=build/qs-race python3 -B -m unittest discover -s tests -p test_inference.py
 	QS=build/qs-race python3 -B -m unittest discover -s tests -p test_parallel_imports.py
 
-build/team-race: tests/race.c tests/thread_heap.c tests/parallel.c tests/tasks.c $(filter-out tests/%.c,$(RUNTIME_TEST)) $(RUNTIME_HEADERS) | build
+build/team-race: tests/race.c tests/thread_heap.c tests/parallel.c tests/tasks.c tests/outcome_tasks.c $(filter-out tests/%.c,$(RUNTIME_TEST)) $(RUNTIME_HEADERS) | build
 	$(CC) $(CPPFLAGS) $(WARN) $(THREADS) -D_GNU_SOURCE -DQS_THREADS $(RACE) \
 	    -no-pie -Iruntime $(filter %.c %.S,$^) -Wl,--wrap=linux_call -o $@
 
 build/team-test build/team-sanitize: CPPFLAGS += -DQS_THREADS
-build/team-test build/team-sanitize: tests/thread_heap.c tests/parallel.c tests/tasks.c
+build/team-test build/team-sanitize: tests/thread_heap.c tests/parallel.c tests/tasks.c tests/outcome_tasks.c
 
 build/runtime-test build/team-test: $(RUNTIME_TEST) $(RUNTIME_HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(THREADS) -Iruntime $(filter %.c %.S,$^) -o $@

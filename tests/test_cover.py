@@ -486,3 +486,29 @@ test "sums" {
         self.assertEqual({r["outcome"]: r["hits"] for r in inner}, {"err.Worse": 2})
         self.assertEqual(entries(report, "instance", "small")[0]["hits"], 8)
         self.assertEqual(entries(report, "result", "small")[0]["hits"], 6)
+
+    def test_failures_a_scheduler_reports_are_counted_where_its_block_ends(self):
+        for typed in (False, True):
+            with self.subTest(typed=typed):
+                self.source(("struct Bad { int code }\n" if typed else "\n") + """worker(int n) {
+    if n > 5 { err(%s) }
+    return n
+}
+run(int n) {
+    apply (sched=Scheduler()) {
+        spawn worker(n)
+    }
+    return n
+}
+test "reported" {
+    assert (match run(12) { ok(v) => v err(%s) => 0 }) == 0
+    assert (match run(2) { ok(v) => v err(_) => 0 }) == 2
+}
+""" % (("Bad(n)", "Bad _") if typed else ('"big"', "_")))
+                name = "err.Bad" if typed else "err.str"
+                report = self.report()
+                for outcome in ("ok", name):
+                    hits = sum(r["hits"] for r in entries(report, "call") if r["outcome"] == outcome)
+                    self.assertEqual(hits, 1, outcome)
+                block = [r["hits"] for r in entries(report, "check", "run") if r["outcome"] == name]
+                self.assertEqual(block, [1])

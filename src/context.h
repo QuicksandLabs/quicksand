@@ -86,6 +86,7 @@ bool restricted_thread(Check *s);
 bool restricted_task(Check *s);
 void enter_context(Check *s);
 void leave_context(Check *s, Token *t, bool loop);
+void finish_context(Check *s);
 void leave_guards(Check *s, Token *t, struct Guard *stop);
 bool aborting_operation(Check *s, Token *operation);
 bool aborts_here(Check *s);

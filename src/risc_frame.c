@@ -449,14 +449,14 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         break;
     case INVOKE: {
         RFunction *callee = r_callee(e, op->callee);
-        if (op->tail) r_unsupported(e, op->token, "this tail call");
-        if (callee->incoming > f->outgoing) f->outgoing = callee->incoming;
+        if (!op->tail && callee->incoming > f->outgoing) f->outgoing = callee->incoming;
         for (int j = 0; j < op->callee->arguments; ++j) {
             RSlot actual = f->slots[op->a + j], formal = callee->slots[j + 1];
             if (actual.span_type) r_unsupported(e, op->token, "this scalar slice call layout");
             if (formal.array_count && (actual.array_type != formal.array_type ||
                                          actual.array_count != formal.array_count))
                 r_unsupported(e, op->token, "this fixed array call layout");
+            if (op->tail && formal.array_count) r_unsupported(e, op->token, "a fixed array in a tail call");
             if (j) note(f, op->a + j);
         }
         f->calls = true;
@@ -682,9 +682,9 @@ static void assign(Risc *e, RFunction *f) {
 }
 
 typedef struct {
-    RFunction *fn;
+    Instance *head, *member;
     Instruction *next;
-    size_t child;
+    size_t child, limit, peak;
 } Walk;
 
 static unsigned helper_stack(RFunction *f) {
@@ -694,47 +694,95 @@ static unsigned helper_stack(RFunction *f) {
     return f->decimal ? 32 : 0;
 }
 
+static void visit(Risc *e, Walk *step, Instance *member) {
+    RFunction *f = r_callee(e, member);
+    step->member = member;
+    step->next = f->first;
+    step->child = step->limit = helper_stack(f);
+}
+
+static void limiting(RiscSize *size, Walk *step, Instruction *op, size_t cost) {
+    if (cost <= step->limit) return;
+    step->limit = cost;
+    size->site = op->token;
+    size->child = op->callee;
+    size->tail = op->tail == TAIL_CALL;
+}
+
+static void finish_peak(Risc *e, Walk *step, const TailChain *chains) {
+    for (Instance *i = step->head; i; i = chains ? chains[i->ordinal].next : NULL) {
+        e->program->risc[i->ordinal].peak = step->peak;
+        if (step->peak > 16384 && i->reachable) e->guard = true;
+    }
+}
+
+/* Functions that jump to one another share one stack region, so a chain is
+ * measured as a unit: only a call that returns adds to its peak. */
 static void peaks(Risc *e) {
     Program *p = e->program;
+    TailChain *chains = tail_chains(p);
     Walk *stack = allocate((size_t)p->instance_count * sizeof(*stack));
     uint8_t *seen = allocate((size_t)p->instance_count);
     for (Instance *i = p->instances; i; i = i->next) {
-        if (!i->retained || seen[i->ordinal]) continue;
-        RFunction *f = r_callee(e, i);
-        stack[0] = (Walk){f, f->first, helper_stack(f)};
-        seen[i->ordinal] = 1;
+        Instance *head = chains ? chains[i->ordinal].head : i;
+        if (!i->retained || seen[head->ordinal]) continue;
+        stack[0] = (Walk){.head = head};
+        visit(e, stack, head);
+        seen[head->ordinal] = 1;
         int depth = 1;
         while (depth) {
             Walk *step = stack + depth - 1;
             Instruction *op = step->next;
+            RiscSize *size = p->risc + step->member->ordinal;
             if (!op) {
-                unsigned index = step->fn->instance->ordinal;
-                RiscSize *size = p->risc + index;
-                size->peak = step->child > SIZE_MAX - size->frame ? SIZE_MAX : size->frame + step->child;
-                if (size->peak > 16384 && step->fn->instance->reachable) e->guard = true;
-                seen[index] = 2;
+                size_t peak = step->child > SIZE_MAX - size->frame ? SIZE_MAX : size->frame + step->child;
+                if (step->peak < peak) step->peak = peak;
+                Instance *next = chains ? chains[step->member->ordinal].next : NULL;
+                if (next) {
+                    visit(e, step, next);
+                    continue;
+                }
+                finish_peak(e, step, chains);
+                seen[step->head->ordinal] = 2;
                 --depth;
                 continue;
             }
             if (op->op == INVOKE && !op->inactive) {
-                unsigned index = op->callee->ordinal;
-                if (!seen[index]) {
-                    RFunction *next = r_callee(e, op->callee);
-                    stack[depth++] = (Walk){next, next->first, helper_stack(next)};
-                    seen[index] = 1;
+                Instance *target = chains ? chains[op->callee->ordinal].head : op->callee;
+                if (op->tail && target == step->head) limiting(size, step, op, SIZE_MAX);
+                else if (!seen[target->ordinal]) {
+                    seen[target->ordinal] = 1;
+                    stack[depth] = (Walk){.head = target};
+                    visit(e, stack + depth++, target);
                     continue;
-                }
-                size_t cost = seen[index] == 1 ? SIZE_MAX : p->risc[index].peak;
-                if (cost > step->child) {
-                    RiscSize *size = p->risc + step->fn->instance->ordinal;
-                    size->site = op->token;
-                    size->child = op->callee;
-                    step->child = cost;
+                } else {
+                    size_t cost = seen[target->ordinal] == 1 ? SIZE_MAX : p->risc[target->ordinal].peak;
+                    size_t *bound = op->tail ? &step->peak : &step->child;
+                    if (*bound < cost) *bound = cost;
+                    limiting(size, step, op, cost);
                 }
             }
             step->next = op->next;
         }
     }
+}
+
+/* A sibling jump leaves its target's stack arguments and results where this
+ * function received its own, so every caller must reserve the larger area. */
+static void share_incoming(Risc *e) {
+    bool changed;
+    do {
+        changed = false;
+        for (Instance *i = e->program->instances; i; i = i->next) {
+            if (!i->retained || !i->tail_slots) continue;
+            RFunction *f = r_callee(e, i);
+            for (Instruction *op = f->first; op; op = op->next) {
+                if (op->tail != TAIL_CALL || f->incoming >= r_callee(e, op->callee)->incoming) continue;
+                f->incoming = r_callee(e, op->callee)->incoming;
+                changed = true;
+            }
+        }
+    } while (changed);
 }
 
 void r_prepare(Risc *e) {
@@ -743,6 +791,7 @@ void r_prepare(Risc *e) {
     p->risc = allocate((size_t)p->instance_count * sizeof(*p->risc));
     for (Instance *i = p->instances; i; i = i->next)
         if (i->retained) signature(e, i);
+    share_incoming(e);
     for (Instance *i = p->instances; i; i = i->next)
         if (i->retained) assign(e, r_callee(e, i));
     peaks(e);
@@ -892,13 +941,17 @@ void r_success(Risc *e) {
     r_move(e, RR_A6, RR_ZERO);
 }
 
+static void release_frame(Risc *e, RFunction *f) {
+    preserve(e, f, true);
+    if (f->frame) r_step(e, RR_SP, RR_SP, (int)f->frame);
+}
+
 void r_epilogue(Risc *e, RFunction *f) {
     r_bind(e, &f->success);
     if (e->recover) r_success(e);
     r_bind(e, &f->leave);
     leave_limits(e, f);
-    preserve(e, f, true);
-    if (f->frame) r_step(e, RR_SP, RR_SP, (int)f->frame);
+    release_frame(e, f);
     r_return(e);
 }
 
@@ -933,6 +986,7 @@ static RRegister fixed_argument_word(Risc *e, RFunction *f, int slot, unsigned p
 
 void r_invoke(Risc *e, RFunction *f, Instruction *op) {
     RFunction *callee = r_callee(e, op->callee);
+    unsigned area = op->tail ? f->frame : 0;
     for (int j = 0; j < op->callee->arguments; ++j) {
         bool single = unqualified(callee->arg_types[j]) == F32;
         if (callee->args[j].fp) {
@@ -953,8 +1007,13 @@ void r_invoke(Risc *e, RFunction *f, Instruction *op) {
                 arg = RR_T0;
             }
             if (index < 8) r_move(e, (RRegister)(RR_A0 + index), arg);
-            else r_memory(e, false, 8, arg, RR_SP, 8 * (index - 8));
+            else r_memory(e, false, 8, arg, RR_SP, area + 8 * (index - 8));
         }
+    }
+    if (op->tail) {
+        release_frame(e, f);
+        r_jump(e, &callee->entry);
+        return;
     }
     r_call(e, &callee->entry);
     if (e->recover) r_branch(e, RC_NE, RR_A7, RR_ZERO, e->landing);

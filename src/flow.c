@@ -1705,7 +1705,9 @@ void check_flow(Instance *fn) {
 }
 
 void collect_orphans(Instance *fn) {
-    if (fn->resources) duties(fn->graph, fn, true);
+    if (!fn->resources) return;
+    Graph lowered = fn->graph ? *fn->graph : graph(fn, NULL);
+    duties(&lowered, fn, true);
 }
 
 void check_duties(Instance *fn) {

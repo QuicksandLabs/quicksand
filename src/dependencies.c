@@ -107,7 +107,7 @@ void solve_graph(Program *p) {
     work.pending = allocate(work.capacity * sizeof(*work.pending));
     if (p->contexts) requirements(p, &work);
     reachability(p, &work);
-    bool shared_export = false, uses_heap = false;
+    bool shared_export = false, uses_heap = false, stored_entries = false;
     for (Instance *i = p->instances; i; i = i->next) {
         if (i->exported && !i->function->single_thread) shared_export = true;
         unsigned direct = 0;
@@ -115,8 +115,11 @@ void solve_graph(Program *p) {
             direct |= direct_effect(op);
             if (op->op == THREAD_START || op->op == PAR_FOR) check_worker_context(op->callee, op->token);
             if (!op->inactive && i->reachable) {
-                if (op->op == THREAD_START || op->op == PAR_FOR || (op->op == SCHED_OPEN && op->imm))
+                if (op->op == THREAD_START || op->op == PAR_FOR || (op->op == SCHED_OPEN && op->imm)) {
                     p->spawns = true;
+                    // Only a start with typed failures names its runtime entry points itself.
+                    stored_entries |= op->op != THREAD_START || !typed_outcome_return(op->callee) || sim_threads(i);
+                }
                 if (op->op == INPUT || op->op == INPUT_INT) p->reads_input = true;
                 if (op->op == ENTER_SCOPE && placed_scope((unsigned)op->imm)) p->placement = true;
                 if (op->reasons & (1u << E_MEMORY)) uses_heap = true;
@@ -139,7 +142,7 @@ void solve_graph(Program *p) {
                   p->spawns ? "reachable thread.spawn" : "multithreaded C exports");
         p->threaded = is(p->allocator_mode, "true");
     }
-    if (p->spawns) {
+    if (stored_entries) {
         for (Instance *i = p->instances; i; i = i->next)
             i->thread_entry = i->reachable && (i->function->test || (p->main && i->function == p->main->function));
     }

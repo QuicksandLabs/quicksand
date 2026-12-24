@@ -1,4 +1,5 @@
 #include "sim.h"
+#include "outcome_worker.h"
 #ifdef QS_ASAN
 #include <sanitizer/common_interface_defs.h>
 #endif
@@ -22,6 +23,7 @@ typedef struct {
 } Activation;
 
 struct SimTask {
+    uint64_t link; // Next worker of a thread.scope, written by rt_group_add.
     uint64_t wake;
     unsigned id, phase, arguments, results, index, mapped;
     Allocation *storage;
@@ -30,6 +32,7 @@ struct SimTask {
     SimTask *parent, *waiting;
     SimTask *first, *last, *before, *after;
     WorkBudget *lent;
+    WorkerOutcome *outcome;
     Activation context;
 #ifdef QS_ASAN
     void *fake_stack;
@@ -79,12 +82,10 @@ static void sim_load(State *s, Activation *context) {
     s->secondary = context->secondary;
 }
 
-static void sim_drain(State *s, SimTask *task) {
-    while (task->first) {
-        Value handle = number((uintptr_t)task->first);
-        if (s->tag) cleanup_entry(s, rt_sim_await, &handle);
-        else rt_sim_await(s, NULL, &handle);
-    }
+static int take_task(State *s, Value *out, Value *handle);
+
+static void sim_drain(State *s, SimTask *task, Delivery *to) {
+    while (task->first) settle(s, (uintptr_t)task->first, take_task, to);
 }
 
 static bool sim_reserve(Simulation *pool) {
@@ -210,8 +211,10 @@ static _Noreturn void sim_run(Simulation *pool) {
     State *s = pool->state;
     SimTask *task = pool->current;
     Value *arguments = sim_values(task);
-    task->entry(s, arguments + task->arguments, arguments);
-    sim_drain(s, task);
+    Value *results = arguments + task->arguments;
+    Delivery to = run_task(s, task->entry, results, arguments, task->outcome);
+    sim_drain(s, task, &to);
+    if (task->outcome) task->outcome->status = to.status;
     sim_pause(pool, task, SIM_DONE);
     if (task->parent->waiting == task) sim_ready(pool, task->parent);
     pool->retired = task;
@@ -262,16 +265,20 @@ static void sim_finish_budget(State *s, WorkBudget *budget) {
     }
 }
 
-static int sim_close(State *s, Value *out, Value *handle) {
-    (void)out;
+static int sim_close(State *s, uint64_t *handle, Delivery *to) {
     Simulation *pool = s->simulation;
-    sim_drain(s, &pool->root);
+    *handle = 0;
+    sim_drain(s, &pool->root, to);
     s->finish_budget_tasks = pool->outer_budget_tasks;
     s->simulation = NULL;
     release((Value){.owner = pool->queues});
-    release((Value){.owner = pool->storage});
-    *handle = (Value){0};
+    reclaim(pool->storage);
     return (int)s->tag;
+}
+
+static int sim_finish(State *s, Value *out, Value *handle) {
+    (void)out;
+    return sim_close(s, &handle->bits, &(Delivery){.kept = &handle->bits});
 }
 
 int rt_sim_open(State *s, Value *handle, Value *count, Value *node, uint64_t schema, unsigned slot) {
@@ -289,23 +296,32 @@ int rt_sim_open(State *s, Value *handle, Value *count, Value *node, uint64_t sch
     s->simulation = pool;
     s->finish_budget_tasks = sim_finish_budget;
     *handle = number((uintptr_t)pool);
-    rt_track(s, node, handle, sim_close);
+    rt_track(s, node, handle, sim_finish);
     return OK;
 }
 
 int rt_sim_close(State *s, Value *handle, Value *node) {
     rt_consume(s, node);
-    return sim_close(s, NULL, handle);
+    return sim_close(s, &handle->bits, &(Delivery){0});
 }
 
-int rt_sim_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned layout, unsigned stack) {
+uint64_t rt_sim_close_outcome(State *s, uint64_t *handle, Value *node, unsigned bytes, unsigned char *payload) {
+    rt_consume(s, node);
+    Delivery to = {.payload = payload, .bytes = bytes};
+    sim_close(s, handle, &to);
+    return typed_failure(to.status) ? to.status : s->tag;
+}
+
+static int spawn(State *s, uint64_t *handle, Value *args, Entry entry, unsigned layout, unsigned stack,
+                 const WorkerPlan *plan) {
     Simulation *pool = s->simulation;
     unsigned count = layout & UINT16_MAX, results = (layout & ~TASK_STATE) >> 16;
     if (!pool || s->region || s->authority || s->request || !entry || pool->created == UINT32_MAX ||
         count > MAX_STACK / sizeof(Value) || results > MAX_STACK / sizeof(Value))
         return failure(s, E_DENIED);
     if (!sim_reserve(pool)) return failure(s, E_MEMORY);
-    Allocation *storage = acquire(s, sizeof(SimTask) + (count + results) * sizeof(Value));
+    size_t bytes = sizeof(SimTask) + (count + results) * sizeof(Value);
+    Allocation *storage = acquire(s, bytes + (plan ? sizeof(WorkerOutcome) + plan->bytes : 0));
     if (!storage) return failure(s, E_MEMORY);
     SimTask *task = (SimTask *)(void *)storage->data;
     SimTask *parent = pool->current;
@@ -322,20 +338,38 @@ int rt_sim_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned lay
     Value *values = sim_values(task);
     for (unsigned j = 0; j < count; ++j) values[j] = retain(args[j]);
     for (unsigned j = 0; j < results; ++j) values[count + j] = (Value){0};
+    if (plan) {
+        task->outcome = (WorkerOutcome *)(void *)(values + count + results);
+        task->outcome->plan = plan;
+        task->outcome->storage = storage;
+        task->outcome->status = OUTCOME_OK_TAG;
+    }
     if (parent->last) parent->last->after = task;
     else parent->first = task;
     parent->last = task;
     ++pool->active;
     sim_ready(pool, task);
-    *handle = number((uintptr_t)task);
+    *handle = (uintptr_t)task;
     sim_point(s, UINT32_MAX - 1);
     return OK;
 }
 
-int rt_sim_await(State *s, Value *out, Value *handle) {
+int rt_sim_spawn(State *s, Value *handle, Value *args, Entry entry, unsigned layout, unsigned stack) {
+    return spawn(s, &handle->bits, args, entry, layout, stack, NULL);
+}
+
+int rt_sim_spawn_outcome(State *s, uint64_t *handle, Value *args, Entry entry, const WorkerPlan *plan) {
+    return spawn(s, handle, args, entry, (unsigned)plan->layout, (unsigned)(plan->layout >> 32), plan);
+}
+
+static SimTask *finish_task(State *s, Value *out, uint64_t *handle) {
     Simulation *pool = s->simulation;
-    SimTask *task = (SimTask *)(uintptr_t)handle->bits;
-    if (!pool || !task || task->parent != pool->current) return failure(s, E_DENIED);
+    SimTask *task = (SimTask *)(uintptr_t)*handle;
+    *handle = 0;
+    if (!pool || !task || task->parent != pool->current) {
+        failure(s, E_DENIED);
+        return NULL;
+    }
     SimTask *parent = pool->current;
     if (task->phase != SIM_DONE) {
         sim_pause(pool, parent, SIM_WAITING);
@@ -366,12 +400,38 @@ int rt_sim_await(State *s, Value *out, Value *handle) {
         release_reason_payload(&error.reason);
         release_reason_payload(&task->context.secondary.reason);
     }
-    release((Value){.owner = task->storage});
-    *handle = (Value){0};
-    return (int)s->tag;
+    return task;
 }
 
-int rt_sim_start(State *s, Value *handle, Value *args, Entry entry, uint64_t layout, const Value *options) {
+static int take_task(State *s, Value *out, Value *handle) {
+    SimTask *task = finish_task(s, out, &handle->bits);
+    if (!task) return (int)s->tag;
+    return arrive(s, &handle->bits, task->storage, task->outcome);
+}
+
+static uint64_t await_outcome(State *s, Value *out, uint64_t *handle, unsigned bytes, unsigned char *payload, bool joins) {
+    SimTask *task = finish_task(s, out, handle);
+    uint64_t status = s->tag;
+    if (!task) return status;
+    WorkerOutcome *failed = failed_outcome(task->outcome);
+    if (failed && payload && !(joins && status == PANIC)) {
+        move_bytes(payload, failed->payload, bytes);
+        status = failed->status;
+    } else if (failed) s->reason = discard_outcome(failed);
+    reclaim(task->storage);
+    return status;
+}
+
+int rt_sim_await(State *s, Value *out, Value *handle) {
+    return (int)await_outcome(s, out, &handle->bits, 0, NULL, false);
+}
+
+uint64_t rt_sim_await_outcome(State *s, Value *out, uint64_t *handle, unsigned bytes, unsigned char *payload) {
+    return await_outcome(s, out, handle, bytes, payload, false);
+}
+
+static int start(State *s, uint64_t *handle, Value *args, Entry entry, uint64_t layout, const Value *options,
+                 const WorkerPlan *plan) {
     if (!s->simulation) return failure(s, E_DENIED);
     uint64_t limit = layout >> 32;
     if (options) {
@@ -384,15 +444,28 @@ int rt_sim_start(State *s, Value *handle, Value *args, Entry entry, uint64_t lay
         if (core != (UINT64_C(1) << 32) && core >= s->simulation->lanes) return failure(s, E_DENIED);
     }
     if (!limit || limit > MAX_STACK) return failure(s, E_MEMORY);
-    return rt_sim_spawn(s, handle, args, entry, (unsigned)layout, (unsigned)limit);
+    return spawn(s, handle, args, entry, (unsigned)layout, (unsigned)limit, plan);
 }
 
-int rt_sim_join(State *s, Value *out, Value *handle) {
+int rt_sim_start(State *s, Value *handle, Value *args, Entry entry, uint64_t layout, const Value *options) {
+    return start(s, &handle->bits, args, entry, layout, options, NULL);
+}
+
+int rt_sim_start_outcome(State *s, uint64_t *handle, Value *args, Entry entry, const WorkerPlan *plan,
+                         const Value *options) {
+    return start(s, handle, args, entry, plan->layout, options, plan);
+}
+
+uint64_t rt_sim_join_outcome(State *s, Value *out, uint64_t *handle, unsigned bytes, unsigned char *payload) {
     unsigned line = s->line;
-    int status = rt_sim_await(s, out, handle);
+    uint64_t status = await_outcome(s, out, handle, bytes, payload, true);
     if (status != PANIC) return status;
     s->line = line;
     release_reason_payload(&s->secondary.reason);
     s->secondary = (Diagnostic){0};
-    return failure(s, E_PANICKED);
+    return (unsigned)failure(s, E_PANICKED);
+}
+
+int rt_sim_join(State *s, Value *out, Value *handle) {
+    return (int)rt_sim_join_outcome(s, out, &handle->bits, 0, NULL);
 }

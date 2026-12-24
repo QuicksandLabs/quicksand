@@ -318,11 +318,35 @@ struct Module {
     bool loading, dependency;
 };
 
+/* Failures that arrive from tasks. The rows live outside the body, so they
+ * survive lowering it again and only grow. */
 typedef struct {
+    OutcomeRow row;
+    unsigned reasons;
+} Arrivals;
+
+typedef struct SchedulerTasks {
+    Token *site;
+    Arrivals closing, unwinding;
+    struct SchedulerTasks *next;
+} SchedulerTasks;
+
+/* A task reports its own failures and those of the tasks it left behind:
+ * deferred ones after a normal return, any pending one after a failure. */
+typedef struct {
+    Arrivals awaited, deferred, pending;
+} TaskResults;
+
+typedef struct ThreadGroup ThreadGroup;
+
+struct ThreadGroup {
     Instance **entries;
     unsigned count, capacity;
-    bool active, *needed;
-} ThreadGroup;
+    bool active, landing, *needed;
+    ThreadGroup *orphans; // Tasks still held when a failure leaves the function.
+    SchedulerTasks *tasks;
+    Label *outside;
+};
 
 struct Dispatch {
     Function *contract;
@@ -386,6 +410,7 @@ struct Label {
     unsigned catches;
     int block;
     bool bound : 1, detached : 1, resume : 1, counted : 1, interleave : 1, incoming : 1, hoist : 1, bounded_loop : 1;
+    bool landing : 1; // Leaves a scope and passes every failure on.
     uint8_t alignment;
     uint16_t unroll, peel, first_slot, past_slot, switch_slot;
 };
@@ -495,6 +520,8 @@ static inline unsigned typed_outcome_family(const Instruction *op) {
 static inline unsigned typed_outcome_marker(unsigned family) {
     return 1u << (family == PANIC ? P_CUSTOM : E_CUSTOM);
 }
+
+enum { OUTCOME_MARKERS = 1 << E_CUSTOM | 1 << P_CUSTOM };
 
 static inline bool valid_failure_output(const Instruction *op, int arguments) {
     return op->op != FAIL || !op->dst || (op->dst > arguments && op->imm == R_ABSENT &&
@@ -713,6 +740,8 @@ struct Instance {
     Instance *sibling, *folded, *mock_contract;
     Record *thread_handle, *scoped_thread;
     struct TaskFlow *tasks;
+    TaskResults *task_results;
+    SchedulerTasks *schedulers;
     PointerSummary *pointers;
     const BorrowLayout *borrow_layout;
     Caller *callers;
@@ -880,11 +909,14 @@ static inline bool inline_call(Instruction *op) {
     return op->op == INVOKE && op->callee->function->inlining == INLINE_CALL;
 }
 
+static inline unsigned frame_links(const Instance *i) {
+    return i->tail_slots || typed_outcome_indirect(i) ? 16 : 0;
+}
+
 static inline unsigned frame_size(Instance *i) {
     Instance *body = native_body(i);
     if (body->compact_frame) return body->compact_frame;
-    return body->frame_bytes + body->call_stack_bytes + FRAME_HEADER + FRAME_RESERVE + (i->tail_slots ? 16 : 0) +
-           (typed_outcome_indirect(i) ? 16 : 0);
+    return body->frame_bytes + body->call_stack_bytes + FRAME_HEADER + FRAME_RESERVE + frame_links(i);
 }
 
 typedef struct {
@@ -911,6 +943,7 @@ typedef struct {
     size_t code, data, frame, peak;
     Token *site;
     Instance *child;
+    bool tail;
 } RiscSize;
 
 typedef struct {
@@ -976,7 +1009,7 @@ static inline bool thread_edge(Instruction *op) {
                   op->op == TASK_SPAWN || op->op == TASK_AWAIT);
 }
 
-static inline bool joins_workers(Instruction *op) {
+static inline bool joins_workers(const Instruction *op) {
     return op && (op->op == THREAD_JOIN || op->op == GROUP_EXIT);
 }
 
@@ -997,33 +1030,90 @@ static inline int call_outputs(Instruction *op) {
 static inline unsigned call_reasons(Instruction *op, Instance *callee) {
     if (op && (op->op == THREAD_START || op->op == TASK_SPAWN)) return 0;
     if (joins_workers(op)) return callee->reason_mask & ~PANIC_MASK;
+    // The operation itself records which typed failures can surface there.
+    if (op && (op->op == TASK_AWAIT || op->op == SCHED_CLOSE)) return plain_reasons(callee);
     return callee->reason_mask;
 }
 
-static inline bool target_group(Instruction *op) {
+static inline bool target_group(const Instruction *op) {
     return op->op == GROUP_EXIT || op->op == SCHED_CLOSE || (op->op == TASK_AWAIT && op->group);
 }
 
-static inline bool typed_outcome_call(const Instruction *op) {
-    return op->dispatch ? op->dispatch->outcomes != NULL : typed_outcome_return(op->callee);
-}
-
-static inline OutcomeRow native_call_row(const Instruction *op) {
-    return op->dispatch ? *op->dispatch->outcomes : native_outcome_row(op->callee);
-}
-
-static inline bool outcome_register_call(const Instruction *op) {
-    return !op->dispatch && op->callee->outcome_register;
-}
-
-static inline size_t target_count(Instruction *op) {
+static inline size_t target_count(const Instruction *op) {
     if (target_group(op)) return op->group->count;
     return op->dispatch ? op->dispatch->count : op->callee != NULL;
 }
 
-static inline Instance *target_at(Instruction *op, size_t j) {
+static inline Instance *target_at(const Instruction *op, size_t j) {
     if (target_group(op)) return op->group->entries[j];
     return op->dispatch ? op->dispatch->targets[j] : op->callee;
+}
+
+static inline const Instance *held_worker(const Instruction *op) {
+    if (op->op == ACQUIRE) return op->resource->record->worker;
+    return op->op == THREAD_START ? op->callee : NULL;
+}
+
+static inline const Arrivals *task_arrivals(const Instruction *op) {
+    if (op->op == TASK_AWAIT) return op->callee->task_results ? &op->callee->task_results->awaited : NULL;
+    if ((op->op != SCHED_CLOSE && op->op != UNWIND_DUTIES) || !op->group || !op->group->tasks) return NULL;
+    return op->op == SCHED_CLOSE ? &op->group->tasks->closing : &op->group->tasks->unwinding;
+}
+
+/* A panic of a task nobody awaited can replace the failure that ends its
+ * scheduler's scope, so the opening frame has to receive it. */
+static inline bool unwinds_tasks(const ThreadGroup *group) {
+    const Arrivals *panics = group && group->tasks ? &group->tasks->unwinding : NULL;
+    return panics && (panics->reasons || panics->row.count);
+}
+
+static inline bool outcome_edge(const Instruction *op) {
+    return task_arrivals(op) ||
+           ((op->op == INVOKE || op->op == TASK_AWAIT || joins_workers(op)) && target_count(op));
+}
+
+/* A panic stays in the thread it ends: its join reports Panicked. */
+static inline bool delivers_outcome(const Instruction *op, OutcomeAlternative item) {
+    return item.payload && !(item.family == PANIC && joins_workers(op));
+}
+
+static inline bool typed_task(const Instance *worker) {
+    return worker->task_results && typed_outcome_row(worker->task_results->awaited.row);
+}
+
+static inline bool typed_member(const Instruction *op, const Instance *worker) {
+    return task_arrivals(op) ? typed_task(worker) : typed_outcome_return(worker);
+}
+
+static inline Instance *typed_worker(const Instruction *op) {
+    if (op->op == UNWIND_DUTIES) {
+        for (unsigned j = 0; j < op->group->count; ++j)
+            if (typed_task(op->group->entries[j])) return op->group->entries[j];
+        return NULL;
+    }
+    for (size_t j = 0; j < target_count(op); ++j)
+        if (typed_member(op, target_at(op, j))) return target_at(op, j);
+    return NULL;
+}
+
+static inline bool typed_outcome_call(const Instruction *op) {
+    if (op->dispatch) return op->dispatch->outcomes != NULL;
+    if (op->op == INVOKE) return op->callee && typed_outcome_return(op->callee);
+    const Arrivals *tasks = task_arrivals(op);
+    if (tasks) return typed_outcome_row(tasks->row);
+    for (size_t j = 0; outcome_edge(op) && j < target_count(op); ++j) {
+        OutcomeRow row = outcome_result_row(target_at(op, j));
+        for (size_t k = 0; k < row.count; ++k) if (delivers_outcome(op, row.items[k])) return true;
+    }
+    return false;
+}
+
+static inline OutcomeRow native_call_row(const Instruction *op) {
+    return op->dispatch ? *op->dispatch->outcomes : native_outcome_row(typed_worker(op));
+}
+
+static inline bool outcome_register_call(const Instruction *op) {
+    return op->op == INVOKE && !op->dispatch && op->callee->outcome_register;
 }
 
 void *allocate(size_t size);
@@ -1140,6 +1230,7 @@ void assign_storage(Instance *instance, Program *program);
 bool compact_calls_allowed(Program *program);
 void select_compact_calls(Program *program);
 void select_typed_arguments(Program *program);
+void select_task_runtime(Program *program);
 bool projected_cell_candidates(Program *program);
 bool native_table_call_candidates(Program *program);
 void select_native_table_calls(Program *program);
@@ -1214,6 +1305,13 @@ void cpu_hints(Program *program);
 void hints(Program *program, const char *topic);
 void bounds(Program *program);
 void stack_report(Program *program);
+typedef struct {
+    Instance *head, *next;
+    size_t peak;
+    bool seen;
+} TailChain;
+
+TailChain *tail_chains(Program *program);
 void stack_analysis(Program *program);
 int run(Buffer b);
 int sealed_image(Buffer b, bool executable_image);

@@ -38,6 +38,11 @@ def workloads(size):
     typed_total = sum(j * (2 if j & 3 == 0 else 3 if j & 3 == 1 else 1)
                       for j in range(1, loops + 1))
     text_total = sum(j * 2 + len(f"x{j}") if j & 3 == 0 else j for j in range(1, loops + 1))
+    task_total = sum(j * 2 + len(f"x{j}") if j & 3 == 0 else j for j in range(1, max(1, loops // 4) + 1))
+    word_total = sum(j * 2 + 7 if j & 3 == 0 else j for j in range(1, max(1, loops // 4) + 1))
+    joins = max(1, min(2000, loops // 32))
+    join_total = sum(j * 5 if j & 3 == 0 else j for j in range(1, joins + 1))
+    tail_total = sum(j & 63 if j & 1 else 7 for j in range(1, max(1, loops // 16) + 1))
     return {
         "native-cfg-snapshot-copy": Case(f"""
 xs=[1,2,3,4]
@@ -489,6 +494,185 @@ for j in 1..{loops} {{
     r=choose(j)
     v=r.payload*2+r.why.len() if r.tag==1 else r.payload
     total += (int64)v
+}}
+print(total)
+"""),
+        "task-typed-packets": Case(f"""
+struct Rejected {{ int code; str why }}
+noinline int err(Rejected | OutOfMemory) choose(int n) {{
+    if (n & 3)==0 {{return err(Rejected(n,"x"+str(n)))}}
+    return n
+}}
+int64 total=0
+apply (sched=Scheduler()) {{
+    for j in 1..{loops} {{
+        t=spawn choose(j)
+        v=match await t {{
+            ok(x) => x
+            err(Rejected e) => e.code*2+e.why.len()
+            err(e) => 0
+        }}
+        total += (int64)v
+    }}
+}}
+print(total)
+""", f"{text_total}\n".encode(), reference_source=f"""
+struct ManualResult {{ int tag; int payload; str why }}
+noinline ManualResult err choose(int n) {{
+    if (n & 3)==0 {{return ManualResult(1,n,"x"+str(n))}}
+    return ManualResult(0,n,"")
+}}
+int64 total=0
+apply (sched=Scheduler()) {{
+    for j in 1..{loops} {{
+        t=spawn choose(j)
+        r=await t
+        v=r.payload*2+r.why.len() if r.tag==1 else r.payload
+        total += (int64)v
+    }}
+}}
+print(total)
+"""),
+        "task-typed-threaded": Case(f"""
+struct Rejected {{ int code; str why }}
+noinline int err(Rejected | OutOfMemory) choose(int n) {{
+    if (n & 3)==0 {{return err(Rejected(n,"x"+str(n)))}}
+    return n
+}}
+int64 total=0
+apply (sched=Scheduler(threads=3)) {{
+    for j in 1..{max(1,loops//4)} {{
+        t=spawn choose(j)
+        v=match await t {{
+            ok(x) => x
+            err(Rejected e) => e.code*2+e.why.len()
+            err(e) => 0
+        }}
+        total += (int64)v
+    }}
+}}
+print(total)
+""", f"{task_total}\n".encode(), reference_source=f"""
+struct ManualResult {{ int tag; int payload; str why }}
+noinline ManualResult err choose(int n) {{
+    if (n & 3)==0 {{return ManualResult(1,n,"x"+str(n))}}
+    return ManualResult(0,n,"")
+}}
+int64 total=0
+apply (sched=Scheduler(threads=3)) {{
+    for j in 1..{max(1,loops//4)} {{
+        t=spawn choose(j)
+        r=await t
+        v=r.payload*2+r.why.len() if r.tag==1 else r.payload
+        total += (int64)v
+    }}
+}}
+print(total)
+"""),
+        "task-typed-scalars": Case(f"""
+struct Rejected {{ int code; long at }}
+noinline int err(Rejected) choose(int n) {{
+    if (n & 3)==0 {{return err(Rejected(n,7))}}
+    return n
+}}
+int64 total=0
+apply (sched=Scheduler(threads=3)) {{
+    for j in 1..{max(1,loops//4)} {{
+        t=spawn choose(j)
+        v=match await t {{
+            ok(x) => (int64)x
+            err(Rejected e) => (int64)e.code*2+e.at
+            err(e) => 0
+        }}
+        total += v
+    }}
+}}
+print(total)
+""", f"{word_total}\n".encode(), reference_source=f"""
+struct ManualResult {{ int tag; int payload; long at }}
+noinline ManualResult choose(int n) {{
+    if (n & 3)==0 {{return ManualResult(1,n,7)}}
+    return ManualResult(0,n,0)
+}}
+int64 total=0
+apply (sched=Scheduler(threads=3)) {{
+    for j in 1..{max(1,loops//4)} {{
+        t=spawn choose(j)
+        r=await t
+        v=(int64)r.payload*2+r.at if r.tag==1 else (int64)r.payload
+        total += v
+    }}
+}}
+print(total)
+"""),
+        "thread-typed-joins": Case(f"""
+#import <thread>
+struct Rejected {{ int code; long at }}
+noinline int err(Rejected) choose(int n) {{
+    if (n & 3)==0 {{return err(Rejected(n,(long)n*3))}}
+    return n
+}}
+int64 total=0
+for j in 1..{joins} {{
+    t=thread.start(choose,j)
+    v=match thread.join(t) {{
+        ok(x) => (long)x
+        err(Rejected e) => e.code*2+e.at
+        err(e) => (long)0
+    }}
+    total += v
+}}
+print(total)
+""", f"{join_total}\n".encode(), reference_source=f"""
+#import <thread>
+struct ManualResult {{ int tag; int payload; long at }}
+noinline ManualResult choose(int n) {{
+    if (n & 3)==0 {{return ManualResult(1,n,(long)n*3)}}
+    return ManualResult(0,n,(long)0)
+}}
+int64 total=0
+for j in 1..{joins} {{
+    t=thread.start(choose,j)
+    r=thread.join(t)
+    v=r.payload*2+r.at if r.tag==1 else (long)r.payload
+    total += v
+}}
+print(total)
+"""),
+        "native-typed-tail-calls": Case(f"""
+struct Odd {{ int left; long seen }}
+int err(Odd) panic even(int n,long seen) {{
+    if n==0 {{return 7}}
+    become odd(n-1,seen+1)
+}}
+int err(Odd) panic odd(int n,long seen) {{
+    if n==0 {{return err(Odd(n,seen))}}
+    become even(n-1,seen+1)
+}}
+int64 total=0
+for j in 1..{max(1,loops//16)} {{
+    v=match even(j & 63,(long)0) {{
+        ok(x) => (long)x
+        err(Odd e) => e.seen
+    }}
+    total += v
+}}
+print(total)
+""", f"{tail_total}\n".encode(), reference_source=f"""
+struct ManualResult {{ int tag; int payload; long seen }}
+ManualResult panic even(int n,long seen) {{
+    if n==0 {{return ManualResult(0,7,seen)}}
+    become odd(n-1,seen+1)
+}}
+ManualResult panic odd(int n,long seen) {{
+    if n==0 {{return ManualResult(1,n,seen)}}
+    become even(n-1,seen+1)
+}}
+int64 total=0
+for j in 1..{max(1,loops//16)} {{
+    r=even(j & 63,(long)0)
+    v=r.seen if r.tag==1 else (long)r.payload
+    total += v
 }}
 print(total)
 """),

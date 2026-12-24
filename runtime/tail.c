@@ -24,6 +24,20 @@ int rt_tail_begin(State *s, Value *dst, Value *args, TailEntry fn, unsigned slot
     return status;
 }
 
+uint64_t rt_tail_begin_outcome(State *s, Value *dst, Value *args, TypedTailEntry fn, unsigned slots, unsigned char *payload) {
+    if (!slots || slots > MAX_STACK / SLOT_SIZE) return (unsigned)failure(s, P_STACK);
+    size_t bytes = tail_bytes(slots);
+    int refused = rt_stack_probe(s, bytes);
+    if (refused) return (unsigned)refused;
+    s->stack += bytes;
+    Value *exchange = __builtin_alloca((size_t)slots * sizeof(Value));
+    *exchange = (Value){.bits = slots};
+    uint64_t status = fn(s, dst, args, exchange, payload);
+    release_arguments(exchange);
+    s->stack -= bytes;
+    return status;
+}
+
 void rt_tail_enter(Value *frame, Value *args, size_t count, size_t slots, Value *exchange) {
     if (args != exchange + 1 || (size_t)exchange->length != count) {
         rt_enter(frame, args, count, slots);

@@ -99,14 +99,21 @@ static unsigned possible_reasons(Program *p, Instance *i, bool *open) {
 }
 
 static unsigned operation_reasons(Program *p, Instruction *op, bool *open) {
+    const Arrivals *tasks = task_arrivals(op);
     unsigned reasons = op->reasons;
-    if (op->callee || (op->op == FAIL && typed_outcome_payload(op)))
-        reasons &= ~(typed_outcome_marker(ERROR) | typed_outcome_marker(PANIC));
+    if (op->callee || target_group(op) || tasks || (op->op == FAIL && typed_outcome_payload(op)))
+        reasons &= ~OUTCOME_MARKERS;
     if (op->op == THREAD_START || op->op == TASK_SPAWN) return reasons;
+    if (tasks) return reasons | tasks->reasons;
     unsigned joined = joins_workers(op) ? PANIC_MASK : 0;
     for (size_t j = 0; j < target_count(op); ++j)
         reasons |= possible_reasons(p, target_at(op, j), open) & ~joined;
     return reasons;
+}
+
+unsigned worker_reasons(Program *p, Instance *worker) {
+    bool open = false;
+    return possible_reasons(p, worker, &open);
 }
 
 void merge_outcomes(OutcomeRow *row, OutcomeRow added) {
@@ -122,13 +129,23 @@ static OutcomeRow dispatch_outcomes(const Dispatch *d) {
 
 OutcomeRow call_outcomes(Instruction *op) {
     if (op->dispatch) return dispatch_outcomes(op->dispatch);
-    return typed_outcome_return(op->callee) ? outcome_result_row(op->callee) : (OutcomeRow){0};
+    if (op->op == INVOKE)
+        return typed_outcome_return(op->callee) ? outcome_result_row(op->callee) : (OutcomeRow){0};
+    if (task_arrivals(op)) return task_arrivals(op)->row;
+    OutcomeRow row = {0};
+    for (size_t j = 0; outcome_edge(op) && j < target_count(op); ++j) {
+        OutcomeRow worker = outcome_result_row(target_at(op, j));
+        for (size_t k = 0; k < worker.count; ++k)
+            if (delivers_outcome(op, worker.items[k])) add_outcome_alternative(&row, worker.items[k]);
+    }
+    return row;
 }
 
 unsigned call_text_failures(Instruction *op) {
+    if (task_arrivals(op)) return task_arrivals(op)->reasons & OUTCOME_MARKERS;
     unsigned mask = 0;
     for (size_t j = 0; j < target_count(op); ++j) mask |= target_at(op, j)->legacy_custom_mask;
-    return mask;
+    return joins_workers(op) ? mask & ~PANIC_MASK : mask;
 }
 
 bool failures_exceed(const Function *contract, unsigned reasons, OutcomeRow row) {
@@ -162,40 +179,80 @@ static void share_program_row(Program *p) {
     for (Instance *i = p->instances; i; i = i->next) i->shared_outcomes = row;
 }
 
+typedef struct {
+    Instance **members;
+    size_t count;
+    Dispatch *dispatch;
+    OutcomeRow *row;
+} RowGroup;
+
+static void add_row_group(Buffer *groups, Instance **members, size_t count, Dispatch *dispatch) {
+    RowGroup group = {.members = members, .count = count, .dispatch = dispatch};
+    append(groups, &group, sizeof(group));
+}
+
+static void add_tail_groups(Program *p, Buffer *groups) {
+    for (Instance *i = p->instances; i; i = i->next) {
+        if (!i->tail_slots || !typed_outcome_return(i)) continue;
+        ThreadGroup chain = {0};
+        add_worker(&chain, i);
+        for (Instruction *op = i->first; op; op = op->next)
+            if (op->tail == TAIL_CALL && typed_outcome_return(op->callee)) add_worker(&chain, op->callee);
+        add_row_group(groups, chain.entries, chain.count, NULL);
+    }
+}
+
+/* One scope can join any of them, and the runtime moves a failure between
+ * workers without knowing its row. */
+static void add_worker_group(Program *p, Buffer *groups) {
+    ThreadGroup workers = {0};
+    Instance *typed = p->instances;
+    while (typed && !typed_outcome_return(typed)) typed = typed->next;
+    for (Instance *i = typed ? p->instances : NULL; i; i = i->next)
+        for (Instruction *op = i->first; op; op = op->next)
+            if ((op->op == THREAD_START && typed_outcome_return(op->callee)) ||
+                (op->op == TASK_SPAWN && typed_task(op->callee))) add_worker(&workers, op->callee);
+    if (workers.count) add_row_group(groups, workers.entries, workers.count, NULL);
+}
+
+/* Functions that return through one another's callers, or whose caller is
+ * chosen at run time, must give each alternative the same row-local tag. */
 void share_outcomes(Program *p) {
     if (p->arch != ARCH_AMD64) {
         share_program_row(p);
         return;
     }
-    size_t tables = 0;
+    Buffer list = {0};
     bool cpu = !p->dispatches;
-    Dispatch *first = p->dispatches ? p->dispatches : p->cpu_dispatches;
-    for (Dispatch *d = first; d; d = next_table(p, d, &cpu)) ++tables;
-    if (!tables) return;
-    OutcomeRow *rows = allocate(tables * sizeof(OutcomeRow));
-    size_t index = 0;
-    cpu = !p->dispatches;
-    for (Dispatch *d = first; d; d = next_table(p, d, &cpu)) d->outcomes = rows + index++;
+    for (Dispatch *d = p->dispatches ? p->dispatches : p->cpu_dispatches; d; d = next_table(p, d, &cpu))
+        add_row_group(&list, d->targets, d->count, d);
+    add_tail_groups(p, &list);
+    add_worker_group(p, &list);
+    if (!list.size) return;
+    RowGroup *groups = (RowGroup *)(void *)list.data;
+    size_t count = list.size / sizeof(*groups);
+    OutcomeRow *rows = allocate(count * sizeof(OutcomeRow));
+    for (size_t j = 0; j < count; ++j) groups[j].row = rows + j;
     bool changed;
     do {
         changed = false;
-        cpu = !p->dispatches;
-        for (Dispatch *d = first; d; d = next_table(p, d, &cpu))
-            for (size_t j = 0; j < d->count; ++j) {
-                Instance *target = d->targets[j];
-                if (target->shared_outcomes == d->outcomes) continue;
-                if (target->shared_outcomes && target->shared_outcomes < d->outcomes) d->outcomes = target->shared_outcomes;
-                else target->shared_outcomes = d->outcomes;
+        for (RowGroup *g = groups; g < groups + count; ++g)
+            for (size_t j = 0; j < g->count; ++j) {
+                Instance *member = g->members[j];
+                if (member->shared_outcomes == g->row) continue;
+                if (member->shared_outcomes && member->shared_outcomes < g->row) g->row = member->shared_outcomes;
+                else member->shared_outcomes = g->row;
                 changed = true;
             }
     } while (changed);
-    cpu = !p->dispatches;
-    for (Dispatch *d = first; d; d = next_table(p, d, &cpu)) merge_outcomes(d->outcomes, dispatch_outcomes(d));
-    cpu = !p->dispatches;
-    for (Dispatch *d = first; d; d = next_table(p, d, &cpu)) {
-        if (typed_outcome_row(*d->outcomes)) continue;
-        for (size_t j = 0; j < d->count; ++j) d->targets[j]->shared_outcomes = NULL;
-        d->outcomes = NULL;
+    for (RowGroup *g = groups; g < groups + count; ++g) {
+        if (g->dispatch) merge_outcomes(g->row, dispatch_outcomes(g->dispatch));
+        else for (size_t j = 0; j < g->count; ++j) merge_outcomes(g->row, outcome_result_row(g->members[j]));
+    }
+    for (RowGroup *g = groups; g < groups + count; ++g) {
+        bool typed = typed_outcome_row(*g->row);
+        if (g->dispatch) g->dispatch->outcomes = typed ? g->row : NULL;
+        for (size_t j = 0; !typed && j < g->count; ++j) g->members[j]->shared_outcomes = NULL;
     }
 }
 
@@ -209,15 +266,18 @@ static uint8_t seen_families(unsigned reasons) {
 }
 
 bool outcomes_changed(Program *p, const Instance *i, Instruction *op) {
-    if (op->op != INVOKE) return false;
+    const Instance *held = held_worker(op);
+    if (held) return op->seen_outcomes != typed_outcome_return(held);
+    if (op->op == SCHED_OPEN) return unwinds_tasks(op->group) && !op->group->landing;
+    if (!outcome_edge(op)) return false;
+    const Arrivals *tasks = task_arrivals(op);
+    if (op->op == UNWIND_DUTIES && (tasks->reasons & ~op->reasons)) return true;
     if (op->seen_reasons & SEEN_OPEN) {
         bool open = false;
-        unsigned reasons = 0;
-        for (size_t j = 0; j < target_count(op); ++j) reasons |= possible_reasons(p, target_at(op, j), &open);
-        if (seen_families(reasons) & ~op->seen_reasons) return true;
+        if (seen_families(operation_reasons(p, op, &open)) & ~op->seen_reasons) return true;
     }
     size_t count = call_outcomes(op).count;
-    if (!count && !typed_outcome_body(i)) return false;
+    if (!count && !tasks && !typed_outcome_body(i)) return false;
     return op->seen_outcomes != count ||
            (op->seen_reasons & (SEEN_ERROR_TEXT | SEEN_PANIC_TEXT)) != seen_reasons(call_text_failures(op));
 }
@@ -247,7 +307,7 @@ static unsigned general_reasons(Program *p, Instruction *first, const Label *dis
     unsigned result = 0;
     for (Instruction *op = first; op; op = op->next) {
         if (!arriving(op->target, dispatch, ~0u)) continue;
-        bool open = false;
+        bool open = p->has_tasks; // What tasks report is only known once every body is lowered.
         unsigned reasons = operation_reasons(p, op, &open);
         if (open) op->seen_reasons |= SEEN_OPEN | seen_families(reasons);
         result |= arriving(op->target, dispatch, reasons);
@@ -277,7 +337,7 @@ void check_catch_all(Node *n, const OutcomeHandler *handler, Instruction *first,
         if (op->target != dispatch) continue;
         op->required = (PANIC_MASK | ABSENT_MASK) & ~covered;
         bool typed = op->op == FAIL && typed_outcome_payload(op);
-        if (op->op == INVOKE && op->callee)
+        if (outcome_edge(op))
             typed = call_outcomes(op).count && !(call_text_failures(op) & (1u << P_CUSTOM));
         if (typed) op->required &= ~(1u << P_CUSTOM);
     }

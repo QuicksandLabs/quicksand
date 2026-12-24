@@ -1,9 +1,10 @@
 #include "pages.h"
 #include "native_machine.h"
+#include "outcome_worker.h"
 
 #ifdef QS_THREADS
 
-enum { GUARD_BYTES = 4096, NAME_BYTES = 16 };
+enum { GUARD_BYTES = 4096, NAME_BYTES = 16, RETURNED = 1, RETURNED_OUTCOME };
 
 typedef struct {
     Value link;
@@ -35,16 +36,31 @@ static bool needs_setup(Worker *w) {
     return w->core != UINT32_MAX || w->name[0];
 }
 
-static void run_thread(Worker *w) {
+static WorkerOutcome *worker_outcome(Worker *w) {
+    return (WorkerOutcome *)(void *)(w->values + w->arguments + w->results);
+}
+
+static inline __attribute__((always_inline)) void run_worker(Worker *w, unsigned returned) {
     if (needs_setup(w)) {
         int status = configure(w);
         __atomic_store_n(&w->setup, status ? 2 : 1, __ATOMIC_RELEASE);
         linux_call(202, (long)(uintptr_t)&w->setup, 1, 1, 0, 0, 0);
         if (status) return;
     }
-    w->entry(&w->local, w->values + w->arguments, w->values);
+    if (returned == RETURNED_OUTCOME) {
+        WorkerOutcome *outcome = worker_outcome(w);
+        outcome->status = call_outcome(w->entry, &w->local, w->values + w->arguments, w->values, outcome->payload);
+    } else w->entry(&w->local, w->values + w->arguments, w->values);
     if (w->local.parallel) w->local.stop_parallel(&w->local);
-    __atomic_store_n(&w->complete, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&w->complete, returned, __ATOMIC_RELEASE);
+}
+
+static void run_thread(Worker *w) {
+    run_worker(w, RETURNED);
+}
+
+static void run_outcome(Worker *w) {
+    run_worker(w, RETURNED_OUTCOME);
 }
 
 static void wait_thread(Worker *w) {
@@ -74,8 +90,10 @@ void *worker_map(State *s, size_t bytes) {
     return (void *)(uintptr_t)base;
 }
 
-static Worker *workspace(State *s, unsigned arguments, unsigned results, size_t stack) {
+static inline __attribute__((always_inline)) Worker *workspace(State *s, unsigned arguments, unsigned results,
+                                                               size_t stack, const WorkerPlan *plan) {
     size_t data_bytes = sizeof(Worker) + (arguments + results) * sizeof(Value);
+    if (plan) data_bytes += sizeof(WorkerOutcome) + plan->bytes;
     size_t offset = (data_bytes + GUARD_BYTES - 1) & ~(size_t)(GUARD_BYTES - 1);
     size_t bytes = offset + GUARD_BYTES + STACK_RECOVERY + stack;
     Worker *w = worker_map(s, bytes);
@@ -110,7 +128,8 @@ static void drop_arguments(Worker *w) {
     for (unsigned i = 0; i < w->arguments; ++i) release(w->values[i]);
 }
 
-int rt_thread_start(State *s, Value *handle, Value *args, Entry entry, uint64_t layout, const Value *options) {
+static inline __attribute__((always_inline)) int start_worker(State *s, void *handle, Value *args, Entry entry,
+                                                              uint64_t layout, const Value *options, const WorkerPlan *plan) {
     if (s->region || s->request || s->authority) return failure(s, E_DENIED);
     unsigned count = layout & UINT16_MAX;
     unsigned results = (layout >> 16) & UINT16_MAX;
@@ -131,7 +150,7 @@ int rt_thread_start(State *s, Value *handle, Value *args, Entry entry, uint64_t 
     if (!stack || stack > MAX_STACK) return failure(s, E_MEMORY);
     stack = (stack + 15) & ~(size_t)15;
     drain_heap(s);
-    Worker *w = workspace(s, count, results, stack);
+    Worker *w = workspace(s, count, results, stack, plan);
     if (!w) return failure(s, E_MEMORY);
     for (unsigned i = 0; i < count; ++i) {
         if (!publish_value(args[i])) {
@@ -143,7 +162,8 @@ int rt_thread_start(State *s, Value *handle, Value *args, Entry entry, uint64_t 
     for (int64_t i = 0; i < name.length; ++i) w->name[i] = (char)data(name)[name.stride * i];
     w->core = (unsigned)core;
     w->entry = entry;
-    long status = start_thread(w, (unsigned char *)(void *)w + w->bytes, &w->tid, run_thread);
+    if (plan) worker_outcome(w)->plan = plan;
+    long status = start_thread(w, (unsigned char *)(void *)w + w->bytes, &w->tid, plan ? run_outcome : run_thread);
     if (status < 0) {
         drop_arguments(w);
         worker_unmap(s, w, w->bytes);
@@ -160,11 +180,20 @@ int rt_thread_start(State *s, Value *handle, Value *args, Entry entry, uint64_t 
             return failure(s, E_DENIED);
         }
     }
-    replace(handle, number((uintptr_t)w));
+    if (plan) *(uint64_t *)handle = (uintptr_t)w;
+    else replace(handle, number((uintptr_t)w));
     return OK;
 }
 
-static int collect(State *s, Worker *w, Value *out) {
+int rt_thread_start(State *s, Value *handle, Value *args, Entry entry, uint64_t layout, const Value *options) {
+    return start_worker(s, handle, args, entry, layout, options, NULL);
+}
+
+int rt_thread_start_outcome(State *s, uint64_t *handle, Value *args, Entry entry, const WorkerPlan *plan, const Value *options) {
+    return start_worker(s, handle, args, entry, plan->layout, options, plan);
+}
+
+static inline __attribute__((always_inline)) int collect(State *s, Worker *w, Value *out) {
     State *child = &w->local;
     drop_arguments(w);
     bool panicked = child->tag == PANIC;
@@ -205,6 +234,38 @@ int rt_thread_join(State *s, Value *out, Value *handle) {
     *handle = (Value){0};
     worker_unmap(s, w, w->bytes);
     return status;
+}
+
+static uint64_t collect_outcome(State *s, Worker *w, Value *out, unsigned bytes, unsigned char *payload) {
+    WorkerOutcome *outcome = worker_outcome(w);
+    bool typed = __atomic_load_n(&w->complete, __ATOMIC_ACQUIRE) == RETURNED_OUTCOME && typed_failure(outcome->status);
+    uint64_t status = typed ? outcome->status : OUTCOME_OK_TAG;
+    bool delivered = typed && payload && outcome_tag_family((uint16_t)status) == ERROR;
+    if (typed && !delivered) w->local.reason = discard_outcome(outcome);
+    unsigned plain = (unsigned)collect(s, w, out);
+    if (!delivered) return plain;
+    if (s->problem != E_CUSTOM) { // The parent has no room for the payload's heap.
+        release_outcome_cells(outcome->payload, outcome_status_owned(status));
+        adopt_heap(s, &w->local);
+        return plain;
+    }
+    move_bytes(payload, outcome->payload, bytes);
+    return status;
+}
+
+uint64_t rt_thread_join_outcome(State *s, Value *out, uint64_t *handle, unsigned bytes, unsigned char *payload) {
+    Worker *w = (Worker *)(uintptr_t)*handle;
+    wait_thread(w);
+    uint64_t status;
+    if (__atomic_load_n(&w->complete, __ATOMIC_ACQUIRE)) status = collect_outcome(s, w, out, bytes, payload);
+    else status = (unsigned)failure(s, E_PANICKED);
+    *handle = 0;
+    worker_unmap(s, w, w->bytes);
+    return status;
+}
+
+int rt_thread_drop_outcome(State *s, Value *out, Value *handle) {
+    return (int)rt_thread_join_outcome(s, out, &handle->bits, 0, NULL);
 }
 
 #endif

@@ -31,3 +31,16 @@ int rt_group_exit(State *s, Value *group, Value *node) {
     rt_consume(s, node);
     return finish_group(s, NULL, group);
 }
+
+uint64_t rt_group_exit_outcome(State *s, Value *group, Value *node, unsigned bytes, unsigned char *payload,
+                               OutcomeJoin join) {
+    rt_consume(s, node);
+    uint64_t status = OUTCOME_OK_TAG;
+    while (group->bits && !s->tag) {
+        uint64_t handle = group->bits;
+        group->bits = *(const uint64_t *)(uintptr_t)handle;
+        status = join(s, NULL, &handle, bytes, payload);
+    }
+    finish_group(s, NULL, group);
+    return status;
+}

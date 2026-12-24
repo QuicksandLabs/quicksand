@@ -361,6 +361,102 @@ apply (clock = Clock(5)) { print(wait_twice(10)) }
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(result.stderr, b"err at line 3: WriteFailed\n")
 
+    def test_sibling_tail_calls_reuse_one_frame(self):
+        self.output("""
+noinline int panic one(int n) {
+    if n == 0 { return 0 }
+    become two(n - 1, n, n + 3)
+}
+noinline int panic two(int n, int a, int b) {
+    if n == 0 { return a + b }
+    become three(n - 1, b, a + 1, a, b - 1, a, b, a, b, 5, 6, 7)
+}
+noinline int panic three(int n, int a, int b, int c, int d, int e, int f, int g, int h, int i, int j, int k) {
+    if n == 0 { return a + b + c + d + e + f + g + h + i + j + k }
+    become one(n - 1)
+}
+print(one(30000), one(30001), one(30002))
+print(three(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11))
+print(three(7, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11))
+""", "0 5 46\n66\n0\n")
+        for target in TARGETS:
+            with self.subTest(target=target):
+                report = self.command("stack", "--target=" + target).stdout.decode()
+                peaks = re.findall(r"(?:one|two|three): frame \d+ bytes, peak (\d+) bytes, limiting tail jump", report)
+                self.assertEqual(len(peaks), 3, report)
+                self.assertEqual(len(set(peaks)), 1)
+                self.assertLess(int(peaks[0]), 512)
+                image, listing = self.build(target, "--asm", "--no-cache", "-j1")
+                self.assertEqual(self.build(target, "-j4")[0], image)
+                code = listing.split(b"\ntwo:\n", 1)[1].split(b"\n\n", 1)[0]
+                self.assertRegex(code, rb"\b(b|j|jal zero,|jr) ?.*three")
+
+    def test_sibling_tail_calls_move_floats_text_and_stack_arguments(self):
+        self.output("""
+noinline double panic mix(int n, double a, float b, str s, double c, double d, double e, double f, double g, double h, double i, float j, int k, str t) {
+    if n <= 0 { return a + b * 2.0 + c * 3.0 + d * 4.0 + e * 5.0 + f * 6.0 + g * 7.0 + h * 8.0 + i * 9.0 + j * 10.0 + k * 1000 + s.len() * 0.25 + t.len() * 0.0625 }
+    become xim(t, k, j, i, h, g, f, e, d, c, s, b, a, n - 1)
+}
+noinline double panic xim(str t, int k, float j, double i, double h, double g, double f, double e, double d, double c, str s, float b, double a, int n) {
+    become mix(n, a + 1.0, b, t, c, d, e, f, g, h, i, j, k + 1, s)
+}
+print(mix(0, 1.0, 2.0, "left", 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11, "right"))
+print(mix(3, 1.0, 2.0, "left", 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11, "right"))
+print(mix(20001, 1.0, 2.5, "left", 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.5, 11, "right"))
+""", "11386.3125\n14389.5\n20032393.5\n")
+        self.output("""
+struct Point { int x; double y; str name }
+struct Pair { int a; int b }
+noinline Point panic walk(int n, Point p, Pair q) {
+    if n == 0 { return Point(p.x + q.a, p.y, p.name) }
+    become back(q, n - 1, Point(p.x + 1, p.y + 0.5, p.name), "x")
+}
+noinline Point panic back(Pair q, int n, Point p, str tag) {
+    if n == 0 { return Point(q.b, p.y, tag) }
+    become walk(n - 1, p, Pair(q.b, q.a))
+}
+noinline show(Point p) { print(p.x, p.y, p.name) }
+show(walk(0, Point(5, 1.5, "home"), Pair(100, 200)))
+show(walk(1, Point(5, 1.5, "home"), Pair(100, 200)))
+show(walk(2, Point(5, 1.5, "home"), Pair(100, 200)))
+show(walk(10000, Point(5, 1.5, "home"), Pair(100, 200)))
+""", "105 1.5 home\n200 2.0 x\n206 2.0 home\n5105 2501.5 home\n")
+
+    def test_tail_chains_and_returning_calls_share_a_stack_bound(self):
+        self.output("""
+noinline int panic outer(int n) {
+    if n <= 0 { return 1 }
+    let inner = helper(n)
+    become next(n - 1, inner)
+}
+noinline int panic next(int n, int seen) {
+    if seen > 1000000 { return seen }
+    become outer(n)
+}
+noinline int panic helper(int n) { return n * 2 + leaf(n) }
+noinline int panic leaf(int n) { return n % 7 }
+noinline int panic deep(int n) {
+    if n == 0 { return 0 }
+    return deep(n - 1) + 1
+}
+noinline int panic into(int n) { become deep(n) }
+noinline int panic around(int n) {
+    if n <= 0 { return 3 }
+    return hop(n) + 1
+}
+noinline int panic hop(int n) { become around(n - 1) }
+print(outer(500000), outer(500001))
+print(into(100), around(100))
+""", "1000004 1000007\n100 103\n")
+        for target in TARGETS:
+            with self.subTest(target=target):
+                report = self.command("stack", "--target=" + target).stdout.decode()
+                bounded = re.findall(r"(?:outer|next): frame \d+ bytes, peak (\d+) bytes, limiting tail jump", report)
+                self.assertEqual(len(bounded), 2, report)
+                self.assertEqual(len(set(bounded)), 1)
+                for name in ("into", "around", "hop"):
+                    self.assertRegex(report, rf"{name}: frame \d+ bytes, peak unknown")
+
     def test_unsupported_architecture_and_directives_are_errors(self):
         for args, env in [
             (["--target=aarch64"], {"QSARCH": "amd64"}),

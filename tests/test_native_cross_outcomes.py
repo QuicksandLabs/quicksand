@@ -528,6 +528,51 @@ print(g(2))
 """, '3\n',
                       'panic at line 6: Worse {code=-4}\n')
 
+    def test_uncaught_failure_of_unbounded_recursion(self):
+        source = """struct Deep { int n; str text }
+noinline int err panic down(int n) {
+    if n == 0 { return err(Deep(n, "bottom")) }
+    if n == -7 { return n }
+    return down(n - 1) + 1
+}
+print(down(-3))
+print(down(%d))
+"""
+        self.uncaught(source % 200, "-3\n", "err at line 3: Deep {n=0, text=bottom}\n")
+        self.uncaught(source % 100000000, "-3\n", "panic at line 2: StackOverflow\n")
+
+    def test_failures_return_through_sibling_jumps(self):
+        source = """struct Odd { int n }
+struct Even { int n; int twice; str label }
+struct Halt { long code; long a; long b; long c; long d; long e }
+noinline int err(Odd | Even) panic(Halt | IntegerOverflow) odd(int n) {
+    if n == 0 { return err(Odd(n)) }
+    if n == 100 { return 7 }
+    if n == 77 { panic(Halt((long) n * 1000, 1, 2, 3, 4, 5)) }
+    become even(n - 1, n, n + 1, n + 2)
+}
+noinline int err(Odd | Even) panic(Halt | IntegerOverflow) even(int n, int a, int b, int c) {
+    if n == 0 { return err(Even(a, b + c, "even")) }
+    become odd(n - 1)
+}
+"""
+        self.output(source + """show(int n) {
+    match odd(n) {
+        ok(v) => print("ok", v)
+        err(Odd e) => print("odd", e.n)
+        err(Even e) => print("even", e.n, e.twice, e.label)
+        panic(Halt h) => print("halt", h.code, h.a + h.b + h.c + h.d + h.e)
+    }
+}
+show(40)
+show(41)
+show(98)
+show(5000)
+show(79)
+show(100)
+""", 'odd 0\neven 1 5 even\nodd 0\nok 7\nhalt 77000 15\nok 7\n')
+        self.uncaught(source + "print(odd(43))\n", '', "err at line 11: Even {n=1, twice=5, label=even}\n")
+
     def test_failure_images_are_reproducible(self):
         self.source("""struct Point {
     int x

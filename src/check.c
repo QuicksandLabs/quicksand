@@ -122,6 +122,7 @@ void fallible(Check *s, Instruction *i, unsigned outcomes) {
     }
     if (i->op == FAIL) i->imm = (i->imm & ~UINT64_C(0xffffffff)) | (unsigned)__builtin_ctz(i->reasons);
     unsigned typed_bits = 0, unhandled_typed = 0, legacy = 0;
+    if (i->op == THREAD_START) i->seen_outcomes = typed_outcome_return(i->callee);
     if (i->op == FAIL) {
         Type payload = typed_outcome_payload(i);
         if (payload) {
@@ -131,7 +132,7 @@ void fallible(Check *s, Instruction *i, unsigned outcomes) {
                 unhandled_typed |= typed_bits;
         } else legacy = i->reasons & ((1u << E_CUSTOM) | (1u << P_CUSTOM));
     }
-    if (i->op == INVOKE && i->callee) {
+    if (outcome_edge(i)) {
         OutcomeRow row = call_outcomes(i);
         i->seen_outcomes = (uint16_t)row.count;
         for (size_t j = 0; j < row.count; ++j) {

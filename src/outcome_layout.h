@@ -165,6 +165,14 @@ typedef struct {
     uint32_t bytes, alignment;
 } OutcomePayload;
 
+/* Static data for starting a worker whose failures are typed. The names of
+ * its error types follow in tag order, each a whole text, then those of its
+ * panic types at the given offset. */
+typedef struct {
+    uint64_t layout;
+    uint32_t bytes, panics;
+} WorkerPlan;
+
 typedef enum { OUTCOME_SCALAR, OUTCOME_TEXT, OUTCOME_LIST, OUTCOME_COUNT } OutcomeCellKind;
 
 typedef struct {
