@@ -2076,7 +2076,7 @@ static bool foreign_word_type(Type type) {
 
 static bool foreign_word_signature(Instance *i) {
     if (typed_outcome_body(i) || i->function->receiver || i->receiver_result || i->thread_entry ||
-        i->tail_slots || i->tail_loop || i->recursive || i->function->inlining == INLINE_CALL ||
+        i->tail_slots || i->function->inlining == INLINE_CALL ||
         i->arguments > MAX_ARGS || i->results > MAX_ARGS) return false;
     int slots = 0;
     for (int j = 0; j < i->function->count; ++j) {
@@ -2119,7 +2119,8 @@ static void select_foreign_words(Program *p) {
             for (Resource *r = i->resources; r; r = r->next)
                 if (r->cleanup) changed |= disable_foreign_words(r->cleanup);
             for (Instruction *op = i->first; op; op = op->next) {
-                if (direct_argument_edge(op)) continue;
+                // Self-tail loops lower to transfers and a back edge, not an ABI call.
+                if (direct_argument_edge(op) || (op->tail == TAIL_LOOP && op->callee == i)) continue;
                 if (op->callee) changed |= disable_foreign_words(op->callee);
                 for (size_t j = 0; j < target_count(op); ++j)
                     changed |= disable_foreign_words(target_at(op, j));

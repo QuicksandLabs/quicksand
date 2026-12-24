@@ -119,6 +119,42 @@ double(m) ninth(double(m) a, double(m) b, double(m) c, double(m) d, double(m) e,
                 result = self.command("verify", library, "--file", "main.q", status=1)
                 self.assertIn(b"export stack frame differs", result.stderr)
 
+    def test_bounded_recursive_exports_use_native_words(self):
+        source = """
+int panic(IntegerOverflow | RecursionLimitExceeded) sum(int n) recursion(32) {
+    if n == 0 { return 0 }
+    return n + sum(n - 1)
+}
+double panic(IntegerOverflow | RecursionLimitExceeded) scale(double x, int n) recursion(32) {
+    if n == 0 { return x }
+    return 0.5 + scale(x, n - 1)
+}
+int panic(IntegerOverflow) dec(int n, int x) {
+    if n <= 0 { return x }
+    become dec(n-1, x+1)
+}
+"""
+        for mode in ("shared", "archive"):
+            with self.subTest(mode=mode):
+                library, _, listing = self.library(source, mode, check_cache=True)
+                self.assertIn(b"<rt_export>", listing)
+                self.assertIn(b"<rt_word_foreign>", listing)
+                self.assertNotIn(b"<rt_foreign>", listing)
+                self.host(library, """
+sum_result a = sum(20);
+assert(a.tag == SUM_OK && a.value.ok == 210);
+assert(sum(100).tag == SUM_PANIC_RECURSION_LIMIT_EXCEEDED);
+assert(sum(10).value.ok == 55);
+scale_result b = scale(1.25, 20);
+assert(b.tag == SCALE_OK && b.value.ok == 11.25);
+assert(scale(0.0, 100).tag == SCALE_PANIC_RECURSION_LIMIT_EXCEEDED);
+assert(scale(-2.5, 10).value.ok == 2.5);
+dec_result d = dec(1000000, 3);
+assert(d.tag == DEC_OK && d.value.ok == 1000003);
+assert(dec(10, INT_MAX).tag == DEC_PANIC_INTEGER_OVERFLOW);
+assert(dec(3, 1).value.ok == 4);
+""", both=True)
+
     def test_source_verifier_recomputes_native_record_packet(self):
         library, _, listing = self.library("""
 struct Pair { int64 x; double y }
