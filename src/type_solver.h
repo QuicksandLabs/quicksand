@@ -15,7 +15,7 @@ typedef struct TypeOutcomeTerm {
 } TypeOutcomeTerm;
 
 typedef uint32_t TypeAtomSet;
-typedef enum { VARIABLE_SHAPE, ATOM_SHAPE, LITERAL_SHAPE, FUNCTION_SHAPE, FIELD_SHAPE, RECORD_SHAPE, LIST_SHAPE, TABLE_SHAPE, INDEX_SHAPE, TABLE_ITEMS_SHAPE, SLICE_SHAPE, DEREF_SHAPE, TUPLE_SHAPE, ITERABLE_SHAPE, GENERATOR_SHAPE, VARIANT_SHAPE, PATTERN_BIND_SHAPE, TYPE_LIST_SHAPE, APPLICATION_SHAPE, REST_SPREAD_SHAPE, SIZE_SHAPE, FIXED_GUARD_SHAPE, TEXT_CAPACITY_SHAPE, LAYOUT_SHAPE, CAPTURE_WRITE_SHAPE, TASK_SHAPE, COPY_EFFECT_SHAPE, KEYWORD_FIELD_SHAPE, PRINTABLE_SHAPE, REST_TUPLE_SHAPE, REFINEMENT_GUARD_SHAPE, POINTER_FIELD_SHAPE, LINK_POINTER_SHAPE, POOL_ANCHOR_SHAPE, DATABASE_OP_SHAPE, DATABASE_ROW_SHAPE } TypeTermKind;
+typedef enum { VARIABLE_SHAPE, ATOM_SHAPE, LITERAL_SHAPE, FUNCTION_SHAPE, FIELD_SHAPE, RECORD_SHAPE, LIST_SHAPE, TABLE_SHAPE, INDEX_SHAPE, TABLE_ITEMS_SHAPE, SLICE_SHAPE, DEREF_SHAPE, TUPLE_SHAPE, ITERABLE_SHAPE, GENERATOR_SHAPE, VARIANT_SHAPE, PATTERN_BIND_SHAPE, TYPE_LIST_SHAPE, APPLICATION_SHAPE, REST_SPREAD_SHAPE, SIZE_SHAPE, FIXED_GUARD_SHAPE, TEXT_CAPACITY_SHAPE, LAYOUT_SHAPE, CAPTURE_WRITE_SHAPE, TASK_SHAPE, THREAD_SHAPE, COPY_EFFECT_SHAPE, KEYWORD_FIELD_SHAPE, PRINTABLE_SHAPE, REST_TUPLE_SHAPE, REFINEMENT_GUARD_SHAPE, POINTER_FIELD_SHAPE, LINK_POINTER_SHAPE, POOL_ANCHOR_SHAPE, DATABASE_OP_SHAPE, DATABASE_ROW_SHAPE } TypeTermKind;
 
 typedef struct {
     Token *name, *site;
@@ -170,6 +170,7 @@ TypeTermId type_fixed_initializer(TypeSolver *s, TypeTermId formal, EffectRowId 
 TypeTermId type_fixed_text(TypeSolver *s, Type type, TypeTermId capacity, Token *site);
 TypeTermId type_iterable_shape(TypeSolver *s, TypeTermId element, EffectRowId effects, bool generator, Token *site);
 TypeTermId type_task_shape(TypeSolver *s, TypeTermId result, EffectRowId effects, Token *site);
+TypeTermId type_thread_shape(TypeSolver *s, TypeTermId result, Token *site);
 TypeTermId type_contextual_join(TypeSolver *s, TypeTermId left, TypeTermId right, Module *module, Token *site);
 TypeTermId type_conditional_join(TypeSolver *s, TypeTermId predicate, TypeTermId left,
                                 TypeTermId right, Module *module, Token *site);

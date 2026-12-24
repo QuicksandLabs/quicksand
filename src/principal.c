@@ -458,6 +458,7 @@ static bool principal_namespace(const PrincipalScope *scope, Node *n, const char
 }
 
 static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth);
+static unsigned principal_thread_start(Inference *s, const PrincipalScope *scope, Node *n, Token *site, unsigned depth);
 static unsigned principal_stream_store(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth);
 static unsigned principal_output_call(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth);
 
@@ -1641,6 +1642,63 @@ static unsigned principal_split_sum(Inference *s, const PrincipalScope *scope, T
                                    scope->effects, scope->function->module, site);
 }
 
+static Token *principal_thread_member(const PrincipalScope *scope, Node *n) {
+    if (principal_namespace(scope, n, "thread", true)) return n->name;
+    if (n->kind != CALL || n->a->kind != IDENT) return NULL;
+    Token *name = n->a->token;
+    if (is(name, "join") && builtin_named(scope->function, scope->locals, n, "join")) return name;
+    if (!(is(name, "start") || is(name, "join") || is(name, "available")) ||
+        !principal_standard_call(scope, n, "thread", name->text)) return NULL;
+    for (Import *import = scope->function->module->imports; import; import = import->next)
+        if (!import->qualified && import->standard && is(import->standard, "thread") &&
+            is(import->alias, name->text)) return name;
+    return NULL;
+}
+
+static unsigned principal_thread_start(Inference *s, const PrincipalScope *scope, Node *n, Token *site, unsigned depth) {
+    Node *first = n->b;
+    if (!first || first->name || first->a->kind != IDENT)
+        error(site, "thread.start requires a named worker function");
+    Node worker = {.kind = CALL, .token = site, .a = first->a};
+    Node **tail = &worker.b;
+    Node *arg = first->next;
+    for (; arg; arg = arg->next) {
+        if (arg->name && (is(arg->name, "name") || is(arg->name, "stack") || is(arg->name, "core"))) break;
+        *tail = allocate(sizeof(Node));
+        **tail = *arg;
+        tail = &(*tail)->next;
+    }
+    *tail = NULL;
+    // Thread and task launches share the worker-call constraint graph:
+    // arguments are evaluated here, the worker's outcome row stays
+    // detached, and worker effects are included at launch. Only the
+    // thread handle's success type is retained; join has its own fixed
+    // error contract rather than forwarding a task's flat outcomes.
+    Node launch = {.kind = SPAWN, .token = site, .a = &worker};
+    TypeTermId launched = expression_type(s, scope, &launch, depth + 1);
+    const TypeTerm *shape = type_term(s->solver, launched);
+    if (shape->kind != TASK_SHAPE) error(site, "expected a worker function or a lambda binding");
+    TypeTermId result = shape->result;
+    unsigned options = 0;
+    for (Node *option = arg; option; option = option->next) {
+        Token *name = option->name;
+        if (!name || (!is(name, "name") && !is(name, "stack") && !is(name, "core")))
+            error(option->token, "worker arguments must precede thread options");
+        unsigned index = is(name, "name") ? 0 : is(name, "stack") ? 1 : 2;
+        if (options & (1u << index)) error(name, "thread option '%s' supplied twice", name->text);
+        options |= 1u << index;
+        Type type = !index ? STR : I32;
+        if (index == 1 && option->a->kind == LITERAL && quantity(option->a->type))
+            type = byte_size_type(s->program, name);
+        TypeTermId value = expression_type(s, scope, option->a, depth + 1);
+        type_require_storage(s->solver, value, type_atom(s->solver, type, name), name, STORE_CONVERTIBLE);
+    }
+    type_effect_add(s->solver, scope->effects, 1u << EFFECT_THREAD, true);
+    type_reason_defer(s->solver, scope->effects, (1u << E_MEMORY) | (1u << E_DENIED) |
+                      ((options & 1) ? (1u << E_LONG) | (1u << E_ENCODING) : 0));
+    return type_thread_shape(s->solver, result, site);
+}
+
 static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
     if (depth >= PRINCIPAL_DEPTH) error(n->token, "principal inference nesting limit reached");
     switch (n->kind) {
@@ -2033,10 +2091,24 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         }
         TypeTermId database_result;
         if (principal_database_call(s, scope, n, depth, &database_result)) return database_result;
-        if (principal_namespace(scope, n, "thread", true) && is(n->name, "available")) {
-            if (n->b) error(n->name, "thread.available takes no arguments");
-            if (scope->contract) error(n->name, "a contract cannot start or join a thread");
-            return type_atom(s->solver, I32, n->name);
+        Token *thread = principal_thread_member(scope, n);
+        if (thread) {
+            if (scope->contract || scope->in_default) error(thread, "a contract cannot start or join a thread");
+            if (is(thread, "available")) {
+                if (n->b) error(thread, "thread.available takes no arguments");
+                return type_atom(s->solver, I32, thread);
+            }
+            if (is(thread, "start")) return principal_thread_start(s, scope, n, thread, depth);
+            if (is(thread, "join")) {
+                if (!n->b || n->b->next || n->b->name || n->b->mode)
+                    error(thread, "join expects one thread handle");
+                TypeTermId handle = expression_type(s, scope, n->b->a, depth + 1);
+                TypeTermId result = type_variable(s->solver, thread);
+                type_require_subtype(s->solver, handle, type_thread_shape(s->solver, result, thread), thread);
+                type_reason_defer(s->solver, scope->effects, (1u << E_PANICKED) | (1u << E_MEMORY));
+                type_effect_add(s->solver, scope->effects, 0, true);
+                return result;
+            }
         }
         bool sleep = builtin_named(scope->function, scope->locals, n, "sleep");
         bool clock = principal_namespace(scope, n, "clock", true);
@@ -2602,8 +2674,8 @@ static void print_shape(const Inference *s, unsigned id) {
         printf("bind %s: ", t->field->text);
         print_shape(s, t->result);
         break;
-    case TASK_SHAPE: case GENERATOR_SHAPE: case ITERABLE_SHAPE:
-        printf("%s(", t->kind == TASK_SHAPE ? "task" : t->kind == GENERATOR_SHAPE ? "generator" : "iterable");
+    case TASK_SHAPE: case THREAD_SHAPE: case GENERATOR_SHAPE: case ITERABLE_SHAPE:
+        printf("%s(", t->kind == TASK_SHAPE ? "task" : t->kind == THREAD_SHAPE ? "thread" : t->kind == GENERATOR_SHAPE ? "generator" : "iterable");
         print_shape(s, t->result);
         printf(")");
         break;
@@ -2994,7 +3066,7 @@ static ResultFlow collect_flow_inner(const FlowDriver *driver, void *driver_stat
             if (checked.returned) merge_result(driver, driver_state, &flow, checked.result, n->token);
             flow.complete = checked.complete;
             flow.assigned = checked.assigned;
-        } else if (n->kind == APPLY && driver->apply_scope) {
+        } else if ((n->kind == APPLY || n->kind == THREAD_SCOPE) && driver->apply_scope) {
             ResultFlow applied = driver->apply_scope(driver_state, bindings, n, depth, loops);
             if (!applied.valid) return (ResultFlow){0};
             if (applied.returned) merge_result(driver, driver_state, &flow, applied.result, n->token);
@@ -3869,6 +3941,12 @@ static ResultFlow symbolic_apply_scope(void *state, const FlowBinding *bindings,
     Inference *s = driver->inference;
     if (!n->a || n->a->kind != BLOCK || n->a->mode)
         unsupported(n->token, "this apply body in principal inference");
+    if (n->kind == THREAD_SCOPE) {
+        type_effect_add(s->solver, driver->scope.effects, 0, true);
+        type_reason_defer(s->solver, driver->scope.effects, (1u << E_PANICKED) | (1u << E_MEMORY));
+        return collect_flow(&symbolic_driver, driver, driver->scope.function, bindings,
+                            n->a->a, depth + 1, loops);
+    }
     // The installed handlers still have open effect rows, but the work
     // allowance's credit and lexical linear capability are constrained
     // here, before the concrete checker accounts for consumption.

@@ -2444,7 +2444,7 @@ static void solve_printable(TypeSolver *s, TypeTermId source, TypeTermId target,
         return;
     }
     if (value.kind == FUNCTION_SHAPE) error(site, "cannot print a function value");
-    if (value.kind == TASK_SHAPE || value.kind == GENERATOR_SHAPE)
+    if (value.kind == TASK_SHAPE || value.kind == THREAD_SHAPE || value.kind == GENERATOR_SHAPE)
         error(site, "print a field instead of a linear value");
     if (value.kind == RECORD_SHAPE && !value.atom) {
         for (unsigned j = 0; j < value.count; ++j) {
@@ -2559,6 +2559,12 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
         }
         if (b->term.kind == REST_SPREAD_SHAPE) {
             solve_rest_spread(s, bound.lower, &b->term, bound.site);
+            continue;
+        }
+        if (b->term.kind == THREAD_SHAPE) {
+            if (a->term.kind != THREAD_SHAPE)
+                error(bound.site, "join expects a thread handle in principal inference");
+            type_require_subtype(s, a->term.result, b->term.result, bound.site);
             continue;
         }
         if (b->term.kind == TASK_SHAPE) {
@@ -3086,6 +3092,13 @@ TypeTermId type_iterable_shape(TypeSolver *s, TypeTermId element, EffectRowId ef
     TypeTermId id = shape(s, generator ? GENERATOR_SHAPE : ITERABLE_SHAPE, site);
     s->nodes[id].term.result = element;
     s->nodes[id].term.effects = effects;
+    s->nodes[id].term.field = site;
+    return id;
+}
+
+TypeTermId type_thread_shape(TypeSolver *s, TypeTermId result, Token *site) {
+    TypeTermId id = shape(s, THREAD_SHAPE, site);
+    s->nodes[id].term.result = result;
     s->nodes[id].term.field = site;
     return id;
 }

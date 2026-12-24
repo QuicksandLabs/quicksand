@@ -110,6 +110,38 @@ main() { print(tile(), dynamic()) }
         self.source("bad(int n) { return comptime n+1 }\nprint(bad(1))")
         self.assertIn(b"deterministic constant", self.command("check", status=1).stderr)
 
+    def test_legacy_thread_handle_has_distinct_join_contract(self):
+        source="""
+#from <thread> import start,join
+noinline worker(int n) { return [n,n+1] }
+noinline run(int n) {
+    w=start(worker,n)
+    return join(w)
+}
+print(run(7))
+"""
+        self.source(source)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"[7, 8]\n")
+        self.assertIn(b"run: algebraic result list(int)",self.command("lower","--inference").stdout)
+        self.command("build","--no-type-seed","--no-cache")
+        reference=(self.work/"main").read_bytes()
+        self.command("build","--require-algebraic-result","--no-cache")
+        self.assertEqual(reference,(self.work/"main").read_bytes())
+        self.source("""
+noinline worker(int n) { return n+1 }
+noinline run(int n) {
+    thread.scope { thread.start(worker,n) }
+    t=thread.start(worker,n)
+    return thread.join(t)
+}
+print(run(7))
+""")
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"8\n")
+        self.assertIn(b"join expects a thread handle",self.report(
+            "worker(int n) { return n }\nbad(int n) { t=spawn worker(n); return join(t) }","bad",1).stderr)
+        self.assertIn(b"await expects a task",self.report(
+            "worker(int n) { return n }\nbad(int n) { t=thread.start(worker,n); return await t }","bad",1).stderr)
+
     def test_imported_builtin_signatures_respect_lexical_resolution(self):
         direct="""
 #from <stdio> import print,read_int,stdin
