@@ -2293,14 +2293,16 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                              (op->op == COPY ? rt_move_header_list : rt_drop_header_list));
             return;
         }
-        if (op->op == CLONE && static_cells) {
-            if (!e->function->storage[op->a].header_list_static) fatal("mixed static header copy");
+        if (op->op == CLONE) {
+            Storage source = e->function->storage[op->a];
+            if (!source.header_list_home || source.header_list_static != static_cells)
+                fatal("mixed native header list copy");
             location(e, op->token);
             runtime_context(e, op);
             address(e, SI, op->dst);
             address(e, DX, op->a);
-            load_constant(e, CX, LIST | U64);
-            invoke_helper(e, op, rt_clone_unique_packed);
+            load_constant(e, CX, static_cells ? LIST | U64 : text_width(element(op->imm)));
+            invoke_helper(e, op, static_cells ? rt_clone_unique_packed : rt_clone_header_list);
             check(e, op->target);
             return;
         }

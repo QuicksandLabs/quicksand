@@ -2816,6 +2816,21 @@ noinline measure(int n) {{
 }}
 print(measure({loops}))
 """,f"{3*loops}\n".encode()),
+        "native-header-list-clone": Case("""
+noinline visit(int n) {
+    mut xs=[str(n),str(n+1)]
+    let copied=copy(xs)
+    xs[0]=str(n+9)
+    let a=xs[0].len()
+    let b=copied[0].len()
+    let c=copied[1].len()
+    return a+b+c
+}
+int64 total=0
+n=read_int(stdin)
+for i in 1..n {total+=(int64)visit(i)}
+print(total)
+""",f"{sum(len(str(i+9))+len(str(i))+len(str(i+1)) for i in range(1,loops+1))}\n".encode(),f"{loops}\n".encode()),
         "native-nested-scalar-list-clone": Case("""
 noinline visit(int n) {
     mut xs=[[n,n+1],[n+2,n+3]]

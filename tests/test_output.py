@@ -11,7 +11,7 @@ class Output(CompilerCase):
             ('n = [1, 2]\nprint(n)', b"[1, 2]\n", b"rt_print_packed_i32"),
             ('n = [1, 2]\nprint(n.sum())', b"3\n", b"rt_print_word"),
             ('x = [true, false]\nprint(x[1])', b"false\n", b"rt_print_flag"),
-            ('x = ["alpha", "beta"]\nprint(x[1])', b"beta\n", b"rt_print_text"),
+            ('x = ["alpha", "beta"]\nprint(x[1])', b"beta\n", b"rt_print_whole"),
             ('a = {"one": 1, "two": 2}\nprint(a)', b"{one: 1, two: 2}\n", b"rt_print_static_text_table"),
         ]:
             with self.subTest(source=source):

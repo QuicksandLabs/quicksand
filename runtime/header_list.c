@@ -49,6 +49,32 @@ int rt_new_static_header_list(State *s, PackedList *dst, unsigned capacity) {
     return new_header_list(s, dst, capacity, true);
 }
 
+int rt_clone_header_list(State *s, PackedList *dst, const PackedList *src, unsigned width) {
+    PackedList copy = {0};
+    if (rt_new_header_list(s, &copy, (unsigned)src->length)) return ERROR;
+    for (size_t j = 0; j < src->length; ++j) {
+        unsigned char *header = header_cell(*src, j), *fresh = NULL;
+        if (header) {
+            size_t bytes;
+            if (!checked_text_storage(whole_text_length(header), width, &bytes)) {
+                release_unique_header_list(copy);
+                return failure(s, E_MEMORY);
+            }
+            Allocation *owner = acquire_unique(s, bytes);
+            if (!owner) {
+                release_unique_header_list(copy);
+                return failure(s, E_MEMORY);
+            }
+            fresh = owner->data;
+            copy_join_piece(fresh, header, bytes);
+        }
+        header_cells(copy)[copy.length++] = fresh;
+    }
+    release_unique_header_list(*dst);
+    *dst = copy;
+    return OK;
+}
+
 int rt_push_static_header_list(State *s, PackedList *dst, unsigned char *source) {
     if (reserve_unique_packed(s, dst, 1, sizeof(source))) return ERROR;
     header_cells(*dst)[dst->length] = source;

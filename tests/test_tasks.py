@@ -1013,6 +1013,38 @@ apply(sched=Scheduler(threads=WORKERS)) {
         self.source(source[:source.index("noinline forward")]+"print(worker(-3))\n")
         self.assertEqual(self.command("run",status=1).stderr,b"err at line 3: Bad {names=[-3, -2], code=-3}\n")
 
+    def test_native_string_list_explicit_clone_into_outcome(self):
+        self.source("""struct Bad {list(str) names;int code}
+noinline worker(int n) {
+    mut xs=[str(n),str(n+1)]
+    let copied=copy(xs)
+    xs[0]=str(n+9)
+    print(xs[0],xs.len())
+    return err(Bad(copied,n))
+}
+match worker(-3) {ok(_)=>print("ok") err(Bad b)=>print(b.names[0],b.names[1],b.code) err(_)=>print("other")}
+""")
+        self.assertEqual(self.command("run").stdout,b"6 2\n-3 -2 -3\n")
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_clone_header_list>",asm)
+        self.assertNotIn(b"<rt_clone>",asm)
+
+    def test_native_static_header_list_explicit_clone_into_outcome(self):
+        self.source("""struct Bad {list(utf16) names;int code}
+noinline worker(int n) {
+    mut xs=[utf16("😀"),utf16("é")]
+    let copied=copy(xs)
+    xs[0]=utf16("new")
+    print(xs[0],xs.len())
+    return err(Bad(copied,n))
+}
+match worker(-3) {ok(_)=>print("ok") err(Bad b)=>print(b.names[0],b.names[1],b.code) err(_)=>print("other")}
+""")
+        self.assertEqual(self.command("run").stdout,"new 2\n😀 é -3\n".encode())
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_clone_unique_packed>",asm)
+        self.assertNotIn(b"<rt_clone>",asm)
+
     def test_native_static_wide_string_list_outcome(self):
         source = """struct Bad {list(utf16) names;int code}
 noinline worker(int n) {

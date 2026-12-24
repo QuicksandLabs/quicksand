@@ -7946,6 +7946,12 @@ static bool header_list_copy(Instance *fn, Instruction *op) {
            !op->target && !op->reasons;
 }
 
+static bool header_list_clone(Instance *fn, Instruction *op) {
+    return op->op == CLONE && native_header_list_type((Type)op->imm) &&
+           op->a > fn->arguments && op->dst > fn->arguments && op->a != op->dst &&
+           !op->b && !op->c && !op->inactive && !op->pins;
+}
+
 enum { HEADER_DYNAMIC = 1, HEADER_STATIC = 2 };
 
 static unsigned header_store_source(Instance *fn, const HeaderUse *uses, Instruction *op) {
@@ -8246,7 +8252,7 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
     for (Instruction *op = fn->first; op; op = op->next) {
         ++pc;
         if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
-        if (header_list_copy(fn, op)) text_origin_link(groups, op->dst, op->a);
+        if (header_list_copy(fn, op) || header_list_clone(fn, op)) text_origin_link(groups, op->dst, op->a);
         bool alias = indexed && header_text_copy(fn, op);
         if (alias) text_origin_link(texts, op->dst, op->a);
         int output = instruction_output_slots(op);
@@ -8269,7 +8275,7 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
         header_use_range(uses, fn->slots, op->c, third, false, pc);
     }
     if (indexed) header_read_plans(fn, uses, texts, loans);
-    PieceDropPlan *drops = outcome && indexed ? allocate(n * sizeof(*drops)) : NULL;
+    PieceDropPlan *drops = indexed ? allocate(n * sizeof(*drops)) : NULL;
     int *ends = drops ? allocate(n * sizeof(*ends)) : NULL;
     if (outcome) for (int j = 1; j < fn->slots; ++j) {
         unsigned mode = fn->outcome_header_slots[j];
@@ -8287,6 +8293,10 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
                     if (op->op == CATCH) groups[base+j].defined = groups[base+j].whole = true;
                 } else fixed_block_range(groups, fn->slots, base+j, 1);
             }
+            continue;
+        }
+        if (header_list_clone(fn, op)) {
+            groups[op->dst].defined = true;
             continue;
         }
         if (header_list_copy(fn, op)) {
@@ -11450,8 +11460,7 @@ static OutcomeTextProof *outcome_header_proof(Instance *i, struct OutcomeTextLay
     for (Instruction *op = i->first; op; op = op->next) {
         ++pc;
         if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
-        if (header_list_copy(i, op) || (op->op == CLONE && native_header_list_type((Type)op->imm) &&
-            op->a > i->arguments && op->dst > i->arguments && !op->b && !op->c))
+        if (header_list_copy(i, op) || header_list_clone(i, op))
             text_origin_link(groups, op->dst, op->a);
         int output = instruction_output_slots(op);
         for (int j = op->dst; j && j < i->slots && j - op->dst < output; ++j) {

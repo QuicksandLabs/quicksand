@@ -7,6 +7,23 @@ from support import CompilerCase
 
 
 class Native(CompilerCase):
+    def test_native_header_list_copy_has_independent_owned_cells(self):
+        self.source("""noinline visit(int n) {
+    mut xs=[str(n),str(n+1)]
+    let copied=copy(xs)
+    xs[0]=str(n+900)
+    let a=xs[0].len()
+    let b=copied[0].len()
+    let c=copied[1].len()
+    return a+b+c
+}
+print(visit(9),visit(99))
+""")
+        self.assertEqual(self.command("run").stdout,b"6 8\n")
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_clone_header_list>",asm)
+        self.assertNotIn(b"<rt_clone>",asm)
+
     def test_integer_conversions(self):
         kinds = [(bits, signed) for bits in (8, 16, 32, 64) for signed in (True, False)]
         for width, source_signed in kinds:

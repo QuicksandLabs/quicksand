@@ -2595,6 +2595,29 @@ static void unique_header_lists(State *s) {
     assert(whole_text_length(joined) == 4 && !memcmp(whole_text_chars(joined), units, 6));
     assert(read_unit16(whole_text_chars(joined)+6) == ',');
     rt_drop_unique_whole_text(&joined);
+    PackedList cloned = {0};
+    assert(!rt_unique_clone_native_text16(s, &a, separator, 1));
+    unsigned char *old = a, *wide_source[2], *wide_copy[2];
+    assert(!rt_push_header_list(s, &cloned, &a));
+    memcpy(wide_source, wide.allocation->data, sizeof(wide_source));
+    assert(wide_source[0] && !wide_source[1]);
+    size_t clone_used = s->heap;
+    *heap_limit(s) = clone_used;
+    assert(rt_clone_header_list(s, &cloned, &wide, 2) == ERROR && s->problem == E_MEMORY);
+    memcpy(&cell, cloned.allocation->data, sizeof(cell));
+    assert(cell == old && cloned.length == 1 && wide.length == 2 && s->heap == clone_used);
+    rt_catch(s, NULL);
+    *heap_limit(s) = prior;
+    assert(!rt_clone_header_list(s, &cloned, &wide, 2));
+    memcpy(wide_copy, cloned.allocation->data, sizeof(wide_copy));
+    assert(cloned.length == 2 && wide_copy[0] != wide_source[0] && !wide_copy[1]);
+    assert(whole_text_length(wide_copy[0]) == 3 &&
+           !memcmp(whole_text_chars(wide_copy[0]), units, 6) &&
+           !read_unit16(whole_text_chars(wide_copy[0])+6));
+    whole_text_chars(wide_copy[0])[0] = 'B';
+    assert(whole_text_chars(wide_source[0])[0] == 'A');
+    PackedList empty = {0};
+    assert(!rt_clone_header_list(s, &cloned, &empty, 2) && !cloned.allocation && !cloned.length);
     rt_drop_header_list(&wide);
     assert(s->heap == baseline);
     PackedList static_list = {0};

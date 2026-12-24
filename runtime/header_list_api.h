@@ -4,6 +4,7 @@
 #include "runtime.h"
 
 int rt_new_header_list(State *s, PackedList *dst, unsigned capacity);
+int rt_clone_header_list(State *s, PackedList *dst, const PackedList *src, unsigned width);
 int rt_push_header_list(State *s, PackedList *dst, unsigned char **source);
 int rt_new_static_header_list(State *s, PackedList *dst, unsigned capacity);
 int rt_push_static_header_list(State *s, PackedList *dst, unsigned char *source);
