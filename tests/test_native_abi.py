@@ -1004,6 +1004,52 @@ print(parts.len(),utf8(parts[0]),utf8(parts[-1]))
         self.assertEqual(self.command("run", stdin="abc\u0085def\n".encode()).stdout, b"2 abc def\n")
         self.assertIn(b"<rt_lines_unique_view_list_header16>", self.command("build", "--no-cache", "--asm").stdout)
 
+    def test_native_piece_lists_from_borrowed_text_parameters(self):
+        self.source("""
+noinline inspect(tainted str text) {
+    p=text.split(",")
+    print(p.len(),p[0],p[-1],p.join("|"))
+}
+noinline wide(tainted utf16 text) {
+    p=text[1:].lines()
+    print(p.len(),p[0],p[-1],p.join(utf16("|")))
+}
+run() {
+    text=read_line(stdin)
+    inspect(text)
+    inspect(text[1:])
+    wide(utf16(text))
+    text[0]=(uint8)90
+    print(text)
+}
+run()
+""")
+        expected=b"2 xabc def xabc|def\n2 abc def abc|def\n1 abc,def abc,def abc,def\nZabc,def\n"
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run",*flags,stdin=b"xabc,def\n").stdout,expected)
+            report=self.command("lower",*flags).stdout
+            self.assertIn(b"noinline inspect, typed argument frame ABI, 16-byte borrowed text span",report)
+            self.assertIn(b"noinline wide, typed argument frame ABI",report)
+            listing=self.command("build","--no-cache","--asm",*flags).stdout
+            for helper in (b"rt_split_unique_view_list_span",b"rt_lines_unique_view_list_span16",
+                           b"rt_join_unique_borrowed_view_list_header",b"rt_join_unique_borrowed_view_list_header16"):
+                self.assertIn(b"<"+helper,listing)
+            for helper in (b"rt_get_view_list",b"rt_move_view_list",b"rt_copy_view_list",b"rt_drop_view_list"):
+                self.assertNotIn(b"<"+helper+b">",listing)
+        self.source("""
+noinline show(tainted str text) {print(text)}
+noinline inspect(tainted str text) {
+    p=text.split(",")
+    show(p[0])
+}
+s=read_line(stdin)
+inspect(s)
+print(s)
+""")
+        self.assertEqual(self.command("run",stdin=b"abc,def\n").stdout,b"abc\nabc,def\n")
+        self.assertNotIn(b"noinline inspect, typed argument frame ABI",self.command("lower").stdout)
+
     def test_compact_view_list_loop_and_failure_cleanup(self):
         self.source("""
 noinline measure(tainted str text, int n) {
@@ -1019,8 +1065,11 @@ match measure(text,0) { ok(n)=>print(n) panic(e)=>print(e) }
         result = self.command("run", stdin=b"abc,d\n")
         self.assertEqual(result.stdout, b"OutOfBounds\n7\n")
         asm = self.command("build", "--no-cache", "--asm").stdout
-        self.assertIn(b"<rt_get_view_list>", asm)
-        self.assertIn(b"<rt_leave_view_lists", asm)
+        self.assertIn(b"<rt_split_unique_view_list_header", asm)
+        self.assertIn(b"<rt_release_unique_packed_frame>", asm)
+        self.assertNotIn(b"<rt_get_view_list>", asm)
+        self.assertNotIn(b"<rt_leave_view_lists", asm)
+        self.assertIn(b"noinline measure, typed argument frame ABI",self.command("lower").stdout)
 
     def test_borrowed_view_list_iteration_has_no_value_element(self):
         self.source("""
@@ -1061,7 +1110,9 @@ match lookup(text,1) {ok(n)=>print(n) panic(e)=>print(e)}
 """)
         self.assertEqual(self.command("run", stdin=b"a,b,c\n").stdout, b"OutOfBounds\nb\n3\n")
         asm=self.command("build", "--no-cache", "--asm").stdout
-        self.assertIn(b"<rt_split_view_list", asm)
+        self.assertIn(b"<rt_split_unique_view_list_header", asm)
+        self.assertIn(b"<rt_release_unique_packed_frame>", asm)
+        self.assertIn(b"noinline lookup, typed argument frame ABI",self.command("lower").stdout)
         self.assertNotIn(b"<rt_get_view_span>", asm)
         self.assertNotIn(b"<rt_get_view_list>", asm)
 

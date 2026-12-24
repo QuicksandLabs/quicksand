@@ -45,20 +45,24 @@ int main(void) {
         assert(origins[text_origin_root(origins, i)].result == produced);
     }
     unsigned char kinds[SLOTS] = {0};
-    bool literal[SLOTS] = {0}, other[SLOTS] = {0};
+    bool literal[SLOTS] = {0}, other[SLOTS] = {0}, external[SLOTS] = {0};
     for (int i = 1; i < SLOTS; ++i) {
         literal[i] = nondet_bool();
         other[i] = nondet_bool();
+        external[i] = nondet_bool();
+        if (external[i]) text_origin_classify(origins, kinds, i, EXTERNAL_TEXT_ORIGIN);
         if (literal[i]) text_origin_classify(origins, kinds, i, LITERAL_TEXT_ORIGIN);
         if (other[i]) text_origin_classify(origins, kinds, i, OTHER_TEXT_ORIGIN);
     }
     for (int i = 1; i < SLOTS; ++i) {
-        bool any_literal = false, any_other = false;
+        bool any_literal = false, any_other = false, any_external = false;
         for (int j = 1; j < SLOTS; ++j) {
             any_literal |= reach[i][j] && literal[j];
             any_other |= reach[i][j] && other[j];
+            any_external |= reach[i][j] && external[j];
         }
-        assert(text_origin_literal(origins, kinds, i) == (any_literal && !any_other));
+        assert(text_origin_literal(origins, kinds, i) == (any_literal && !any_other && !any_external));
+        assert(text_origin_external(origins, kinds, i) == (any_external && !any_other));
     }
     for (int i = 1; i < SLOTS; ++i) origins[i].whole = false;
     for (int i = 1; i < SLOTS; ++i)
