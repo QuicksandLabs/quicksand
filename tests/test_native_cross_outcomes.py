@@ -379,6 +379,48 @@ print(attempt(1, 9))
 """, "step 3 6\nfinished\nseen 6\nstep 3 6\nseen 6\nstep 1 2\ndenied 2 20\nstep 1 2\n",
                       "err at line 6: Denied {code=2, seen=20}\n")
 
+    def test_a_caught_failure_leaves_an_unused_scheduler(self):
+        self.output("""struct Broken { int at; int why }
+noinline int err(Broken) check(int i) {
+    if i == 2 { return err(Broken(i, i * 10)) }
+    return i
+}
+class Stop {
+    handle {
+        Check(v), k => {
+            if (v > 7) { return }
+            k(v * 2)
+        }
+    }
+}
+noinline double_it(int n) { return n * 2 }
+step(int i) {
+    apply (sched = Scheduler()) {
+        let twice = double_it(i)
+        let d = perform Check(i)
+        print("step", i, d, check(i), twice)
+    }
+}
+noinline run(int first, int last) {
+    apply (stop = Stop()) {
+        for i in first..last {
+            match step(i) {
+                ok(_) => print("fine", i)
+                err(Broken b) => print("broken", b.at, b.why)
+                panic(p) => print("panic", p)
+            }
+        }
+        print("finished")
+    }
+    print("left")
+}
+run(3, 4)
+run(1, 3)
+run(2, 2)
+run(6, 9)
+print("end")
+""", "step 3 6 3 6\nfine 3\nstep 4 8 4 8\nfine 4\nfinished\nleft\nstep 1 2 1 2\nfine 1\nbroken 2 20\nstep 3 6 3 6\nfine 3\nfinished\nleft\nbroken 2 20\nfinished\nleft\nstep 6 12 6 12\nfine 6\nstep 7 14 7 14\nfine 7\nleft\nend\n")
+
     def test_uncaught_integers(self):
         self.uncaught("""struct Bad {
     int code

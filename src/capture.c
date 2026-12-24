@@ -81,7 +81,8 @@ static bool observe(Capture *g, Instruction *op, int depth) {
     case ATOMIC_ADDRESS: case ATOMIC_OP: case SCHED_OPEN: case SCHED_CLOSE: case TASK_AWAIT: break;
     case NODE_WRITE_VALUE: escape(g, op->b, 1); break;
     case TASK_SPAWN: case THREAD_START: escape(g, op->a, call_inputs(op)); break;
-    case THREAD_AVAILABLE: case THREAD_JOIN: case GROUP_ENTER: case GROUP_ADD: case GROUP_EXIT: break;
+    case THREAD_AVAILABLE: case THREAD_JOIN: case GROUP_ENTER: case GROUP_ADD: case GROUP_EXIT:
+    case SAVE_DUTIES: case UNWIND_DUTIES: break;
     case INVOKE: {
         const bool *inputs = op->dispatch || op->tail ? NULL : captured(op->callee, depth + 1);
         const bool *returned = inputs ? op->callee->escapes->returned : NULL;

@@ -136,7 +136,7 @@ static void expand_body(Invocation *call, Instruction *site) {
     size_t pc = 0;
     for (Instruction *i = source->first; i; i = i->next) {
         if (call->parent && !call->checkpoint &&
-            (i->op == ENTER_SCOPE || i->op == OPEN_NODES || i->op == ACQUIRE)) {
+            (i->op == ENTER_SCOPE || i->op == OPEN_NODES || i->op == ACQUIRE || i->op == SCHED_OPEN)) {
             int *slot = &e->checkpoints[e->depth];
             if (!*slot) *slot = reserve(e, site->token, 1);
             call->checkpoint = *slot;

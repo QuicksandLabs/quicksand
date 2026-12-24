@@ -220,6 +220,143 @@ test "await" (sched=Scheduler(threads=N)) {
                 self.exhaustive(source)
                 self.command("test")
 
+    def test_a_caught_failure_waits_for_the_scope_it_leaves(self):
+        stop = """
+class Stop {
+    handle {
+        Check(v), k => {
+            if (v > 90) { return }
+            k(v * 2)
+        }
+    }
+}
+atomic int n = 0
+"""
+        threads = stop + """
+worker(int d) { _ = n.add(d) }
+int err panic step(int i) {
+    let d = perform Check(i)
+    thread.scope {
+        thread.start(worker, 1)
+        thread.start(worker, 2)
+        if d == 4 { err("early") }
+    }
+    return d
+}
+test "threads" {
+    apply (stop = Stop()) {
+        match step(2) { ok(_) => { assert false } err(_) => { assert n.load() == 3 } panic(_) => { assert false } }
+        match step(3) { ok(v) => { assert v == 6 } err(_) => { assert false } panic(_) => { assert false } }
+    }
+    assert n.load() == 6
+}
+"""
+        borrowed = stop + """
+worker(atomic int *p, int d) { _ = p->add(d) }
+int err panic step(int i) {
+    let d = perform Check(i)
+    atomic int own = 0
+    thread.scope {
+        thread.start(worker, &own, 1)
+        thread.start(worker, &own, 2)
+        if d == 4 { err("early") }
+    }
+    assert own.load() == 3
+    return d
+}
+test "borrowed" {
+    int total = 0
+    apply (stop = Stop()) {
+        for i in 1..3 { match step(i) { ok(v) => { total += v } err(_) => { total += 100 } panic(_) => { total = -1 } } }
+    }
+    assert total == 108
+    assert n.load() == 0
+}
+"""
+        panics = stop + """
+worker(int d) {
+    if d == 7 { panic("seven") }
+    return n.add(d)
+}
+noinline int err panic helper(int c, int d) {
+    let t = spawn worker(d)
+    if c == 4 { err("early") }
+    return await t
+}
+int err panic task(int i, int d) {
+    let c = perform Check(i)
+    apply (sched = Scheduler(threads = 2)) { _ = helper(c, d) }
+    return c
+}
+int err panic thread_step(int i, int d) {
+    let c = perform Check(i)
+    thread.scope {
+        thread.start(worker, d)
+        if c == 4 { err("early") }
+    }
+    return c
+}
+test "panics" {
+    apply (stop = Stop()) {
+        match task(2, 5) { ok(_) => { assert false } err(e) => { assert e == "early" } panic(_) => { assert false } }
+        assert n.load() == 5
+        match task(2, 7) { ok(_) => { assert false } err(_) => { assert false } panic(p) => { assert p == "seven" } }
+        match task(3, 7) { ok(_) => { assert false } err(_) => { assert false } panic(p) => { assert p == "seven" } }
+        match thread_step(2, 7) { ok(_) => { assert false } err(e) => { assert e == "early" } panic(_) => { assert false } }
+        match thread_step(3, 7) { ok(_) => { assert false } err(e) => { assert e == "Panicked" } panic(_) => { assert false } }
+    }
+    assert n.load() == 5
+}
+"""
+        for source, count in ((threads, 4), (borrowed, 8), (panics, 1)):
+            with self.subTest(count=count):
+                self.exhaustive(source, count=count)
+                self.command("test")
+
+    def test_a_caught_failure_restores_the_outer_scheduler(self):
+        result = self.check("""
+class Stop {
+    handle {
+        Check(v), k => {
+            if (v > 90) { return }
+            k(v * 2)
+        }
+    }
+}
+atomic int n = 0
+bump(int d) {
+    let seen = n.load()
+    n.store(seen + d)
+}
+noinline pair() {
+    let first = spawn bump(0)
+    let second = spawn bump(0)
+    _ = await first
+    _ = await second
+}
+int err panic step(int i) {
+    let d = perform Check(i)
+    apply (sched = Scheduler(threads = 1)) {
+        pair()
+        if d == 4 { err("early") }
+    }
+    return d
+}
+test "lost update" {
+    apply (stop = Stop()) {
+        apply (sched = Scheduler(threads = 2)) {
+            match step(2) { ok(_) => { assert false } err(_) => {} panic(_) => { assert false } }
+            let a = spawn bump(1)
+            let b = spawn bump(1)
+            _ = await a
+            _ = await b
+        }
+    }
+    assert n.load() == 2
+}
+""", status=1)
+        self.assertIn(b"AssertionFailed", result.stderr)
+
     def test_dynamic_loops_and_breaks(self):
         self.exhaustive("""
 atomic int n = 4
