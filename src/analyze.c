@@ -68,6 +68,7 @@ static void lower_body(Program *program, Instance *instance, int depth) {
     instance->storage = NULL;
     instance->whole_text_borrows = NULL;
     instance->whole_text_plan = NULL;
+    instance->worker_owned_text_slots = NULL;
     instance->full_slots = instance->whole_slots = instance->unique_whole_slots = instance->static_text_slots = instance->borrowed_span_words = instance->packed_slots = instance->view_list_slots = instance->unique_packed_slots = instance->header_list_slots = instance->owned_text_table_slots = instance->frame_bytes = instance->saved = instance->compact_frame = instance->call_stack_bytes = 0;
     instance->no_calls = false;
     instance->query_facts = NULL;
@@ -698,7 +699,8 @@ void analyze(Program *program) {
     bool tables = native_table_call_candidates(program);
     bool text_results = native_unique_text_result_candidates(program);
     bool list_results = native_unique_list_result_candidates(program);
-    if (cells || tables || text_results || list_results || piece_results || post_flow_arguments ||
+    bool owned_tasks = native_owned_worker_candidates(program);
+    if (cells || tables || text_results || list_results || piece_results || post_flow_arguments || owned_tasks ||
         frame_register_candidates(program)) {
         parallel(program, prepare_instance);
         if (post_flow_arguments) {
@@ -719,6 +721,7 @@ void analyze(Program *program) {
         if (tables) select_native_table_calls(program);
         if (text_results) select_native_unique_text_results(program);
         if (list_results) select_native_unique_list_results(program);
+        if (owned_tasks) select_native_owned_worker_packets(program);
         prepare_reason_spans(program);
         select_frame_register_results(program);
         parallel(program, finish_instance);

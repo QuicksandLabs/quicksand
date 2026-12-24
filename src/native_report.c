@@ -195,12 +195,14 @@ static const char *instruction(Program *p, Instruction *op) {
     case SCHED_CLOSE: return "finish scheduler";
     case TASK_SPAWN:
         if (!op->callee->task_word_packet) return "spawn task";
+        if (op->callee->typed_text_unique_result) return "spawn task, native unique text result";
         if (!worker_packet_results(op->callee)) return "spawn task, native word packet, no result payload";
         if (op->callee->results > 1) return "spawn task, native product word packet";
         if (!op->callee->task_reason_values) return "spawn task, scalar word packet, reason codes";
         return op->callee->task_reason_owned ? "spawn task, scalar word packet, custom reason storage, transferable reason" :
                                               "spawn task, scalar word packet, custom reason storage, static reason header";
     case TASK_AWAIT: return !op->callee->task_word_packet ? "await task" :
+                            op->callee->typed_text_unique_result ? "await task, native unique text result" :
                             !worker_packet_results(op->callee) ? "await task, no result payload" :
                             op->callee->results > 1 ? "await task, native product word result" : "await task, scalar word result";
     case THREAD_START: return op->callee->thread_word_packet ? "start OS thread, native word packet" : "start OS thread";

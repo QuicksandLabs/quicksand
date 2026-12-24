@@ -465,6 +465,52 @@ apply (sched=Scheduler(threads=3)) {
         report=self.command("lower","--no-cache").stdout
         self.assertIn(b"start OS thread, native handle\n",report)
 
+    def test_native_unique_text_task_results_and_drain(self):
+        source = """
+noinline worker(int n) {
+    if n<0 {panic("bad")}
+    return "value"+str(n)
+}
+apply (sched=Scheduler(threads=WORKERS)) {
+    a=spawn worker(7)
+    b=spawn worker(9)
+    x=await a
+    y=await b
+    print(x,y)
+    spawn worker(8)
+    bad=spawn worker(-1)
+    match await bad {panic(e)=>print(e)}
+}
+"""
+        for workers in (1,3):
+            self.source(source.replace("WORKERS",str(workers)))
+            expected=b"value7 value9\nbad\n"
+            self.assertEqual(self.command("run","--no-cache").stdout,expected)
+            self.assertEqual(self.command("run","--numa","--no-cache").stdout,expected)
+            self.assertEqual(self.command("run").stdout,expected)
+            report=self.command("lower","--no-cache").stdout
+            self.assertIn(b"spawn task, native unique text result",report)
+            self.assertIn(b"await task, native unique text result",report)
+            asm=self.command("build","--asm","--no-cache").stdout
+            self.assertIn(b"<rt_task_spawn_owned_text_raw>",asm)
+            self.assertIn(b"<rt_task_await_unique_text_raw>",asm)
+            self.assertNotIn(b"<rt_task_spawn_managed_raw>",asm)
+        self.source("""
+noinline worker(int n) {if n<0 {panic("bad")}; return "value"+str(n)}
+apply (sched=Scheduler(threads=3)) {
+    a=spawn worker(1)
+    b=spawn worker(-2)
+    c=spawn worker(3)
+    x=await a
+    print(x)
+    print(await b)
+    print(await c)
+}
+""")
+        result=self.command("run","--no-cache",status=1)
+        self.assertEqual(result.stdout,b"value1\n")
+        self.assertIn(b"bad",result.stderr)
+
     def test_native_product_argument_and_result_task_packets(self):
         source = """
 struct Pair { int a; float b }

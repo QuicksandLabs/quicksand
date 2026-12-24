@@ -1,0 +1,7 @@
+#define QS_TASK_WORD_PACKETS
+#define QS_TASK_WORD_ONLY
+#define QS_TASK_UNIQUE_TEXT
+#define rt_scheduler_open rt_scheduler_open_owned_text
+#define rt_scheduler_close rt_scheduler_close_owned_text
+#define rt_task_spawn_word_raw rt_task_spawn_owned_text_raw
+#include "tasks_impl.h"

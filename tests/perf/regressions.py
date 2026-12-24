@@ -2257,6 +2257,20 @@ apply (sched=Scheduler(threads=3)) {{
 }}
 print(total)
 """, f"{14*min(64,loops)}\n".encode()),
+        "task-unique-text-results": Case(f"""
+noinline worker(int n) {{return "value"+str(n)}}
+int64 total=0
+apply (sched=Scheduler()) {{
+    for i in 1..{loops} {{
+        a=spawn worker(i)
+        b=spawn worker(i+1)
+        x=await a
+        y=await b
+        total+=(int64)x.len()+y.len()
+    }}
+}}
+print(total)
+""", f"{sum(10+len(str(i))+len(str(i+1)) for i in range(1,loops+1))}\n".encode()),
         "task-static-text-arguments": Case(f"""
 noinline worker(str s,int n) {{return s.len()+n}}
 int64 total=0

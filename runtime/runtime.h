@@ -530,6 +530,11 @@ int rt_scheduler_close_product_codes(State *, Duty *);
 int rt_task_spawn_product_codes_raw(State *, uint64_t *, const uint64_t *, WordEntry, unsigned);
 TaskWord rt_task_await_product_codes_word_raw(State *, uint64_t *);
 int rt_task_await_product_codes_packet_raw(State *, uint64_t *, uint64_t *, unsigned);
+int rt_scheduler_open_owned_text(State *, Duty *, uint64_t, unsigned);
+int rt_scheduler_close_owned_text(State *, Duty *);
+int rt_task_spawn_owned_text_raw(State *, uint64_t *, const uint64_t *, WordEntry, unsigned);
+int rt_task_await_unique_text_raw(State *, unsigned char **, uint64_t *);
+
 #ifdef QS_THREADS
 int rt_thread_parallel(State *s, Value *dst, Value *args, Entry fn, uint64_t layout, uint64_t plan);
 bool publish_value(Value value);

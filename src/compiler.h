@@ -778,6 +778,7 @@ struct Instance {
     Storage *storage, *row_plan;
     int *whole_text_borrows;
     struct WholeTextLoanPlan *whole_text_plan;
+    bool *worker_owned_text_slots;
     uint16_t *pin_slots;
     unsigned full_slots, whole_slots, unique_whole_slots, static_text_slots, borrowed_span_words, packed_slots, view_list_slots, unique_packed_slots, header_list_slots, nested_list_slots, owned_text_table_slots, frame_bytes, saved, compact_frame, call_stack_bytes;
     Graph *graph;
@@ -1148,6 +1149,8 @@ bool native_table_call_candidates(Program *program);
 void select_native_table_calls(Program *program);
 bool native_unique_text_result_candidates(Program *program);
 void select_native_unique_text_results(Program *program);
+bool native_owned_worker_candidates(Program *program);
+void select_native_owned_worker_packets(Program *program);
 bool native_unique_list_result_candidates(Program *program);
 bool native_piece_result_candidates(Program *program);
 void prepare_native_piece_results(Program *program);

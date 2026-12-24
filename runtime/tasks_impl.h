@@ -282,10 +282,22 @@ static void task_call(State *s, Task *task, unsigned lane) {
     s->secondary = (Diagnostic){0};
 }
 
+#ifdef QS_TASK_UNIQUE_TEXT
+static void task_drop_unique_result(Task *task) {
+    uint64_t *word = task_result_word(task);
+    release_unique_whole_text((unsigned char *)(uintptr_t)*word);
+    *word = 0;
+}
+#endif
+
 static void task_discard(Task *task) {
 #ifdef QS_TASK_WORD_PACKETS
+#ifdef QS_TASK_UNIQUE_TEXT
+    task_drop_unique_result(task);
+#else
     if (!task_words(task))
         for (unsigned i = 0; i < task_results(task); ++i) release(task_result_values(task)[i]);
+#endif
     ReasonPayload *reasons = task_reason_texts(task);
     if (reasons) {
         release_reason_payload(reasons);
@@ -580,6 +592,9 @@ static inline __attribute__((always_inline)) int spawn_value_task(State *s, uint
         count > MAX_STACK / sizeof(Value) || results > MAX_STACK / sizeof(Value))
 #endif
         return failure(s, E_DENIED);
+#ifdef QS_TASK_UNIQUE_TEXT
+    if (!(layout & TASK_STATE)) return failure(s, E_DENIED);
+#endif
     bool frame_bounded = false;
     for (Frame *frame = s->frame; frame && !frame_bounded; frame = frame->parent)
         frame_bounded = frame->limits != NULL;
@@ -728,8 +743,12 @@ static int task_result(State *s, Task *task, Value *out) {
 #endif
     if (task->error.tag) {
 #ifdef QS_TASK_WORD_PACKETS
+#ifdef QS_TASK_UNIQUE_TEXT
+        task_drop_unique_result(task);
+#else
         if (!task_words(task))
             for (unsigned i = 0; i < task_results(task); ++i) release(task_result_values(task)[i]);
+#endif
 #else
         for (unsigned i = 0; i < task->results; ++i) release(task_values(task)[task->arguments + i]);
 #endif
@@ -752,7 +771,12 @@ static int task_result(State *s, Task *task, Value *out) {
         return (int)s->tag;
     }
     if (out) {
-#ifdef QS_TASK_WORD_ONLY
+#ifdef QS_TASK_UNIQUE_TEXT
+        uint64_t *word = task_result_word(task);
+        unsigned char *header = (unsigned char *)(uintptr_t)*word;
+        rt_move_unique_whole_text(out, &header);
+        *word = 0;
+#elif defined(QS_TASK_WORD_ONLY)
         for (unsigned i = 0; i < task_results(task); ++i) ((uint64_t *)out)[i] = task_result_word(task)[i];
 #elif defined(QS_TASK_WORD_PACKETS)
         if (task_words(task)) {
@@ -806,6 +830,15 @@ int rt_task_await_managed_raw(State *s, Value *out, uint64_t *handle) {
 }
 #endif
 
+#ifdef QS_TASK_UNIQUE_TEXT
+int rt_task_await_unique_text_raw(State *s, unsigned char **out, uint64_t *handle) {
+    Task *task = (Task *)(uintptr_t)*handle;
+    if (!task_admitted(s, task, true)) return failure(s, E_DENIED);
+    int status = task_await_object(s, out, task);
+    *handle = 0;
+    return status;
+}
+#else
 TaskWord rt_task_await_word_raw(State *s, uint64_t *handle) {
     TaskWord result = {0};
     Task *task = (Task *)(uintptr_t)*handle;
@@ -817,6 +850,7 @@ TaskWord rt_task_await_word_raw(State *s, uint64_t *handle) {
     *handle = 0;
     return result;
 }
+#endif
 
 #if !defined(QS_TASK_WORD_ONLY) || defined(QS_TASK_MULTI_WORDS)
 int rt_task_await_packet_raw(State *s, uint64_t *out, uint64_t *handle, unsigned results) {

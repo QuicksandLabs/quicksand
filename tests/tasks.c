@@ -213,6 +213,78 @@ static int word_custom(State *s, uint64_t *out, const uint64_t *args) {
     return rt_fail(s, NULL, &message, NULL, P_CUSTOM);
 }
 
+static int word_unique_text(State *s, uint64_t *out, const uint64_t *args) {
+    size_t length = *args & 127;
+    unsigned char *header = NULL;
+    if (!reserve_unique_whole_text(s, &header, length, 128)) return failure(s, E_MEMORY);
+    __builtin_memcpy(header, &length, TEXT_PREFIX);
+    for (size_t i = 0; i < length; ++i) whole_text_chars(header)[i] = (unsigned char)('a' + i % 26);
+    *out = (uintptr_t)header;
+    if (*args >> 63) return failure(s, P_ZERO);
+    return OK;
+}
+
+static int remote_unique_text(State *s, uint64_t *out, const uint64_t *args) {
+    assert(s != remote_origin);
+    int status = word_unique_text(s, out, args);
+    assert(!status);
+    atomic_store_explicit(&remote_entered, 1, memory_order_release);
+    while (!atomic_load_explicit(&remote_release, memory_order_acquire)) {}
+    return status;
+}
+
+static void check_unique_text_results(State *s, unsigned workers, Duty *node) {
+    assert(!rt_scheduler_open_owned_text(s, node, workers, MAX_STACK));
+    uint64_t a = 0, b = 0, input = 71;
+    unsigned char *out = NULL;
+    unsigned layout = VALUE_TASK | TASK_STATE;
+    assert(rt_task_spawn_owned_text_raw(s, &a, &input, word_unique_text, VALUE_TASK) == ERROR);
+    assert(!a && s->problem == E_DENIED);
+    rt_catch(s, NULL);
+    assert(!rt_task_spawn_owned_text_raw(s, &a, &input, word_unique_text, layout));
+    assert(!rt_task_await_unique_text_raw(s, &out, &a));
+    assert(!a && whole_text_length(out) == 71);
+    unsigned char *previous = out;
+    input = UINT64_C(1) << 63 | 91;
+    assert(!rt_task_spawn_owned_text_raw(s, &a, &input, word_unique_text, layout));
+    assert(rt_task_await_unique_text_raw(s, &out, &a) == PANIC);
+    assert(!a && out == previous && whole_text_length(out) == 71 && s->problem == P_ZERO);
+    rt_catch(s, NULL);
+    input = 112;
+    assert(!rt_task_spawn_owned_text_raw(s, &b, &input, word_unique_text, layout));
+    assert(!rt_task_await_unique_text_raw(s, &out, &b));
+    assert(!b && whole_text_length(out) == 112);
+    for (unsigned i = 0; i < 112; ++i) assert(whole_text_chars(out)[i] == (unsigned char)('a' + i % 26));
+    assert(!rt_task_spawn_owned_text_raw(s, &a, &input, word_unique_text, layout));
+    assert(!rt_task_await_unique_text_raw(s, NULL, &a) && !a);
+    if (workers > 1) {
+        remote_origin = s;
+        atomic_store(&remote_entered, 0);
+        atomic_store(&remote_release, 0);
+        assert(!rt_task_spawn_owned_text_raw(s, &a, &input, remote_unique_text, layout));
+        struct timespec begin, now;
+        assert(!clock_gettime(CLOCK_MONOTONIC, &begin));
+        while (!atomic_load_explicit(&remote_entered, memory_order_acquire)) {
+            assert(!clock_gettime(CLOCK_MONOTONIC, &now));
+            assert(now.tv_sec - begin.tv_sec < 10);
+            sched_yield();
+        }
+        size_t limit = s->limit;
+        s->limit = s->heap;
+        previous = out;
+        atomic_store_explicit(&remote_release, 1, memory_order_release);
+        assert(rt_task_await_unique_text_raw(s, &out, &a) == ERROR);
+        assert(!a && s->problem == E_MEMORY && out == previous);
+        s->limit = limit;
+        rt_catch(s, NULL);
+    }
+    assert(!rt_task_spawn_owned_text_raw(s, &a, &input, word_unique_text, layout));
+    assert(!rt_scheduler_close_owned_text(s, node));
+    rt_drop_unique_whole_text(&out);
+    drain_heap(s);
+    assert(!out && !s->tasks && !s->heap && !s->stack);
+}
+
 static int word_owned_header_custom(State *s, uint64_t *out, const uint64_t *args) {
     (void)out;
     (void)args;
@@ -730,5 +802,7 @@ void task_tests(State *s, unsigned workers) {
     assert(!rt_scheduler_close_product_words(s, &node));
     drain_heap(s);
     assert(!frame.duties && !s->tasks && !s->heap && !s->stack);
+    check_unique_text_results(s, workers, &node);
+    assert(!frame.duties);
     s->frame = NULL;
 }

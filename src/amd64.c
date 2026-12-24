@@ -54,7 +54,9 @@ static const TaskRuntimeHelpers task_helpers[TASK_RUNTIME_COUNT] = {
     [TASK_RUNTIME_PRODUCT_CODES] = {rt_scheduler_open_product_codes, rt_scheduler_close_product_codes,
         0, rt_task_spawn_product_codes_raw, 0, rt_task_await_product_codes_word_raw, rt_task_await_product_codes_packet_raw},
     [TASK_RUNTIME_PRODUCT_HEADERS] = {rt_scheduler_open_product_headers, rt_scheduler_close_product_headers,
-        0, rt_task_spawn_product_headers_raw, 0, rt_task_await_product_headers_word_raw, rt_task_await_product_headers_packet_raw}
+        0, rt_task_spawn_product_headers_raw, 0, rt_task_await_product_headers_word_raw, rt_task_await_product_headers_packet_raw},
+    [TASK_RUNTIME_OWNED_TEXT] = {rt_scheduler_open_owned_text, rt_scheduler_close_owned_text,
+        0, rt_task_spawn_owned_text_raw, rt_task_await_unique_text_raw, 0, 0}
 };
 
 typedef struct Table {
@@ -3807,6 +3809,20 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (!e->function->storage[op->a].raw_handle) fatal("boxed task handle reached native await");
         const TaskRuntimeHelpers *task = &task_helpers[e->word_tasks];
         bool simulated = sim_threads(e->function) != 0;
+        if (op->callee->typed_text_unique_result) {
+            if (simulated || e->word_tasks != TASK_RUNTIME_OWNED_TEXT ||
+                (op->dst && (e->function->storage[op->dst].text_home != TEXT_HOME_OWNED ||
+                             !e->function->storage[op->dst].unique_owner)))
+                fatal("invalid unique text task result");
+            location(e, op->token);
+            runtime_context(e, op);
+            if (op->dst) address(e, SI, op->dst);
+            else load_constant(e, SI, 0);
+            address(e, DX, op->a);
+            invoke_helper(e, op, task->await);
+            check(e, op->target);
+            return;
+        }
         size_t packet = simulated ? rt_sim_await_packet_raw : task->await_packet;
         size_t scalar = simulated ? rt_sim_await_word_raw : task->await_word;
         unsigned results = worker_packet_results(op->callee);
@@ -4662,6 +4678,17 @@ static void function(Encoder *e, Instance *i) {
     } else {
         context(e);
         e->encoding = f->optimize_size ? ENCODE_SHORT : 0;
+        if (e->cleanup && i->unique_whole_slots) {
+            Label *clean = allocate(sizeof(Label));
+            state_operand(e, 0x8b, AX, 0);
+            encode(e, 0x85, 0xc0);
+            branch(e, 0x84, clean);
+            load_constant(e, SI, 0);
+            helper(e, rt_unwind);
+            mark(e, clean);
+            context(e);
+            e->cleanup = false;
+        }
         if (i->unique_packed_slots) {
             unsigned offset = (unsigned)packed_slot_offset(i->full_slots, i->whole_slots, i->packed_slots + i->view_list_slots);
             frame_access(e, 0x8d, DI, offset);
