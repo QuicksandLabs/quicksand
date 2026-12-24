@@ -519,7 +519,9 @@ print(parts.join("/"))
         self.assertEqual(self.command("run", stdin=b"a,b,c\n").stdout, b"a/b/c\n")
         asm = self.command("build", "--no-cache", "--asm").stdout
         self.assertIn(b"<rt_split_unique_view_list_header", asm)
-        self.assertIn(b"<rt_join_borrowed_view_list_header>", asm)
+        self.assertIn(b"<rt_join_unique_borrowed_view_list_header>", asm)
+        self.assertNotIn(b"<rt_join_borrowed_view_list_header>", asm)
+        self.assertIn(b"<rt_drop_unique_whole_text>", asm)
         self.source("""
 text=utf16(read_line(stdin))
 parts=text.split(utf16(","))
@@ -527,7 +529,19 @@ joined=parts.join(utf16("/"))
 print(utf8(joined),joined.len())
 """)
         self.assertEqual(self.command("run",stdin=b"a,b,c\n").stdout,b"a/b/c 5\n")
-        self.assertIn(b"<rt_join_borrowed_view_list_header16>",self.command("build","--no-cache","--asm").stdout)
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_join_unique_borrowed_view_list_header16>",asm)
+        self.assertNotIn(b"<rt_join_borrowed_view_list_header16>",asm)
+        self.source("""
+text=read_line(stdin)
+view=text[1:-1]
+parts=view.split(",")
+print(parts.join("/"))
+""")
+        self.assertEqual(self.command("run",stdin=b"xa,b,cy\n").stdout,b"a/b/c\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_join_unique_view_list_header>",asm)
+        self.assertNotIn(b"<rt_join_view_list_header>",asm)
         self.source("""
 text=read_line(stdin)
 parts=text.split(",")

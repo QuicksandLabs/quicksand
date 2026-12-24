@@ -31,6 +31,14 @@ int main(void) {
     size_t first = view_part_byte_offset(start, width);
     assert(first <= view_part_byte_offset(count, width));
     assert(first + part * width <= view_part_byte_offset(count, width));
+    size_t prefix = nondet_size_t(), separator = nondet_size_t(), next = nondet_size_t();
+    __ESBMC_assume(prefix <= MAX_LENGTH && next <= MAX_LENGTH && separator <= MAX_LENGTH);
+    size_t joined = view_join_length(prefix, next, separator), checked = prefix;
+    assert(joined >= prefix && joined >= next && joined >= separator);
+    bool fits = checked_text_length(prefix, next, &checked) &&
+                checked_text_length(checked, separator, &checked);
+    assert(fits == (joined <= MAX_LENGTH));
+    if (fits) assert(joined == checked);
     size_t available = nondet_size_t();
     __ESBMC_assume(available <= MAX_HEAP);
     if (heap_block_bytes(bytes) <= available) assert(bytes <= available);

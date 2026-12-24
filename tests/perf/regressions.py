@@ -485,6 +485,27 @@ parts=text.split(",")
 result=parts.join("/")
 print(result.len(),result[0],result[-1])
 """, f"{4*text_chunks} 97 47\n".encode(), b"a,b,"*text_chunks+b"\n"),
+        "native-borrowed-view-join-repeated": Case(f"""
+text="a,b,c"
+parts=text.split(",")
+int total=0
+for i in 1..{loops} {{
+    joined=parts.join("/")
+    total+=joined.len()
+}}
+print(total)
+""",f"{5*loops}\n".encode()),
+        "native-retained-view-join-repeated": Case(f"""
+text=read_line(stdin)
+view=text[1:-1]
+parts=view.split(",")
+tainted int total=0
+for i in 1..{loops} {{
+    joined=parts.join("/")
+    total+=joined.len()
+}}
+print(total)
+""",f"{5*loops}\n".encode(),b"xa,b,cy\n"),
         "native-borrowed-input-lines16": Case(f"""
 text=utf16(read_line(stdin,max={6*text_chunks}))
 parts=text.lines()

@@ -718,7 +718,9 @@ int rt_lines_borrowed_view_list_header8(State *s, PackedList *dst, const unsigne
 int rt_lines_borrowed_view_list_header16(State *s, PackedList *dst, const unsigned char *header);
 int rt_get_borrowed_view_span(State *s, TextBytes *dst, const PackedList *list, uint64_t index, unsigned flags);
 int rt_join_borrowed_view_list_header(State *s, unsigned char **dst, const PackedList *list, const unsigned char *separator, size_t length);
+int rt_join_unique_borrowed_view_list_header(State *s, unsigned char **dst, const PackedList *list, const unsigned char *separator, size_t length);
 int rt_join_borrowed_view_list_header16(State *s, unsigned char **dst, const PackedList *list, const unsigned char *separator, size_t length);
+int rt_join_unique_borrowed_view_list_header16(State *s, unsigned char **dst, const PackedList *list, const unsigned char *separator, size_t length);
 int rt_split_view_list_header_owned(State *s, TextViewList *dst, const unsigned char *header, const unsigned char *separator, size_t length, int64_t limit);
 int rt_split_view_list_header_owned_target(State *s, TextViewList *dst, const unsigned char *header, const unsigned char *separator, size_t length, int64_t limit);
 int rt_split_view_list_header_owned_auto(State *s, TextViewList *dst, const unsigned char *header, const unsigned char *separator, size_t length, int64_t limit);
@@ -738,7 +740,9 @@ int rt_get_view_span(State *s, TextBytes *dst, const TextViewList *list, uint64_
 int rt_join_view_list(State *s, Value *dst, const TextViewList *list, const unsigned char *separator, size_t length);
 int rt_join_view_list16(State *s, Value *dst, const TextViewList *list, const unsigned char *separator, size_t length);
 int rt_join_view_list_header(State *s, unsigned char **dst, const TextViewList *list, const unsigned char *separator, size_t length);
+int rt_join_unique_view_list_header(State *s, unsigned char **dst, const TextViewList *list, const unsigned char *separator, size_t length);
 int rt_join_view_list_header16(State *s, unsigned char **dst, const TextViewList *list, const unsigned char *separator, size_t length);
+int rt_join_unique_view_list_header16(State *s, unsigned char **dst, const TextViewList *list, const unsigned char *separator, size_t length);
 
 void rt_drop_slice(PackedSlice *slice);
 void rt_copy_slice(PackedSlice *dst, const PackedSlice *src);

@@ -3892,11 +3892,14 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     } else if (op->op == STRING_OP && (op->imm & 255) == JOIN && e->function->storage[op->a].view_list_home) {
         bool wide = wide_string((op->imm >> 8) & ~LIST);
         bool header = e->function->storage[op->dst].text_home == TEXT_HOME_OWNED;
+        bool unique = header && e->function->storage[op->dst].unique_owner;
         if (e->function->storage[op->a].view_list_borrowed_source) {
             if (!header) fatal("borrowed view join escaped its native header");
-            selected = wide ? rt_join_borrowed_view_list_header16 : rt_join_borrowed_view_list_header;
-        } else selected = header ? (wide ? rt_join_view_list_header16 : rt_join_view_list_header) :
-                            (wide ? rt_join_view_list16 : rt_join_view_list);
+            selected = unique ? (wide ? rt_join_unique_borrowed_view_list_header16 : rt_join_unique_borrowed_view_list_header) :
+                                (wide ? rt_join_borrowed_view_list_header16 : rt_join_borrowed_view_list_header);
+        } else selected = unique ? (wide ? rt_join_unique_view_list_header16 : rt_join_unique_view_list_header) :
+                          header ? (wide ? rt_join_view_list_header16 : rt_join_view_list_header) :
+                                   (wide ? rt_join_view_list16 : rt_join_view_list);
     } else selected = select_helper(e, op, helpers[op->op]);
     if (op->op == NODE_NEW && op->node_layout) selected = rt_node_new_owned;
     if (op->op == POOL_NEW && op->node_layout) selected = rt_pool_new_owned;

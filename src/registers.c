@@ -7152,7 +7152,8 @@ static void unique_whole_text_homes(Instance *fn, size_t budget) {
             (op->op == TABLE_REMOVE && native_table_owned_items(fn->storage[op->a])) ||
             ((op->op == POP || op->op == REMOVE) && fn->storage[op->a].header_list_home &&
              !fn->storage[op->a].header_list_static) ||
-            (op->op == STRING_OP && (op->imm & 255) == JOIN && fn->storage[op->a].header_list_home));
+            (op->op == STRING_OP && (op->imm & 255) == JOIN &&
+             (fn->storage[op->a].header_list_home || fn->storage[op->a].view_list_home)));
         if (producer) {
             groups[op->dst].defined = groups[op->dst].whole = true;
             continue;

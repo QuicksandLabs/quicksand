@@ -200,18 +200,19 @@ int rt_get_view_list(State *s, Value *dst, const TextViewList *list, uint64_t in
     return OK;
 }
 
-static int join_view_list_header(State *s, unsigned char **dst, const TextViewList *list,
-                                 const unsigned char *separator, size_t separator_length, bool wide) {
+static inline __attribute__((always_inline)) int join_view_list_header(State *s, unsigned char **dst, const TextViewList *list,
+                                 const unsigned char *separator, size_t separator_length, bool wide, bool unique) {
     size_t length = 0, count = list->length;
     Allocation *array = list->allocation;
-    for (size_t j = 0; j < count; ++j) {
-        length += view_list_cell(array, j).length;
-        if (j) length += separator_length;
+    if (count > 1 && separator_length > MAX_LENGTH) return failure(s, E_MEMORY);
+    if (count) length = view_list_cell(array, 0).length;
+    for (size_t j = 1; j < count; ++j) {
+        length = view_join_length(length, view_list_cell(array, j).length, separator_length);
         if (length > MAX_LENGTH) return failure(s, E_MEMORY);
     }
     size_t width = wide ? 2 : 1, bytes;
     if (!checked_text_storage(length, width, &bytes)) return failure(s, E_MEMORY);
-    Allocation *owner = acquire(s, bytes);
+    Allocation *owner = unique ? acquire_unique(s, bytes) : acquire(s, bytes);
     if (!owner) return failure(s, E_MEMORY);
     unsigned char *out = owner->data, *p = whole_text_chars(out);
     for (size_t j = 0; j < count; ++j) {
@@ -226,18 +227,21 @@ static int join_view_list_header(State *s, unsigned char **dst, const TextViewLi
     __builtin_memcpy(out, &length, TEXT_PREFIX);
     if (wide) store_unit16(p, 0);
     else *p = 0;
-    release_whole_text(*dst);
+    release_whole_text_selected(*dst, unique);
     *dst = out;
     return OK;
 }
 
 #define VIEW_JOIN(suffix, wide) \
 int rt_join_view_list_header##suffix(State *s, unsigned char **dst, const TextViewList *list, const unsigned char *separator, size_t length) { \
-    return join_view_list_header(s, dst, list, separator, length, wide); \
+    return join_view_list_header(s, dst, list, separator, length, wide, false); \
+} \
+int rt_join_unique_view_list_header##suffix(State *s, unsigned char **dst, const TextViewList *list, const unsigned char *separator, size_t length) { \
+    return join_view_list_header(s, dst, list, separator, length, wide, true); \
 } \
 int rt_join_view_list##suffix(State *s, Value *dst, const TextViewList *list, const unsigned char *separator, size_t length) { \
     unsigned char *header = NULL; \
-    if (join_view_list_header(s, &header, list, separator, length, wide)) return ERROR; \
+    if (join_view_list_header(s, &header, list, separator, length, wide, false)) return ERROR; \
     Value out = {.bits = (uintptr_t)whole_text_chars(header), .owner = whole_text_owner(header), \
                  .length = (int64_t)whole_text_length(header), .stride = wide ? 2 : 1}; \
     replace(dst, out); \

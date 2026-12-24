@@ -23,4 +23,12 @@ static inline size_t view_part_byte_offset(size_t start, size_t width) {
     return start * width;
 }
 
+/* All packed view cells are bounded substrings of a checked text span.
+ * Once the separator is bounded, one sum of three <= MAX_LENGTH terms
+ * cannot overflow a native size_t. The caller rejects totals > MAX_LENGTH
+ * after each step, before computing storage or copying anything. */
+static inline size_t view_join_length(size_t previous, size_t part, size_t separator) {
+    return previous + part + separator;
+}
+
 #endif

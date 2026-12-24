@@ -133,17 +133,18 @@ int rt_get_borrowed_view_span(State *s, TextBytes *dst, const PackedList *list, 
     return OK;
 }
 
-static int join_borrowed_views(State *s, unsigned char **dst, const PackedList *list,
-                               const unsigned char *separator, size_t separator_length, bool wide) {
+static inline __attribute__((always_inline)) int join_borrowed_views(State *s, unsigned char **dst, const PackedList *list,
+                               const unsigned char *separator, size_t separator_length, bool wide, bool unique) {
     size_t length = 0, count = list->length;
-    for (size_t j = 0; j < count; ++j) {
-        length += borrowed_view_cell(list, j).length;
-        if (j) length += separator_length;
+    if (count > 1 && separator_length > MAX_LENGTH) return failure(s, E_MEMORY);
+    if (count) length = borrowed_view_cell(list, 0).length;
+    for (size_t j = 1; j < count; ++j) {
+        length = view_join_length(length, borrowed_view_cell(list, j).length, separator_length);
         if (length > MAX_LENGTH) return failure(s, E_MEMORY);
     }
     size_t width = wide ? 2 : 1, bytes;
     if (!checked_text_storage(length, width, &bytes)) return failure(s, E_MEMORY);
-    Allocation *owner = acquire(s, bytes);
+    Allocation *owner = unique ? acquire_unique(s, bytes) : acquire(s, bytes);
     if (!owner) return failure(s, E_MEMORY);
     unsigned char *out = owner->data, *p = whole_text_chars(out);
     for (size_t j = 0; j < count; ++j) {
@@ -158,17 +159,27 @@ static int join_borrowed_views(State *s, unsigned char **dst, const PackedList *
     __builtin_memcpy(out, &length, TEXT_PREFIX);
     if (wide) store_unit16(p, 0);
     else *p = 0;
-    release_whole_text(*dst);
+    release_whole_text_selected(*dst, unique);
     *dst = out;
     return OK;
 }
 
 int rt_join_borrowed_view_list_header(State *s, unsigned char **dst, const PackedList *list,
                                        const unsigned char *separator, size_t length) {
-    return join_borrowed_views(s, dst, list, separator, length, false);
+    return join_borrowed_views(s, dst, list, separator, length, false, false);
 }
 
 int rt_join_borrowed_view_list_header16(State *s, unsigned char **dst, const PackedList *list,
                                          const unsigned char *separator, size_t length) {
-    return join_borrowed_views(s, dst, list, separator, length, true);
+    return join_borrowed_views(s, dst, list, separator, length, true, false);
+}
+
+int rt_join_unique_borrowed_view_list_header(State *s, unsigned char **dst, const PackedList *list,
+                                              const unsigned char *separator, size_t length) {
+    return join_borrowed_views(s, dst, list, separator, length, false, true);
+}
+
+int rt_join_unique_borrowed_view_list_header16(State *s, unsigned char **dst, const PackedList *list,
+                                                const unsigned char *separator, size_t length) {
+    return join_borrowed_views(s, dst, list, separator, length, true, true);
 }
