@@ -334,6 +334,60 @@ print(parts.len(),parts[0],parts[-1])
         self.assertIn(b"<rt_split_view_list",asm)
         self.assertNotIn(b"<rt_split_view_list_header",asm)
 
+    def test_literal_span_split_and_lines_keep_static_source_storage(self):
+        self.source("""
+n=read_int(stdin)
+text="xa,b,cy"
+view=text[n:-1]
+parts=view.split(",")
+print(parts.len(),parts[0],parts[-1],parts.join("/"))
+""")
+        self.assertEqual(self.command("run",stdin=b"1\n").stdout,b"3 a c a/b/c\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_split_unique_view_list_span",asm)
+        self.assertIn(b"<rt_join_unique_borrowed_view_list_header>",asm)
+        self.assertNotIn(b"<rt_get_view_list>",asm)
+        self.assertNotIn(b"<rt_split_view_list_auto>",asm)
+        self.assertNotIn(b"<rt_drop>",asm)
+        self.source(r"""
+n=read_int(stdin)
+text=utf16("xA\u{0085}B\u{2028}Cy")
+view=text[n:-1]
+parts=view.lines()
+print(parts.len(),parts[0].len(),parts[-1].len())
+""")
+        self.assertEqual(self.command("run",stdin=b"1\n").stdout,b"3 1 1\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_lines_unique_view_list_span16>",asm)
+        self.assertIn(b"<rt_view_text_span16>",asm)
+        self.assertNotIn(b"<rt_get_view_list>",asm)
+        self.source(r"""
+n=read_int(stdin)
+text=utf16("xA\u{0085}B\u{2028}Cy")
+view=text[n:-1]
+parts=view.lines()
+print(parts.len(),utf8(parts[0]),utf8(parts[-1]))
+""")
+        self.assertEqual(self.command("run",stdin=b"1\n").stdout,b"3 A C\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_lines_view_list_span_static16>",asm)
+        self.assertNotIn(b"<rt_lines_view_list16>",asm)
+        # A second, dynamically allocated definition must disqualify the
+        # entire source component, even on the branch containing a literal.
+        self.source("""
+tainted str text="xa,b,cy"
+if read_int(stdin)>0 { text=read_line(stdin) }
+n=read_int(stdin)
+view=text[n:-1]
+parts=view.split(",")
+print(parts.len(),parts[0],parts[-1])
+""")
+        self.assertEqual(self.command("run",stdin=b"1\nxp,q,ry\n1\n").stdout,b"3 p r\n")
+        self.assertEqual(self.command("run",stdin=b"0\n1\n").stdout,b"3 a c\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertNotIn(b"<rt_split_unique_view_list_span",asm)
+        self.assertNotIn(b"<rt_split_view_list_span_static",asm)
+
     def test_native_split_separator_and_limit_packets(self):
         self.source("""
 text=read_line(stdin)

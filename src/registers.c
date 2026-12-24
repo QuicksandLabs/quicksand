@@ -40,7 +40,7 @@ typedef struct {
     union { int available, text_group; };
     int group;
     uint8_t second, third, vector, list_width, text_width;
-    bool pinned : 1, constant : 1, narrow : 1, scalar : 1, loaded : 1, shared : 1, text_use : 1, text_owned : 1, text_literal : 1, text_view : 1, text_slice : 1, compact_word : 1, list_create : 1, list_blocked : 1, slice_create : 1, length_mutated : 1, snapshot_length : 1, packet_home : 1, list_borrowed : 1, list_projection : 1, text_projection : 1;
+    bool pinned : 1, constant : 1, narrow : 1, scalar : 1, loaded : 1, shared : 1, text_use : 1, text_owned : 1, text_literal : 1, text_view : 1, text_slice : 1, compact_word : 1, list_create : 1, list_blocked : 1, slice_create : 1, length_mutated : 1, snapshot_length : 1, packet_home : 1, list_borrowed : 1, list_projection : 1, text_projection : 1, literal_span : 1;
 } Range;
 
 typedef struct {
@@ -611,9 +611,35 @@ static bool candidate_text_view(Instance *i, Instruction *op, bool text_views) {
 }
 
 static bool whole_reason_slot(Instance *i, Instruction *op, TextOrigin **origins, bool owned);
+static bool view_list_producer(Instance *fn, Instruction *op);
+
+/* A literal-derived span has no runtime owner, including after its own
+ * pointer/count home is dropped or reused. Classify the full component,
+ * not just the last definition before split/lines. Arguments and any
+ * nonliteral producer conservatively exclude this proof. */
+static unsigned char *literal_text_origins(Instance *i, TextOrigin *groups, bool text_views) {
+    bool pieces = false;
+    for (Instruction *op = i->first; op; op = op->next)
+        if (view_list_producer(i, op) && i->storage[op->dst].view_list_home) { pieces = true; break; }
+    if (!pieces) return NULL;
+    unsigned char *origins = allocate((size_t)i->slots);
+    for (int j = 1; j <= i->arguments; ++j)
+        text_origin_classify(groups, origins, j, OTHER_TEXT_ORIGIN);
+    for (Instruction *op = i->first; op; op = op->next) {
+        if (!op->dst || op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
+        if (candidate_whole_copy(i, op) || candidate_text_view(i, op, text_views)) continue;
+        unsigned char kind = op->op == TEXT || op->op == TEXT16 ? LITERAL_TEXT_ORIGIN : OTHER_TEXT_ORIGIN;
+        int count = instruction_output_slots(op);
+        if (op->dst <= 0 || op->dst >= i->slots || count > i->slots - op->dst)
+            fatal("invalid literal text origin range");
+        for (int j = 0; j < count; ++j)
+            text_origin_classify(groups, origins, op->dst + j, kind);
+    }
+    return origins;
+}
 
 static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, bool text_views,
-                              bool local_views, unsigned char *layout_kinds) {
+                              bool local_views, unsigned char *layout_kinds, bool *literal_spans) {
     uint64_t mask = i->typed_text_arguments;
     if (!mask && !i->typed_text_result && !results && !local_views) return true;
     TextOrigin *groups = allocate((size_t)i->slots * sizeof(*groups));
@@ -664,6 +690,8 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
     }
     for (int j = 1; j <= i->arguments; ++j)
         if (text_argument_member(groups, j) && !candidate_text_slot(i, j)) return false;
+    unsigned char *literal_origins = local_views && literal_spans && i->storage ?
+        literal_text_origins(i, groups, text_views) : NULL;
     for (Instruction *op = i->first; op; op = op->next) {
         if (op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE || op->op == DROP) continue;
         if (text_argument_range(groups, i->slots, op->dst, instruction_output_slots(op))) {
@@ -705,6 +733,10 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
         if (replace_shape(op)) continue;
         if (c) return false;
         if (!a && !b) continue;
+        if (whole_owner && literal_origins && view_list_producer(i, op) &&
+            i->storage[op->dst].view_list_home &&
+            (!a || text_origin_literal(groups, literal_origins, op->a)))
+            continue;
         if (!a && b && !c && op->op == TABLE_GET && i->typed_table_arguments && i->storage &&
             native_text_key_table_type(native_table_operation(i->storage, op))) continue;
         if (i->typed_text_result && op->op == FINISH && a && !b && instruction_input_slots(op) == 1) continue;
@@ -757,6 +789,9 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
     if (layout_kinds)
         for (int j = 1; j < i->slots; ++j)
             if (text_argument_member(groups, j)) layout_kinds[j] = kinds[text_origin_root(aliases, j)];
+    if (literal_origins)
+        for (int j = 1; j < i->slots; ++j)
+            literal_spans[j] = text_origin_literal(groups, literal_origins, j);
     return true;
 }
 
@@ -1250,7 +1285,7 @@ static void choose_typed_layouts(Program *p, bool results, bool text_views) {
                 layout_dependency(&graph, layout_node(i), argument_node(op->callee));
                 layout_dependency(&graph, argument_node(op->callee), layout_node(i));
             }
-            graph.layouts[layout_node(i)].enabled = read_whole_layout(i, &graph, incoming, text_views, false, NULL) && read_packed_arguments(i, &graph) &&
+            graph.layouts[layout_node(i)].enabled = read_whole_layout(i, &graph, incoming, text_views, false, NULL, NULL) && read_packed_arguments(i, &graph) &&
                                                     read_packed_results(i, &graph, incoming_lists);
         }
     }
@@ -2706,12 +2741,20 @@ static void mark_text_views(Instance *fn, Range *ranges) {
     bool incoming = false;
     for (Instruction *op = fn->first; op; op = op->next) incoming |= text_result_call(op);
     unsigned char *kinds = allocate((size_t)fn->slots);
-    if (!read_whole_layout(fn, NULL, incoming, true, true, kinds)) {
+    bool *literal = NULL;
+    for (Instruction *op = fn->first; op; op = op->next)
+        if (view_list_producer(fn, op) && fn->storage[op->dst].view_list_home) {
+            literal = allocate((size_t)fn->slots * sizeof(*literal));
+            break;
+        }
+    if (!read_whole_layout(fn, NULL, incoming, true, true, kinds, literal)) {
         if (!fn->typed_text_arguments && !fn->typed_text_result && !incoming) return;
-        if (!read_whole_layout(fn, NULL, incoming, true, false, kinds)) return;
+        if (!read_whole_layout(fn, NULL, incoming, true, false, kinds, NULL)) return;
     }
-    for (int j = 1; j < fn->slots; ++j)
+    for (int j = 1; j < fn->slots; ++j) {
         if (kinds[j] == 3) ranges[j].text_slice = true;
+        ranges[j].literal_span = literal && literal[j];
+    }
     for (Instruction *op = fn->first; op; op = op->next)
         if (candidate_text_view(fn, op, true) && kinds[op->dst]) ranges[op->dst].text_view = true;
 }
@@ -4494,7 +4537,7 @@ static void view_span_use(TextOrigin *groups, LocalTextLoan *loans, int slot, in
 
 enum { VIEW_LIST_STATIC_SOURCE = 1, VIEW_LIST_OWNED_SOURCE = 2, VIEW_LIST_OTHER_SOURCE = 4 };
 
-static void view_list_source_kinds(Instance *fn, unsigned char *kinds, int *roots, int *anchors) {
+static void view_list_source_kinds(Instance *fn, const Range *ranges, unsigned char *kinds, int *roots, int *anchors) {
     TextOrigin local_groups[32], *groups = local_groups;
     size_t slots = (size_t)fn->slots;
     if (slots > 32) groups = allocate(slots * sizeof(*groups));
@@ -4507,7 +4550,8 @@ static void view_list_source_kinds(Instance *fn, unsigned char *kinds, int *root
         if (!view_list_producer(fn, op) || !fn->storage[op->dst].view_list_home) continue;
         unsigned home = fn->storage[op->a].text_home;
         unsigned char kind = home == TEXT_HOME_OWNED ? VIEW_LIST_OWNED_SOURCE :
-                             home == TEXT_HOME_STATIC || home == TEXT_HOME_LITERAL ? VIEW_LIST_STATIC_SOURCE :
+                             home == TEXT_HOME_STATIC || home == TEXT_HOME_LITERAL ||
+                             (home == TEXT_HOME_SPAN && ranges[op->a].literal_span) ? VIEW_LIST_STATIC_SOURCE :
                              VIEW_LIST_OTHER_SOURCE;
         int root = text_origin_root(groups, op->dst);
         kinds[root] |= kind;
@@ -5451,7 +5495,7 @@ static void view_list_spans(Instance *fn, Range *ranges) {
         memset(anchors, 0, slots * sizeof(*anchors));
         memset(view_roots, 0, slots * sizeof(*view_roots));
     }
-    view_list_source_kinds(fn, list_kinds, roots, anchors);
+    view_list_source_kinds(fn, ranges, list_kinds, roots, anchors);
     size_t rewind_bytes = ((size_t)operations + 1) * sizeof(*rewind);
     if (operations >= 128) rewind = allocate(rewind_bytes);
     else memset(rewind, 0, rewind_bytes);
@@ -8012,7 +8056,7 @@ void select_native_table_calls(Program *p) {
             Range *ranges = allocate((size_t)i->slots * sizeof(*ranges));
             unique_table_homes(i, ranges, p->proof_budget, true);
             if (native_table_signature(i) && i->typed_text_arguments &&
-                (!whole_headers || !read_whole_layout(i, NULL, false, false, false, NULL))) i->compact_visit |= CALL_BLOCKED;
+                (!whole_headers || !read_whole_layout(i, NULL, false, false, false, NULL, NULL))) i->compact_visit |= CALL_BLOCKED;
             HeaderUse *headers = NULL;
             for (int j = 1; j <= i->arguments; ++j)
                 if (typed_table_argument(i, j - 1) && !native_table_home(i->storage[j]))
@@ -8116,7 +8160,7 @@ static TextOrigin *unique_text_result_origins(Instance *i, size_t budget) {
         incoming |= text_result_call(op);
     }
     unsigned char *kinds = allocate((size_t)i->slots);
-    if (!read_whole_layout(i, NULL, incoming, true, false, kinds)) return NULL;
+    if (!read_whole_layout(i, NULL, incoming, true, false, kinds, NULL)) return NULL;
     bool *borrowed_views = prove_local_text_views(i, (int)instructions, kinds);
     TextOrigin *groups = allocate((size_t)i->slots * sizeof(*groups));
     for (int j = 0; j < i->slots; ++j) groups[j].parent = j;
@@ -8416,6 +8460,10 @@ void assign_storage(Instance *fn, Program *program) {
                 fn->storage[j].text_home || compact_list_storage(&fn->storage[j]) || fn->storage[j].fixed_array))
                 fatal("mixed typed text view list layout");
         view_list_spans(fn, ranges);
+        for (Instruction *op = fn->first; op; op = op->next)
+            if (view_list_producer(fn, op) && fn->storage[op->dst].view_list_home &&
+                fn->storage[op->a].text_home == TEXT_HOME_SPAN && !ranges[op->a].literal_span)
+                fatal("view list span lacks a proven static source");
         unique_view_list_homes(fn);
     }
     if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing) {

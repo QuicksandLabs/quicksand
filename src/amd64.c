@@ -3858,8 +3858,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (op->op == STRING_OP && e->function->storage[op->dst].view_list_home) {
         Type text = unqualified(op->imm >> 8);
         unsigned source = e->function->storage[op->a].text_home;
-        if (source == TEXT_HOME_SPAN || source == TEXT_HOME_SLICE)
-            fatal("view list source needs an owning or static header");
+        if (source == TEXT_HOME_SLICE)
+            fatal("view list source needs a header or a proven literal span");
         unsigned group = e->function->storage[op->dst].view_list_unique ? 4 :
                          e->function->storage[op->dst].view_list_borrowed_source ? 3 :
                          source == TEXT_HOME_OWNED ? 1 : source ? 2 : 0;
@@ -3872,7 +3872,13 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 {rt_split_borrowed_view_list_header, rt_split_borrowed_view_list_header_target, rt_split_borrowed_view_list_header_auto, rt_split_borrowed_view_list_header16},
                 {rt_split_unique_view_list_header, rt_split_unique_view_list_header_target, rt_split_unique_view_list_header_auto, rt_split_unique_view_list_header16}
             };
-            selected = splits[group][encoding == 2 ? 3 : text_variant(e, narrow_helper(e, op))];
+            static const size_t span_splits[][4] = {
+                {rt_split_view_list_span_static, rt_split_view_list_span_static_target, rt_split_view_list_span_static_auto, rt_split_view_list_span_static16},
+                {rt_split_borrowed_view_list_span, rt_split_borrowed_view_list_span_target, rt_split_borrowed_view_list_span_auto, rt_split_borrowed_view_list_span16},
+                {rt_split_unique_view_list_span, rt_split_unique_view_list_span_target, rt_split_unique_view_list_span_auto, rt_split_unique_view_list_span16}
+            };
+            unsigned variant = encoding == 2 ? 3 : text_variant(e, narrow_helper(e, op));
+            selected = source == TEXT_HOME_SPAN ? span_splits[group - 2][variant] : splits[group][variant];
         } else {
             static const size_t lines[][3] = {
                 {rt_lines_view_list, rt_lines_view_list8, rt_lines_view_list16},
@@ -3881,7 +3887,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
                 {rt_lines_borrowed_view_list_header, rt_lines_borrowed_view_list_header8, rt_lines_borrowed_view_list_header16},
                 {rt_lines_unique_view_list_header, rt_lines_unique_view_list_header8, rt_lines_unique_view_list_header16}
             };
-            selected = lines[group][encoding];
+            static const size_t span_lines[][3] = {
+                {rt_lines_view_list_span_static, rt_lines_view_list_span_static8, rt_lines_view_list_span_static16},
+                {rt_lines_borrowed_view_list_span, rt_lines_borrowed_view_list_span8, rt_lines_borrowed_view_list_span16},
+                {rt_lines_unique_view_list_span, rt_lines_unique_view_list_span8, rt_lines_unique_view_list_span16}
+            };
+            selected = source == TEXT_HOME_SPAN ? span_lines[group - 2][encoding] : lines[group][encoding];
         }
     } else if (op->op == GET && e->function->storage[op->a].view_list_home) {
         unsigned home = e->function->storage[op->dst].text_home;
@@ -3964,7 +3975,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         frame_access(e, 0x89, DX, op->scratch);
         address(e, 2, op->a);
     } else if (depth && output) encode(e, 0x48, 0x89, 0xc2);
-    else if (op->op == STRING_OP && e->function->storage[op->dst].view_list_home && e->function->storage[op->a].text_home)
+    else if (op->op == STRING_OP && e->function->storage[op->dst].view_list_home &&
+             e->function->storage[op->a].text_home && !text_range_home(e->function->storage[op->a]))
         whole_text_pointer(e, DX, op->a);
     else address(e, 2, op->a);
     bool join_view = op->op == STRING_OP && (op->imm & 255) == JOIN && e->function->storage[op->a].view_list_home;

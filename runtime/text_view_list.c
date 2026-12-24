@@ -175,6 +175,29 @@ HEADER_LINES(8_static, false, utf8_line, false)
 HEADER_LINES(16_static, true, utf16_line, false)
 #undef HEADER_LINES
 
+#define STATIC_SPAN_SPLIT(suffix, scan, wide) \
+int rt_split_view_list_span_static##suffix(State *s, TextViewList *dst, const TextBytes *source, const unsigned char *separator, size_t length, int64_t limit) { \
+    if (!length) return failure(s, E_SEPARATOR); \
+    Pattern pattern = prepare_pattern((TextSpan){separator, (int64_t)length, wide ? 2 : 1}, scan, wide); \
+    TextSpan span = {(const unsigned char *)source->address, (int64_t)source->length, wide ? 2 : 1}; \
+    return split_view_list(s, dst, span, NULL, &pattern, limit); \
+}
+STATIC_SPAN_SPLIT(, find_byte_baseline, false)
+STATIC_SPAN_SPLIT(_target, find_byte_target, false)
+STATIC_SPAN_SPLIT(_auto, select_find(s), false)
+STATIC_SPAN_SPLIT(16, NULL, true)
+#undef STATIC_SPAN_SPLIT
+
+#define STATIC_SPAN_LINES(suffix, wide, find) \
+int rt_lines_view_list_span_static##suffix(State *s, TextViewList *dst, const TextBytes *source) { \
+    TextSpan span = {(const unsigned char *)source->address, (int64_t)source->length, wide ? 2 : 1}; \
+    return lines_view_list(s, dst, span, NULL, wide, find); \
+}
+STATIC_SPAN_LINES(, false, byte_line)
+STATIC_SPAN_LINES(8, false, utf8_line)
+STATIC_SPAN_LINES(16, true, utf16_line)
+#undef STATIC_SPAN_LINES
+
 static TextBytes view_list_cell(const Allocation *array, size_t index) {
     TextBytes part;
     __builtin_memcpy(&part, array->data + view_list_payload(index), sizeof(part));

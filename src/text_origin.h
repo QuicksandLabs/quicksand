@@ -23,6 +23,19 @@ static inline void text_origin_link(TextOrigin *origins, int left, int right) {
     else origins[a].parent = b;
 }
 
+/* Classifications are accumulated only after the component graph is
+ * complete, so any nonliteral definition of a member disqualifies the
+ * entire component from the immutable static-storage proof. */
+enum { LITERAL_TEXT_ORIGIN = 1, OTHER_TEXT_ORIGIN = 2 };
+
+static inline void text_origin_classify(TextOrigin *origins, unsigned char *kinds, int slot, unsigned char kind) {
+    kinds[text_origin_root(origins, slot)] |= kind;
+}
+
+static inline bool text_origin_literal(TextOrigin *origins, const unsigned char *kinds, int slot) {
+    return kinds[text_origin_root(origins, slot)] == LITERAL_TEXT_ORIGIN;
+}
+
 static inline void text_origin_mark(TextOrigin *origins, int slot) {
     origins[text_origin_root(origins, slot)].whole = true;
 }

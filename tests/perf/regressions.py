@@ -473,6 +473,28 @@ for i in 1..{loops} {{ xs.append("abc") }}
 print(xs.len())
 print(xs.join(","))
 """, (f"{loops}\n" + ",".join(["abc"]*loops) + "\n").encode()),
+        "native-literal-span-split": Case(f"""
+n=read_int(stdin)
+text="xa,b,cy"
+int total=0
+for i in 1..{loops} {{
+    view=text[n:-1]
+    parts=view.split(",")
+    total+=parts.len()+parts[0].len()+parts[-1].len()
+}}
+print(total)
+""",f"{5*loops}\n".encode(),b"1\n"),
+        "native-literal-span-lines16": Case(f"""
+n=read_int(stdin)
+text=utf16("xA\\u{{0085}}B\\u{{2028}}Cy")
+int total=0
+for i in 1..{loops} {{
+    view=text[n:-1]
+    parts=view.lines()
+    total+=parts.len()+parts[0].len()+parts[-1].len()
+}}
+print(total)
+""",f"{5*loops}\n".encode(),b"1\n"),
         "native-borrowed-input-split": Case(f"""
 text=read_line(stdin,max={4*text_chunks})
 parts=text.split(",")
