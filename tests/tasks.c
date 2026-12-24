@@ -76,10 +76,9 @@ static void check_jobs(State *s) {
     assert(result.bits == 657);
 }
 
-static int word_pair(State *s, Value *out, Value *args) {
+static int word_pair(State *s, uint64_t *out, const uint64_t *args) {
     assert(s->tasks && s->stack >= TASK_RESERVE);
-    const uint64_t *input = (const uint64_t *)(const void *)args;
-    *(uint64_t *)(void *)out = input[0] + input[1];
+    *out = args[0] + args[1];
     return OK;
 }
 
@@ -89,16 +88,16 @@ static int value_pair(State *s, Value *out, Value *args) {
     return OK;
 }
 
-static int word_broken(State *s, Value *out, Value *args) {
+static int word_broken(State *s, uint64_t *out, const uint64_t *args) {
     (void)out;
-    s->line = (unsigned)*(const uint64_t *)(const void *)args;
+    s->line = (unsigned)*args;
     return failure(s, P_ZERO);
 }
 
 static atomic_uint remote_entered, remote_release;
 static State *remote_origin;
 
-static int remote_word(State *s, Value *out, Value *args) {
+static int remote_word(State *s, uint64_t *out, const uint64_t *args) {
     assert(s != remote_origin);
     atomic_store_explicit(&remote_entered, 1, memory_order_release);
     while (!atomic_load_explicit(&remote_release, memory_order_acquire)) {}
@@ -126,7 +125,7 @@ static void check_remote_word(State *s, bool word_only) {
     assert(!result.status && result.bits == 42 && !handle);
 }
 
-static int remote_budget_word(State *s, Value *out, Value *args) {
+static int remote_budget_word(State *s, uint64_t *out, const uint64_t *args) {
     assert(s != remote_origin && s->budget);
     Frame frame = {.parent = s->frame};
     s->frame = &frame;
@@ -142,7 +141,7 @@ static int remote_budget_word(State *s, Value *out, Value *args) {
     return word_pair(s, out, args);
 }
 
-static int charged_word(State *s, Value *out, Value *args) {
+static int charged_word(State *s, uint64_t *out, const uint64_t *args) {
     if (rt_charge_work(s)) return ERROR;
     return word_pair(s, out, args);
 }
@@ -185,14 +184,14 @@ static void check_shared_work_budget(State *s) {
     assert(!result.status && result.bits == 42 && !handle);
 }
 
-static int word_custom(State *s, Value *out, Value *args) {
+static int word_custom(State *s, uint64_t *out, const uint64_t *args) {
     (void)out;
     (void)args;
     Value message = literal("task detail");
     return rt_fail(s, NULL, &message, NULL, P_CUSTOM);
 }
 
-static int word_owned_header_custom(State *s, Value *out, Value *args) {
+static int word_owned_header_custom(State *s, uint64_t *out, const uint64_t *args) {
     (void)out;
     (void)args;
     static const char message[] = "native owned detail";
@@ -206,21 +205,21 @@ static int word_owned_header_custom(State *s, Value *out, Value *args) {
     return status;
 }
 
-static int word_header_custom(State *s, Value *out, Value *args) {
+static int word_header_custom(State *s, uint64_t *out, const uint64_t *args) {
     (void)out;
     (void)args;
     static const struct { size_t length; char text[12]; } message = {11, "task detail"};
     return rt_fail_static_header(s, (const unsigned char *)&message, P_CUSTOM);
 }
 
-static int remote_header_custom(State *s, Value *out, Value *args) {
+static int remote_header_custom(State *s, uint64_t *out, const uint64_t *args) {
     assert(s != remote_origin);
     atomic_store_explicit(&remote_entered, 1, memory_order_release);
     while (!atomic_load_explicit(&remote_release, memory_order_acquire)) {}
     return word_header_custom(s, out, args);
 }
 
-static int remote_owned_header_custom(State *s, Value *out, Value *args) {
+static int remote_owned_header_custom(State *s, uint64_t *out, const uint64_t *args) {
     assert(s != remote_origin);
     atomic_store_explicit(&remote_entered, 1, memory_order_release);
     while (!atomic_load_explicit(&remote_release, memory_order_acquire)) {}
@@ -276,7 +275,7 @@ static void check_remote_owned_reason(State *s) {
     assert(s->heap == before);
 }
 
-static int word_bad_header_custom(State *s, Value *out, Value *args) {
+static int word_bad_header_custom(State *s, uint64_t *out, const uint64_t *args) {
     (void)out;
     (void)args;
     static const struct { size_t length; char text[12]; } message = {11, "task detail"};
@@ -284,7 +283,7 @@ static int word_bad_header_custom(State *s, Value *out, Value *args) {
     return rt_fail(s, NULL, &reason, NULL, P_CUSTOM);
 }
 
-static int word_owned_custom(State *s, Value *out, Value *args) {
+static int word_owned_custom(State *s, uint64_t *out, const uint64_t *args) {
     (void)out;
     (void)args;
     static const char message[] = "owned task detail";
@@ -298,7 +297,7 @@ static int word_owned_custom(State *s, Value *out, Value *args) {
 }
 
 static void check_compact_diagnostics(State *s, bool word_only) {
-    int (*spawn)(State *, uint64_t *, const uint64_t *, Entry, unsigned) =
+    int (*spawn)(State *, uint64_t *, const uint64_t *, WordEntry, unsigned) =
         word_only ? rt_task_spawn_words_raw : rt_task_spawn_word_raw;
     TaskWord (*await)(State *, uint64_t *) =
         word_only ? rt_task_await_words_raw : rt_task_await_word_raw;
@@ -356,7 +355,7 @@ static void check_compact_diagnostics(State *s, bool word_only) {
 }
 
 static void check_static_reason_transfer(State *s, bool word_only) {
-    int (*spawn)(State *, uint64_t *, const uint64_t *, Entry, unsigned) =
+    int (*spawn)(State *, uint64_t *, const uint64_t *, WordEntry, unsigned) =
         word_only ? rt_task_spawn_words_raw : rt_task_spawn_word_raw;
     TaskWord (*await)(State *, uint64_t *) =
         word_only ? rt_task_await_words_raw : rt_task_await_word_raw;

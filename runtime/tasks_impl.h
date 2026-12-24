@@ -33,10 +33,21 @@ _Static_assert(sizeof(TaskDiagnostic) + sizeof(ReasonPayload) == sizeof(Diagnost
 typedef Diagnostic TaskDiagnostic;
 #endif
 
+#if defined(QS_TASK_WORD_ONLY)
+typedef WordEntry TaskEntry;
+#elif defined(QS_TASK_WORD_PACKETS)
+typedef union {
+    Entry value;
+    WordEntry word;
+} TaskEntry;
+#else
+typedef Entry TaskEntry;
+#endif
+
 struct Task {
     Task *previous, *next;
     TaskScope *scope;
-    Entry entry;
+    TaskEntry entry;
     TaskDiagnostic error, secondary;
     unsigned line, arguments;
 #ifndef QS_TASK_WORD_ONLY
@@ -51,8 +62,13 @@ struct Task {
     State *transfer;
     unsigned phase, budgeted;
 #endif
-    Value values[];
 };
+
+_Static_assert(sizeof(Task) % _Alignof(uint64_t) == 0, "native task packet alignment");
+
+static inline unsigned char *task_payload(Task *task) {
+    return (unsigned char *)(void *)(task + 1);
+}
 
 #ifdef QS_TASK_WORD_PACKETS
 static inline bool task_words(const Task *task) {
@@ -73,17 +89,20 @@ static inline unsigned task_results(const Task *task) {
 #endif
 }
 
-static inline Value *task_result_address(Task *task) {
+static inline unsigned char *task_result_address(Task *task) {
 #ifdef QS_TASK_CODES_ONLY
-    return (Value *)(void *)((unsigned char *)task->values + task->arguments);
+    return task_payload(task) + task->arguments;
 #elif defined(QS_TASK_HEADERS_ONLY)
-    return (Value *)(void *)((unsigned char *)task->values + (task->arguments & ~TASK_ARGUMENT_REASON_HEADERS));
+    return task_payload(task) + (task->arguments & ~TASK_ARGUMENT_REASON_HEADERS);
 #elif defined(QS_TASK_NO_HEADERS)
-    return (Value *)(void *)((unsigned char *)task->values +
-                            (task->arguments & ~(TASK_WORDS | TASK_ARGUMENT_REASON_VALUES)));
+    return task_payload(task) + (task->arguments & ~(TASK_WORDS | TASK_ARGUMENT_REASON_VALUES));
 #else
-    return (Value *)(void *)((unsigned char *)task->values + task_argument_bytes(task->arguments));
+    return task_payload(task) + task_argument_bytes(task->arguments);
 #endif
+}
+
+static inline Value *task_result_values(Task *task) {
+    return (Value *)(void *)task_result_address(task);
 }
 
 static inline uint64_t *task_result_word(Task *task) {
@@ -91,7 +110,7 @@ static inline uint64_t *task_result_word(Task *task) {
 }
 
 static inline unsigned char *task_reason_payload(Task *task) {
-    return (unsigned char *)task_result_address(task) + task_payload_bytes(0, task_results(task), task_words(task));
+    return task_result_address(task) + task_payload_bytes(0, task_results(task), task_words(task));
 }
 
 static inline ReasonPayload *task_reason_texts(Task *task) {
@@ -146,8 +165,29 @@ static void capture_task_diagnostic(Task *task, State *s) {
 }
 #endif
 
+static inline Value *task_values(Task *task) {
+    return (Value *)(void *)task_payload(task);
+}
+
+static bool task_entry_present(const Task *task) {
+#if defined(QS_TASK_WORD_PACKETS) && !defined(QS_TASK_WORD_ONLY)
+    return task_words(task) ? task->entry.word != NULL : task->entry.value != NULL;
+#else
+    return task->entry != NULL;
+#endif
+}
+
+static void task_clear_entry(Task *task) {
+#if defined(QS_TASK_WORD_PACKETS) && !defined(QS_TASK_WORD_ONLY)
+    if (task_words(task)) task->entry.word = NULL;
+    else task->entry.value = NULL;
+#else
+    task->entry = NULL;
+#endif
+}
+
 #ifdef QS_THREADS
-_Static_assert(offsetof(Task, values) == offsetof(Task, phase) + sizeof(uint64_t),
+_Static_assert(sizeof(Task) == offsetof(Task, phase) + sizeof(uint64_t),
                "budget flag occupies the task header padding");
 
 static WorkBudget **task_budget_slot(Task *task) {
@@ -157,7 +197,7 @@ static WorkBudget **task_budget_slot(Task *task) {
     else if (task_reason_headers(task)) after += task_reason_bytes(TASK_REASON_HEADERS);
     return (WorkBudget **)(void *)after;
 #else
-    return (WorkBudget **)(void *)(task->values + task->arguments + task->results);
+    return (WorkBudget **)(void *)(task_values(task) + task->arguments + task->results);
 #endif
 }
 
@@ -210,10 +250,14 @@ static void task_call(State *s, Task *task, unsigned lane) {
 #endif
     if (!s->tag && !rt_stack_probe(s, TASK_RESERVE)) {
         s->stack += TASK_RESERVE;
-#ifdef QS_TASK_WORD_PACKETS
-        task->entry(s, task_result_address(task), task->values);
+#if defined(QS_TASK_WORD_ONLY)
+        task->entry(s, task_result_word(task), (const uint64_t *)(const void *)task_payload(task));
+#elif defined(QS_TASK_WORD_PACKETS)
+        if (task_words(task))
+            task->entry.word(s, task_result_word(task), (const uint64_t *)(const void *)task_payload(task));
+        else task->entry.value(s, task_result_values(task), task_values(task));
 #else
-        task->entry(s, task->values + task->arguments, task->values);
+        task->entry(s, task_values(task) + task->arguments, task_values(task));
 #endif
         task_drain(s, &scope);
         s->stack -= TASK_RESERVE;
@@ -241,14 +285,14 @@ static void task_call(State *s, Task *task, unsigned lane) {
 static void task_discard(Task *task) {
 #ifdef QS_TASK_WORD_PACKETS
     if (!task_words(task))
-        for (unsigned i = 0; i < task_results(task); ++i) release(task_result_address(task)[i]);
+        for (unsigned i = 0; i < task_results(task); ++i) release(task_result_values(task)[i]);
     ReasonPayload *reasons = task_reason_texts(task);
     if (reasons) {
         release_reason_payload(reasons);
         release_reason_payload(reasons + 1);
     }
 #else
-    for (unsigned i = 0; i < task->results; ++i) release(task->values[task->arguments + i]);
+    for (unsigned i = 0; i < task->results; ++i) release(task_values(task)[task->arguments + i]);
     release_reason_payload(&task->error.reason);
     release_reason_payload(&task->secondary.reason);
 #endif
@@ -266,7 +310,7 @@ struct TaskLane {
 };
 
 _Static_assert(sizeof(TaskLane) == LANE_ALIGNMENT, "task lane size");
-_Static_assert(_Alignof(State) <= _Alignof(Value), "task transfer alignment");
+_Static_assert(_Alignof(State) <= _Alignof(uint64_t), "task transfer alignment");
 
 static void task_signal(Scheduler *pool, unsigned count) {
     __atomic_add_fetch(&pool->epoch, 1, __ATOMIC_SEQ_CST);
@@ -297,7 +341,7 @@ static void task_unlink(TaskLane *q, Task *task) {
 
 static bool task_claim(Task *task) {
     TaskLane *queue = task->queue;
-    if (!queue) return task->entry != NULL;
+    if (!queue) return task_entry_present(task);
     stream_lock(&queue->lock);
     bool ready = __atomic_load_n(&task->phase, __ATOMIC_RELAXED) == TASK_READY;
     if (ready) task_unlink(queue, task);
@@ -325,7 +369,7 @@ static void finish_budget_tasks(State *s, WorkBudget *budget) {
         if (task_budget(task) != budget) continue;
         if (task_claim(task)) {
             task_call(s, task, scope->lane);
-            task->entry = NULL;
+            task_clear_entry(task);
             __atomic_store_n(&task->phase, TASK_DONE, __ATOMIC_RELEASE);
         }
         task->budgeted = false;
@@ -364,19 +408,19 @@ static void task_remote(State *s, TaskLane *lane, Task *task) {
         ReasonPayload *reasons = task_reason_texts(task);
         bool owned = reasons && (reason_payload_owns(reasons) || reason_payload_owns(reasons + 1));
         if (!task_words(task))
-            for (unsigned i = 0; i < task_results(task); ++i) owned |= task_result_address(task)[i].owner != NULL;
+            for (unsigned i = 0; i < task_results(task); ++i) owned |= task_result_values(task)[i].owner != NULL;
 #else
         bool owned = reason_payload_owns(&task->error.reason) || reason_payload_owns(&task->secondary.reason);
         for (unsigned i = 0; i < task->results; ++i)
-            owned |= task->values[task->arguments + i].owner != NULL;
+            owned |= task_values(task)[task->arguments + i].owner != NULL;
 #endif
         if (owned) {
             task_discard(task);
 #ifdef QS_TASK_WORD_PACKETS
             if (task_words(task)) *task_result_word(task) = 0;
-            else for (unsigned i = 0; i < task_results(task); ++i) task_result_address(task)[i] = (Value){0};
+            else for (unsigned i = 0; i < task_results(task); ++i) task_result_values(task)[i] = (Value){0};
 #else
-            for (unsigned i = 0; i < task->results; ++i) task->values[task->arguments + i] = (Value){0};
+            for (unsigned i = 0; i < task->results; ++i) task_values(task)[task->arguments + i] = (Value){0};
 #endif
 #ifdef QS_TASK_WORD_PACKETS
             if (reasons) reasons[0] = reasons[1] = (ReasonPayload){0};
@@ -495,7 +539,7 @@ int rt_scheduler_close(State *s, Value *handle, Value *node) {
 
 #ifdef QS_TASK_WORD_PACKETS
 static inline __attribute__((always_inline)) int spawn_task(State *s, uint64_t *handle, const void *input,
-                                                            Entry entry, unsigned layout, bool words) {
+                                                            TaskEntry entry, unsigned layout, bool words) {
     TaskScope *group = s->tasks;
     unsigned count = task_argument_count(layout);
 #if defined(QS_TASK_NO_HEADERS) || defined(QS_TASK_CODES_ONLY)
@@ -511,7 +555,12 @@ static inline __attribute__((always_inline)) int spawn_value_task(State *s, uint
     unsigned count = layout & UINT16_MAX;
     unsigned results = (layout & ~TASK_STATE) >> 16;
 #endif
-    if (!group || s->region || s->authority || s->request || !entry ||
+#if defined(QS_TASK_WORD_PACKETS) && !defined(QS_TASK_WORD_ONLY)
+    bool present = words ? entry.word != NULL : entry.value != NULL;
+#else
+    bool present = entry != NULL;
+#endif
+    if (!group || s->region || s->authority || s->request || !present ||
 #ifdef QS_TASK_WORD_PACKETS
         count > MAX_STACK / sizeof(Value) || results > MAX_STACK / sizeof(Value) || (words && results != 1))
 #else
@@ -578,13 +627,13 @@ static inline __attribute__((always_inline)) int spawn_value_task(State *s, uint
 #endif
 #ifdef QS_TASK_WORD_PACKETS
     if (words) {
-        uint64_t *packet = (uint64_t *)(void *)task->values;
+        uint64_t *packet = (uint64_t *)(void *)task_payload(task);
         const uint64_t *scalars = input;
         for (unsigned i = 0; i < count; ++i) packet[i] = scalars[i];
         packet[count] = 0;
     } else {
-        for (unsigned i = 0; i < count; ++i) task->values[i] = retain(args[i]);
-        for (unsigned i = 0; i < results; ++i) task_result_address(task)[i] = (Value){0};
+        for (unsigned i = 0; i < count; ++i) task_values(task)[i] = retain(args[i]);
+        for (unsigned i = 0; i < results; ++i) task_result_values(task)[i] = (Value){0};
     }
     if (reasons == TASK_REASON_VALUES) {
         ReasonPayload *diagnostics = task_reason_texts(task);
@@ -594,8 +643,8 @@ static inline __attribute__((always_inline)) int spawn_value_task(State *s, uint
         diagnostics[0] = diagnostics[1] = NULL;
     }
 #else
-    for (unsigned i = 0; i < count; ++i) task->values[i] = retain(args[i]);
-    for (unsigned i = 0; i < results; ++i) task->values[count + i] = (Value){0};
+    for (unsigned i = 0; i < count; ++i) task_values(task)[i] = retain(args[i]);
+    for (unsigned i = 0; i < results; ++i) task_values(task)[count + i] = (Value){0};
 #endif
     if (group->last) group->last->next = task;
     else group->first = task;
@@ -611,14 +660,14 @@ static inline __attribute__((always_inline)) int spawn_value_task(State *s, uint
     if (bounded) {
 #endif
         task_call(s, task, group->lane);
-        task->entry = NULL;
+        task_clear_entry(task);
     }
 #ifdef QS_THREADS
 #ifdef QS_TASK_WORD_PACKETS
-    if (transfer) task->transfer = (State *)(void *)((unsigned char *)task->values + payload + reason_bytes +
+    if (transfer) task->transfer = (State *)(void *)(task_payload(task) + payload + reason_bytes +
                                                     (task->budgeted ? sizeof(WorkBudget *) : 0));
 #else
-    if (transfer) task->transfer = (State *)(void *)((unsigned char *)(task->values + count + results) +
+    if (transfer) task->transfer = (State *)(void *)((unsigned char *)(task_values(task) + count + results) +
                                                     (task->budgeted ? sizeof(WorkBudget *) : 0));
 #endif
     if (threaded) task_queue(task);
@@ -629,12 +678,16 @@ static inline __attribute__((always_inline)) int spawn_value_task(State *s, uint
 #ifdef QS_TASK_WORD_PACKETS
 #ifndef QS_TASK_WORD_ONLY
 int rt_task_spawn_managed_raw(State *s, uint64_t *handle, Value *args, Entry entry, unsigned layout) {
-    return spawn_task(s, handle, args, entry, layout, false);
+    return spawn_task(s, handle, args, (TaskEntry){.value = entry}, layout, false);
 }
 #endif
 
-int rt_task_spawn_word_raw(State *s, uint64_t *handle, const uint64_t *args, Entry entry, unsigned layout) {
+int rt_task_spawn_word_raw(State *s, uint64_t *handle, const uint64_t *args, WordEntry entry, unsigned layout) {
+#ifdef QS_TASK_WORD_ONLY
     return spawn_task(s, handle, args, entry, layout, true);
+#else
+    return spawn_task(s, handle, args, (TaskEntry){.word = entry}, layout, true);
+#endif
 }
 
 static int task_result(State *s, Task *task, void *out, bool word_out) {
@@ -658,9 +711,9 @@ static int task_result(State *s, Task *task, Value *out) {
     if (task->error.tag) {
 #ifdef QS_TASK_WORD_PACKETS
         if (!task_words(task))
-            for (unsigned i = 0; i < task_results(task); ++i) release(task_result_address(task)[i]);
+            for (unsigned i = 0; i < task_results(task); ++i) release(task_result_values(task)[i]);
 #else
-        for (unsigned i = 0; i < task->results; ++i) release(task->values[task->arguments + i]);
+        for (unsigned i = 0; i < task->results; ++i) release(task_values(task)[task->arguments + i]);
 #endif
         s->tag = task->error.tag;
         s->problem = task->error.problem;
@@ -690,10 +743,10 @@ static int task_result(State *s, Task *task, Value *out) {
             else replace(out, number(bits));
         } else {
             Value *dest = out;
-            for (unsigned i = 0; i < task_results(task); ++i) replace(dest + i, task_result_address(task)[i]);
+            for (unsigned i = 0; i < task_results(task); ++i) replace(dest + i, task_result_values(task)[i]);
         }
 #else
-        for (unsigned i = 0; i < task->results; ++i) replace(out + i, task->values[task->arguments + i]);
+        for (unsigned i = 0; i < task->results; ++i) replace(out + i, task_values(task)[task->arguments + i]);
 #endif
     } else task_discard(task);
     return OK;
@@ -707,7 +760,7 @@ static int task_await_object(State *s, void *out, Task *task, bool word_out) {
 #ifdef QS_THREADS
     if (task_claim(task)) task_call(s, task, group->lane);
 #else
-    if (task->entry) task_call(s, task, group->lane);
+    if (task_entry_present(task)) task_call(s, task, group->lane);
 #endif
     if (task->previous) task->previous->next = task->next;
     else group->first = task->next;
@@ -715,10 +768,10 @@ static int task_await_object(State *s, void *out, Task *task, bool word_out) {
     else group->last = task->previous;
 #ifdef QS_TASK_WORD_PACKETS
     if (!task_words(task))
-        for (Value *value = task->values, *past = task_result_address(task); value < past; ++value) release(*value);
+        for (Value *value = task_values(task), *past = task_result_values(task); value < past; ++value) release(*value);
     int status = task_result(s, task, out, word_out);
 #else
-    for (unsigned i = 0; i < task->arguments; ++i) release(task->values[i]);
+    for (unsigned i = 0; i < task->arguments; ++i) release(task_values(task)[i]);
     int status = task_result(s, task, out);
 #endif
     reclaim_local(allocation_of_payload(task));
