@@ -238,7 +238,7 @@ static const char *instruction(Program *p, Instruction *op) {
                           op->callee->typed_register_arguments == 1 ? ", 1-word register arguments" :
                           op->callee->typed_register_arguments == 2 ? ", 2-word register arguments" : "",
                           (op->callee->typed_text_unique_result || op->callee->typed_list_unique_result) ? ", statically unique result owner" : "",
-                          op->callee->typed_plain_packet ? ", native word result packet" : "");
+                          op->callee->typed_plain_packet && !op->callee->typed_register_result ? ", native word result packet" : "");
         }
         if (op->callee->function->inlining == NOINLINE_CALL)
             return format("noinline %s", op->callee->function->name->text);

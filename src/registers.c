@@ -340,7 +340,7 @@ static bool plain_word_call(Instruction *op) {
 }
 
 static bool word_result_call(Instruction *op) {
-    return product_result_call(op) || (plain_word_call(op) && op->dst);
+    return product_result_call(op) || (plain_word_call(op) && !op->callee->typed_register_result && op->dst);
 }
 
 static bool table_result_call(Instruction *op) {
@@ -2166,18 +2166,26 @@ static void select_foreign_words(Program *p) {
     }
 }
 
-/* Ordinary executable tail components use the same scalar word
- * exchange as C exports. Only closed sibling graphs can share a
- * result packet: mixed managed signatures and indirect entry edges
- * retain their existing convention until separately migrated. */
-static void select_plain_tail_components(Program *p) {
+/* These ordinary functions need addressable results across a full
+ * frame. Leaf and compact scalar aggregates retain their existing
+ * direct register/field lowering until their caller homes are native. */
+static bool plain_word_frame(Instance *i) {
+    Function *f = i->function;
+    return i->recursive || i->resources || i->has_handlers || f->stack ||
+           f->heap || f->recursion;
+}
+
+/* Ordinary native calls use the same scalar word packets as C
+ * exports. Only closed sibling graphs share an exchange: mixed
+ * managed signatures and indirect entry edges remain separate. */
+static void select_plain_call_components(Program *p) {
     if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library || p->has_tasks ||
         p->threaded || p->contexts || p->cpu_regions || p->trials) return;
     bool any = false;
     for (Instance *i = p->instances; i && !any; i = i->next)
-        any = i->tail_slots != 0;
+        any = i != p->main && (i->tail_slots || plain_word_frame(i));
     if (!any) return;
-    typedef struct { unsigned ordinal; bool member, eligible; } Choice;
+    typedef struct { unsigned ordinal; bool member, eligible, tail, register_blocked; } Choice;
     Choice *choices = allocate((size_t)p->instance_count * sizeof(*choices));
     unsigned n = 0;
     for (Instance *i = p->instances; i; i = i->next) {
@@ -2185,10 +2193,20 @@ static void select_plain_tail_components(Program *p) {
         choices[n].ordinal = i->ordinal;
         i->ordinal = n++;
     }
-    for (Instance *i = p->instances; i; i = i->next)
+    for (Instance *i = p->instances; i; i = i->next) {
+        choices[i->ordinal].member |= plain_word_frame(i);
+        bool pins = i->pin_slots != 0;
+        for (Instruction *op = i->first; op && !pins; op = op->next)
+            pins = op->op == PIN || op->op == UNPIN || op->pins;
+        choices[i->ordinal].register_blocked |= pins;
+        if (pins) for (Instruction *op = i->first; op; op = op->next)
+            if (op->callee) choices[op->callee->ordinal].register_blocked = true;
         for (Instruction *op = i->first; op; op = op->next)
-            if (op->tail == TAIL_CALL)
+            if (op->tail == TAIL_CALL) {
                 choices[i->ordinal].member = choices[op->callee->ordinal].member = true;
+                choices[i->ordinal].tail = choices[op->callee->ordinal].tail = true;
+            }
+    }
     for (Instance *i = p->instances; i; i = i->next)
         choices[i->ordinal].eligible = choices[i->ordinal].member && i != p->main &&
             !i->compact_call && foreign_word_signature(i);
@@ -2229,6 +2247,10 @@ static void select_plain_tail_components(Program *p) {
     for (Instance *i = p->instances; i; i = i->next) {
         bool native = choices[i->ordinal].eligible;
         bool inspect = native || i->typed_plain_packet;
+        if (native || i->typed_plain_packet)
+            i->typed_register_result = native && !choices[i->ordinal].tail && !choices[i->ordinal].register_blocked &&
+                i->results == 1 && abi_scalar(unit_storage(i->result)) &&
+                !i->pin_slots && !i->directives;
         i->typed_plain_packet = native;
         if (native) i->typed_arguments = true;
         for (Instruction *op = i->first; op; op = op->next)
@@ -2258,7 +2280,7 @@ void select_typed_arguments(Program *p) {
     if (p->arch != ARCH_AMD64 || p->coverage || p->testing || p->library || p->has_tasks ||
         p->contexts || p->cpu_regions) return;
     if (!mixed_argument_program(p)) {
-        select_plain_tail_components(p);
+        select_plain_call_components(p);
         return;
     }
     bool any_result = false, text_views = false, text_signatures = false;
@@ -2331,7 +2353,7 @@ void select_typed_arguments(Program *p) {
             i->reads_cpu = 0;
         }
     }
-    select_plain_tail_components(p);
+    select_plain_call_components(p);
 }
 
 /* Select a closed direct-call component. A whole-text field is a static
@@ -2599,6 +2621,7 @@ void select_typed_register_results(Program *p) {
     }
     for (Instance *i = p->instances; i; i = i->next) {
         Instance *body = native_body(i);
+        if (i->typed_plain_packet) continue;
         if (body->outcome_leaf) {
             bool valid = i->typed_arguments && i->caller_count && i->arguments > 0 && i->arguments <= 2 &&
                          !body->directives && !i->pin_slots && !body->pin_slots &&
@@ -4250,6 +4273,8 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                             ranges[slot].pinned = true;
                         else touch(&ranges[slot], pc, block + 1, weight, true);
                     }
+                } else if (op->dst && op->callee->typed_plain_packet && op->callee->typed_register_result) {
+                    touch(&ranges[op->dst], pc, block + 1, weight, true);
                 } else if (op->dst && op->callee->typed_text_result) {
                     text_slot_width(fn, ranges, op->dst, (unsigned)text_width(op->callee->result));
                     Range *r = &ranges[op->dst];

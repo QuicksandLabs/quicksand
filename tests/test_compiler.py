@@ -1,3 +1,4 @@
+import re
 import math
 import os
 import random
@@ -382,7 +383,7 @@ int err(TooDeep) deep() recursion(2) { return deep() }
 void err(TooLong) loop() { while true bound(1) {} }
 int panic(StackOverflow) tiny() stack(1) { return 0 }
 big() stack(256KiB) { return 3 }
-outer() stack(432) { return big() }
+outer() stack(256) { return big() }
 print(down(2))
 match down(3) { panic(e) => print(e) }
 match deep() { err(e) => print(e) }
@@ -394,6 +395,12 @@ print(big())
         report = self.command("stack").stdout
         self.assertIn(b"depth limit 3", report)
         self.assertIn(b"recovery reserve", report)
+        outer = re.search(rb"outer: frame (\d+) bytes, peak (\d+) bytes, runtime ceiling 256 bytes", report)
+        self.assertIsNotNone(outer, report)
+        self.assertLessEqual(int(outer[1]), 256)
+        self.assertGreater(int(outer[2]), 256)
+        # The native result packet reduces the old nested frame peak.
+        self.output("big() stack(256KiB) { return 3 }\nouter() stack(432) { return big() }\nprint(outer())", "3\n")
         self.reject("f() stack(2) stack(4) {}", "duplicate stack")
         self.reject("int f() stack(0) { return 0 }", "panic")
         self.reject("f() recursion(-1) {}", "nonnegative")

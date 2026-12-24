@@ -748,7 +748,7 @@ struct Instance {
     uint8_t reads_cpu, profile, suspension, compact_visit, typed_text_result, typed_table_result, typed_register_arguments;
     uint64_t typed_text_arguments, typed_list_arguments, typed_text_spans, typed_fixed_arguments, typed_table_arguments;
     uint64_t typed_product_text, typed_product_owned, typed_product_lists; /* disjoint native leaves; owned is a text subset */
-    bool typed_plain_packet; /* primitive foreign-call arguments and native result words */
+    bool typed_plain_packet; /* direct plain-call arguments and native result words */
     Dispatch *entry_dispatch;
     Resource *resources;
     Storage *storage, *row_plan;
@@ -803,7 +803,7 @@ static inline uint64_t typed_product_result_mask(const Instance *i) {
 }
 
 static inline bool typed_result_packet(const Instance *i) {
-    return i->typed_plain_packet || typed_product_result_mask(i);
+    return (i->typed_plain_packet && !i->typed_register_result) || typed_product_result_mask(i);
 }
 
 static inline uint64_t typed_pair_arguments(Instance *i) {

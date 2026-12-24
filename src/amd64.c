@@ -599,9 +599,13 @@ static bool register_cell_leaf(const Instance *i) {
            !i->frame_bytes && !i->pin_slots && !i->directives;
 }
 
+static bool saved_result_register(Instance *i, bool leaf) {
+    return (!i->typed_register_result || (i->typed_plain_packet && !leaf)) && !i->outcome_leaf;
+}
+
 static unsigned frame_header(Instance *i, bool leaf) {
     if (i->outcome_leaf || (leaf && register_cell_leaf(i))) return 0; // no calls or alignment-sensitive spills
-    return (leaf ? 0 : FRAME_HEADER) + typed_frame_padding(i->saved, i->typed_register_result || i->outcome_leaf) +
+    return (leaf ? 0 : FRAME_HEADER) + typed_frame_padding(i->saved, !saved_result_register(i, leaf)) +
            (i->tail_slots ? 16 : 0) + (typed_outcome_indirect(i) ? 16 : 0);
 }
 
@@ -614,7 +618,7 @@ static void restore_registers(Encoder *e, Instance *i) {
     if (i->saved >= 3) encode(e, 0x41, 0x5f);
     if (i->saved >= 2) encode(e, 0x41, 0x5e);
     if (i->saved >= 1) byte(e, 0x5d);
-    if (!i->typed_register_result && !i->outcome_leaf) encode(e, 0x41, 0x5d);
+    if (saved_result_register(i, e->frame_mode != FULL_FRAME)) encode(e, 0x41, 0x5d);
     if (!leaf_state_in_di(i)) encode(e, 0x41, 0x5c);
     if (saved_frame_base(i)) byte(e, 0x5b);
 }
@@ -1062,7 +1066,7 @@ static unsigned native_loop_alignment(const Instruction *head) {
 // sequence of native-frame drops cannot run cleanup or be entered separately.
 static Instruction *forwarded_register_finish(Encoder *e, Instruction *op) {
     if (e->coverage || e->reporting || e->function->preserve_ymm ||
-        !e->function->typed_register_result || op->op != INVOKE ||
+        !e->function->typed_register_result || e->function->typed_plain_packet || op->op != INVOKE ||
         !op->callee->typed_register_result || op->dispatch || op->tail || op->pins ||
         op->inactive || op->profile || !op->dst || e->function->storage[op->dst].reg) return NULL;
     Instruction *next = op->next;
@@ -1608,6 +1612,16 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     }
     bool view_span = op->op == GET && !op->pins && e->function->storage[op->a].view_list_home &&
                      e->function->storage[op->dst].text_home == TEXT_HOME_SPAN;
+    if (op->op == FINISH && e->function->typed_plain_packet && e->function->typed_register_result) {
+        if (!op->a || e->function->results != 1)
+            fatal("invalid native register result");
+        // A full frame keeps the result in a callee-saved register
+        // across cleanup. A lowered pure self-tail loop may instead
+        // have a leaf frame and can return directly in RDX.
+        load_scalar(e, e->frame_mode == FULL_FRAME ? 13 : DX, op->a);
+        branch(e, 0, e->leave);
+        return;
+    }
     if (op->op == FINISH && e->function->outcome_register && !e->reporting) {
         if (e->function->outcome_leaf) leaf_outcome_return(e, OUTCOME_OK_TAG, e->function->result, op->a);
         else {
@@ -4381,7 +4395,7 @@ static void function(Encoder *e, Instance *i) {
     }
     if (saved_frame_base(i)) byte(e, 0x53);
     if (!leaf_state_in_di(i)) encode(e, 0x41, 0x54);
-    if (!i->typed_register_result && !i->outcome_leaf) encode(e, 0x41, 0x55);
+    if (saved_result_register(i, leaf)) encode(e, 0x41, 0x55);
     if (i->saved >= 1) byte(e, 0x55);
     if (i->saved >= 2) encode(e, 0x41, 0x56);
     if (i->saved >= 3) encode(e, 0x41, 0x57);
@@ -4591,6 +4605,8 @@ static void function(Encoder *e, Instance *i) {
             } else helper(e, e->cleanup ? rt_leave : rt_leave_plain);
         }
         typed_outcome_exit(e, i);
+        if (i->typed_plain_packet && i->typed_register_result)
+            encode(e, 0x4c, 0x89, 0xea); // mov rdx, r13
     }
     adjust_frame(e, leaf ? frame + header : frame, false);
     if (!leaf) {

@@ -124,6 +124,69 @@ int main(void) {
                                cwd=self.work, check=True, timeout=15)
                 subprocess.run([self.work / "guards"], check=True, timeout=5)
 
+    def test_native_full_frame_register_and_plain_product_results(self):
+        if not shutil.which("cc"):
+            self.skipTest("a C compiler is unavailable")
+        self.source("""
+noinline compute(int n, int divisor) heap(4096) {
+    text = "x"*n
+    return text.len()+floordiv(n,divisor)
+}
+noinline pair(int n) heap(0,static) { return n,n+1 }
+print(compute(7,2),pair(9),[1])
+match compute(7,0) { panic(e) => print(e) }
+match compute(100000,1) { err(e) => print(e) }
+match pair(2147483647) { panic(e) => print(e) }
+""")
+        lower = self.command("lower").stdout
+        self.assertIn(b"noinline compute, typed argument frame ABI, register scalar result", lower)
+        self.assertIn(b"noinline pair, typed argument frame ABI, native word result packet", lower)
+        self.command("build", "--no-cache")
+        image = (self.work / "main").read_bytes()
+        self.command("build", "-j4")
+        self.assertEqual(image, (self.work / "main").read_bytes())
+        self.assertEqual(self.command("run").stdout, b"10 (9, 10) [1]\nDivisionByZero\nOutOfMemory\nIntegerOverflow\n")
+        compute, pair = self.code("compute"), self.code("pair")
+        self.assertIn("mov rdx, r13", compute)
+        self.assertIn("mov qword [r13+8]", pair)
+        for code in (compute,pair):
+            self.assertNotIn("<rt_enter>", code)
+            self.assertNotIn("<rt_result>", code)
+        self.native_entries({"compute": int(compute.split()[0], 16), "pair": int(pair.split()[0], 16)})
+        (self.work / "packets.c").write_text("""
+#include "runtime.h"
+#include <assert.h>
+#include <stddef.h>
+#include <limits.h>
+typedef struct { unsigned status; uint64_t bits; } NativeResult;
+_Static_assert(sizeof(NativeResult) == 16 && offsetof(NativeResult,bits) == 8, "register result");
+extern NativeResult compute(State *, void *, const uint64_t *);
+extern int pair(State *, uint64_t *, const uint64_t *);
+int main(void) {
+    State s = {.limit=MAX_HEAP,.stack_limit=MAX_STACK};
+    uint64_t args[]={7,2};
+    NativeResult a=compute(&s,0,args);
+    assert(a.status==OK && a.bits==10 && !s.stack && !s.heap && !s.frame);
+    args[1]=0;
+    a=compute(&s,0,args);
+    assert(a.status==PANIC && s.problem==P_ZERO && !s.stack && !s.heap && !s.frame);
+    s=(State){.limit=MAX_HEAP,.stack_limit=MAX_STACK};
+    args[0]=100000; args[1]=1;
+    a=compute(&s,0,args);
+    assert(a.status==ERROR && s.problem==E_MEMORY && !s.stack && !s.heap && !s.frame);
+    s=(State){.limit=MAX_HEAP,.stack_limit=MAX_STACK};
+    uint64_t out[]={11,12,13,14}, n=9;
+    assert(pair(&s,out+1,&n)==OK && out[0]==11 && out[1]==9 && out[2]==10 && out[3]==14);
+    n=INT_MAX;
+    assert(pair(&s,out+1,&n)==PANIC && s.problem==P_OVERFLOW);
+    assert(out[0]==11 && out[1]==9 && out[2]==10 && out[3]==14 && !s.stack && !s.heap && !s.frame);
+}
+""")
+        subprocess.run(["cc", "-std=c17", "-O2", "-Wall", "-Wextra", "-Werror",
+                        "-I", ROOT / "src", "-I", ROOT / "runtime", "code.S", "packets.c", "-o", "packets"],
+                       cwd=self.work, check=True, timeout=15)
+        subprocess.run([self.work / "packets"], check=True, timeout=5)
+
     def test_native_explicit_text_copy_result_entry(self):
         if not shutil.which("cc"):
             self.skipTest("a C compiler is unavailable")

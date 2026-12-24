@@ -1107,7 +1107,7 @@ static void instance_shape(Program *p, Instance *i) {
     hash_bytes(&h, &i->packed_result, sizeof(i->packed_result));
     hash_bytes(&h, &i->compact_call, sizeof(i->compact_call));
     hash_bytes(&h, &i->typed_arguments, sizeof(i->typed_arguments));
-    if (i->typed_plain_packet) hash_string(&h, "foreign-native-word-packet");
+    if (i->typed_plain_packet) hash_string(&h, "native-plain-word-packet");
     if (i->accounted_calls) hash_string(&h, "accounted-native-calls");
     if (i->static_stack) hash_string(&h, "closed-static-stack-unaccounted-native");
     if (i->typed_register_result) hash_string(&h, "typed-register-result-forward");
