@@ -5254,6 +5254,24 @@ match deny(original) {
         self.assertEqual(self.command("run", "--check-principal", "copy_sorted").stdout,
                          b"-1 [-1, 2, 4, 4] [4, -1, 4, 2]\nno memory [4, -1, 4, 2]\n")
 
+    def test_fixed_rows_keep_principal_types_independent_of_physical_layout(self):
+        for layout in ("aos", "soa", "aosoa(8)"):
+            with self.subTest(layout=layout):
+                self.source(f"""
+dataclass R {{ int xs[3]; str[5] id; int z }}
+work() heap(0, static) {{
+    {layout} R rows[2] = [R([1,2,3], "a", 8), R([3,4,5], "b", 11)]
+    rows[0].xs[1] = 7
+    return rows[0].xs[1] + rows[1].z
+}}
+print(work())
+""")
+                self.assertEqual(self.command("run", "--check-principal", "work").stdout, b"18\n")
+        bad = self.report("bad() { soa int xs[2] = [1,2]; return xs[0] }", "bad", 1)
+        self.assertIn(b"layout annotation requires a list of records or tuples", bad.stderr)
+        bad = self.report("dataclass R { int x }; bad() { soa R xs[2] = [R(1)]; return xs[0].x }", "bad", 1)
+        self.assertIn(b"incompatible generic sizes", bad.stderr)
+
     def test_principal_sort_reverse_option_preserves_layout_and_effects(self):
         source = """
 descending(list(int8) values) { return values.sorted(reverse=true) }

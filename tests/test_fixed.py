@@ -1031,6 +1031,7 @@ work() heap(0, static) {{
 }}
 print(work())
 """, "18\n")
+                self.assertEqual(self.command("run", "--check-principal", "work").stdout, b"18\n")
                 lower = self.command("lower").stdout
                 self.assertNotIn(b"escaping heap storage", lower)
                 self.assertIn(b"indexed load  proved OutOfBounds", lower)

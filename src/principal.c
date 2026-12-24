@@ -11,6 +11,7 @@
 #include "parallel_loop.h"
 #include "native_pins.h"
 #include "native_ops.h"
+#include "rows.h"
 #include <string.h>
 
 #include "type_solver.h"
@@ -3021,7 +3022,7 @@ static ResultFlow collect_flow_inner(const FlowDriver *driver, void *driver_stat
                 }
             }
             flow.assigned = assigned;
-        } else if (n->kind == ASSIGN && n->bound && n->type && !n->name && !n->row_layout &&
+        } else if (n->kind == ASSIGN && n->bound && n->type && !n->name &&
                    n->a->kind == IDENT && n->mode != 3 && driver->fixed_binding) {
             Token *name = n->a->token;
             if (scope_parameter(function, name) >= 0 || local_binding(bindings, name) ||
@@ -3536,6 +3537,10 @@ static unsigned symbolic_fixed_binding(void *state, const FlowBinding *locals, N
         dimension = type_arguments_of(type_term(solver, storage))[0];
     } else {
         dimension = fixed_dimension(solver, &scope, n->bound);
+        if (n->row_layout && !row_record(n->type)) {
+            if (open_type(n->type)) unsupported(site, "this generic fixed row layout in principal inference");
+            error(site, "a layout annotation requires a list of records or tuples");
+        }
         if (string(n->type)) {
             if (n->text_access == TEXT_GROW) error(site, "a fixed string cannot grow");
             storage = type_fixed_text(solver, n->type, dimension, site);
