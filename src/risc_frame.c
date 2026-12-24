@@ -48,10 +48,12 @@ static _Noreturn void indirect_call(Risc *e, Token *site, Type view) {
 static Record *flat_record(Type type) {
     type = unit_storage(type);
     Record *r = pointer_type(type) ? NULL : record(type);
-    if (!r || r->callable || r->view_of || r->capability || !plain_group(type) || value_slots(type) < 1) return NULL;
+    if (!r || r->callable || r->view_of || r->capability || r->borrows || r->links || !r->flat || vector_type(type) ||
+        value_slots(type) < 1)
+        return NULL;
     for (int k = 0; k < r->slots; ++k) {
         Type part = unit_storage(r->flat[k]);
-        if (part == UNION_SLOT || !scalar_word(part)) return NULL;
+        if (part == UNION_SLOT || (!scalar_word(part) && !string(part))) return NULL;
     }
     return r;
 }
@@ -95,7 +97,8 @@ static void signature(Risc *e, Instance *i) {
     f->slots = allocate((size_t)native_body(i)->slots * sizeof(*f->slots));
     f->args = allocate((size_t)(i->arguments + 1) * sizeof(*f->args));
     f->arg_types = allocate((size_t)(i->arguments + 1) * sizeof(Type));
-    f->result_words = result ? (unsigned)i->results : 0;
+    f->result_words = 0;
+    for (int k = 0; result && k < result->slots; ++k) f->result_words += 1 + string(unit_storage(result->flat[k]));
     unsigned gp = 0, fp = 0, stack = 0;
     int at = 0;
     for (int j = 0; j < fn->count; ++j) {
@@ -104,9 +107,11 @@ static void signature(Risc *e, Instance *i) {
         if (flat) {
             if (at + flat->slots > i->arguments) r_unsupported(e, fn->params[j].name, "this argument type");
             for (int k = 0; k < flat->slots; ++k, ++at) {
-                Type part = unqualified(unit_storage(flat->flat[k]));
-                f->slots[at + 1] = (RSlot){.written = true, .real = floating(part) ? part : 0};
-                place_argument(e, f, at, part, false, &gp, &fp, &stack);
+                Type part = unit_storage(flat->flat[k]);
+                bool pair = string(part);
+                if (!pair) part = unqualified(part);
+                f->slots[at + 1] = (RSlot){.written = true, .pair = pair, .real = floating(part) ? part : 0};
+                place_argument(e, f, at, part, pair, &gp, &fp, &stack);
             }
             continue;
         }
@@ -256,7 +261,8 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         return;
     case FINISH:
         note(f, op->a);
-        for (unsigned k = 1; op->a && k < f->result_words; ++k) note(f, op->a + (int)k);
+        for (int k = 1; op->a && f->result_words && k < record(unit_storage(f->instance->result))->slots; ++k)
+            note(f, op->a + k);
         return;
     case TEXT: case TEXT16: pair = true; break;
     case VIEW: {
@@ -428,12 +434,15 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         }
         f->calls = true;
         pair = string(op->callee->result);
-        for (unsigned k = 1; op->dst && k < callee->result_words; ++k) {
+        Record *returned = callee->result_words ? record(unit_storage(op->callee->result)) : NULL;
+        for (int k = 1; op->dst && returned && k < returned->slots; ++k) {
             RSlot *part = f->slots + op->dst + k;
             part->written = true;
             part->constant = false;
+            part->pair |= string(unit_storage(returned->flat[k]));
             ++part->uses;
         }
+        if (returned) pair = string(unit_storage(returned->flat[0]));
         break;
     }
     case ATOMIC_OP: {
@@ -849,10 +858,13 @@ void r_invoke(Risc *e, RFunction *f, Instruction *op) {
     if (e->recover) r_branch(e, RC_NE, RR_A7, RR_ZERO, e->landing);
     if (!op->dst || op->discarded || op->callee->result == VOID) return;
     if (callee->result_words) {
-        for (unsigned k = 0; k < callee->result_words; ++k) {
-            r_memory(e, true, 8, RR_T0, RR_SP, 8 * k);
-            r_write(e, f, op->dst + (int)k, 0, RR_T0);
-        }
+        Record *r = record(unit_storage(op->callee->result));
+        unsigned word = 0;
+        for (int k = 0; k < r->slots; ++k)
+            for (unsigned part = 0; part <= (unsigned)string(unit_storage(r->flat[k])); ++part, ++word) {
+                r_memory(e, true, 8, RR_T0, RR_SP, 8 * word);
+                r_write(e, f, op->dst + k, part, RR_T0);
+            }
         return;
     }
     Type result = unqualified(unit_storage(op->callee->result));
@@ -865,8 +877,11 @@ void r_invoke(Risc *e, RFunction *f, Instruction *op) {
 
 void r_result(Risc *e, RFunction *f, Instruction *op) {
     if (op->a && f->result_words) {
-        for (unsigned k = 0; k < f->result_words; ++k)
-            r_memory(e, false, 8, r_read(e, f, op->a + (int)k, 0, RR_T0), RR_SP, f->frame + 8 * k);
+        Record *r = record(unit_storage(f->instance->result));
+        unsigned word = 0;
+        for (int k = 0; k < r->slots; ++k)
+            for (unsigned part = 0; part <= (unsigned)string(unit_storage(r->flat[k])); ++part, ++word)
+                r_memory(e, false, 8, r_read(e, f, op->a + k, part, RR_T0), RR_SP, f->frame + 8 * word);
     } else if (op->a) {
         Type type = unqualified(unit_storage(f->instance->result));
         if (floating(type)) r_copy_real(e, f, op->a, r_argument_float(e, 0), type == F32);

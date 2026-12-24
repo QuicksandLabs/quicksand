@@ -177,6 +177,19 @@ let l = leaf(Point(4, 1.25))
 print(l.x, l.y)
 """, "63\n3.5 111 true 3\n23\n12 2.5\n")
 
+    def test_records_with_text_fields_pass_by_value(self):
+        self.output("""
+struct Tag {
+    str name
+    int n
+    float w
+}
+noinline label(Tag t, str suffix) { return Tag(t.name, t.n + 1, t.w * 2.0) }
+noinline show(Tag t) { print(t.name, t.n, t.w) }
+let t = label(Tag("box", 3, 0.5), "x")
+show(t)
+""", "box 4 1.0\n")
+
     def test_handler_state_lives_in_global_cells(self):
         self.output("""
 class Clock {
