@@ -767,6 +767,7 @@ void drive_generator(Check *s, Node *call, Function *f, YieldLoop *y) {
 }
 
 static void paused_body(Node *n, unsigned depth);
+static Token *named_token(Token *site, const char *text);
 
 static Function *called_generator(Module *m, Function *at, Node *call) {
     if (call->kind == METHOD && at->receiver && call->a->kind == IDENT && is(call->a->token, "this")) {
@@ -807,8 +808,12 @@ void propagate_yields(Program *program) {
 }
 
 bool pausable_call(Check *s, Node *call) {
-    if (!s->yielding && !s->resumable) return false;
     if (call->kind != CALL && call->kind != METHOD) return false;
+    if (!s->yielding && !s->resumable) {
+        if (call->kind == CALL && yielding_function(s, call) && !operation_handled(s, named_token(call->token, "Yield")))
+            error(call->token, "calling a generator function as a statement runs nothing; loop over it or store it");
+        return false;
+    }
     Function *f = yielding_function(s, call);
     if (!f) return false;
     if (s->yielding) {
@@ -922,17 +927,79 @@ static Token *named_token(Token *site, const char *text) {
     return name;
 }
 
-static Record *frame_record(Token *site) {
-    static Record *frame;
-    if (frame) return frame;
-    frame = new_record(NULL, named_token(site, "generator frame"));
-    frame->fields = allocate(FRAME_FIELDS * sizeof(Field));
-    for (int j = 0; j < FRAME_FIELDS; ++j)
+static unsigned frame_need(Function *f, Node *n, unsigned depth) {
+    unsigned need = 0;
+    for (; n && depth < MAX_DEPTH; n = n->next) {
+        if (n->kind == LAMBDA) continue;
+        if (n->kind == ASSIGN) ++need;
+        if (n->kind == EACH) need += 3;
+        if (n->kind == EVAL && n->a && (n->a->kind == CALL || n->a->kind == METHOD)) {
+            Function *helper = called_generator(f->module, f, n->a);
+            if (helper && helper->yields && helper != f && depth < 16)
+                need += (unsigned)helper->count + frame_need(helper, helper->body, depth + 1);
+        }
+        need += frame_need(f, n->a, depth + 1) + frame_need(f, n->b, depth + 1) +
+                frame_need(f, n->c, depth + 1) + frame_need(f, n->d, depth + 1);
+    }
+    return need;
+}
+
+static Record *frame_record(Function *f) {
+    if (f->frame) return f->frame;
+    unsigned cells = FRAME_PARAMS + (unsigned)f->count + frame_need(f, f->body, 0) + 2;
+    if (cells > FRAME_FIELDS) cells = FRAME_FIELDS;
+    Token *site = f->name;
+    Record *frame = f->frame = new_record(NULL, named_token(site, format("%s generator", f->name->text)));
+    frame->generator = f;
+    frame->fields = allocate(cells * sizeof(Field));
+    for (unsigned j = 0; j < cells; ++j)
         frame->fields[j] = (Field){.name = named_token(site, format("cell%d", j)), .type = I64};
-    frame->count = FRAME_FIELDS;
+    frame->count = (int)cells;
     frame->defined = true;
     value_slots(frame->type);
     return frame;
+}
+
+static bool frame_param(Function *f, int i);
+static Function *generator_step(Function *f);
+
+static bool only_yields(Function *f, Node *n, unsigned depth) {
+    for (; n && depth < MAX_DEPTH; n = n->next) {
+        if (n->kind == LAMBDA) continue;
+        if (n->kind == PERFORM && !is(n->name, "Yield")) return false;
+        if (n->kind == EVAL && n->a && (n->a->kind == CALL || n->a->kind == METHOD)) {
+            Function *helper = called_generator(f->module, f, n->a);
+            if (helper && helper->yields && helper != f && (depth >= 16 || !only_yields(helper, helper->body, depth + 1)))
+                return false;
+        }
+        if (!only_yields(f, n->a, depth + 1) || !only_yields(f, n->b, depth + 1) ||
+            !only_yields(f, n->c, depth + 1) || !only_yields(f, n->d, depth + 1))
+            return false;
+    }
+    return true;
+}
+
+void prepare_generator(Program *program, Function *f, int depth) {
+    if (f->yield_typed || program->contexts || f->scheme || f->contracts || f->rest || f->keywords || f->heap ||
+        f->stack || f->recursion)
+        return;
+    for (int i = 0; i < f->count; ++i)
+        if (!f->params[i].type || !frame_param(f, i)) return;
+    if (!only_yields(f, f->body, 0)) return;
+    paused_body(f->body, 0);
+    f->driven = true;
+    Function *step = generator_step(f);
+    Type types[1] = {step->params[0].type};
+    specialize(program, step, types, depth);
+}
+
+Type generator_type(Function *f) {
+    return frame_record(f)->type;
+}
+
+Function *generator_of(Type type) {
+    Record *r = pointer_type(type) ? NULL : record(type);
+    return r ? r->generator : NULL;
 }
 
 static bool saved_type(Type type) {
@@ -953,7 +1020,7 @@ static Function *generator_step(Function *f) {
     step->body = f->body;
     step->params = allocate((size_t)(f->count + 1) * sizeof(Param));
     step->params[0] = (Param){.name = named_token(f->name, "generator frame"),
-                              .type = POINTER_TYPE | frame_record(f->name)->type};
+                              .type = POINTER_TYPE | frame_record(f)->type};
     step->count = 1;
     for (int i = 0; i < f->count; ++i)
         if (!frame_param(f, i)) step->params[step->count++] = f->params[i];
@@ -1056,7 +1123,7 @@ static int frame_field(Check *s, Token *site, int slot) {
     Resumable *r = s->resumable;
     for (unsigned j = FRAME_PARAMS; j < r->used; ++j)
         if (r->fields[j] == slot) return (int)j;
-    if (r->used == FRAME_FIELDS) unsupported(site, "more live locals in a stored generator than its frame holds");
+    if (r->used == (unsigned)frame_record(s->instance->function->resumable)->count) unsupported(site, "more live locals in a stored generator than its frame holds");
     r->fields[r->used] = slot;
     return (int)r->used++;
 }
@@ -1121,10 +1188,10 @@ bool bind_paused_generator(Check *s, Node *assignment, Token *name) {
     paused_body(f->body, 0);
     f->driven = true;
     Function *step = generator_step(f);
-    Record *frame = frame_record(name);
+    Record *frame = frame_record(f);
     int base = slots(s, name, value_slots(frame->type));
     Ref binding = reference(base, frame->type);
-    for (int j = 0; j < FRAME_FIELDS; ++j) {
+    for (int j = 0; j < frame->count; ++j) {
         Ref field = field_ref(binding, frame->fields[j]);
         emit(s, name, CONSTANT, field.slot, 0, 0, 0);
     }
@@ -1154,31 +1221,139 @@ bool bind_paused_generator(Check *s, Node *assignment, Token *name) {
     binding.known = false;
     Variable *var = declare(s, name, binding, false);
     var->stepper = step;
-    var->stepper_args = held;
+    var->stepper_args = passed ? held : NULL;
     return true;
 }
 
 static Ref pull_paused(Check *s, Token *site, Variable *variable) {
+    Function *f = generator_of(variable->ref.type), *step = generator_step(f);
     Node target = {.kind = IDENT, .token = variable->name};
     Node address = {.kind = ADDRESS_OF, .token = site, .a = &target, .name = variable->name};
     Ref args[MAX_ARGS];
+    bool fixed = variable->immutable;
+    variable->immutable = false;
     args[0] = value(s, &address, UNKNOWN);
-    for (int j = 1; j < variable->stepper->count; ++j) {
+    variable->immutable = fixed;
+    for (int j = 1; j < step->count; ++j) {
+        if (!variable->stepper_args) error(site, "this generator keeps a list or string argument outside its value");
         Node held = {.kind = IDENT, .token = variable->stepper_args[j - 1]};
         args[j] = value(s, &held, UNKNOWN);
     }
-    Node callee = {.kind = IDENT, .token = variable->stepper->name};
+    Node callee = {.kind = IDENT, .token = step->name};
     Node call = {.kind = CALL, .token = site, .a = &callee};
-    invoke_values(s, &call, variable->stepper, (Ref){0}, args);
-    return field_ref(variable->ref, frame_record(site)->fields[FRAME_STATE]);
+    invoke_values(s, &call, step, (Ref){0}, args);
+    return field_ref(variable->ref, frame_record(f)->fields[FRAME_STATE]);
+}
+
+Variable *paused_variable(Check *s, Node *n) {
+    if (n->kind != IDENT) return NULL;
+    Variable *variable = lookup(s, n->token, false);
+    return variable && generator_of(variable->ref.type) ? variable : NULL;
+}
+
+static Ref paused_item(Token *site, Variable *variable) {
+    Function *f = generator_of(variable->ref.type);
+    if (!f->yield_typed) error(site, "a stored generator that never yields has no element type");
+    Ref cell = field_ref(variable->ref, frame_record(f)->fields[FRAME_ITEM]);
+    cell.type = f->yield_type;
+    return cell;
+}
+
+Ref next_paused_generator(Check *s, Node *n, Variable *variable) {
+    Token *site = n->name;
+    if (!is(site, "next") || n->b || is(n->token, "->"))
+        error(site, "a stored generator only supports .next() without arguments");
+    if (s->contract || s->comptime_budget) unsupported(site, "pulling a stored generator in a contract or comptime");
+    if (s->lifting) unsupported(site, "hoisting a stored generator pull");
+    Label *empty = label(), *done = label();
+    Ref state = pull_paused(s, site, variable);
+    Ref zero = constant(s, site, I64, 0);
+    emit(s, site, IF_COMPARE, 0, state.slot, zero.slot, I64 | (LT << 8))->target = empty;
+    Ref item = paused_item(site, variable);
+    Ref result = reference(slots(s, site, 1), item.type);
+    emit(s, site, COPY, result.slot, item.slot, 0, item.type);
+    jump(s, site, JUMP, 0, done);
+    bind_label(s, empty);
+    fallible(s, emit(s, site, FAIL, 0, 0, 0, NONE), NONE);
+    bind_label(s, done);
+    return result;
+}
+
+Ref generator_value(Check *s, Node *call, Function *f) {
+    Token *site = call->a->token;
+    if (f->scheme || f->contracts || f->rest || f->keywords || f->heap || f->stack || f->recursion)
+        unsupported(f->name, "a generic, constrained or limited stored generator");
+    if (f->count > FRAME_FIELDS - FRAME_PARAMS) unsupported(f->name, "this many generator parameters");
+    paused_body(f->body, 0);
+    f->driven = true;
+    generator_step(f);
+    Record *frame = frame_record(f);
+    Ref result = reference(slots(s, site, value_slots(frame->type)), frame->type);
+    for (int j = 0; j < frame->count; ++j) {
+        Ref field = field_ref(result, frame->fields[j]);
+        emit(s, site, CONSTANT, field.slot, 0, 0, 0);
+    }
+    int count = 0;
+    for (Node *arg = call->b; arg; arg = arg->next) {
+        if (arg->name || arg->a->kind == SPREAD) unsupported(arg->token, "named or spread arguments to a generator function");
+        if (count == f->count) error(arg->token, "'%s' takes %d argument%s", f->name->text, f->count, f->count == 1 ? "" : "s");
+        Param *param = &f->params[count];
+        if (!param->type || param->reference || param->value || param->shape || !frame_param(f, count))
+            unsupported(param->name, "a generator value whose function takes something other than a declared number or bool");
+        Ref v = convert(s, arg->token, value(s, arg->a, param->type), param->type, false);
+        Ref field = field_ref(result, frame->fields[FRAME_PARAMS + count]);
+        emit(s, arg->token, COPY, field.slot, v.slot, 0, param->type);
+        ++count;
+    }
+    if (count != f->count) error(call->token, "'%s' takes %d argument%s", f->name->text, f->count, f->count == 1 ? "" : "s");
+    return result;
+}
+
+static void paused_loop(Check *s, Node *n, Variable *variable);
+
+void drive_paused(Check *s, Variable *variable, YieldLoop *y) {
+    Token *site = y->loop->token;
+    Function *f = generator_of(variable->ref.type);
+    y->caller = s;
+    y->function = f;
+    y->end = y->exit = label();
+    y->outer = s->yielding;
+    Label *start = label();
+    bind_label(s, start);
+    Ref state = pull_paused(s, site, variable);
+    Ref zero = constant(s, site, I64, 0);
+    emit(s, site, IF_COMPARE, 0, state.slot, zero.slot, I64 | (LT << 8))->target = y->end;
+    Ref item = paused_item(site, variable);
+    if (y->typed) item = convert(s, site, item, y->item, false);
+    else {
+        y->item = item.type;
+        y->typed = true;
+    }
+    Loop loop = {.step = label(), .end = y->exit, .node = y->loop, .outer = s->loop,
+                 .scope = s->vars, .entry_clock = s->write_clock};
+    s->loop = &loop;
+    y->each(s, y, item);
+    leave(s, loop.scope);
+    bind_label(s, loop.step);
+    s->loop = loop.outer;
+    jump(s, site, JUMP, 0, start);
+    bind_label(s, y->end);
 }
 
 bool iterate_paused_generator(Check *s, Node *n) {
-    if (n->b->kind != IDENT) return false;
-    Variable *variable = lookup(s, n->b->token, false);
-    if (!variable || !variable->stepper) return false;
+    Variable *variable = paused_variable(s, n->b);
+    if (!variable) return false;
+    paused_loop(s, n, variable);
+    return true;
+}
+
+void iterate_generator_value(Check *s, Node *n, Ref made) {
+    Token *hidden = named_token(n->token, "looped generator");
+    paused_loop(s, n, declare(s, hidden, local_slot(s, hidden, made), false));
+}
+
+static void paused_loop(Check *s, Node *n, Variable *variable) {
     Token *site = n->token;
-    Function *f = variable->stepper->resumable;
     if (n->a) unsupported(site, "several loop variables over a stored generator");
     if (n->alignment || n->unroll || n->peel || n->interleave || n->bound || n->invariants ||
         (s->switching && s->switching->b == n))
@@ -1191,10 +1366,7 @@ bool iterate_paused_generator(Check *s, Node *n) {
     Ref state = pull_paused(s, site, variable);
     Ref zero = constant(s, site, I64, 0);
     emit(s, site, IF_COMPARE, 0, state.slot, zero.slot, I64 | (LT << 8))->target = loop.end;
-    if (!f->yield_typed) error(site, "a stored generator that never yields has no element type");
-    Ref cell = field_ref(variable->ref, frame_record(site)->fields[FRAME_ITEM]);
-    cell.type = f->yield_type;
-    Ref item = cell;
+    Ref item = paused_item(site, variable);
     if (!is(n->name, "_")) declare(s, n->name, local_slot(s, n->name, item), false)->parameter = true;
     statement(s, n->d);
     leave(s, loop.scope);
@@ -1204,5 +1376,4 @@ bool iterate_paused_generator(Check *s, Node *n) {
     bind_label(s, loop.end);
     finish_text_view_loop(&loop);
     s->loop = loop.outer;
-    return true;
 }

@@ -169,6 +169,7 @@ struct Record {
     Token *name;
     Module *module;
     HandlerArm *arms;
+    struct Function *generator;
     struct AtomicCell **handler_state;
     struct Quantity *quantity;
     struct RecordApplication *application;
@@ -244,6 +245,7 @@ struct Function {
     uint8_t inlining, result_access, rest, keywords, placement;
     bool optimize_size, host_fp, addresses, captures_resolved, moves_captures, yields, driven, yield_typed;
     Function *resumable, *step;
+    struct Record *frame;
     Type yield_type;
     bool principal_summary_visiting, principal_summary_tried;
     struct SectionSlot *section;

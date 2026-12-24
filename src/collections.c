@@ -448,8 +448,8 @@ static void collect_yield(Check *s, YieldLoop *y, Ref item) {
     }
 }
 
-static Ref yielding_iteration(Check *s, Node *output, Node *n, Node *consumer, Function *f, Type expected,
-                              bool materialize) {
+static Ref yielding_iteration(Check *s, Node *output, Node *n, Node *consumer, Function *f, Variable *paused,
+                              Type expected, bool materialize) {
     Token *t = n->token;
     if (n->a && n->a->kind == FOR_CLAUSE) unsupported(t, "several for clauses over a generator function");
     if (n->bound || (consumer && (consumer->bound || consumer->invariants)))
@@ -469,7 +469,8 @@ static Ref yielding_iteration(Check *s, Node *output, Node *n, Node *consumer, F
         c.result.known = false;
     }
     YieldLoop y = {.loop = consumer ? consumer : output, .each = collect_yield, .data = &c};
-    drive_generator(s, n->b, f, &y);
+    if (paused) drive_paused(s, paused, &y);
+    else drive_generator(s, n->b, f, &y);
     if (collect && !c.result.type) error(t, "a list collected from a generator function that never yields has no element type");
     if (c.sum && !y.typed) error(t, "a sum over a generator function that never yields has no type");
     return c.result;
@@ -493,7 +494,9 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
         n = n->b;
     }
     Function *driver = n->kind != EACH || consumer ? yielding_function(s, n->b) : NULL;
-    if (driver) return yielding_iteration(s, output, n, consumer, driver, expected, materialize);
+    if (driver) return yielding_iteration(s, output, n, consumer, driver, NULL, expected, materialize);
+    Variable *paused = n->kind != EACH || consumer ? paused_variable(s, n->b) : NULL;
+    if (paused) return yielding_iteration(s, output, n, consumer, NULL, paused, expected, materialize);
     Token *t = n->token;
     bool range = n->b->kind == RANGE;
     bool collect = output->kind == COMPREHENSION || materialize;
@@ -542,6 +545,11 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
         table = table_type(base.type);
         if (reverse && (!sequence(base.type) || view_list(base.type)))
             error(t, "reverse_iter requires a list or string");
+        if (!table && !reverse && n->kind == EACH && output == n && !consumer && !n->a && generator_of(base.type)) {
+            iterate_generator_value(s, n, base);
+            leave(s, scope);
+            return result;
+        }
         if (!table && !sequence(base.type)) error(t, "expected a range, list or string, dictionary or set");
         if (table && (n->unroll || (n->kind == EACH && (n->peel || n->interleave))))
             error(t, "loop directives require a counted range or a sequential collection");
