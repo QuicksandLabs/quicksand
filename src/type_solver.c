@@ -2130,11 +2130,23 @@ static void solve_variant(TypeSolver *s, TypeTermId value, const TypeTerm *patte
         error(site, "variant '%s' needs %d fields", arm->name->text, payload ? payload->count : 0);
     const TypeTermId *items = type_arguments_of(pattern);
     Module *scope = pattern->scope;
+    const TypeTerm *application = type_term(s, value);
+    TypeTermId projected = UINT32_MAX;
+    if (application->kind == APPLICATION_SHAPE) {
+        const TypeTerm *variants = type_term(s, application->result);
+        if (variants->kind != TUPLE_SHAPE || variants->count != (unsigned)r->count)
+            fatal("invalid generic union projection");
+        projected = type_arguments_of(variants)[variant];
+        const TypeTerm *fields = type_term(s, projected);
+        if (fields->kind != RECORD_SHAPE || fields->count != (unsigned)payload->count)
+            fatal("invalid generic union payload projection");
+    }
     for (unsigned j = 0; j < (unsigned)payload->count; ++j) {
         const Field *field = &payload->fields[j];
         if (items[j] == UINT32_MAX) continue; // A discarded payload does not grant access.
         if (scope != r->module && private_name(field->name)) error(site, "cannot read a private field");
-        unsigned actual = type_atom(s, field->type | (type & TAINT), site);
+        TypeTermId actual = projected == UINT32_MAX ? type_atom(s, field->type | (type & TAINT), site) :
+            type_term(s, type_arguments_of(type_term(s, projected))[j])->result;
         type_require_subtype(s, actual, items[j], site);
     }
 }
@@ -3000,6 +3012,8 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
             // A rigid generic binding can require an already known nominal layout.
             continue;
         } else if (a->term.kind == APPLICATION_SHAPE && b->term.kind == FIELD_SHAPE) {
+            Record *model = record(a->term.atom);
+            if (model && model->tag_type) error(bound.site, "match a union variant to access its payload");
             type_require_subtype(s, a->term.result, bound.upper, bound.site);
         } else if (a->term.kind == APPLICATION_SHAPE || b->term.kind == APPLICATION_SHAPE) {
             solve_application(s, &a->term, &b->term, bound.site);

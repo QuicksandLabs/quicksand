@@ -1197,7 +1197,10 @@ static unsigned principal_aggregate(Inference *s, const PrincipalScope *scope, N
             type_require_store(s->solver, pending[j].value, formals[index], pending[j].site);
         }
         for (unsigned j = 0; j < formal_count; ++j)
-            if (formals[j] == UINT32_MAX) unsupported(call->token, "this unbound generic constructor argument in principal inference");
+            if (formals[j] == UINT32_MAX) {
+                if (!result->tag_type) unsupported(call->token, "this unbound generic constructor argument in principal inference");
+                formals[j] = type_variable(s->solver, call->token);
+            }
         return generic_application(s, pattern, formals, scope->function->module, call->token, depth + 1);
     }
     return concrete_shape(s, result->type, scope->function->module, call->token, depth + 1);
@@ -4525,28 +4528,35 @@ static bool principal_application(Type type, unsigned count, bool *typed, bool *
     if (!r || r->type != type || !r->application || !r->application->open) return false;
     const RecordApplication *app = r->application;
     Record *model = app->model;
-    if (model == r || model->count > MAX_ARGS || !model->module || model->tag_type || model->constructor ||
+    if (model == r || model->count > MAX_ARGS || !model->module || model->constructor ||
         model->properties || model->base || model->invariants || model->destroyers || model->pool ||
         model->links || model->view_of || model->capability || model->constrained || model->dynamic)
         return false;
     const Scheme *scheme = model_scheme(model);
     if (!scheme || scheme->count != app->count || app->count > MAX_ARGS) return false;
     bool type_field_use[MAX_ARGS] = {0}, size_field_use[MAX_ARGS] = {0};
-    for (int j = 0; j < model->count; ++j) {
-        const Field *field = &model->fields[j];
-        if (!field->name || field->merged) return false;
-        if (field->shape) {
-            if (!list_depth(field->type) && !string(field->type)) return false;
-            if (field->shape & SHAPE_VARIABLE) {
-                unsigned index = field->shape & ~SHAPE_VARIABLE;
-                if (index >= app->count) return false;
-                size_field_use[index] = true;
+    // A union's applications bind the same type/size arguments in every
+    // variant payload; the discriminant itself is not a type argument.
+    int payloads = model->tag_type ? model->count : 1;
+    for (int k = 0; k < payloads; ++k) {
+        Record *payload = model->tag_type ? record(model->fields[k].type) : model;
+        if (!payload || payload->count > MAX_ARGS) return false;
+        for (int j = 0; j < payload->count; ++j) {
+            const Field *field = &payload->fields[j];
+            if (!field->name || field->merged) return false;
+            if (field->shape) {
+                if (!list_depth(field->type) && !string(field->type)) return false;
+                if (field->shape & SHAPE_VARIABLE) {
+                    unsigned index = field->shape & ~SHAPE_VARIABLE;
+                    if (index >= app->count) return false;
+                    size_field_use[index] = true;
+                }
             }
+            if (generic_variable(field->type, app->count)) type_field_use[variable_index(field->type)] = true;
+            else if (open_type(field->type)) {
+                if (!principal_application(field->type, app->count, type_field_use, size_field_use, budget)) return false;
+            } else if (!principal_atom(field->type)) return false;
         }
-        if (generic_variable(field->type, app->count)) type_field_use[variable_index(field->type)] = true;
-        else if (open_type(field->type)) {
-            if (!principal_application(field->type, app->count, type_field_use, size_field_use, budget)) return false;
-        } else if (!principal_atom(field->type)) return false;
     }
     for (unsigned j = 0; j < app->count; ++j) {
         Type arg = app->arguments[j];
@@ -4637,6 +4647,16 @@ static TypeTermId generic_projection(Inference *s, Record *model, const TypeTerm
     if (depth >= PRINCIPAL_DEPTH || model->count > MAX_ARGS)
         unsupported(site, "this generic record projection in principal inference");
     TypeTermId fields[MAX_ARGS];
+    if (model->tag_type) {
+        // The projection is a tuple of payload shapes, not record fields
+        // of the sum itself. Only a variant pattern may expose a payload.
+        for (int j = 0; j < model->count; ++j) {
+            Record *payload = record(model->fields[j].type);
+            if (!payload) fatal("missing generic union payload");
+            fields[j] = generic_projection(s, payload, args, payload->module, site, depth + 1, UNKNOWN, false);
+        }
+        return type_tuple_shape(s->solver, fields, (unsigned)model->count, site);
+    }
     unsigned count = 0;
     for (int j = 0; j < model->count; ++j) {
         const Field *field = &model->fields[j];

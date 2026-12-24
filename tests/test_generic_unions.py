@@ -120,6 +120,34 @@ print(empty, w, sizeof(Kind(int,2)))
 match w { A(xs) => print(xs[0]) B() => {} }
 """, "B() A(data=[4, 2]) 12\n4\n")
 
+    def test_principal_variant_payloads_bind_generic_arguments(self):
+        self.source("""
+generic T,N
+union Kind { A(T data[N]); B() }
+make() { return A([4,2]) }
+generic T,N
+first(Kind(T,N) item, T alt) {
+    return match item { A(xs)=>xs[0] B()=>alt }
+}
+generic T
+union Option { Some(T value); Empty() }
+generic T
+Option(T) maybe(T value, bool present) {
+    if present { return Some(value) }
+    return Empty()
+}
+generic T
+choose(Option(T) item, T alt) {
+    return match item { Some(x)=>x Empty()=>alt }
+}
+print(first(make(),0),choose(maybe(42,true),0),choose(maybe("x",false),"other"))
+""")
+        self.assertEqual(self.command("run").stdout,b"4 42 other\n")
+        report=self.command("check","--inference-all").stdout
+        for result in (b"make: algebraic result Kind(int, 2)",b"first: algebraic result int",
+                       b"choose: algebraic result int",b"choose: algebraic result str"):
+            self.assertIn(result,report)
+
     def test_recursive_and_conflicting_layouts(self):
         self.reject("""
 generic T
