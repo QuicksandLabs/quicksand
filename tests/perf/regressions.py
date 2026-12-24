@@ -38,6 +38,34 @@ def workloads(size):
     typed_total = sum(j * (2 if j & 3 == 0 else 3 if j & 3 == 1 else 1)
                       for j in range(1, loops + 1))
     return {
+        "native-allocation-scope": Case("""
+noinline region(int n) {
+    apply (alloc = pool(1024)) {
+        xs=[n,n+1,n+2]
+        return sum(xs)
+    }
+}
+n=read_int(stdin)
+int64 total=0
+for i in 0..n {total+=region(i)}
+print(total)
+""", f"{3*(loops+1)*(loops+2)//2}\n".encode(), f"{loops}\n".encode()),
+        "native-linked-node-scope": Case("""
+struct Node { int value; Node *? next; Node *? prev; links next <-> prev }
+noinline visit(int n) heap(2KiB) {
+    mut result = (int64)0
+    for i in 0..n {
+        apply (alloc = pool(512)) {
+            let a = new Node{i}
+            let b = new Node{i+1}
+            a->next = b
+            result += a->value+b->value
+        }
+    }
+    return result
+}
+print(visit(read_int(stdin)))
+""", f"{(loops+1)**2}\n".encode(), f"{loops}\n".encode()),
         "native-cfg-snapshot-copy": Case(f"""
 xs=[1,2,3,4]
 int64 total=0
