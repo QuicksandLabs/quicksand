@@ -246,15 +246,26 @@ Buffer risc_executable(Program *p) {
     if (p->coverage || p->testing || p->sections)
         fatal("instrumentation, test execution and custom sections are unavailable on %s", arch_name(p->arch));
     Risc e = {.program = p, .arm = p->arch == ARCH_AARCH64};
+    Output *head = NULL;
+    unsigned status;
+    bool constant = static_output(p, &head, &status);
+    if (!constant) {
+        unsigned limited = 0;
+        for (Instance *i = p->instances; i; i = i->next) limited += i->retained && i->function->recursion;
+        if (limited) {
+            if (limited > (INT32_MAX - 16u) / 8 || p->global_bytes > INT32_MAX - 16u - 8 * limited) fatal("too many recursion limits");
+            e.depth_at = (p->global_bytes + 7) & ~7u;
+            p->global_bytes = (unsigned)(e.depth_at + 8 * limited);
+            e.depth_end = p->global_bytes;
+        }
+    }
     unsigned char elf[sizeof(Elf64_Ehdr) + 3 * sizeof(Elf64_Phdr)] = {0};
     append(&e.code, elf, sizeof(elf) - (p->global_bytes ? 0 : sizeof(Elf64_Phdr)));
     char *mark = format("qs unverified %s", arch_name(p->arch));
     append(&e.data, mark, strlen(mark) + 1);
     list_data(p, 0, e.data.size, "profile", NULL);
     size_t entry = e.code.size;
-    Output *head = NULL;
-    unsigned status;
-    if (static_output(p, &head, &status)) direct(&e, head, status);
+    if (constant) direct(&e, head, status);
     else {
         r_prepare(&e);
         r_startup(&e);

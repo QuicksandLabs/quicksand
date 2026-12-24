@@ -269,6 +269,32 @@ acc.total = 100
 print(bump(h), acc.total)
 """, "4 7\n103 103\n")
 
+    def test_stack_and_recursion_limits(self):
+        self.output("""
+int err(TooDeep) panic down(int n) recursion(3) {
+    if (n == 0) { return 0 }
+    return down(n - 1) + 1
+}
+int panic dive(int n) {
+    if (n == 0) { return 0 }
+    return dive(n - 1) + 1
+}
+int panic capped(int n) stack(4096) {
+    return dive(n)
+}
+noinline report(int n) {
+    match down(n) { ok(v) => print("down", n, v) err(e) => print("down", n, e) panic(e) => print("p", e) }
+}
+noinline probe(int n) {
+    match capped(n) { ok(v) => print("capped", n, v) panic(e) => print("capped", n, e) }
+}
+for n in 0..4 { report(n) }
+probe(3)
+probe(100000)
+probe(5)
+report(2)
+""", "down 0 0\ndown 1 1\ndown 2 2\ndown 3 TooDeep\ndown 4 TooDeep\ncapped 3 3\ncapped 100000 StackOverflow\ncapped 5 5\ndown 2 2\n")
+
     def test_fixed_array_equality(self):
         self.output("""
 noinline same(int8 a[3], int8 b[3]) {
