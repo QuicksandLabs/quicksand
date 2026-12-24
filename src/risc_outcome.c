@@ -2,8 +2,7 @@
 #include "risc_float.h"
 #include "listing.h"
 #include "unit.h"
-
-enum { OUTCOME_WORDS = 5 };
+#include "risc_outcome_layout.h"
 
 typedef struct {
     Type type;
@@ -48,7 +47,7 @@ static ROutcome outcome_layout_risc(Type type) {
 }
 
 static bool wide_payload(Type type) {
-    return type && native_outcome_payload_layout(type).bytes > OUTCOME_WORDS * 8;
+    return type && native_outcome_payload_layout(type).bytes > RISC_OUTCOME_WORDS * 8;
 }
 
 static OutcomeRow result_row(Instance *i) {
@@ -102,8 +101,9 @@ void r_observe_outcome(Risc *e, RFunction *f, Instruction *op) {
     ROutcome out = outcome_layout_risc(type);
     e->recover = true;
     if (op->op != FAIL) f->calls = f->handlers = true;
-    if (out.bytes > OUTCOME_WORDS * 8 && out.bytes > f->outcome_bytes) f->outcome_bytes = out.bytes;
+    if (out.bytes > RISC_OUTCOME_WORDS * 8 && out.bytes > f->outcome_bytes) f->outcome_bytes = out.bytes;
     if (op->op == IF_REASON) return;
+    if (op->op == CATCH && op->dst && wide_payload(type)) f->outcome_catches = true;
     int first = op->op == FAIL ? op->a : op->dst;
     const ROutcomeCell *cells = (const ROutcomeCell *)(const void *)out.cells.data;
     for (size_t j = 0; first && j < out.cells.size / sizeof(*cells); ++j) {
@@ -134,20 +134,19 @@ static void pack_words(Risc *e, RFunction *f, int first, ROutcome out) {
         r_move(e, word, RR_ZERO);
         for (size_t j = 0; j < out.cells.size / sizeof(*cells); ++j) {
             ROutcomeCell cell = cells[j];
-            unsigned lo = cell.offset > w * 8 ? cell.offset : w * 8;
-            unsigned hi = cell.offset + cell.bytes < (w + 1) * 8 ? cell.offset + cell.bytes : (w + 1) * 8;
-            if (lo >= hi) continue;
+            RiscOutcomePart part = risc_outcome_word_part(cell.offset, cell.bytes, w);
+            if (!part.bytes) continue;
             RRegister value = payload_bits(e, f, first, cell, RR_T5);
-            if (lo > cell.offset) {
-                r_shift(e, R_LSR, RR_T5, value, 8 * (lo - cell.offset));
+            if (part.source) {
+                r_shift(e, R_LSR, RR_T5, value, 8 * part.source);
                 value = RR_T5;
             }
-            if (hi - lo < 8) {
-                r_extend(e, RR_T5, value, 8 * (hi - lo), true);
+            if (part.bytes < 8) {
+                r_extend(e, RR_T5, value, 8 * part.bytes, true);
                 value = RR_T5;
             }
-            if (lo > w * 8) {
-                r_shift(e, LEFT, RR_T5, value, 8 * (lo - w * 8));
+            if (part.target) {
+                r_shift(e, LEFT, RR_T5, value, 8 * part.target);
                 value = RR_T5;
             }
             r_binary(e, BIT_OR, word, word, value);
@@ -157,15 +156,9 @@ static void pack_words(Risc *e, RFunction *f, int first, ROutcome out) {
         r_move(e, (RRegister)(RR_A0 + w), (RRegister)(RR_T0 + w));
 }
 
-static unsigned memory_piece(unsigned offset, unsigned remaining) {
-    unsigned width = 8;
-    while (width > remaining || offset % width) width /= 2;
-    return width;
-}
-
 static void store_cell(Risc *e, RRegister base, unsigned offset, unsigned bytes, RRegister bits) {
     for (unsigned used = 0; used < bytes;) {
-        unsigned piece = memory_piece(offset + used, bytes - used);
+        unsigned piece = risc_outcome_memory_piece(offset + used, bytes - used);
         RRegister value = bits;
         if (used) {
             r_shift(e, R_LSR, RR_T3, bits, 8 * used);
@@ -179,7 +172,7 @@ static void store_cell(Risc *e, RRegister base, unsigned offset, unsigned bytes,
 static RRegister load_cell(Risc *e, RRegister base, unsigned offset, unsigned bytes) {
     r_move(e, RR_T0, RR_ZERO);
     for (unsigned used = 0; used < bytes;) {
-        unsigned piece = memory_piece(offset + used, bytes - used);
+        unsigned piece = risc_outcome_memory_piece(offset + used, bytes - used);
         r_memory(e, true, piece, RR_T1, base, offset + used);
         if (used) r_shift(e, LEFT, RR_T1, RR_T1, 8 * used);
         r_binary(e, BIT_OR, RR_T0, RR_T0, RR_T1);
@@ -188,9 +181,14 @@ static RRegister load_cell(Risc *e, RRegister base, unsigned offset, unsigned by
     return RR_T0;
 }
 
+void r_outcome_address(Risc *e, RFunction *f, RRegister dst) {
+    if (f->outcome_forward) r_memory(e, true, 8, dst, RR_SP, f->outcome_return_at);
+    else r_step(e, dst, RR_SP, (int)f->outcome_at);
+}
+
 static void pack_memory(Risc *e, RFunction *f, int first, ROutcome out) {
     if (out.bytes > f->outcome_bytes) fatal("unplanned native outcome frame");
-    r_step(e, RR_T2, RR_SP, (int)f->outcome_at);
+    r_outcome_address(e, f, RR_T2);
     const ROutcomeCell *cells = (const ROutcomeCell *)(const void *)out.cells.data;
     for (size_t j = 0; j < out.cells.size / sizeof(*cells); ++j) {
         ROutcomeCell cell = cells[j];
@@ -244,7 +242,7 @@ void r_catch_outcome(Risc *e, RFunction *f, Instruction *op) {
     if (op->dst) {
         ROutcome out = outcome_layout_risc(type);
         bool wide = wide_payload(type);
-        if (wide) r_step(e, RR_T2, RR_SP, (int)f->outcome_at);
+        if (wide) r_outcome_address(e, f, RR_T2);
         const ROutcomeCell *cells = (const ROutcomeCell *)(const void *)out.cells.data;
         for (size_t j = 0; j < out.cells.size / sizeof(*cells); ++j)
             r_write(e, f, op->dst + cells[j].slot, 0, unpack_cell(e, cells[j], wide, RR_T2, RR_A0));
@@ -258,7 +256,7 @@ void r_test_outcome(Risc *e, Instruction *op) {
 }
 
 void r_return_outcome(Risc *e, RFunction *f) {
-    if (!f->outcome_return_bytes) return;
+    if (!f->outcome_return_bytes || f->outcome_forward) return;
     OutcomeRow row = result_row(f->instance);
     Label *done = r_label();
     for (size_t j = 0; j < row.count; ++j) {
@@ -268,7 +266,7 @@ void r_return_outcome(Risc *e, RFunction *f) {
         r_load(e, RR_T0, outcome_tag(e, item.family, item.payload));
         r_branch(e, RC_NE, RR_A6, RR_T0, next);
         r_memory(e, true, 8, RR_T4, RR_SP, f->outcome_return_at);
-        r_step(e, RR_T2, RR_SP, (int)f->outcome_at);
+        r_outcome_address(e, f, RR_T2);
         ROutcome out = outcome_layout_risc(item.payload);
         const ROutcomeCell *cells = (const ROutcomeCell *)(const void *)out.cells.data;
         for (size_t k = 0; k < out.cells.size / sizeof(*cells); ++k) {
@@ -326,7 +324,7 @@ void r_report_outcome(Risc *e) {
     Label *legacy = r_label();
     r_load(e, RR_T0, OUTCOME_ERROR_TAG);
     r_branch(e, RC_BELOW, RR_A6, RR_T0, legacy);
-    for (unsigned w = 0; w < OUTCOME_WORDS; ++w)
+    for (unsigned w = 0; w < RISC_OUTCOME_WORDS; ++w)
         r_move(e, (RRegister)(RR_S0 + w), (RRegister)(RR_A0 + w));
     r_move(e, RR_S5, RR_A6);
     r_move(e, RR_S6, RR_A5);

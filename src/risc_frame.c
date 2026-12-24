@@ -2,6 +2,7 @@
 #include "direct_array_layout.h"
 #include "product_packet.h"
 #include "risc_packet.h"
+#include "risc_outcome_layout.h"
 #include "risc_copy_alias.h"
 #include "text_loan.h"
 #include "generic.h"
@@ -784,12 +785,14 @@ static void assign(Risc *e, RFunction *f) {
         f->depth_at = (unsigned)e->depth_at;
         e->depth_at += 8;
     }
+    f->outcome_forward = risc_outcome_forward(f->outcome_bytes, f->outcome_return_bytes, f->outcome_catches);
     if (f->outcome_bytes) {
-        unsigned needed = (f->outcome_bytes + 7) / 8 + (f->outcome_return_bytes != 0);
+        unsigned local = f->outcome_forward ? 0 : (f->outcome_bytes + 7) / 8;
+        unsigned needed = local + (f->outcome_return_bytes != 0);
         if (words > (unsigned)(INT32_MAX / 8 - 4) - needed)
             r_unsupported(e, fn->name, "this native outcome frame size");
         f->outcome_at = words * 8;
-        words += (f->outcome_bytes + 7) / 8;
+        words += local;
         if (f->outcome_return_bytes) f->outcome_return_at = 8 * words++;
     }
     f->frame = (words * 8 + 15) & ~15u;
@@ -1075,7 +1078,7 @@ void r_invoke(Risc *e, RFunction *f, Instruction *op) {
             else r_memory(e, false, 8, arg, RR_SP, 8 * (index - 8));
         }
     }
-    if (callee->outcome_return_bytes) r_step(e, RR_T5, RR_SP, (int)f->outcome_at);
+    if (callee->outcome_return_bytes) r_outcome_address(e, f, RR_T5);
     r_call(e, &callee->entry);
     if (e->recover) r_branch(e, RC_NE, RR_A7, RR_ZERO, e->landing);
     if (!op->dst || op->discarded || op->callee->result == VOID) return;

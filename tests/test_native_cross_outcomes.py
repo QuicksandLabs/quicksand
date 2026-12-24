@@ -1,3 +1,5 @@
+import struct
+
 from test_native_cross import CrossCase, TARGETS
 
 
@@ -323,6 +325,7 @@ for k in 0..2 {
         for target in TARGETS:
             with self.subTest(target=target):
                 image = self.build(target, "-j1", "--no-cache")[0]
+                self.assertEqual(struct.unpack_from("<H", image, 56)[0], 2)
                 self.assertEqual(image, self.build(target, "-j4")[0])
                 self.assertEqual(image, self.build(target)[0])
 
@@ -364,3 +367,68 @@ noinline verify(int n) {
 verify(10)
 verify(20)
 """, "10 16 110 116\n20 26 120 126\n")
+
+    def test_wide_payload_guard_refusal_keeps_caller_storage_valid(self):
+        self.output("""struct Big { long a; long b; long c; long d; long e; long f; long g }
+noinline int err(Big | TooDeep) panic depth(int n, int d) recursion(3) {
+    if d>0 { return depth(n,d-1) }
+    if n<0 { return err(Big(n,n+1,n+2,n+3,n+4,n+5,n+6)) }
+    return n
+}
+noinline report(int d) {
+    match depth(-10,d) {
+        ok(v)=>print(v)
+        err(Big b)=>print(b.a,b.g)
+        err(e)=>print(e)
+    }
+}
+report(2)
+report(3)
+report(0)
+match depth(8,2) {ok(v)=>print(v) err(_)=>print("bad")}
+""", "-10 -4\nTooDeep\n-10 -4\n8\n")
+
+    def test_wide_success_packet_and_failure_packet_are_disjoint(self):
+        self.output("""struct Big { long a; long b; long c; long d; long e; long f; long g }
+noinline Big err(Big) panic step(Big n,int i) {
+    if i<0 { return err(Big(n.g,n.f,n.e,n.d,n.c,n.b,n.a)) }
+    return Big(n.a+i,n.b,n.c,n.d,n.e,n.f,n.g)
+}
+noinline int64 err(Big) panic twice(int n) {
+    let base=Big(1,2,3,4,5,6,7)
+    let a=step(base,n)
+    let b=step(a,n-1)
+    return b.a*100+b.g
+}
+noinline report(int n) {
+    match twice(n) {ok(v)=>print(v) err(Big b)=>print(b.a,b.g)}
+}
+report(2)
+report(0)
+report(-1)
+""", "407\n7 1\n7 1\n")
+
+    def test_wide_local_catch_rethrows_exact_fields(self):
+        self.output("""struct Big { long a; long b; long c; long d; long e; long f; long g }
+noinline int err(Big) panic low(int n) { return err(Big(n,n+1,n+2,n+3,n+4,n+5,n+6)) }
+noinline int err(Big | WriteFailed) panic mid(int n) {
+    match low(n) {
+        ok(v)=>return v
+        err(Big first)=>{
+            match low(n+100) {
+                ok(v)=>return v
+                err(Big second)=>{
+                    if n<0 {return err(first)}
+                    print(second.a,second.g)
+                    return (int)(first.a+first.g)
+                }
+            }
+        }
+    }
+}
+noinline report(int n) {
+    match mid(n) {ok(v)=>print(v) err(Big b)=>print(b.a,b.g)}
+}
+report(5)
+report(-5)
+""", "105 111\n16\n-5 1\n")

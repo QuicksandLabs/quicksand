@@ -30,6 +30,7 @@ typedef struct RFunction {
     unsigned incoming, outgoing, saved, frame, result_words, limit_slot, depth_at;
     unsigned outcome_bytes, outcome_at, outcome_return_bytes, outcome_return_at;
     bool calls, decimal, shows_real, shows_wide, searches, views, handlers, uses_real;
+    bool outcome_catches, outcome_forward;
 } RFunction;
 
 typedef struct RFailure {
@@ -110,6 +111,7 @@ void r_fail_outcome(Risc *e, RFunction *f, Instruction *op);
 void r_catch_outcome(Risc *e, RFunction *f, Instruction *op);
 void r_test_outcome(Risc *e, Instruction *op);
 void r_return_outcome(Risc *e, RFunction *f);
+void r_outcome_address(Risc *e, RFunction *f, RRegister dst);
 void r_report_outcome(Risc *e);
 
 #endif
