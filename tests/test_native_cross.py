@@ -295,6 +295,15 @@ probe(5)
 report(2)
 """, "down 0 0\ndown 1 1\ndown 2 2\ndown 3 TooDeep\ndown 4 TooDeep\ncapped 3 3\ncapped 100000 StackOverflow\ncapped 5 5\ndown 2 2\n")
 
+    def test_large_stack_limit_is_not_a_signed_displacement(self):
+        self.output("""
+noinline int panic generous(int n) stack(4294967295) { return n + 1 }
+noinline int panic exact(int n) stack(512KiB) { return generous(n) + 1 }
+for i in 1..3 {
+    match exact(i) { ok(v) => print(v) panic(e) => print(e) }
+}
+""", "3\n4\n5\n")
+
     def test_fixed_array_equality(self):
         self.output("""
 noinline same(int8 a[3], int8 b[3]) {

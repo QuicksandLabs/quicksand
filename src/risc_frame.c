@@ -92,11 +92,15 @@ static void signature_leaf(Risc *e, RFunction *f, RiscPacket *p, unsigned index,
     f->args[index] = (RArgument){location.index, location.fp, unqualified(type) == F32};
 }
 
+static bool local_stack_limit(const Function *fn) {
+    return fn->stack && fn->stack_limit < MAX_STACK;
+}
+
 static void signature(Risc *e, Instance *i) {
     Function *fn = i->function;
     if (fn->receiver && fn->receiver->callable && fn->count && callable_view_rule(i->args[0]))
         indirect_call(e, fn->name, i->args[0]);
-    if (fn->stack) e->guard = true;
+    if (local_stack_limit(fn)) e->guard = true;
     Record *result = frame_packet_record(unit_storage(i->result));
     if (i->receiver_result ||
         (result ? i->results != value_slots(i->result) :
@@ -765,7 +769,10 @@ static void assign(Risc *e, RFunction *f) {
         }
     }
     Function *fn = f->instance->function;
-    if (fn->stack) f->limit_slot = 8 * words++;
+    if (local_stack_limit(fn)) {
+        if (words > (unsigned)(INT32_MAX / 8 - 4)) r_unsupported(e, fn->name, "this native frame size");
+        f->limit_slot = 8 * words++;
+    }
     if (fn->recursion) {
         if (e->depth_at + 8 > e->depth_end) fatal("unplanned recursion limit");
         f->depth_at = (unsigned)e->depth_at;
@@ -893,7 +900,7 @@ static void limit_checks(Risc *e, RFunction *f) {
         r_load(e, RR_T0, fn->depth_limit);
         r_branch(e, RC_AT_LEAST, RR_T2, RR_T0, r_failure(e, fn->name, reason));
     }
-    if (fn->stack) {
+    if (local_stack_limit(fn)) {
         Label *keep = r_label();
         r_step(e, RR_T1, RR_SP, -(int)fn->stack_limit);
         r_branch(e, RC_AT_LEAST, RR_T1, RR_LIMIT, keep);
@@ -906,7 +913,7 @@ static void limit_checks(Risc *e, RFunction *f) {
 
 static void enter_limits(Risc *e, RFunction *f) {
     Function *fn = f->instance->function;
-    if (fn->stack) {
+    if (local_stack_limit(fn)) {
         Label *keep = r_label();
         r_memory(e, false, 8, RR_LIMIT, RR_SP, f->limit_slot);
         r_step(e, RR_T1, RR_SP, (int)f->frame - (int)fn->stack_limit);
@@ -924,7 +931,7 @@ static void enter_limits(Risc *e, RFunction *f) {
 
 static void leave_limits(Risc *e, RFunction *f) {
     Function *fn = f->instance->function;
-    if (fn->stack) r_memory(e, true, 8, RR_LIMIT, RR_SP, f->limit_slot);
+    if (local_stack_limit(fn)) r_memory(e, true, 8, RR_LIMIT, RR_SP, f->limit_slot);
     if (fn->recursion) {
         r_global(e, RR_T1, f->depth_at);
         r_memory(e, true, 8, RR_T2, RR_T1, 0);
