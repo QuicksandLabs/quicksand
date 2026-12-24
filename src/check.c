@@ -103,22 +103,46 @@ static void add_outcome_alternative(OutcomeRow *row, OutcomeAlternative item) {
     *row = (OutcomeRow){items, row->count + 1};
 }
 
-static bool note_typed_outcome(Check *s, Token *site, OutcomeAlternative item) {
-    if (s->program->arch != ARCH_AMD64 ||
+static bool note_instance_outcome(Program *program, Instance *instance, Token *site, OutcomeAlternative item,
+                                  unsigned base_handled, OutcomeRow typed_handled) {
+    if (program->arch != ARCH_AMD64 ||
         !plain_outcome_payload(item.payload) || item.payload < 256)
         unsupported(site, "native outcome payload outside plain records on x86-64");
-    add_outcome_alternative(&s->instance->outcome_active, item);
+    add_outcome_alternative(&instance->outcome_active, item);
     uint16_t tag;
     unsigned mask = family_mask(item.family);
-    bool handled = (s->handled & mask) == mask || outcome_row_tag(s->typed_handled, item, &tag);
+    bool handled = (base_handled & mask) == mask || outcome_row_tag(typed_handled, item, &tag);
     if (handled) return true;
-    Function *f = s->instance->function;
+    Function *f = instance->function;
     if (outcome_row_family_count(f->outcome_row, item.family) &&
         !outcome_row_tag(f->outcome_row, item, &tag))
         error(site, "undeclared %s type %s", item.family == PANIC ? "panic" : "error", type_string(item.payload));
-    add_outcome_alternative(&s->instance->outcome_result, item);
-    s->instance->typed_return_mask |= typed_outcome_marker(item.family);
+    add_outcome_alternative(&instance->outcome_result, item);
+    instance->typed_return_mask |= typed_outcome_marker(item.family);
     return false;
+}
+
+
+static bool note_typed_outcome(Check *s, Token *site, OutcomeAlternative item) {
+    return note_instance_outcome(s->program, s->instance, site, item, s->handled, s->typed_handled);
+}
+
+static bool deferred_outcome_edge(const Instruction *op) {
+    return op->op == INVOKE || op->op == TASK_AWAIT || op->op == SCHED_CLOSE;
+}
+
+static bool deferred_outcome_use(Check *s, Instruction *op) {
+    return deferred_outcome_edge(op) && (s->program->has_tasks || (op->callee && op->callee->active));
+}
+
+static OutcomeUse *outcome_use(Check *s, Instruction *op) {
+    for (OutcomeUse *use = s->instance->outcome_uses; use; use = use->next)
+        if (use->op == op) return use;
+    OutcomeUse *use = allocate(sizeof(*use));
+    *use = (OutcomeUse){.op = op, .handled = s->typed_handled, .base_handled = s->handled,
+                        .next = s->instance->outcome_uses};
+    s->instance->outcome_uses = use;
+    return use;
 }
 
 void fallible(Check *s, Instruction *i, unsigned outcomes) {
@@ -163,7 +187,7 @@ void fallible(Check *s, Instruction *i, unsigned outcomes) {
                 unhandled_typed |= typed_bits;
         } else legacy = i->reasons & ((1u << E_CUSTOM) | (1u << P_CUSTOM));
     }
-    if (i->op == INVOKE && i->callee) {
+    if ((i->op == INVOKE || i->op == TASK_AWAIT) && i->callee) {
         Instance *callee = i->callee;
         if (typed_outcome_return(callee)) {
             if (i->dispatch || callee->function->inlining == INLINE_CALL)
@@ -180,6 +204,7 @@ void fallible(Check *s, Instruction *i, unsigned outcomes) {
         }
         legacy = callee->legacy_custom_mask;
     }
+    if (s->typed_handled.count && deferred_outcome_use(s, i)) outcome_use(s, i);
     i->reasons |= typed_bits;
     s->instance->legacy_custom_mask |= legacy & ~s->handled;
     if (s->program->contexts && (i->reasons & (1u << E_MEMORY)))
@@ -187,6 +212,49 @@ void fallible(Check *s, Instruction *i, unsigned outcomes) {
     i->target = s->handler;
     i->handled = (s->handled | (typed_bits & ~legacy & ~unhandled_typed)) & ~unhandled_typed;
     s->instance->reason_mask |= i->reasons & ~i->handled;
+}
+
+void propagate_task_outcomes(Program *program) {
+    size_t budget = 50000000;
+    bool changed;
+    do {
+        changed = false;
+        for (Instance *i = program->instances; i; i = i->next) {
+            size_t original = i->outcome_result.count;
+            unsigned legacy_before = i->legacy_custom_mask;
+            for (Instruction *op = i->first; op; op = op->next) {
+                if (!deferred_outcome_edge(op) || op->inactive) continue;
+                OutcomeUse *use = i->outcome_uses;
+                while (use && use->op != op) use = use->next;
+                unsigned base = use ? use->base_handled : op->handled;
+                OutcomeRow exact = use ? use->handled : (OutcomeRow){0};
+                unsigned typed = 0, unhandled = 0, legacy = 0;
+                for (size_t j = 0; j < target_count(op); ++j) {
+                    Instance *callee = target_at(op, j);
+                    OutcomeRow row = callee->outcome_result;
+                    if (!row.count && typed_outcome_return(callee)) row = callee->function->outcome_row;
+                    legacy |= callee->legacy_custom_mask;
+                    size_t cost = 1 + row.count;
+                    if (cost > budget) error(op->token, "typed outcome analysis limit reached");
+                    budget -= cost;
+                    for (size_t k = 0; k < row.count; ++k) {
+                        OutcomeAlternative item = row.items[k];
+                        if (!item.payload) continue;
+                        if (use && (use->untyped & item.family))
+                            unsupported(use->binding, "an untyped family binding over typed outcome alternatives; name the payload type");
+                        unsigned marker = typed_outcome_marker(item.family);
+                        typed |= marker;
+                        if (!note_instance_outcome(program, i, op->token, item, base, exact)) unhandled |= marker;
+                    }
+                }
+                op->reasons |= typed;
+                op->handled = (base | (typed & ~legacy & ~unhandled)) & ~unhandled;
+                i->reason_mask |= typed & ~op->handled;
+                i->legacy_custom_mask |= legacy & ~base;
+            }
+            changed |= i->outcome_result.count != original || i->legacy_custom_mask != legacy_before;
+        }
+    } while (changed);
 }
 
 Label *label(void) {
@@ -1080,7 +1148,12 @@ Ref match(Check *s, Node *n, Type expected, bool *exits) {
         for (Instruction *op = previous ? previous->next : s->instance->first; op; op = op->next) {
             if (op->op == FAIL && typed_outcome_payload(op) && typed_outcome_family(op) == (unsigned)arm->mode)
                 unsupported(arm->token, "an untyped family binding over typed outcome alternatives; name the payload type");
-            if (op->op == INVOKE && op->callee) {
+            if (deferred_outcome_use(s, op) && op->target == s->handler) {
+                OutcomeUse *use = outcome_use(s, op);
+                use->untyped |= arm->mode;
+                use->binding = arm->token;
+            }
+            if ((op->op == INVOKE || op->op == TASK_AWAIT) && op->callee) {
                 OutcomeRow row = op->callee->outcome_result;
                 if (!row.count) row = op->callee->function->outcome_row;
                 for (size_t j = 0; j < row.count; ++j)

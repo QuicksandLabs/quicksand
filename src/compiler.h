@@ -65,6 +65,7 @@ typedef struct Function Function;
 typedef struct Module Module;
 typedef struct Instance Instance;
 typedef struct Instruction Instruction;
+typedef struct OutcomeUse OutcomeUse;
 typedef struct Obligation Obligation;
 typedef struct Label Label;
 typedef struct Record Record;
@@ -395,6 +396,14 @@ static inline bool loop_directive(const Label *label) {
 
 enum { TAIL_NONE, TAIL_LOOP, TAIL_CALL, TAIL_RESULT };
 enum { SLICE_LEGACY, SLICE_BORROW, SLICE_COPY };
+
+struct OutcomeUse {
+    Instruction *op;
+    OutcomeRow handled;
+    unsigned base_handled, untyped;
+    Token *binding;
+    OutcomeUse *next;
+};
 
 struct Instruction {
     Opcode op;
@@ -754,8 +763,10 @@ struct Instance {
     const char *principal_gap;
     unsigned outcomes, reason_mask;
     OutcomeRow outcome_result, outcome_active;
+    OutcomeUse *outcome_uses;
     unsigned typed_return_mask, legacy_custom_mask;
     unsigned outcome_tag_offset, outcome_payload_offset;
+    unsigned diagnostic_offset, diagnostic_target_offset, diagnostic_raw_bytes, diagnostic_stride;
     bool outcome_register, outcome_leaf, native_cell_pointers, has_scalar_slices, has_row_slices;
     unsigned direct_effects, effects;
     Context *context;
@@ -962,7 +973,7 @@ typedef struct {
     struct InterfaceSlot *pending_slots;
     struct TypeRule *callable_views;
     struct HeapBound *heap_bounds;
-    bool has_context, has_views, has_invariants, has_tasks;
+    bool has_context, has_views, has_invariants, has_tasks, has_native_task_outcomes;
     uint8_t task_word_packets;
     unsigned global_bytes, scalar_input_offset;
     int module_count, instance_count, analysis_depth, record_depth;

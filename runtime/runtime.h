@@ -123,6 +123,9 @@ typedef struct {
     size_t primary_bytes, secondary_bytes;
 } NativeDiagnosticTarget;
 
+_Static_assert(sizeof(NativeDiagnosticTarget) == 4 * WHOLE_SLOT_SIZE &&
+               offsetof(NativeDiagnosticTarget, primary_bytes) == 2 * WHOLE_SLOT_SIZE, "native diagnostic target layout");
+
 typedef struct {
     const unsigned char *address;
     Allocation *view_owner;
@@ -546,6 +549,11 @@ int rt_scheduler_open_typed_drops(State *, Duty *, uint64_t, unsigned);
 int rt_scheduler_close_typed_drops(State *, Duty *);
 int rt_scheduler_open_native_outcomes(State *, Duty *, uint64_t, unsigned, unsigned char *, unsigned);
 int rt_scheduler_close_native_outcomes(State *, Duty *);
+int rt_task_spawn_native_word_raw(State *, uint64_t *, const uint64_t *, WordEntry, unsigned, TaskResultTransfer);
+TaskWord rt_task_await_native_word_raw(State *, uint64_t *);
+int rt_task_await_native_packet_raw(State *, uint64_t *, uint64_t *, unsigned);
+int rt_task_await_native_unique_text_raw(State *, unsigned char **, uint64_t *);
+uint64_t rt_native_outcome_extract(State *, unsigned char *, unsigned);
 int rt_task_spawn_native_outcome_raw(State *, uint64_t *, const uint64_t *, uintptr_t, unsigned, const NativeDiagnosticPlan *);
 int rt_task_await_native_outcome_raw(State *, uint64_t *, uint64_t *, const NativeDiagnosticTarget *, unsigned);
 int rt_task_spawn_typed_mixed_raw(State *, uint64_t *, Value *, Entry, unsigned);

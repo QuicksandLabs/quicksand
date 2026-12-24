@@ -430,6 +430,7 @@ bool captures_block_context(Check *s, Type type);
 Ref invoke_bound(Check *s, Node *n, Function *f, Ref receiver, const Ref *first, Node *thread);
 void resolve_tasks(Program *program);
 void connect_tasks(Program *program);
+void propagate_task_outcomes(Program *program);
 AtomicCell *global_atomic(Module *module, Token *name);
 void declare_atomic(Check *s, Node *n);
 Ref atomic_argument(Check *s, Node *arg, Type type);

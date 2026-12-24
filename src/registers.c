@@ -1,4 +1,5 @@
 #include "amd64.h"
+#include "native_outcome.h"
 #include "check.h"
 #include "text_repeat_layout.h"
 #include "text_owner_transfer.h"
@@ -2372,7 +2373,8 @@ static void select_worker_word_packets(Program *p) {
     if (!any) return;
     for (Instance *i = p->instances; i; i = i->next)
         i->compact_visit = (!simulation_only || sim_threads(i)) && !i->typed_register_result &&
-                           !typed_outcome_return(i) && scalar_task_worker(i, simulation_only, false, !p->coverage || sim_threads(i)) ? PACKET_CANDIDATE : 0;
+                           (!typed_outcome_return(i) || p->has_native_task_outcomes) &&
+                           scalar_task_worker(i, simulation_only, false, !p->coverage || sim_threads(i)) ? PACKET_CANDIDATE : 0;
     for (Instance *i = p->instances; i; i = i->next) {
         for (Resource *r = i->resources; r; r = r->next)
             if (r->cleanup) r->cleanup->compact_visit = 0;
@@ -11516,6 +11518,29 @@ void assign_storage(Instance *fn, Program *program) {
         fn->outcome_tag_offset = fn->frame_bytes;
         fn->outcome_payload_offset = fn->frame_bytes + layout.payload_offset;
         fn->frame_bytes += reserved;
+    }
+    if (program->has_native_task_outcomes) {
+        bool typed_await = false;
+        for (Instruction *op = fn->first; op; op = op->next)
+            if (op->op == TASK_AWAIT && typed_outcome_return(op->callee)) typed_await = true;
+        if (typed_await) {
+            unsigned raw = 0;
+            for (size_t j = 0; j < fn->outcome_active.count; ++j) {
+                if (!fn->outcome_active.items[j].payload) continue;
+                unsigned bytes = native_outcome_payload_layout(fn->outcome_active.items[j].payload).bytes;
+                if (bytes > raw) raw = bytes;
+            }
+            size_t stride = (native_diagnostic_bytes(raw) + 15u) & ~(size_t)15u;
+            size_t offset = (fn->frame_bytes + 15u) & ~(size_t)15u;
+            if (stride > MAX_STACK || offset > MAX_STACK - stride ||
+                offset + stride > MAX_STACK - 4 * WHOLE_SLOT_SIZE)
+                error(fn->function->name, "typed task outcome exceeds the native frame limit");
+            fn->diagnostic_raw_bytes = raw;
+            fn->diagnostic_stride = (unsigned)stride;
+            fn->diagnostic_offset = (unsigned)offset;
+            fn->diagnostic_target_offset = (unsigned)(offset + stride);
+            fn->frame_bytes = (unsigned)(offset + stride + 4 * WHOLE_SLOT_SIZE);
+        }
     }
     for (Instruction *op = fn->first; op; op = op->next) {
         if (op->op != TEXT_FORMAT || !(op->imm >> 16)) continue;

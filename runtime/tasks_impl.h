@@ -733,7 +733,8 @@ static inline __attribute__((always_inline)) int spawn_value_task(State *s, uint
         return failure(s, E_DENIED);
 #ifdef QS_TASK_NATIVE_OUTCOMES
     if (outcome && (!words || !(layout & TASK_STATE) || !(layout & TASK_LAYOUT_REASON_VALUES) ||
-                    (outcome->register_result && (outcome->payload_bytes > WHOLE_SLOT_SIZE || results != 1 ||
+                    (outcome->register_result && (outcome->payload_bytes > WHOLE_SLOT_SIZE ||
+                     results != (outcome->success_type == VOID || outcome->success_type == NEVER ? 0u : 1u) ||
                      (!integer(outcome->success_type) && !floating(outcome->success_type) &&
                       unqualified(outcome->success_type) != BOOL && outcome->success_type != VOID && outcome->success_type != NEVER)))))
         return failure(s, E_DENIED);

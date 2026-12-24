@@ -62,7 +62,10 @@ static const TaskRuntimeHelpers task_helpers[TASK_RUNTIME_COUNT] = {
         rt_task_await_typed_mixed_raw, rt_task_await_typed_word_raw, rt_task_await_typed_packet_raw},
     [TASK_RUNTIME_WORD_TYPED_DROPS] = {rt_scheduler_open_word_typed_drops, rt_scheduler_close_word_typed_drops,
         0, rt_task_spawn_word_typed_raw, rt_task_await_word_typed_unique_text_raw,
-        rt_task_await_word_typed_raw, rt_task_await_word_typed_packet_raw}
+        rt_task_await_word_typed_raw, rt_task_await_word_typed_packet_raw},
+    [TASK_RUNTIME_NATIVE_OUTCOMES] = {rt_scheduler_open_native_outcomes, rt_scheduler_close_native_outcomes,
+        0, rt_task_spawn_native_word_raw, rt_task_await_native_unique_text_raw,
+        rt_task_await_native_word_raw, rt_task_await_native_packet_raw}
 };
 
 typedef struct Table {
@@ -1138,6 +1141,8 @@ static void finish_typed_call(Encoder *e, Instruction *op) {
  * offsets. The caller owns the destination; the current frame has one
  * aligned scratch union for the alternatives its operations may produce.
  * The tag is a 16-bit row-local index, not a runtime type or ownership tag. */
+static Buffer native_outcome_plan(Instance *i);
+
 static OutcomeRow native_outcome_result(Instance *i) {
     return i->outcome_result.count ? i->outcome_result : i->function->outcome_row;
 }
@@ -1317,6 +1322,56 @@ static void typed_call_tag(Encoder *e, Instance *callee) {
     // A high-bit tag from a typed entry must belong to its declared row.
     encode(e, 0x0f, 0x0b);
     mark(e, done);
+}
+
+static void typed_task_await(Encoder *e, Instruction *op) {
+    Instance *i = e->function;
+    unsigned results = worker_packet_results(op->callee);
+    if (!i->diagnostic_stride || results > 1) fatal("invalid native typed await layout");
+    store_outcome_tag(e, 0);
+    frame_access(e, 0x8d, AX, i->diagnostic_offset);
+    frame_access(e, 0x89, AX, i->diagnostic_target_offset);
+    load_constant(e, AX, 0);
+    frame_access(e, 0x89, AX, i->diagnostic_target_offset + 8);
+    frame_access(e, 0x89, AX, i->diagnostic_target_offset + 24);
+    load_constant(e, AX, i->diagnostic_stride);
+    frame_access(e, 0x89, AX, i->diagnostic_target_offset + 16);
+    location(e, op->token);
+    runtime_context(e, op);
+    if (results) frame_access(e, 0x8d, SI, i->diagnostic_offset);
+    else load_constant(e, SI, 0);
+    address(e, DX, op->a);
+    frame_access(e, 0x8d, CX, i->diagnostic_target_offset);
+    load_constant(e, 8, results);
+    invoke_helper(e, op, rt_task_await_native_outcome_raw);
+    Label *success = allocate(sizeof(Label)), *failure = allocate(sizeof(Label));
+    encode(e, 0x85, 0xc0);
+    branch(e, 0x84, success);
+    runtime_context(e, op);
+    frame_access(e, 0x8d, SI, i->outcome_payload_offset);
+    load_constant(e, DX, i->diagnostic_raw_bytes);
+    invoke_helper(e, op, rt_native_outcome_extract);
+    encode(e, 0x48, 0x85, 0xc0);
+    branch(e, 0x84, failure);
+    for (size_t j = 0; j < i->outcome_active.count; ++j) {
+        OutcomeAlternative item = i->outcome_active.items[j];
+        if (!item.payload) continue;
+        Label *next = allocate(sizeof(Label));
+        load_constant(e, CX, ((uint64_t)item.family << 32) | item.payload);
+        encode(e, 0x48, 0x39, 0xc8);
+        branch(e, 0x85, next);
+        store_outcome_tag(e, active_outcome_tag(e, item.family, item.payload));
+        branch(e, 0, failure);
+        mark(e, next);
+    }
+    encode(e, 0x0f, 0x0b);
+    mark(e, failure);
+    branch(e, 0, op->target);
+    mark(e, success);
+    if (op->dst && results) {
+        frame_access(e, 0x8b, AX, i->diagnostic_offset);
+        store_scalar(e, op->dst, AX);
+    }
 }
 
 static void typed_register_success(Encoder *e, Instruction *op) {
@@ -3857,7 +3912,13 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             if (simulated) {
                 load_constant(e, CX, op->trial->ordinal);
                 load_constant(e, 8, op->trial->slot);
-            } else load_constant(e, CX, (unsigned)op->imm);
+            } else {
+                load_constant(e, CX, (unsigned)op->imm);
+                if (e->word_tasks == TASK_RUNTIME_NATIVE_OUTCOMES) {
+                    load_constant(e, 8, 0);
+                    load_constant(e, 9, 0);
+                }
+            }
             invoke_helper(e, op, simulated ? rt_sim_open : task->open);
         } else {
             location(e, op->token);
@@ -3869,13 +3930,14 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         return;
     }
     case TASK_AWAIT: {
+        if (typed_outcome_return(op->callee)) { typed_task_await(e, op); return; }
         if (!op->callee->task_word_packet) break;
         if (!e->function->storage[op->a].raw_handle) fatal("boxed task handle reached native await");
         const TaskRuntimeHelpers *task = &task_helpers[e->word_tasks];
         bool simulated = sim_threads(e->function) != 0;
         if (op->callee->typed_text_unique_result) {
             if ((!simulated && e->word_tasks != TASK_RUNTIME_OWNED_TEXT && e->word_tasks != TASK_RUNTIME_TYPED_DROPS &&
-                              e->word_tasks != TASK_RUNTIME_WORD_TYPED_DROPS) ||
+                              e->word_tasks != TASK_RUNTIME_WORD_TYPED_DROPS && e->word_tasks != TASK_RUNTIME_NATIVE_OUTCOMES) ||
                 (op->dst && (e->function->storage[op->dst].text_home != TEXT_HOME_OWNED ||
                              !e->function->storage[op->dst].unique_owner)))
                 fatal("invalid unique text task result");
@@ -3941,7 +4003,9 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     case TASK_SPAWN: {
         Instance *worker = op->callee;
         unsigned layout = (unsigned)worker->arguments | (worker_packet_results(worker) << 16);
-        if (worker->task_word_packet && worker->task_reason_values)
+        bool typed_failure = typed_outcome_return(worker);
+        if (typed_failure) layout |= TASK_STATE | TASK_LAYOUT_REASON_VALUES;
+        else if (worker->task_word_packet && worker->task_reason_values)
             layout |= worker->task_reason_owned ? TASK_LAYOUT_REASON_VALUES : TASK_LAYOUT_REASON_HEADERS;
         if ((owned_type(worker->result) && worker->typed_text_result != TEXT_HOME_STATIC) ||
             (record(worker->result) && !worker->task_word_packet) ||
@@ -3991,8 +4055,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             size_t stack = worker->stack_bound > MAX_STACK - reserve ? MAX_STACK : worker->stack_bound + reserve;
             load_constant(e, 9, stack);
         }
-        if (!simulated && (e->word_tasks == TASK_RUNTIME_TYPED_DROPS ||
-                           e->word_tasks == TASK_RUNTIME_WORD_TYPED_DROPS) && worker->task_word_packet) {
+        if (typed_failure) {
+            Buffer plan = native_outcome_plan(worker);
+            literal_address(e, 9, (const char *)plan.data, plan.size);
+        } else if (!simulated && (e->word_tasks == TASK_RUNTIME_TYPED_DROPS ||
+                           e->word_tasks == TASK_RUNTIME_WORD_TYPED_DROPS ||
+                           e->word_tasks == TASK_RUNTIME_NATIVE_OUTCOMES) && worker->task_word_packet) {
             if (worker->typed_text_unique_result) {
                 encode(e, 0x4c, 0x8d, 0x0d);
                 runtime_reference(e, rt_task_transfer_unique_text);
@@ -4000,7 +4068,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         }
         const TaskRuntimeHelpers *task = &task_helpers[e->word_tasks];
         if (!e->function->storage[op->dst].raw_handle) fatal("boxed task handle reached native spawn");
-        size_t helper = simulated ? (worker->typed_text_unique_result ? rt_sim_spawn_typed_words_raw :
+        size_t helper = typed_failure ? rt_task_spawn_native_outcome_raw : simulated ? (worker->typed_text_unique_result ? rt_sim_spawn_typed_words_raw :
                                       worker->task_word_packet ? rt_sim_spawn_words_raw : rt_sim_spawn_raw) :
             worker->task_word_packet ? task->spawn_word : task->spawn;
         if (!helper) fatal("task arguments do not match scheduler layout");

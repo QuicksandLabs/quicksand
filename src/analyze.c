@@ -1,4 +1,5 @@
 #include "check.h"
+#include "task_layout.h"
 #include "text_call_loan.h"
 #include "unit.h"
 #include "pointers.h"
@@ -481,7 +482,7 @@ static void check_outcomes(Program *program) {
     }
 }
 
-static void prepare_instance(Program *program, Instance *i) {
+static void prepare_outcome_layout(Program *program, Instance *i) {
     if (typed_outcome_body(i) && (program->arch != ARCH_AMD64 ||
         i->pin_slots || i->thread_entry || i->external_variant ||
         i->function->inlining == INLINE_CALL))
@@ -508,6 +509,10 @@ static void prepare_instance(Program *program, Instance *i) {
             outcome_layout(native_outcome_payload_layout(result), failure, ERROR | PANIC, false, &layout) &&
             layout.bytes <= 16 && layout.payload_bytes <= 8;
     }
+}
+
+static void prepare_instance(Program *program, Instance *i) {
+    if (!program->has_native_task_outcomes) prepare_outcome_layout(program, i);
     uint64_t started = program->timings ? nanos() : 0;
     if (!i->restored) {
         if (program->incremental && !i->compact_raw_known) prepare_compact_body(i);
@@ -694,7 +699,7 @@ void analyze(Program *program) {
     prepare_reason_spans(program);
     if (compact_calls_allowed(program)) select_compact_calls(program);
     bool piece_results = native_piece_result_candidates(program);
-    bool post_flow_arguments = piece_results || typed_argument_flow_candidates(program);
+    bool post_flow_arguments = piece_results || typed_argument_flow_candidates(program) || program->has_native_task_outcomes;
     if (!post_flow_arguments) select_typed_arguments(program);
     bool cells = projected_cell_candidates(program);
     bool tables = native_table_call_candidates(program);
@@ -704,6 +709,12 @@ void analyze(Program *program) {
     if (cells || tables || text_results || list_results || piece_results || post_flow_arguments || owned_tasks ||
         frame_register_candidates(program)) {
         parallel(program, prepare_instance);
+        if (program->has_native_task_outcomes) {
+            connect_tasks(program);
+            propagate_task_outcomes(program);
+            parallel(program, prepare_outcome_layout);
+
+        }
         if (post_flow_arguments) {
             // Borrowed results need exact scheduled owner deaths and
             // aggregate packets need the expanded per-leaf copies. Select
@@ -723,11 +734,21 @@ void analyze(Program *program) {
         if (text_results) select_native_unique_text_results(program);
         if (list_results) select_native_unique_list_results(program);
         if (owned_tasks) select_native_owned_worker_packets(program);
+        if (program->has_native_task_outcomes) {
+            for (Instance *i = program->instances; i; i = i->next)
+                for (Instruction *op = i->first; op; op = op->next) {
+                    if (op->op == TASK_SPAWN && (!op->callee->task_word_packet || sim_threads(i)))
+                        unsupported(op->token, "typed task outcomes require native word workers on the real scheduler");
+                    if (op->op == SCHED_CLOSE && op->group->count)
+                        unsupported(op->token, "typed task outcome across an orphan scheduler drain");
+                }
+            program->task_word_packets = TASK_RUNTIME_NATIVE_OUTCOMES;
+        }
         prepare_reason_spans(program);
         select_frame_register_results(program);
         parallel(program, finish_instance);
     } else parallel(program, check_instance);
-    if (program->has_tasks) connect_tasks(program);
+    if (program->has_tasks && !program->has_native_task_outcomes) connect_tasks(program);
     index_callers(program);
     propagate_ranges(program);
     for (Instance *i = program->instances; i; i = i->next)

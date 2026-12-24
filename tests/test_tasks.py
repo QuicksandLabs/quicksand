@@ -760,6 +760,52 @@ apply (sched = Scheduler(threads = 3)) {
 }
 """, "load failed\n12\n")
 
+    def test_native_typed_await_preserves_nominal_fields_and_success(self):
+        source = """
+struct Bad { int code }
+struct Other { int code }
+struct Wide { int64 code; int64 extra }
+noinline worker(int n) {
+    if n<0 {return err(Bad(n))}
+    if n==0 {return err(Other(17))}
+    if n==1 {return panic(Wide(5,123456789))}
+    return n+1
+}
+apply(sched=Scheduler(threads=WORKERS)) {
+    for n in [-3,0,1,4] {
+        a=spawn worker(n)
+        match await a {
+            ok(v)=>print(v)
+            err(Bad b)=>print("bad",b.code)
+            err(Other o)=>print("other",o.code)
+            panic(Wide w)=>print("wide",w.code,w.extra)
+        }
+    }
+}
+"""
+        for workers in (1, 3):
+            with self.subTest(workers=workers):
+                self.source(source.replace("WORKERS", str(workers)))
+                for flags in ((), ("--no-cache",)):
+                    self.assertEqual(self.command("run", *flags).stdout, b"bad -3\nother 17\nwide 5 123456789\n5\n")
+                listing = self.command("build", "--asm", "--no-cache").stdout
+                self.assertIn(b"<rt_task_spawn_native_outcome_raw>", listing)
+                self.assertIn(b"<rt_task_await_native_outcome_raw>", listing)
+        self.source(source.replace("WORKERS", "3").replace('    if n==1 {return panic(Wide(5,123456789))}\n', ''))
+        self.assertEqual(self.command("run").stdout, b"bad -3\nother 17\n2\n5\n")
+
+    def test_native_unhandled_await_reports_exact_worker_origin(self):
+        self.source("""struct Bad { int code }
+noinline worker(int n) { if n<0 {return err(Bad(n))}; return n }
+apply(sched=Scheduler(threads=3)) {
+    a=spawn worker(-7)
+    print(await a)
+}
+""")
+        result = self.command("run", status=1)
+        self.assertEqual(result.stdout, b"")
+        self.assertEqual(result.stderr, b"err at line 2: Bad {code=-7}\n")
+
     def test_none(self):
         self.output("""
 select(int x) { if x < 0 { none }; return x }
