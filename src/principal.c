@@ -4021,6 +4021,20 @@ static void contextual_collection_store(TypeSolver *solver, TypeTermId src, Type
     else type_require_storage(solver, src, storage, site, kind);
 }
 
+/* A refinement store fixes the declared nominal type and leaves a
+ * predicate obligation, exactly like the implicit conversion at a call
+ * boundary. It must not widen the binding to its base representation.
+ * The range/refinement verifier still proves the predicate at this site. */
+static bool symbolic_refinement_store(TypeSolver *solver, TypeTermId src, TypeTermId storage,
+                                      EffectRowId effects, Token *site) {
+    const TypeTerm *target = type_term(solver, storage);
+    Record *r = target->kind == ATOM_SHAPE ? record(target->atom) : NULL;
+    if (!r || !r->refinement || r->distinct) return false;
+    TypeTermId guard = type_refinement_guard(solver, storage, effects, site);
+    type_require_subtype(solver, src, guard, site);
+    return true;
+}
+
 static bool symbolic_store(void *state, unsigned src, const FlowBinding *storage, Token *site) {
     SymbolicDriver *s = state;
     if (storage->table_value || storage->iteration_source)
@@ -4029,6 +4043,7 @@ static bool symbolic_store(void *state, unsigned src, const FlowBinding *storage
     if (storage->iteration_source)
         (void)type_iteration_write_operation(solver, storage->iteration_source - 1, s->scope.effects, s->scope.function->module, site);
     quantity_conversion_effect(solver, src, storage->type, s->scope.effects);
+    if (symbolic_refinement_store(solver, src, storage->type, s->scope.effects, site)) return true;
     const TypeTerm *type = type_term(solver, storage->type);
     if (type->kind == TEXT_CAPACITY_SHAPE || (type->kind == LIST_SHAPE && type->count)) {
         TypeTermId guard = type_fixed_initializer(solver, storage->type, s->scope.effects, site);
@@ -4055,7 +4070,8 @@ static bool symbolic_update(void *state, const FlowBinding *locals, Node *n, uns
         error(n->token, "a fixed collection cannot change size");
     unsigned right = n->b ? expression_type(s->inference, &scope, n->b, depth + 1) : storage;
     unsigned result = symbolic_operation(s->inference, &scope, n->mode, storage, right, true, n->token);
-    type_require_store(s->inference->solver, result, storage, n->a->token);
+    if (!symbolic_refinement_store(s->inference->solver, result, storage, scope.effects, n->a->token))
+        type_require_store(s->inference->solver, result, storage, n->a->token);
     return true;
 }
 
@@ -4208,6 +4224,7 @@ static unsigned symbolic_annotation(void *state, unsigned src, Type declared, No
     if (initializer->kind == MATCH || initializer->kind == CONDITIONAL || initializer->kind == COALESCE)
         type_expect_join(solver, src, storage);
     quantity_conversion_effect(solver, src, storage, s->scope.effects);
+    if (symbolic_refinement_store(solver, src, storage, s->scope.effects, site)) return storage;
     TypeTermKind kind = type_term(solver, src)->kind;
     TypeTermKind target = type_term(solver, storage)->kind;
     if ((kind == LIST_SHAPE && (type_plain_list(declared) || target == LIST_SHAPE)) ||

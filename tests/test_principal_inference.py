@@ -946,6 +946,45 @@ parse("25ms")
         self.reject('type Port = int where self>0\nlisten(Port p){return p}\n'
                     'bad(){return listen(0)}\nprint(bad())',"does not meet the condition")
 
+    def test_principal_refinement_storage_preserves_proof_obligations(self):
+        source = """
+type Port = int where 1<=self && self<=65535
+type Small = int where self<100
+type Name = str where self.len()>0
+check(int n, str s) {
+    if n>0 && n<50 && s.len()>0 {
+        let Port a=n
+        let Small b=a
+        let Name word=s
+        print(word)
+        mut Port p=80
+        p+=1
+        return a+b+p
+    }
+    return 0
+}
+pick(bool b) { let Port p=80; return p if b else 0 }
+print(check(7,"ok"),check(0,""),pick(true),pick(false))
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        for entry in (b"check: algebraic result int",b"pick: algebraic result int"):
+            self.assertIn(entry,report)
+        self.assertNotIn(b"inference gap:",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"ok\n95 0 80 0\n")
+        self.command("build","--no-type-seed")
+        image=(self.work/"main").read_bytes()
+        self.command("build","--no-cache")
+        self.assertEqual(image,(self.work/"main").read_bytes())
+        for invalid, message in (
+            (source.replace("n>0 && n<50","n<50"),b"cannot prove"),
+            (source.replace("mut Port p=80","mut Port p=65535"),b"cannot prove"),
+            (source.replace("type Port =","distinct type Port ="),b"algebraic inference"),
+        ):
+            self.source(invalid)
+            result=self.command("check","--require-algebraic-result",status=1)
+            self.assertIn(message,result.stderr)
+
     def test_returned_index_constraints_and_mutable_reborrow_remain_principal(self):
         source = """
 make_lookup(list(int) allowed) { return (v) { return v in allowed } }
