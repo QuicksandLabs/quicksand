@@ -175,6 +175,29 @@ print(identify(Item(1,"a")),identify(Item(2,3)))
         self.assertIn(b"only be implemented in its declaring file",
                       self.command("check","--require-algebraic-result",status=1).stderr)
 
+    def test_literal_and_empty_spreads_into_known_typed_rest(self):
+        source = """
+generic T
+show(T ...xs) { print(xs) }
+generic T
+prefixed(int prefix, T ...xs) { print(prefix,xs) }
+work() heap(0,static) {
+    show(...[1,2])
+    show(3,...[4,5])
+    show(...[],7)
+    prefixed(8,...[],9)
+    prefixed(10,...[11,12])
+}
+work()
+"""
+        self.source(source)
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout,
+                         b"[1, 2]\n[3, 4, 5]\n[7]\n8 [9]\n10 [11, 12]\n")
+        self.command("build", "--no-type-seed", "--no-cache")
+        original = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(original, (self.work / "main").read_bytes())
+
     def test_generic_constructor_result_binds_explicit_types_and_sizes(self):
         source = """
 generic T

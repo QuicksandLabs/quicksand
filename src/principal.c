@@ -1625,10 +1625,33 @@ static bool deferred_named_spread(const PrincipalScope *scope, const Function *f
         if (p->function == f) return false;
     for (int j = 0; j < f->count; ++j)
         if (f->params[j].atomic || f->params[j].shape) return false;
-    bool spread = false;
+    bool spread = false, position_known = true, named = false;
+    unsigned position = 0;
     for (Node *arg = call->b; arg; arg = arg->next) {
         if (arg->mode) return false;
-        if (arg->a->kind == SPREAD && arg->a->a->kind != TUPLE) spread = true;
+        if (arg->name) named = true;
+        if (arg->a->kind != SPREAD) {
+            if (!arg->name && position < MAX_ARGS) ++position;
+            continue;
+        }
+        Node *source = arg->a->a;
+        if (source->kind == TUPLE) {
+            for (Node *item = source->a; item; item = item->next) {
+                if (item->name) named = true;
+                else if (position < MAX_ARGS) ++position;
+            }
+            continue;
+        }
+        // Literal arrays in an already reached typed rest position have
+        // known argument count, including zero. Expand them directly
+        // rather than introducing an unconstrained empty-list element.
+        if (source->kind == ARRAY && position_known && !named && f->rest &&
+            f->params[f->rest - 1].rest == TYPED_REST && position >= (unsigned)(f->rest - 1)) {
+            for (Node *item = source->a; item && position < MAX_ARGS; item = item->next) ++position;
+            continue;
+        }
+        spread = true;
+        position_known = false;
     }
     return spread;
 }
