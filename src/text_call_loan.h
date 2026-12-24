@@ -5,33 +5,41 @@
 
 bool borrowed_text_result_candidates(Program *program);
 
-/* A direct borrowed text result can be tied to a single read-only text
- * parameter. The bitmask is the frontend's actual returned-view origin,
- * not a guess based on the function's parameter and result types. This
- * identifies a loan; the caller must still prove that origin remains live. */
-static inline int text_result_loan_argument(const Instance *callee) {
+/* A direct borrowed text result has one or more read-only text parameter
+ * origins, as established by the frontend. Convert source-parameter bits
+ * to flattened ABI-slot bits. Each potential backing owner must remain
+ * live; there is no runtime owner selector in the returned span. */
+static inline uint64_t text_result_loan_arguments(const Instance *callee) {
     uint64_t aliases = callee->text_result_aliases;
     Function *fn = callee->function;
-    if (!aliases || (aliases & (aliases - 1)) || !string(callee->result) ||
-        !(callee->result_text_view || text_view_type(callee->result)) ||
+    if (!aliases || !string(callee->result) || !(callee->result_text_view || text_view_type(callee->result)) ||
         callee->results != 1 || callee->receiver_result || callee->pointers ||
-        callee->resources || callee->needs_cleanup || fn->receiver || fn->captures)
-        return 0;
-    unsigned index = (unsigned)__builtin_ctzll(aliases);
-    if (index >= (unsigned)fn->count || !string(callee->args[index])) return 0;
-    const Param *param = &fn->params[index];
-    if (param->copy || param->reference || param->rest || param->captured ||
-        (callee->text_access && callee->text_access[index] != TEXT_READ)) return 0;
-    int slot = 1;
-    for (unsigned j = 0; j < index; ++j) slot += value_slots(callee->args[j]);
-    return slot <= callee->arguments ? slot : 0;
+        callee->resources || callee->needs_cleanup || fn->receiver || fn->captures) return 0;
+    uint64_t slots = 0;
+    int slot = 0;
+    for (int j = 0; j < fn->count; ++j) {
+        if (j < 64 && (aliases & (UINT64_C(1) << j))) {
+            const Param *param = &fn->params[j];
+            if (slot >= 64 || slot >= callee->arguments || !string(callee->args[j]) ||
+                param->copy || param->reference || param->rest || param->captured ||
+                (callee->text_access && callee->text_access[j] != TEXT_READ)) return 0;
+            slots |= UINT64_C(1) << slot;
+            aliases &= ~(UINT64_C(1) << j);
+        }
+        slot += value_slots(callee->args[j]);
+    }
+    return aliases ? 0 : slots;
 }
 
-static inline int text_result_loan_source(Instruction *op) {
+static inline uint64_t text_result_loan_sources(Instruction *op) {
     if (op->op != INVOKE || !op->callee || !op->dst || !op->a || op->dispatch ||
         op->tail || op->writes_receiver || op->resource || op->pins || inline_call(op)) return 0;
-    int argument = text_result_loan_argument(op->callee);
-    return argument ? op->a + argument - 1 : 0;
+    return text_result_loan_arguments(op->callee);
+}
+
+static inline bool text_result_loan_has_source(Instruction *op, uint64_t sources, int slot) {
+    int index = slot - op->a;
+    return index >= 0 && index < 64 && (sources & (UINT64_C(1) << index));
 }
 
 #endif

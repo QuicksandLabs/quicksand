@@ -628,6 +628,78 @@ print(total)
         self.assertNotIn(b"<rt_result>",asm)
         self.assertNotIn(b"<rt_drop_whole_text>",asm)
 
+    def test_result_view_may_borrow_from_multiple_caller_owners(self):
+        self.source("""
+noinline choose(tainted str a,tainted str b,tainted bool left) {
+    if left {return a[1:]}; return b[1:]
+}
+noinline forward(tainted str a,tainted str b,tainted bool left) {return choose(a,b,left)}
+n=read_int(stdin)
+a=read_line(stdin)
+b=read_line(stdin)
+v=forward(a,b,n>0)
+print(v,v.len(),a,b)
+""")
+        self.assertEqual(self.command("run",stdin=b"1\nxabc\nydef\n").stdout,b"abc 3 xabc ydef\n")
+        self.assertEqual(self.command("run",stdin=b"0\nxabc\nydef\n").stdout,b"def 3 xabc ydef\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_unique_input_whole>",asm)
+        self.assertIn(b"<rt_view_text_span>",asm)
+        for symbol in (b"<rt_result>",b"<rt_copy_whole_text>",b"<rt_drop_whole_text>",b"<rt_drop_slice>"):
+            self.assertNotIn(symbol,asm)
+        self.source("""
+noinline choose(tainted str a,tainted str b,tainted bool left) {
+    if left {return a[1:]}; return b[1:]
+}
+n=read_int(stdin)
+a=read_line(stdin)
+v=choose(a,"xstatic",n>0)
+print(v,v.len(),a)
+""")
+        self.assertEqual(self.command("run",stdin=b"0\nxabc\n").stdout,b"static 6 xabc\n")
+        self.assertEqual(self.command("run",stdin=b"1\nxabc\n").stdout,b"abc 3 xabc\n")
+        self.assertNotIn(b"<rt_result>",self.command("build","--no-cache","--asm").stdout)
+        self.source("""
+noinline choose(tainted str a,tainted str b,tainted bool left) {if left {return a[1:]}; return b[1:]}
+n=read_int(stdin)
+a=read_line(stdin)
+b=read_line(stdin)
+tainted int total=0
+for i in 1..n {v=choose(a,b,(i&1)==0);total+=v.len()+v[0]}
+print(total)
+""")
+        self.assertEqual(self.command("run",stdin=b"3\nxabc\nydef\n").stdout,b"306\n")
+        self.assertEqual(self.command("run",stdin=b"0\nxabc\nydef\n").stdout,b"0\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_view_text_span>",asm)
+        self.assertNotIn(b"<rt_result>",asm)
+        self.assertNotIn(b"<rt_copy_whole_text>",asm)
+        for owner in ('a','b'):
+            self.source("""
+noinline choose(tainted str a,tainted str b,tainted bool left) {if left {return a[1:]}; return b[1:]}
+n=read_int(stdin)
+a=read_line(stdin)
+b=read_line(stdin)
+v=choose(a,b,n>0)
+OWNER=read_line(stdin)
+print(v)
+""".replace("OWNER",owner))
+            self.assertIn(b"cannot be used after its source",self.command("check",status=1).stderr)
+
+    def test_view_identity_and_literal_result_use_span_representation(self):
+        self.source("""
+noinline identity(tainted str_view x) {return x}
+noinline str_view literal() {return "abc"}
+text=read_line(stdin)
+view=identity(text[1:-1])
+print(view,view.len(),text,literal(),literal().len())
+""")
+        self.assertEqual(self.command("run",stdin=b"xab cdy\n").stdout,b"ab cd 5 xab cdy abc 3\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_print_text_span>",asm)
+        self.assertNotIn(b"<rt_result>",asm)
+        self.assertNotIn(b"<rt_drop_slice>",asm)
+
     def test_borrowed_result_spans_feed_piece_lists_and_explicit_copies(self):
         self.source("""
 noinline suffix(tainted str text,int n) {return text[n:]}

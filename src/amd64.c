@@ -3544,7 +3544,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             if (op->pins) preserve_pins(e, op->pins, true);
         } else if (op->a && e->function->typed_text_result) {
             unsigned kind = e->function->typed_text_result, home = e->function->storage[op->a].text_home;
-            if (home != kind && !(kind == TEXT_HOME_STATIC && home == TEXT_HOME_LITERAL)) fatal("invalid whole text result");
+            bool header_span = kind == TEXT_HOME_SPAN && (home == TEXT_HOME_STATIC || home == TEXT_HOME_LITERAL);
+            if (home != kind && !header_span && !(kind == TEXT_HOME_STATIC && home == TEXT_HOME_LITERAL)) fatal("invalid whole text result");
             if (op->pins) preserve_pins(e, op->pins, false);
             result_address(e);
             encode(e, 0x48, 0x85, 0xf6);

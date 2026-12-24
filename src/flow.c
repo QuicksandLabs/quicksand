@@ -33,6 +33,7 @@ typedef struct {
 } Outputs;
 
 typedef struct Incoming Incoming;
+typedef struct TextAnchor { int owner; struct TextAnchor *next; } TextAnchor;
 typedef struct ListKeep {
     int owner;
     struct ListKeep *next;
@@ -42,6 +43,7 @@ struct Graph {
     Instruction **code;
     Block *blocks;
     int count, words, *index, *slots, *text_anchors, *array_anchors, *list_indices;
+    TextAnchor **extra_text_anchors;
     Outputs *outputs;
     Incoming **table_inputs;
     ListKeep **list_keeps;
@@ -1506,7 +1508,7 @@ enum { LOCAL_TEXT_VIEW = 1, LOCAL_TEXT_VIEWS = 2 };
 
 static unsigned straight_text_loan(Instruction *op) {
     if (!op->a || !op->dst) return 0;
-    if (text_result_loan_source(op)) return LOCAL_TEXT_VIEW;
+    if (text_result_loan_sources(op)) return LOCAL_TEXT_VIEW;
     if (op->op == VIEW && string(instruction_type(op->imm)) && !op->c) return LOCAL_TEXT_VIEW;
     if (op->op != STRING_OP || !string(op->imm >> 8)) return 0;
     unsigned method = op->imm & 255;
@@ -1537,7 +1539,7 @@ static bool local_text_step(Instruction *op) {
         // can return aliases, update receivers or carry pointer duties are
         // not part of this local lifetime proof, except the explicit
         // single caller-origin loan handled below.
-        if (text_result_loan_source(op)) return true;
+        if (text_result_loan_sources(op)) return true;
         if (!op->callee || op->dispatch || op->writes_receiver || inline_call(op) ||
             op->callee->pointers || op->callee->resources || op->callee->result_text_view ||
             op->callee->text_result_aliases) return false;
@@ -1560,6 +1562,16 @@ static bool local_text_step(Instruction *op) {
     }
 }
 
+static void add_text_anchor(int *first, TextAnchor **extra, int owner) {
+    if (!*first) { *first = owner; return; }
+    if (*first == owner) return;
+    for (TextAnchor *at = *extra; at; at = at->next)
+        if (at->owner == owner) return;
+    TextAnchor *anchor = allocate(sizeof(*anchor));
+    *anchor = (TextAnchor){owner, *extra};
+    *extra = anchor;
+}
+
 /* In a closed local loan, the original source is a liveness operand of
  * every derived piece read. The existing backward CFG pass can schedule
  * its destruction, including at loop exits. For control flow, restrict
@@ -1580,6 +1592,7 @@ static void local_text_anchors(Graph *g, Instance *fn) {
     size_t slots = (size_t)fn->slots;
     unsigned char *defs = allocate(slots), *entry = cfg ? allocate(slots) : NULL;
     int *anchors = allocate(slots * sizeof(*anchors));
+    TextAnchor **extra = NULL;
     int *array_anchors = allocate(slots * sizeof(*array_anchors));
     unsigned char *kinds = allocate(slots);
     for (int j = 1; j <= fn->arguments; ++j) {
@@ -1603,30 +1616,50 @@ static void local_text_anchors(Graph *g, Instance *fn) {
         if (op->op == FINISH && op->a)
             for (int j = 0; j < value_slots(op->imm); ++j)
                 if (anchors[op->a + j]) return;
-        int call_source = text_result_loan_source(op);
+        uint64_t call_sources = text_result_loan_sources(op);
         if (op->op == INVOKE)
             for (int j = 0; j < call_inputs(op); ++j)
-                if (anchors[op->a + j] && op->a + j != call_source) return;
-        int source = call_source ? call_source : op->a;
+                if (anchors[op->a + j] && !text_result_loan_has_source(op, call_sources, op->a + j)) return;
         if (op->dst && defs[op->dst] != 1) {
-            if (source && anchors[source]) return;
+            if (op->a && anchors[op->a]) return;
+            for (uint64_t bits = call_sources; bits; bits &= bits - 1)
+                if (anchors[op->a + (int)__builtin_ctzll(bits)]) return;
             continue;
         }
         unsigned kind = straight_text_loan(op);
         if (kind) {
-            // A call packet may be defined inside a loop. Its derived
-            // result still extends that exact packet generation; native
-            // selection independently proves a closed per-iteration loan
-            // before it chooses the owner-free result representation.
-            if (defs[source] != 1 || !g->index[source] ||
-                (entry && !call_source && !anchors[source] && !entry[source])) continue;
-            anchors[op->dst] = anchors[source] ? anchors[source] : source;
+            if (call_sources) {
+                // A call packet may be defined inside a loop. Select a
+                // result span only after checking its actual lifetime.
+                int root = 0;
+                TextAnchor *others = NULL;
+                bool valid = true;
+                for (uint64_t bits = call_sources; bits; bits &= bits - 1) {
+                    int source = op->a + (int)__builtin_ctzll(bits);
+                    if (defs[source] != 1 || !g->index[source]) { valid = false; break; }
+                    add_text_anchor(&root, &others, anchors[source] ? anchors[source] : source);
+                    for (TextAnchor *at = extra ? extra[source] : NULL; at; at = at->next)
+                        add_text_anchor(&root, &others, at->owner);
+                }
+                if (!valid) continue;
+                anchors[op->dst] = root;
+                if (others && !extra) extra = allocate(slots * sizeof(*extra));
+                if (extra) extra[op->dst] = others;
+            } else {
+                int source = op->a;
+                if (defs[source] != 1 || !g->index[source] ||
+                    (entry && !anchors[source] && !entry[source])) continue;
+                anchors[op->dst] = anchors[source] ? anchors[source] : source;
+                if (extra) extra[op->dst] = extra[source];
+            }
             kinds[op->dst] = (unsigned char)kind;
         } else if (op->op == GET && kinds[op->a] == LOCAL_TEXT_VIEWS) {
             anchors[op->dst] = anchors[op->a];
+            if (extra) extra[op->dst] = extra[op->a];
             kinds[op->dst] = LOCAL_TEXT_VIEW;
         } else if (op->op == COPY && sequence(op->imm) && op->a && anchors[op->a]) {
             anchors[op->dst] = anchors[op->a];
+            if (extra) extra[op->dst] = extra[op->a];
             kinds[op->dst] = kinds[op->a];
             // On a CFG the list's unique allocation can move to the
             // alias. Keep only the original text alive here; retaining
@@ -1636,6 +1669,7 @@ static void local_text_anchors(Graph *g, Instance *fn) {
         }
     }
     g->text_anchors = anchors;
+    g->extra_text_anchors = extra;
     g->array_anchors = array_anchors;
 }
 
@@ -1737,6 +1771,9 @@ static void straight_scalar_anchors(Graph *g, Instance *fn) {
 static void visit(int slot, Graph *g, uint64_t *live, bool write, Instruction *after) {
     if (!write && g->text_anchors && g->text_anchors[slot])
         visit(g->text_anchors[slot], g, live, false, after);
+    if (!write && g->extra_text_anchors)
+        for (TextAnchor *at = g->extra_text_anchors[slot]; at; at = at->next)
+            visit(at->owner, g, live, false, after);
     if (!write && g->array_anchors && g->array_anchors[slot])
         visit(g->array_anchors[slot], g, live, false, after);
     int id = g->index[slot];

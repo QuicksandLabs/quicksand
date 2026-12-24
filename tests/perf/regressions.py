@@ -491,6 +491,22 @@ for i in 1..{loops} {{
 }}
 print(total)
 """,f"{65*loops+(loops+1)//2}\n".encode(),b"abc\n"),
+        "native-multi-borrowed-view-result": Case(f"""
+noinline choose(tainted str a,tainted str b,tainted bool left) {{if left {{return a[1:]}}; return b[1:]}}
+a=read_line(stdin)
+b=read_line(stdin)
+tainted int64 total=0
+for i in 1..{loops} {{v=choose(a,b,(i&1)==0);total+=v.len()+v[0]}}
+print(total)
+""",f"{100*(loops//2)+103*((loops+1)//2)}\n".encode(),b"xabc\nydef\n"),
+        "native-multi-borrowed-wide-view-result": Case(f"""
+noinline choose(tainted utf16 a,tainted utf16 b,tainted bool left) {{if left {{return a[1:]}}; return b[1:]}}
+a=utf16(read_line(stdin))
+b=utf16(read_line(stdin))
+tainted int64 total=0
+for i in 1..{loops} {{v=choose(a,b,(i&1)==0);total+=v.len()+v[0]}}
+print(total)
+""",f"{100*(loops//2)+103*((loops+1)//2)}\n".encode(),b"xabc\nydef\n"),
         "native-borrowed-result-split": Case(f"""
 noinline suffix(tainted str text,int n) {{return text[n:]}}
 text=read_line(stdin)

@@ -59,6 +59,15 @@ view=wide(utf16("x😀z"),1)
 print(view,view.len())
 """, "bcdef cdef abcdef\n😀z 3\n")
 
+    def test_multiple_text_view_origins_across_call_frames(self):
+        self.output("""
+noinline choose(str a,str b,bool left) {if left {return a[1:]}; return b[1:]}
+noinline identity(str_view x) {return x}
+noinline str_view literal() {return "abc"}
+a="xabc"; b="ydef"
+print(identity(choose(a,b,true)),identity(choose(a,b,false)),literal(),a,b)
+""", "abc def abc xabc ydef\n")
+
     def test_strip_byte_sets_in_contiguous_views(self):
         rng = random.Random(42608)
         source = ["""
