@@ -369,6 +369,14 @@ static Type generator_chain(Check *s, Node *output, Node *first, Type taint, Var
     return generator_binding(s, output->name, output->d, input->a, taint, scope);
 }
 
+static Node *innermost_replaced(Node *output, Node *innermost, Node *replacement) {
+    if (output == innermost) return replacement;
+    Node *copy = allocate(sizeof(Node));
+    *copy = *output;
+    copy->b = innermost_replaced(output->b, innermost, replacement);
+    return copy;
+}
+
 static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     Node *consumer = n->kind == EACH && n->b->kind == GENERATOR ? n : NULL;
     if (consumer) {
@@ -569,29 +577,31 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
         emit(s, output->token, COPY, result.slot, test.slot, 0, BOOL);
         jump(s, output->token, universal ? IF_FALSE : IF_TRUE, result.slot, loop.end);
     } else if (collect || sum || consumer) {
-        Type taint = generator_chain(s, output, n, item & TAINT, scope, source_step);
-        if (output->c) {
+        Node *clauses = n->a && n->a->kind == FOR_CLAUSE ? n->a : NULL;
+        bool chained = clauses && n != output;
+        Type taint = chained ? item & TAINT : generator_chain(s, output, n, item & TAINT, scope, source_step);
+        if (chained) {
+            if (n->c) taint |= branch_condition(s, n->token, IF_FALSE, n->c, source_step, 0).type & TAINT;
+        } else if (output->c) {
             Ref filter = branch_condition(s, output->token, IF_FALSE, output->c, source_step, 0);
             if (output->kind == GENERATOR || output != n) taint |= filter.type & TAINT;
         }
-        if (output->a && output->a->kind == FOR_CLAUSE && consumer && n == output) {
-            Node clause = *output->a;
+        if (clauses && consumer) {
+            Node clause = *clauses;
             clause.kind = GENERATOR;
             Node inner = *consumer;
-            inner.b = &clause;
+            inner.b = innermost_replaced(output, n, &clause);
             s->clause_loop = true;
             if (consumer->bound) s->clause_remaining = &remaining;
             iteration(s, &inner, expected, materialize);
-        } else if (output->a && output->a->kind == FOR_CLAUSE) {
-            if ((!collect && !sum) || n != output)
-                unsupported(output->a->token, "more than one for clause in a generator that a loop consumes");
-            Node clause = *output->a;
-            clause.kind = output->kind;
-            clause.mode = output->mode;
+        } else if (clauses) {
+            Node clause = *clauses;
+            clause.kind = chained ? GENERATOR : output->kind;
+            clause.mode = chained ? 0 : output->mode;
             result.type |= taint;
             s->clause_result = &result;
             s->clause_make = make;
-            result = iteration(s, &clause, expected, materialize);
+            result = iteration(s, innermost_replaced(output, n, &clause), expected, materialize);
         } else if (consumer) {
             generator_binding(s, consumer->name, consumer->a, output->a, taint, scope);
             charge_iteration(s, consumer->bound, remaining, false);
