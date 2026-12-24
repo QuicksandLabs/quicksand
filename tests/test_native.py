@@ -1530,6 +1530,41 @@ print(wide_find(utf16("𐐨")),wide_find(utf16("z")) ?? -1)
             for helper in (b"<rt_find>",b"<rt_count>",b"<rt_compare>"):
                 self.assertNotIn(helper,asm)
 
+    def test_native_header_list_insert_moves_only_unique_cells(self):
+        self.source("""
+noinline insert_static(int index) {
+    xs=["a","c"]
+    xs.insert(index,"b")
+    print(xs)
+}
+noinline insert_owned(int index) {
+    xs=[read_line(stdin),read_line(stdin)]
+    xs.insert(index,read_line(stdin))
+    print(xs)
+}
+insert_static(1)
+insert_static(0)
+insert_static(2)
+insert_owned(1)
+""")
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run",*flags,stdin=b"a\nc\nb\n").stdout,
+                             b"[a, b, c]\n[b, a, c]\n[a, c, b]\n[a, b, c]\n")
+            asm=self.command("build","--asm","--no-cache",*flags).stdout
+            self.assertIn(b"<rt_insert_header_list>",asm)
+            self.assertIn(b"<rt_insert_static_header_list>",asm)
+            self.assertNotIn(b"<rt_insert>",asm)
+        self.source("""
+noinline invalid(int index) {
+    xs=[read_line(stdin),read_line(stdin)]
+    xs.insert(index,read_line(stdin))
+    print(xs)
+}
+invalid(4)
+""")
+        self.assertIn(b"OutOfBounds",self.command("run",stdin=b"a\nc\nb\n",status=1).stderr)
+
     def test_native_header_list_sort_preserves_owners(self):
         self.source("""
 noinline static_sort() {

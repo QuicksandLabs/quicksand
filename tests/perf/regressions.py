@@ -1678,6 +1678,30 @@ noinline measure(int n,utf16 q) {{
 }}
 print(measure({loops},utf16("𐐨")))
 """,f"{4*loops}\n".encode()),
+        "native-static-header-insert": Case(f"""
+noinline measure(int n) {{
+    tainted wrap int total=0
+    for i in 1..n {{
+        xs=["a","cc"]
+        xs.insert(i & 1,"bbb")
+        total+=(tainted wrap int)(xs[i & 1].len()+xs.len())
+    }}
+    return total & 2147483647
+}}
+print(measure({loops}))
+""",f"{6*loops}\n".encode()),
+        "native-owned-header-insert": Case(f"""
+noinline measure(int n) {{
+    tainted wrap int total=0
+    for i in 1..n {{
+        xs=[str(i & 7),str((i+1) & 7)]
+        xs.insert(i & 1,str((i+2) & 7))
+        total+=(tainted wrap int)(xs[i & 1].len()+xs.len())
+    }}
+    return total & 2147483647
+}}
+print(measure({loops}))
+""",f"{4*loops}\n".encode()),
         "native-static-header-take": Case(f"""
 noinline measure(int n) {{
     tainted wrap int total=0

@@ -2380,6 +2380,48 @@ static void unique_header_lists(State *s) {
     assert(s->heap == baseline);
 }
 
+static void native_header_insert(State *s) {
+    size_t baseline = s->heap, prior = *heap_limit(s);
+    PackedList list = {0};
+    unsigned char *source = NULL, *cell;
+    assert(!rt_unique_clone_native_text(s, &source, (const unsigned char *)"a", 1));
+    unsigned char *first = source;
+    assert(!rt_push_header_list(s, &list, &source) && !source);
+    size_t capacity = payload_bytes(list.allocation) / sizeof(cell);
+    while (list.length < capacity) assert(!rt_push_header_list(s, &list, &source));
+    assert(!rt_unique_clone_native_text(s, &source, (const unsigned char *)"b", 1));
+    unsigned char *second = source;
+    whole_text_owner(second)->references = 47;
+    size_t used = s->heap;
+    Allocation *original = list.allocation;
+    *heap_limit(s) = used;
+    assert(rt_insert_header_list(s, &list, &source, 0, 0) == ERROR && s->problem == E_MEMORY);
+    assert(source == second && list.length == capacity && list.allocation == original && s->heap == used);
+    rt_catch(s, NULL);
+    *heap_limit(s) = prior;
+    assert(rt_insert_header_list(s, &list, &source, capacity+1, 0) == PANIC && s->problem == P_INDEX);
+    assert(source == second && list.length == capacity && list.allocation == original);
+    rt_catch(s, NULL);
+    assert(!rt_insert_header_list(s, &list, &source, 0, 0) && !source);
+    assert(list.length == capacity+1 && whole_text_owner(second)->references == 47);
+    memcpy(&cell, list.allocation->data, sizeof(cell));
+    assert(cell == second);
+    memcpy(&cell, list.allocation->data + sizeof(cell), sizeof(cell));
+    assert(cell == first);
+    rt_drop_header_list(&list);
+    assert(s->heap == baseline);
+
+    struct { size_t length; unsigned char text[1]; } fixed = {1, {'x'}};
+    assert(!rt_insert_static_header_list(s, &list, (unsigned char *)&fixed, 0, 0));
+    assert(!rt_insert_static_header_list(s, &list, NULL, UINT64_MAX, RELATIVE));
+    memcpy(&cell, list.allocation->data, sizeof(cell));
+    assert(!cell && list.length == 2);
+    memcpy(&cell, list.allocation->data+sizeof(cell), sizeof(cell));
+    assert(cell == (unsigned char *)&fixed);
+    rt_drop_unique_packed(&list);
+    assert(s->heap == baseline);
+}
+
 static void native_header_sort(State *s) {
     enum { CELLS = 64 };
     size_t baseline = s->heap;
@@ -4601,6 +4643,7 @@ int main(void) {
     unique_scalar_lists(&s);
     unique_header_lists(&s);
     native_header_sort(&s);
+    native_header_insert(&s);
     unique_plain_rows(&s, 1);
     unique_plain_rows(&s, 0);
     unique_plain_rows(&s, 4);

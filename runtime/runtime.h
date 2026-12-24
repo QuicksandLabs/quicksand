@@ -781,6 +781,8 @@ int rt_push_header_list(State *s, PackedList *dst, unsigned char **source);
 int rt_new_static_header_list(State *s, PackedList *dst, unsigned capacity);
 int rt_push_static_header_list(State *s, PackedList *dst, unsigned char *source);
 int rt_set_header_list(State *, PackedList *, unsigned char **, uint64_t, unsigned);
+int rt_insert_header_list(State *, PackedList *, unsigned char **, uint64_t, unsigned);
+int rt_insert_static_header_list(State *, PackedList *, unsigned char *, uint64_t, unsigned);
 int rt_remove_header_list(State *, PackedList *, unsigned char **, uint64_t, unsigned);
 int rt_remove_static_header_list(State *, PackedList *, unsigned char **, uint64_t, unsigned);
 int rt_pop_header_list(State *, PackedList *, unsigned char **);

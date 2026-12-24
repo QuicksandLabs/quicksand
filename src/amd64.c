@@ -1907,6 +1907,17 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
             if (op->reasons) check(e, op->target);
             return;
         }
+        if (op->op == INSERT) {
+            location(e, op->token);
+            runtime_scalar_context(e, op, 0, op->a);
+            address(e, SI, op->dst);
+            if (static_cells) whole_text_pointer(e, DX, op->b);
+            else address(e, DX, op->b);
+            load_constant(e, 8, (unsigned)op->imm);
+            invoke_helper(e, op, static_cells ? rt_insert_static_header_list : rt_insert_header_list);
+            check(e, op->target);
+            return;
+        }
         if (op->op == SORT) {
             runtime_context(e, op);
             address(e, SI, op->dst);
