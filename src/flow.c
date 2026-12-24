@@ -1452,7 +1452,12 @@ static bool managed(Instruction *op) {
     case TEXT_REPEAT: case TEXT_JOIN: case TEXT_FORMAT:
     case NEW_LIST: case VIEW_LIST: case VIEW: case CLONE: case STACK_ARGS: case ARRAY_STORAGE:
     case ROW_NEW: case ROW_CLONE: case ROW_ORDER:
-    case STRING_OP: case INPUT: return true;
+    case INPUT: return true;
+    case STRING_OP:
+        // Affix predicates produce an ordinary boolean, never an owner.
+        // Marking them managed invents cleanup paths and a full Value
+        // home for otherwise register-only predicate temporaries.
+        return (op->imm & 255) != STARTS && (op->imm & 255) != ENDS;
     case CATCH: return !typed_outcome_payload(op);
     default: return false;
     }

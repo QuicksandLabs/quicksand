@@ -289,6 +289,30 @@ xs.append(4)
 print(ys,xs)
 """, "[1, 2, 3] [1, 2, 3, 4]\n")
 
+    def test_affix_predicates_do_not_create_managed_boolean_slots(self):
+        self.source("""
+struct Bytes { str text; str query }
+struct Wide { utf16 text; utf16 query }
+noinline bytes(Bytes b) {
+    return (1 if b.text.startswith(b.query) else 0)+(2 if b.text.endswith(b.query) else 0)
+}
+noinline wide(Wide b) {
+    return (1 if b.text.startswith(b.query) else 0)+(2 if b.text.endswith(b.query) else 0)
+}
+print(bytes(Bytes("ababa","ab")),bytes(Bytes("abc","z")),bytes(Bytes("","")))
+print(wide(Wide("é😀é","é")),wide(Wide("Ā","ÿ")),wide(Wide("","")))
+""")
+        for target in ("v1","v2","v3","v4"):
+            self.assertEqual(self.command("run","--target="+target).stdout,b"1 0 3\n3 0 3\n")
+            asm=self.command("build","--asm","--no-cache","--target="+target).stdout
+            self.assertIn(b"<rt_affix_whole",asm)
+            self.assertIn(b"<rt_affix_whole16>",asm)
+            for helper in (b"<rt_drop>",b"<rt_copy>",b"<rt_move>"):
+                self.assertNotIn(helper,asm)
+            binary=(self.work/"main").read_bytes()
+            self.command("build","--target="+target)
+            self.assertEqual(binary,(self.work/"main").read_bytes())
+
     def test_scalar_list_aliases_end_before_later_mutations(self):
         self.source("""
 let n=read_int(stdin)
