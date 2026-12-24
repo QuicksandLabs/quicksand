@@ -448,15 +448,30 @@ void rt_catch_discard(State *s) {
     clear_caught(s);
 }
 
-/* The closed code-only image has no custom or secondary text
- * owner. Publish a two-word immutable view without a Value adapter. */
-void rt_catch_code_span(State *s, BorrowedSpan *dst) {
-    ReasonText text=reason_text(s->problem);
-    *dst=(BorrowedSpan){(const unsigned char *)text.bytes,text.length};
+/* Closed static-reason images cannot hold a diagnostic owner. Clear
+ * their scalar outcome state and publish immutable pointer/count words. */
+static inline void clear_caught_static(State *s) {
     s->reason=(ReasonPayload){0};
     s->secondary=(Diagnostic){0};
     s->tag=OK;
     s->problem=R_OK;
+}
+
+void rt_catch_code_span(State *s, BorrowedSpan *dst) {
+    ReasonText text=reason_text(s->problem);
+    *dst=(BorrowedSpan){(const unsigned char *)text.bytes,text.length};
+    clear_caught_static(s);
+}
+
+void rt_catch_static_header_span(State *s, BorrowedSpan *dst) {
+    if (custom_reason(s->problem)) {
+        const unsigned char *header=s->reason.address;
+        *dst=(BorrowedSpan){header ? header + TEXT_PREFIX : NULL,whole_text_length(header)};
+    } else {
+        ReasonText text=reason_text(s->problem);
+        *dst=(BorrowedSpan){(const unsigned char *)text.bytes,text.length};
+    }
+    clear_caught_static(s);
 }
 
 void rt_catch(State *s, Value *dst) {

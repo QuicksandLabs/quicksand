@@ -1115,7 +1115,7 @@ static void instance_shape(Program *p, Instance *i) {
     Instance *reason_body=native_body(i);
     for (Instruction *op=reason_body->first;op;op=op->next)
         if (op->op == CATCH && op->dst && reason_body->storage[op->dst].text_home == TEXT_HOME_SPAN) {
-            hash_string(&h,"native-code-reason-span");
+            hash_string(&h,p->reason_span_mode == REASON_SPANS_HEADERS ? "native-static-header-reason-span" : "native-code-reason-span");
             hash_bytes(&h,&op->dst,sizeof(op->dst));
         }
     if (i->task_word_packet) hash_string(&h, "scalar-task-word-packet");

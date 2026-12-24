@@ -196,6 +196,8 @@ static unsigned *reason_redirects(Program *program, const RuntimeImage *image, c
     bool codes = runtime_reason_codes_only(outside, generic, static_header, owned_header);
     if (live[image->helpers[rt_catch_code_span]] && !codes)
         fatal("native code reason span escaped code-only image proof");
+    if (live[image->helpers[rt_catch_static_header_span]] && !runtime_reason_static_headers_only(outside,generic,owned_header))
+        fatal("native static reason span escaped immutable header image proof");
     if (!runtime_reason_headers_only(outside, generic)) return NULL;
     const unsigned pairs[][2] = {
         {rt_fail_code, codes ? rt_fail_code_only : rt_fail_code},
@@ -3549,7 +3551,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         if (e->function->storage[op->dst].text_home == TEXT_HOME_SPAN) {
             runtime_context(e,op);
             address(e,SI,op->dst);
-            invoke_helper(e,op,rt_catch_code_span);
+            invoke_helper(e,op,e->reason_span_mode == REASON_SPANS_HEADERS ? rt_catch_static_header_span : rt_catch_code_span);
             return;
         }
         status = false;
@@ -4722,6 +4724,7 @@ static void encode_instance(Program *p, Instance *i) {
     part->word_tasks = p->task_word_packets;
     part->numa = p->numa;
     part->plain_typed_catches = p->plain_typed_catches;
+    part->reason_span_mode=p->reason_span_mode;
     part->auto_text = !p->explicit_target && part->cpu >= 3;
     Instance *body = native_body(i);
     if (part->auto_text) {

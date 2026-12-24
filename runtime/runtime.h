@@ -545,6 +545,7 @@ int rt_fail_move_header(State *s, unsigned char **slot, Reason problem);
 ScalarCallResult rt_fail_code_scalar(State *s, Reason problem);
 void rt_catch_discard(State *s);
 void rt_catch_code_span(State *s, BorrowedSpan *dst);
+void rt_catch_static_header_span(State *s, BorrowedSpan *dst);
 
 static inline __attribute__((always_inline)) int failure(State *s, Reason problem) {
     return rt_fail_code(s, problem);

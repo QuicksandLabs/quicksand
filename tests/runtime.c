@@ -706,6 +706,18 @@ static void diagnostic_payload(State *s) {
     release(text);
     text = (Value){0};
     assert(!s->heap);
+    static const struct { size_t length; unsigned char text[7]; } static_reason = {6,"custom"};
+    BorrowedSpan static_caught={0};
+    assert(rt_fail_static_header(s,(const unsigned char *)&static_reason,E_CUSTOM)==ERROR);
+    s->secondary.reason=reason_header_payload((const unsigned char *)&static_reason,false);
+    s->secondary.problem=P_CUSTOM;
+    s->secondary.tag=PANIC;
+    rt_catch_static_header_span(s,&static_caught);
+    assert(static_caught.data==static_reason.text && static_caught.length==6);
+    assert(!s->tag && !s->heap && !s->reason.address && !s->secondary.reason.address);
+    assert(rt_fail_static_header(s,NULL,P_CUSTOM)==PANIC);
+    rt_catch_static_header_span(s,&static_caught);
+    assert(!static_caught.data && !static_caught.length && !s->tag && !s->heap);
     // The code-only link variants preserve every builtin reason and never
     // allocate a diagnostic payload. Whole-program linking admits them only
     // when no custom reason producer is reachable.
@@ -730,6 +742,11 @@ static void diagnostic_payload(State *s) {
         assert(caught.length==(size_t)original.length);
         assert(caught.data == data(original) || !memcmp(caught.data,data(original),caught.length));
         assert(!s->tag && !s->problem && !s->heap && !s->reason.address && !s->secondary.tag && !s->secondary.reason.address);
+        assert(rt_fail_code_only(s,code)==status);
+        rt_catch_static_header_span(s,&caught);
+        assert(caught.length==(size_t)original.length);
+        assert(caught.data==data(original) || !memcmp(caught.data,data(original),caught.length));
+        assert(!s->tag && !s->heap && !s->reason.address);
     }
 }
 

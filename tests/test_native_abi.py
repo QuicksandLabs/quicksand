@@ -1429,6 +1429,57 @@ print(recover(0),recover(3))
         self.assertIn(b"<rt_reason_view_code>",asm)
         self.assertNotIn(b"<rt_catch_code_span>",asm)
 
+    def test_static_header_family_catches_share_native_immutable_spans(self):
+        source="""
+noinline divide(int n) { if n<0 {panic("custom")}; return floordiv(10,n) }
+noinline fail(bool first) {msg="" if first else "alpha";panic(msg)}
+noinline show() {
+    match divide(-1) {ok(v)=>print(v) panic(e)=>print(e,e.len())}
+    match divide(0) {ok(v)=>print(v) panic(e)=>print(e,e.len())}
+    match fail(true) {panic(e)=>print(e.len())}
+    match fail(false) {panic(e)=>print(e,e.len())}
+}
+show()
+"""
+        want=b"custom 6\nDivisionByZero 14\n0\nalpha 5\n"
+        for target in ("v1","v2","v3","v4"):
+            flags=("--target="+target,)
+            self.source(source)
+            self.assertEqual(self.command("run",*flags).stdout,want)
+            report=self.command("lower",*flags).stdout
+            self.assertEqual(report.count(b"caught static reason header as native immutable span"),4)
+            asm=self.command("build","--asm","--no-cache",*flags).stdout
+            self.assertIn(b"<rt_catch_static_header_span>",asm)
+            self.assertIn(b"<rt_fail_static_header>",asm)
+            self.assertNotIn(b"<rt_catch>",asm)
+            self.assertNotIn(b"<rt_reason_view_header>",asm)
+            self.assertNotIn(b"<rt_fail_owned_header>",asm)
+            cold=(self.work/"main").read_bytes()
+            self.command("build",*flags)
+            self.assertEqual((self.work/"main").read_bytes(),cold)
+            self.source(source+"""
+noinline dynamic(int n) {panic("value "+str(n))}
+match dynamic(7) {panic(e)=>print(e,e.len())}
+""")
+            self.assertEqual(self.command("run",*flags).stdout,want+b"value 7 7\n")
+            asm=self.command("build","--asm",*flags).stdout
+            self.assertIn(b"<rt_catch>",asm)
+            self.assertNotIn(b"<rt_catch_static_header_span>",asm)
+            warm=(self.work/"main").read_bytes()
+            self.command("build","--no-cache",*flags)
+            self.assertEqual((self.work/"main").read_bytes(),warm)
+            self.source(source)
+            self.command("build",*flags)
+            self.assertEqual((self.work/"main").read_bytes(),cold)
+        self.source("""
+noinline fail() {msg="literal";print([msg]);panic(msg)}
+match fail() {panic(e)=>print(e,e.len())}
+""")
+        self.assertEqual(self.command("run").stdout,b"[literal]\nliteral 7\n")
+        asm=self.command("build","--asm").stdout
+        self.assertIn(b"<rt_catch>",asm)
+        self.assertNotIn(b"<rt_catch_static_header_span>",asm)
+
     def test_static_failure_reasons_pass_existing_text_headers(self):
         source = """
 noinline literal(int n) { if n<0 {panic("static")}; return n }

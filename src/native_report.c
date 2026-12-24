@@ -563,7 +563,9 @@ void native_report(Program *p, Instance *i) {
         if ((op->op == POP || op->op == REMOVE) && i->storage && i->storage[op->a].header_list_home)
             name = i->storage[op->a].header_list_static ? "remove static text header cell" : "transfer native text cell owner";
         if (op->op == CATCH && op->dst && i->storage && i->storage[op->dst].text_home == TEXT_HOME_SPAN)
-            name = "caught built-in reason as native immutable span";
+            name = p->reason_span_mode == REASON_SPANS_HEADERS ?
+                   "caught static reason header as native immutable span" :
+                   "caught built-in reason as native immutable span";
         else if (op->op == FAIL && op->a && i->storage && (op->imm == P_CUSTOM || op->imm == E_CUSTOM) &&
             (i->storage[op->a].text_home == TEXT_HOME_STATIC || i->storage[op->a].text_home == TEXT_HOME_LITERAL))
             name = "static failure reason header";

@@ -13,4 +13,8 @@ static inline bool runtime_reason_headers_only(bool outside_state, bool generic)
     return !outside_state && !generic;
 }
 
+static inline bool runtime_reason_static_headers_only(bool outside_state, bool generic, bool owned_header) {
+    return runtime_reason_headers_only(outside_state,generic) && !owned_header;
+}
+
 #endif

@@ -11,6 +11,8 @@ int main(void) {
     assert(runtime_reason_codes_only(outside, generic, static_header, owned_header) ==
            !(outside || generic || static_header || owned_header));
     assert(runtime_reason_headers_only(outside, generic) == !(outside || generic));
+    assert(runtime_reason_static_headers_only(outside,generic,owned_header) ==
+           !(outside || generic || owned_header));
     struct Message { size_t length; unsigned char text[9]; } message = {0};
     _Static_assert(offsetof(struct Message, text) == TEXT_PREFIX, "whole text header");
     size_t length = nondet_unsigned();

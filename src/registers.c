@@ -5526,40 +5526,80 @@ static void fixed_block_range(TextOrigin *groups, int slots, int first, int coun
         groups[text_origin_root(groups, j)].blocked = true;
 }
 
-/* Built-in reason names live in executable data. Admit a native
- * caught span only in a closed program that cannot create custom text
- * diagnostic state. Inspect producers rather than trusting reason masks
- * that may not yet include transitive calls. */
-void prepare_code_reason_spans(Program *p) {
-    p->code_reason_spans=false;
-    if (p->arch != ARCH_AMD64 || p->library || p->coverage || p->testing || p->trials ||
-        p->contexts || p->has_context || p->has_tasks || p->threaded || p->cpu_regions) return;
-    const unsigned custom=(1u << E_CUSTOM) | (1u << P_CUSTOM);
-    bool caught=false;
-    for (Instance *i=p->instances;i;i=i->next) {
-        if (i->external_imports || i->external_variant || i->exported || i->resources ||
-            i->needs_cleanup || ((i->reason_mask | i->function->reason_mask) & custom)) return;
-        for (Instruction *op=i->first;op;op=op->next) {
-            if ((op->op == FAIL && ((uint32_t)op->imm == E_CUSTOM || (uint32_t)op->imm == P_CUSTOM)) ||
-                (op->reasons & custom) || op->op == ACQUIRE || op->op == ENTER_SCOPE ||
-                op->op == EXIT_SCOPE || op->op == SCHED_OPEN || op->op == GROUP_ENTER || op->op == UNWIND_DUTIES)
-                return;
-            caught |= op->op == CATCH && op->dst && !typed_outcome_payload(op);
-        }
-    }
-    p->code_reason_spans=caught;
-}
-
 static bool code_reason_copy(Instruction *op) {
     return op->op == COPY && op->dst > 0 && byte_string((Type)op->imm) && text_alias_shape(op) &&
            !op->resource && !op->pins && !op->contract;
 }
 
+static bool custom_reason_failure(Instruction *op) {
+    return op->op == FAIL && ((uint32_t)op->imm == E_CUSTOM || (uint32_t)op->imm == P_CUSTOM);
+}
+
+/* A header that originates only from locally defined literals and has
+ * no generic use keeps its native static home at failure emission.
+ * Keep this proof independent of provisional argument layouts. */
+static bool static_failure_headers(Instance *i) {
+    if (i->pointers || i->resources || i->needs_cleanup || i->receiver_result || i->function->receiver ||
+        i->directives || i->external_imports || i->tail_slots || i->tail_loop || i->pin_slots) return false;
+    TextOrigin *origins=NULL;
+    for (Instruction *op=i->first;op;op=op->next) {
+        if (op->resource || op->tail || op->pins || inline_call(op) || op->op == PIN || op->op == UNPIN ||
+            (op->op == LABEL && expand_loop(op->target))) return false;
+        if (custom_reason_failure(op) && (typed_outcome_payload(op) || !whole_reason_slot(i,op,&origins,false)))
+            return false;
+    }
+    if (!origins) return true;
+    for (Instruction *op=i->first;op;op=op->next) {
+        if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE || code_reason_copy(op)) continue;
+        bool read=op->a && !op->b && !op->c &&
+            (custom_reason_failure(op) || (op->op == PRINT && byte_string((Type)op->imm)) ||
+             op->op == LENGTH || (op->op == COUNT && byte_string(instruction_type(op->imm))));
+        if (!read) fixed_block_range(origins,i->slots,op->a,instruction_input_slots(op));
+        int other=op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
+                  op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op,2) : 1;
+        int third=path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op,3) : 1;
+        fixed_block_range(origins,i->slots,op->b,other);
+        fixed_block_range(origins,i->slots,op->c,third);
+    }
+    for (Instruction *op=i->first;op;op=op->next)
+        if (custom_reason_failure(op) && !text_origin_whole(origins,op->a)) return false;
+    return true;
+}
+
+/* Built-in reason names and proven static custom headers both point
+ * into immutable executable data. Inspect all producers rather than
+ * trusting reason masks that may not include transitive calls yet. */
+void prepare_reason_spans(Program *p) {
+    p->reason_span_mode=REASON_SPANS_NONE;
+    if (p->arch != ARCH_AMD64 || p->library || p->coverage || p->testing || p->trials ||
+        p->contexts || p->has_context || p->has_tasks || p->threaded || p->cpu_regions) return;
+    const unsigned custom=(1u << E_CUSTOM) | (1u << P_CUSTOM);
+    bool caught=false, possible_custom=false, static_custom=false;
+    for (Instance *i=p->instances;i;i=i->next) {
+        if (i->external_imports || i->external_variant || i->exported || i->resources || i->needs_cleanup) return;
+        possible_custom |= ((i->reason_mask | i->function->reason_mask) & custom) != 0;
+        bool producer=false;
+        for (Instruction *op=i->first;op;op=op->next) {
+            if (op->op == ACQUIRE || op->op == ENTER_SCOPE || op->op == EXIT_SCOPE ||
+                op->op == SCHED_OPEN || op->op == GROUP_ENTER || op->op == UNWIND_DUTIES) return;
+            possible_custom |= (op->reasons & custom) != 0;
+            producer |= custom_reason_failure(op);
+            caught |= op->op == CATCH && op->dst && !typed_outcome_payload(op);
+        }
+        if (producer) {
+            if (!static_failure_headers(i)) return;
+            static_custom=true;
+        }
+    }
+    if (caught && (!possible_custom || static_custom))
+        p->reason_span_mode=static_custom ? REASON_SPANS_HEADERS : REASON_SPANS_CODES;
+}
+
 /* A caught reason component is an ordinary pointer/count view of static
  * text. Every definition must be a catch or transparent copy, every
  * use a local read or drop. Unsupported escapes keep their old layout. */
-static void select_code_reason_spans(Instance *fn, Range *ranges, Program *p) {
-    if (!p->code_reason_spans || fn->pointers || fn->resources || fn->needs_cleanup ||
+static void select_static_reason_spans(Instance *fn, Range *ranges, Program *p) {
+    if (!p->reason_span_mode || fn->pointers || fn->resources || fn->needs_cleanup ||
         fn->receiver_result || fn->directives || fn->pin_slots || fn->tail_slots || fn->tail_loop) return;
     bool any=false;
     for (Instruction *op=fn->first;op;op=op->next)
@@ -10491,7 +10531,7 @@ void assign_storage(Instance *fn, Program *program) {
     LoopWindow *loops;
     bool leaf = true, drops = false;
     bool vectors = usage(fn, ranges, &loops, &leaf, &drops, program->arch == ARCH_AMD64 && !program->coverage);
-    select_code_reason_spans(fn,ranges,program);
+    select_static_reason_spans(fn,ranges,program);
     select_fixed_arrays(fn, ranges, program);
     select_raw_task_handles(fn, ranges, program);
     if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing) unique_scalar_list_homes(fn, ranges, false);

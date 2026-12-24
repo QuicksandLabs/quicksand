@@ -571,6 +571,7 @@ static inline TextKernel wide_text_kernel(Instruction *op) {
 }
 
 enum { TEXT_HOME_VALUE, TEXT_HOME_LITERAL, TEXT_HOME_OWNED, TEXT_HOME_STATIC, TEXT_HOME_SPAN, TEXT_HOME_SLICE, TEXT_HOME_BORROWED_HEADER };
+enum { REASON_SPANS_NONE, REASON_SPANS_CODES, REASON_SPANS_HEADERS };
 #include "table_result_mode.h"
 
 typedef struct {
@@ -927,7 +928,8 @@ typedef struct {
     struct CodeSections *sections;
     struct ForeignExport *exports;
     unsigned cpu_tables;
-    bool cpu_regions, place_functions, plain_typed_catches, code_reason_spans;
+    bool cpu_regions, place_functions, plain_typed_catches;
+    uint8_t reason_span_mode;
     Contexts *contexts;
     struct Catalog *catalogs;
     struct TypeCheck *type_checks;
@@ -1104,7 +1106,7 @@ bool has_pending_tasks(Instance *i);
 void index_callers(Program *program);
 void solve_graph(Program *program);
 void assign_storage(Instance *instance, Program *program);
-void prepare_code_reason_spans(Program *program);
+void prepare_reason_spans(Program *program);
 bool compact_calls_allowed(Program *program);
 void select_compact_calls(Program *program);
 void select_typed_arguments(Program *program);

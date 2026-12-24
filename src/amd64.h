@@ -48,7 +48,7 @@ struct Encoder {
     Dispatch *dispatches;
     unsigned cpu, features, alignment, scalar_input_offset;
     bool scalar, upper_dirty, auto_text, reporting, threaded, numa, cleanup, tagged, compact_call, plain_typed_catches;
-    uint8_t word_tasks;
+    uint8_t word_tasks, reason_span_mode;
     uint8_t reads_cpu, profile, frame_base, encoding, vl;
     FrameMode frame_mode;
     Label *resolve_cpu;
