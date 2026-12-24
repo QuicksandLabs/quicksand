@@ -833,7 +833,7 @@ static Ref lower(Check *s, Node *n, Type expected) {
         if (!named) {
             Function *f = named_function(s, t);
             if (f) return function_value(s, t, f);
-        } else if (named->stepper_args) error(t, "a stored generator that keeps a list or string argument is only consumed by a for loop or next()");
+        }
         Variable *v = lookup(s, t, true);
         if (pool_layout(v->ref.type)) error(t, "a pool owner cannot be copied, borrow its address");
         if (v->ref.merged && s->variant_source != n && record(v->ref.type) && record(v->ref.type)->tag_type)

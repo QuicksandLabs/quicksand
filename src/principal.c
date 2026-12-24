@@ -4748,7 +4748,8 @@ static TypeTermId concrete_shape(Inference *s, Type type, Module *scope, Token *
     if ((principal_atom(type) && !lazy) || type == VOID) return type_atom(s->solver, type, site);
     if (view) unsupported(site, "an unbound generic callable view in principal inference");
     Record *r = record(type);
-    if (r && r->type == type && (r->tag_type || r->tuple || r->refinement) && !r->capability && !r->view_of && !r->active)
+    if (r && r->type == type && (r->tag_type || r->tuple || r->refinement || r->generator) && !r->capability && !r->view_of &&
+        !r->active)
         return type_atom(s->solver, type, site);
     if (r && r->type == type && r->callable && !r->callable_context && r->count == r->callable->captures &&
         r->count <= MAX_ARGS) {
