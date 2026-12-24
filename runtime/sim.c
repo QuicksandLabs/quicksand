@@ -26,7 +26,7 @@ typedef struct {
 } Activation;
 
 struct SimTask {
-    uint64_t wake;
+    uint64_t group_link, wake;
     unsigned id;
     uint16_t phase;
     bool words;
@@ -43,6 +43,8 @@ struct SimTask {
     size_t size;
 #endif
 };
+
+_Static_assert(offsetof(SimTask, group_link) == 0 && offsetof(SimTask, wake) == 8, "separate group link and timer deadline");
 
 struct Simulation {
     SimTask root;
@@ -457,14 +459,22 @@ int rt_sim_start(State *s, Value *handle, Value *args, Entry entry, uint64_t lay
     return status;
 }
 
-int rt_sim_join(State *s, Value *out, Value *handle) {
+static inline __attribute__((always_inline)) int join_sim_thread(State *s, Value *out, uint64_t *handle) {
     unsigned line = s->line;
-    uint64_t raw = handle->bits;
-    int status = rt_sim_await_raw(s, out, &raw);
-    if (handle->bits && !raw) *handle = (Value){0};
+    int status = rt_sim_await_raw(s, out, handle);
     if (status != PANIC) return status;
     s->line = line;
     release_reason_payload(&s->secondary.reason);
     s->secondary = (Diagnostic){0};
     return failure(s, E_PANICKED);
+}
+
+int rt_sim_join_raw(State *s, Value *out, uint64_t *handle) {
+    return join_sim_thread(s, out, handle);
+}
+
+int rt_sim_join(State *s, Value *out, Value *handle) {
+    int status = join_sim_thread(s, out, &handle->bits);
+    if (!handle->bits) *handle = (Value){0};
+    return status;
 }

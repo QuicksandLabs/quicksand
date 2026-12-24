@@ -42,7 +42,7 @@ typedef struct {
     union { int available, text_group; };
     int group;
     uint8_t second, third, vector, list_width, text_width;
-    bool pinned : 1, constant : 1, narrow : 1, scalar : 1, loaded : 1, shared : 1, text_use : 1, text_owned : 1, text_literal : 1, text_view : 1, text_slice : 1, compact_word : 1, list_create : 1, list_blocked : 1, slice_create : 1, length_mutated : 1, snapshot_length : 1, packet_home : 1, list_borrowed : 1, list_projection : 1, text_projection : 1, literal_span : 1, piece_span : 1;
+    bool pinned : 1, constant : 1, narrow : 1, scalar : 1, loaded : 1, shared : 1, text_use : 1, text_owned : 1, text_literal : 1, text_view : 1, text_slice : 1, compact_word : 1, list_create : 1, list_blocked : 1, slice_create : 1, length_mutated : 1, snapshot_length : 1, packet_home : 1, list_borrowed : 1, list_projection : 1, text_projection : 1, literal_span : 1, piece_span : 1, thread_group : 1;
 } Range;
 
 typedef struct {
@@ -4554,6 +4554,9 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                         touch(&ranges[op->dst + j], pc, block + 1, weight, true);
             } else if (op->op == SAVE_DUTIES || op->op == UNWIND_DUTIES) {
                 touch(&ranges[op->dst], pc, block, weight, op->op == SAVE_DUTIES);
+            } else if (op->op == GROUP_ENTER || op->op == GROUP_ADD || op->op == GROUP_EXIT) {
+                ranges[op->dst].pinned = ranges[op->dst].compact_word = ranges[op->dst].thread_group = true;
+                ranges[op->a].pinned = true;
             } else if (op->op == SCHED_OPEN || op->op == SCHED_CLOSE) {
                 ranges[op->dst].pinned = true;
                 if (op->op == SCHED_OPEN) touch(&ranges[op->a], pc, block, weight, false);
@@ -10874,7 +10877,7 @@ void assign_storage(Instance *fn, Program *program) {
             if (fn->storage[j].reg) fatal("register allocated for packed slice bounds");
             fn->storage[j].offset = size_bytes;
             fn->storage[j].zero_offset = !size_bytes;
-            size_bytes += sizeof(uint64_t);
+            size_bytes += ranges[j].thread_group ? THREAD_GROUP_BYTES : sizeof(uint64_t);
         } else if (fn->storage[j].vector && !fn->storage[j].vector_reg) {
             fn->storage[j].offset = size_bytes;
             fn->storage[j].zero_offset = !size_bytes;

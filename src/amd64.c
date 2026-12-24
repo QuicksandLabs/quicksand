@@ -3747,7 +3747,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         runtime_context(e, op);
         address(e, SI, op->dst);
         address(e, DX, op->a);
-        if (op->op == GROUP_ENTER) encode(e, 0x48, 0x8b, 0x4f, THREAD_JOIN_OFFSET);
+        if (op->op == GROUP_ENTER) {
+            encode(e, 0x48, 0x8d, 0x0d);
+            Patch *join = patch(e);
+            join->helper = true;
+            join->data = sim_threads(e->function) ? rt_sim_join_raw : rt_thread_join_raw;
+        }
         invoke_helper(e, op, op->op == GROUP_ENTER ? rt_group_enter :
                              op->op == GROUP_EXIT ? rt_group_exit : rt_group_add);
         if (op->op == GROUP_EXIT) check(e, op->target);

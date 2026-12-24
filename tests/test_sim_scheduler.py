@@ -108,6 +108,24 @@ sim "timers" (runs=25,sched=Sim(threads=5)) {
         self.assertEqual(stats["clock"]["matches"], 25 * 6)
         self.assertEqual(stats["scheduling"]["status"], "matched")
 
+    def test_thread_scope_preserves_sleeping_workers_timer_deadlines(self):
+        self.source("""worker(int i) {
+    if i==1 { sleep(1ms) } else { sleep(4ms) }
+}
+sim "scoped timers" (runs=100,sched=Sim(threads=4)) {
+    thread.scope {
+        thread.start(worker,1)
+        thread.start(worker,2)
+    }
+    assert clock.now()==4ms
+}
+""")
+        for seed in (1, 77):
+            data, _ = self.report(f"--seed={seed}")
+            detail = data["search"][0]["determinism"]
+            self.assertEqual(detail["outcome"]["matches"], 100)
+            self.assertEqual(detail["clock"]["status"], "matched")
+
     def test_native_scalar_and_product_task_packets(self):
         self.source("""struct Pair { int a; float b }
 noinline work(Pair p,int d) {

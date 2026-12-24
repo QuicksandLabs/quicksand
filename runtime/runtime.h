@@ -153,6 +153,7 @@ typedef struct {
 } Duty;
 _Static_assert(sizeof(Duty) == SLOT_SIZE && offsetof(Duty, reserved) == 8, "duty slot layout");
 typedef int (*WordEntry)(State *, uint64_t *, const uint64_t *);
+typedef int (*RawThreadJoin)(State *, Value *, uint64_t *);
 typedef int (*TailEntry)(State *, Value *, Value *, Value *);
 typedef int (*WordTailEntry)(State *, uint64_t *, const uint64_t *, uint64_t *);
 
@@ -161,6 +162,7 @@ typedef int (*ThreadSpawn)(State *, Value *, Value *, Entry, uint64_t, const Val
 int rt_thread_start(State *s, Value *handle, Value *args, Entry fn, uint64_t layout, const Value *options)
     __attribute__((visibility("hidden")));
 int rt_thread_join(State *s, Value *out, Value *handle) __attribute__((visibility("hidden")));
+int rt_thread_join_raw(State *s, Value *out, uint64_t *handle) __attribute__((visibility("hidden")));
 #endif
 
 typedef struct PageCache {

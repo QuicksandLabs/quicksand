@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "group.h"
 #include "text_edit_api.h"
 #include "header_list_api.h"
 #include "nested_list_api.h"
@@ -3962,6 +3963,55 @@ static int obligation(State *s, Value *unused, Value *argument) {
     return reason ? failure(s, (Reason)reason) : OK;
 }
 
+typedef struct {
+    uint64_t link;
+    unsigned order;
+    Reason reason;
+    unsigned *seen;
+} GroupProbe;
+
+static int group_probe_join(State *s, Value *out, uint64_t *handle) {
+    assert(!out && *handle);
+    GroupProbe *probe = (GroupProbe *)(uintptr_t)*handle;
+    assert(++*probe->seen == probe->order);
+    *handle = 0;
+    return probe->reason ? failure(s, probe->reason) : OK;
+}
+
+static void native_group_layout(void) {
+    Frame frame = {0};
+    State s = {.frame = &frame};
+    struct { uint64_t before; GroupHome group; uint64_t after; } guarded = {
+        .before = UINT64_C(0xfedcba9876543210), .after = UINT64_C(0x123456789abcdef0)
+    };
+    Duty node = {0};
+    unsigned seen = 0;
+    GroupProbe probes[] = {{0, 1, E_MEMORY, &seen}, {0, 2, P_ZERO, &seen}, {0, 3, R_OK, &seen}};
+    rt_group_enter(&s, &guarded.group, &node, group_probe_join);
+    for (unsigned j = 0; j < 3; ++j) {
+        uint64_t handle = (uintptr_t)&probes[j];
+        rt_group_add(&s, &guarded.group, &handle);
+        assert(!handle);
+    }
+    assert(guarded.group.first == (uintptr_t)&probes[0] && guarded.group.last == (uintptr_t)&probes[2]);
+    assert(probes[0].link == (uintptr_t)&probes[1] && probes[1].link == (uintptr_t)&probes[2] && !probes[2].link);
+    assert(rt_group_exit(&s, &guarded.group, &node) == PANIC);
+    assert(seen == 3 && s.problem == P_ZERO && s.secondary.problem == E_MEMORY);
+    assert(!frame.duties && !node.payload && !guarded.group.first && !guarded.group.last && !guarded.group.join);
+    assert(guarded.before == UINT64_C(0xfedcba9876543210) && guarded.after == UINT64_C(0x123456789abcdef0));
+    rt_catch(&s, NULL);
+    seen = 0;
+    GroupProbe orphan = {0, 1, P_INDEX, &seen};
+    uint64_t handle = (uintptr_t)&orphan;
+    rt_group_enter(&s, &guarded.group, &node, group_probe_join);
+    rt_group_add(&s, &guarded.group, &handle);
+    assert(failure(&s, E_MEMORY) == ERROR);
+    rt_unwind(&s, 0);
+    assert(!frame.duties && seen == 1 && s.tag == PANIC && s.problem == P_INDEX && s.secondary.problem == E_MEMORY);
+    rt_catch(&s, NULL);
+    assert(guarded.before == UINT64_C(0xfedcba9876543210) && guarded.after == UINT64_C(0x123456789abcdef0));
+}
+
 static void scoped_unwind(void) {
     Frame frame = {0};
     State s = {.frame = &frame, .line = 22};
@@ -5049,6 +5099,7 @@ int main(void) {
     record_lists(&s, 8, false);
     dynamic_views(&s);
     vector_tails(&s);
+    native_group_layout();
     scoped_unwind();
     owned_diagnostic_unwind();
     linked_nodes();

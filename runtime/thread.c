@@ -6,7 +6,7 @@
 enum { GUARD_BYTES = 4096, NAME_BYTES = 16 };
 
 typedef struct {
-    Value link;
+    uint64_t group_link;
     State local;
     Machine machine;
     Entry entry;
@@ -15,6 +15,8 @@ typedef struct {
     char name[NAME_BYTES];
     Value values[];
 } Worker;
+
+_Static_assert(offsetof(Worker, group_link) == 0, "native thread group link");
 
 long start_thread(Worker *worker, unsigned char *stack, unsigned *tid, void (*run)(Worker *));
 
@@ -196,14 +198,24 @@ static int collect(State *s, Worker *w, Value *out) {
     return (int)s->tag;
 }
 
-int rt_thread_join(State *s, Value *out, Value *handle) {
-    Worker *w = (Worker *)(uintptr_t)handle->bits;
+static inline __attribute__((always_inline)) int join_thread(State *s, Value *out, uint64_t *handle) {
+    Worker *w = (Worker *)(uintptr_t)*handle;
     wait_thread(w);
     int status;
     if (__atomic_load_n(&w->complete, __ATOMIC_ACQUIRE)) status = collect(s, w, out);
     else status = failure(s, E_PANICKED);
-    *handle = (Value){0};
+    *handle = 0;
     worker_unmap(s, w, w->bytes);
+    return status;
+}
+
+int rt_thread_join_raw(State *s, Value *out, uint64_t *handle) {
+    return join_thread(s, out, handle);
+}
+
+int rt_thread_join(State *s, Value *out, Value *handle) {
+    int status = join_thread(s, out, &handle->bits);
+    *handle = (Value){0};
     return status;
 }
 

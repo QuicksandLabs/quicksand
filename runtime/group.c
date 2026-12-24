@@ -1,33 +1,40 @@
-#include "runtime.h"
+#include "group.h"
 
-static int finish_group(State *s, Value *out, Value *group) {
-    (void)out;
-    Entry join = (Entry)(uintptr_t)group->stride;
-    while (group->bits) {
-        Value *link = (Value *)(uintptr_t)group->bits;
-        Value handle = number(group->bits);
-        group->bits = link->bits;
-        if (!s->tag) join(s, NULL, &handle);
-        else cleanup_entry(s, join, &handle);
+static int finish_group(State *s, GroupHome *group) {
+    while (group->first) {
+        uint64_t handle = group->first;
+        group->first = *(uint64_t *)(uintptr_t)handle;
+        if (!s->tag) group->join(s, NULL, &handle);
+        else {
+            CleanupState saved;
+            begin_cleanup(s, &saved);
+            int status = group->join(s, NULL, &handle);
+            end_cleanup(s, &saved, status);
+        }
     }
-    *group = (Value){0};
+    *group = (GroupHome){0};
     return (int)s->tag;
 }
 
-void rt_group_enter(State *s, Value *group, Value *node, Entry join) {
-    *group = (Value){.stride = (int64_t)(uintptr_t)join};
-    rt_track(s, node, group, finish_group);
+static int cleanup_group(State *s, Value *out, Value *opaque) {
+    (void)out;
+    return finish_group(s, (GroupHome *)(void *)opaque);
 }
 
-void rt_group_add(State *s, Value *group, Value *handle) {
+void rt_group_enter(State *s, GroupHome *group, Duty *node, RawThreadJoin join) {
+    *group = (GroupHome){.join = join};
+    rt_track(s, node, group, cleanup_group);
+}
+
+void rt_group_add(State *s, GroupHome *group, uint64_t *handle) {
     (void)s;
-    if (group->length) ((Value *)(uintptr_t)group->length)->bits = handle->bits;
-    else group->bits = handle->bits;
-    group->length = (int64_t)handle->bits;
-    *handle = (Value){0};
+    if (group->last) *(uint64_t *)(uintptr_t)group->last = *handle;
+    else group->first = *handle;
+    group->last = *handle;
+    *handle = 0;
 }
 
-int rt_group_exit(State *s, Value *group, Value *node) {
+int rt_group_exit(State *s, GroupHome *group, Duty *node) {
     rt_consume(s, node);
-    return finish_group(s, NULL, group);
+    return finish_group(s, group);
 }
