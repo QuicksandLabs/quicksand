@@ -519,6 +519,31 @@ mut h = mk()
 print(h.next() ?? -1)
 """, "cannot return a pointer into local value 'a'")
 
+    def test_a_match_catches_failures_from_a_generator_body(self):
+        source = """
+int err check(int i) {
+    if i == 2 { return err("bad two") }
+    return i
+}
+counting(int n) {
+    for i in 0..n { perform Yield(check(i)) }
+}
+noinline int panic total(int n) {
+    match sum(counting(n)) { ok(v) => return v err(_) => return -1 }
+}
+noinline doubled(int n) {
+    match [x * 2 for x in counting(n)] { ok(v) => print(v) err(e) => print("list", e) }
+    match every x in counting(n): x < 5 { ok(v) => print(v) err(e) => print("every", e) }
+}
+let few = total(1)
+let many = total(3)
+print(few, many)
+doubled(1)
+doubled(3)
+match total(4) { ok(v) => print("returned", v) }
+"""
+        self.output(source, "1 -1\n[0, 2]\ntrue\nlist bad two\nevery bad two\nreturned -1\n")
+
     def test_stored_generator_limits(self):
         self.reject(COUNTDOWN + "let g = countdown(1)\nprint(g)\n", "cannot print a generator")
         self.reject("gen(int n) {\n    for x in [n, 2] { perform Yield(x) }\n}\nlet g = gen(1)\n"

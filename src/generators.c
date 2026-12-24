@@ -721,7 +721,6 @@ static Check generator_call(Check *s, Node *call, Function *f) {
     g.module = f->module;
     g.vars = g.parameters = g.receiver = NULL;
     g.loop = NULL;
-    g.handler = NULL;
     g.jumps = NULL;
     g.jump_region = NULL;
     g.switching = NULL;
