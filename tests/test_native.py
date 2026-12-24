@@ -1491,6 +1491,37 @@ consume(0)
 """)
         self.assertEqual(self.command("run",stdin=b"a\nb\n").stdout,b"a a 1\n")
 
+    def test_native_header_list_loan_across_removal_uses_static_owners(self):
+        self.source("""
+noinline choose(int index) {
+    xs=[read_line(stdin),read_line(stdin)]
+    before=xs[0]
+    removed=xs.remove(index)
+    print(removed.len(),before.len(),xs.len())
+}
+noinline selected() {
+    xs=[read_line(stdin),read_line(stdin)]
+    before=xs[0]
+    removed=xs.remove(0)
+    print(removed.len())
+    print(before)
+}
+choose(0)
+choose(1)
+selected()
+""")
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run",*flags,stdin=b"a\nbb\nccc\ndddd\neeeee\nffffff\n").stdout,
+                             b"1 1 1\n4 3 1\n5\neeeee\n")
+            asm=self.command("build","--asm","--no-cache",*flags).stdout
+            for helper in (b"<rt_new_header_list>",b"<rt_remove_header_list>",b"<rt_drop_header_list>"):
+                self.assertIn(helper,asm)
+            for helper in (b"<rt_get>",b"<rt_remove>",b"<rt_append>",b"<rt_copy>"):
+                self.assertNotIn(helper,asm)
+            self.assertRegex(self.command("layout",*flags).stdout,
+                             rb"list\(str\).*native owner 16 bytes.*stride 8.*statically owned")
+
     def test_native_header_list_search_uses_typed_queries(self):
         self.source("""
 noinline inspect(str q) {

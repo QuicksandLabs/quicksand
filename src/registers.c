@@ -5670,19 +5670,84 @@ static void header_read_plans(Instance *fn, const HeaderUse *uses, TextOrigin *t
     }
 }
 
-static bool header_index_read(Instance *fn, TextOrigin *groups, TextOrigin *texts,
+/* A removed header is a new unique owner of the same allocation.
+ * Permit a live element loan across removal only if the actual selected
+ * owner and its last-use moves remain live until the loan's final read.
+ * The ordinary outer-owner interval check proves the other possibility. */
+static bool header_removed_owner_alive(Instance *fn, TextOrigin *texts,
+                                       const LocalTextLoan *loans, Instruction *remove,
+                                       int pc, int last) {
+    if (!header_take_shape(fn, remove)) return false;
+    int owner = remove->dst, root = text_origin_root(texts, owner);
+    const LocalTextLoan *loan = &loans[root];
+    if (loan->blocked || loan->owner != owner) return false;
+    for (Instruction *op = remove->next; op && pc < last; op = op->next) {
+        ++pc;
+        if (op->op == LABEL || op->op == JUMP || op->op == IF_TRUE || op->op == IF_FALSE ||
+            op->op == IF_COMPARE || op->op == IF_TAG || op->op == IF_REASON) return false;
+        if (op->op == COPY && op->a == owner && op->dst != owner &&
+            text_origin_root(texts, op->dst) == root && packed_owner_transfer(op)) {
+            owner = op->dst;
+            continue;
+        }
+        if (op->dst && owner >= op->dst && owner - op->dst < instruction_output_slots(op))
+            return false;
+    }
+    return pc >= last;
+}
+
+/* Single-definition integer indices, including copies introduced by
+ * argument lowering, can establish that removal selects the borrowed
+ * cell. Do not equate relative and absolute positions. */
+static bool header_index_constant(const HeaderUse *uses, int slots, int slot,
+                                  int before, uint64_t *value) {
+    for (int steps = 0; steps < slots && slot > 0 && slot < slots; ++steps) {
+        const HeaderUse *use = &uses[slot];
+        if (use->definitions != 1 || use->position >= before) return false;
+        Instruction *op = use->definition;
+        if (op->op == CONSTANT) {
+            *value = op->imm;
+            return true;
+        }
+        if (op->op != COPY || !integer(op->imm) || op->a == slot) return false;
+        before = use->position;
+        slot = op->a;
+    }
+    return false;
+}
+
+static bool header_same_position(Instance *fn, const HeaderUse *uses, Instruction *get,
+                                 Instruction *remove, int read_pc, int remove_pc) {
+    if (remove->op != REMOVE || ((get->imm ^ remove->imm) & RELATIVE)) return false;
+    int first = get->b, second = remove->b;
+    if (first == second && (!uses[first].definitions ||
+        (uses[first].definitions == 1 && uses[first].position < read_pc))) return true;
+    if (get->imm & RELATIVE) return false;
+    uint64_t left, right;
+    return header_index_constant(uses, fn->slots, first, read_pc, &left) &&
+           header_index_constant(uses, fn->slots, second, remove_pc, &right) && left <= MAX_LENGTH && left == right;
+}
+
+static bool header_index_read(Instance *fn, const HeaderUse *uses, TextOrigin *groups, TextOrigin *texts,
                               const LocalTextLoan *loans, Instruction *get) {
     if (!texts || !header_index_shape(fn, get)) return false;
     const LocalTextLoan *loan = &loans[text_origin_root(texts, get->dst)];
     if (loan->blocked || loan->owner != get->dst || loan->last <= loan->write) return false;
     int root = text_origin_root(groups, get->a);
     int pc = loan->write;
+    bool earlier_removal = false;
     for (Instruction *op = get->next; op && pc < loan->last; op = op->next) {
         ++pc;
         if (op->op == LABEL || op->op == JUMP || op->op == IF_TRUE || op->op == IF_FALSE ||
             op->op == IF_COMPARE || op->op == IF_TAG || op->op == IF_REASON) return false;
-        int changed = op->op == POP || op->op == REMOVE ? op->a : packed_mutation_list(op);
-        if (changed && text_origin_root(groups, changed) == root) return false;
+        bool removal = op->op == POP || op->op == REMOVE;
+        int changed = removal ? op->a : packed_mutation_list(op);
+        if (changed && text_origin_root(groups, changed) == root) {
+            if (!removal || !header_removed_owner_alive(fn, texts, loans, op, pc, loan->last)) return false;
+            if (!earlier_removal && header_same_position(fn, uses, get, op, loan->write, pc))
+                return true;
+            earlier_removal = true;
+        }
         for (int j = op->dst; j && j < fn->slots && j - op->dst < instruction_output_slots(op); ++j)
             if (text_origin_root(groups, j) == root) return false;
     }
@@ -5825,7 +5890,7 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
             continue;
         }
         bool read = op->op == LENGTH || op->op == CHECK_INDEX || header_list_join(uses, op) ||
-                    header_index_read(fn, groups, texts, loans, op) ||
+                    header_index_read(fn, uses, groups, texts, loans, op) ||
                     header_take_result(fn, texts, loans, op) ||
                     (op->op == PRINT && header_list_type(instruction_type(op->imm)) && !(op->imm & END_PRINT));
         int second = op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
