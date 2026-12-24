@@ -534,6 +534,12 @@ static inline Type element(Type t) {
     return string(t) ? U8 | (t & TAINT) : t & ~LIST;
 }
 
+static inline bool native_outcome_scalar_list(Type type) {
+    if (!(type & LIST) || element_bytes(element(type)) >= SLOT_SIZE) return false;
+    Type item = element(type);
+    return integer(item) || floating(item) || unqualified(item) == BOOL;
+}
+
 static inline bool stream_type(Type type) {
     Type item = element(type);
     return (type & LIST) && (floating(item) || (integer(item) && width(item) >= 32));

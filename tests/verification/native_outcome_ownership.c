@@ -12,6 +12,11 @@ static void release_text(unsigned char *header) {
     else assert(header == NULL);
 }
 
+static void release_list(PackedList list) {
+    (void)list;
+    assert(false);
+}
+
 void rt_release_reason_payload(const ReasonPayload *reason) {
     (void)reason;
     ++replaced;
@@ -49,7 +54,7 @@ int main(void) {
     unsigned char *again = moved;
     assert(take_native_text_field(reason, take_first ? 0 : 8, &again) && !again);
     assert(!take_native_text_field(reason, 32, &again));
-    drop_native_text_fields(reason, release_text);
+    drop_native_outcome_fields(reason, release_text, release_list);
     assert(released_a == !take_first && released_b == take_first);
     release_text(moved);
     assert(released_a == 1 && released_b == 1);

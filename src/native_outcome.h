@@ -9,7 +9,7 @@ typedef struct {
     uint8_t type, drop_kind;
 } NativeDiagnosticField;
 
-enum { NATIVE_DIAGNOSTIC_DROP_NONE, NATIVE_DIAGNOSTIC_DROP_TEXT };
+enum { NATIVE_DIAGNOSTIC_DROP_NONE, NATIVE_DIAGNOSTIC_DROP_TEXT, NATIVE_DIAGNOSTIC_DROP_LIST };
 
 typedef struct {
     uint32_t name_offset, name_length, fields_offset, payload_bytes, plan_offset;

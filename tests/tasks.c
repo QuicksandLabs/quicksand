@@ -665,6 +665,23 @@ static unsigned native_owned_text_worker(State *s, uint64_t *out, const uint64_t
     return OUTCOME_ERROR_TAG;
 }
 
+static unsigned native_owned_list_worker(State *s, uint64_t *out, const uint64_t *args,
+                                        uint64_t unused, unsigned char *payload, const NativeDiagnosticTarget *secondary) {
+    (void)out;
+    (void)unused;
+    (void)secondary;
+    PackedList list = {0};
+    if (rt_new_unique_packed(s, &list, LIST | I32)) return s->tag;
+    if (rt_push_unique_packed(s, &list, args[0], LIST | I32) ||
+        rt_push_unique_packed(s, &list, args[0] + 1, LIST | I32)) {
+        rt_drop_unique_packed(&list);
+        return s->tag;
+    }
+    __builtin_memcpy(payload, &list, sizeof(list));
+    __builtin_memcpy(payload + sizeof(list), args, WHOLE_SLOT_SIZE);
+    return OUTCOME_ERROR_TAG;
+}
+
 static NativeOutcomePair native_nested_worker(State *s, uint64_t *out, const uint64_t *args,
                                                uint64_t unused, unsigned char *payload, const NativeDiagnosticTarget *secondary) {
     (void)out;
@@ -773,6 +790,40 @@ static void check_native_outcomes(State *s, unsigned workers, Duty *node) {
                    native_reason_word(s->reason, 0, 259) == 0);
             assert(header[TEXT_PREFIX] == (unsigned char)('0' + (j + 100) / 100));
             rt_drop_unique_whole_text(&header);
+        } else {
+            rt_release_reason_owned_native(&s->reason);
+            s->reason = (ReasonPayload){0};
+        }
+        rt_catch_discard(s);
+    }
+    assert(!rt_scheduler_close_native_outcomes(s, node));
+    drain_heap(s);
+    assert(!s->frame->duties && !s->tasks && !s->heap && !s->stack);
+
+    *owned = (NativeDiagnosticPlan){.payload_bytes = 24, .success_type = VOID, .count = 1};
+    owned->alternatives[0] = (NativeDiagnosticAlternative){.tag = OUTCOME_ERROR_TAG, .payload_type = 260,
+        .payload_bytes = 24, .plan_offset = sizeof(*owned), .fields_offset = (uint32_t)fields_offset, .fields = 2};
+    fields[0] = (NativeDiagnosticField){.type = LIST | I32, .offset = 0, .drop_kind = NATIVE_DIAGNOSTIC_DROP_LIST};
+    fields[1] = (NativeDiagnosticField){.type = U64, .offset = 2 * WHOLE_SLOT_SIZE};
+    _Alignas(8) unsigned char list_scope[128], list_primary[32], list_secondary[32];
+    NativeDiagnosticTarget list_output = {list_primary, list_secondary, sizeof(list_primary), sizeof(list_secondary)};
+    assert(!rt_scheduler_open_native_outcomes(s, node, workers, MAX_STACK, list_scope, 32));
+    for (unsigned j = 0; j < 64; ++j) {
+        uint64_t arg = j + 100;
+        assert(!rt_task_spawn_native_outcome_raw(s, pending + j, &arg, (uintptr_t)native_owned_list_worker, layout, owned));
+    }
+    for (unsigned j = 0; j < 64; ++j) {
+        assert(rt_task_await_native_outcome_raw(s, &result, pending + j, &list_output, 1) == ERROR);
+        assert(!pending[j] && native_reason_word(s->reason, 2 * WHOLE_SLOT_SIZE, 260) == j + 100);
+        if (j & 1u) {
+            PackedList value = {0};
+            rt_native_outcome_take_list(s, &value, 0);
+            assert(value.allocation && value.length == 2 && !native_reason_word(s->reason, 0, 260) &&
+                   !native_reason_word(s->reason, WHOLE_SLOT_SIZE, 260));
+            int32_t cells[2];
+            __builtin_memcpy(cells, value.allocation->data, sizeof(cells));
+            assert(cells[0] == (int32_t)(j + 100) && cells[1] == (int32_t)(j + 101));
+            rt_drop_unique_packed(&value);
         } else {
             rt_release_reason_owned_native(&s->reason);
             s->reason = (ReasonPayload){0};

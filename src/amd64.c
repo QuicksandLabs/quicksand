@@ -1235,6 +1235,35 @@ static void raw_payload_to_slot(Encoder *e, Type scalar, int slot) {
 }
 
 static void move_outcome_fields(Encoder *e, Type type, int slot, unsigned relative, PayloadMove mode) {
+    if (native_outcome_scalar_list(type)) {
+        unsigned offset = e->function->outcome_payload_offset + relative;
+        if (mode == PAYLOAD_FROM_SLOTS || mode == PAYLOAD_TAKE_OWNERS) {
+            Storage home = e->function->storage[slot];
+            if (!home.list_home || !home.unique_owner || home.borrowed_list || home.slice_home)
+                fatal("typed outcome field lacks native unique list storage");
+            if (mode == PAYLOAD_FROM_SLOTS) {
+                unsigned source = displacement(e, slot);
+                for (unsigned j = 0; j < 2; ++j) {
+                    frame_access(e, 0x8b, AX, source + j * WHOLE_SLOT_SIZE);
+                    frame_payload_store(e, WHOLE_SLOT_SIZE, offset + j * WHOLE_SLOT_SIZE);
+                }
+                load_constant(e, AX, 0);
+                frame_access(e, 0x89, AX, source);
+                frame_access(e, 0x89, AX, source + WHOLE_SLOT_SIZE);
+            } else {
+                context(e);
+                address(e, SI, slot);
+                load_constant(e, DX, relative);
+                helper(e, rt_native_outcome_take_list);
+            }
+        } else if (mode == PAYLOAD_TO_CALLER) {
+            for (unsigned j = 0; j < 2; ++j) {
+                frame_payload_load(e, WHOLE_SLOT_SIZE, offset + j * WHOLE_SLOT_SIZE);
+                caller_payload_store(e, WHOLE_SLOT_SIZE, relative + j * WHOLE_SLOT_SIZE);
+            }
+        } else if (mode != PAYLOAD_TO_SLOTS) fatal("native list outcome field in register payload");
+        return;
+    }
     if (string(type)) {
         unsigned offset = e->function->outcome_payload_offset + relative;
         if (mode == PAYLOAD_FROM_SLOTS || mode == PAYLOAD_TAKE_OWNERS || mode == PAYLOAD_TO_SLOTS) {
@@ -4770,10 +4799,13 @@ static Instruction *operation(Encoder *e, Instruction *op) {
         emit_operation(e, op, transfer);
         return forward ? forward : transfer ? op->next : op;
     }
-    bool unique = (op->op == COPY || op->op == TEXT_REPEAT || op->op == STRING_OP) &&
-                  op->dst > 0 && op->dst < e->function->slots && op->a > 0 && op->a < e->function->slots &&
-                  e->function->storage[op->dst].text_home == TEXT_HOME_OWNED &&
-                  e->function->storage[op->dst].unique_owner;
+    bool unique = false;
+    if ((op->op == COPY || op->op == TEXT_REPEAT || op->op == STRING_OP) &&
+        op->dst > 0 && op->dst < e->function->slots && op->a > 0 && op->a < e->function->slots) {
+        Storage home = e->function->storage[op->dst];
+        unique = home.unique_owner && (home.text_home == TEXT_HOME_OWNED ||
+                 (op->op == COPY && home.list_home && !home.borrowed_list && !home.slice_home));
+    }
     bool transfer = unique && (last_copy(e, op) || last_repeat(e, op) || last_validation(e, op));
     Instruction *active = cover_before(e, op);
     emit_operation(e, active, transfer);
@@ -5476,7 +5508,7 @@ static void link_instance(Program *p, Encoder *e, Instance **entries, size_t mas
 
 static bool plain_typed_catches(Program *p) {
     if (p->library || p->coverage || p->testing || p->trials || p->contexts ||
-        p->has_context || p->has_tasks || p->threaded || p->cpu_regions || p->has_native_outcome_text) return false;
+        p->has_context || p->has_tasks || p->threaded || p->cpu_regions || p->has_native_managed_outcomes) return false;
     bool typed = false;
     for (Instance *i = p->instances; i && !typed; i = i->next)
         typed = i->retained && typed_outcome_body(native_body(i));
@@ -5538,6 +5570,12 @@ typedef struct {
 static void root_fields(Buffer *fields, Type nominal, Type type, unsigned offset, int logical,
                         const char *name, bool hidden) {
     hidden |= (type & TAINT) != 0;
+    if (native_outcome_scalar_list(type)) {
+        RootField field = {.name = hidden ? "" : name, .type = type, .offset = offset,
+                           .drop_kind = NATIVE_DIAGNOSTIC_DROP_LIST};
+        append(fields, &field, sizeof(field));
+        return;
+    }
     if (string(type)) {
         bool owned = native_outcome_text_mode(nominal, logical) == OUTCOME_TEXT_OWNED;
         if (hidden && !owned) return;

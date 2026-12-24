@@ -952,6 +952,77 @@ apply(sched=Scheduler(threads=3)) {
         failure = self.command("run", stdin=b"-3\n", status=1)
         self.assertEqual(failure.stderr, "err at line 8: Bad {label=negative, code=-3, message=-3, wide=😀}\n".encode())
 
+    def test_native_owned_scalar_list_outcome_fields(self):
+        source = """struct Bad {list(int) data;int code}
+noinline worker(int n) {
+    if n<0 {return err(Bad([n,n+1,n+2],n))}
+    return n
+}
+apply(sched=Scheduler(threads=WORKERS)) {
+    for n in [-3,9] {
+        a=spawn worker(n)
+        match await a {
+            ok(v)=>print(v)
+            err(Bad b)=>print(sum(b.data),b.data[0],b.data.len(),b.code)
+            err(_)=>print("other")
+        }
+    }
+}
+"""
+        for workers in (1, 3):
+            self.source(source.replace("WORKERS", str(workers)))
+            self.assertEqual(self.command("run").stdout, b"-6 -3 3 -3\n9\n")
+            listing = self.command("build", "--asm", "--no-cache").stdout
+            for helper in (b"<rt_new_unique_packed>", b"<rt_move_unique_packed>",
+                           b"<rt_native_outcome_take_list>", b"<rt_drop_unique_packed>"):
+                self.assertIn(helper, listing)
+        self.source(source.replace("WORKERS", "3").replace("err(Bad b)=>print(sum(b.data),b.data[0],b.data.len(),b.code)",
+                        'err(Bad _)=>print("discarded")'))
+        self.assertEqual(self.command("run").stdout, b"discarded\n9\n")
+        self.source(source[:source.index("apply(sched=")] + "print(worker(read_int(stdin)))\n")
+        failure = self.command("run", stdin=b"-3\n", status=1)
+        self.assertEqual(failure.stderr, b"err at line 3: Bad {data=[-3, -2, -1], code=-3}\n")
+
+    def test_native_owned_list_outcome_copy_and_mutation(self):
+        self.source("""struct Bad {list(int) data;int code}
+noinline worker(int n) {
+    if n<0 {
+        let xs=[n,n+1]
+        return err(Bad(copy(xs),n))
+    }
+    return n
+}
+apply(sched=Scheduler(threads=3)) {
+    let a=spawn worker(-3)
+    match await a {
+        ok(v)=>print(v)
+        err(Bad b)=>{let code=b.code;mut xs=b.data; xs.append(7); print(sum(xs),xs.len(),code)}
+        err(_)=>print("other")
+    }
+}
+""")
+        self.assertEqual(self.command("run").stdout, b"2 3 -3\n")
+        listing = self.command("build", "--asm", "--no-cache").stdout
+        self.assertIn(b"<rt_clone_unique_packed>", listing)
+
+    def test_native_owned_list_fields_in_secondary_diagnostics(self):
+        self.source("""struct Bad {list(int) data; int code}
+struct Panic {list(int) data; int code}
+noinline worker(int n) {
+    if n<0 {return err(Bad([n,n+1],n))}
+    return panic(Panic([n,n+1],42))
+}
+apply(sched=Scheduler(threads=3)) {
+    spawn worker(-3)
+    spawn worker(-4)
+    spawn worker(0)
+}
+""")
+        failure = self.command("run", status=1)
+        self.assertEqual(failure.stderr, b"panic at line 5: Panic {data=[0, 1], code=42}\n"
+                         b"secondary err at line 4: Bad {data=[-3, -2], code=-3}\n"
+                         b"additional cleanup failures\n")
+
     def test_native_owned_outcome_secondary_and_discarded_cleanup(self):
         self.source("""struct First { str message; int code }
 struct Second { int code; str message }

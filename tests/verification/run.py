@@ -203,6 +203,8 @@ def commands(tool, large):
                "--unwind", str(max(size + 2, 18)), "--quiet", "--multi-property", "tests/verification/task_reason.c"]
         yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
                "--unwind", "10", "--quiet", "--multi-property", "tests/verification/native_outcome_ownership.c"]
+        yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
+               "--unwind", "18", "--quiet", "--multi-property", "tests/verification/native_outcome_list_ownership.c"]
         for mode in range(4):
             yield ["esbmc", "-Isrc", "--64", "--overflow-check", "--unsigned-overflow-check",
                    "--unwind", "4", "--quiet", "--multi-property", "-D", f"OUTCOME_MODE={mode}",

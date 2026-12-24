@@ -282,7 +282,7 @@ bool plain_outcome_payload(Type type) {
 }
 
 bool native_outcome_payload_supported(Type type) {
-    if (string(type) || plain_outcome_payload(type)) return true;
+    if (string(type) || native_outcome_scalar_list(type) || plain_outcome_payload(type)) return true;
     Record *r = record(type);
     if (!r || r->packed || r->reorder || r->quantity || r->view_of || r->tag_type || r->worker ||
         r->task || r->capability || r->destroyers || r->constrained || r->invariants || vector_type(type))
@@ -294,12 +294,14 @@ bool native_outcome_payload_supported(Type type) {
 }
 
 bool managed_outcome_payload(Type type) {
-    return string(type) || (!plain_outcome_payload(type) && native_outcome_payload_supported(type));
+    return string(type) || native_outcome_scalar_list(type) ||
+           (!plain_outcome_payload(type) && native_outcome_payload_supported(type));
 }
 
 static OutcomePayload native_outcome_field_layout(Type type) {
-    return string(type) ? (OutcomePayload){WHOLE_SLOT_SIZE, WHOLE_SLOT_SIZE} :
-           native_outcome_payload_layout(type);
+    if (string(type)) return (OutcomePayload){WHOLE_SLOT_SIZE, WHOLE_SLOT_SIZE};
+    if (native_outcome_scalar_list(type)) return (OutcomePayload){2 * WHOLE_SLOT_SIZE, WHOLE_SLOT_SIZE};
+    return native_outcome_payload_layout(type);
 }
 
 unsigned native_outcome_field_offset(Type type, int field) {

@@ -55,27 +55,37 @@ static inline bool copy_native_reason(ReasonPayload *reason, unsigned char *dst,
     return true;
 }
 
-static inline bool take_native_text_field(ReasonPayload reason, unsigned offset, unsigned char **out) {
+static inline bool take_native_outcome_field(ReasonPayload reason, unsigned offset, void *out, size_t bytes) {
     const NativeDiagnosticPacket *packet = native_reason_packet(reason);
     if (!packet || !packet->alternative || offset > packet->alternative->payload_bytes ||
-        packet->alternative->payload_bytes - offset < WHOLE_SLOT_SIZE) return false;
+        packet->alternative->payload_bytes - offset < bytes) return false;
     unsigned char *source = (unsigned char *)(uintptr_t)(packet->data + offset);
-    __builtin_memcpy(out, source, WHOLE_SLOT_SIZE);
-    __builtin_memset(source, 0, WHOLE_SLOT_SIZE);
+    __builtin_memcpy(out, source, bytes);
+    __builtin_memset(source, 0, bytes);
     return true;
 }
 
-static inline void drop_native_text_fields(ReasonPayload reason, void (*drop)(unsigned char *)) {
+static inline bool take_native_text_field(ReasonPayload reason, unsigned offset, unsigned char **out) {
+    return take_native_outcome_field(reason, offset, out, WHOLE_SLOT_SIZE);
+}
+
+static inline __attribute__((always_inline)) void drop_native_outcome_fields(ReasonPayload reason, void (*drop_text)(unsigned char *),
+                                               void (*drop_list)(PackedList)) {
     const NativeDiagnosticPacket *packet = native_reason_packet(reason);
     const NativeDiagnosticAlternative *item = packet->alternative;
     const unsigned char *base = (const unsigned char *)native_diagnostic_plan(item);
     const NativeDiagnosticField *fields = (const NativeDiagnosticField *)(const void *)(base + item->fields_offset);
     for (unsigned k = 0; k < item->fields; ++k) {
         NativeDiagnosticField f = fields[k];
-        if (f.drop_kind != NATIVE_DIAGNOSTIC_DROP_TEXT) continue;
-        unsigned char *header;
-        __builtin_memcpy(&header, packet->data + f.offset, WHOLE_SLOT_SIZE);
-        drop(header);
+        if (f.drop_kind == NATIVE_DIAGNOSTIC_DROP_TEXT) {
+            unsigned char *header;
+            __builtin_memcpy(&header, packet->data + f.offset, WHOLE_SLOT_SIZE);
+            drop_text(header);
+        } else if (f.drop_kind == NATIVE_DIAGNOSTIC_DROP_LIST) {
+            PackedList list;
+            __builtin_memcpy(&list, packet->data + f.offset, sizeof(list));
+            drop_list(list);
+        }
     }
 }
 
