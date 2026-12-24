@@ -92,27 +92,45 @@ static const char *typed_failure(OutcomeAlternative item) {
     return format("%s.%s", item.family == PANIC ? "panic" : "err", type_string(item.payload));
 }
 
+static void append_typed_probe(Coverage *all, Instance *i, Instruction *op, Probe *probe,
+                               const char *kind, OutcomeAlternative item, unsigned legacy) {
+    if (!item.payload) return;
+    uint16_t tag;
+    if (!outcome_row_tag(i->outcome_active, item, &tag))
+        fatal("typed coverage alternative has no active tag");
+    for (unsigned j = 0; j < probe->typed_count; ++j)
+        if (probe->typed[j].tag == tag) return;
+    probe->typed[probe->typed_count++] = (TypedProbe){tag, observe(all, i, op->token, kind, typed_failure(item))};
+    probe->reasons &= ~(typed_outcome_marker(item.family) & ~legacy);
+}
+
+static OutcomeRow call_probe_row(Instance *target) {
+    if (!typed_outcome_return(target)) return (OutcomeRow){0};
+    return target->outcome_result.count ? target->outcome_result : target->function->outcome_row;
+}
+
 static void typed_failure_probes(Coverage *all, Instance *i, Instruction *op, Probe *probe,
                                  const char *kind) {
-    OutcomeAlternative single = {.payload = typed_outcome_payload(op), .family = typed_outcome_family(op)};
-    OutcomeRow row = {0};
-    unsigned legacy = 0;
-    if (op->op == FAIL && single.payload) row = (OutcomeRow){&single, 1};
-    else if (op->op == INVOKE && typed_outcome_return(op->callee)) {
-        Instance *target = op->callee;
-        row = target->outcome_result.count ? target->outcome_result : target->function->outcome_row;
-        legacy = target->legacy_custom_mask;
+    if (op->op == FAIL && typed_outcome_payload(op)) {
+        OutcomeAlternative item = {.payload = typed_outcome_payload(op), .family = typed_outcome_family(op)};
+        probe->typed = allocate(sizeof(*probe->typed));
+        append_typed_probe(all, i, op, probe, kind, item, 0);
+        return;
     }
-    if (!row.count) return;
-    probe->typed = allocate(row.count * sizeof(*probe->typed));
-    for (size_t j = 0; j < row.count; ++j) {
-        OutcomeAlternative item = row.items[j];
-        if (!item.payload) continue;
-        uint16_t tag;
-        if (!outcome_row_tag(i->outcome_active, item, &tag))
-            fatal("typed coverage alternative has no active tag");
-        probe->typed[probe->typed_count++] = (TypedProbe){tag, observe(all, i, op->token, kind, typed_failure(item))};
-        probe->reasons &= ~(typed_outcome_marker(item.family) & ~legacy);
+    if (op->op != INVOKE && op->op != TASK_AWAIT && op->op != SCHED_CLOSE) return;
+    bool typed = false;
+    unsigned legacy = 0;
+    for (size_t j = 0; j < target_count(op); ++j) {
+        Instance *target = target_at(op, j);
+        typed |= call_probe_row(target).count != 0;
+        legacy |= target->legacy_custom_mask;
+    }
+    if (!typed) return;
+    probe->typed = allocate(i->outcome_active.count * sizeof(*probe->typed));
+    for (size_t j = 0; j < target_count(op); ++j) {
+        OutcomeRow row = call_probe_row(target_at(op, j));
+        for (size_t k = 0; k < row.count; ++k)
+            append_typed_probe(all, i, op, probe, kind, row.items[k], legacy);
     }
 }
 

@@ -766,7 +766,7 @@ struct Instance {
     OutcomeUse *outcome_uses;
     unsigned typed_return_mask, legacy_custom_mask;
     unsigned outcome_tag_offset, outcome_payload_offset;
-    unsigned diagnostic_offset, diagnostic_target_offset, diagnostic_raw_bytes, diagnostic_stride, diagnostic_scope_stride;
+    unsigned diagnostic_offset, diagnostic_target_offset, diagnostic_raw_bytes, diagnostic_stride, diagnostic_scope_stride, diagnostic_result_stride;
     bool outcome_register, outcome_leaf, native_cell_pointers, has_scalar_slices, has_row_slices;
     unsigned direct_effects, effects;
     Context *context;
@@ -816,6 +816,10 @@ static inline unsigned worker_packet_results(const Instance *i) {
 
 static inline bool typed_outcome_return(const Instance *i) {
     return typed_outcome_row(i->outcome_result) || typed_outcome_row(i->function->outcome_row);
+}
+
+static inline bool task_native_diagnostics(const Instance *i) {
+    return typed_outcome_return(i) || i->diagnostic_result_stride || i->diagnostic_scope_stride;
 }
 
 static inline bool typed_outcome_body(const Instance *i) {
@@ -914,7 +918,7 @@ static inline unsigned frame_size(Instance *i) {
     Instance *body = native_body(i);
     if (body->compact_frame) return body->compact_frame;
     return body->frame_bytes + body->call_stack_bytes + FRAME_HEADER + FRAME_RESERVE + (i->tail_slots ? 16 : 0) +
-           (typed_outcome_indirect(i) ? 16 : 0) + (i->diagnostic_stride ? 16 : 0);
+           (typed_outcome_indirect(i) ? 16 : 0) + (i->diagnostic_result_stride ? 16 : 0);
 }
 
 typedef struct {

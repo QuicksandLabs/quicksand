@@ -1,0 +1,55 @@
+#ifndef QS_NATIVE_TASK_OUTCOME_H
+#define QS_NATIVE_TASK_OUTCOME_H
+
+#include "task_reason.h"
+#include "outcome_entry.h"
+
+static inline size_t diagnostic_stride(size_t bytes) {
+    return ((size_t)bytes + WHOLE_SLOT_SIZE - 1u) & ~(size_t)(WHOLE_SLOT_SIZE - 1u);
+}
+
+static inline size_t task_primary_bytes(const NativeDiagnosticPlan *plan) {
+    size_t bytes = diagnostic_stride(native_diagnostic_bytes(plan->payload_bytes));
+    return bytes < plan->secondary_bytes ? plan->secondary_bytes : bytes;
+}
+
+static inline size_t task_native_bytes(const NativeDiagnosticPlan *plan) {
+    return plan ? task_primary_bytes(plan) + diagnostic_stride(plan->secondary_bytes) +
+                  4 * diagnostic_stride(plan->scope_bytes) : 0;
+}
+
+static inline bool native_task_plan_valid(const NativeDiagnosticPlan *plan, unsigned results) {
+    if (!plan) return false;
+    if (!plan->register_result) return true;
+    Type type = plan->success_type;
+    return plan->payload_bytes <= WHOLE_SLOT_SIZE &&
+           results == (type == VOID || type == NEVER ? 0u : 1u) &&
+           (integer(type) || floating(type) || unqualified(type) == BOOL || type == VOID || type == NEVER);
+}
+
+static inline void call_native_task_outcome(State *s, const NativeDiagnosticPlan *plan, uintptr_t entry,
+                                            const uint64_t *args, uint64_t *out, unsigned char *packet) {
+    unsigned char *payload = packet + sizeof(NativeDiagnosticPacket);
+    size_t primary_bytes = task_primary_bytes(plan);
+    unsigned char *secondary = packet + primary_bytes;
+    NativeDiagnosticTarget target = {packet, secondary, primary_bytes, plan->secondary_bytes};
+    NativeOutcomePair result = {0};
+    if (plan->register_result) {
+        result = ((NativeDiagnosticRegisterEntry)entry)(s, out, args, 0, payload, &target);
+    } else {
+        result.tag = ((NativeDiagnosticIndirectEntry)entry)(s, out, args, 0, payload, &target);
+    }
+    if (result.tag >= OUTCOME_ERROR_TAG) {
+        const NativeDiagnosticAlternative *item = native_outcome_alternative(plan, (unsigned)result.tag);
+        if (!item) { failure(s, E_DENIED); return; }
+        if (plan->register_result) __builtin_memcpy(payload, &result.payload, item->payload_bytes);
+        s->tag = outcome_tag_family(item->tag);
+        s->problem = s->tag == PANIC ? P_CUSTOM : E_CUSTOM;
+        replace_reason_payload(&s->reason, reason_native_payload(plan, item->tag, packet));
+    } else if (!result.tag && !s->tag && plan->register_result &&
+               plan->success_type != VOID && plan->success_type != NEVER) {
+        *out = scalar_cell_bits((const unsigned char *)&result.payload, plan->success_type);
+    }
+}
+
+#endif

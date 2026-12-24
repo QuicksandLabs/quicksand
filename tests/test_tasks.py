@@ -925,23 +925,32 @@ int err main() {
         self.assertEqual(result.stderr, b"")
 
     def test_native_typed_await_with_fallible_linear_cleanup(self):
-        self.source("""linear(close,fail=rollback) struct Ticket { int id }
+        source = """linear(close,fail=rollback) struct Ticket { int id }
 close(Ticket t) { _ = destruct t }
 rollback(Ticket t) { _ = destruct t; panic("cleanup") }
 struct Bad { int code }
-noinline worker(int n) { if n<0 {return err(Bad(n))}; return n }
+noinline worker(int n) {if n<0 {return err(Bad(n))};if n==0 {return panic(Bad(42))};return n}
+linear(close_quiet,fail=rollback_quiet) struct Quiet { int id }
+close_quiet(Quiet q) { _ = destruct q }
+rollback_quiet(Quiet q) { id=destruct q; match print("closed",id) {err(_) => {}} }
 noinline attempt(int n) {
+    q=Quiet(11)
     t=Ticket(n)
     apply(sched=Scheduler(threads=3)) {
         a=spawn worker(n)
         await a
     }
     close(t)
+    close_quiet(q)
 }
-attempt(-7)
-""")
-        result = self.command("run", status=1)
-        self.assertEqual(result.stderr, b"panic at line 3: cleanup\nsecondary err at line 5: Bad {code=-7}\n")
+attempt(INPUT)
+"""
+        for value, expected in (("-7", b"panic at line 3: cleanup\nsecondary err at line 5: Bad {code=-7}\n"),
+                                ("0", b"panic at line 5: Bad {code=42}\nsecondary panic at line 3: cleanup\n")):
+            self.source(source.replace("INPUT", value))
+            result = self.command("run", status=1)
+            self.assertEqual(result.stdout, b"closed 11\n")
+            self.assertEqual(result.stderr, expected)
 
     def test_none(self):
         self.output("""

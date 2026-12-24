@@ -308,9 +308,7 @@ void end_cleanup(State *s, CleanupState *saved, int status) {
     if (status) {
         Diagnostic failure = {s->tag, s->line, s->problem, s->secondary.tag != 0, s->reason};
         release_reason_payload(&s->secondary.reason);
-        ReasonPayload discarded;
-        if (merge_cleanup_diagnostic(primary, secondary, failure, status, &discarded))
-            release_reason_payload(&discarded);
+        merge_cleanup_diagnostic(primary, secondary, &failure, status, release_reason_payload);
     }
     s->tag = primary->tag;
     s->line = primary->line;

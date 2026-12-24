@@ -1,0 +1,14 @@
+#include "sim.h"
+#define QS_SIM_NATIVE_OUTCOMES
+#define rt_sim_point rt_sim_native_point
+#define rt_sim_sleep rt_sim_native_sleep
+#define rt_sim_open rt_sim_open_native_outcomes
+#define rt_sim_close rt_sim_close_native_outcomes
+#define rt_sim_spawn_words_raw rt_sim_spawn_native_words_raw
+#define rt_sim_spawn_typed_words_raw rt_sim_spawn_native_owned_words_raw
+#define rt_sim_await_packet_raw rt_sim_await_native_packet_raw
+#define rt_sim_await_unique_text_raw rt_sim_await_native_unique_text_raw
+#define rt_sim_await_word_raw rt_sim_await_native_word_raw
+#define rt_sim_start rt_sim_native_start
+#define rt_sim_join rt_sim_native_join
+#include "sim_impl.h"

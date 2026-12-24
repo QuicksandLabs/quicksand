@@ -8,6 +8,14 @@ static bool same_origin(Diagnostic a, Diagnostic b) {
     return a.tag == b.tag && a.problem == b.problem && a.line == b.line && a.reason.address == b.reason.address;
 }
 
+static ReasonPayload discarded;
+static unsigned drops;
+
+static void record_drop(const ReasonPayload *reason) {
+    discarded = *reason;
+    ++drops;
+}
+
 int main(void) {
     unsigned char data[3];
     unsigned first = nondet_unsigned(), second = nondet_unsigned(), last = nondet_unsigned();
@@ -21,8 +29,9 @@ int main(void) {
     Diagnostic failure = {.tag = last, .line = 9, .problem = P_CUSTOM,
                           .more = nondet_bool(), .reason = {.address = data + 2, .form = REASON_NATIVE}};
     Diagnostic primary = original, secondary = prior;
-    ReasonPayload discarded = {0};
-    bool drop = merge_cleanup_diagnostic(&primary, &secondary, failure, (int)last, &discarded);
+    merge_cleanup_diagnostic(&primary, &secondary, &failure, (int)last, record_drop);
+    assert(drops <= 1);
+    bool drop = drops != 0;
     if (first != PANIC && last == PANIC) {
         assert(same_origin(primary, failure));
         assert(same_origin(secondary, original));

@@ -1,6 +1,6 @@
 #include "launch.h"
 #include "outcome_entry.h"
-#include "task_reason.h"
+#include "native_diagnostic_report.h"
 
 void rt_report_reason(unsigned status, unsigned line, unsigned problem, const ReasonPayload *payload);
 
@@ -19,32 +19,14 @@ static void report_native_reason(unsigned status, unsigned line, unsigned proble
         report_bytes("qs: invalid native outcome tag\n", sizeof("qs: invalid native outcome tag\n") - 1);
         return;
     }
-    const unsigned char *base = (const unsigned char *)native_diagnostic_plan(item);
-    const unsigned char *payload = packet->data;
     bool panic = status == PANIC;
     report_bytes(panic ? "panic" : "err", panic ? 5 : 3);
     report_bytes(" at line ", 9);
     char text[48];
     report_bytes(text, decimal(text, line, false));
     report_bytes(": ", 2);
-    report_bytes(base + item->name_offset, item->name_length);
-    const NativeDiagnosticField *fields = (const NativeDiagnosticField *)(const void *)(base + item->fields_offset);
-    if (item->fields) report_bytes(" {", 2);
-    for (unsigned k = 0; k < item->fields; ++k) {
-        NativeDiagnosticField f = fields[k];
-        if (k) report_bytes(", ", 2);
-        report_bytes(base + f.name_offset, f.name_length);
-        report_bytes("=", 1);
-        uint64_t bits = scalar_cell_bits(payload + f.offset, f.type);
-        if (f.type == BOOL) report_bytes(bits ? "true" : "false", bits ? 4 : 5);
-        else if (floating(f.type))
-            report_bytes(text, real_text(text, real_bits(bits), f.type == F32));
-        else {
-            bool sign = negative(f.type, bits);
-            report_bytes(text, decimal(text, sign ? -bits : bits, sign));
-        }
-    }
-    if (item->fields) report_bytes("}", 1);
+    NativeDiagnosticText output = {0};
+    native_diagnostic_text(&output, packet);
     report_bytes("\n", 1);
 }
 

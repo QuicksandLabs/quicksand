@@ -48,7 +48,7 @@ enum {
 typedef struct {
     uint32_t version, index, slot, events, probes, offset, flags, site_count;
     int32_t input, output;
-    uint32_t tracing;
+    uint32_t tracing, diagnostic_stride;
     uint64_t layout;
 } TrialHeader;
 

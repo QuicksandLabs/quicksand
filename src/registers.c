@@ -6605,7 +6605,7 @@ static void outgoing_frames(Instance *fn) {
                     (op->callee->typed_text_unique_result ? THREAD_RESULT_ENTRY_BYTES : 0);
         else if (op->op == TASK_SPAWN && op->callee->task_word_packet)
             bytes = (unsigned)typed_argument_packet_bytes(0, (size_t)op->callee->arguments) +
-                    (op->callee->typed_text_unique_result && sim_threads(fn) ? THREAD_RESULT_ENTRY_BYTES : 0);
+                    ((op->callee->typed_text_unique_result || task_native_diagnostics(op->callee)) && sim_threads(fn) ? THREAD_RESULT_ENTRY_BYTES : 0);
         else if (op->dst && ((op->op == TASK_AWAIT && op->callee->task_word_packet && op->callee->results > 1) ||
                             (op->op == THREAD_JOIN && op->callee->thread_word_packet && !op->callee->typed_text_unique_result)))
             bytes = (unsigned)typed_argument_packet_bytes(0, worker_packet_results(op->callee));
@@ -11552,7 +11552,7 @@ void assign_storage(Instance *fn, Program *program) {
     if (program->has_native_task_outcomes)
         for (Instruction *op = fn->first; op; op = op->next) {
             if (op->op != SCHED_OPEN || !op->group->diagnostic_stride) continue;
-            size_t bytes = 4 * (size_t)op->group->diagnostic_stride;
+            size_t bytes = 4 * (size_t)op->group->diagnostic_stride + (sim_threads(fn) ? 2 * WHOLE_SLOT_SIZE : 0);
             size_t offset = (fn->frame_bytes + 15u) & ~(size_t)15u;
             if (bytes > MAX_STACK || offset > MAX_STACK - bytes)
                 error(op->token, "typed scheduler diagnostics exceed the native frame limit");

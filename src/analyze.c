@@ -498,7 +498,7 @@ static unsigned diagnostic_row_stride(OutcomeRow row) {
 static unsigned diagnostic_worker_stride(Instance *worker) {
     unsigned size = diagnostic_row_stride(worker->outcome_result);
     if (typed_outcome_return(worker) && !size) size = diagnostic_row_stride(worker->function->outcome_row);
-    if (worker->diagnostic_stride > size) size = worker->diagnostic_stride;
+    if (worker->diagnostic_result_stride > size) size = worker->diagnostic_result_stride;
     if (worker->diagnostic_scope_stride > size) size = worker->diagnostic_scope_stride;
     return size;
 }
@@ -510,7 +510,8 @@ static void select_task_diagnostics(Program *program) {
         changed = false;
         for (Instance *i = program->instances; i; i = i->next) {
             unsigned own = diagnostic_row_stride(i->outcome_active);
-            unsigned stride = i->diagnostic_stride, scope = i->diagnostic_scope_stride;
+            unsigned stride = i->diagnostic_stride, scope = i->diagnostic_scope_stride, outgoing = i->diagnostic_result_stride;
+            bool can_secondary = outgoing != 0;
             if (has_pending_tasks(i)) {
                 ThreadGroup *group = inherited_tasks(i);
                 for (unsigned j = 0; j < group->count; ++j) {
@@ -520,7 +521,10 @@ static void select_task_diagnostics(Program *program) {
                 }
             }
             for (Resource *r = i->resources; r; r = r->next)
-                if (r->cleanup && own > stride) stride = own;
+                if (r->cleanup && own) {
+                    if (own > stride) stride = own;
+                    can_secondary = true;
+                }
             for (Instruction *op = i->first; op; op = op->next) {
                 if (op->inactive && op->op != SCHED_CLOSE && op->op != SCHED_OPEN) continue;
                 if (op->op == INVOKE || op->op == TASK_AWAIT || op->op == SCHED_CLOSE || op->op == SCHED_OPEN) {
@@ -529,10 +533,15 @@ static void select_task_diagnostics(Program *program) {
                     for (size_t j = 0; j < targets; ++j) {
                         if (!budget--) error(op->token, "native diagnostic analysis limit reached");
                         Instance *callee = op->op == SCHED_OPEN ? op->group->entries[j] : target_at(op, j);
-                        unsigned n = op->op == INVOKE ? callee->diagnostic_stride : diagnostic_worker_stride(callee);
+                        unsigned n = op->op == INVOKE ? callee->diagnostic_result_stride : diagnostic_worker_stride(callee);
                         if (n > size) size = n;
+                        if (callee->diagnostic_result_stride ||
+                            (op->op != INVOKE && callee->diagnostic_scope_stride)) can_secondary = true;
                     }
-                    if ((op->op == SCHED_CLOSE || op->op == SCHED_OPEN) && op->group->count && own > stride) stride = own;
+                    if ((op->op == SCHED_CLOSE || op->op == SCHED_OPEN) && op->group->count) {
+                        if (own > stride) stride = own;
+                        if (own || size) can_secondary = true;
+                    }
                     if ((op->op == SCHED_CLOSE || op->op == SCHED_OPEN) && size > op->group->diagnostic_stride)
                         op->group->diagnostic_stride = size;
                     if (size) {
@@ -545,9 +554,11 @@ static void select_task_diagnostics(Program *program) {
                     }
                 }
             }
-            if (stride != i->diagnostic_stride || scope != i->diagnostic_scope_stride) {
+            if ((can_secondary || typed_outcome_return(i)) && stride > outgoing) outgoing = stride;
+            if (stride != i->diagnostic_stride || scope != i->diagnostic_scope_stride || outgoing != i->diagnostic_result_stride) {
                 i->diagnostic_stride = stride;
                 i->diagnostic_scope_stride = scope;
+                i->diagnostic_result_stride = outgoing;
                 changed = true;
             }
         }
@@ -557,10 +568,10 @@ static void select_task_diagnostics(Program *program) {
                                      i->entry_dispatch || i->pin_slots || i->function->inlining == INLINE_CALL))
             unsupported(i->function->name, "native diagnostic output in this constrained entry");
         for (Resource *r = i->resources; r; r = r->next)
-            if (r->cleanup && r->cleanup->diagnostic_stride)
+            if (r->cleanup && r->cleanup->diagnostic_result_stride)
                 unsupported(r->name, "typed diagnostic output from failure destroyer");
         for (Instruction *op = i->first; op; op = op->next)
-            if ((op->op == THREAD_START || op->op == PAR_FOR) && op->callee->diagnostic_stride)
+            if ((op->op == THREAD_START || op->op == PAR_FOR) && op->callee->diagnostic_result_stride)
                 unsupported(op->token, "native typed diagnostic across OS thread entry");
             else if (i->diagnostic_stride && op->tail) unsupported(op->token, "native typed diagnostic across tail transfer");
     }
@@ -571,8 +582,6 @@ static void prepare_outcome_layout(Program *program, Instance *i) {
         i->pin_slots || i->thread_entry || i->external_variant ||
         i->function->inlining == INLINE_CALL))
         unsupported(i->function->name, "typed outcome in this target or constrained frame");
-    if (typed_outcome_return(i) && i == program->main && program->testing)
-        unsupported(i->function->name, "typed root outcomes inside a test launcher");
     if (typed_outcome_return(i)) {
         Type result = unit_storage(i->result);
         bool scalar = result == VOID || result == NEVER || integer(result) || floating(result) || unqualified(result) == BOOL;
@@ -822,8 +831,10 @@ void analyze(Program *program) {
         if (program->has_native_task_outcomes) {
             for (Instance *i = program->instances; i; i = i->next)
                 for (Instruction *op = i->first; op; op = op->next) {
-                    if (op->op == TASK_SPAWN && (!op->callee->task_word_packet || sim_threads(i)))
-                        unsupported(op->token, "typed task outcomes require native word workers on the real scheduler");
+                    if (op->op == TASK_SPAWN && !op->callee->task_word_packet)
+                        unsupported(op->token, "typed task outcomes require native word workers");
+                    if (op->op == THREAD_START && sim_threads(i) && !op->callee->thread_word_packet)
+                        unsupported(op->token, "native typed simulation requires native word thread packets");
                     if (op->op == TASK_AWAIT && op->callee->typed_text_unique_result &&
                         (typed_outcome_return(op->callee) || op->callee->diagnostic_stride || op->callee->diagnostic_scope_stride))
                         unsupported(op->token, "owned task results with native typed diagnostics");

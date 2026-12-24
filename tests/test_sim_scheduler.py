@@ -266,6 +266,69 @@ sim "typed workers" (runs=25,sched=Sim(threads=4)) {
         self.assertEqual(detail["control"]["status"], "matched")
         self.assertEqual(detail["scheduling"]["status"], "matched")
 
+    def test_native_typed_await_escapes_simulated_workers(self):
+        self.source("""struct Bad { int code }
+struct Other { int code }
+struct Wide { int64 code; int64 extra }
+noinline worker(int n) {
+    sleep(1ms)
+    if n<0 {return err(Bad(n))}
+    if n==0 {return err(Other(17))}
+    if n==1 {return panic(Wide(5,123456789))}
+    return n+1
+}
+noinline plain(int n) {sleep(2ms); return n}
+sim "typed outcomes" (runs=20,sched=Sim(threads=3)) {
+    thread_job=thread.start(plain,7)
+    for n in [-3,0,1,4] {
+        a=spawn worker(n)
+        match await a {
+            ok(v)=>{assert v==5}
+            err(Bad b)=>{assert b.code==-3}
+            err(Other o)=>{assert o.code==17}
+            panic(Wide w)=>{assert w.code==5 && w.extra==123456789}
+        }
+    }
+    assert join(thread_job)==7
+    assert clock.monotonic()>=4ms
+    event "completed"
+}
+""")
+        data, result = self.report("--seed=1", "--no-cache")
+        self.assertIn(b"event completed: 20", result.stderr)
+        await_line = next(j for j, line in enumerate(self.path.read_text().splitlines(), 1) if "match await a" in line)
+        failures = [row for row in data["coverage"] if row["line"] == await_line and row["kind"] == "check" and row["outcome"] in ("err.Bad", "err.Other", "panic.Wide")]
+        self.assertEqual(sorted(row["outcome"] for row in failures), ["err.Bad", "err.Other", "panic.Wide"])
+        self.assertTrue(all(row["hits"] == 20 for row in failures))
+        detail = data["search"][0]["determinism"]
+        self.assertEqual(detail["outcome"]["matches"], 20)
+        for key in ("control", "scheduling", "clock"):
+            self.assertEqual(detail[key]["status"], "matched")
+
+    def test_native_simulated_orphan_diagnostics_keep_both_nominal_payloads(self):
+        self.source("""struct Bad { int code }
+struct Wide { int64 code; int64 extra }
+noinline first(int n) { return err(Bad(n)) }
+noinline second(int n) { return panic(Wide(n,42)) }
+sim "native primary secondary" (runs=1,sched=Sim(threads=3)) {
+    spawn first(7)
+    spawn second(9)
+}
+""")
+        data, result = self.report("--seed=1", status=1)
+        self.assertIn(b"panic at line 4: Wide {code=9, extra=42}\nsecondary err at line 3: Bad {code=7}", result.stderr)
+        self.assertEqual(data["search"][0]["determinism"]["outcome"]["status"], "matched")
+        self.source("""struct Bad { int code }
+noinline first(int n) { return err(Bad(n)) }
+sim "typed secondary only" (runs=1,sched=Sim(threads=3)) {
+    spawn first(7)
+    panic("parent")
+}
+""")
+        data, result = self.report("--seed=1", status=1)
+        self.assertIn(b"panic at line 5: parent\nsecondary err at line 2: Bad {code=7}", result.stderr)
+        self.assertEqual(data["search"][0]["determinism"]["outcome"]["status"], "matched")
+
     def test_worker_handles_share_simulated_time_and_ownership(self):
         self.source("""worker(int i) { sleep(1ms); return clock.now(),str(i) }
 nested(int i) { t=thread.start(worker,i,core=1); return join(t) }

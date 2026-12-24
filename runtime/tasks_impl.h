@@ -3,7 +3,7 @@
 #include "task_layout.h"
 #include "task_reason.h"
 #ifdef QS_TASK_NATIVE_OUTCOMES
-#include "outcome_entry.h"
+#include "native_task_outcome.h"
 #define TASK_TARGET_PARAM , const NativeDiagnosticTarget *target
 #define TASK_TARGET_ARG , target
 #define TASK_DEFAULT_TARGET , NULL
@@ -161,20 +161,6 @@ static inline const unsigned char **task_reason_headers(Task *task) {
 }
 
 #ifdef QS_TASK_NATIVE_OUTCOMES
-static inline size_t diagnostic_stride(size_t bytes) {
-    return ((size_t)bytes + WHOLE_SLOT_SIZE - 1u) & ~(size_t)(WHOLE_SLOT_SIZE - 1u);
-}
-
-static inline size_t task_primary_bytes(const NativeDiagnosticPlan *plan) {
-    size_t bytes = diagnostic_stride(native_diagnostic_bytes(plan->payload_bytes));
-    return bytes < plan->secondary_bytes ? plan->secondary_bytes : bytes;
-}
-
-static inline size_t task_native_bytes(const NativeDiagnosticPlan *plan) {
-    return plan ? task_primary_bytes(plan) + diagnostic_stride(plan->secondary_bytes) +
-                  4 * diagnostic_stride(plan->scope_bytes) : 0;
-}
-
 static inline unsigned char *task_native_payload(Task *task) {
     unsigned char *payload = task_reason_payload(task);
     if (task_reason_texts(task)) payload += task_reason_bytes(TASK_REASON_VALUES);
@@ -182,32 +168,10 @@ static inline unsigned char *task_native_payload(Task *task) {
     return payload;
 }
 
+
 static void task_call_native(State *s, Task *task) {
-    const NativeDiagnosticPlan *plan = task->outcome;
-    unsigned char *packet = task_native_payload(task);
-    unsigned char *payload = packet + sizeof(NativeDiagnosticPacket);
-    size_t primary_bytes = task_primary_bytes(plan);
-    unsigned char *secondary = packet + primary_bytes;
-    NativeDiagnosticTarget target = {packet, secondary, primary_bytes, plan->secondary_bytes};
-    const uint64_t *args = (const uint64_t *)(const void *)task_payload(task);
-    uint64_t *out = task_result_word(task);
-    NativeOutcomePair result = {0};
-    if (plan->register_result) {
-        result = ((NativeDiagnosticRegisterEntry)task->entry.address)(s, out, args, 0, payload, &target);
-    } else {
-        result.tag = ((NativeDiagnosticIndirectEntry)task->entry.address)(s, out, args, 0, payload, &target);
-    }
-    if (result.tag >= OUTCOME_ERROR_TAG) {
-        const NativeDiagnosticAlternative *item = native_outcome_alternative(plan, (unsigned)result.tag);
-        if (!item) { failure(s, E_DENIED); return; }
-        if (plan->register_result) __builtin_memcpy(payload, &result.payload, item->payload_bytes);
-        s->tag = outcome_tag_family(item->tag);
-        s->problem = s->tag == PANIC ? P_CUSTOM : E_CUSTOM;
-        replace_reason_payload(&s->reason, reason_native_payload(plan, item->tag, packet));
-    } else if (!result.tag && !s->tag && plan->register_result &&
-               plan->success_type != VOID && plan->success_type != NEVER) {
-        *out = scalar_cell_bits((const unsigned char *)&result.payload, plan->success_type);
-    }
+    call_native_task_outcome(s, task->outcome, task->entry.address, (const uint64_t *)(const void *)task_payload(task),
+                             task_result_word(task), task_native_payload(task));
 }
 #endif
 
@@ -743,10 +707,7 @@ static inline __attribute__((always_inline)) int spawn_value_task(State *s, uint
         return failure(s, E_DENIED);
 #ifdef QS_TASK_NATIVE_OUTCOMES
     if (outcome && (!words || !(layout & TASK_STATE) || !(layout & TASK_LAYOUT_REASON_VALUES) ||
-                    (outcome->register_result && (outcome->payload_bytes > WHOLE_SLOT_SIZE ||
-                     results != (outcome->success_type == VOID || outcome->success_type == NEVER ? 0u : 1u) ||
-                     (!integer(outcome->success_type) && !floating(outcome->success_type) &&
-                      unqualified(outcome->success_type) != BOOL && outcome->success_type != VOID && outcome->success_type != NEVER)))))
+                    !native_task_plan_valid(outcome, results)))
         return failure(s, E_DENIED);
 #endif
 #ifdef QS_TASK_UNIQUE_TEXT

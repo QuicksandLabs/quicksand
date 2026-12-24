@@ -2,6 +2,8 @@
 #include "trial_layout.h"
 #include "sim.h"
 #include "unicode.h"
+#include "native_diagnostic_report.h"
+#include "outcome_entry.h"
 
 struct Trial {
     TrialHeader header;
@@ -217,16 +219,16 @@ int rt_trial_sim(State *s, Value *dest, Value *a, Value *b, uint64_t schema, uns
     unsigned action = (schema >> 8) & 255;
     if (action == SIM_OUTPUT) {
         trial_output(trial, site, *a);
-        if ((schema >> 16) & 1) sim_point(s, site);
+        if ((schema >> 16) & 1) rt_sim_point(s, site);
         return OK;
     }
     if (action == SIM_SLEEP) {
         if (a->bits > INT64_MAX - trial->instant) return failure(s, P_OVERFLOW);
-        sim_sleep(s, site, trial->instant + a->bits);
+        rt_sim_sleep(s, site, trial->instant + a->bits);
         trial_observe(trial, OBS_CLOCK, site, trial->instant);
         return OK;
     }
-    sim_point(s, site);
+    rt_sim_point(s, site);
     if (action == SIM_STEP) return OK;
     uint64_t bits = trial->instant;
     if (action == DRAW_RANDOM) {
@@ -427,7 +429,7 @@ void rt_trial_operation(State *s, Value *dest, Value *a, Value *b, uint64_t sche
 }
 
 static bool trial_execute(Trial *trial, Entry entry, Launch layout, Machine *machine,
-                          uintptr_t *targets, CpuResolver resolve) {
+                          uintptr_t *targets, CpuResolver resolve, const NativeDiagnosticPlan *plan, unsigned char *scratch) {
     TrialHeader h = trial->header;
     TrialResult *result = &trial->result;
     trial->cursor = trial->pin_end = 0;
@@ -444,7 +446,23 @@ static bool trial_execute(Trial *trial, Entry entry, Launch layout, Machine *mac
     }
     State state;
     launch_state(&state, layout, machine, targets, resolve);
-    result->status = (unsigned)entry(&state, NULL, NULL);
+    if (plan) {
+        NativeDiagnosticTarget target = {scratch, scratch + h.diagnostic_stride, h.diagnostic_stride, h.diagnostic_stride};
+        unsigned char *payload = scratch + sizeof(NativeDiagnosticPacket);
+        NativeOutcomePair completed = {0};
+        if (plan->register_result)
+            completed = ((NativeDiagnosticRegisterEntry)(uintptr_t)entry)(&state, NULL, NULL, 0, payload, &target);
+        else completed.tag = ((NativeDiagnosticIndirectEntry)(uintptr_t)entry)(&state, NULL, NULL, 0, payload, &target);
+        if (completed.tag >= OUTCOME_ERROR_TAG) {
+            const NativeDiagnosticAlternative *item = native_outcome_alternative(plan, (unsigned)completed.tag);
+            if (!item) return false;
+            if (plan->register_result) __builtin_memcpy(payload, &completed.payload, item->payload_bytes);
+            state.tag = outcome_tag_family(item->tag);
+            state.problem = state.tag == PANIC ? P_CUSTOM : E_CUSTOM;
+            replace_reason_payload(&state.reason, reason_native_payload(plan, item->tag, scratch));
+            result->status = state.tag;
+        } else result->status = (unsigned)completed.tag;
+    } else result->status = (unsigned)entry(&state, NULL, NULL);
     launch_join(&state);
     if (h.tracing) {
         if (trial->trace[0] == trial->trace[1]) trial_error(trial, 0, TRIAL_EXHAUSTED);
@@ -456,21 +474,42 @@ static bool trial_execute(Trial *trial, Entry entry, Launch layout, Machine *mac
                     TRIAL_DIVERGED);
         ++result->divergence;
     }
-    Value reason = {0}, secondary_reason = {0};
+    const unsigned char *reason = NULL, *secondary_reason = NULL;
     if (result->status) {
-        reason = reason_view(state.problem, &state.reason);
+        size_t length;
+        if (state.reason.form == REASON_NATIVE && plan) {
+            unsigned char *buffer = scratch + 2 * (size_t)h.diagnostic_stride;
+            NativeDiagnosticText text = {.data = buffer, .capacity = TRIAL_MESSAGE};
+            native_diagnostic_text(&text, native_reason_packet(state.reason));
+            reason = buffer;
+            length = text.count;
+        } else {
+            Value legacy = reason_view(state.problem, &state.reason);
+            reason = data(legacy);
+            length = (size_t)legacy.length;
+        }
         result->problem = state.problem;
         result->line = state.line;
-        result->reason = reason.length > TRIAL_MESSAGE ? TRIAL_MESSAGE : (unsigned)reason.length;
-        if (reason.length > TRIAL_MESSAGE) result->flags |= TRIAL_TRUNCATED;
+        result->reason = length > TRIAL_MESSAGE ? TRIAL_MESSAGE : (unsigned)length;
+        if (length > TRIAL_MESSAGE) result->flags |= TRIAL_TRUNCATED;
         if (state.secondary.tag) {
             Diagnostic other = state.secondary;
-            secondary_reason = reason_view(other.problem, &other.reason);
+            if (other.reason.form == REASON_NATIVE && plan) {
+                unsigned char *buffer = scratch + 2 * (size_t)h.diagnostic_stride + TRIAL_MESSAGE;
+                NativeDiagnosticText text = {.data = buffer, .capacity = TRIAL_MESSAGE};
+                native_diagnostic_text(&text, native_reason_packet(other.reason));
+                secondary_reason = buffer;
+                length = text.count;
+            } else {
+                Value legacy = reason_view(other.problem, &other.reason);
+                secondary_reason = data(legacy);
+                length = (size_t)legacy.length;
+            }
             result->secondary = other.tag;
             result->secondary_problem = other.problem;
             result->secondary_line = other.line;
-            result->secondary_length = secondary_reason.length > TRIAL_MESSAGE ? TRIAL_MESSAGE : (unsigned)secondary_reason.length;
-            if (secondary_reason.length > TRIAL_MESSAGE) result->flags |= TRIAL_TRUNCATED;
+            result->secondary_length = length > TRIAL_MESSAGE ? TRIAL_MESSAGE : (unsigned)length;
+            if (length > TRIAL_MESSAGE) result->flags |= TRIAL_TRUNCATED;
             if (other.more) result->flags |= TRIAL_MORE;
         }
     } else result->notes = 0;
@@ -482,8 +521,8 @@ static bool trial_execute(Trial *trial, Entry entry, Launch layout, Machine *mac
                 trial_write(h.output, trial->events, h.events * sizeof(uint64_t)) &&
                 trial_write(h.output, trial->observations, result->observations * sizeof(uint64_t)) &&
                 trial_write(h.output, trial->notes, result->notes) &&
-                trial_write(h.output, data(reason), result->reason) &&
-                trial_write(h.output, data(secondary_reason), result->secondary_length);
+                trial_write(h.output, reason, result->reason) &&
+                trial_write(h.output, secondary_reason, result->secondary_length);
     if (!launch_release(&state) || !sent) return false;
     return !h.probes || !rt_cover_record(targets + h.offset, h.probes, h.output, h.layout);
 }
@@ -495,7 +534,8 @@ static int trial_run(Entry entry, const unsigned char *info, unsigned mode, Laun
     if (header.version != TRIAL_VERSION || header.events > TRIAL_EVENTS || header.site_count > TRIAL_DRAWS ||
         header.slot >= layout.slots || header.offset > header.slot ||
         header.tracing > 1 || (header.tracing && layout.slots - header.slot < 3) ||
-        header.probes > TRIAL_PROBES || header.flags > TRIAL_PROBES || (header.probes && header.flags)) return 125;
+        header.probes > TRIAL_PROBES || header.flags > TRIAL_PROBES || (header.probes && header.flags) ||
+        header.diagnostic_stride > MAX_STACK || header.diagnostic_stride % WHOLE_SLOT_SIZE) return 125;
     unsigned counters = header.slot - header.offset;
     if ((header.flags + 7) / 8 > counters || header.probes + (header.probes + 511) / 512 > counters) return 125;
     bool skip = machine && mode && !(machine->facilities & mode);
@@ -503,6 +543,15 @@ static int trial_run(Entry entry, const unsigned char *info, unsigned mode, Laun
     if (!trial_write(header.output, &ready, sizeof(ready))) return 125;
     if (skip) return 0;
     size_t bytes = sizeof(Trial) + (header.tracing ? (TRIAL_TRACE + 1) * sizeof(uint64_t) + TRIAL_OUTPUT : 0);
+    size_t scratch_offset = (bytes + 15u) & ~(size_t)15u;
+    const NativeDiagnosticPlan *plan = NULL;
+    if (header.diagnostic_stride) {
+        plan = (const NativeDiagnosticPlan *)(const void *)(info + sizeof(header));
+        if (native_diagnostic_bytes(plan->payload_bytes) > header.diagnostic_stride ||
+            plan->secondary_bytes > header.diagnostic_stride ||
+            (plan->register_result && plan->payload_bytes > WHOLE_SLOT_SIZE)) return 125;
+        bytes = scratch_offset + 2 * (size_t)header.diagnostic_stride + 2 * TRIAL_MESSAGE;
+    }
     long space = linux_call(9, 0, (long)bytes, 3, 34, -1, 0);
     if (space <= 0) {
         if (!space) linux_call(11, 0, (long)bytes, 0, 0, 0, 0);
@@ -521,7 +570,8 @@ static int trial_run(Entry entry, const unsigned char *info, unsigned mode, Laun
         if (request.command > TRIAL_MUTATE || request.size > TRIAL_SIZE || request.count > TRIAL_DRAWS ||
             !trial_read(header.input, trial->supplied, request.count * sizeof(TrialDraw)))
             break;
-        if (!trial_execute(trial, entry, layout, machine, targets, resolve)) break;
+        if (!trial_execute(trial, entry, layout, machine, targets, resolve, plan,
+                           plan ? (unsigned char *)trial + scratch_offset : NULL)) break;
     }
     targets[header.slot] = 0;
     if (header.tracing) targets[header.slot + 1] = targets[header.slot + 2] = 0;

@@ -134,12 +134,12 @@ static int sim_inner(State *s, Value *result, Value *args) {
     s->frame = &frame;
     s->line = 1000 + (unsigned)value;
     Trial *trial = (Trial *)s->targets[SLOT];
-    sim_sleep(s, 0, *trial_clock(trial) + (value % 7 + 1));
+    rt_sim_sleep(s, 0, *trial_clock(trial) + (value % 7 + 1));
     assert(s->frame == &frame && s->line == 1000 + (unsigned)value);
     assert(!allocate_value(s, result, 1, LIST | I32));
     Value item = number(value * 3);
     assert(!rt_append(s, result, &item, NULL, LIST | I32));
-    sim_point(s, 1);
+    rt_sim_point(s, 1);
     assert(s->frame == &frame && s->line == 1000 + (unsigned)value);
     s->frame = NULL;
     return OK;
@@ -167,14 +167,14 @@ static int sim_outer(State *s, Value *result, Value *args) {
 }
 
 static int sim_word_pair(State *s, uint64_t *out, const uint64_t *args) {
-    sim_point(s, 1);
+    rt_sim_point(s, 1);
     out[0] = args[0] + args[1];
     out[1] = args[0] * args[1];
     return OK;
 }
 
 static int sim_word_single(State *s, uint64_t *out, const uint64_t *args) {
-    sim_point(s, 1);
+    rt_sim_point(s, 1);
     *out = *args * 3;
     return OK;
 }
@@ -182,7 +182,7 @@ static int sim_word_single(State *s, uint64_t *out, const uint64_t *args) {
 static int sim_word_void(State *s, uint64_t *out, const uint64_t *args) {
     (void)out;
     assert(args[0] == 7);
-    sim_point(s, 1);
+    rt_sim_point(s, 1);
     return OK;
 }
 
@@ -199,7 +199,7 @@ static int sim_word_owned_text(State *s, uint64_t *out, const uint64_t *args) {
     __builtin_memcpy(header, &length, TEXT_PREFIX);
     for (size_t j = 0; j < length; ++j) whole_text_chars(header)[j] = (unsigned char)('a' + j % 26);
     *out = (uintptr_t)header;
-    sim_point(s, 1);
+    rt_sim_point(s, 1);
     return *args >> 63 ? failure(s, E_LONG) : OK;
 }
 
