@@ -33,16 +33,18 @@ static void follow(Worklist *work, Instance *caller, Instance *target, bool acti
     target->reachable |= live;
     target->retained |= caller->retained;
     target->used |= caller->used;
-    if (!target->no_calls) enqueue(work, target);
+    if (!target->no_calls || target->resources) enqueue(work, target);
 }
 
 static void reachability(Program *p, Worklist *work) {
     for (Instance *i = p->instances; i; i = i->next)
-        if (!i->no_calls && (i->reachable || i->retained || i->used)) enqueue(work, i);
+        if ((!i->no_calls || i->resources) && (i->reachable || i->retained || i->used)) enqueue(work, i);
     while (work->head != work->tail) {
         Instance *caller = pop(work);
-        for (Resource *r = caller->resources; r; r = r->next)
+        for (Resource *r = caller->resources; r; r = r->next) {
             if (r->cleanup) follow(work, caller, r->cleanup, true);
+            else if (r->dead_cleanup) follow(work, caller, r->dead_cleanup, false);
+        }
         for (Instruction *op = caller->first; op; op = op->next) {
             if (joins_workers(op) || op->op == SCHED_CLOSE || op->op == TASK_AWAIT) continue;
             for (size_t j = 0; j < target_count(op); ++j) follow(work, caller, target_at(op, j), !op->inactive);

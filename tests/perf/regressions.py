@@ -79,6 +79,20 @@ noinline visit(int n) {
 }
 print(visit(read_int(stdin)))
 """, f"{sum(len(str(i)) for i in range(1, loops+1))}\n".encode(), f"{loops}\n".encode()),
+        "native-dead-failure-duty": Case("""
+linear(close,fail=rollback) struct Ticket { int id }
+close(Ticket ticket) { _ = destruct ticket }
+rollback(Ticket ticket) { _ = destruct ticket; panic("unexpected cleanup") }
+noinline visit(int n) {
+    t=Ticket(n)
+    close(t)
+    return n+1
+}
+n=read_int(stdin)
+int64 total=0
+for i in 1..n { total+=(int64)visit(i) }
+print(total)
+""", f"{loops*(loops+3)//2}\n".encode(), f"{loops}\n".encode()),
         "native-cfg-snapshot-copy": Case(f"""
 xs=[1,2,3,4]
 int64 total=0

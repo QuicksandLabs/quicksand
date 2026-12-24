@@ -219,7 +219,7 @@ struct Resource {
     Record *record;
     int slot, flag;
     bool destroyer_input;
-    Instance *cleanup;
+    Instance *cleanup, *dead_cleanup;
     Resource *next;
 };
 

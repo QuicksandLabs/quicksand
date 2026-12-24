@@ -1399,6 +1399,47 @@ static void leaving(Resource *r, Token *t, bool failure) {
           failure && !r->destroyer_input ? " or provide fail=" : "");
 }
 
+static void prune_dead_cleanup(Graph *g, Instance *fn) {
+    Resource *first = fn->resources;
+    while (first && !first->cleanup) first = first->next;
+    if (!first) return;
+    Paths paths = new_paths(g);
+    size_t bytes = sizeof(unsigned) * (size_t)paths.length;
+    size_t steps = 0;
+    for (Resource *r = first; r; r = r->next) {
+        if (!r->cleanup) continue;
+        if ((steps += paths.length) > 50000000)
+            error(r->name, "linear cleanup analysis limit reached, split the function");
+        memset(paths.seen, 0, bytes);
+        for (int j = 0; j < paths.length; ++j) {
+            Instruction *op = g->code[j];
+            if (op->op == ACQUIRE && op->resource == r && !op->inactive)
+                follow(&paths, j + 1, 1);
+        }
+        bool needed = false;
+        while (paths.count) {
+            int pc = paths.queue[--paths.count];
+            paths.pending[pc] = 0;
+            Instruction *op = g->code[pc];
+            if (op->op == CONSUME && op->resource == r) continue;
+            if (op->reasons || target_count(op) || op->op == PROPAGATE || op->op == FAIL ||
+                op->op == SCHED_CLOSE || op->op == GROUP_EXIT || op->op == UNWIND_DUTIES) {
+                needed = true;
+                while (paths.count) paths.pending[paths.queue[--paths.count]] = 0;
+                break;
+            }
+            if (op->target && op->op != LABEL && op->direction != ONLY_NEXT)
+                follow(&paths, g->blocks[op->target->block].begin, 1);
+            if (op->direction != ONLY_JUMP && falls_through(op->op))
+                follow(&paths, pc + 1, 1);
+        }
+        if (!needed) {
+            r->dead_cleanup = r->cleanup;
+            r->cleanup = NULL;
+        }
+    }
+}
+
 static void duties(Graph *g, Instance *fn, bool pending) {
     if (!fn->resources) return;
     Paths paths = new_paths(g);
@@ -2083,6 +2124,7 @@ void check_flow(Instance *fn) {
         for (Instruction *op = fn->first; op; op = op->next)
             if (op->op == GROUP_ADD && !op->inactive) op->group->active = true;
     }
+    prune_dead_cleanup(&g, fn);
     if (fn->resources || g.outputs) {
         fn->graph = allocate(sizeof(Graph));
         *fn->graph = g;

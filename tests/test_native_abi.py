@@ -185,6 +185,32 @@ match attempt(n) {
         self.reject(fallible.replace('panic("cleanup")', 'panic(Bad(id))'),
                     "typed outcome from a failure destroyer")
 
+    def test_dead_failure_destroyer_does_not_change_declared_outcomes(self):
+        source = """linear(close,fail=rollback) struct Ticket { int id }
+close(Ticket t) { _ = destruct t }
+rollback(Ticket t) { _ = destruct t; panic("cleanup") }
+struct Bad { int code }
+noinline int err(Bad) attempt(int n) {
+    t=Ticket(n)
+    close(t)
+    if n<0 { return err(Bad(n)) }
+    return n
+}
+match attempt(read_int(stdin)) {
+    ok(v)=>print(v)
+    err(Bad b)=>print(b.code)
+}
+"""
+        self.source(source)
+        for value in (b"-3\n", b"9\n"):
+            self.assertEqual(self.command("run", stdin=value).stdout, value)
+        listing = self.command("build", "--asm", "--no-cache", "-Werror").stdout
+        self.assertNotIn(b"<rt_track>", listing)
+        self.assertNotIn(b"<rollback>", listing)
+        (self.work / "main").unlink()
+        self.reject(source.replace("    close(t)\n    if n<0", "    if n<0").replace(
+            "    return n\n", "    close(t)\n    return n\n"), "undeclared outcome")
+
     def test_unhandled_typed_outcomes_report_native_payload_fields(self):
         self.source("""struct BadOffset { int offset; uint8 code }
 int err(BadOffset) fail(int n) {
