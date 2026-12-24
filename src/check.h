@@ -102,7 +102,7 @@ typedef struct TextViewRead {
 
 typedef struct Loop {
     Label *step, *end;
-    int carried[2], source;
+    int carried[2], source, remaining;
     Node *node;
     Variable *scope, *key, *object;
     Node *field;
