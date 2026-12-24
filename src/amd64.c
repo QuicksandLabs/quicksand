@@ -2168,11 +2168,14 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (op->op == SET && string(instruction_type(op->imm)) && text_home == TEXT_HOME_OWNED) {
         location(e, op->token);
         runtime_scalar_context(e, op, op->a, op->b);
-        address(e, SI, op->dst);
+        if (unique_text) whole_text_pointer(e, SI, op->dst);
+        else address(e, SI, op->dst);
         load_constant(e, 8, (unsigned)op->imm & RELATIVE);
         Type type = unqualified(instruction_type(op->imm));
-        invoke_helper(e, op, type == UTF16 ? rt_set_whole_text16 : type == UTF8 ? rt_set_whole_utf8 :
-                             type == ASCII ? rt_set_whole_ascii : rt_set_whole_text);
+        invoke_helper(e, op, type == UTF16 ? (unique_text ? rt_set_unique_whole_text16 : rt_set_whole_text16) :
+                             type == UTF8 ? (unique_text ? rt_set_unique_whole_utf8 : rt_set_whole_utf8) :
+                             type == ASCII ? (unique_text ? rt_set_unique_whole_ascii : rt_set_whole_ascii) :
+                             (unique_text ? rt_set_unique_whole_text : rt_set_whole_text));
         check(e, op->target);
         return;
     }

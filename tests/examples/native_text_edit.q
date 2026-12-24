@@ -1,6 +1,6 @@
 // TARGETS: x86-64
-// CHECK: <rt_set_whole_text>
-// CHECK: <rt_set_whole_text16>
+// CHECK: <rt_set_unique_whole_text>
+// CHECK: <rt_set_unique_whole_text16>
 noinline edit(str a, str b) {
     mutable(str) text = a + b
     text[1] = 90

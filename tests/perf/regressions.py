@@ -473,6 +473,24 @@ for i in 1..{loops} {{ xs.append("abc") }}
 print(xs.len())
 print(xs.join(","))
 """, (f"{loops}\n" + ",".join(["abc"]*loops) + "\n").encode()),
+        "native-unique-text-edit": Case(f"""
+text=read_line(stdin)
+tainted int total=0
+for i in 1..{loops} {{
+    text[0]=(uint8)(65+(i&1))
+    total+=text[0]
+}}
+print(total)
+""",f"{65*loops+(loops+1)//2}\n".encode(),b"abc\n"),
+        "native-unique-wide-edit": Case(f"""
+text=utf16(read_line(stdin))
+tainted int total=0
+for i in 1..{loops} {{
+    text[0]=(uint16)(65+(i&1))
+    total+=text[0]
+}}
+print(total)
+""",f"{65*loops+(loops+1)//2}\n".encode(),b"abc\n"),
         "native-view-piece-copy": Case(f"""
 text=read_line(stdin)
 view=text[1:-1]

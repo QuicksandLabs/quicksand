@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "text_edit_api.h"
 #include "header_list_api.h"
 #include "nested_list_api.h"
 #include "task_reason.h"
@@ -1424,7 +1425,43 @@ static void native_text_edits(State *s) {
         rt_drop_whole_text(&header);
         rt_drop_whole_text(&alias);
         assert(!s->heap);
+
+        int (*unique_copy)(State *, unsigned char **, const unsigned char *, size_t) =
+            width == 1 ? rt_unique_clone_native_text : rt_unique_clone_native_text16;
+        int (*unique_edit)(State *, unsigned char *, uint64_t, uint64_t, unsigned) =
+            width == 1 ? rt_set_unique_whole_utf8 : rt_set_unique_whole_text16;
+        assert(!unique_copy(s, &header, input, 4));
+        Allocation *owner = whole_text_owner(header);
+        owner->references = 29; // Unique edits must not read a reference count.
+        used = s->heap;
+        *heap_limit(s) = used;
+        assert(unique_edit(s, header, 'x', 4, flags) == PANIC && s->problem == P_INDEX);
+        rt_catch(s, NULL);
+        assert(unique_edit(s, header, 'x', 1, flags) == ERROR && s->problem == E_ENCODING);
+        rt_catch(s, NULL);
+        assert(!memcmp(whole_text_chars(header), input, 4 * width));
+        assert(unique_edit(s, header, 'x', 0, flags) == OK);
+        assert(unique_edit(s, header, 'Z', UINT64_MAX, flags | RELATIVE) == OK);
+        assert(unique_edit(s, header, width == 1 ? 0xaa : 0xde01, 2, flags) == OK);
+        assert(whole_text_owner(header) == owner && owner->references == 29 && s->heap == used);
+        assert(whole_text_chars(header)[0] == 'x' && whole_text_chars(header)[3 * width] == 'Z');
+        assert(width == 2 ? !read_unit16(whole_text_chars(header) + 8) : !whole_text_chars(header)[4]);
+        *heap_limit(s) = limit;
+        rt_drop_unique_whole_text(&header);
+        assert(!s->heap);
     }
+    assert(!rt_unique_clone_native_text(s, &ascii, (const unsigned char *)"abc", 3));
+    size_t limit = *heap_limit(s), used = s->heap;
+    whole_text_owner(ascii)->references = 23;
+    *heap_limit(s) = used;
+    assert(rt_set_unique_whole_ascii(s, ascii, 128, 1, 0) == ERROR && s->problem == E_ENCODING);
+    rt_catch(s, NULL);
+    assert(whole_text_chars(ascii)[1] == 'b');
+    assert(rt_set_unique_whole_text(s, ascii, 128, 1, 0) == OK);
+    assert(whole_text_chars(ascii)[1] == 128 && whole_text_owner(ascii)->references == 23 && s->heap == used);
+    *heap_limit(s) = limit;
+    rt_drop_unique_whole_text(&ascii);
+    assert(!s->heap);
 }
 
 static void native_reversals(State *s) {

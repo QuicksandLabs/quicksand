@@ -1299,8 +1299,10 @@ consume()
 """)
         self.assertEqual(self.command("run", stdin=b"abc\n").stdout, b"aZc\naZY\n")
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertIn(b"<rt_set_whole_text>", listing)
-        self.assertIn(b"<rt_set_whole_text16>", listing)
+        self.assertIn(b"<rt_set_unique_whole_text>", listing)
+        self.assertIn(b"<rt_set_unique_whole_text16>", listing)
+        self.assertNotIn(b"<rt_set_whole_text>", listing)
+        self.assertNotIn(b"<rt_set_whole_text16>", listing)
         self.assertNotIn(b"<rt_text_set>", listing)
         self.assertNotIn(b"<rt_set16>", listing)
 

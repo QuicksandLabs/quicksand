@@ -467,6 +467,36 @@ print(saved,rev,up,text)
         for symbol in (b"<rt_get_view_list>",b"<rt_clone>",b"<rt_case>",b"<rt_reversed>",b"<rt_drop>"):
             self.assertNotIn(symbol,asm)
 
+    def test_explicit_piece_copy_can_be_edited_without_runtime_sharing(self):
+        self.source("""
+text=read_line(stdin)
+view=text[1:-1]
+parts=view.split(",")
+owned=copy(parts[0])
+owned[0]=90
+print(owned,parts[0])
+""")
+        self.assertEqual(self.command("run",stdin=b"xabc,defy\n").stdout,b"Zbc abc\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_unique_clone_native_text>",asm)
+        self.assertIn(b"<rt_set_unique_whole_text>",asm)
+        self.assertNotIn(b"<rt_set_whole_text>",asm)
+        self.assertNotIn(b"<rt_get_view_list>",asm)
+        self.source("""
+text=utf16(read_line(stdin))
+view=text[1:-1]
+parts=view.split(utf16(","))
+owned=copy(parts[0])
+owned[0]=90
+print(owned,parts[0])
+""")
+        self.assertEqual(self.command("run",stdin="xabc,defy\n".encode()).stdout,b"Zbc abc\n")
+        asm=self.command("build","--no-cache","--asm").stdout
+        self.assertIn(b"<rt_unique_clone_native_text16>",asm)
+        self.assertIn(b"<rt_set_unique_whole_text16>",asm)
+        self.assertNotIn(b"<rt_set_whole_text16>",asm)
+        self.assertNotIn(b"<rt_get_view_list>",asm)
+
     def test_text_transform_result_layout_does_not_require_a_native_source(self):
         self.source("""
 dataclass A { str text }

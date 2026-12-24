@@ -7480,7 +7480,7 @@ static void unique_whole_text_homes(Instance *fn, size_t budget) {
         bool view = a && text_view_shape(op) && fn->storage[op->dst].text_home == TEXT_HOME_SPAN;
         bool pieces = a && view_list_producer(fn, op) && fn->storage[op->dst].view_list_home &&
                       fn->storage[op->dst].view_list_borrowed_source;
-        if ((read && !dst) || view || pieces ||
+        if ((read && !dst) || view || pieces || (dst && native_text_edit(fn, op)) ||
             (a && (op->op == APPEND || op->op == SET) && fn->storage[op->dst].header_list_home) ||
             (op->op == INSERT && fn->storage[op->dst].header_list_home && local_whole_owner(fn, op->b))) continue;
         // Direct typed text arguments borrow their source. A separately
@@ -8739,6 +8739,20 @@ void assign_storage(Instance *fn, Program *program) {
     if (program->arch == ARCH_AMD64 && !program->coverage && !program->testing) {
         whole_text_borrow_homes(fn);
         unique_whole_text_homes(fn, program->proof_budget);
+        unsigned kept = 0;
+        bool removed = false;
+        for (Instruction *op = fn->first; op; op = op->next) {
+            if (native_text_edit(fn, op) && fn->storage[op->dst].text_home == TEXT_HOME_OWNED &&
+                fn->storage[op->dst].unique_owner) {
+                removed |= (op->reasons & (1u << E_MEMORY)) != 0;
+                op->discharged |= op->reasons & (1u << E_MEMORY);
+                op->reasons &= ~(1u << E_MEMORY);
+                if (!op->reasons) op->target = NULL;
+            }
+            kept |= op->reasons & ~op->handled;
+        }
+        if (removed && !(kept & (1u << E_MEMORY)) && !fn->resources && !fn->needs_cleanup)
+            fn->reason_mask &= ~(1u << E_MEMORY);
     }
     for (Instruction *op = fn->first; op; op = op->next) {
         int source = nested_list_store_operand(op);

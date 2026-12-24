@@ -1,6 +1,7 @@
-#include "runtime.h"
+#include "text_edit_api.h"
 #include "slice_layout.h"
 #include "text_edit.h"
+#include "scalar_cell.h"
 
 int compare_value(Type t, Value a, Value b) {
     if (!sequence(t)) return compare_numbers(t, a.bits, b.bits);
@@ -351,44 +352,65 @@ int rt_set16(State *s, Value *base, Value *value, Value *index, unsigned flags) 
     return OK;
 }
 
-static inline __attribute__((always_inline)) int set_whole_byte(State *s, unsigned char **header, uint64_t value, uint64_t index, unsigned flags, Type type) {
-    size_t length = whole_text_length(*header);
-    int64_t pos = signed_bits(index + (flags & RELATIVE ? length : 0));
-    if (pos < 0 || (uint64_t)pos >= length) return failure(s, P_INDEX);
-    unsigned char *chars = whole_text_chars(*header);
+/* The borrowed address of a unique owner is sufficient for a fixed-
+   length edit. Only the legacy shared lane may replace its allocation. */
+static inline __attribute__((always_inline)) int set_whole_byte(State *s, unsigned char *current, unsigned char **shared,
+        uint64_t value, uint64_t index, unsigned flags, Type type) {
+    size_t length = whole_text_length(current);
+    uint32_t pos;
+    if (!scalar_mutation_index((uint32_t)length, index, flags & RELATIVE, false, &pos))
+        return failure(s, P_INDEX);
+    unsigned char *chars = whole_text_chars(current);
     unsigned char byte = (unsigned char)value;
     if (chars[pos] == byte) return OK;
     if ((type == ASCII && byte >= 128) ||
         (type == UTF8 && !utf8_edit_span(chars, (int64_t)length, 1, pos, byte)))
         return failure(s, E_ENCODING);
-    if (!reserve_whole_text(s, header, length, length)) return failure(s, E_MEMORY);
-    whole_text_chars(*header)[pos] = byte;
+    if (shared) {
+        if (!reserve_whole_text(s, shared, length, length)) return failure(s, E_MEMORY);
+        chars = whole_text_chars(*shared);
+    }
+    chars[pos] = byte;
     return OK;
 }
 
-int rt_set_whole_text(State *s, unsigned char **header, uint64_t value, uint64_t index, unsigned flags) {
-    return set_whole_byte(s, header, value, index, flags, STR);
+#define SET_WHOLE_BYTE(name, unique_name, type) \
+int name(State *s, unsigned char **header, uint64_t value, uint64_t index, unsigned flags) { \
+    return set_whole_byte(s, *header, header, value, index, flags, type); \
+} \
+int unique_name(State *s, unsigned char *header, uint64_t value, uint64_t index, unsigned flags) { \
+    return set_whole_byte(s, header, NULL, value, index, flags, type); \
 }
+SET_WHOLE_BYTE(rt_set_whole_text, rt_set_unique_whole_text, STR)
+SET_WHOLE_BYTE(rt_set_whole_ascii, rt_set_unique_whole_ascii, ASCII)
+SET_WHOLE_BYTE(rt_set_whole_utf8, rt_set_unique_whole_utf8, UTF8)
+#undef SET_WHOLE_BYTE
 
-int rt_set_whole_ascii(State *s, unsigned char **header, uint64_t value, uint64_t index, unsigned flags) {
-    return set_whole_byte(s, header, value, index, flags, ASCII);
-}
-
-int rt_set_whole_utf8(State *s, unsigned char **header, uint64_t value, uint64_t index, unsigned flags) {
-    return set_whole_byte(s, header, value, index, flags, UTF8);
-}
-
-int rt_set_whole_text16(State *s, unsigned char **header, uint64_t value, uint64_t index, unsigned flags) {
-    size_t length = whole_text_length(*header);
-    int64_t pos = signed_bits(index + (flags & RELATIVE ? length : 0));
-    if (pos < 0 || (uint64_t)pos >= length) return failure(s, P_INDEX);
-    uint16_t existing = read_unit16(whole_text_chars(*header) + pos * 2);
+static inline __attribute__((always_inline)) int set_whole_wide(State *s, unsigned char *current, unsigned char **shared,
+        uint64_t value, uint64_t index, unsigned flags) {
+    size_t length = whole_text_length(current);
+    uint32_t pos;
+    if (!scalar_mutation_index((uint32_t)length, index, flags & RELATIVE, false, &pos))
+        return failure(s, P_INDEX);
+    unsigned char *chars = whole_text_chars(current);
+    uint16_t existing = read_unit16(chars + pos * 2);
     uint16_t next = (uint16_t)value;
     if (existing == next) return OK;
     if (!utf16_edit_unit(existing, next)) return failure(s, E_ENCODING);
-    if (!reserve_whole_text16(s, header, length, length)) return failure(s, E_MEMORY);
-    store_unit16(whole_text_chars(*header) + pos * 2, next);
+    if (shared) {
+        if (!reserve_whole_text16(s, shared, length, length)) return failure(s, E_MEMORY);
+        chars = whole_text_chars(*shared);
+    }
+    store_unit16(chars + pos * 2, next);
     return OK;
+}
+
+int rt_set_whole_text16(State *s, unsigned char **header, uint64_t value, uint64_t index, unsigned flags) {
+    return set_whole_wide(s, *header, header, value, index, flags);
+}
+
+int rt_set_unique_whole_text16(State *s, unsigned char *header, uint64_t value, uint64_t index, unsigned flags) {
+    return set_whole_wide(s, header, NULL, value, index, flags);
 }
 
 static bool boundary(Value text, int64_t pos) {
