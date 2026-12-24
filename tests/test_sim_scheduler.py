@@ -249,6 +249,23 @@ sim "native owned worker packets" (runs=25,sched=Sim(threads=4)) {
         self.assertEqual(detail["outcome"]["matches"],25)
         self.assertEqual(detail["scheduling"]["status"],"matched")
 
+    def test_native_typed_outcomes_inside_simulated_workers(self):
+        self.source("""struct Bad { int code }
+noinline int err(Bad) fail(int n) {if n<0 {return err(Bad(n))};return n}
+noinline worker(int n) {return match fail(n) {ok(v)=>v;err(Bad e)=>e.code+10}}
+sim "typed workers" (runs=25,sched=Sim(threads=4)) {
+    a=spawn worker(-3)
+    b=thread.start(worker,7)
+    assert await a==7
+    assert join(b)==7
+}
+""")
+        data, _ = self.report("--seed=1", "--no-cache")
+        detail = data["search"][0]["determinism"]
+        self.assertEqual(detail["outcome"]["matches"], 25)
+        self.assertEqual(detail["control"]["status"], "matched")
+        self.assertEqual(detail["scheduling"]["status"], "matched")
+
     def test_worker_handles_share_simulated_time_and_ownership(self):
         self.source("""worker(int i) { sleep(1ms); return clock.now(),str(i) }
 nested(int i) { t=thread.start(worker,i,core=1); return join(t) }

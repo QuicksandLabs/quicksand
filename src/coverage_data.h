@@ -24,8 +24,15 @@ typedef struct {
 } Observation;
 
 typedef struct {
+    uint16_t tag;
+    unsigned counter;
+} TypedProbe;
+
+typedef struct {
     unsigned line, before, after, entering, reasons, first;
     unsigned relation;
+    TypedProbe *typed;
+    size_t typed_count;
     bool conditional;
 } Probe;
 

@@ -87,6 +87,71 @@ class Coverage(CompilerCase):
             self.assertRegex(row["span"], r"^main\.q@[0-9]+-[0-9]+$")
             self.assertRegex(row["identity"], r"^[0-9a-f]{64}$")
 
+    def test_native_typed_outcome_alternatives_are_counted_separately(self):
+        self.source("""struct Bad { int code }
+struct Wide { int64 code; int64 extra }
+noinline int? err(Bad | Wide) produce(int n) {
+    if n<0 {return err(Bad(n))}
+    if n==0 {return err(Wide(17,123456789))}
+    if n==2 {return none}
+    return n
+}
+noinline int? err(Wide | Bad) relay(int n) {return produce(n)}
+noinline int panic(Bad) fail(int n) { if n<0 {return panic(Bad(n))}; return n }
+test "typed" {
+    for n in -1..3 {
+        match relay(n) {
+            ok(v)=>assert v==n
+            err(Bad e)=>assert e.code==-1
+            err(Wide e)=>assert e.code==17 && e.extra==123456789
+            none=>assert n==2
+        }
+        match fail(n) {ok(v)=>assert v==n;panic(Bad e)=>assert e.code==-1}
+    }
+}
+""")
+        report = self.report("--no-cache")
+        observed = {(r["name"], r["kind"], r["outcome"]): r["hits"]
+                    for r in report["coverage"] if "Bad" in r["outcome"] or "Wide" in r["outcome"]}
+        self.assertEqual(observed, {
+            ("typed", "call", "err.Bad"): 1,
+            ("typed", "call", "err.Wide"): 1,
+            ("typed", "call", "panic.Bad"): 1,
+            ("typed", "handler", "matched err.Bad"): 1,
+            ("typed", "handler", "skipped err.Bad"): 2,
+            ("typed", "handler", "matched err.Wide"): 1,
+            ("typed", "handler", "skipped err.Wide"): 1,
+            ("typed", "handler", "matched panic.Bad"): 1,
+            ("typed", "handler", "skipped panic.Bad"): 0,
+            ("relay", "call", "err.Bad"): 1,
+            ("relay", "call", "err.Wide"): 1,
+            ("produce", "check", "err.Bad"): 1,
+            ("produce", "check", "err.Wide"): 1,
+            ("fail", "check", "panic.Bad"): 1,
+        })
+        self.assertFalse(any(r["outcome"] in ("err.str", "panic.str") for r in report["coverage"]))
+        self.assertEqual(report, self.report())
+
+    def test_typed_and_legacy_custom_outcomes_have_distinct_counters(self):
+        self.source("""struct Bad { int code }
+noinline mixed(int n) {
+    if n<0 {return err(Bad(n))}
+    if n==0 {return err("legacy")}
+    return n
+}
+test "mixed" {
+    for n in -1..1 {
+        match mixed(n) {err(Bad e)=>assert e.code==-1;err(_)=>assert n==0;ok(v)=>assert v==1}
+    }
+}
+""")
+        report = self.report("--no-cache")
+        calls = {(r["outcome"], r["hits"]) for r in report["coverage"] if r["kind"] == "call"}
+        self.assertEqual(calls, {("ok", 1), ("err.Bad", 1), ("err.str", 1)})
+        checks = [(r["line"], r["outcome"], r["hits"]) for r in report["coverage"]
+                  if r["kind"] == "check" and r["outcome"].startswith("err.")]
+        self.assertEqual(checks, [(3, "err.Bad", 1), (4, "err.str", 1)])
+
     def test_cold_cached_uncached_and_job_determinism(self):
         first = self.report("-j1")
         self.assertEqual(first, self.report("-j4"))

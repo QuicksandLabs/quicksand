@@ -104,7 +104,7 @@ static void add_outcome_alternative(OutcomeRow *row, OutcomeAlternative item) {
 }
 
 static bool note_typed_outcome(Check *s, Token *site, OutcomeAlternative item) {
-    if (s->program->arch != ARCH_AMD64 || s->program->coverage ||
+    if (s->program->arch != ARCH_AMD64 ||
         !plain_outcome_payload(item.payload) || item.payload < 256)
         unsupported(site, "native outcome payload outside plain records on x86-64");
     add_outcome_alternative(&s->instance->outcome_active, item);

@@ -158,7 +158,7 @@ Instruction *cover_before(Encoder *e, Instruction *op) {
         return op;
     }
     counters(e, probe->line, probe->conditional ? 0 : probe->before, probe->entering);
-    if ((!probe->reasons && !probe->conditional) || op->op == LABEL) return op;
+    if ((!probe->reasons && !probe->typed_count && !probe->conditional) || op->op == LABEL) return op;
     CoverExit *exit = allocate(sizeof(CoverExit));
     exit->destination = op->target;
     exit->probe = probe;
@@ -187,6 +187,19 @@ void cover_exits(Encoder *e) {
         }
         save_state(e);
         Label *done = allocate(sizeof(Label));
+        for (size_t j = 0; j < exit->probe->typed_count; ++j) {
+            TypedProbe item = exit->probe->typed[j];
+            Label *other = allocate(sizeof(Label));
+            encode(e, 0x66, 0x81);
+            frame_bytes(e, 7, e->function->outcome_tag_offset + (e->frame_base == SP ? 16 : 0));
+            byte(e, item.tag);
+            byte(e, item.tag >> 8);
+            branch(e, 0x85, other);
+            encode(e, 0x48, 0x8b, 0x40, TARGETS_OFFSET);
+            increment(e, item.counter);
+            branch(e, 0, done);
+            mark(e, other);
+        }
         unsigned index = exit->probe->first;
         for (unsigned mask = exit->probe->reasons; mask; mask &= mask - 1) {
             Label *other = allocate(sizeof(Label));

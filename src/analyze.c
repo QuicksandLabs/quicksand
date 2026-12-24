@@ -480,7 +480,7 @@ static void check_outcomes(Program *program) {
 }
 
 static void prepare_instance(Program *program, Instance *i) {
-    if (typed_outcome_body(i) && (program->arch != ARCH_AMD64 || program->coverage ||
+    if (typed_outcome_body(i) && (program->arch != ARCH_AMD64 ||
         i->resources || i->needs_cleanup || i->pin_slots || i->thread_entry || i->external_variant ||
         i->function->inlining == INLINE_CALL))
         unsupported(i->function->name, "typed outcome in this target or constrained frame");
