@@ -590,7 +590,8 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
     s->clause_remaining = NULL;
     Loop loop = {.step = label(), .end = label(), .node = consumer ? consumer : output, .outer = s->loop,
                  .scope = s->vars, .path = path, .clause = s->clause_loop,
-                 .entry_clock = s->write_clock, .carried = {range ? index.slot : 0, range ? limit.slot : 0}};
+                 .entry_clock = s->write_clock, .carried = {table || reverse ? 0 : index.slot, table || reverse ? 0 : limit.slot},
+                 .source = range ? -1 : table || reverse ? 0 : base.slot};
     s->clause_loop = false;
     Label *source_step = consumer && consumer->invariants ? label() : loop.step;
     s->loop = &loop;
@@ -750,7 +751,7 @@ static Ref iteration(Check *s, Node *n, Type expected, bool materialize) {
         jump(s, t, IF_TRUE, limit.slot, start);
     } else if (reverse) {
         branch_if(s, t, GT, index, limit, start);
-    } else if (!range && stable && read_only_iteration(end->next, entry, base, index)) {
+    } else if (!range && stable && !s->resumable && read_only_iteration(end->next, entry, base, index)) {
         begin->op = ITER_BEGIN;
         begin->a = base.slot;
         if (string(base.type)) begin->imm = base.type;
