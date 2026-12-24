@@ -2110,7 +2110,7 @@ print(measure("abc","defg",false),measure("abc","defg",true))
         self.source(escaped.replace("return view", "return copy(view)"))
         self.assertEqual(self.command("run").stdout, b"bcdefg fgabc\n")
 
-    def test_native_trim_borrowed_retained_and_explicit_sets(self):
+    def test_native_trim_borrowed_and_explicit_sets(self):
         self.source("""
 noinline cut(tainted str line) {
     wide = utf16(line)
@@ -2130,6 +2130,8 @@ consume()
         listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertIn(b"<rt_trim_native16>", listing)
         self.assertIn(b"<rt_trim_set_native16>", listing)
+        self.assertNotIn(b"<rt_keep_trimmed_whole>", listing)
+        self.assertNotIn(b"<rt_drop_slice>", listing)
         self.assertTextHelper(b"<rt_clone_native_text16>", listing)
         self.assertNotIn(b"<rt_strip16>", listing)
         self.assertEqual(self.command("run", stdin="　x𐐨y \n".encode()).stdout,
@@ -2150,9 +2152,33 @@ consume(" ","hé ")
 """)
         listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertIn(b"<rt_trim_native8>", listing)
+        self.assertIn(b"<rt_unique_extend_whole>", listing)
+        self.assertNotIn(b"<rt_keep_trimmed_whole>", listing)
+        self.assertNotIn(b"<rt_drop_slice>", listing)
         self.assertTextHelper(b"<rt_clone_native_text>", listing)
         self.assertEqual(self.command("run").stdout,
                          "hé| hé !\n hé !\n".encode())
+
+    def test_independent_subviews_use_separate_owner_generations(self):
+        source = """noinline inspect(str a,str b) {
+    mut growable(str) text=a+b
+    let left=text[1:]
+    let n=left.len()
+    text+="!"
+    let right=text[2:]
+    print(n,right)
+}
+inspect("ab","cd")
+"""
+        self.source(source)
+        self.assertEqual(self.command("run").stdout,b"3 cd!\n")
+        listing=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_unique_extend_whole>",listing)
+        self.assertIn(b"<rt_view_text_span>",listing)
+        self.assertNotIn(b"<rt_view_text_owned_whole>",listing)
+        self.assertNotIn(b"<rt_drop_slice>",listing)
+        (self.work / "main").unlink(missing_ok=True)
+        self.reject(source.replace("print(n,right)","print(n,left,right)"),"cannot be used after its source")
 
     def test_native_validation_keeps_alias_and_case_layout(self):
         self.source("""

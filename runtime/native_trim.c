@@ -20,18 +20,3 @@ TextBytes rt_trim_set_native##suffix(const unsigned char *data, size_t length, \
 NATIVE_TRIM(_byte, 1, STR, trim_default_byte)
 NATIVE_TRIM(8, 1, UTF8, trim_default8)
 NATIVE_TRIM(16, 2, UTF16, trim_default16)
-
-static inline void keep_trimmed(PackedSlice *dst, Allocation *owner, uintptr_t address, size_t length) {
-    uint32_t offset = owner ? (uint32_t)(address - (uintptr_t)owner->data) : 0;
-    retain_reference(owner);
-    rt_drop_slice(dst);
-    *dst = (PackedSlice){owner, (uint32_t)length, offset};
-}
-
-void rt_keep_trimmed_whole(PackedSlice *dst, unsigned char *header, uintptr_t address, size_t length) {
-    keep_trimmed(dst, whole_text_owner(header), address, length);
-}
-
-void rt_keep_trimmed_slice(PackedSlice *dst, const PackedSlice *source, uintptr_t address, size_t length) {
-    keep_trimmed(dst, source->allocation, address, length);
-}

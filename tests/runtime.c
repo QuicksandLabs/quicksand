@@ -1331,23 +1331,22 @@ static void native_trims(State *s) {
     span = rt_trim_native8(unicode, sizeof(unicode), RSTRIP);
     assert(span.address == (uintptr_t)unicode && span.length == 9);
     unsigned char *owner = NULL;
-    assert(rt_transcode_native(s, &owner, unicode, sizeof(unicode), UTF16) == OK);
+    assert(rt_unique_transcode_native(s, &owner, unicode, sizeof(unicode), UTF16) == OK);
     size_t used = s->heap;
     span = rt_trim_native16(whole_text_chars(owner), whole_text_length(owner), STRIP);
     assert(span.address == (uintptr_t)whole_text_chars(owner) + 2 && span.length == 4);
-    PackedSlice saved = {0};
-    rt_keep_trimmed_whole(&saved, owner, span.address, span.length);
-    assert(s->heap == used && saved.length == 4 && saved.offset == TEXT_PREFIX + 2);
-    const unsigned char *inner = saved.allocation->data + saved.offset;
+    assert(s->heap == used);
+    const unsigned char *inner = (const unsigned char *)span.address;
     static const uint16_t set[] = {'x','y'};
-    span = rt_trim_set_native16(inner, saved.length, (const unsigned char *)set, 2, STRIP);
-    assert(span.address == (uintptr_t)inner + 2 && span.length == 2);
-    rt_keep_trimmed_slice(&saved, &saved, span.address, span.length);
-    assert(saved.length == 2 && saved.offset == TEXT_PREFIX + 4);
-    rt_drop_whole_text(&owner);
-    assert(read_unit16(saved.allocation->data + saved.offset) == 0xd801);
-    assert(read_unit16(saved.allocation->data + saved.offset + 2) == 0xdc28);
-    rt_drop_slice(&saved);
+    span = rt_trim_set_native16(inner, span.length, (const unsigned char *)set, 2, STRIP);
+    assert(span.address == (uintptr_t)inner + 2 && span.length == 2 && s->heap == used);
+    unsigned char *saved = NULL;
+    assert(!rt_unique_clone_native_text16(s, &saved, (const unsigned char *)span.address, span.length));
+    rt_drop_unique_whole_text(&owner);
+    assert(whole_text_length(saved) == 2);
+    assert(read_unit16(whole_text_chars(saved)) == 0xd801);
+    assert(read_unit16(whole_text_chars(saved) + 2) == 0xdc28);
+    rt_drop_unique_whole_text(&saved);
     assert(!s->heap);
 }
 

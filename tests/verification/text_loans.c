@@ -182,5 +182,25 @@ int main(void) {
         assert(born < parent && parent < child);
         if (first_read) assert(born < first_read && first_read <= last_read);
     }
+    int initial = 1 + (int)(nondet_unsigned() % 3);
+    int first_view = initial + 1;
+    int last_left = first_view + (int)(nondet_unsigned() % 3);
+    int replacement = last_left + 1;
+    int second_view = replacement + 1;
+    int last_right = second_view + (int)(nondet_unsigned() % 3);
+    int destruction = last_right + 1;
+    int events_epoch[] = {initial,replacement,destruction};
+    int active_left=0,end_left=0,active_right=0,end_right=0,aggregate=0,end_aggregate=0;
+    bool blocked_left=false,blocked_right=false,blocked_aggregate=false;
+    for (int j=0; j<3; ++j) {
+        text_loan_owner_event(first_view,last_left,events_epoch[j],j==2,&active_left,&end_left,&blocked_left);
+        text_loan_owner_event(second_view,last_right,events_epoch[j],j==2,&active_right,&end_right,&blocked_right);
+        text_loan_owner_event(first_view,last_right,events_epoch[j],j==2,&aggregate,&end_aggregate,&blocked_aggregate);
+    }
+    assert(active_left==initial && end_left==replacement && !blocked_left);
+    assert(active_right==replacement && end_right==destruction && !blocked_right);
+    assert(text_loan_interval(first_view,last_left,active_left,end_left,0,0));
+    assert(text_loan_interval(second_view,last_right,active_right,end_right,0,0));
+    assert(blocked_aggregate);
     return 0;
 }

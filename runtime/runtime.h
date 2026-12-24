@@ -1034,8 +1034,6 @@ NATIVE_TRIM_PROTO(_byte)
 NATIVE_TRIM_PROTO(8)
 NATIVE_TRIM_PROTO(16)
 #undef NATIVE_TRIM_PROTO
-void rt_keep_trimmed_whole(PackedSlice *dst, unsigned char *header, uintptr_t address, size_t length);
-void rt_keep_trimmed_slice(PackedSlice *dst, const PackedSlice *source, uintptr_t address, size_t length);
 #define NATIVE_REPLACE_PROTO(prefix, suffix) \
 int rt_##prefix##replace_whole##suffix(State *s, unsigned char **dst, unsigned char *text, \
                              unsigned char *query, unsigned char *replacement); \
