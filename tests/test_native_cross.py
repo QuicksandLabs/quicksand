@@ -253,6 +253,22 @@ noinline pick(int code) heap(64, static) {
 print(scale(4), pick(1), pick(5))
 """, "30 -1 10\n")
 
+    def test_records_holding_pointers_pass_by_value(self):
+        self.output("""
+dataclass Acc { int total }
+dataclass Holder { Acc* p; int k }
+noinline make(Acc* a, int k) { return Holder(a, k) }
+noinline bump(Holder h) {
+    h.p->total += h.k
+    return h.p->total
+}
+mut acc = Acc(1)
+let h = make(&acc, 3)
+print(bump(h), bump(h))
+acc.total = 100
+print(bump(h), acc.total)
+""", "4 7\n103 103\n")
+
     def test_fixed_array_equality(self):
         self.output("""
 noinline same(int8 a[3], int8 b[3]) {

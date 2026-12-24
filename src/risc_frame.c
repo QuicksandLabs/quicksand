@@ -52,11 +52,11 @@ static _Noreturn void indirect_call(Risc *e, Token *site, Type view) {
 
 static bool native_packet_leaf(Type type) {
     type = unit_storage(type);
-    return scalar_word(type) || string(type);
+    return scalar_word(type) || string(type) || (pointer_type(type) && basic(type));
 }
 
 static Record *frame_packet_record(Type type) {
-    Record *r = product_packet_record(type, native_packet_leaf);
+    Record *r = product_packet_record_mode(type, native_packet_leaf, true);
     if (r) return r;
     if (vector_type(type) || pointer_type(type)) return NULL;
     r = record(type);
