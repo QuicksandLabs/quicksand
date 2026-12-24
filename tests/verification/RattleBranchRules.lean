@@ -59,6 +59,32 @@ theorem signedGE32 (a b : Int) (ha : -2147483648 ≤ a) (hb : -2147483648 ≤ b)
   change decide ((BitVec.ofInt 32 b).toInt ≤ (BitVec.ofInt 32 a).toInt) = decide (b ≤ a)
   rw [av, bv]
 
+theorem signedLE32 (a b : Int) (ha : -2147483648 ≤ a) (hb : -2147483648 ≤ b)
+    (ba : a ≤ 2147483647) (bb : b ≤ 2147483647) (f : Flags) :
+    Cond.lessOrEqual.holds (compareFlags (Bits.ofInt 32 a) (Bits.ofInt 32 b) f) = decide (a ≤ b) := by
+  let x := Bits.ofInt 32 a
+  let y := Bits.ofInt 32 b
+  let flags := compareFlags x y f
+  have ge : Cond.greaterOrEqual.holds flags = decide (b ≤ a) := signedGE32 a b ha hb ba bb f
+  have av : x.toInt = a := BitVec.toInt_ofInt_eq_self (by decide) (by omega) (by omega)
+  have bv : y.toInt = b := BitVec.toInt_ofInt_eq_self (by decide) (by omega) (by omega)
+  have ze : flags.zf = decide (a = b) := by
+    change ((x-y) == 0#32) = decide (a = b)
+    by_cases h : a = b
+    · simp [x,y,h]
+    · have neq : x-y ≠ 0#32 := by
+        intro hz
+        have eq : x = y := by
+          have sum := congrArg (fun z : BitVec 32 => z + y) hz
+          simp [BitVec.sub_eq_add_neg, BitVec.add_assoc, BitVec.add_left_neg] at sum
+          exact sum
+        exact h (av.symm.trans (congrArg BitVec.toInt eq |>.trans bv))
+      simp [neq,h]
+  have le : Cond.lessOrEqual.holds flags = (flags.zf || !Cond.greaterOrEqual.holds flags) := by
+    cases hs : flags.sf <;> cases ho : flags.of <;> simp [Cond.holds,hs,ho]
+  rw [le,ze,ge]
+  by_cases eq : a = b <;> by_cases ge' : b ≤ a <;> simp [eq,ge'] <;> omega
+
 end X86.User.WpEnv
 
 namespace Quicksand.FinalImage
@@ -67,7 +93,6 @@ open X86 X86.Insn X86.User X86.User.Linux X86.User.WpEnv
 def cmpReg32 (dst src : Gpr) : Instr :=
   .arithmetic (.cmp .b32 (.reg (.low dst) (.reg (.low src))))
 
-def jgeRel (d : U64) : Instr := .branch (.jcc .greaterOrEqual .b64 d)
 def jmpRel (d : U64) : Instr := .branch (.jmp .b64 d)
 
 namespace CallEnds
@@ -88,18 +113,19 @@ theorem jump (slot : Fin n) {rel : U64}
     rw [destination]
     exact k flags v m
 
-theorem cmpJge (slot : Fin n) {dst src : Gpr} {a b : Int} {rel : U64}
-    (code : portableAt I.file offset [(3, cmpReg32 dst src), (2, jgeRel rel)])
+theorem cmpJcond (slot : Fin n) {dst src : Gpr} {a b : Int} {rel : U64}
+    (cond : Cond) (taken : Prop) [Decidable taken]
+    (code : portableAt I.file offset [(3, cmpReg32 dst src), (2, .branch (.jcc cond .b64 rel))])
     (destination : I.ip (offset+3+2) + rel = I.ip target)
     (inside : target ≤ I.file.size)
     (first : Bits.zext 32 (g.get dst) = Bits.ofInt 32 a)
     (second : Bits.zext 32 (g.get src) = Bits.ofInt 32 b)
-    (ha : -2147483648 ≤ a) (hb : -2147483648 ≤ b) (ba : a ≤ 2147483647) (bb : b ≤ 2147483647)
-    (yes : b ≤ a → CallEnds X I target g old)
-    (no : a < b → CallEnds X I (offset+3+2) g old) :
+    (comparison : ∀ f, cond.holds (compareFlags (Bits.ofInt 32 a) (Bits.ofInt 32 b) f) = decide taken)
+    (yes : taken → CallEnds X I target g old)
+    (no : ¬taken → CallEnds X I (offset+3+2) g old) :
     CallEnds X I offset g old := by
   intro flags v m
-  have compared := signedGE32 a b ha hb ba bb flags
+  have compared := comparison flags
   refine (m slot).compute code fun _ _ _ _ _ => .cmpReg32 ?_
   change ExitHalts X ⟨g, I.ip (offset+3), compareFlags (Bits.zext 32 (g.get dst))
     (Bits.zext 32 (g.get src)) flags⟩ v
@@ -107,19 +133,19 @@ theorem cmpJge (slot : Fin n) {dst src : Gpr} {a b : Int} {rel : U64}
   · change (I.ip (offset+3+2) + rel).toNat < _
     rw [destination]
     exact I.ipLow inside
-  · intro taken
-    change Cond.greaterOrEqual.holds (compareFlags (Bits.zext 32 (g.get dst))
-      (Bits.zext 32 (g.get src)) flags) = true at taken
-    rw [first, second, compared] at taken
+  · intro yesBranch
+    change cond.holds (compareFlags (Bits.zext 32 (g.get dst))
+      (Bits.zext 32 (g.get src)) flags) = true at yesBranch
+    rw [first, second, compared] at yesBranch
     change ExitHalts X ⟨g, I.ip (offset+3+2) + rel, _⟩ v
     rw [destination]
-    exact yes (of_decide_eq_true taken) _ v m
+    exact yes (of_decide_eq_true yesBranch) _ v m
   · intro skipped
-    change Cond.greaterOrEqual.holds (compareFlags (Bits.zext 32 (g.get dst))
+    change cond.holds (compareFlags (Bits.zext 32 (g.get dst))
       (Bits.zext 32 (g.get src)) flags) = false at skipped
     rw [first, second, compared] at skipped
-    have h := of_decide_eq_false skipped
-    exact no (by omega) _ v m
+    exact no (of_decide_eq_false skipped) _ v m
+
 
 end CallEnds
 end Quicksand.FinalImage

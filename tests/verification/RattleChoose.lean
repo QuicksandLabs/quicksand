@@ -2,16 +2,41 @@
 import RattleBranchRules
 
 namespace Quicksand.FinalImage
-open X86 X86.User X86.User.Linux X86.User.WpEnv
+open X86 X86.Insn X86.User X86.User.Linux X86.User.WpEnv
 
-def chooseSourceBytes (a b : Int) : List Byte :=
-  ("noinline choose(int x, int y) { return x if x<y else y }\nmain() { return choose(" ++
+def chooseSourceBytes (a b : Int) (maximum : Bool := false) : List Byte :=
+  ("noinline choose(int x, int y) { return x if x" ++ (if maximum then ">" else "<") ++
+    "y else y }\nmain() { return choose(" ++
     toString a ++ "," ++ toString b ++ ") }").toUTF8.data.toList.map
     (fun x => Bits.ofNat 8 x.toNat)
 
-def chooseBody : List (Nat × Instr) :=
+def chooseCond (maximum : Bool) : Cond := if maximum then .lessOrEqual else .greaterOrEqual
+
+def chooseTaken (maximum : Bool) (a b : Int) : Prop := if maximum then a ≤ b else b ≤ a
+
+instance (maximum : Bool) (a b : Int) : Decidable (chooseTaken maximum a b) := by
+  unfold chooseTaken
+  split <;> infer_instance
+
+def chooseValue (maximum : Bool) (a b : Int) : Int := if maximum then max a b else min a b
+
+theorem chooseTakenFlags (maximum : Bool) (a b : Int)
+    (ha : -2147483648 ≤ a) (hb : -2147483648 ≤ b) (ba : a ≤ 2147483647) (bb : b ≤ 2147483647)
+    (f : Flags) : (chooseCond maximum).holds (compareFlags (Bits.ofInt 32 a) (Bits.ofInt 32 b) f) =
+      decide (chooseTaken maximum a b) := by
+  cases maximum
+  · simpa [chooseCond,chooseTaken] using signedGE32 a b ha hb ba bb f
+  · simpa [chooseCond,chooseTaken] using signedLE32 a b ha hb ba bb f
+
+theorem chooseTakenValue (maximum : Bool) (a b : Int) (h : chooseTaken maximum a b) : chooseValue maximum a b = b := by
+  cases maximum <;> simp [chooseTaken,chooseValue] at * <;> omega
+
+theorem chooseSkippedValue (maximum : Bool) (a b : Int) (h : ¬chooseTaken maximum a b) : chooseValue maximum a b = a := by
+  cases maximum <;> simp [chooseTaken,chooseValue] at * <;> omega
+
+def chooseBody (maximum : Bool) : List (Nat × Instr) :=
   [(3, movReg .r8 .rdi), (3, movReg .r9 .rsi), (3, cmpReg32 .r8 .r9),
-    (2, jgeRel 5#64), (3, mov32 .r10 .r8), (2, jmpRel 3#64),
+    (2, .branch (.jcc (chooseCond maximum) .b64 5#64)), (3, mov32 .r10 .r8), (2, jmpRel 3#64),
     (3, mov32 .r10 .r9), (3, moveSigned32 .rax .r10), (1, nearRet)]
 
 def chooseArgLen (n : Int) : Nat := if n < 0 then 7 else if n = 0 then 2 else 5
@@ -40,11 +65,11 @@ def chooseMain (a b : Int) : List (Nat × Instr) :=
 def chooseEntry (a b : Int) : List (Nat × Instr) :=
   (5, callRel (relativeOffset (chooseExitOffset a b) 176)) :: unaryExitCode
 
-def chooseCode (f : File) (a b : Int) : Prop :=
-  portableAt f 176 (chooseMain a b) ∧ portableAt f (chooseBodyOffset a b) chooseBody ∧
+def chooseCode (f : File) (a b : Int) (maximum : Bool := false) : Prop :=
+  portableAt f 176 (chooseMain a b) ∧ portableAt f (chooseBodyOffset a b) (chooseBody maximum) ∧
   portableAt f (chooseEntryOffset a b) (chooseEntry a b)
 
-instance (f : File) (a b : Int) : Decidable (chooseCode f a b) := by
+instance (f : File) (a b : Int) (maximum : Bool) : Decidable (chooseCode f a b maximum) := by
   unfold chooseCode
   infer_instance
 
@@ -57,21 +82,21 @@ instance (f : File) (e : Elf) (a b : Int) : Decidable (chooseShape f e a b) := b
   unfold chooseShape
   infer_instance
 
-def ValidChoose (source image : List Byte) (a b : Int) : Prop :=
+def ValidChoose (source image : List Byte) (a b : Int) (maximum : Bool := false) : Prop :=
   (-2147483648 ≤ a ∧ -2147483648 ≤ b ∧ a ≤ 2147483647 ∧ b ≤ 2147483647) ∧
-  (source = chooseSourceBytes a b ∨ source = chooseSourceBytes a b ++ [10#8]) ∧
+  (source = chooseSourceBytes a b maximum ∨ source = chooseSourceBytes a b maximum ++ [10#8]) ∧
   let f := File.ofList image
   match Elf.parse f with
   | none => False
-  | some e => chooseShape f e a b ∧ chooseCode f a b
+  | some e => chooseShape f e a b ∧ chooseCode f a b maximum
 
-instance (source image : List Byte) (a b : Int) : Decidable (ValidChoose source image a b) := by
+instance (source image : List Byte) (a b : Int) (maximum : Bool) : Decidable (ValidChoose source image a b maximum) := by
   unfold ValidChoose
   dsimp only
   split <;> infer_instance
 
-def checkChoose (source image : List Byte) (a b : Int) : Bool :=
-  decide (ValidChoose source image a b)
+def checkChoose (source image : List Byte) (a b : Int) (maximum : Bool := false) : Bool :=
+  decide (ValidChoose source image a b maximum)
 
 theorem low32OfInt (n : Int) : Bits.zext 32 (Bits.ofInt 64 n) = Bits.ofInt 32 n := by
   apply BitVec.eq_of_toNat_eq
@@ -143,13 +168,13 @@ theorem chooseMainReturn
   · simp [Table.get_set, unarySlot2, I.addrNext]
   · simpa only [Table.get_set', reduceCtorEq, if_true, if_false] using status
 
-theorem chooseReturn (code : chooseCode I.file a b)
+theorem chooseReturn {maximum : Bool} (code : chooseCode I.file a b maximum)
     (rsp : g.get .rsp = I.addr 0)
-    (selected : g.get .r10 = Bits.zext 64 (Bits.ofInt 32 (min a b)))
+    (selected : g.get .r10 = Bits.zext 64 (Bits.ofInt 32 (chooseValue maximum a b)))
     (innerReturn : old unarySlot0 = (I.ip (chooseMainRetOffset a b)).toBytes)
     {saved : U64} (savedWord : old unarySlot1 = saved.toBytes)
     (outerReturn : old unarySlot2 = (I.ip (chooseExitOffset a b)).toBytes)
-    (status : X.status = Bits.ofInt 8 (min a b)) :
+    (status : X.status = Bits.ofInt 8 (chooseValue maximum a b)) :
     CallEnds X I (chooseBodyOffset a b + 19) g old := by
   have body := code.2.1.2.2.2.2.2.2.2.2.2.2.2.2.2.2
   have entry := code.2.2
@@ -166,16 +191,16 @@ theorem chooseReturn (code : chooseCode I.file a b)
   · simp [Table.get_set, unarySlot0, I.addrNext]
   · rw [status]
     simp only [Table.get_set', reduceCtorEq, if_true, if_false, selected, zextRoundtrip32]
-    exact chooseSignedStatus (min a b)
+    exact chooseSignedStatus (chooseValue maximum a b)
 
-theorem chooseBodyEnds (code : chooseCode I.file a b)
+theorem chooseBodyEnds {maximum : Bool} (code : chooseCode I.file a b maximum)
     (rsp : g.get .rsp = I.addr 0)
     (first : Bits.zext 32 (g.get .rdi) = Bits.ofInt 32 a)
     (second : Bits.zext 32 (g.get .rsi) = Bits.ofInt 32 b)
     (innerReturn : old unarySlot0 = (I.ip (chooseMainRetOffset a b)).toBytes)
     {saved : U64} (savedWord : old unarySlot1 = saved.toBytes)
     (outerReturn : old unarySlot2 = (I.ip (chooseExitOffset a b)).toBytes)
-    (status : X.status = Bits.ofInt 8 (min a b))
+    (status : X.status = Bits.ofInt 8 (chooseValue maximum a b))
     (ha : -2147483648 ≤ a) (hb : -2147483648 ≤ b) (ba : a ≤ 2147483647) (bb : b ≤ 2147483647) :
     CallEnds X I (chooseBodyOffset a b) g old := by
   have body := code.2.1
@@ -185,11 +210,12 @@ theorem chooseBodyEnds (code : chooseCode I.file a b)
     (slot := unarySlot0) (portableHead body) Sets.mov ?_
   refine CallEnds.set (I := I) (offset := chooseBodyOffset a b + 3) (size := 3) (reg := .r9)
     (slot := unarySlot0) (portableHead body.2.2) Sets.mov ?_
-  have cmp : portableAt I.file (chooseBodyOffset a b + 6) [(3, cmpReg32 .r8 .r9), (2, jgeRel 5#64)] :=
+  have cmp : portableAt I.file (chooseBodyOffset a b + 6) [(3, cmpReg32 .r8 .r9), (2, .branch (.jcc (chooseCond maximum) .b64 5#64))] :=
     ⟨body.2.2.2.2.1, body.2.2.2.2.2.1, body.2.2.2.2.2.2.1,
       body.2.2.2.2.2.2.2.1, trivial⟩
-  refine CallEnds.cmpJge (I := I) (offset := chooseBodyOffset a b + 6) (target := chooseBodyOffset a b + 16) (slot := unarySlot0)
-    (rel := 5#64) cmp ?_ (by omega) ?_ ?_ ha hb ba bb ?_ ?_
+  refine CallEnds.cmpJcond (I := I) (offset := chooseBodyOffset a b + 6) (target := chooseBodyOffset a b + 16) (slot := unarySlot0)
+    (rel := 5#64) (chooseCond maximum) (chooseTaken maximum a b) cmp ?_ (by omega) ?_ ?_
+    (chooseTakenFlags maximum a b ha hb ba bb) ?_ ?_
   · simp only [CallImage.ip, BitVec.ofNat_add, BitVec.add_assoc]; rfl
   · simp only [Table.get_set', reduceCtorEq, if_true, if_false, first]
   · simp only [Table.get_set', reduceCtorEq, if_true, if_false, second]
@@ -198,7 +224,7 @@ theorem chooseBodyEnds (code : chooseCode I.file a b)
       (slot := unarySlot0) (portableHead body.2.2.2.2.2.2.2.2.2.2.2.2) Sets.mov32 ?_
     refine chooseReturn code ?_ ?_ innerReturn savedWord outerReturn status
     · simpa [Table.get_set] using rsp
-    · simp only [Table.get_set', reduceCtorEq, if_true, if_false, second, show min a b = b by omega]
+    · simp only [Table.get_set', reduceCtorEq, if_true, if_false, second, chooseTakenValue maximum a b ge]
   · intro lt
     refine CallEnds.set (I := I) (offset := chooseBodyOffset a b + 11) (size := 3) (reg := .r10)
       (slot := unarySlot0) (portableHead body.2.2.2.2.2.2.2.2) Sets.mov32 ?_
@@ -207,10 +233,10 @@ theorem chooseBodyEnds (code : chooseCode I.file a b)
     · simp only [CallImage.ip, BitVec.ofNat_add, BitVec.add_assoc]; rfl
     refine chooseReturn code ?_ ?_ innerReturn savedWord outerReturn status
     · simpa [Table.get_set] using rsp
-    · simp only [Table.get_set', reduceCtorEq, if_true, if_false, first, show min a b = a by omega]
+    · simp only [Table.get_set', reduceCtorEq, if_true, if_false, first, chooseSkippedValue maximum a b lt]
 
-theorem chooseEnds (code : chooseCode I.file a b) (rsp : g.get .rsp = I.addr 3)
-    (status : X.status = Bits.ofInt 8 (min a b))
+theorem chooseEnds {maximum : Bool} (code : chooseCode I.file a b maximum) (rsp : g.get .rsp = I.addr 3)
+    (status : X.status = Bits.ofInt 8 (chooseValue maximum a b))
     (ha : -2147483648 ≤ a) (hb : -2147483648 ≤ b) (ba : a ≤ 2147483647) (bb : b ≤ 2147483647) :
     CallEnds X I (chooseEntryOffset a b) g old := by
   have entry := code.2.2
@@ -242,9 +268,9 @@ theorem chooseEnds (code : chooseCode I.file a b) (rsp : g.get .rsp = I.addr 3)
   · rfl
   · rfl
 
-def ChooseProgramTheorem (source image : List Byte) (a b : Int) : Prop :=
+def ChooseProgramTheorem (source image : List Byte) (a b : Int) (maximum : Bool := false) : Prop :=
   ((-2147483648 ≤ a ∧ -2147483648 ≤ b ∧ a ≤ 2147483647 ∧ b ≤ 2147483647) ∧
-    (source = chooseSourceBytes a b ∨ source = chooseSourceBytes a b ++ [10#8])) ∧
+    (source = chooseSourceBytes a b maximum ∨ source = chooseSourceBytes a b maximum ++ [10#8])) ∧
   ∀ {ω : Type} {boot : Boot} {launch : Launch} {x : ProcessImage} {config : UserConfig}
     {W : World interface ω} {world : ω} {bottom : Nat},
     x.Valid boot (.ofList image) launch →
@@ -256,11 +282,11 @@ def ChooseProgramTheorem (source image : List Byte) (a b : Int) : Prop :=
     launch.seccomp.Passes .exit → launch.seccomp.Passes .write → launch.seccomp.Passes .exit_group →
     1 ∈ launch.descriptors → W.Passive → W.Initial 0 world →
     Total x86Isa config Scope.alone.linux W ⟨x.machine boot launch, world, []⟩
-      fun _ trace status => trace = [] ∧ status = .exited (Bits.ofInt 8 (min a b))
+      fun _ trace status => trace = [] ∧ status = .exited (Bits.ofInt 8 (chooseValue maximum a b))
 
-theorem checkedChooseProgram {source image : List Byte} {a b : Int}
-    (checked : checkChoose source image a b = true) : ChooseProgramTheorem source image a b := by
-  have valid : ValidChoose source image a b := of_decide_eq_true checked
+theorem checkedChooseProgram {source image : List Byte} {a b : Int} {maximum : Bool}
+    (checked : checkChoose source image a b maximum = true) : ChooseProgramTheorem source image a b maximum := by
+  have valid : ValidChoose source image a b maximum := of_decide_eq_true checked
   refine ⟨⟨valid.1, valid.2.1⟩, ?_⟩
   intro ω boot launch x config W world bottom loaded apart aligned low before rsp lo hi passes writes exits output quiet initial
   have imageValid := valid.2.2

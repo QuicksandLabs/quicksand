@@ -3,7 +3,7 @@
 This is not full C16 evidence. It kernel-checks a conditional model program
 theorem for literal and closed checked arithmetic exits, canonical positive-int
 noinline identity and checked increment calls, signed-int binary addition,
-subtraction, multiplication and conditional minimum calls. The theorems assume a valid loaded state, one or
+subtraction, multiplication and conditional minimum/maximum calls. The theorems assume a valid loaded state, one or
 three mapped private stack words, passed syscalls and a passive world.
 Compiler correctness and other executions/source constructs remain open.
 """
@@ -120,6 +120,19 @@ def source_choose(source):
     return a, b
 
 
+MAXIMUM_SOURCE = re.compile(rb"noinline choose\(int x, int y\) \{ return x if x>y else y \}\nmain\(\) \{ return choose\((0|-?[1-9][0-9]{0,9}),(0|-?[1-9][0-9]{0,9})\) \}\n?")
+
+
+def source_maximum(source):
+    match = MAXIMUM_SOURCE.fullmatch(source)
+    if not match:
+        raise ValueError("unsupported conditional maximum call source")
+    a, b = int(match[1]), int(match[2])
+    if not all(-(1 << 31) <= n < (1 << 31) for n in (a, b)):
+        raise ValueError("conditional maximum outside signed int range")
+    return a, b
+
+
 def source_arithmetic(source):
     """Find an untrusted witness. Lean independently recognizes exact bytes
     and evaluates the canonical AST, checking every 32-bit operation."""
@@ -213,16 +226,17 @@ def fixture(bytes_, literal, accepted, name, source=None, expression=None):
         raise ValueError("image outside this small validator's scope")
     values = ", ".join(f"{b}#8" for b in bytes_)
     term = f"def {name} : List X86.Byte := [{values}]\n"
-    if expression == ("choose",):
+    if expression in (("choose",), ("maximum",)):
         if source is None:
-            raise ValueError("conditional minimum witness requires source bytes")
+            raise ValueError("conditional selection witness requires source bytes")
+        mode = " true" if expression == ("maximum",) else ""
         a, b = literal
         source_values = ", ".join(f"{byte}#8" for byte in source)
-        predicate = f"checkChoose [{source_values}] {name} ({a}) ({b})"
+        predicate = f"checkChoose [{source_values}] {name} ({a}) ({b}){mode}"
         if accepted:
             return term + (f"theorem {name}_checked : {predicate} = true := by decide +kernel\n"
                            f"theorem {name}_execution : ChooseProgramTheorem [{source_values}] "
-                           f"{name} ({a}) ({b}) := checkedChooseProgram {name}_checked\n"
+                           f"{name} ({a}) ({b}){mode} := checkedChooseProgram {name}_checked\n"
                            f"#print axioms {name}_execution\n")
         return term + f"example : {predicate} = false := by decide +kernel\n"
     if expression == ("binary_sum",):
@@ -534,6 +548,28 @@ def cases(compiler, work):
                     (data, (2147483648,1), False, "reject_choose_out_of_range",
                      source.replace(b"choose(2,1)", b"choose(2147483648,1)"), ("choose",)),
                 ])
+    for target in TARGETS:
+        for a, b in ((2, 1), (1, 2), (1, 1), (0, 0), (0, -1), (-1, 0), (-1, -2),
+                     (-2147483648, 2147483647), (2147483647, -2147483648)):
+            source = f"noinline choose(int x, int y) {{ return x if x>y else y }}\nmain() {{ return choose({a},{b}) }}\n".encode()
+            name = f"maximum_{target[-2:]}_{str(a).replace('-', 'neg')}_{str(b).replace('-', 'neg')}"
+            q = work / f"{name}.q"
+            q.write_bytes(source)
+            image = work / name
+            run([compiler, "build", q, "-o", image, f"--target={target}"], env=env, cwd=work)
+            data = image.read_bytes()
+            result.append((data, source_maximum(source), True, name, source, ("maximum",)))
+            if target == "x86-64-v3" and (a, b) == (2, 1):
+                entry = int.from_bytes(data[24:32], "little")
+                branch = entry - 23 + 9
+                result.extend([
+                    (changed(data, branch, 0x7d), (a,b), False, "reject_maximum_minimum_opcode", source, ("maximum",)),
+                    (changed(data, branch + 1, 4), (a,b), False, "reject_maximum_wrong_target", source, ("maximum",)),
+                    (data, (a,b), False, "reject_maximum_minimum_source", source.replace(b"x>y",b"x<y"), ("maximum",)),
+                    (data, (a,b+1), False, "reject_maximum_wrong_arg", source, ("maximum",)),
+                    (data, (a,b), False, "reject_maximum_extra", source+b"print(1)\n", ("maximum",)),
+                    (data[:entry], (a,b), False, "reject_maximum_truncated", source, ("maximum",)),
+                ])
     return result
 
 
@@ -588,7 +624,7 @@ def prove_batch(trials, lean, work, env, certificate=None, profile=None, replay=
 
 
 def check_profile_replay(trials, lean, work, env):
-    for case, label in (("identity_v1_42", "identity"), ("choose_v1_2_1", "choose"),
+    for case, label in (("identity_v1_42", "identity"), ("choose_v1_2_1", "choose"), ("maximum_v1_2_1", "maximum"),
                         ("binary_difference_v1_40_2", "difference"), ("binary_product_v1_6_7", "product")):
         first = next(t for t in trials if t[3] == case)
         image, value, accepted, _, source, *expression = first
@@ -650,7 +686,7 @@ def main():
                        (source_binary_sum, ("binary_sum",)),
                        (lambda text: source_binary_operation(text, "binary_difference"), ("binary_difference",)),
                        (lambda text: source_binary_operation(text, "binary_product"), ("binary_product",)),
-                       (source_choose, ("choose",)))
+                       (source_choose, ("choose",)), (source_maximum, ("maximum",)))
             for parse, expression in parsers:
                 try:
                     literal = parse(source)
@@ -672,7 +708,7 @@ def main():
                     print(report, flush=True)
         if not args.source:
             check_profile_replay(trials, lean, work, env)
-        print(f"{len(trials)} exact-byte model checks; literal, closed checked arithmetic, and canonical noinline identity/increment/signed add/subtract/multiply/conditional minimum calls have conditional model theorems; C16 remains open")
+        print(f"{len(trials)} exact-byte model checks; literal, closed checked arithmetic, and canonical noinline identity/increment/signed add/subtract/multiply/conditional minimum/maximum calls have conditional model theorems; C16 remains open")
 
 
 if __name__ == "__main__":
