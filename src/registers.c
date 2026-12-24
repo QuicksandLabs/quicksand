@@ -588,9 +588,8 @@ static bool candidate_whole_copy(Instance *i, Instruction *op) {
 
 static bool native_replace(Instance *i, Instruction *op) {
     return replace_shape(op) && op->dst > i->arguments && op->dst < i->slots &&
-           (op->a > i->arguments || candidate_text_slot(i, op->a)) && op->a < i->slots &&
-           (op->b > i->arguments || candidate_text_slot(i, op->b)) && op->b < i->slots &&
-           (op->c > i->arguments || candidate_text_slot(i, op->c)) && op->c < i->slots;
+           op->a > 0 && op->a < i->slots && op->b > 0 && op->b < i->slots &&
+           op->c > 0 && op->c < i->slots;
 }
 
 static bool native_repeat(Instance *i, Instruction *op) {
@@ -652,13 +651,7 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
         if (op->resource || op->tail || op->op == ENTER_SCOPE || op->op == EXIT_SCOPE ||
             op->op == ACQUIRE || op->op == GROUP_ENTER || op->op == SCHED_OPEN || op->op == UNWIND_DUTIES)
             whole_owner = false;
-        if (text_predicate_shape(i, op)) text_origin_link(groups, op->a, op->b);
         if (native_text_transform(i, op) || native_repeat(i, op)) text_origin_link(groups, op->dst, op->a);
-        if (native_replace(i, op)) {
-            text_origin_link(groups, op->dst, op->a);
-            text_origin_link(groups, op->dst, op->b);
-            text_origin_link(groups, op->dst, op->c);
-        }
         if (whole_binary_text(i, op)) {
             text_origin_link(groups, op->dst, op->a);
             text_origin_link(groups, op->dst, op->b);
@@ -734,16 +727,16 @@ static bool read_whole_layout(Instance *i, ArgumentGraph *graph, bool results, b
         bool a = text_argument_range(groups, i->slots, op->a, argument_inputs(op));
         bool b = text_argument_range(groups, i->slots, op->b, other);
         bool c = text_argument_range(groups, i->slots, op->c, third);
-        if (c && !(whole_owner && native_replace(i, op) && a && b)) return false;
+        if (replace_shape(op)) continue;
+        if (c) return false;
         if (!a && !b) continue;
-        if (whole_owner && native_replace(i, op) && a && b && c) continue;
         if (!a && b && !c && op->op == TABLE_GET && i->typed_table_arguments && i->storage &&
             native_text_key_table_type(native_table_operation(i->storage, op))) continue;
         if (i->typed_text_result && op->op == FINISH && a && !b && argument_inputs(op) == 1) continue;
         if (whole_owner && a && !b && op->op == FAIL && (op->imm == E_CUSTOM || op->imm == P_CUSTOM) &&
             kinds[text_origin_root(aliases, op->a)] == 2 && argument_inputs(op) == 1 &&
             whole_reason_slot(i, op, &failure_origins, true)) continue;
-        if (whole_owner && text_predicate_shape(i, op) && argument_inputs(op) == 1 && other == 1 && a && b) continue;
+        if (text_predicate_shape(i, op) && argument_inputs(op) == 1 && other == 1) continue;
         if (whole_owner && a && !b &&
             (native_format_words(op) || (native_format_shape_words(op) && aliases[text_origin_root(aliases, op->dst)].result))) {
             for (unsigned j = 0; j < (op->imm & TEXT_PARTS); ++j)
@@ -2024,12 +2017,6 @@ static bool whole_text_operation(Instance *fn, Instruction *op) {
     return whole_binary_text(fn, op);
 }
 
-static bool whole_text_predicate(Instance *fn, Instruction *op) {
-    return text_predicate_shape(fn, op) &&
-           (op->a > fn->arguments || typed_text_argument(fn, op->a - 1)) &&
-           (op->b > fn->arguments || typed_text_argument(fn, op->b - 1));
-}
-
 static bool scalar_list(Type type) {
     return (type & LIST) && element_bytes(element(type)) < SLOT_SIZE;
 }
@@ -3104,7 +3091,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                     text_slot_width(fn, ranges, op->b, (unsigned)text_width(op->imm >> 8));
                 }
                 if (op->c) touch(&ranges[op->c], pc, block, weight, false);
-            } else if (whole_owner && whole_text_predicate(fn, op)) {
+            } else if (whole_owner && text_predicate_shape(fn, op)) {
                 ranges[op->a].text_use = ranges[op->b].text_use = true;
                 touch(&ranges[op->dst], pc, block + 1, weight, true);
                 combined_text = true;
@@ -3296,9 +3283,6 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
     if (combined_text) {
         for (Instruction *op = fn->first; op; op = op->next) {
             if (native_replace(fn, op)) {
-                link_layout(ranges, op->dst, op->a);
-                link_layout(ranges, op->dst, op->b);
-                link_layout(ranges, op->dst, op->c);
                 if (fn->storage[op->dst].text_home != TEXT_HOME_OWNED) ranges[op->dst].pinned = true;
                 continue;
             }
@@ -3307,10 +3291,6 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 if (fn->storage[op->dst].text_home != TEXT_HOME_OWNED ||
                     (native_repeat(fn, op) && (op->imm & REPEAT_OWNED_SOURCE) &&
                      fn->storage[op->a].text_home != TEXT_HOME_OWNED)) ranges[op->dst].pinned = true;
-                continue;
-            }
-            if (whole_text_predicate(fn, op)) {
-                link_layout(ranges, op->a, op->b);
                 continue;
             }
             if (native_format_words(op)) {
@@ -3346,9 +3326,6 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
         for (Instruction *op = fn->first; op; op = op->next) {
             if (native_repeat(fn, op) && fn->storage[op->dst].text_home != TEXT_HOME_OWNED)
                 ranges[op->b].pinned = true;
-            if (whole_text_predicate(fn, op) &&
-                (!fn->storage[op->a].text_home || !fn->storage[op->b].text_home))
-                ranges[op->dst].pinned = true;
         }
     }
     if (text_edits)
@@ -4227,7 +4204,7 @@ static bool descriptor_free_frame(Instance *fn, const Range *ranges) {
                 (compact_list_storage(&fn->storage[op->b]) || fn->storage[op->b].fixed_array)) break;
             if (packed_search_list(op) && (compact_list_storage(&fn->storage[packed_search_list(op)]) ||
                 fn->storage[packed_search_list(op)].fixed_array)) break;
-            if (whole_text_predicate(fn, op) && whole_storage(fn, op->a) && whole_storage(fn, op->b)) break;
+            if (text_predicate_shape(fn, op) && whole_storage(fn, op->a) && whole_storage(fn, op->b)) break;
             if (!op->native || vector_op(op)) return false;
             break;
         case CONSTANT: case MATH: case CONVERT: case IF_TRUE: case IF_FALSE:
@@ -5310,7 +5287,7 @@ static bool unique_text_producer(Instance *fn, Instruction *op) {
 static bool whole_text_read(Instance *fn, Instruction *op) {
     return op->op == LENGTH || op->op == PRINT || op->op == PARSE_INT ||
            (op->op == COUNT && !op->b && string(instruction_type(op->imm))) ||
-           (op->native && text_read_shape(op)) || whole_text_predicate(fn, op);
+           (op->native && text_read_shape(op)) || text_predicate_shape(fn, op);
 }
 
 static void whole_text_borrow_homes(Instance *fn) {
@@ -6604,7 +6581,7 @@ static bool native_owner_read_loan(Instance *fn, Instruction *copy, bool *loans,
                     if (text) {
                         read_a = whole_text_read(fn, op) || native_text_transform(fn, op) ||
                                  whole_text_operation(fn, op);
-                        read_b = whole_text_predicate(fn, op) || whole_text_operation(fn, op);
+                        read_b = text_predicate_shape(fn, op) || whole_text_operation(fn, op);
                     }
                     if ((a && !read_a) || (b && !read_b)) return false;
                     read = true;

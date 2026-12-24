@@ -1345,6 +1345,34 @@ match change(Bytes("old","","x")) { err(e) => print(e) ok(v) => print(v.text) }
             for legacy in (b"<rt_replace>",b"<rt_replace16>",b"<rt_replace_auto>",b"<rt_replace_target>"):
                 self.assertNotIn(legacy,listing)
 
+    def test_replacement_input_and_result_storage_are_independent(self):
+        self.source("""
+struct Input { str text; str query; str replacement }
+noinline show(Input input) {
+    result = input.text.replace(input.query,input.replacement)
+    print(result,result.count(input.replacement))
+}
+show(Input("ababa","ab","x"))
+""")
+        for target in ("v1","v3"):
+            flags = ("--target="+target,)
+            self.assertEqual(self.command("run",*flags).stdout,b"xxa 2\n")
+            report = self.command("lower",*flags).stdout
+            self.assertIn(b"replace into native whole-text header",report)
+            listing = self.command("build","--asm","--no-cache",*flags).stdout
+            self.assertIn(b"<rt_unique_replace_spans",listing)
+            self.assertIn(b"<rt_count_text_span",listing)
+            self.assertNotIn(b"<rt_store_replaced_spans",listing)
+            self.assertNotIn(b"<rt_drop_whole_text>",listing)
+        self.source("""
+struct Input { str text; str query; str replacement }
+noinline pack(str text) { return Input(text.replace("a","b"),"a","b") }
+print(pack("aaa").text)
+""")
+        self.assertIn(b"noinline pack, typed argument frame ABI", self.command("lower").stdout)
+        self.assertEqual(self.command("run").stdout,b"bbb\n")
+        self.assertIn(b"<rt_store_replaced_spans",self.command("build","--asm","--no-cache").stdout)
+
     def test_native_replacement_whole_results_and_failure(self):
         self.source("""
 noinline replace3(tainted str text, str query, str replacement) {
