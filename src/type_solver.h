@@ -77,7 +77,7 @@ typedef struct TypeOperation {
     unsigned count, label_count;
     TypeTermId expected_join; /* term ID plus one, zero means no explicit context */
     TypeTermId join_predicate; /* term ID plus one, zero means unconditional */
-    bool nullable_choice, link_presence, binary, formatting, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved, quantity_conversion, indexed_address, structural_method, contextual_join, text_conversion, intrinsic_call, vector_build, prefetch, stream_store, iteration_write, disjoint, list_sum, reassociate;
+    bool nullable_choice, link_presence, binary, formatting, dependent_cast, range, address, read_only, predicate_join, generator_sum, index_read, index_write, solved, quantity_conversion, indexed_address, structural_method, contextual_join, text_conversion, intrinsic_call, vector_build, prefetch, stream_store, iteration_write, disjoint, list_sum, reassociate;
     uint8_t unit_mode;
     struct TypeOperation *next;
 } TypeOperation;
@@ -241,6 +241,7 @@ TypeTermId type_method_requirement(TypeSolver *s, TypeTermId receiver, const Typ
 TypeTermId type_method_operation(TypeSolver *s, TypeTermId receiver, const TypeTermId *args,
                                  unsigned count, Module *module, Token *method, Token *site);
 TypeTermId type_cast_operation(TypeSolver *s, TypeTermId value, Type target, Module *module, Token *site);
+TypeTermId type_dependent_cast_operation(TypeSolver *s, TypeTermId value, TypeTermId target, Module *module, Token *site);
 TypeTermId type_intrinsic_operation(TypeSolver *s, unsigned kind, const TypeTermId *args, unsigned count,
                                     Module *module, Token *site);
 TypeTermId type_vector_operation(TypeSolver *s, Type vector, const TypeTermId *args, unsigned count,

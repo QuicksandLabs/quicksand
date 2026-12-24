@@ -871,6 +871,12 @@ TypeTermId type_cast_operation(TypeSolver *s, TypeTermId value, Type target, Mod
     return result;
 }
 
+TypeTermId type_dependent_cast_operation(TypeSolver *s, TypeTermId value, TypeTermId target, Module *module, Token *site) {
+    TypeTermId result = type_operator(s, POS, value, target, true, module, site);
+    s->last_operation->dependent_cast = true;
+    return result;
+}
+
 TypeTermId type_generator_sum(TypeSolver *s, TypeTermId item, EffectRowId effects, Module *module, Token *site) {
     TypeTermId result = type_operator(s, ADD, item, 0, false, module, site);
     s->last_operation->generator_sum = true;
@@ -1002,7 +1008,7 @@ void type_check_operators(TypeSolver *s, bool latent, EffectRowId row) {
             "this unresolved math intrinsic in principal inference" : operation->index_read ?
             "this unresolved get operator [] in principal inference" : operation->index_write ?
             "this unresolved set operator [] in principal inference" : operation->method ?
-            "this unresolved method in principal inference" : operation->cast_target ?
+            "this unresolved method in principal inference" : (operation->cast_target || operation->dependent_cast) ?
             "this unresolved cast in principal inference" : operation->formatting ?
             "this unresolved text interpolation in principal inference" : operation->label_count ?
             "this unresolved goto selector in principal inference" : "this unresolved operator in principal inference");
@@ -1558,8 +1564,10 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
         Type result = op->cast_target | (left & TAINT);
         return text_view_type(left) && text_width(left) == text_width(result) ? immutable_text_type(result) : result;
     }
-    if (op->cast_target) {
-        Type target = op->cast_target | (left & TAINT);
+    if (op->cast_target || op->dependent_cast) {
+        Type target = (op->dependent_cast ? right : op->cast_target) | (left & TAINT);
+        if (op->dependent_cast && (pointer_type(target) || pointer_type(left)))
+            error(op->site, "pointer casts require unsafe");
         Type a = refined_value((Ref){.type = left}).type;
         Type b = refined_value((Ref){.type = target}).type;
         if (quantity(target) && type_term(s, op->left)->kind == LITERAL_SHAPE) {
@@ -1680,7 +1688,7 @@ static Type operator_representation(const TypeSolver *s, const TypeOperation *op
 }
 
 static Function *body_operator_candidate(const TypeSolver *s, const TypeOperation *op, Type *arguments) {
-    if (op->method || op->index_read || op->index_write || op->cast_target || op->formatting || op->range || op->address || op->predicate_join || op->generator_sum || op->list_sum || op->prefetch || op->stream_store || op->iteration_write || op->disjoint || op->label_count || op->nullable_choice || op->link_presence || op->quantity_conversion || op->contextual_join || op->intrinsic_call) return NULL;
+    if (op->method || op->index_read || op->index_write || op->cast_target || op->dependent_cast || op->formatting || op->range || op->address || op->predicate_join || op->generator_sum || op->list_sum || op->prefetch || op->stream_store || op->iteration_write || op->disjoint || op->label_count || op->nullable_choice || op->link_presence || op->quantity_conversion || op->contextual_join || op->intrinsic_call) return NULL;
     Type left = type_single_atom(s, op->left);
     Type right = op->binary ? type_single_atom(s, op->right) : UNKNOWN;
     left = refined_value((Ref){.type = left}).type;

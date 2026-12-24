@@ -125,6 +125,28 @@ print(change(4),scan(),next_word(copy(r)),upgrade(a),s,r,a)
         self.source('bad() { let xs=[1,2]; for x in xs { x++ }; return xs }\nprint(bad())')
         self.command("check","--require-algebraic-result",status=1)
 
+    def test_dependent_cast_resolves_the_instantiated_target(self):
+        source = """
+generic T
+inspect(T x) { T n=(T)1; return x,n,sizeof(T),alignof(T) }
+generic T
+identity(T value) { return (T)value }
+generic T
+narrow(T hint,int value) { return (T)value }
+uint64 x=9
+int8 y=-8
+print(inspect(x),inspect(y),identity("text"),narrow(y,127))
+match narrow(y,300) { ok(v)=>print(v) panic(e)=>print(e) }
+"""
+        self.source(source)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,
+                         b"(9, 1, 8, 8) (-8, 1, 1, 1) text 127\nCastOutOfRange\n")
+        self.assertIn(b"narrow: algebraic result int8",self.command("lower","--inference-all").stdout)
+        self.command("build","--no-type-seed","--no-cache")
+        reference=(self.work/"main").read_bytes()
+        self.command("build","--require-algebraic-result","--no-cache")
+        self.assertEqual(reference,(self.work/"main").read_bytes())
+
     def test_large_constraint_graph_keeps_sparse_high_term_edges(self):
         updates="\n".join(f"x += {i}" for i in range(721))
         source=f"grow(bool skip, wrap int x) {{ if !skip {{ {updates} }}; return x }}\nprint(grow(true,3),grow(false,7))"

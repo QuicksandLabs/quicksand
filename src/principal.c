@@ -1914,6 +1914,12 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         return type_atom(s->solver, U64, n->token);
     }
     case CAST: {
+        if (scope->formals && generic_variable(n->type, scope->function->scheme->count) && !list_depth(n->type)) {
+            unsigned source = expression_type(s, scope, n->a, depth + 1);
+            unsigned target = generic_layout(s->solver, n->type, scope->formals, n->token);
+            type_effect_add(s->solver, scope->effects, 0, true);
+            return type_dependent_cast_operation(s->solver, source, target, scope->function->module, n->token);
+        }
         if (!principal_atom(n->type) || (n->type & LIST) || (record(n->type) && !record(n->type)->refinement && !quantity(n->type)))
             unsupported(n->token, "this explicit cast in principal inference");
         unsigned source = expression_type(s, scope, n->a, depth + 1);
@@ -5268,7 +5274,7 @@ void principal_type(Program *p, const char *name) {
     }
     for (const TypeOperation *op = type_operations(s->solver); op; op = op->next) {
         if (op->solved) continue;
-        const char *kind = op->intrinsic_call ? "intrinsic" : op->method ? "method" : op->text_conversion ? "text conversion" : op->cast_target ? "cast" : op->formatting ? "format" :
+        const char *kind = op->intrinsic_call ? "intrinsic" : op->method ? "method" : op->text_conversion ? "text conversion" : (op->cast_target || op->dependent_cast) ? "cast" : op->formatting ? "format" :
                            op->range ? "range" : op->address ? "borrow" : op->predicate_join ? "predicate" :
                            op->join_predicate ? "conditional join" : op->contextual_join ? "contextual join" : (op->generator_sum || op->list_sum) ? "reduction" :
                            op->prefetch ? "prefetch constraint" : op->stream_store ? "stream storage constraint" : op->iteration_write ? "iteration write constraint" : op->disjoint ? "disjoint pointer constraint" : op->label_count ? "goto selector" : op->nullable_choice ? "nullable storage choice" : op->link_presence ? "linked pointer presence proof" : op->quantity_conversion ? "unit conversion" : "operator";
