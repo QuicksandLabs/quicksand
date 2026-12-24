@@ -184,27 +184,6 @@ int rt_concat(State *s, Value *dst, Value *a, Value *b) {
     return OK;
 }
 
-static int text_order(Value a, Value b, CompareBytes compare) {
-    int64_t common = a.length < b.length ? a.length : b.length;
-    int result = 0;
-    if (common && a.stride == 1 && b.stride == 1) {
-        result = compare(data(a), data(b), (size_t)common);
-    } else {
-        for (int64_t j = 0; j < common; ++j) {
-            unsigned x = unit(a, j), y = unit(b, j);
-            if (x != y) return x < y ? -1 : 1;
-        }
-    }
-    if (result) return result;
-    return (a.length > b.length) - (a.length < b.length);
-}
-
-static bool affix(Value text, Value pattern, unsigned info, CompareBytes compare) {
-    if (pattern.length > text.length) return false;
-    int64_t at = (info & 255) == STARTS ? 0 : text.length - pattern.length;
-    return !text_order(substring(text, at, pattern.length), pattern, compare);
-}
-
 static TextSpan span_of(Value text) {
     return (TextSpan){data(text), text.length, text.stride};
 }
@@ -351,38 +330,7 @@ int rt_lines16(State *s, Value *dst, Value *v) {
     return lines(s, dst, *v, true, utf16_line);
 }
 
-void rt_affix16(State *s, Value *dst, Value *v, Value *arg, unsigned info) {
-    (void)s;
-    int64_t at = (info & 255) == STARTS ? 0 : v->length - arg->length;
-    bool result = v->length >= arg->length && !compare_bytes(data(*v) + at * 2, data(*arg), (size_t)arg->length * 2);
-    replace(dst, number(result));
-}
-
-#define SEARCH_HELPERS(suffix, scan, wide, counter) \
-int rt_find_text##suffix(State *s, Value *dst, Value *v, Value *arg) { \
-    (void)s; \
-    Pattern pattern = prepare_pattern(span_of(*arg), scan, wide); \
-    int64_t found = find_pattern(&pattern, *v, 0); \
-    if (found < 0) return failure(s, R_ABSENT); \
-    replace(dst, number((uint64_t)found)); \
-    return OK; \
-} \
-void rt_count_text##suffix(State *s, Value *dst, Value *v, Value *arg) { \
-    (void)s; \
-    if (arg->length == 1 && v->stride == 1 && !wide) { \
-        CountByte count = counter; \
-        replace(dst, number(count(data(*v), (size_t)v->length, *data(*arg)))); \
-    } else { \
-        Pattern pattern = prepare_pattern(span_of(*arg), scan, wide); \
-        replace(dst, number((uint64_t)occurrences(*v, &pattern))); \
-    } \
-} \
-void rt_substring##suffix(State *s, Value *dst, Value *needle, Value *text, unsigned invert) { \
-    (void)s; \
-    Pattern pattern = prepare_pattern(span_of(*needle), scan, wide); \
-    bool found = find_pattern(&pattern, *text, 0) >= 0; \
-    replace(dst, number(found != ((invert & 1) != 0))); \
-} \
+#define SEARCH_HELPERS(suffix, scan, wide) \
 int rt_split##suffix(State *s, Value *dst, Value *v, Value *arg, unsigned info, Value *extra) { \
     (void)info; \
     if (!arg->length) return failure(s, E_SEPARATOR); \
@@ -396,21 +344,10 @@ int rt_replace##suffix(State *s, Value *dst, Value *v, Value *arg, unsigned info
     return substitute(s, dst, *v, &pattern, *extra); \
 }
 
-#define TEXT_HELPERS(suffix, scan, compare, counter) \
-SEARCH_HELPERS(suffix, scan, false, counter) \
-void rt_affix##suffix(State *s, Value *dst, Value *v, Value *arg, unsigned info) { \
-    (void)s; \
-    replace(dst, number(affix(*v, *arg, info, compare))); \
-} \
-void rt_compare_text##suffix(State *s, Value *dst, Value *a, Value *b, unsigned info) { \
-    (void)s; \
-    replace(dst, number(relation((info >> 8) & 255, text_order(*a, *b, compare)))); \
-}
-
-SEARCH_HELPERS(16, NULL, true, NULL)
-TEXT_HELPERS(, find_byte_baseline, compare_bytes, count_byte_baseline)
-TEXT_HELPERS(_target, find_byte_target, compare_bytes_target, count_byte_target)
-TEXT_HELPERS(_auto, select_find(s), select_compare(s), select_count(s))
+SEARCH_HELPERS(16, NULL, true)
+SEARCH_HELPERS(, find_byte_baseline, false)
+SEARCH_HELPERS(_target, find_byte_target, false)
+SEARCH_HELPERS(_auto, select_find(s), false)
 
 static inline TextSpan whole_span(unsigned char *header) {
     return (TextSpan){whole_text_chars(header), (int64_t)whole_text_length(header), 1};

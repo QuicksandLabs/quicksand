@@ -726,25 +726,22 @@ static size_t select_helper(Encoder *e, Instruction *op, size_t fallback) {
     if (kernel) {
 #define SEARCH_ENTRY(name) {name, name##_target, name##_auto}
         static const size_t routines[][3] = {
-            [TEXT_FIND] = SEARCH_ENTRY(rt_find_text),
-            [TEXT_COUNT] = SEARCH_ENTRY(rt_count_text),
-            [TEXT_CONTAINS] = SEARCH_ENTRY(rt_substring),
-            [TEXT_COMPARE] = SEARCH_ENTRY(rt_compare_text),
-            [TEXT_AFFIX] = SEARCH_ENTRY(rt_affix),
             [TEXT_SPLIT] = SEARCH_ENTRY(rt_split),
             [TEXT_REPLACE] = SEARCH_ENTRY(rt_replace)
         };
 #undef SEARCH_ENTRY
         unsigned variant = text_variant(e, narrow);
+        if (kernel != TEXT_SPLIT && kernel != TEXT_REPLACE)
+            fatal("text predicate must use native spans or whole headers");
         return routines[kernel][variant];
     }
     Type type = instruction_type(op->imm);
     Type item = element(type);
     switch (op->op) {
     case COMPARE: return rt_compare;
-    case FIND: return wide_string(type) ? rt_find_text16 : rt_find;
-    case COUNT: return wide_string(type) ? rt_count_text16 : rt_count;
-    case SUBSTRING: return rt_substring16;
+    case FIND: return rt_find;
+    case COUNT: return rt_count;
+    case SUBSTRING: fatal("substring predicate must use a native span");
     case APPEND: return op->contract ? rt_view_append : fallback;
     case SET:
         if (op->contract) return rt_view_set;
@@ -799,7 +796,6 @@ static size_t select_helper(Encoder *e, Instruction *op, size_t fallback) {
         }
         if (wide_string((op->imm >> 8) & ~LIST)) {
             switch (type) {
-            case STARTS: case ENDS: return rt_affix16;
             case SPLIT: return rt_split16;
             case REPLACE: return rt_replace16;
             case JOIN: return rt_join16;
@@ -2478,8 +2474,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         return;
     }
     TextKernel wide_kernel = wide_text_kernel(op);
-    if (wide_kernel && e->function->storage[op->a].text_home &&
-        e->function->storage[op->b].text_home) {
+    if (wide_kernel) {
         static const size_t wide_routines[] = {
             [TEXT_COMPARE] = rt_compare_whole16,
             [TEXT_AFFIX] = rt_affix_whole16,
@@ -2489,7 +2484,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         };
         if (wide_kernel == TEXT_FIND) location(e, op->token);
         runtime_context(e, op);
-        if (text_range_home(e->function->storage[op->a]) || text_range_home(e->function->storage[op->b])) {
+        if (!e->function->storage[op->a].text_home || !e->function->storage[op->b].text_home ||
+            text_range_home(e->function->storage[op->a]) || text_range_home(e->function->storage[op->b])) {
             static const size_t wide_spans[] = {
                 [TEXT_COMPARE] = rt_compare_wide_span,
                 [TEXT_AFFIX] = rt_affix_wide_span,
@@ -2519,8 +2515,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     TextKernel kernel = text_kernel(op);
     if ((kernel == TEXT_COMPARE || kernel == TEXT_AFFIX || kernel == TEXT_FIND ||
          kernel == TEXT_COUNT || kernel == TEXT_CONTAINS) &&
-        (text_range_home(e->function->storage[op->a]) ||
-         text_range_home(e->function->storage[op->b]))) {
+        (!e->function->storage[op->a].text_home || !e->function->storage[op->b].text_home ||
+         text_range_home(e->function->storage[op->a]) || text_range_home(e->function->storage[op->b]))) {
 #define SPAN_ROUTINES(name) {name, name##_target, name##_auto}
         static const size_t routines[][3] = {
             [TEXT_COMPARE] = SPAN_ROUTINES(rt_compare_text_span),

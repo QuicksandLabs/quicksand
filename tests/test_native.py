@@ -1128,6 +1128,40 @@ consume()
         self.assertEqual(self.command("run", stdin="é𐐨é\n".encode()).stdout,
                          b"false true true 2 true 0\nfalse false false 0 false -1\ntrue false true\n")
 
+    def test_legacy_aggregate_text_predicates_use_typed_spans(self):
+        self.source(r"""
+struct Bytes { str text; str query }
+struct Wide { utf16 text; utf16 query }
+noinline inspect(Bytes b) {
+    print(b.text==b.query,b.text>b.query,b.text.startswith(b.query),b.text.endswith(b.query),
+          b.text.count(b.query),b.query in b.text,b.text.index(b.query) ?? -1)
+}
+noinline inspect_wide(Wide b) {
+    print(b.text==b.query,b.text>b.query,b.text.startswith(b.query),b.text.endswith(b.query),
+          b.text.count(b.query),b.query in b.text,b.text.index(b.query) ?? -1)
+}
+inspect(Bytes("ababa","ab"))
+inspect(Bytes("",""))
+inspect(Bytes("abc","z"))
+inspect(Bytes("a\0b\0","\0"))
+inspect_wide(Wide("é𐐨é","é"))
+inspect_wide(Wide("Ā","ÿ"))
+inspect_wide(Wide("",""))
+""")
+        expected = (b"false true true false 2 true 0\ntrue false true true 1 true 0\n"
+                    b"false false false false 0 false -1\nfalse true false true 2 true 1\n"
+                    b"false true true true 2 true 0\nfalse true false false 0 false -1\n"
+                    b"true false true true 1 true 0\n")
+        for target in ("v1", "v3"):
+            self.assertEqual(self.command("run", "--target="+target).stdout, expected)
+            listing = self.command("build", "--asm", "--no-cache", "--target="+target).stdout
+            for helper in (b"compare", b"affix", b"find", b"count", b"contains"):
+                self.assertIn(b"<rt_" + helper + b"_text_span", listing)
+                self.assertIn(b"<rt_" + helper + b"_wide_span>", listing)
+            for helper in (b"rt_find_text", b"rt_count_text", b"rt_compare_text", b"rt_substring", b"rt_affix"):
+                for suffix in (b"", b"16", b"_auto", b"_target"):
+                    self.assertNotIn(b"<" + helper + suffix + b">", listing)
+
     def test_native_wide_text_call_headers_and_results(self):
         self.source("""
 noinline widen(tainted str text) { return utf16(text) }

@@ -1620,6 +1620,26 @@ int64 result=0
 for i in 1..{loops} {{ result+=measure(xs,i & 63) }}
 print(result)
 """, f"{56*loops+2*((loops//64)*2016+sum(i&63 for i in range(1,loops%64+1)))}\n".encode()),
+        "legacy-aggregate-text-predicates": Case(f"""
+struct Bag {{ str text; str query }}
+noinline measure(Bag b) {{
+    return b.text.count(b.query)+(b.text.index(b.query) ?? 0)+(1 if b.text.startswith(b.query) else 0)+(1 if b.text.endswith(b.query) else 0)+(1 if b.query in b.text else 0)+(1 if b.text>b.query else 0)
+}}
+b=Bag("abab" * 32,"ab")
+int64 total=0
+for i in 1..{loops} {{ total+=measure(b) }}
+print(total)
+""",f"{68*loops}\n".encode()),
+        "legacy-aggregate-wide-predicates": Case(f"""
+struct Bag {{ utf16 text; utf16 query }}
+noinline measure(Bag b) {{
+    return b.text.count(b.query)+(b.text.index(b.query) ?? 0)+(1 if b.text.startswith(b.query) else 0)+(1 if b.text.endswith(b.query) else 0)+(1 if b.query in b.text else 0)+(1 if b.text>b.query else 0)
+}}
+b=Bag("é😀é" * 32,"é")
+int64 total=0
+for i in 1..{loops} {{ total+=measure(b) }}
+print(total)
+""",f"{68*loops}\n".encode()),
         "legacy-aggregate-text-validation": Case(f"""
 struct Bag {{ str text }}
 noinline measure(Bag b) {{ return utf8(b.text).len() }}
