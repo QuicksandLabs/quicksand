@@ -78,6 +78,7 @@ typedef struct Contexts Contexts;
 typedef struct Scope Scope;
 typedef struct Constraint Constraint;
 typedef struct ContextUse ContextUse;
+typedef struct Unhandled Unhandled;
 typedef struct Pool Pool;
 typedef struct Encoder Encoder;
 typedef struct Cache Cache;
@@ -684,6 +685,12 @@ static inline bool projected_field(const BorrowLayout *layout, unsigned slot) {
     return layout && slot / 8 < layout->size && (layout->bits[slot / 8] & (1u << (slot % 8)));
 }
 
+struct Unhandled {
+    Token *operation, *site;
+    Function *via;
+    Unhandled *next;
+};
+
 struct Instance {
     Function *function;
     Instance *sibling, *folded, *mock_contract;
@@ -721,6 +728,7 @@ struct Instance {
     unsigned direct_effects, effects;
     Context *context;
     ContextUse *uses;
+    Unhandled *unhandled;
     int slots, arguments, results;
     bool active, recursive, reachable, retained, used, exported, external_variant;
     bool needs_cleanup, preserve_ymm, has_cold, has_handlers, has_precheck, packed_result;
