@@ -503,7 +503,47 @@ static unsigned diagnostic_worker_stride(Instance *worker) {
     return size;
 }
 
-static void select_task_diagnostics(Program *program) {
+static unsigned *diagnostic_cleanup_reasons(Program *program, unsigned *ordinals) {
+    unsigned *reasons = allocate((program->instance_count + 1u) * sizeof(*reasons));
+    unsigned index = 0;
+    for (Instance *i = program->instances; i; i = i->next) {
+        ordinals[index] = i->ordinal;
+        i->ordinal = index++;
+        reasons[i->ordinal] = i->reason_mask;
+    }
+    bool changed;
+    size_t budget = 50000000;
+    do {
+        changed = false;
+        for (Instance *i = program->instances; i; i = i->next) {
+            unsigned mask = reasons[i->ordinal];
+            for (Instruction *op = i->first; op; op = op->next) {
+                if (op->inactive || op->op == THREAD_START || op->op == TASK_SPAWN) continue;
+                size_t n = target_count(op);
+                if (n >= budget) error(op->token, "native cleanup outcome analysis limit reached");
+                budget -= n + 1;
+                for (size_t j = 0; j < n; ++j) {
+                    unsigned incoming = reasons[target_at(op, j)->ordinal];
+                    if (joins_workers(op)) incoming &= ~PANIC_MASK;
+                    mask |= incoming & ~op->handled;
+                }
+            }
+            if (mask)
+                for (Resource *r = i->resources; r; r = r->next)
+                    if (r->cleanup) mask |= reasons[r->cleanup->ordinal];
+            if (mask != reasons[i->ordinal]) {
+                reasons[i->ordinal] = mask;
+                changed = true;
+            }
+        }
+    } while (changed);
+    return reasons;
+}
+
+static void select_native_diagnostics(Program *program) {
+    unsigned *ordinals = program->has_native_task_outcomes ? NULL :
+        allocate((program->instance_count + 1u) * sizeof(*ordinals));
+    unsigned *cleanup_reasons = ordinals ? diagnostic_cleanup_reasons(program, ordinals) : NULL;
     size_t budget = 50000000;
     bool changed;
     do {
@@ -521,7 +561,7 @@ static void select_task_diagnostics(Program *program) {
                 }
             }
             for (Resource *r = i->resources; r; r = r->next)
-                if (r->cleanup && own) {
+                if (r->cleanup && own && (!cleanup_reasons || cleanup_reasons[r->cleanup->ordinal])) {
                     if (own > stride) stride = own;
                     can_secondary = true;
                 }
@@ -563,6 +603,8 @@ static void select_task_diagnostics(Program *program) {
             }
         }
     } while (changed);
+    if (ordinals)
+        for (Instance *i = program->instances; i; i = i->next) i->ordinal = ordinals[i->ordinal];
     for (Instance *i = program->instances; i; i = i->next) {
         if (i->diagnostic_stride && (i->tail_slots || i->tail_loop || i->exported || i->external_variant ||
                                      i->entry_dispatch || i->pin_slots || i->function->inlining == INLINE_CALL))
@@ -605,7 +647,7 @@ static void prepare_outcome_layout(Program *program, Instance *i) {
 }
 
 static void prepare_instance(Program *program, Instance *i) {
-    if (!program->has_native_task_outcomes) prepare_outcome_layout(program, i);
+    if (!program->has_native_diagnostics) prepare_outcome_layout(program, i);
     uint64_t started = program->timings ? nanos() : 0;
     if (!i->restored) {
         if (program->incremental && !i->compact_raw_known) prepare_compact_body(i);
@@ -787,12 +829,21 @@ void analyze(Program *program) {
     if (program->conformance) prepare_conformance(program);
     link_cleanup(program);
     if (program->has_tasks) resolve_tasks(program);
+    program->has_native_diagnostics = program->has_native_task_outcomes;
+    if (!program->has_native_diagnostics && program->arch == ARCH_AMD64)
+        for (Instance *i = program->instances; i && !program->has_native_diagnostics; i = i->next)
+            if (i->outcome_active.count)
+                for (Resource *r = i->resources; r; r = r->next)
+                    if (r->cleanup) {
+                        program->has_native_diagnostics = true;
+                        break;
+                    }
     resolve_stack_arguments(program);
     infer_table_result_loans(program);
     prepare_reason_spans(program);
     if (compact_calls_allowed(program)) select_compact_calls(program);
     bool piece_results = native_piece_result_candidates(program);
-    bool post_flow_arguments = piece_results || typed_argument_flow_candidates(program) || program->has_native_task_outcomes;
+    bool post_flow_arguments = piece_results || typed_argument_flow_candidates(program) || program->has_native_diagnostics;
     if (!post_flow_arguments) select_typed_arguments(program);
     bool cells = projected_cell_candidates(program);
     bool tables = native_table_call_candidates(program);
@@ -802,12 +853,16 @@ void analyze(Program *program) {
     if (cells || tables || text_results || list_results || piece_results || post_flow_arguments || owned_tasks ||
         frame_register_candidates(program)) {
         parallel(program, prepare_instance);
-        if (program->has_native_task_outcomes) {
-            connect_tasks(program);
-            propagate_task_outcomes(program);
-            select_task_diagnostics(program);
+        if (program->has_native_diagnostics) {
+            if (program->has_native_task_outcomes) {
+                connect_tasks(program);
+                propagate_task_outcomes(program);
+            }
+            select_native_diagnostics(program);
+            program->has_native_diagnostics = program->has_native_task_outcomes;
+            for (Instance *i = program->instances; i && !program->has_native_diagnostics; i = i->next)
+                program->has_native_diagnostics = i->diagnostic_stride != 0;
             parallel(program, prepare_outcome_layout);
-
         }
         if (post_flow_arguments) {
             // Borrowed results need exact scheduled owner deaths and

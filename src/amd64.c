@@ -210,7 +210,7 @@ static unsigned *reason_redirects(Program *program, const RuntimeImage *image, c
         fatal("native code reason span escaped code-only image proof");
     if (live[image->helpers[rt_catch_static_header_span]] && !runtime_reason_static_headers_only(outside,generic,owned_header))
         fatal("native static reason span escaped immutable header image proof");
-    bool native = program->has_native_task_outcomes;
+    bool native = program->has_native_diagnostics;
     if (!native && !runtime_reason_headers_only(outside, generic)) return NULL;
     const unsigned pairs[][2] = {
         {rt_fail_code, !native && codes ? rt_fail_code_only : rt_fail_code},
@@ -218,8 +218,8 @@ static unsigned *reason_redirects(Program *program, const RuntimeImage *image, c
             owned_header ? rt_release_reason_header : rt_release_reason_code},
         {rt_reason_view, native ? rt_reason_view_native_checked : codes ? rt_reason_view_code : rt_reason_view_header},
         {rt_report_reason, native ? rt_report_reason_native_checked : codes ? rt_report_code : rt_report_header},
-        {rt_sim_point, native ? rt_sim_native_point : rt_sim_point},
-        {rt_sim_sleep, native ? rt_sim_native_sleep : rt_sim_sleep}
+        {rt_sim_point, program->has_native_task_outcomes ? rt_sim_native_point : rt_sim_point},
+        {rt_sim_sleep, program->has_native_task_outcomes ? rt_sim_native_sleep : rt_sim_sleep}
     };
     unsigned *redirect = allocate(image->count * sizeof(*redirect));
     bool any = false;

@@ -176,14 +176,66 @@ match attempt(n) {
         failure = self.command("run", stdin=b"-3\n", status=1)
         self.assertEqual(failure.stderr, b"err at line 9: Bad {code=-3}\n")
         fallible = source.replace("rollback(Ticket t) {id=destruct t; cleaned.store(id)}",
-                                  'rollback(Ticket t) {id=destruct t; panic("cleanup")}')
-        self.reject(fallible, "typed outcome across fallible cleanup")
+                                  'rollback(Ticket t) {id=destruct t; cleaned.store(id); panic("cleanup")}')
+        self.source(fallible[:fallible.index("n=read_int(stdin)")] + "print(attempt(read_int(stdin)))\n")
+        for value, expected in ((b"-3\n", b"panic at line 4: cleanup\nsecondary err at line 9: Bad {code=-3}\n"),
+                                (b"0\n", b"panic at line 10: Wide {code=17, extra=42}\nsecondary panic at line 4: cleanup\n")):
+            result = self.command("run", stdin=value, status=1)
+            self.assertEqual(result.stderr, expected)
+        self.assertEqual(self.command("run", stdin=b"9\n").stdout, b"9\n")
+        caught = fallible.replace("panic(Wide w)=>print(w.code,w.extra,cleaned.load())",
+                                  'panic(Wide w)=>print(w.code,w.extra,cleaned.load())\n    panic(_)=>print("cleanup panic")')
+        self.source(caught)
+        for value, expected in ((b"-3\n", b"cleanup panic\n"), (b"0\n", b"17 42 0\n"), (b"9\n", b"9 9\n")):
+            result = self.command("run", stdin=value)
+            self.assertEqual(result.stdout, expected)
+            self.assertEqual(result.stderr, b"")
         released = fallible.replace("    t=Ticket(n)\n", "    t=Ticket(n)\n    close(t)\n").replace(
             "    close(t)\n    return n", "    return n")
         self.source(released)
         self.assertEqual(self.command("run", stdin=b"-3\n").stdout, b"-3 -3\n")
         self.reject(fallible.replace('panic("cleanup")', 'panic(Bad(id))'),
                     "typed outcome from a failure destroyer")
+
+    def test_native_typed_secondary_survives_ordinary_cleanup_calls(self):
+        source = """linear(close,fail=rollback) struct Ticket { int id }
+close(Ticket t) {_=destruct t}
+noinline fail_cleanup(int n) {if n<0 {panic("cleanup negative")};panic("cleanup")}
+rollback(Ticket t) {id=destruct t;fail_cleanup(id)}
+struct Bad {int code}
+noinline attempt(int n) {
+    t=Ticket(n)
+    if n<0 {return err(Bad(n))}
+    close(t)
+    return n
+}
+noinline forward(int n) {return attempt(n)}
+print(forward(read_int(stdin)))
+"""
+        self.source(source)
+        result = self.command("run", stdin=b"-3\n", status=1)
+        self.assertEqual(result.stderr, b"panic at line 3: cleanup negative\nsecondary err at line 8: Bad {code=-3}\n")
+        self.assertEqual(self.command("run", stdin=b"9\n").stdout, b"9\n")
+        self.source("""linear(close,fail=rollback) struct Ticket { int id }
+close(Ticket t) {_=destruct t}
+rollback(Ticket t) {_=destruct t;panic("cleanup")}
+struct Bad {int code}
+noinline int panic worker(int n) {if n<0 {panic("child")};return n}
+noinline attempt(int n) {
+    t=Ticket(n)
+    apply(sched=Scheduler(threads=3)) {
+        a=spawn worker(n)
+        if n<0 {return err(Bad(n))}
+        print(await a)
+    }
+    close(t)
+}
+attempt(read_int(stdin))
+""")
+        result = self.command("run", stdin=b"-3\n", status=1)
+        self.assertEqual(result.stderr, b"panic at line 5: child\nsecondary err at line 10: Bad {code=-3}\n"
+                         b"additional cleanup failures\n")
+        self.assertEqual(self.command("run", stdin=b"9\n").stdout, b"9\n")
 
     def test_dead_failure_destroyer_does_not_change_declared_outcomes(self):
         source = """linear(close,fail=rollback) struct Ticket { int id }
