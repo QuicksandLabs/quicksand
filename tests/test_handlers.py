@@ -181,10 +181,35 @@ class Stop {
 }
 step(int i) { return perform Check(i) }
 apply (stop = Stop()) {
-    let x = step(1)
-    print(x)
+    let f = (int j) { return step(j) }
+    print(f(1))
 }
 """, "performed outside the apply block's own body")
+        self.output("""
+class Stop {
+    handle {
+        Check(v), k => {
+            if (v > 3) { return }
+            k(v * 2)
+        }
+    }
+}
+step(int i) {
+    let d = perform Check(i)
+    if (d > 4) { return d + 100 }
+    return d
+}
+twice(int i) { return step(i) + step(i + 1) }
+apply (stop = Stop()) {
+    for i in 1..9 {
+        let x = twice(i)
+        print("got", i, x)
+        if (step(i) > 2 && i < 9) { print("big", i) }
+    }
+    print("not reached")
+}
+print("end")
+""", "got 1 6\ngot 2 110\nbig 2\nend\n")
         self.reject("""
 class Stop {
     handle {

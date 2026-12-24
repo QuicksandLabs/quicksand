@@ -486,6 +486,12 @@ static bool handled_outside(Check *s, Token *operation) {
     return here && here == entry;
 }
 
+bool aborts_here(Check *s) {
+    for (Rule *r = s->program->contexts && s->context ? s->context->handlers : NULL; r; r = r->next)
+        if (r->binding->abort && r->binding->abort_instance == s->instance) return true;
+    return false;
+}
+
 bool aborting_operation(Check *s, Token *operation) {
     Binding *b = NULL;
     HandlerArm *arm = s->program->contexts ? handler_arm(s->context, operation, &b) : NULL;

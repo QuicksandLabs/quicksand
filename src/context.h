@@ -88,6 +88,7 @@ void enter_context(Check *s);
 void leave_context(Check *s, Token *t, bool loop);
 void leave_guards(Check *s, Token *t, struct Guard *stop);
 bool aborting_operation(Check *s, Token *operation);
+bool aborts_here(Check *s);
 void charge_work(Check *s, Token *t);
 bool work_allowance_constructor(Module *module, Node *expr);
 Node *work_allowance_input(Node *expr);

@@ -773,6 +773,9 @@ typedef struct InlinedCall {
     Function *function;
     struct InlinedCall *outer;
     struct Guard *guards;
+    Ref result;
+    Type declared;
+    bool typed;
 } InlinedCall;
 
 static Function *plain_callee(Check *s, Node *call) {
@@ -788,11 +791,11 @@ static bool reaches_abort(Check *s, Function *f, Node *n, unsigned depth) {
     for (; n && depth < MAX_DEPTH; n = n->next) {
         if (n->kind == LAMBDA) continue;
         if (n->kind == PERFORM && aborting_operation(s, n->name)) return true;
-        if (n->kind == EVAL && n->a && n->a->kind == CALL && depth < 64) {
+        if (n->kind == CALL && depth < 64) {
             Check scope = *s;
             scope.vars = NULL;
             scope.module = f->module;
-            Function *callee = plain_callee(&scope, n->a);
+            Function *callee = plain_callee(&scope, n);
             if (callee && callee != f && reaches_abort(s, callee, callee->body, depth + 8)) return true;
         }
         if (reaches_abort(s, f, n->a, depth + 1) || reaches_abort(s, f, n->b, depth + 1) ||
@@ -804,10 +807,8 @@ static bool reaches_abort(Check *s, Function *f, Node *n, unsigned depth) {
 
 static Check generator_call(Check *s, Node *call, Function *f);
 
-bool inline_aborting_call(Check *s, Node *call) {
-    if (!s->program->contexts || call->kind != CALL) return false;
-    Function *f = plain_callee(s, call);
-    if (!f || !reaches_abort(s, f, f->body, 0)) return false;
+static bool inline_aborting(Check *s, Node *call, Function *f, Ref *result) {
+    if (!f || !aborts_here(s) || !reaches_abort(s, f, f->body, 0)) return false;
     for (InlinedCall *at = s->inlined; at; at = at->outer)
         if (at->function == f) unsupported(call->token, "a recursive call reaching a handler arm that may not resume");
     if (f->scheme || f->contracts || f->rest || f->keywords || f->heap || f->stack || f->recursion || f->count > MAX_ARGS)
@@ -816,7 +817,7 @@ bool inline_aborting_call(Check *s, Node *call) {
         if (!f->params[i].type) unsupported(f->params[i].name, "an untyped parameter of a function reaching a handler arm that may not resume");
     f->driven = f->inlined = true;
     Check g = generator_call(s, call, f);
-    InlinedCall here = {f, s->inlined, s->guards};
+    InlinedCall here = {.function = f, .outer = s->inlined, .guards = s->guards, .declared = f->result};
     g.inlined = &here;
     g.inline_end = label();
     g.yielding = NULL;
@@ -825,12 +826,37 @@ bool inline_aborting_call(Check *s, Node *call) {
     leave(&g, NULL);
     s->write_clock = g.write_clock;
     bind_label(s, g.inline_end);
+    if (result) *result = here.typed ? here.result : reference(0, VOID);
     return true;
+}
+
+bool inline_aborting_call(Check *s, Node *call) {
+    if (!s->program->contexts || call->kind != CALL) return false;
+    return inline_aborting(s, call, plain_callee(s, call), NULL);
+}
+
+bool inline_aborting_value(Check *s, Node *call, Function *f, Ref *result) {
+    if (!s->program->contexts || call->kind != CALL || f->receiver || f->member || f->test || f->implicit || f->yields ||
+        !f->body)
+        return false;
+    return inline_aborting(s, call, f, result);
 }
 
 bool inline_return(Check *s, Node *n) {
     if (n->kind == BECOME) unsupported(n->token, "become inside a function reaching a handler arm that may not resume");
-    if (n->a) value(s, n->a, UNKNOWN);
+    InlinedCall *here = s->inlined;
+    if (n->a) {
+        Type want = here->typed ? here->result.type : here->declared ? here->declared : UNKNOWN;
+        Ref v = value(s, n->a, want);
+        if (linear(v.type) || pointer_type(v.type))
+            unsupported(n->token, "returning a linear value or pointer from a function reaching a handler arm that may not resume");
+        if (want) v = convert(s, n->token, v, want, false);
+        if (!here->typed) {
+            here->result = reference(slots(s, n->token, value_slots(v.type)), v.type);
+            here->typed = true;
+        }
+        emit(s, n->token, COPY, here->result.slot, v.slot, 0, v.type);
+    }
     for (Variable *v = s->vars; v; v = v->next)
         if (linear(v->ref.type)) emit(s, n->token, END_BINDING, v->ref.slot, 0, 0, 0);
     leave_guards(s, n->token, s->inlined->guards);
