@@ -226,3 +226,52 @@ noinline consume() {
 consume()
 """)
         self.assertEqual(self.command("run",stdin=b"a\nb\nc\n").stdout,b"a\nc\n")
+
+    def test_temporary_removed_owner_ends_with_its_statement(self):
+        for use in ('print(xs.remove(0))', 'size=xs.remove(0).len()'):
+            self.source(f"""
+noinline conflict() {{
+    xs=[read_line(stdin),read_line(stdin)]
+    before=xs[0]
+    {use}
+    print(before)
+}}
+conflict()
+""")
+            self.assertIn(b"borrowed list element may outlive its source",
+                          self.command("check",status=1).stderr)
+
+    def test_temporary_removed_owner_lives_through_same_statement(self):
+        self.source("""
+noinline preserve() {
+    xs=[read_line(stdin),read_line(stdin)]
+    before=xs[0]
+    print(xs.remove(0),before)
+}
+preserve()
+""")
+        self.assertEqual(self.command("run",stdin=b"a\nb\n").stdout,b"a a\n")
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_remove_header_list>",asm)
+        self.assertNotIn(b"<rt_get>",asm)
+        self.assertNotIn(b"<rt_remove>",asm)
+        for use, expected in (("xs.remove(0)[:1]",b"a abc\n"), ("copy(xs.remove(0))",b"abc abc\n")):
+            self.source(f"""
+noinline preserve() {{
+    xs=[read_line(stdin),read_line(stdin)]
+    before=xs[0]
+    print({use},before)
+}}
+preserve()
+""")
+            self.assertEqual(self.command("run",stdin=b"abc\nb\n").stdout,expected)
+        self.source("""
+noinline preserve() {
+    xs=[read_line(stdin),read_line(stdin)]
+    before=xs[0]
+    print(xs.remove(1))
+    print(before)
+}
+preserve()
+""")
+        self.assertEqual(self.command("run",stdin=b"a\nb\n").stdout,b"b\na\n")

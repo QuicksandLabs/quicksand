@@ -1416,6 +1416,13 @@ static void sort_options(Check *s, Token *t, Node *args, Type type) {
         error(t, "ordering is not defined for %s, sort it with a key", type_string(element(type)));
 }
 
+static void remember_list_temporary(Check *s, Ref result) {
+    if (!s->statement_depth || !owned_type(result.type) || text_view_type(result.type)) return;
+    ListTemporary *temporary = allocate(sizeof(*temporary));
+    *temporary = (ListTemporary){s->list_temporaries, result.slot};
+    s->list_temporaries = temporary;
+}
+
 static Ref change_list(Check *s, Node *n) {
     Token *t = n->name;
     ListPlace place = list_place(s, n->a, LIST_RESIZE);
@@ -1473,14 +1480,16 @@ static Ref change_list(Check *s, Node *n) {
             mutate_list(s, t, &place, REMOVE, dst, index.slot, flags, ERROR | PANIC);
             Ref result = reference(dst, element(v.type));
             if (type_contains_text_views(result.type)) inherit_text_view_origins(&result, place.root->ref);
+            remember_list_temporary(s, result);
             return result;
         }
     } else {
         int dst = slots(s, t, value_slots(element(v.type)));
         mutate_list(s, t, &place, POP, dst, 0, 0, ERROR | PANIC);
         Ref result = reference(dst, element(v.type));
-            if (type_contains_text_views(result.type)) inherit_text_view_origins(&result, place.root->ref);
-            return result;
+        if (type_contains_text_views(result.type)) inherit_text_view_origins(&result, place.root->ref);
+        remember_list_temporary(s, result);
+        return result;
     }
     return reference(0, VOID);
 }

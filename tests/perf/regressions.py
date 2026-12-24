@@ -1694,6 +1694,18 @@ noinline measure(int n) {{
 }}
 print(measure({loops}))
 """,f"{5*loops}\n".encode()),
+        "native-header-list-remove-temporary-loan": Case(f"""
+noinline measure(int n) {{
+    wrap int total=0
+    for i in 1..n {{
+        xs=[str(i & 7),str((i+1) & 7)]
+        before=xs[0]
+        total+=(wrap int)(xs.remove(0).len()+before.len())
+    }}
+    return total & 2147483647
+}}
+print(measure({loops}))
+""",f"{2*loops}\n".encode()),
         "native-header-list-remove-live-loan": Case(f"""
 noinline measure(int n) {{
     wrap int total=0

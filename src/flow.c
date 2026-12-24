@@ -519,7 +519,10 @@ static void enqueue(Work *w, int pc, int a, int b, Token *t) {
     pending_fact(w, pc, a < b ? a : b, a < b ? b : a, t);
 }
 
-enum { LIST_OTHER_ALIAS = 1, LIST_REMOVED_OWNER = 2, LIST_REMAINING_OWNER = 4, LIST_ORIGIN_SCALE = 8 };
+enum {
+    LIST_OTHER_ALIAS = 1, LIST_REMOVED_OWNER = 2, LIST_REMAINING_OWNER = 4,
+    LIST_TEMP_OWNER = 8, LIST_ORIGIN_SCALE = 16
+};
 
 static bool list_owned_element_read(Instruction *i) {
     return i->op == GET && i->owned_element_read && !i->c;
@@ -1001,7 +1004,7 @@ static bool dependent_element_projection(Instruction *i) {
     return false;
 }
 
-/* Count direct operand uses, not the artificial drop or binding marker.
+/* Track each last direct operand use, not the artificial drop or binding marker.
  * A truly unused removal result has no receiving owner. Reanchoring
  * a used result requires additional ownership transfer analysis. */
 static bool list_actual_reads(Instruction *i, int *an, int *bn, int *cn) {
@@ -1014,8 +1017,8 @@ static bool list_actual_reads(Instruction *i, int *an, int *bn, int *cn) {
     return 1;
 }
 
-static bool *list_read_slots(Graph *g, Instance *fn, int length) {
-    bool *reads = allocate((size_t)fn->slots * sizeof(bool));
+static int *list_read_slots(Graph *g, Instance *fn, int length) {
+    int *reads = allocate((size_t)fn->slots * sizeof(*reads));
     for (int pc = 0; pc < length; ++pc) {
         Instruction *i = g->code[pc];
         int an, bn, cn;
@@ -1023,9 +1026,61 @@ static bool *list_read_slots(Graph *g, Instance *fn, int length) {
         int starts[] = {i->a, i->b, i->c}, counts[] = {an,bn,cn};
         for (unsigned j = 0; j < 3; ++j)
             if (starts[j]) for (int k = 0; k < counts[j] && starts[j] + k < fn->slots; ++k)
-                reads[starts[j] + k] = true;
+                reads[starts[j] + k] = pc + 1;
     }
     return reads;
+}
+
+/* A temporary can be kept alive through a read in its statement,
+ * never through an operation that might transfer its owner elsewhere.
+ * Non-retaining text and scalar observations need no ownership transfer. */
+static bool list_temporary_readonly(Instruction *op) {
+    switch (op->op) {
+    case PRINT: case DISPLAY: case LENGTH: case CHECK_INDEX: case COMPARE: case IF_COMPARE:
+    case COUNT: case FIND: case PREFETCH: case PARSE_INT: case SUBSTRING:
+    case STRING_OP: case TEXT_JOIN: case TEXT_FORMAT: case CONCAT: case REDUCE:
+    case VIEW: case CLONE: case TRANSCODE: case FORMAT: case TEXT_REPEAT:
+        return true;
+    case GET:
+        return !owned_type(element(instruction_type(op->imm)));
+    default:
+        return false;
+    }
+}
+
+static bool list_reads_slot(Instruction *i, int slot) {
+    int an, bn, cn;
+    if (!list_actual_reads(i, &an, &bn, &cn)) return false;
+    return (i->a && slot >= i->a && slot - i->a < an) ||
+           (i->b && slot >= i->b && slot - i->b < bn) ||
+           (i->c && slot >= i->c && slot - i->c < cn);
+}
+
+/* Accept an unnamed argument staging copy only when every use is an
+ * observation before the source's temporary boundary. Do not mistake a
+ * later binding, escaping aggregate store, or call for a loan. */
+static bool list_temporary_read_copy(Graph *g, const int *reads, int pc, int end, Instruction *copy) {
+    if (copy->dst == copy->a) return true;
+    if (copy->op != COPY || !owned_type(copy->imm) || copy->target || copy->reasons) return false;
+    int slot = copy->dst;
+    int last = reads[slot] - 1;
+    if (last <= pc || last >= end) return false;
+    bool read = false;
+    for (int j = pc + 1; j <= last; ++j) {
+        Instruction *op = g->code[j];
+        if (op->inactive) continue;
+        if (op->op == LABEL || op->op == JUMP || op->op == IF_TRUE || op->op == IF_FALSE ||
+            op->op == IF_COMPARE || op->op == IF_TAG || op->op == IF_REASON) return false;
+        if (op->dst == slot && (op->op == WRITE_BINDING || op->op == MUTATE_BINDING ||
+                                op->op == MOVE_BINDING)) return false;
+        if (list_reads_slot(op, slot)) {
+            if (!list_temporary_readonly(op)) return false;
+            read = true;
+        }
+        if (op->dst && op->op < KEEP_ALIVE && op->op != DROP &&
+            slot >= op->dst && slot - op->dst < instruction_output_slots(op)) return false;
+    }
+    return read;
 }
 
 /* A direct named receiver takes the returned owner. Begin the reanchored
@@ -1060,7 +1115,12 @@ static void list_element_loans(Graph *g, Instance *fn, Work *w) {
     if (!w->queue) return;
     int length = g->blocks[g->count - 1].end;
     const int *indices = g->list_indices;
-    bool *reads = list_read_slots(g, fn, length);
+    int *reads = list_read_slots(g, fn, length);
+    int *ends = allocate((size_t)fn->slots * sizeof(*ends));
+    for (int pc = 0; pc < length; ++pc) {
+        Instruction *i = g->code[pc];
+        if (i->op == END_BINDING && !i->inactive && i->dst) ends[i->dst] = pc;
+    }
     size_t steps = 0;
     while (w->queue) {
         Fact *f = w->queue;
@@ -1070,6 +1130,7 @@ static void list_element_loans(Graph *g, Instance *fn, Work *w) {
         int owner = encoded / LIST_ORIGIN_SCALE;
         bool alternate = encoded & LIST_OTHER_ALIAS;
         bool removed_owner = encoded & LIST_REMOVED_OWNER;
+        bool temporary_owner = encoded & LIST_TEMP_OWNER;
         for (int pc = f->pc; pc < length; ++pc) {
             Instruction *i = g->code[pc];
             if (++steps > 50000000) error(i->token, "list element lifetime analysis limit reached");
@@ -1083,6 +1144,12 @@ static void list_element_loans(Graph *g, Instance *fn, Work *w) {
                                   (i->c && loan >= i->c && loan - i->c < cn)));
             if (origin < 0 && read)
                 error(i->token, "borrowed list element may outlive its source, use copy(element) before replacing the element");
+            if (origin > 0 && temporary_owner && list_reads_slot(i, owner) &&
+                !list_temporary_readonly(i) &&
+                !(i->op == COPY && i->a == owner && list_temporary_read_copy(g, reads, pc, ends[owner], i))) {
+                if (read) error(i->token, "borrowed list element overlaps a temporary owner transfer, use copy(element)");
+                origin = -origin;
+            }
             if (origin > 0 && (removed_owner || (!alternate && (origin & LIST_REMAINING_OWNER))) && read && instruction) {
                 if (i->op == FINISH && loan_in_a && (removed_owner || owner > fn->arguments))
                     error(i->token, "cannot return a borrowed list element as an owned value, use copy(element)");
@@ -1112,6 +1179,13 @@ static void list_element_loans(Graph *g, Instance *fn, Work *w) {
                 (i->op == END_BINDING || i->op == MOVE_BINDING || i->op == MUTATE_BINDING ||
                  i->op == TEXT_EXTEND || (i->op == TEXT_REPEAT && i->a == owner)))
                 origin = -origin;
+            // A loop can execute the same temporary producer again
+            // before the enclosing statement exits. The new generation
+            // cannot justify a loan of the previous allocation.
+            if (origin > 0 && temporary_owner && instruction && i->dst &&
+                owner >= i->dst && owner - i->dst < instruction_output_slots(i) &&
+                !(i->op == COPY && i->a == owner && i->dst == owner))
+                origin = -origin;
             if (origin > 0 && i->dst == owner && i->op == WRITE_BINDING && i->a != owner) {
                 if (alternate) break;
                 origin = -origin;
@@ -1137,6 +1211,13 @@ static void list_element_loans(Graph *g, Instance *fn, Work *w) {
                             stop_after_success = index >= 0 && index == removed;
                             if (!stop_after_success) origin |= LIST_REMAINING_OWNER;
                         } else if (!reads[i->dst]) origin = -origin;
+                        else if (ends[i->dst] > pc) {
+                            if (i->direction != ONLY_JUMP)
+                                pending_key_fact(w, pc + 1, i->dst * LIST_ORIGIN_SCALE + LIST_REMOVED_OWNER + LIST_TEMP_OWNER,
+                                                 loan, -1, i->token);
+                            stop_after_success = index >= 0 && index == removed;
+                            if (!stop_after_success) origin |= LIST_REMAINING_OWNER;
+                        }
                     }
                     index = -1;
                 }

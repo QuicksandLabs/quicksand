@@ -852,10 +852,19 @@ bool statement(Check *s, Node *n) {
         n->kind != FOR && n->kind != EACH && n->kind != WHILE && n->kind != UNSWITCH &&
         (n->kind != MATCH || !n->type)) s->jump_region = n;
     bool rebind = s->rebind_borrows;
+    ListTemporary *outer_temporaries = s->list_temporaries;
     ++s->statement_depth;
     s->rebind_borrows = s->statement_depth == 2 && n->kind == ASSIGN &&
                         !s->jumps && !s->loop && !s->handler && !s->guards;
     bool exits = lower_statement(s, n);
+    // A used but unbound removal result owns the selected allocation
+    // only within this statement. This compiler-only marker is stripped
+    // along with named binding lifetime markers before code generation.
+    while (s->list_temporaries != outer_temporaries) {
+        ListTemporary *temporary = s->list_temporaries;
+        if (!exits) emit(s, n->token, END_BINDING, temporary->slot, 0, 0, 0);
+        s->list_temporaries = temporary->next;
+    }
     --s->statement_depth;
     s->rebind_borrows = rebind;
     s->receivers = range;

@@ -130,6 +130,11 @@ typedef struct {
     int first, past;
 } TupleRange;
 
+typedef struct ListTemporary {
+    struct ListTemporary *next;
+    int slot;
+} ListTemporary;
+
 struct Check {
     Program *program;
     Module *module;
@@ -143,6 +148,7 @@ struct Check {
     struct Guard *guards;
     Variable *vars, *parameters, *receiver;
     TextViewOrigin *expired_text_owners;
+    ListTemporary *list_temporaries;
     struct Exclusive *exclusive;
     struct IndexUse *indices;
     struct Separation *separate;
