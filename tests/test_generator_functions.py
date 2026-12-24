@@ -367,6 +367,8 @@ print(sum(x for x in halves(1.0)))
 let h = halves(2.0)
 print([v * 10.0 for v in h])
 """, "5 5\n1\n4\n9\n16\n-1\n1\n4\n1.75\n[20.0, 10.0, 5.0, 2.5]\n")
+        report = self.command("check","--require-algebraic-result","--inference-all").stdout
+        self.assertIn(b"first_two: algebraic result int", report)
 
     def test_generator_methods_and_records_are_kept_in_frames(self):
         self.output("""

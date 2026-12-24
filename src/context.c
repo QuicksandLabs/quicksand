@@ -562,6 +562,29 @@ static HandlerArm *handler_arm(Context *c, Token *operation, Binding **binding) 
     return NULL;
 }
 
+Context *context_principal_scope(Program *p, Context *context, Scope *scope) {
+    return bind_scope(p, context, scope);
+}
+
+/* Inference may inspect the exact selected handler, without recording
+ * a concrete operation use or changing a live checker path. The arm's
+ * lexical context excludes the chosen handler and every nearer one,
+ * just as the concrete handler exit transition does. */
+Function *context_principal_arm(Program *p, Context *context, Token *operation, Context **outer) {
+    if (!p->contexts || !context) return NULL;
+    Binding *binding = NULL;
+    HandlerArm *arm = handler_arm(context, operation, &binding);
+    if (!arm) return NULL;
+    Context trimmed = *context;
+    for (Rule *r = context->handlers; r; r = r->next) {
+        if (r->binding != binding) continue;
+        trimmed.handlers = r->next;
+        *outer = intern_context(p->contexts, &trimmed);
+        return arm->function;
+    }
+    fatal("selected principal handler is absent from its context");
+}
+
 static Binding *handler_choice(Context *c, Token *operation) {
     Binding *b;
     handler_arm(c, operation, &b);

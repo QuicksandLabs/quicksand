@@ -20,6 +20,30 @@ class Doubler {
 
 
 class Handlers(CompilerCase):
+    def test_principal_operation_is_instantiated_in_the_selected_outer_context(self):
+        self.source("""
+class Number {
+    handle { Read(n), k => k(n+1) }
+}
+class Text {
+    handle { Read(n), k => k(str(n)+"!") }
+}
+class Outer {
+    handle { Read(n), k => k((perform Read(n))+10) }
+}
+noinline ask(int n) { return perform Read(n) }
+apply (num=Number()) {
+    print(ask(4))
+    apply (outer=Outer()) { print(ask(4)) }
+}
+apply (text=Text()) { print(ask(7)) }
+""")
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout, b"5\n15\n7!\n")
+        report = self.command("check","--require-algebraic-result","--inference-all").stdout
+        self.assertEqual(report.count(b"ask: algebraic result int"), 2)
+        self.assertIn(b"ask: algebraic result str", report)
+        self.assertIn(b"Outer.Read: algebraic result int", report)
+
     def test_immediate_arms_resume_with_a_value_or_nothing(self):
         self.output(STUB + """
 work(int n) {
@@ -280,6 +304,8 @@ apply (outer = Outer()) {
                     "exceeds its declared bound")
         self.output(STUB + "ask(int n) { return perform Ask(n) }\n"
                     "pure local(int n) {\n    apply (stub = Stub()) { return ask(n) }\n}\nprint(local(1))", "2\n")
+        report = self.command("check","--require-algebraic-result","--inference-all").stdout
+        self.assertIn(b"local: algebraic result int", report)
 
     def test_handler_fields_keep_state_for_the_apply_block(self):
         self.output("""

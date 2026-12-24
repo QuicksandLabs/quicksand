@@ -1506,6 +1506,16 @@ static Type method_representation(TypeSolver *s, const TypeOperation *op, bool c
             if ((joined & LIST) && text_view_type(element(joined))) receiver = joined;
         }
     }
+    Function *generator = receiver ? generator_of(receiver) : NULL;
+    if (!op->requirement && generator && is(op->method, "next")) {
+        if (op->count) error(op->site, "a stored generator only supports .next() without arguments");
+        if (!generator->yield_typed) return UNKNOWN;
+        if (constrain && op->has_evaluation) {
+            type_effect_add(s, op->evaluation, 0, true);
+            type_reason_add(s, op->evaluation, ABSENT_MASK);
+        }
+        return generator->yield_type;
+    }
     Record *tagged = record(receiver);
     if (!op->requirement && tagged && tagged->capability) {
         unsigned rights;

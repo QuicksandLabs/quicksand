@@ -128,6 +128,7 @@ typedef struct {
 typedef struct PrincipalScope {
     Function *function;
     const struct PrincipalScope *parent;
+    Context *context;
     const FlowBinding *locals;
     TypeTermId *cycle;
     const TypeTermId *formals;
@@ -138,7 +139,7 @@ typedef struct PrincipalScope {
     Reason contract;
     unsigned profile;
     int default_before;
-    bool in_default, in_loop, contextual;
+    bool in_default, in_loop, contextual, handler_context_known;
     TypeTermId parameters[MAX_ARGS];
 } PrincipalScope;
 
@@ -379,6 +380,8 @@ static TypeTermId named_type(Inference *s, const PrincipalScope *scope, Function
                              unsigned depth) {
     for (const PrincipalScope *current = scope; current; current = current->parent) {
         if (current->function != f) continue;
+        if (scope->handler_context_known && current->handler_context_known && s->program->contexts &&
+            current->context != function_context(s->program, f, scope->context)) continue;
         if (current->in_default) unsupported(site, "recursive default arguments in principal inference");
         if (!current->cycle) unsupported(site, "recursive inference without a provisional function");
         s->cyclic = true;
@@ -760,6 +763,7 @@ static unsigned finish_term_arguments(Inference *s, const PrincipalScope *scope,
                                       PrincipalArguments *actual, Token *site, TypeTermId *args,
                                       unsigned depth, const PrincipalCallable *closure) {
     PrincipalScope defaults = {.function = f, .parent = scope, .in_default = true, .effects = actual->effects,
+                               .context = scope ? scope->context : s->context,
                                .contextual = scope ? scope->contextual : s->program->contexts != NULL};
     bool default_dimensions = false;
     int visible = f->count - f->captures;
@@ -1840,8 +1844,8 @@ static TypeTermId principal_address(Inference *s, const PrincipalScope *scope, N
 }
 
 static const Binding *principal_io_binding(Inference *s,const PrincipalScope *scope) {
-    if (!s->concrete || scope->contextual || !s->context) return NULL;
-    const Binding *binding=context_principal_binding(s->context,IO_SLOT);
+    if (!s->concrete || scope->contextual || !scope->context) return NULL;
+    const Binding *binding=context_principal_binding(scope->context,IO_SLOT);
     return binding && binding->source ? binding : NULL;
 }
 
@@ -2422,11 +2426,33 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
     }
     case PERFORM: {
         if (scope->contract || scope->in_default) error(n->name, "a contract cannot perform an operation");
+        TypeTermId args[MAX_ARGS];
+        unsigned count = 0;
         for (Node *arg = n->b; arg; arg = arg->next) {
             if (arg->name || arg->a->kind == SPREAD) unsupported(arg->token, "this operation argument in principal inference");
-            expression_type(s, scope, arg->a, depth + 1);
+            if (count == MAX_ARGS) error(arg->token, "too many operation arguments");
+            args[count++] = expression_type(s, scope, arg->a, depth + 1);
         }
+        Context *outer = NULL;
+        Function *arm = scope->handler_context_known ?
+                        context_principal_arm(s->program, scope->context, n->name, &outer) : NULL;
         type_effect_add(s->solver, scope->effects, 0, true);
+        if (arm && !arm->abortive) {
+            if ((unsigned)arm->count != count)
+                error(n->name, "'%s' takes %d argument%s here", n->name->text, arm->count, arm->count == 1 ? "" : "s");
+            // The synthetic context transition is not an active invocation.
+            // Keep the real caller in the recursion chain under its original context.
+            PrincipalScope outside = {.parent = scope, .context = outer,
+                                      .handler_context_known = true, .contextual = scope->contextual};
+            TypeTermId callee = named_type(s, &outside, arm, n->name, depth + 1);
+            TypeTerm arrow = *type_term(s->solver, callee);
+            if (arrow.kind != FUNCTION_SHAPE || arrow.count != count)
+                unsupported(n->name, "this handler signature in principal inference");
+            for (unsigned j = 0; j < count; ++j)
+                type_require_subtype(s->solver, args[j], type_arguments_of(&arrow)[j], n->name);
+            type_effect_include(s->solver, arrow.effects, scope->effects, n->name);
+            return arrow.result;
+        }
         return type_variable(s->solver, n->name);
     }
     case AWAIT: {
@@ -2808,8 +2834,8 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                 error(n->token, "private constructor for %s", aggregate->name->text);
         } else if (aggregate) return principal_aggregate(s, scope, n, aggregate, variant, depth);
         if (!named) named = plain_call(scope->function, scope->locals, n);
-        if (named && context_has_mocks(s->context)) {
-            Check lookup = {.context=s->context};
+        if (named && context_has_mocks(scope->context)) {
+            Check lookup = {.context=scope->context};
             // A mock implements the original specialization's success
             // signature, even if this replacement only fails. Infer
             // against that original contract; do not commit to closed
@@ -4841,10 +4867,14 @@ static ResultFlow symbolic_apply_scope(void *state, const FlowBinding *bindings,
     }
     type_effect_add(s->solver, driver->scope.effects, 0, true);
     bool contextual = driver->scope.contextual;
+    Context *saved_context = driver->scope.context;
+    if (driver->scope.handler_context_known)
+        driver->scope.context = context_principal_scope(s->program, saved_context, scope);
     driver->scope.contextual = true;
     ResultFlow flow = collect_flow(&symbolic_driver, driver, driver->scope.function, bindings,
                                    n->a->a, depth + 1, loops);
     driver->scope.contextual = contextual;
+    driver->scope.context = saved_context;
     driver->fuel_uses = outer;
     return flow;
 }
@@ -5338,8 +5368,12 @@ static unsigned infer_function_bound(Inference *s, Function *f, const PrincipalS
         unsupported(f->name, "this declaration in principal inference");
     TypeTermId *cycle = allocate(sizeof(*cycle));
     PrincipalScope scope = {.function = f, .parent = parent, .cycle = cycle, .dimensions = dimensions,
+                            .context = parent ? parent->context : s->context,
                             .contextual = parent ? parent->contextual : s->program->contexts && f != s->root,
+                            .handler_context_known = parent ? parent->handler_context_known : s->concrete && f == s->root,
                             .effects = type_effect_row(s->solver, f->name)};
+    if (parent && scope.handler_context_known && s->program->contexts)
+        scope.context = function_context(s->program, f, scope.context);
     if (f->constraint && f->constraint->effects)
         type_effect_limit(s->solver, scope.effects, f->constraint->allowed, f->constraint->effects);
     if (f->result || f->outcomes || (f->scheme && f->scheme->result)) {
