@@ -661,8 +661,7 @@ static void yielding_body(Node *n, unsigned depth) {
     }
 }
 
-static Function *yielding_callee(Check *s, Node *n) {
-    Node *call = n->b;
+Function *yielding_function(Check *s, Node *call) {
     if (call->kind != CALL || call->a->kind != IDENT) return NULL;
     if (lookup(s, call->a->token, false)) return NULL;
     Function *f = resolve(s->module, call->a->token);
@@ -676,17 +675,22 @@ static Function *yielding_callee(Check *s, Node *n) {
 }
 
 bool iterate_yielding_call(Check *s, Node *n) {
-    Function *f = yielding_callee(s, n);
+    Function *f = yielding_function(s, n->b);
     if (!f) return false;
-    Token *site = n->token;
-    Node *call = n->b;
     if (n->alignment || n->unroll || n->peel || n->interleave || n->bound || n->invariants ||
         (s->switching && s->switching->b == n))
-        unsupported(site, "loop directives or bounds on a loop over a generator function");
+        unsupported(n->token, "loop directives or bounds on a loop over a generator function");
+    YieldLoop y = {.loop = n};
+    drive_generator(s, n->b, f, &y);
+    return true;
+}
+
+void drive_generator(Check *s, Node *call, Function *f, YieldLoop *y) {
+    Token *site = call->token;
     if (f->scheme || f->contracts || f->rest || f->keywords || f->heap || f->stack || f->recursion)
         unsupported(f->name, "a generic, constrained or limited generator function driven by a for loop");
-    for (YieldLoop *y = s->yielding; y; y = y->outer)
-        if (y->function == f) unsupported(site, "a generator function that drives itself recursively");
+    for (YieldLoop *at = s->yielding; at; at = at->outer)
+        if (at->function == f) unsupported(site, "a generator function that drives itself recursively");
     yielding_body(f->body, 0);
     f->driven = true;
     Ref args[MAX_ARGS];
@@ -718,13 +722,15 @@ bool iterate_yielding_call(Check *s, Node *n) {
         var->parameter = true;
     }
     g.parameters = g.vars;
-    YieldLoop y = {.caller = s, .loop = n, .function = f, .end = label(), .outer = s->yielding};
-    g.yielding = &y;
+    y->caller = s;
+    y->function = f;
+    y->end = label();
+    y->outer = s->yielding;
+    g.yielding = y;
     statement(&g, f->body);
     leave(&g, NULL);
     s->write_clock = g.write_clock;
-    bind_label(s, y.end);
-    return true;
+    bind_label(s, y->end);
 }
 
 Ref yield_to_loop(Check *g, Node *n) {
@@ -747,6 +753,14 @@ Ref yield_to_loop(Check *g, Node *n) {
     Loop loop = {.step = label(), .end = y->end, .node = each, .outer = s->loop,
                  .scope = s->vars, .entry_clock = s->write_clock};
     s->loop = &loop;
+    if (y->each) {
+        y->each(s, y, item);
+        leave(s, loop.scope);
+        bind_label(s, loop.step);
+        s->loop = loop.outer;
+        g->write_clock = s->write_clock;
+        return reference(0, VOID);
+    }
     Record *row = each->a ? record(item.type) : NULL;
     if (each->a && (!row || !row->tuple)) error(each->token, "multiple loop variables require a generator of tuples");
     if (row) {

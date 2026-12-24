@@ -88,6 +88,23 @@ print(total(4))
         listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertNotIn(b"<countdown>", listing)
 
+    def test_sums_lists_quantifiers_and_lazy_chains_consume_generators(self):
+        self.output(COUNTDOWN + """
+pairs(int n) {
+    for i in 0..n { perform Yield((i, i * i)) }
+}
+names(str base) {
+    for i in 0..2 { perform Yield(base + str(i)) }
+}
+print(sum(x * x for x in countdown(4)), sum(x for x in countdown(6) if x % 2 == 0))
+print([x + 1 for x in countdown(3)], [a + b for a, b in pairs(3)])
+let got = list(n + "!" for n in names("v"))
+print(got, got.len())
+print(some x in countdown(5): x == 2, every x in countdown(5): x > 0, some x in countdown(5): x > 9)
+for y in (x * 10 for x in countdown(3) if x != 2) { print(y) }
+print(sum(y for y in (x * 2 for x in countdown(3))))
+""", "30 12\n[4, 3, 2] [0, 2, 6, 12]\n[v0!, v1!, v2!] 3\ntrue true false\n30\n10\n12\n")
+
     def test_generator_function_errors(self):
         self.reject("gen() {\n    perform Yield(1)\n    perform Yield(\"two\")\n}\nfor x in gen() { print(x) }\n",
                     "cannot convert str to int")
@@ -99,5 +116,9 @@ print(total(4))
                     "returns no value")
         self.reject("rec(int n) {\n    perform Yield(n)\n    for x in rec(n - 1) { perform Yield(x) }\n}\n"
                     "for x in rec(3) { print(x) }\n", "a generator function that drives itself recursively")
+        self.reject("gen() { perform Yield(1) }\nprint({x: 1 for x in gen()})\n",
+                    "a dictionary or set built from a generator function")
+        self.reject("gen() { perform Yield(1) }\nprint([x + y for x in gen() for y in 0..2])\n",
+                    "several for clauses over a generator function")
         self.reject("gen() {\n    spawn work()\n    perform Yield(1)\n}\nwork() { print(1) }\n"
                     "for x in gen() { print(x) }\n", "inside a generator function driven by a for loop")
