@@ -655,6 +655,7 @@ static void expand_instance(Program *program, Instance *instance) {
     Lowering *output = allocate(sizeof(Lowering));
     Instance *body = &output->body;
     body->function = instance->function;
+    body->context = instance->context;
     body->args = instance->args;
     body->result = instance->result;
     body->receiver_result = instance->receiver_result;
