@@ -279,6 +279,62 @@ sim "nested" (runs=40,sched=Sim(threads=3,interleave=atomics)) {
         self.assertIn(b"AssertionFailed", self.command("check", "--interleave", "1000", status=1).stderr)
         self.report("--seed=1", status=1)
 
+    def test_functions_with_rebuilt_bodies_stay_simulated(self):
+        self.source("""#import <thread>
+atomic int total
+inline twice(int n) { return n * 2 }
+noinline work(int n) {
+    sleep(1ms)
+    return n * 2
+}
+noinline inlined(int n) {
+    a = twice(n)
+    t = spawn work(a)
+    u = spawn work(n)
+    sleep(3ms)
+    return await u + await t
+}
+noinline unrolled(int n) {
+    s = 0
+    unroll(2) for i in 1..n {
+        t = spawn work(i)
+        u = spawn work(n)
+        s += await t
+        s += await u
+    }
+    return s
+}
+noinline tasks(int n) {
+    saved0 int a = n + 1
+    t = spawn work(a)
+    u = spawn work(n)
+    b = await u
+    return a + b + await t
+}
+noinline threads(int n) {
+    saved0 int a = n + 1
+    h = thread.start(work, a)
+    b = thread.join(h)
+    return a + b
+}
+noinline steps(int n) {
+    arg0 int a = n + 1
+    start = clock.now()
+    sleep(5ms)
+    total.add(a)
+    assert clock.now() - start == 5ms
+    return a
+}
+test "pins" (sched=Sim(threads=2,interleave=atomics)) {
+    assert inlined(3) == 18
+    assert unrolled(3) == 30
+    assert tasks(3) == 18
+    assert threads(3) == 12
+    assert steps(3) == 4 && total.load() == 4
+}
+""")
+        self.assertIn(b"PASS pins", self.command("test").stdout)
+
     def test_parallel_host_worker_pool_is_rejected_inside_helpers(self):
         self.source("""helper(int n) { par for i in 0..n { assert i>=0 } }
 sim "test" { helper(20) }
