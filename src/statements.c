@@ -545,6 +545,7 @@ static Ref owned_result(Check *s, Token *t, Ref result, Type declared) {
 }
 
 static bool return_statement(Check *s, Node *n) {
+    if (s->inline_end) return inline_return(s, n);
     if (s->yielding) return generator_return(s, n);
     if (s->resumable) return resumable_return(s, n);
     Function *f = s->instance->function;
@@ -823,7 +824,7 @@ static bool lower_statement(Check *s, Node *n) {
         return false;
     case EVAL: {
         if (coverage_statement(s, n->a)) return false;
-        if (pausable_call(s, n->a)) return false;
+        if (pausable_call(s, n->a) || inline_aborting_call(s, n->a)) return false;
         Instruction *before = s->instance->last;
         Ref v = expression(s, n->a, UNKNOWN);
         if (linear(v.type)) {

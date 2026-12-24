@@ -728,6 +728,7 @@ static Check generator_call(Check *s, Node *call, Function *f) {
     g.paused_caller = NULL;
     g.paused_function = NULL;
     g.paused_end = NULL;
+    g.inline_end = NULL;
     for (int i = 0; i < count; ++i) {
         Ref binding = local_slot(&g, f->params[i].name, args[i]);
         Variable *var = declare(&g, f->params[i].name, binding, true);
@@ -767,6 +768,75 @@ void drive_generator(Check *s, Node *call, Function *f, YieldLoop *y) {
 }
 
 static void paused_body(Node *n, unsigned depth);
+
+typedef struct InlinedCall {
+    Function *function;
+    struct InlinedCall *outer;
+    struct Guard *guards;
+} InlinedCall;
+
+static Function *plain_callee(Check *s, Node *call) {
+    if (call->kind != CALL || call->a->kind != IDENT || lookup(s, call->a->token, false)) return NULL;
+    Function *f = resolve(s->module, call->a->token);
+    for (Import *i = s->module->imports; !f && i; i = i->next)
+        if (!i->qualified && i->module && is(call->a->token, i->alias->text)) f = resolve_public(i->module, call->a->token);
+    if (!f || f->receiver || f->member || f->test || f->implicit || f->yields || !f->body) return NULL;
+    return f;
+}
+
+static bool reaches_abort(Check *s, Function *f, Node *n, unsigned depth) {
+    for (; n && depth < MAX_DEPTH; n = n->next) {
+        if (n->kind == LAMBDA) continue;
+        if (n->kind == PERFORM && aborting_operation(s, n->name)) return true;
+        if (n->kind == EVAL && n->a && n->a->kind == CALL && depth < 64) {
+            Check scope = *s;
+            scope.vars = NULL;
+            scope.module = f->module;
+            Function *callee = plain_callee(&scope, n->a);
+            if (callee && callee != f && reaches_abort(s, callee, callee->body, depth + 8)) return true;
+        }
+        if (reaches_abort(s, f, n->a, depth + 1) || reaches_abort(s, f, n->b, depth + 1) ||
+            reaches_abort(s, f, n->c, depth + 1) || reaches_abort(s, f, n->d, depth + 1))
+            return true;
+    }
+    return false;
+}
+
+static Check generator_call(Check *s, Node *call, Function *f);
+
+bool inline_aborting_call(Check *s, Node *call) {
+    if (!s->program->contexts || call->kind != CALL) return false;
+    Function *f = plain_callee(s, call);
+    if (!f || !reaches_abort(s, f, f->body, 0)) return false;
+    for (InlinedCall *at = s->inlined; at; at = at->outer)
+        if (at->function == f) unsupported(call->token, "a recursive call reaching a handler arm that may not resume");
+    if (f->scheme || f->contracts || f->rest || f->keywords || f->heap || f->stack || f->recursion || f->count > MAX_ARGS)
+        unsupported(f->name, "a generic, constrained or limited function reaching a handler arm that may not resume");
+    for (int i = 0; i < f->count; ++i)
+        if (!f->params[i].type) unsupported(f->params[i].name, "an untyped parameter of a function reaching a handler arm that may not resume");
+    f->driven = f->inlined = true;
+    Check g = generator_call(s, call, f);
+    InlinedCall here = {f, s->inlined, s->guards};
+    g.inlined = &here;
+    g.inline_end = label();
+    g.yielding = NULL;
+    g.resumable = NULL;
+    statement(&g, f->body);
+    leave(&g, NULL);
+    s->write_clock = g.write_clock;
+    bind_label(s, g.inline_end);
+    return true;
+}
+
+bool inline_return(Check *s, Node *n) {
+    if (n->kind == BECOME) unsupported(n->token, "become inside a function reaching a handler arm that may not resume");
+    if (n->a) value(s, n->a, UNKNOWN);
+    for (Variable *v = s->vars; v; v = v->next)
+        if (linear(v->ref.type)) emit(s, n->token, END_BINDING, v->ref.slot, 0, 0, 0);
+    leave_guards(s, n->token, s->inlined->guards);
+    jump(s, n->token, JUMP, 0, s->inline_end);
+    return true;
+}
 static Token *named_token(Token *site, const char *text);
 
 static Function *called_generator(Module *m, Function *at, Node *call) {

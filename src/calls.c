@@ -556,9 +556,49 @@ Ref perform_call(Check *s, Node *n) {
     Function *arm = perform_arm(s, n, &saved);
     if (count != arm->count)
         error(n->name, "'%s' takes %d argument%s here", n->name->text, arm->count, arm->count == 1 ? "" : "s");
+    if (!arm->abortive) {
+        Ref result = invoke_values(s, n, arm, (Ref){0}, args);
+        leave_handler_arm(s, saved);
+        return result;
+    }
+    Binding *b = saved.binding;
+    if (!b->abort || b->abort_instance != s->instance)
+        unsupported(n->name, "an operation whose handler arm may not resume, performed outside the apply block's own body");
+    Token *t = n->name;
+    if (arm->drops) {
+        invoke_values(s, n, arm, (Ref){0}, args);
+        leave_handler_arm(s, saved);
+        for (Variable *v = s->vars; v && v != b->abort_vars; v = v->next)
+            if (linear(v->ref.type)) emit(s, t, END_BINDING, v->ref.slot, 0, 0, 0);
+        leave_guards(s, t, b->abort_guards);
+        jump(s, t, JUMP, 0, b->abort);
+        return reference(0, NEVER);
+    }
+    Label *handler = s->handler, *dropped = label(), *resumed = label(), *absent = label();
+    unsigned handled = s->handled;
+    s->handler = dropped;
+    s->handled |= ABSENT_MASK;
     Ref result = invoke_values(s, n, arm, (Ref){0}, args);
+    s->handler = handler;
+    s->handled = handled;
     leave_handler_arm(s, saved);
-    return result;
+    Ref kept = result;
+    if (result.type && result.type != VOID && result.type != NEVER) {
+        kept = reference(slots(s, t, value_slots(result.type)), result.type);
+        emit(s, t, COPY, kept.slot, result.slot, 0, result.type);
+    }
+    jump(s, t, JUMP, 0, resumed);
+    bind_label(s, dropped);
+    jump(s, t, IF_TAG, NONE, absent);
+    jump(s, t, PROPAGATE, 0, handler);
+    bind_label(s, absent);
+    emit(s, t, CATCH, 0, 0, 0, 0);
+    for (Variable *v = s->vars; v && v != b->abort_vars; v = v->next)
+        if (linear(v->ref.type)) emit(s, t, END_BINDING, v->ref.slot, 0, 0, 0);
+    leave_guards(s, t, b->abort_guards);
+    jump(s, t, JUMP, 0, b->abort);
+    bind_label(s, resumed);
+    return kept;
 }
 
 static Token *hidden_token(Token *site, const char *text) {

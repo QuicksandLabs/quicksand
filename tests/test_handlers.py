@@ -98,12 +98,112 @@ apply (loop = Loop()) { print(perform Ask(1)) }
 """, "no enclosing handler accepts 'Ask'")
         self.reject(STUB + "apply (stub = Stub()) { print(perform Ask(1, 2)) }", "'Ask' takes 1 argument here")
 
+    def test_arms_that_do_not_resume_end_their_apply_block(self):
+        self.output("""
+class Limit {
+    int left
+    handle {
+        Step(x), k => {
+            if (left == 0) {
+                print("stopped at", x)
+                return
+            }
+            left -= 1
+            k(x * 10)
+        }
+    }
+}
+class Stop {
+    handle {
+        Halt(code), k => { print("halt", code) }
+    }
+}
+apply (lim = Limit(3)) {
+    for i in 1..10 {
+        let v = perform Step(i)
+        print(v)
+    }
+    print("finished")
+}
+print("after")
+apply (lim = Limit(5)) {
+    print(perform Step(1) + perform Step(2))
+    print("done")
+}
+for code in 6..8 {
+    apply (stop = Stop()) {
+        print("before", code)
+        if (code % 2 == 1) { perform Halt(code) }
+        print("kept", code)
+    }
+}
+print("end")
+""", "10\n20\n30\nstopped at 4\nafter\n30\ndone\nbefore 6\nkept 6\nbefore 7\nhalt 7\nbefore 8\nkept 8\nend\n")
+        self.output("""
+class Stop {
+    handle {
+        Halt(code), k => { print("halt", code) }
+        Check(v), k => {
+            if (v > 3) { return }
+            k(v * 2)
+        }
+    }
+}
+step(int i) {
+    let doubled = perform Check(i)
+    print("step", i, doubled)
+    if (i == 2) { return }
+    print("after", i)
+}
+quit(int code) {
+    print("quitting")
+    perform Halt(code)
+}
+apply (stop = Stop()) {
+    for i in 1..9 { step(i) }
+    print("unreached")
+}
+apply (stop = Stop()) {
+    step(1)
+    quit(5)
+    print("unreached")
+}
+print("end")
+""", "step 1 2\nafter 1\nstep 2 4\nstep 3 6\nafter 3\nstep 1 2\nafter 1\nquitting\nhalt 5\nend\n")
+        self.reject("""
+class Stop {
+    handle {
+        Check(v), k => {
+            if (v > 3) { return }
+            k(v * 2)
+        }
+    }
+}
+step(int i) { return perform Check(i) }
+apply (stop = Stop()) {
+    let x = step(1)
+    print(x)
+}
+""", "performed outside the apply block's own body")
+        self.reject("""
+class Stop {
+    handle {
+        Halt(code), k => { print("halt", code) }
+    }
+}
+down(int n) {
+    if (n == 0) { perform Halt(1) }
+    down(n - 1)
+}
+apply (stop = Stop()) { down(3) }
+""", "a recursive call reaching a handler arm that may not resume")
+
     def test_arms_that_do_not_resume_at_once_are_unsupported(self):
         for arm, message in [
             ("Ask(x), k => x", "does not end by resuming"),
-            ("Ask(x), k => { print(x) }", "does not end by resuming"),
-            ("Ask(x), k => { k(1); k(2) }", "used other than as the arm's final resume"),
-            ("Ask(x), k => { if x > 1 { return } k(x) }", "leaving a handler arm without resuming"),
+            ("Ask(x), k => { k(1); k(2) }", "resumed only as the last statement of its block"),
+            ("Ask(x), k => { if x > 1 { return 3 } k(x) }", "returns only by resuming its continuation"),
+            ("Ask(x), k => { let j = k }", "a continuation used other than to resume it"),
             ("Ask(x), k => k(x, x)", "resumed with at most one value"),
         ]:
             with self.subTest(arm=arm):
