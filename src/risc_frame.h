@@ -11,7 +11,9 @@ typedef struct {
     uint32_t array_count, array_root, span_root, word_alias;
     Type array_type, span_type;
     uint8_t reg, fp, real, definitions, packet_reads;
-    bool constant, written, pair, addressed, array_indirect, array_packet;
+    // A static text span points to immutable executable storage, never
+    // a frame or a mutable allocation. This is a compiler fact only.
+    bool constant, written, pair, addressed, array_indirect, array_packet, static_text;
 } RSlot;
 
 typedef struct {

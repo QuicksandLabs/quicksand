@@ -58,7 +58,10 @@ static void signature_leaf(Risc *e, RFunction *f, RiscPacket *p, unsigned index,
                            Type type, uint32_t count, bool array, size_t payload_words) {
     bool by_value = array && payload_words <= 2;
     bool pair = string(type) || (by_value && payload_words == 2);
-    f->slots[index + 1] = (RSlot){.written = true, .pair = pair, .real = floating(type) ? unqualified(type) : 0};
+    // There is no external text entry into the RISC executable subset.
+    // Each internal call and each string return below checks this fact.
+    f->slots[index + 1] = (RSlot){.written = true, .pair = pair, .static_text = string(type),
+                                 .real = floating(type) ? unqualified(type) : 0};
     if (array) {
         RSlot *slot = f->slots + index + 1;
         slot->array_count = count;
@@ -213,13 +216,13 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         indirect_call(e, op->token, op->callee->args[0]);
     if (op->resource || op->dispatch) r_unsupported(e, op->token, "this call or resource");
     if (op->handled) e->recover = f->calls = f->handlers = true;
-    bool pair = false;
+    bool pair = false, static_text = false;
     switch (op->op) {
     case LABEL: case JUMP: return;
     case IF_REASON: case IF_TAG: case CATCH: case PROPAGATE:
         e->recover = f->calls = f->handlers = true;
         if (op->op != CATCH || !op->dst) return;
-        pair = true;
+        pair = static_text = true; // builtin reasons or validated static custom spans
         break;
     case IF_COMPARE: case IF_TRUE: case IF_FALSE:
         note(f, op->a);
@@ -228,6 +231,8 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
     case FAIL:
         if (!op->imm || op->imm >= R_COUNT || !!op->a != (op->imm == P_CUSTOM || op->imm == E_CUSTOM))
             r_unsupported(e, op->token, "this explicit failure");
+        if (op->a && !f->slots[op->a].static_text)
+            r_unsupported(e, op->token, "failure text without a static native origin");
         if (op->a || op->target) e->recover = true;
         if (op->dst) {
             RSlot *result = f->slots + op->dst;
@@ -237,9 +242,11 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         note(f, op->a);
         return;
     case FINISH:
+        if (op->a && string(f->instance->result) && !f->slots[op->a].static_text)
+            r_unsupported(e, op->token, "returning nonstatic text in this native subset");
         note(f, op->a);
         return;
-    case TEXT: case TEXT16: pair = true; break;
+    case TEXT: case TEXT16: pair = static_text = true; break;
     case VIEW: {
         Type type = instruction_type(op->imm);
         RSlot source = f->slots[op->a];
@@ -255,8 +262,9 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
             return;
         }
         if (!string(type)) r_unsupported(e, op->token, "this sequence view");
+        if (!source.static_text) r_unsupported(e, op->token, "this nonstatic text view");
         if (!wide_string(type) && unqualified(type) != UTF8) f->views = true;
-        pair = true;
+        pair = static_text = true;
         note(f, op->b + 1);
         break;
     }
@@ -351,6 +359,19 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         }
         if (!basic(op->imm)) r_unsupported(e, op->token, "copying this value");
         pair = string(op->imm);
+        if (pair && !f->slots[op->a].static_text)
+            r_unsupported(e, op->token, "copying nonstatic text in this native subset");
+        static_text = pair;
+        break;
+    case CLONE:
+        // The supported RISC text operations cannot modify bytes or
+        // observe their address. An explicit copy of a proven static
+        // span therefore has an equivalent immutable representation.
+        // Reject all nonstatic origins; a future mutable text path must
+        // materialize independent storage before allowing modification.
+        if (!string(op->imm) || text_view_type(op->imm) || !f->slots[op->a].static_text)
+            r_unsupported(e, op->token, "copying owned nonstatic storage");
+        pair = static_text = true;
         break;
     case COUNT: case FIND: case SUBSTRING: {
         Type type = instruction_type(op->imm);
@@ -366,6 +387,9 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
             r_unsupported(e, op->token, "this string method");
         if (method >= STRIP && method <= RSTRIP && op->b) f->calls = true;
         pair = method != STARTS && method != ENDS;
+        if (pair && !f->slots[op->a].static_text)
+            r_unsupported(e, op->token, "this nonstatic text method");
+        static_text = pair;
         break;
     }
     case REDUCE: {
@@ -402,13 +426,15 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         for (int j = 0; j < op->callee->arguments; ++j) {
             RSlot actual = f->slots[op->a + j], formal = callee->slots[j + 1];
             if (actual.span_type) r_unsupported(e, op->token, "this scalar slice call layout");
+            if (formal.static_text && !actual.static_text)
+                r_unsupported(e, op->token, "this nonstatic text argument");
             if (formal.array_count && (actual.array_type != formal.array_type ||
                                          actual.array_count != formal.array_count))
                 r_unsupported(e, op->token, "this fixed array call layout");
             if (j) note(f, op->a + j);
         }
         f->calls = true;
-        pair = string(op->callee->result);
+        pair = static_text = string(op->callee->result);
         break;
     }
     default: r_unsupported(e, op->token, "this operation");
@@ -434,6 +460,7 @@ static void observe(Risc *e, RFunction *f, Instruction *op) {
         slot->constant = !slot->written && !slot->addressed && op->op == CONSTANT;
         if (slot->constant) slot->bits = op->imm;
         slot->pair |= pair;
+        slot->static_text = slot->written ? slot->static_text && static_text : static_text;
         slot->written = true;
         ++slot->uses;
     }

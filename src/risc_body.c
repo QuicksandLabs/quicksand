@@ -414,7 +414,7 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
         break;
     case TEXT: case TEXT16: literal(e, f, op); break;
     case ARRAY_STORAGE: fixed_array_storage(e, f, op); break;
-    case COPY:
+    case CLONE: case COPY:
         if (op->dst == op->a) return;
         if (f->slots[op->dst].array_count) {
             fixed_array_copy(e, f, op->dst, op->a);
@@ -424,6 +424,7 @@ static void instruction(Risc *e, RFunction *f, Instruction *op) {
             RRegister value = r_read(e, f, op->a, k, RR_T0);
             r_write(e, f, op->dst, k, value);
         }
+        if (op->op == CLONE && f->handlers) r_success(e);
         break;
     case LENGTH:
         r_write(e, f, op->dst, 0, r_length(e, f, op->a, RR_T0));

@@ -322,11 +322,31 @@ show("abcdef", -1, -1)
 show("abcdef", 1, -2)
 show("abcdef", 0, 1)
 """, "abcd\nbcdef\nOutOfBounds\nOutOfBounds\nOutOfBounds\na\n")
-        self.source('fail(str text) { panic(text[1:-1]) }\nfail("xcodey")')
+        self.source('fail(str text) { panic(copy(text[1:-1])) }\nfail("xcodey")')
         for target in TARGETS:
             with self.subTest(target=target):
                 self.build(target)
                 self.expect(target, b"", 1, b"panic at line 1: code\n")
+        self.source('fail(str text) { panic(text[1:-1]) }\nfail("xcodey")')
+        for target in ("x86-64-v3", *TARGETS):
+            with self.subTest(target=target):
+                invalid = self.command("check", "--target=" + target, status=1)
+                self.assertIn(b"a string failure requires whole text", invalid.stderr)
+
+    def test_explicit_copy_of_static_immutable_text_spans(self):
+        self.source("""
+utf8 err(OutOfMemory) cut(utf8_view x) { return copy(x) }
+utf16 err(OutOfMemory) wide(utf16_view x) { return copy(x) }
+a = utf8("abcd")
+b = utf16("hello")
+print(cut(a[1:3]),wide(b[1:4]))
+print(cut(a[0:1]),wide(b[0:2]))
+""")
+        for target in TARGETS:
+            with self.subTest(target=target):
+                image, _ = self.build(target, "--require-algebraic-result", "--no-cache")
+                self.expect(target, b"bc ell\na he\n")
+                self.assertEqual(image, self.build(target, "--require-algebraic-result")[0])
 
     def test_utf8_validation_boundaries_and_slice_provenance(self):
         source = ["""
