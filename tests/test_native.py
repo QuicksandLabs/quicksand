@@ -1321,6 +1321,57 @@ consume()
         self.assertNotIn(b"<rt_case>", listing)
         self.assertEqual(self.command("run", stdin="hé𐐨\n".encode()).stdout, "HÉ𐐀\n".encode())
 
+    def test_native_text_header_list_index_uses_static_read_loan(self):
+        self.source("""
+noinline inspect(int index) {
+    xs = ["aa","bbb","cccc"]
+    print(xs[index],xs[-1])
+    print(xs.len())
+}
+inspect(1)
+""")
+        for target in ("v1","v3"):
+            flags = ("--target="+target,)
+            self.assertEqual(self.command("run",*flags).stdout,b"bbb cccc\n3\n")
+            asm = self.command("build","--asm","--no-cache",*flags).stdout
+            self.assertIn(b"<rt_new_static_header_list>",asm)
+            self.assertIn(b"native text header cell with compile-time read loan",
+                          self.command("lower",*flags).stdout)
+            self.assertNotIn(b"<rt_get_header_list>",asm)
+            self.assertNotIn(b"<rt_get>",asm)
+        self.source("""
+noinline consume(int index) {
+    xs = [read_line(stdin),read_line(stdin)]
+    print(xs[index])
+    print(xs.len())
+}
+consume(1)
+""")
+        self.assertEqual(self.command("run",stdin=b"first\nlast\n").stdout,b"last\n2\n")
+        asm = self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_new_header_list>",asm)
+        self.assertNotIn(b"<rt_get_header_list>",asm)
+        self.assertNotIn(b"<rt_get>",asm)
+        self.assertNotIn(b"<rt_copy_whole_text>",asm)
+        self.source("""
+noinline inspect(int index) {
+    xs = ["aa","bbb"]
+    print(xs[index])
+    print(xs.len())
+}
+inspect(2)
+""")
+        self.assertIn(b"OutOfBounds",self.command("run",status=1).stderr)
+        self.output("""
+noinline independent(int index) {
+    xs = ["first","last"]
+    saved = copy(xs[index])
+    xs[0] = "changed"
+    print(saved,xs[0])
+}
+independent(0)
+""", "first changed\n")
+
     def test_legacy_aggregate_replacement_reads_typed_spans(self):
         self.source(r"""
 struct Bytes { str text; str query; str replacement }

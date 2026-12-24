@@ -3067,6 +3067,12 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 unsigned outgoing = (unsigned)typed_argument_bytes(count) +
                     (row_anchor_home(fn->storage[op->a]) ? 16 : 0);
                 if (fn->call_stack_bytes < outgoing) fn->call_stack_bytes = outgoing;
+            } else if (op->op == GET && fn->storage[op->a].header_list_home) {
+                ranges[op->a].pinned = true;
+                Range *r = &ranges[op->dst];
+                r->text_use = r->text_literal = true;
+                text_slot_width(fn, ranges, op->dst, (unsigned)text_width(element(instruction_type(op->imm))));
+                touch(&ranges[op->b], pc, block, weight, false);
             } else if (whole_owner && op->op == APPEND && fn->storage[op->dst].header_list_home) {
                 ranges[op->dst].pinned = true;
                 ranges[op->a].text_use = true;
@@ -5590,6 +5596,28 @@ static unsigned header_push_source(Instance *fn, const HeaderUse *uses, Instruct
            HEADER_DYNAMIC : 0;
 }
 
+static bool header_index_shape(Instance *fn, Instruction *op) {
+    return op->op == GET && op->a > fn->arguments && op->a < fn->slots &&
+        op->dst > fn->arguments && op->dst < fn->slots && op->b > 0 && op->b < fn->slots &&
+        !op->c && !path_indices(op) && header_list_type(instruction_type(op->imm));
+}
+
+static bool header_index_read(Instance *fn, const HeaderUse *uses, TextOrigin *groups, Instruction *get) {
+    if (!header_index_shape(fn, get)) return false;
+    const HeaderUse *result = uses + get->dst;
+    if (result->definitions != 1 || !result->uses || result->other_reads) return false;
+    int root = text_origin_root(groups, get->a);
+    int pc = result->position;
+    for (Instruction *op = get->next; op && pc < result->last; op = op->next) {
+        ++pc;
+        if (op->op == LABEL || op->op == JUMP || op->op == IF_TRUE || op->op == IF_FALSE ||
+            op->op == IF_COMPARE || op->op == IF_TAG || op->op == IF_REASON) return false;
+        for (int j = op->dst; j && j < fn->slots && j - op->dst < argument_outputs(op); ++j)
+            if (text_origin_root(groups, j) == root) return false;
+    }
+    return true;
+}
+
 static bool header_list_join(const HeaderUse *uses, Instruction *op) {
     if (op->op != STRING_OP || (op->imm & 255) != JOIN || !op->a || !op->b || !op->dst || op->c ||
         path_indices(op) || op->inactive || op->pins) return false;
@@ -5660,14 +5688,15 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
             uses[j].definition = op;
             uses[j].position = pc;
         }
-        bool simple_read = op->op == LENGTH || op->op == CHECK_INDEX ||
+        bool predicate = text_predicate_shape(fn, op);
+        bool simple_read = op->op == LENGTH || op->op == CHECK_INDEX || header_index_shape(fn, op) || predicate ||
             (op->op == PRINT && (string(instruction_type(op->imm)) || header_list_type(instruction_type(op->imm)))) ||
             (op->op == STRING_OP && (op->imm & 255) == JOIN);
         int second = op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
                      op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
         int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
         header_use_range(uses, fn->slots, op->a, argument_inputs(op), simple_read, pc);
-        header_use_range(uses, fn->slots, op->b, second, false, pc);
+        header_use_range(uses, fn->slots, op->b, second, predicate, pc);
         header_use_range(uses, fn->slots, op->c, third, false, pc);
     }
     for (Instruction *op = fn->first; op; op = op->next) {
@@ -5692,6 +5721,7 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
             continue;
         }
         bool read = op->op == LENGTH || op->op == CHECK_INDEX || header_list_join(uses, op) ||
+                    header_index_read(fn, uses, groups, op) ||
                     (op->op == PRINT && header_list_type(instruction_type(op->imm)) && !(op->imm & END_PRINT));
         int second = op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
                      op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
@@ -5714,6 +5744,9 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
             fn->storage[j].header_list_alias = uses[j].alias;
             ranges[j].pinned = selected = true;
         }
+    if (selected) for (Instruction *op = fn->first; op; op = op->next)
+        if (header_index_shape(fn, op) && fn->storage[op->a].header_list_home)
+            fn->storage[op->dst].text_home = TEXT_HOME_BORROWED_HEADER;
     return selected;
 }
 
@@ -7963,6 +7996,9 @@ void assign_storage(Instance *fn, Program *program) {
         unique_whole_text_homes(fn, program->proof_budget);
     }
     if (header_lists) for (Instruction *op = fn->first; op; op = op->next) {
+        if (op->op == GET && fn->storage[op->a].header_list_home &&
+            fn->storage[op->dst].text_home != TEXT_HOME_BORROWED_HEADER)
+            fatal("native header list read escaped its borrowed header");
         if (op->op == APPEND && fn->storage[op->dst].header_list_home) {
             Storage source = fn->storage[op->a];
             if (fn->storage[op->dst].header_list_static ?

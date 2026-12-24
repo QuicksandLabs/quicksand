@@ -1907,6 +1907,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         }
         fatal("unsupported native owning header list operation");
     }
+    if (op->op == GET && e->function->storage[op->a].header_list_home) {
+        if (e->function->storage[op->dst].text_home != TEXT_HOME_BORROWED_HEADER)
+            fatal("invalid header list read destination");
+        machine_op(e, op);
+        return;
+    }
     if (op->op == STRING_OP && (op->imm & 255) == JOIN && e->function->storage[op->a].header_list_home) {
         bool wide = wide_string((op->imm >> 8) & ~LIST);
         bool unique = e->function->storage[op->dst].unique_owner;

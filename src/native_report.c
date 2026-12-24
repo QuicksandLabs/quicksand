@@ -530,6 +530,8 @@ void native_report(Program *p, Instance *i) {
             if (op->op == ROW_GET && !op->native) name = "read plain aggregate through native scalar row packet";
             else if (op->op == ROW_REMOVE) name = "remove into native scalar row packet";
         }
+        if (op->op == GET && i->storage && i->storage[op->a].header_list_home)
+            name = "native text header cell with compile-time read loan";
         if (op->op == FAIL && op->a && i->storage && (op->imm == P_CUSTOM || op->imm == E_CUSTOM) &&
             (i->storage[op->a].text_home == TEXT_HOME_STATIC || i->storage[op->a].text_home == TEXT_HOME_LITERAL))
             name = "static failure reason header";

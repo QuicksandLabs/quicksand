@@ -1001,6 +1001,14 @@ static void get_view_span(Encoder *e, Instruction *op) {
 }
 
 static unsigned get(Encoder *e, Instruction *op) {
+    if (op->op == GET && e->function->storage[op->a].header_list_home) {
+        unsigned base = displacement(e, op->a);
+        position(e, op, base);
+        memory(e, 0x8b, DX, base);
+        encode(e, 0x48, 0x8b);
+        element_address(e, AX, DX, 3, ALLOCATION_HEADER);
+        return AX;
+    }
     Type type = unqualified(op->op == ROW_GET ? row_operand(op) :
                             op->op == NODE_LOAD ? (op->imm & 255) : element(instruction_type(op->imm))) & ~WRAP;
     unsigned pointer = DX;

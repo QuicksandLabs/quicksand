@@ -2294,6 +2294,12 @@ static void unique_header_lists(State *s) {
     unsigned char *cell;
     memcpy(&cell, lists[0].allocation->data, sizeof(cell));
     assert(cell == first && whole_text_owner(first)->references == 37);
+    uint32_t index;
+    assert(scalar_mutation_index((uint32_t)lists[0].length, 0, false, false, &index) && index == 0);
+    assert(scalar_mutation_index((uint32_t)lists[0].length, UINT64_MAX, true, false, &index) && index == 0);
+    assert(whole_text_owner(first)->references == 37);
+    assert(!scalar_mutation_index((uint32_t)lists[0].length, 1, false, false, &index));
+    assert(!scalar_mutation_index((uint32_t)lists[0].length, UINT64_MAX, false, false, &index));
     assert(!rt_unique_clone_native_text(s, &b, (const unsigned char *)"last", 4));
     size_t capacity = payload_bytes(lists[0].allocation) / sizeof(cell);
     while (lists[0].length < capacity) assert(!rt_push_header_list(s, &lists[0], &a));
