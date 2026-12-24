@@ -212,10 +212,10 @@ static int sim_case(State *s, Value *out, Value *args) {
     Frame frame = {.stack_limit = MAX_STACK};
     s->frame = &frame;
     s->line = 51;
-    Value node = {0}, count = number(16), scheduler = {0};
-    assert(!rt_sim_open(s, &scheduler, &count, &node, 0, SLOT));
+    Duty node = {0};
+    assert(!rt_sim_open(s, &node, 16, 0, SLOT));
     assert(s->simulation && frame.duties);
-    Allocation *scheduler_storage = (Allocation *)((unsigned char *)(uintptr_t)scheduler.bits - offsetof(Allocation, data));
+    Allocation *scheduler_storage = (Allocation *)((unsigned char *)node.payload - offsetof(Allocation, data));
     scheduler_storage->references = 0;
     uint64_t handles[SIM_WORKERS] = {0};
     for (unsigned j = 0; j < SIM_WORKERS; ++j) {
@@ -239,7 +239,7 @@ static int sim_case(State *s, Value *out, Value *args) {
     }
     assert(*trial_clock((Trial *)s->targets[SLOT]) == 7);
     sim_word_cases(s);
-    assert(!rt_sim_close(s, &scheduler, &node));
+    assert(!rt_sim_close(s, &node));
     assert(!s->simulation && !frame.duties && !s->heap);
     s->frame = NULL;
     return OK;

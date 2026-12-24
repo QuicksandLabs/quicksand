@@ -279,40 +279,42 @@ static void sim_finish_budget(State *s, WorkBudget *budget) {
     }
 }
 
-static int sim_close(State *s, Value *out, Value *handle) {
-    (void)out;
-    Simulation *pool = s->simulation;
+static int finish_simulation(State *s, Simulation *pool) {
     sim_drain(s, &pool->root);
     s->finish_budget_tasks = pool->outer_budget_tasks;
     s->simulation = NULL;
     if (pool->queues) reclaim_local(pool->queues);
     reclaim_local(allocation_of_payload(pool));
-    *handle = (Value){0};
     return (int)s->tag;
 }
 
-int rt_sim_open(State *s, Value *handle, Value *count, Value *node, uint64_t schema, unsigned slot) {
-    if (s->simulation || !count->bits || count->bits > THREAD_CORES || s->region || s->authority || s->request)
+static int sim_close(State *s, Value *out, Value *opaque) {
+    (void)out;
+    return finish_simulation(s, (Simulation *)(void *)opaque);
+}
+
+int rt_sim_open(State *s, Duty *node, uint64_t count, uint64_t schema, unsigned slot) {
+    if (s->simulation || !count || count > THREAD_CORES || s->region || s->authority || s->request)
         return failure(s, E_DENIED);
     Allocation *storage = acquire_unique(s, sizeof(Simulation));
     if (!storage) return failure(s, E_MEMORY);
     Simulation *pool = (Simulation *)(void *)storage->data;
     Trial *trial = (Trial *)s->targets[slot];
     *pool = (Simulation){.state = s, .trial = trial, .clock = trial_clock(trial), .site = (unsigned)schema,
-                         .lanes = (unsigned)count->bits, .current = &pool->root, .active = 1,
+                         .lanes = (unsigned)count, .current = &pool->root, .active = 1,
                          .ready = pool->local, .timers = pool->local + SIM_LOCAL, .capacity = SIM_LOCAL,
                          .outer_budget_tasks = s->finish_budget_tasks};
     sim_ready(pool, &pool->root);
     s->simulation = pool;
     s->finish_budget_tasks = sim_finish_budget;
-    *handle = number((uintptr_t)pool);
-    rt_track(s, node, handle, sim_close);
+    rt_track(s, node, pool, sim_close);
     return OK;
 }
 
-int rt_sim_close(State *s, Value *handle, Value *node) {
+int rt_sim_close(State *s, Duty *node) {
+    Simulation *pool = node->payload;
     rt_consume(s, node);
-    return sim_close(s, NULL, handle);
+    return finish_simulation(s, pool);
 }
 
 static inline __attribute__((always_inline)) int sim_spawn(State *s, uint64_t *handle, const void *args, SimEntry entry,

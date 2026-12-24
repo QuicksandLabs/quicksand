@@ -203,9 +203,9 @@ void parallel_tests(void) {
             Frame frame = {.stack_limit = MAX_STACK};
             s.frame = &frame;
             limit = started + 1;
-            Value holder = {0}, count = number(workers), node = {0};
-            assert(rt_scheduler_open(&s, &holder, &count, &node, MAX_STACK) == ERROR);
-            assert(s.problem == E_DENIED && !holder.bits && !node.bits && !s.tasks && !frame.duties);
+            Duty node = {0};
+            assert(rt_scheduler_open(&s, &node, workers, MAX_STACK) == ERROR);
+            assert(s.problem == E_DENIED && !node.payload && !node.next && !s.tasks && !frame.duties);
             rt_catch(&s, NULL);
             s.frame = NULL;
         }

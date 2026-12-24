@@ -3968,21 +3968,21 @@ static void scoped_unwind(void) {
     Value root = number(P_INDEX);
     Value first = {.bits = P_CAST, .length = 33};
     Value last = {.bits = P_OVERFLOW, .length = 44};
-    Value outer, inner, latest;
+    Duty outer, inner, latest;
     rt_track(&s, &outer, &root, obligation);
-    Value start = number(frame.duties);
+    uint64_t start = frame.duties;
     rt_track(&s, &inner, &first, obligation);
     rt_track(&s, &latest, &last, obligation);
     assert(failure(&s, E_MEMORY) == ERROR);
-    rt_unwind(&s, &start);
-    assert(frame.duties == start.bits && !first.bits && !last.bits && root.bits == P_INDEX);
+    rt_unwind(&s, start);
+    assert(frame.duties == start && !first.bits && !last.bits && root.bits == P_INDEX);
     assert(s.tag == PANIC && s.problem == P_OVERFLOW && s.line == 44);
     assert(s.secondary.tag == ERROR && s.secondary.problem == E_MEMORY && s.secondary.line == 22);
     assert(s.secondary.more && !s.stack);
     rt_catch(&s, NULL);
     assert(!s.tag && !s.secondary.tag);
-    rt_unwind(&s, &start);
-    assert(!s.tag && root.bits == P_INDEX && frame.duties == start.bits);
+    rt_unwind(&s, start);
+    assert(!s.tag && root.bits == P_INDEX && frame.duties == start);
     rt_consume(&s, &outer);
     assert(!frame.duties);
 }
@@ -4006,7 +4006,8 @@ static void owned_diagnostic_unwind(void) {
     Frame frame = {0};
     State s = {.limit = MAX_HEAP, .frame = &frame, .line = 22};
     Value builtin = {.bits = P_INDEX, .length = 33}, owned = number(44);
-    Value first = {0}, last = {0}, start = {0};
+    Duty first = {0}, last = {0};
+    uint64_t start = 0;
     rt_track(&s, &first, &builtin, obligation);
     rt_track(&s, &last, &owned, owned_cleanup_failure);
     static const char message[] = "primary owned";
@@ -4018,7 +4019,7 @@ static void owned_diagnostic_unwind(void) {
     Allocation *primary_owner = whole_text_owner(header);
     assert(rt_fail_owned_header(&s, header, P_CUSTOM) == PANIC);
     rt_drop_whole_text(&header);
-    rt_unwind(&s, &start);
+    rt_unwind(&s, start);
     assert(!frame.duties && !owned.bits && !builtin.bits && !s.stack);
     assert(s.tag == PANIC && s.problem == P_CUSTOM && s.line == 22);
     assert(s.secondary.tag == ERROR && s.secondary.problem == E_CUSTOM && s.secondary.line == 44 && s.secondary.more);

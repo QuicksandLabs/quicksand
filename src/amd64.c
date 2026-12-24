@@ -3408,7 +3408,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         [ROW_GET] = rt_rows_get, [ROW_SET] = rt_rows_set, [ROW_APPEND] = rt_rows_append,
         [ROW_EXTEND] = rt_rows_extend, [ROW_INSERT] = rt_rows_insert, [ROW_REMOVE] = rt_rows_remove,
         [ROW_REVERSE] = rt_rows_reverse, [ROW_ORDER] = rt_rows_order, [ROW_SORT] = rt_rows_sort,
-        [SCHED_OPEN] = rt_scheduler_open, [SCHED_CLOSE] = rt_scheduler_close, [TASK_AWAIT] = rt_task_await_managed_raw,
+        [TASK_AWAIT] = rt_task_await_managed_raw,
         [PAR_UNIQUE] = rt_parallel_unique,
         [ENTER_SCOPE] = rt_enter_scope, [EXIT_SCOPE] = rt_exit_scope, [CHARGE_WORK] = rt_charge_work,
         [TAIL_DEPTH] = rt_tail_depth,
@@ -3723,7 +3723,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         return;
     case UNWIND_DUTIES:
         runtime_context(e, op);
-        address(e, 6, op->dst);
+        load_scalar(e, SI, op->dst);
         invoke_helper(e, op, rt_unwind);
         return;
     case ACQUIRE:
@@ -3769,6 +3769,27 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         word(e, (unsigned)op->imm);
         word(e, (unsigned)(op->imm >> 32));
         invoke_helper(e, op, rt_thread_parallel);
+        check(e, op->target);
+        return;
+    }
+    case SCHED_OPEN: case SCHED_CLOSE: {
+        const TaskRuntimeHelpers *task = &task_helpers[e->word_tasks];
+        bool simulated = sim_threads(e->function) != 0;
+        location(e, op->token);
+        runtime_context(e, op);
+        if (op->op == SCHED_OPEN) {
+            load_scalar(e, AX, op->a);
+            address(e, SI, op->dst);
+            move_scalar(e, DX, AX, false);
+            if (simulated) {
+                load_constant(e, CX, op->trial->ordinal);
+                load_constant(e, 8, op->trial->slot);
+            } else load_constant(e, CX, (unsigned)op->imm);
+            invoke_helper(e, op, simulated ? rt_sim_open : task->open);
+        } else {
+            address(e, SI, op->dst);
+            invoke_helper(e, op, simulated ? rt_sim_close : task->close);
+        }
         check(e, op->target);
         return;
     }
@@ -4108,16 +4129,12 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (op->op == NODE_FREE && op->imm) selected = rt_node_free_owned;
     if (e->word_tasks) {
         const TaskRuntimeHelpers *task = &task_helpers[e->word_tasks];
-        if (op->op == SCHED_OPEN) selected = task->open;
-        else if (op->op == SCHED_CLOSE) selected = task->close;
-        else if (op->op == TASK_AWAIT) selected = task->await;
+        if (op->op == TASK_AWAIT) selected = task->await;
     }
     if (op->op == TASK_AWAIT) {
         if (!e->function->storage[op->a].raw_task) fatal("boxed task handle reached managed await");
         selected = task_helpers[e->word_tasks].await;
     }
-    if (op->op == SCHED_OPEN && sim_threads(e->function)) selected = rt_sim_open;
-    if (op->op == SCHED_CLOSE && sim_threads(e->function)) selected = rt_sim_close;
     if (op->op == TASK_AWAIT && sim_threads(e->function)) selected = rt_sim_await_raw;
     if (op->op == STACK_ARGS && op->contract) selected = rt_stack_rows;
     if (op->op == SET && (op->imm & STREAM_STORE)) selected = rt_stream;
@@ -4192,10 +4209,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     } else if (op->op == ARRAY_STORAGE && (op->imm & PACK_OWNED)) load_constant(e, CX, 0);
     else if (op->op == STACK_ARGS || op->op == ARRAY_STORAGE) frame_access(e, 0x8d, CX, op->scratch);
     else address(e, 1, op->b);
-    if (op->op == SCHED_OPEN && selected == rt_sim_open) {
-        load_constant(e, 8, op->trial->ordinal);
-        load_constant(e, 9, op->trial->slot);
-    } else if (op->op == ARRAY_STORAGE) {
+    if (op->op == ARRAY_STORAGE) {
         load_constant(e, 8, op->imm);
         if (!op->contract) load_constant(e, 9, 0);
     } else if (op->op == STACK_ARGS) {

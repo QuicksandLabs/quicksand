@@ -519,12 +519,12 @@ static void check_values(State *s) {
 void task_tests(State *s, unsigned workers) {
     Frame frame = {.stack_limit = MAX_STACK};
     s->frame = &frame;
-    Value handle = {0}, count = number(workers), node = {0}, zero = number(0);
-    assert(rt_scheduler_open(s, &handle, &zero, &node, MAX_STACK) == ERROR);
+    Duty node = {0};
+    assert(rt_scheduler_open(s, &node, 0, MAX_STACK) == ERROR);
     assert(s->problem == E_DENIED && !s->tasks);
     rt_catch(s, NULL);
-    assert(!rt_scheduler_open(s, &handle, &count, &node, MAX_STACK));
-    assert(frame.duties && s->tasks);
+    assert(!rt_scheduler_open(s, &node, workers, MAX_STACK));
+    assert(frame.duties == (uintptr_t)&node && s->tasks && node.payload && node.cleanup && !node.reserved);
     uint64_t managed_guard[3] = {UINT64_C(0x123456789abcdef0), 0, UINT64_C(0xfedcba9876543210)};
     Value managed_arg = number(7), managed_out = {0};
     assert(!rt_task_spawn_managed_raw(s, managed_guard + 1, &managed_arg, product, VALUE_TASK));
@@ -535,13 +535,14 @@ void task_tests(State *s, unsigned workers) {
            managed_guard[0] == UINT64_C(0x123456789abcdef0) && managed_guard[2] == UINT64_C(0xfedcba9876543210));
     check_jobs(s);
     check_values(s);
-    Value inner = {0}, entry = {0}, n = number(91), one = number(1);
+    Value n = number(91);
+    Duty entry = {0};
     uint64_t child = 0;
     assert(!rt_task_spawn_managed_raw(s, &child, &n, broken, VALUE_TASK));
-    assert(!rt_scheduler_open(s, &inner, &one, &entry, MAX_STACK));
+    assert(!rt_scheduler_open(s, &entry, 1, MAX_STACK));
     assert(rt_task_await_managed_raw(s, NULL, &child) == ERROR && s->problem == E_DENIED);
     rt_catch(s, NULL);
-    assert(!rt_scheduler_close(s, &inner, &entry));
+    assert(!rt_scheduler_close(s, &entry));
     assert(rt_task_await_managed_raw(s, NULL, &child) == PANIC);
     assert(s->problem == P_ZERO && s->line == 91);
     rt_catch(s, NULL);
@@ -556,12 +557,12 @@ void task_tests(State *s, unsigned workers) {
     atomic_store(&calls, 0);
     for (unsigned i = 0; i < 401; ++i)
         assert(!rt_task_spawn_managed_raw(s, &child, &n, i == 42 ? broken : product, VALUE_TASK));
-    assert(rt_scheduler_close(s, &handle, &node) == PANIC && !frame.duties && !s->tasks);
+    assert(rt_scheduler_close(s, &node) == PANIC && !frame.duties && !s->tasks);
     assert(atomic_load(&calls) == 400 && s->problem == P_ZERO && s->line == 91);
     rt_catch(s, NULL);
     drain_heap(s);
     assert(!s->heap && !s->stack);
-    assert(!rt_scheduler_open_words(s, &handle, &count, &node, MAX_STACK));
+    assert(!rt_scheduler_open_words(s, &node, workers, MAX_STACK));
     check_word_jobs(s);
     check_word_jobs(s);
     check_product_packet_memory(s);
@@ -576,12 +577,12 @@ void task_tests(State *s, unsigned workers) {
     assert(!rt_task_spawn_word_raw(s, &child, pair, word_pair, (1u << 16) | 2));
     assert(!rt_task_spawn_word_raw(s, &child, &error_line, word_broken, VALUE_TASK));
     assert(!rt_task_spawn_mixed_raw(s, &child, mixed, value_pair, (1u << 16) | 2));
-    assert(rt_scheduler_close_words(s, &handle, &node) == PANIC);
+    assert(rt_scheduler_close_words(s, &node) == PANIC);
     assert(s->problem == P_ZERO && s->line == 93);
     rt_catch(s, NULL);
     drain_heap(s);
     assert(!frame.duties && !s->tasks && !s->heap && !s->stack);
-    assert(!rt_scheduler_open_values_mixed(s, &handle, &count, &node, MAX_STACK));
+    assert(!rt_scheduler_open_values_mixed(s, &node, workers, MAX_STACK));
     if (workers > 1) check_remote_owned_reason(s);
     uint64_t values_handle = 0;
     assert(!rt_task_spawn_values_word_raw(s, &values_handle, pair, word_pair, (1u << 16) | 2));
@@ -594,18 +595,18 @@ void task_tests(State *s, unsigned workers) {
                                         VALUE_TASK | TASK_LAYOUT_REASON_HEADERS) == ERROR);
     assert(s->problem == E_DENIED && !values_handle);
     rt_catch(s, NULL);
-    assert(!rt_scheduler_close_values_mixed(s, &handle, &node));
+    assert(!rt_scheduler_close_values_mixed(s, &node));
     drain_heap(s);
     assert(!frame.duties && !s->tasks && !s->heap && !s->stack);
-    assert(!rt_scheduler_open_values_only(s, &handle, &count, &node, MAX_STACK));
+    assert(!rt_scheduler_open_values_only(s, &node, workers, MAX_STACK));
     assert(!rt_task_spawn_values_raw(s, &values_handle, pair, word_custom, VALUE_TASK | TASK_LAYOUT_REASON_VALUES));
     values_result = rt_task_await_values_raw(s, &values_handle);
     assert(values_result.status == PANIC && s->problem == P_CUSTOM && !values_handle);
     rt_catch(s, NULL);
-    assert(!rt_scheduler_close_values_only(s, &handle, &node));
+    assert(!rt_scheduler_close_values_only(s, &node));
     drain_heap(s);
     assert(!frame.duties && !s->tasks && !s->heap && !s->stack);
-    assert(!rt_scheduler_open_headers_only(s, &handle, &count, &node, MAX_STACK));
+    assert(!rt_scheduler_open_headers_only(s, &node, workers, MAX_STACK));
     if (workers > 1) check_remote_header_reason(s);
     uint64_t header_handle = 0;
     assert(!rt_task_spawn_headers_raw(s, &header_handle, pair, word_header_custom,
@@ -625,11 +626,11 @@ void task_tests(State *s, unsigned workers) {
                                     VALUE_TASK | TASK_LAYOUT_REASON_VALUES) == ERROR);
     assert(s->problem == E_DENIED && !header_handle);
     rt_catch(s, NULL);
-    assert(!rt_scheduler_close_headers_only(s, &handle, &node));
+    assert(!rt_scheduler_close_headers_only(s, &node));
     drain_heap(s);
     assert(!frame.duties && !s->tasks && !s->heap && !s->stack);
-    assert(!rt_scheduler_open_codes_only(s, &handle, &count, &node, MAX_STACK));
-    Allocation *scheduler_storage = (Allocation *)((unsigned char *)(uintptr_t)handle.bits - offsetof(Allocation, data));
+    assert(!rt_scheduler_open_codes_only(s, &node, workers, MAX_STACK));
+    Allocation *scheduler_storage = (Allocation *)((unsigned char *)node.payload - offsetof(Allocation, data));
     scheduler_storage->references = 0;
     uint64_t code_handle = 0;
     assert(!rt_task_spawn_codes_raw(s, &code_handle, pair, word_pair, (1u << 16) | 2));
@@ -653,10 +654,10 @@ void task_tests(State *s, unsigned workers) {
     code_result = rt_task_await_codes_raw(s, &code_handle);
     assert(code_result.status == ERROR && s->problem == E_DENIED && !code_handle);
     rt_catch(s, NULL);
-    assert(!rt_scheduler_close_codes_only(s, &handle, &node));
+    assert(!rt_scheduler_close_codes_only(s, &node));
     drain_heap(s);
     assert(!frame.duties && !s->tasks && !s->heap && !s->stack);
-    assert(!rt_scheduler_open_words_only(s, &handle, &count, &node, MAX_STACK));
+    assert(!rt_scheduler_open_words_only(s, &node, workers, MAX_STACK));
     if (workers > 1) check_remote_word(s, true);
     check_compact_diagnostics(s, true);
     if (workers > 1) check_static_reason_transfer(s, true);
@@ -664,12 +665,12 @@ void task_tests(State *s, unsigned workers) {
     assert(!rt_task_spawn_words_raw(s, guarded + 1, pair, word_pair, (1u << 16) | 2));
     assert(guarded[0] == UINT64_C(0x1122334455667788) && guarded[1] &&
            guarded[2] == UINT64_C(0xfedcba9876543210));
-    Value raw_inner = {0}, raw_node = {0};
-    assert(!rt_scheduler_open_words_only(s, &raw_inner, &one, &raw_node, MAX_STACK));
+    Duty raw_node = {0};
+    assert(!rt_scheduler_open_words_only(s, &raw_node, 1, MAX_STACK));
     TaskWord denied = rt_task_await_words_raw(s, guarded + 1);
     assert(denied.status == ERROR && s->problem == E_DENIED && guarded[1]);
     rt_catch(s, NULL);
-    assert(!rt_scheduler_close_words_only(s, &raw_inner, &raw_node));
+    assert(!rt_scheduler_close_words_only(s, &raw_node));
     TaskWord raw_result = rt_task_await_words_raw(s, guarded + 1);
     assert(!raw_result.status && raw_result.bits == 16 && !guarded[1] &&
            guarded[0] == UINT64_C(0x1122334455667788) && guarded[2] == UINT64_C(0xfedcba9876543210));
@@ -684,12 +685,12 @@ void task_tests(State *s, unsigned workers) {
     }
     assert(!rt_task_spawn_words_raw(s, &child, pair, word_pair, (1u << 16) | 2));
     assert(!rt_task_spawn_words_raw(s, &child, &error_line, word_broken, VALUE_TASK));
-    assert(rt_scheduler_close_words_only(s, &handle, &node) == PANIC);
+    assert(rt_scheduler_close_words_only(s, &node) == PANIC);
     assert(s->problem == P_ZERO && s->line == 93);
     rt_catch(s, NULL);
     drain_heap(s);
     assert(!frame.duties && !s->tasks && !s->heap && !s->stack);
-    assert(!rt_scheduler_open_product_words(s, &handle, &count, &node, MAX_STACK));
+    assert(!rt_scheduler_open_product_words(s, &node, workers, MAX_STACK));
     enum { PRODUCT = (3u << 16) | 2 };
     uint64_t product_handle = 0, product_out[5] = {UINT64_C(0x1122334455667788), 0, 0, 0, UINT64_C(0xaabbccdd11223344)};
     assert(!rt_task_spawn_product_words_raw(s, &product_handle, pair, word_product, PRODUCT));
@@ -710,7 +711,7 @@ void task_tests(State *s, unsigned workers) {
     assert(!product_handle && s->problem == P_ZERO && product_out[1] == 16 && product_out[2] == 63 && product_out[3] == 7);
     rt_catch(s, NULL);
     assert(!rt_task_spawn_product_words_raw(s, &product_handle, pair, word_product, PRODUCT));
-    assert(!rt_scheduler_close_product_words(s, &handle, &node));
+    assert(!rt_scheduler_close_product_words(s, &node));
     drain_heap(s);
     assert(!frame.duties && !s->tasks && !s->heap && !s->stack);
     s->frame = NULL;

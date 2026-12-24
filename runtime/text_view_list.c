@@ -290,8 +290,7 @@ int rt_leave_view_lists_whole(State *s, Value *frame, size_t slots, size_t whole
 
 int rt_leave_view_lists(State *s, Value *frame, size_t slots, size_t whole, size_t packed, size_t views) {
     if (s->tag && s->frame->duties) {
-        Value checkpoint = {0};
-        rt_unwind(s, &checkpoint);
+        rt_unwind(s, 0);
     }
     const void *lists = (const void *)(uintptr_t)((uintptr_t)frame + packed_slot_offset(slots, whole, packed));
     release_view_list_frame(lists, views);

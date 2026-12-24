@@ -276,17 +276,17 @@ void rt_take_arguments(Value *frame, Value *args, size_t count, size_t slots) {
     for (size_t i = count + 1; i < slots; ++i) frame[i] = (Value){0};
 }
 
-void rt_track(State *s, Value *node, Value *value, Entry cleanup) {
-    *node = (Value){.bits = s->frame->duties, .length = (int64_t)(uintptr_t)value,
-                    .stride = (int64_t)(uintptr_t)cleanup};
+void rt_track(State *s, void *node, void *payload, Entry cleanup) {
+    Duty duty = {.next = s->frame->duties, .payload = payload, .cleanup = cleanup};
+    __builtin_memcpy(node, &duty, sizeof(duty));
     s->frame->duties = (uintptr_t)node;
 }
 
-void rt_consume(State *s, Value *node) {
+void rt_consume(State *s, void *node) {
     uint64_t *link = &s->frame->duties;
-    while (*link && *link != (uintptr_t)node) link = &((Value *)(uintptr_t)*link)->bits;
-    if (*link) *link = node->bits;
-    *node = (Value){0};
+    while (*link && *link != (uintptr_t)node) link = (uint64_t *)(uintptr_t)*link;
+    if (*link) *link = *(uint64_t *)node;
+    __builtin_memset(node, 0, sizeof(Duty));
 }
 
 void begin_cleanup(State *s, CleanupState *saved) {
@@ -332,14 +332,15 @@ void cleanup_entry(State *s, Entry run, Value *value) {
 
 static void cleanup(State *s, uint64_t stop) {
     while (s->frame->duties != stop) {
-        Value *item = (Value *)(uintptr_t)s->frame->duties;
-        s->frame->duties = item->bits;
-        cleanup_entry(s, (Entry)(uintptr_t)item->stride, (Value *)(uintptr_t)item->length);
+        Duty item;
+        __builtin_memcpy(&item, (void *)(uintptr_t)s->frame->duties, sizeof(item));
+        s->frame->duties = item.next;
+        cleanup_entry(s, item.cleanup, item.payload);
     }
 }
 
-void rt_unwind(State *s, Value *checkpoint) {
-    cleanup(s, checkpoint->bits);
+void rt_unwind(State *s, uint64_t checkpoint) {
+    cleanup(s, checkpoint);
 }
 
 static inline __attribute__((always_inline)) int leave_frame(State *s) {

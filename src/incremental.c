@@ -1236,6 +1236,8 @@ static void instance_key(Program *p, Instance *i) {
             hash_bytes(&h, &op->op, sizeof(op->op));
             hash_field(&h, op->node_layout, node_layout_bytes(op->node_layout->count));
         }
+        if (op->op == SCHED_OPEN || op->op == SCHED_CLOSE) hash_string(&h, "scheduler-duty-packet");
+        if (op->op == SAVE_DUTIES || op->op == UNWIND_DUTIES) hash_string(&h, "native-duty-checkpoint");
         if (p->task_word_packets && (op->op == SCHED_OPEN || op->op == SCHED_CLOSE ||
                                     op->op == TASK_SPAWN || op->op == TASK_AWAIT))
             hash_string(&h, p->task_word_packets == TASK_RUNTIME_PRODUCT_CODES ? "native-product-code-task-runtime" :

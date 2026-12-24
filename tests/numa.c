@@ -113,8 +113,7 @@ static void policies(void) {
     enter(&s, outer, NUMA_BIND + NUMA_NODES - 1);
     assert(calls.policy == NUMA_BIND + NUMA_NODES - 1);
     enter(&s, inner, NUMA_INTERLEAVE);
-    Value checkpoint = {0};
-    rt_unwind(&s, &checkpoint);
+    rt_unwind(&s, 0);
     assert(!s.placement);
     finish(&s);
 }
@@ -255,11 +254,12 @@ static int task_location(State *s, Value *out, Value *args) {
 static void scheduled_placement(void) {
     Frame frame = {.stack_limit = MAX_STACK};
     State s = {.limit = MAX_HEAP, .frame = &frame};
-    Value local = number(1), scheduler[2] = {0}, node[2] = {0}, out = {0};
+    Value node[2] = {0}, out = {0};
+    Duty scheduler = {0};
     uint64_t first = 0, second = 0;
     Value a = number(NUMA_LOCAL), b = number(NUMA_BIND + 70);
     calls.home = 2;
-    assert(!rt_scheduler_open(&s, scheduler, &local, scheduler + 1, 0));
+    assert(!rt_scheduler_open(&s, &scheduler, 1, 0));
     assert(!rt_task_spawn_managed_raw(&s, &first, &a, task_location, 1 | (1u << 16)));
     enter(&s, node, (unsigned)b.bits);
     assert(!rt_task_spawn_managed_raw(&s, &second, &b, task_location, 1 | (1u << 16)));
@@ -270,7 +270,7 @@ static void scheduled_placement(void) {
     assert(!rt_task_await_managed_raw(&s, &out, &second));
     assert(out.bits == b.bits && current_cache(&s)->policy == NUMA_INTERLEAVE);
     rt_exit_scope(&s, node);
-    assert(!rt_scheduler_close(&s, scheduler, scheduler + 1));
+    assert(!rt_scheduler_close(&s, &scheduler));
     finish(&s);
 }
 

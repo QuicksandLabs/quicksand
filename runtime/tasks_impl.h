@@ -488,9 +488,7 @@ static int task_start(State *s, Scheduler *pool, unsigned stack) {
 }
 #endif
 
-static int task_finish_scheduler(State *s, Value *out, Value *handle) {
-    (void)out;
-    Scheduler *pool = (Scheduler *)(uintptr_t)handle->bits;
+static int finish_scheduler(State *s, Scheduler *pool) {
     task_drain(s, &pool->scope);
 #ifdef QS_THREADS
     task_stop(s, pool);
@@ -498,14 +496,18 @@ static int task_finish_scheduler(State *s, Value *out, Value *handle) {
 #endif
     s->tasks = pool->outer;
     reclaim_local(allocation_of_payload(pool));
-    *handle = (Value){0};
     return (int)s->tag;
 }
 
-int rt_scheduler_open(State *s, Value *handle, Value *count, Value *node, unsigned stack) {
-    if (!count->bits || count->bits > THREAD_CORES || s->region || s->authority || s->request)
+static int task_finish_scheduler(State *s, Value *out, Value *opaque) {
+    (void)out;
+    return finish_scheduler(s, (Scheduler *)(void *)opaque);
+}
+
+int rt_scheduler_open(State *s, Duty *node, uint64_t count, unsigned stack) {
+    if (!count || count > THREAD_CORES || s->region || s->authority || s->request)
         return failure(s, E_DENIED);
-    unsigned workers = (unsigned)count->bits;
+    unsigned workers = (unsigned)count;
     size_t bytes = sizeof(Scheduler);
 #ifdef QS_THREADS
     if (workers > 1) bytes += LANE_ALIGNMENT - 1 + workers * sizeof(TaskLane);
@@ -528,14 +530,14 @@ int rt_scheduler_open(State *s, Value *handle, Value *count, Value *node, unsign
     pool->outer_budget_tasks = s->finish_budget_tasks;
     s->finish_budget_tasks = finish_budget_tasks;
 #endif
-    *handle = number((uintptr_t)pool);
-    rt_track(s, node, handle, task_finish_scheduler);
+    rt_track(s, node, pool, task_finish_scheduler);
     return OK;
 }
 
-int rt_scheduler_close(State *s, Value *handle, Value *node) {
+int rt_scheduler_close(State *s, Duty *node) {
+    Scheduler *pool = node->payload;
     rt_consume(s, node);
-    return task_finish_scheduler(s, NULL, handle);
+    return finish_scheduler(s, pool);
 }
 
 #ifdef QS_TASK_WORD_PACKETS

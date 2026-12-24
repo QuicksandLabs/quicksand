@@ -4552,6 +4552,11 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 if (op->dst && (abi_scalar(op->callee->result) || scalar_aggregate_result(op->callee)))
                     for (int j = 0; j < op->callee->results; ++j)
                         touch(&ranges[op->dst + j], pc, block + 1, weight, true);
+            } else if (op->op == SAVE_DUTIES || op->op == UNWIND_DUTIES) {
+                touch(&ranges[op->dst], pc, block, weight, op->op == SAVE_DUTIES);
+            } else if (op->op == SCHED_OPEN || op->op == SCHED_CLOSE) {
+                ranges[op->dst].pinned = true;
+                if (op->op == SCHED_OPEN) touch(&ranges[op->a], pc, block, weight, false);
             } else if (op->op == TASK_SPAWN && op->callee->task_word_packet) {
                 unsigned outgoing = (unsigned)typed_argument_packet_bytes(0, (size_t)op->callee->arguments);
                 if (fn->call_stack_bytes < outgoing) fn->call_stack_bytes = outgoing;
