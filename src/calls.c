@@ -1288,6 +1288,8 @@ Ref call(Check *s, Node *n, Type expected) {
             if (!i->qualified && i->module && is(name, i->alias->text)) error(name, "contract requires a pure expression");
     }
     if (f && operator_function(f) && !is(name, "floordiv")) return named_operation(s, n, (Ref){0}, f);
+    Ref inlined;
+    if (f && !operator_function(f) && inline_aborting_value(s, n, f, &inlined)) return inlined;
     if (f && f->yields && !f->receiver && !f->member && !f->implicit && !f->test && !s->yielding && !s->resumable &&
         !operation_handled(s, hidden_token(name, "Yield")))
         return generator_value(s, n, f);
