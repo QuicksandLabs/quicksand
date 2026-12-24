@@ -129,7 +129,7 @@ typedef struct PrincipalScope {
     const TypeTermId *formals;
     PrincipalExit *early_return;
     EffectRowId effects;
-    TypeTermId post_result, output_result;
+    TypeTermId post_result, output_result, constructor_result;
     uint64_t dimensions, all_outputs, assigned_outputs;
     Reason contract;
     int default_before;
@@ -1625,12 +1625,19 @@ static TypeTermId principal_bare_result(Inference *s, const PrincipalScope *scop
         Token *name = f->result_names ? f->result_names[j] : tuple->fields[j].name;
         error(site, "named result '%s' may be uninitialized", name->text);
     }
+    if (scope->constructor_result) return scope->constructor_result;
     return scope->all_outputs ? scope->output_result : type_atom(s->solver, VOID, site);
 }
 
 static TypeTermId principal_return_value(Inference *s, const PrincipalScope *scope, Node *n, unsigned depth) {
     if (!n->a) return principal_bare_result(s, scope, n->token);
     TypeTermId actual = expression_type(s, scope, n->a, depth);
+    if (scope->constructor_result) {
+        // A constructor returns its receiver on ordinary completion; an
+        // explicit return expression may only end in a failure.
+        type_require_subtype(s->solver, actual, type_atom(s->solver, NEVER, n->token), n->token);
+        return actual;
+    }
     if (!scope->all_outputs || type_single_atom(s->solver, actual) == NEVER) return actual;
     Record *tuple = record(scope->function->result);
     TypeTermId fields[MAX_ARGS];
@@ -2582,8 +2589,14 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         }
         int variant;
         Record *aggregate = aggregate_target(scope, n, &variant);
-        if (aggregate) return principal_aggregate(s, scope, n, aggregate, variant, depth);
-        Function *named = plain_call(scope->function, scope->locals, n);
+        Function *named = NULL;
+        if (aggregate && aggregate->constructor && variant < 0 && !generic_record(aggregate) && !aggregate->application) {
+            named = aggregate->constructor;
+            if (scope->contract) error(n->token, "contract requires a pure expression");
+            if (private_name(named->name) && scope->function->module != named->module)
+                error(n->token, "private constructor for %s", aggregate->name->text);
+        } else if (aggregate) return principal_aggregate(s, scope, n, aggregate, variant, depth);
+        if (!named) named = plain_call(scope->function, scope->locals, n);
         if (!named && n->kind == CALL && n->a->kind == IDENT &&
             scope_parameter(scope->function, n->a->token) < 0 && !local_binding(scope->locals, n->a->token))
             unsupported(n->token, "this named application in principal inference");
@@ -4827,6 +4840,11 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
                                unsigned depth, const TypeTermId *captures, const bool *capture_writable) {
     if (depth >= PRINCIPAL_DEPTH) error(f->name, "principal inference nesting limit reached");
     Node *body = function_body(s->program, f)->a;
+    Record *constructed = is_constructor(f) ? f->receiver : NULL;
+    if (constructed && (generic_record(constructed) || constructed->application || constructed->base ||
+        constructed->invariants || constructed->capability || constructed->view_of || constructed->pool ||
+        constructed->links || constructed->count > MAX_ARGS))
+        unsupported(f->name, "this constructor receiver in principal inference");
     Record *outputs = record(f->result);
     if (!outputs || !outputs->tuple || !outputs->count || !outputs->fields[0].name) outputs = NULL;
     uint64_t dimensions;
@@ -4921,6 +4939,34 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
             receiver_fields = capture;
         }
     }
+    if (constructed) {
+        scope.constructor_result = concrete_shape(s, constructed->type, f->module, f->name, depth + 1);
+        Token *self_name = constructed->self;
+        if (!self_name) {
+            // Standalone principal reporting precedes concrete record
+            // preparation, so its synthetic receiver does not exist yet.
+            self_name = allocate(sizeof(*self_name));
+            *self_name = *f->name;
+            self_name->text = "this";
+            self_name->length = 4;
+        }
+        FlowBinding *self = allocate(sizeof(*self));
+        *self = (FlowBinding){.name = self_name, .type = scope.constructor_result,
+                              .previous = receiver_fields, .writable = true};
+        receiver_fields = self;
+        for (int j = 0; j < constructed->count; ++j) {
+            Field *field = &constructed->fields[j];
+            if (scope_parameter(f, field->name) >= 0 ||
+                (private_name(field->name) && field->scope != f->module)) continue;
+            if (field->merged || field->shape || !principal_atom(field->type))
+                unsupported(field->name, "this constructor field in principal inference");
+            TypeTermId storage = concrete_shape(s, field->type, f->module, field->name, depth + 1);
+            FlowBinding *binding = allocate(sizeof(*binding));
+            *binding = (FlowBinding){.name = field->name, .type = storage, .previous = receiver_fields,
+                                     .writable = true};
+            receiver_fields = binding;
+        }
+    }
     if (instance_method(f) && updates_receiver(f) && f->count) {
         for (int j = 0; j < f->receiver->count; ++j) {
             Field *field = &f->receiver->fields[j];
@@ -4958,7 +5004,7 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
         if (is(clause->token, "requires")) symbolic_predicate_clause(&driver, receiver_fields, clause, P_PRE, depth);
     ResultFlow flow = collect_flow(&symbolic_driver, &driver, f, receiver_fields, body, depth, 0);
     if (!flow.valid) unsupported(f->name, "this return flow in principal inference");
-    if (!flow.complete && outputs) {
+    if (!flow.complete && (outputs || constructed)) {
         merge_result(&symbolic_driver, &driver, &flow, symbolic_bare_result(&driver, f->name), f->name);
         flow.complete = true;
     }
@@ -4977,7 +5023,10 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
     }
     const TypeTerm *returned = type_term(s->solver, flow.result);
     bool returns_success = returned->kind != ATOM_SHAPE || returned->atom != NEVER;
-    if (f->result || (f->scheme && f->scheme->result)) {
+    if (constructed) {
+        type_require_subtype(s->solver, flow.result, scope.constructor_result, f->name);
+        flow.result = scope.constructor_result;
+    } else if (f->result || (f->scheme && f->scheme->result)) {
         TypeTermId declared;
         if (f->result) declared = concrete_shape(s, f->result, f->module, f->name, depth + 1);
         else if (f->scheme->result & TYPE_VARIABLE)
@@ -4991,7 +5040,7 @@ static unsigned infer_function(Inference *s, Function *f, const PrincipalScope *
         driver.scope.post_result = flow.result;
         if (outputs) driver.scope.assigned_outputs = driver.scope.all_outputs;
         for (Node *clause = f->contracts; clause; clause = clause->next)
-            if (is(clause->token, "ensures")) symbolic_predicate_clause(&driver, outputs ? receiver_fields : NULL, clause, P_POST, depth);
+            if (is(clause->token, "ensures")) symbolic_predicate_clause(&driver, (outputs || constructed) ? receiver_fields : NULL, clause, P_POST, depth);
     }
     if (*cycle) {
         type_require_subtype(s->solver, flow.result, type_term(s->solver, *cycle)->result, f->name);

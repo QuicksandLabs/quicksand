@@ -175,6 +175,46 @@ print(identify(Item(1,"a")),identify(Item(2,3)))
         self.assertIn(b"only be implemented in its declaring file",
                       self.command("check","--require-algebraic-result",status=1).stderr)
 
+    def test_custom_constructor_calls_constrain_fields_defaults_and_outcomes(self):
+        source = """
+class Pair {
+    list(int) xs
+    int count
+    Pair(int n, int extra=1) {
+        xs = [n]
+        if n < 0 { err("negative") }
+        if n == 0 { count = 1; return }
+        this.xs.append(n + extra)
+        this.count = xs.len()
+    }
+}
+produce(int n) { return Pair(extra=3,n=n) }
+fallback(int n) {
+    match produce(n) { ok(v) => return v.count err(_) => return -1 }
+}
+print(produce(0),produce(5),fallback(-5),fallback(9))
+"""
+        self.source(source)
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout,
+                         b"Pair(xs=[0], count=1) Pair(xs=[5, 8], count=2) -1 2\n")
+        self.command("build", "--no-type-seed", "--no-cache")
+        reference = (self.work / "main").read_bytes()
+        self.command("build", "--require-algebraic-result", "--no-cache")
+        self.assertEqual(reference, (self.work / "main").read_bytes())
+        self.assertIn(b"Pair", self.report(source, "produce").stdout)
+        (self.work / "types.q").write_text("""
+class Secret {
+    str _name
+    private Secret(str name) { _name = name }
+    get name() { return _name }
+}
+create(str name) { return Secret(name) }
+""")
+        self.source('#import "types.q" as t\np=t.create("abc")\nprint(p.name)')
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"abc\n")
+        self.source('#import "types.q" as t\nprint(t.Secret("abc"))')
+        self.assertIn(b"private constructor", self.command("check", "--require-algebraic-result", status=1).stderr)
+
     def test_metered_label_blocks_and_nominal_tail_methods(self):
         source = """
 run() {
