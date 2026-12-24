@@ -768,7 +768,7 @@ bool bind_fuel(Check *s, Node *n) {
     Token *name = n->a->token;
     if (n->a->kind != IDENT || is(name, "_") || n->type || n->mode == 2 || lookup(s, name, false))
         error(name, "fuel needs a new immutable binding");
-    if (!n->mode && s->instance->function->explicit_locals)
+    if (!n->mode && binding_function(s)->explicit_locals)
         error(name, "implicit declaration of '%s', use let", name->text);
     Node *fuel = work_allowance_input(expr);
     if (fuel->kind == IDENT) error(fuel->token, "cannot copy a work allowance");

@@ -445,11 +445,33 @@ apply (clock = FakeClock(0), count = Counter(0, false)) {
 }
 """, "112 112\nfalse 12 1 2 true\n")
 
+    def test_aborting_handler_principal_resume_and_lexical_bindings(self):
+        source = """
+class Stop {
+    handle { Check(v), k => { if v>3 { return } k(v*2) } }
+}
+step(int n) {
+    let base = perform Check(n)
+    let result = base + 1
+    print(result)
+}
+noinline run(int n) {
+    apply (stop=Stop()) { step(n) }
+    print("after")
+}
+run(2)
+run(4)
+"""
+        self.source(source)
+        self.assertEqual(self.command("run", "--require-algebraic-result").stdout, b"5\nafter\nafter\n")
+        self.reject(source.replace("let result = base + 1", "result = base + 1"),
+                    "implicit declaration of 'result'")
+
     def test_a_caught_failure_leaves_the_scopes_it_crosses(self):
         scopes = (
             ("apply (budget = Fuel(9))", "let kept = 0"),
-            ("apply (alloc = arena)", "list(int) xs = []\n        for j in 1..99 { xs.append(j) }\n        let kept = xs.len() - 99"),
-            ("apply (alloc = pool(4096))", "list(int) xs = [i]\n        let kept = xs[0] - i"),
+            ("apply (alloc = arena)", "mut list(int) xs = []\n        for j in 1..99 { xs.append(j) }\n        let kept = xs.len() - 99"),
+            ("apply (alloc = pool(4096))", "let list(int) xs = [i]\n        let kept = xs[0] - i"),
             ("apply (alloc = pool(512))", "let a = new Node{i}\n        let b = new Node{i}\n        a->next = b\n        b->next = a\n"
                                           "        let kept = a->val - i"),
             ("apply (sched = Scheduler(threads = 2))", "let kept = await spawn nothing(i)"),
@@ -559,7 +581,7 @@ print("end")
     }
 }
 bad() { panic("worker") }
-int step(int i) {
+int err step(int i) {
     let d = perform Check(i)
     print("step", i, d)
     return d

@@ -1437,19 +1437,25 @@ static unsigned outcome_subject(Inference *s, const PrincipalScope *scope, Node 
     unsigned handled = 0;
     bool wildcard = false;
     size_t count = 0;
-    for (Node *arm = n->b; arm; arm = arm->next) {
-        wildcard |= arm->mode == OTHERWISE;
-        if (arm->type >= 256) ++count;
-        else {
-            handled |= arm->type ? 1u << arm->type : family_mask(arm->mode);
-            if (!arm->type && (arm->mode == ERROR || arm->mode == PANIC) && arm->name && !is(arm->name, "_"))
-                type_payload_family_binding(s->solver, subject.effects, (unsigned)arm->mode, arm->name);
-        }
-    }
+    for (Node *arm = n->b; arm; arm = arm->next) count += arm->type >= 256;
     OutcomeAlternative *items = count ? allocate(count * sizeof(*items)) : NULL;
     size_t at = 0;
-    for (Node *arm = n->b; arm; arm = arm->next)
-        if ((arm->type >= 256)) items[at++] = (OutcomeAlternative){.family = (unsigned)arm->mode, .payload = arm->type};
+    for (Node *arm = n->b; arm; arm = arm->next) {
+        wildcard |= arm->mode == OTHERWISE;
+        if (arm->type >= 256) {
+            items[at++] = (OutcomeAlternative){.family = (unsigned)arm->mode, .payload = arm->type};
+            continue;
+        }
+        handled |= arm->type ? 1u << arm->type : family_mask(arm->mode);
+        if (!arm->type && (arm->mode == ERROR || arm->mode == PANIC) && arm->name && !is(arm->name, "_")) {
+            EffectRowId remaining = subject.effects;
+            if (at) {
+                remaining = type_effect_row(s->solver, arm->name);
+                type_handle_payloads(s->solver, subject.effects, remaining, 0, (OutcomeRow){items, at}, arm->name);
+            }
+            type_payload_family_binding(s->solver, remaining, (unsigned)arm->mode, arm->name);
+        }
+    }
     OutcomeRow payloads = {items, count};
     // A catch-all dispatches success and errors only. Absence and panic still need explicit arms.
     if (wildcard) {
@@ -2437,7 +2443,7 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         Function *arm = scope->handler_context_known ?
                         context_principal_arm(s->program, scope->context, n->name, &outer) : NULL;
         type_effect_add(s->solver, scope->effects, 0, true);
-        if (arm && !arm->abortive) {
+        if (arm) {
             if ((unsigned)arm->count != count)
                 error(n->name, "'%s' takes %d argument%s here", n->name->text, arm->count, arm->count == 1 ? "" : "s");
             PrincipalScope outside = {.parent = scope, .context = outer,
@@ -2448,8 +2454,9 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
                 unsupported(n->name, "this handler signature in principal inference");
             for (unsigned j = 0; j < count; ++j)
                 type_require_subtype(s->solver, args[j], type_arguments_of(&arrow)[j], n->name);
-            type_effect_include(s->solver, arrow.effects, scope->effects, n->name);
-            return arrow.result;
+            if (arm->abortive) type_handle_reasons(s->solver, arrow.effects, scope->effects, ABSENT_MASK, n->name);
+            else type_effect_include(s->solver, arrow.effects, scope->effects, n->name);
+            return arm->drops ? type_atom(s->solver, NEVER, n->name) : arrow.result;
         }
         return type_variable(s->solver, n->name);
     }

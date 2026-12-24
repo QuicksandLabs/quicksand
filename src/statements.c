@@ -444,7 +444,7 @@ static void assignment(Check *s, Node *n) {
         var = NULL;
     }
     if (!var) {
-        if (!n->mode && s->instance->function->explicit_locals)
+        if (!n->mode && binding_function(s)->explicit_locals)
             error(name, "implicit declaration of '%s', use let or mut throughout this function", name->text);
         if (!update && reverse_iterator_expression(n->b)) {
             bind_reverse_iterator(s, n);

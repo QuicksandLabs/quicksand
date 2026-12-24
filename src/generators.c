@@ -780,6 +780,10 @@ typedef struct InlinedCall {
     bool typed;
 } InlinedCall;
 
+Function *binding_function(Check *s) {
+    return s->inlined ? s->inlined->function : s->instance->function;
+}
+
 static Function *plain_callee(Check *s, Node *call) {
     if (call->kind != CALL || call->a->kind != IDENT || lookup(s, call->a->token, false)) return NULL;
     Function *f = resolve(s->module, call->a->token);

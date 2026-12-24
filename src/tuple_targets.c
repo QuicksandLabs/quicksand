@@ -105,7 +105,7 @@ static void unpack_to(Check *s, TuplePlan *plan, Ref input, int mode, ResultUse 
         }
         Variable *var = lookup(s, name, false);
         if (!var) {
-            if (!mode && s->instance->function->explicit_locals)
+            if (!mode && binding_function(s)->explicit_locals)
                 error(name, "implicit declaration of '%s', use let or mut", name->text);
             int dst = slots(s, name, value_slots(value_ref.type));
             var = declare(s, name, reference(dst, value_ref.type), mode == 1 || mode == 3);
