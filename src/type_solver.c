@@ -306,17 +306,35 @@ void type_require_type_list(TypeSolver *s, TypeTermId value, const TypeRule *rul
     type_require_subtype(s, value, expected, site);
 }
 
-void type_check_lists(TypeSolver *s, bool concrete) {
+void type_require_nominal_interface(TypeSolver *s, TypeTermId value, const TypeRule *rule, Token *site) {
+    if (rule->kind != EXPLICIT_INTERFACE && rule->kind != SEALED_INTERFACE)
+        fatal("nominal interface constraint requires a nominal rule");
+    TypeTermId expected = shape(s, NOMINAL_INTERFACE_SHAPE, site);
+    s->nodes[expected].term.rule = rule;
+    type_require_subtype(s, value, expected, site);
+}
+
+void type_check_rules(TypeSolver *s, bool concrete) {
     for (unsigned i = 1; i < s->edge_count; ++i) {
         const Bound *bound = &s->edges[i];
         const TypeTerm *expected = type_term(s, bound->upper);
-        if (expected->kind != TYPE_LIST_SHAPE) continue;
+        bool nominal = expected->kind == NOMINAL_INTERFACE_SHAPE;
+        if (!nominal && expected->kind != TYPE_LIST_SHAPE) continue;
         Type type = type_single_atom(s, bound->lower);
         if (!type) {
-            if (concrete) unsupported(bound->site, "an unresolved type-list bound in principal inference");
-        } else if (type != NEVER && !type_list_accepts(expected->rule, type)) {
-            error(bound->site, "%s is not accepted by type list %s", type_string(type),
-                  expected->rule->name->text);
+            if (concrete) unsupported(bound->site, nominal ?
+                "an unresolved nominal interface bound in principal inference" :
+                "an unresolved type-list bound in principal inference");
+        } else if (type != NEVER) {
+            if (nominal) {
+                Record *r = record(type);
+                if (r && (r->capability || r->view_of)) error(bound->site, "cannot inspect an opaque or borrowed value");
+                if (!declares_interface(r, expected->rule))
+                    error(bound->site, "%s must declare implements %s", type_string(type), expected->rule->name->text);
+            } else if (!type_list_accepts(expected->rule, type)) {
+                error(bound->site, "%s is not accepted by type list %s", type_string(type),
+                      expected->rule->name->text);
+            }
         }
     }
 }
@@ -2935,7 +2953,7 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
                 type_require_subtype(s, bound.lower, s->edges[edge].upper, bound.site);
         }
         if (a->term.kind == VARIABLE_SHAPE || b->term.kind == VARIABLE_SHAPE ||
-            b->term.kind == TYPE_LIST_SHAPE || (a->term.kind == ATOM_SHAPE && a->term.atom == NEVER)) continue;
+            (b->term.kind == TYPE_LIST_SHAPE || b->term.kind == NOMINAL_INTERFACE_SHAPE) || (a->term.kind == ATOM_SHAPE && a->term.atom == NEVER)) continue;
         if (b->term.kind == COPY_EFFECT_SHAPE) {
             solve_copy_effect(s, bound.lower, bound.upper, bound.site);
             continue;

@@ -15,7 +15,7 @@ typedef struct TypeOutcomeTerm {
 } TypeOutcomeTerm;
 
 typedef uint32_t TypeAtomSet;
-typedef enum { VARIABLE_SHAPE, ATOM_SHAPE, LITERAL_SHAPE, FUNCTION_SHAPE, FIELD_SHAPE, RECORD_SHAPE, LIST_SHAPE, TABLE_SHAPE, INDEX_SHAPE, TABLE_ITEMS_SHAPE, SLICE_SHAPE, DEREF_SHAPE, TUPLE_SHAPE, ITERABLE_SHAPE, GENERATOR_SHAPE, VARIANT_SHAPE, PATTERN_BIND_SHAPE, TYPE_LIST_SHAPE, APPLICATION_SHAPE, REST_SPREAD_SHAPE, SIZE_SHAPE, FIXED_GUARD_SHAPE, TEXT_CAPACITY_SHAPE, LAYOUT_SHAPE, CAPTURE_WRITE_SHAPE, TASK_SHAPE, THREAD_SHAPE, POINTER_PATTERN_SHAPE, COPY_EFFECT_SHAPE, KEYWORD_FIELD_SHAPE, PRINTABLE_SHAPE, REST_TUPLE_SHAPE, REFINEMENT_GUARD_SHAPE, POINTER_FIELD_SHAPE, LINK_POINTER_SHAPE, POOL_ANCHOR_SHAPE, DATABASE_OP_SHAPE, DATABASE_ROW_SHAPE } TypeTermKind;
+typedef enum { VARIABLE_SHAPE, ATOM_SHAPE, LITERAL_SHAPE, FUNCTION_SHAPE, FIELD_SHAPE, RECORD_SHAPE, LIST_SHAPE, TABLE_SHAPE, INDEX_SHAPE, TABLE_ITEMS_SHAPE, SLICE_SHAPE, DEREF_SHAPE, TUPLE_SHAPE, ITERABLE_SHAPE, GENERATOR_SHAPE, VARIANT_SHAPE, PATTERN_BIND_SHAPE, TYPE_LIST_SHAPE, APPLICATION_SHAPE, REST_SPREAD_SHAPE, SIZE_SHAPE, FIXED_GUARD_SHAPE, TEXT_CAPACITY_SHAPE, LAYOUT_SHAPE, CAPTURE_WRITE_SHAPE, TASK_SHAPE, THREAD_SHAPE, POINTER_PATTERN_SHAPE, COPY_EFFECT_SHAPE, KEYWORD_FIELD_SHAPE, PRINTABLE_SHAPE, REST_TUPLE_SHAPE, REFINEMENT_GUARD_SHAPE, POINTER_FIELD_SHAPE, LINK_POINTER_SHAPE, POOL_ANCHOR_SHAPE, DATABASE_OP_SHAPE, DATABASE_ROW_SHAPE, NOMINAL_INTERFACE_SHAPE } TypeTermKind;
 
 typedef struct {
     Token *name, *site;
@@ -253,7 +253,8 @@ void type_solve(TypeSolver *s);
 void type_require_store(TypeSolver *s, TypeTermId value, TypeTermId storage, Token *site);
 void type_require_storage(TypeSolver *s, TypeTermId value, TypeTermId storage, Token *site, TypeStoreKind kind);
 void type_require_type_list(TypeSolver *s, TypeTermId value, const struct TypeRule *rule, Token *site);
-void type_check_lists(TypeSolver *s, bool concrete);
+void type_require_nominal_interface(TypeSolver *s, TypeTermId value, const struct TypeRule *rule, Token *site);
+void type_check_rules(TypeSolver *s, bool concrete);
 void type_check_stores(TypeSolver *s, bool concrete, bool latent, EffectRowId row);
 void type_check_literals(TypeSolver *s, bool concrete);
 void type_require_value(TypeSolver *s, TypeTermId value, TypeValueRequirementKind kind, Token *site);

@@ -2875,7 +2875,7 @@ static void print_shape(const Inference *s, unsigned id) {
         }
         printf(")");
         break;
-    case TYPE_LIST_SHAPE: printf("%s", t->rule->name->text); break;
+    case TYPE_LIST_SHAPE: case NOMINAL_INTERFACE_SHAPE: printf("%s", t->rule->name->text); break;
     case PATTERN_BIND_SHAPE:
         printf("bind %s: ", t->field->text);
         print_shape(s, t->result);
@@ -4466,7 +4466,7 @@ static bool supported_principal_rule(const TypeRule *rule) {
     if (!rule) return true;
     if (rule->open) return false;
     if (rule->kind == CALLABLE || rule->kind == TYPE_LIST) return true;
-    if (rule->kind != STRUCTURAL) return false;
+    if (rule->kind != STRUCTURAL && rule->kind != EXPLICIT_INTERFACE && rule->kind != SEALED_INTERFACE) return false;
     for (const TypeMember *member = rule->members; member; member = member->next) {
         const Function *f = member->signature;
         if (f->result_access || (member->method && f->member)) return false;
@@ -4516,6 +4516,8 @@ static void principal_bound(Inference *s, TypeTermId value, const TypeRule *rule
         TypeTermId arrow = callable_shape(s, rule, rule->module, site, depth + 1);
         type_require_subtype(s->solver, value, arrow, site);
     } else {
+        if (rule->kind == EXPLICIT_INTERFACE || rule->kind == SEALED_INTERFACE)
+            type_require_nominal_interface(s->solver, value, rule, site);
         for (const TypeMember *member = rule->members; member; member = member->next) {
             const Function *f = member->signature;
             if (member->method) {
@@ -5434,7 +5436,7 @@ static Type call_shape(Program *p, Function *f, const Type *args, const Type *si
     solve_inference(&s, &scheme, f->name);
     ClosureSeed closure = {0};
     bool materialize_closure = principal_closure_seed(&s, scheme.result, context, &closure);
-    type_check_lists(s.solver, true);
+    type_check_rules(s.solver, true);
     type_check_operators(s.solver, materialize_closure && closure.latent, closure.latent_row);
     type_check_indexes(s.solver, true, materialize_closure && closure.latent, closure.latent_row);
     type_check_stores(s.solver, true, materialize_closure && closure.latent, closure.latent_row);
@@ -5622,7 +5624,7 @@ void principal_type(Program *p, const char *name) {
     Inference *s = &inference;
     const TypeTerm *type = type_term(s->solver, infer_function(s, f, NULL, 0, NULL, NULL));
     solve_inference(s, type, f->name);
-    type_check_lists(s->solver, false);
+    type_check_rules(s->solver, false);
     type_check_indexes(s->solver, false, false, 0);
     type_check_stores(s->solver, false, false, 0);
     type_check_same(s->solver, false);

@@ -133,6 +133,48 @@ run()
         self.assertIn(b"run: algebraic result void",
                       self.command("check","--require-algebraic-result","--inference-all").stdout)
 
+    def test_nominal_interface_members_and_declaration_constraints(self):
+        source = """
+explicit interface Account { bool withdraw(int n) }
+sealed interface Tagged { int id }
+class Savings implements Account, Tagged {
+    int id
+    bool withdraw(int n) { return n > 0 }
+}
+class Inventory { int id; bool withdraw(int n) { return true } }
+generic T
+class Item implements Tagged { int id; T value }
+pay(Account x) { return x.withdraw(8) }
+identify(Tagged t) { return t.id }
+ignore(Account x) { return 7 }
+"""
+        self.source(source + """
+print(pay(Savings(3)), identify(Savings(9)), ignore(Savings(0)))
+print(identify(Item(1,"a")),identify(Item(2,3)))
+""")
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,
+                         b"true 9 7\n1 2\n")
+        report=self.command("check","--require-algebraic-result","--inference-all").stdout
+        for result in (b"pay: algebraic result bool",b"identify: algebraic result int",
+                       b"ignore: algebraic result int"):
+            self.assertIn(result,report)
+        self.assertIn(b"<: Account",self.command("lower","--principal","pay").stdout)
+        self.assertIn(b"<: Tagged",self.command("lower","--principal","identify").stdout)
+        self.command("build","--no-type-seed","--no-cache")
+        old=(self.work/"main").read_bytes()
+        self.command("build","--require-algebraic-result","--no-cache")
+        self.assertEqual((self.work/"main").read_bytes(),old)
+        for expression, rule in (("pay(Inventory(3))","Account"),
+                                 ("identify(Inventory(3))","Tagged"),
+                                 ("ignore(Inventory(3))","Account")):
+            self.source(source+"print("+expression+")")
+            self.assertIn(("must declare implements "+rule).encode(),
+                          self.command("check","--require-algebraic-result",status=1).stderr)
+        (self.work/"types.q").write_text("sealed interface Closed { int id }\n")
+        self.source('#from "types.q" import Closed\nclass External implements Closed { int id }\nprint(0)')
+        self.assertIn(b"only be implemented in its declaring file",
+                      self.command("check","--require-algebraic-result",status=1).stderr)
+
     def test_goto_selectors_and_label_flow_have_algebraic_constraints(self):
         source = """
 generic T

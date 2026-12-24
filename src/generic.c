@@ -118,7 +118,7 @@ void hash_type_rules(Hash *hash, Module *module) {
     if (defined) hash_bytes(hash, &module->type_rules->fingerprint, sizeof(Digest));
 }
 
-static bool implements(Record *r, TypeRule *rule) {
+bool declares_interface(const Record *r, const TypeRule *rule) {
     for (Implementation *it = r ? r->implements : NULL; it; it = it->next)
         if (it->rule == rule) return true;
     return false;
@@ -128,7 +128,7 @@ void implements_rule(Record *r, Token *site, TypeRule *rule) {
     if (!rule || rule->kind == TYPE_LIST) error(site, "expected an interface name");
     if (rule->kind == SEALED_INTERFACE && r->module != rule->module)
         error(site, "sealed interface '%s' can only be implemented in its declaring file", site->text);
-    if (implements(r, rule)) error(site, "duplicate implementation of '%s'", site->text);
+    if (declares_interface(r, rule)) error(site, "duplicate implementation of '%s'", site->text);
     Implementation *item = allocate(sizeof(Implementation));
     *item = (Implementation){rule, site, r->implements};
     r->implements = item;
@@ -432,7 +432,7 @@ void require_type(Check *s, TypeRule *rule, Type type, Token *site) {
     }
     Record *r = record(type);
     if (r && (r->capability || r->view_of)) error(site, "cannot inspect an opaque or borrowed value");
-    if (rule->kind != STRUCTURAL && !implements(r, rule))
+    if (rule->kind != STRUCTURAL && !declares_interface(r, rule))
         error(site, "%s must declare implements %s", type_string(type), rule->name->text);
     if (verified(rule, (Match){type, s->profile, s->context})) return;
     for (TypeMember *m = rule->members; m; m = m->next) {
