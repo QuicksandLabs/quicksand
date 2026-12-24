@@ -708,6 +708,7 @@ void analyze(Program *program) {
         if (tables) select_native_table_calls(program);
         if (text_results) select_native_unique_text_results(program);
         if (list_results) select_native_unique_list_results(program);
+        prepare_reason_spans(program);
         select_frame_register_results(program);
         parallel(program, finish_instance);
     } else parallel(program, check_instance);

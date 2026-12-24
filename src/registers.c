@@ -5540,7 +5540,8 @@ static bool custom_reason_failure(Instruction *op) {
  * Keep this proof independent of provisional argument layouts. */
 static bool static_failure_headers(Instance *i) {
     if (i->pointers || i->resources || i->needs_cleanup || i->receiver_result || i->function->receiver ||
-        i->directives || i->external_imports || i->tail_slots || i->tail_loop || i->pin_slots) return false;
+        i->directives || i->external_imports || i->tail_slots || i->tail_loop || i->pin_slots ||
+        i->function->inlining == INLINE_CALL) return false;
     TextOrigin *origins=NULL;
     for (Instruction *op=i->first;op;op=op->next) {
         if (op->resource || op->tail || op->pins || inline_call(op) || op->op == PIN || op->op == UNPIN ||
@@ -5561,38 +5562,59 @@ static bool static_failure_headers(Instance *i) {
         fixed_block_range(origins,i->slots,op->b,other);
         fixed_block_range(origins,i->slots,op->c,third);
     }
-    for (Instruction *op=i->first;op;op=op->next)
-        if (custom_reason_failure(op) && !text_origin_whole(origins,op->a)) return false;
+    for (Instruction *op=i->first;op;op=op->next) if (custom_reason_failure(op)) {
+        if (!text_origin_whole(origins,op->a)) return false;
+        int root=text_origin_root(origins,op->a);
+        // Proven immortal parameters only use a header-producing
+        // diagnostic ABI if the finalized call graph selected that home.
+        for (int j=1;j<=i->arguments;++j)
+            if (text_origin_root(origins,j) == root &&
+                (!i->typed_arguments || !typed_text_argument(i,j-1) || typed_text_span_argument(i,j-1)))
+                return false;
+    }
     return true;
 }
 
 /* Built-in reason names and proven static custom headers both point
  * into immutable executable data. Inspect all producers rather than
  * trusting reason masks that may not include transitive calls yet. */
-void prepare_reason_spans(Program *p) {
-    p->reason_span_mode=REASON_SPANS_NONE;
+static uint8_t reason_span_program_mode(Program *p) {
     if (p->arch != ARCH_AMD64 || p->library || p->coverage || p->testing || p->trials ||
-        p->contexts || p->has_context || p->has_tasks || p->threaded || p->cpu_regions) return;
+        p->contexts || p->has_context || p->has_tasks || p->threaded || p->cpu_regions) return REASON_SPANS_NONE;
     const unsigned custom=(1u << E_CUSTOM) | (1u << P_CUSTOM);
     bool caught=false, possible_custom=false, static_custom=false;
     for (Instance *i=p->instances;i;i=i->next) {
-        if (i->external_imports || i->external_variant || i->exported || i->resources || i->needs_cleanup) return;
+        if (i->external_imports || i->external_variant || i->exported || i->resources || i->needs_cleanup) return REASON_SPANS_NONE;
         possible_custom |= ((i->reason_mask | i->function->reason_mask) & custom) != 0;
         bool producer=false;
         for (Instruction *op=i->first;op;op=op->next) {
             if (op->op == ACQUIRE || op->op == ENTER_SCOPE || op->op == EXIT_SCOPE ||
-                op->op == SCHED_OPEN || op->op == GROUP_ENTER || op->op == UNWIND_DUTIES) return;
+                op->op == SCHED_OPEN || op->op == GROUP_ENTER || op->op == UNWIND_DUTIES) return REASON_SPANS_NONE;
             possible_custom |= (op->reasons & custom) != 0;
             producer |= custom_reason_failure(op);
             caught |= op->op == CATCH && op->dst && !typed_outcome_payload(op);
         }
         if (producer) {
-            if (!static_failure_headers(i)) return;
+            if (!static_failure_headers(i)) return REASON_SPANS_NONE;
             static_custom=true;
         }
     }
-    if (caught && (!possible_custom || static_custom))
-        p->reason_span_mode=static_custom ? REASON_SPANS_HEADERS : REASON_SPANS_CODES;
+    return caught && (!possible_custom || static_custom) ?
+        (static_custom ? REASON_SPANS_HEADERS : REASON_SPANS_CODES) : REASON_SPANS_NONE;
+}
+
+void prepare_reason_spans(Program *p) {
+    uint8_t previous=p->reason_span_mode;
+    p->reason_span_mode=reason_span_program_mode(p);
+    if (previous == p->reason_span_mode) return;
+    // A later closed-call proof can admit or reject native reason spans.
+    // Invalidate affected frames before selecting final register results.
+    for (Instance *i=p->instances;i;i=i->next)
+        for (Instruction *op=i->first;op;op=op->next)
+            if (op->op == CATCH && op->dst && !typed_outcome_payload(op)) {
+                reset_argument_storage(i);
+                break;
+            }
 }
 
 /* A caught reason component is an ordinary pointer/count view of static

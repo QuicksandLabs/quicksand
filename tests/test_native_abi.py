@@ -1401,15 +1401,31 @@ show()
             cold=(self.work/"main").read_bytes()
             self.command("build",*flags)
             self.assertEqual((self.work/"main").read_bytes(),cold)
-            # The show function is unchanged, but the program now admits
-            # custom text reasons. A warm build must invalidate its span ABI.
-            self.source(source+"""
+            # The show function is unchanged, but a new custom reason
+            # changes the closed image ABI. Prove its argument is static.
+            custom_source=source+"""
 noinline custom(str msg) {panic(msg)}
 match custom("separate") {panic(e)=>print(e)}
-""")
+"""
+            self.source(custom_source)
             self.assertEqual(self.command("run",*flags).stdout,expected+b"separate\n")
             asm=self.command("build","--asm",*flags).stdout
+            self.assertIn(b"<rt_catch_static_header_span>",asm)
+            self.assertNotIn(b"<rt_catch_code_span>",asm)
+            self.assertNotIn(b"<rt_catch>",asm)
+            warm=(self.work/"main").read_bytes()
+            self.command("build","--no-cache",*flags)
+            self.assertEqual((self.work/"main").read_bytes(),warm)
+            # A single dynamically owned caller must reject the static
+            # header proof and invalidate unchanged show's machine code.
+            self.source(custom_source+"""
+n=read_int(stdin)
+match custom(str(n)) {panic(e)=>print(e)}
+""")
+            self.assertEqual(self.command("run",*flags,stdin=b"123\n").stdout,expected+b"separate\n123\n")
+            asm=self.command("build","--asm",*flags).stdout
             self.assertIn(b"<rt_catch>",asm)
+            self.assertNotIn(b"<rt_catch_static_header_span>",asm)
             self.assertNotIn(b"<rt_catch_code_span>",asm)
             warm=(self.work/"main").read_bytes()
             self.command("build","--no-cache",*flags)
@@ -1548,6 +1564,7 @@ match borrowed("another") { panic(e)=>print(e) }
             self.assertIn(b"static failure reason header",self.command("lower",*flags).stdout)
             asm=self.command("build","--asm","--no-cache",*flags).stdout
             self.assertIn(b"<rt_fail_static_header>",asm)
+            self.assertIn(b"<rt_catch_static_header_span>",asm)
             self.assertNotIn(b"<rt_fail>",asm)
             self.assertNotIn(b"<rt_report_reason>",asm)
             cold=(self.work/"main").read_bytes()
@@ -1578,6 +1595,7 @@ match fail("world") {panic(e)=>print(e)}
         self.assertIn(b"static failure reason header",self.command("lower").stdout)
         asm=self.command("build","--asm","--no-cache").stdout
         self.assertIn(b"<rt_fail_static_header>",asm)
+        self.assertIn(b"<rt_catch_static_header_span>",asm)
         self.assertNotIn(b"<rt_fail>",asm)
         self.source(source+"""
 let n=read_int(stdin)
