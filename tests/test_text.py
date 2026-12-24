@@ -250,9 +250,39 @@ repeat_mixed("xy",1,true)
         lower=self.command("lower").stdout
         self.assertGreaterEqual(lower.count(b"repeat into native whole-text header"),3)
         asm=self.command("build","--asm","--no-cache").stdout
-        self.assertIn(b"<rt_repeat_owned_native>",asm)
-        self.assertIn(b"<rt_repeat_native>",asm)
+        self.assertNotIn(b"<rt_repeat_owned_native>",asm)
+        self.assertIn(b"<rt_unique_repeat_native>",asm)
         self.assertIn(b"<rt_text_repeat>",asm)
+
+    def test_native_repeat_borrows_source_and_allocates_independent_result(self):
+        self.source("""
+noinline repeat_borrowed(str text,int n) {
+    let result=text*n
+    print(text,result,sep="|")
+}
+noinline repeat_wide(utf16 text,int n) {
+    let result=text*n
+    print(text,result,sep="|")
+}
+utf16 wide="é𐐨"
+repeat_borrowed("ab",1)
+repeat_borrowed("ab",2)
+repeat_borrowed("ab",0)
+repeat_wide(wide,1)
+repeat_wide(wide,2)
+repeat_wide(wide,0)
+""")
+        expected="ab|ab\nab|abab\nab|\né𐐨|é𐐨\né𐐨|é𐐨é𐐨\né𐐨|\n".encode()
+        self.assertEqual(self.command("run").stdout,expected)
+        self.assertEqual(self.command("run","--no-cache").stdout,expected)
+        report=self.command("lower").stdout
+        for name in (b"repeat_borrowed",b"repeat_wide"):
+            self.assertIn(b"noinline "+name+b", typed argument frame ABI",report)
+        self.assertGreaterEqual(report.count(b"repeat into native whole-text header"),2)
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_unique_repeat_native>",asm)
+        self.assertNotIn(b"<rt_text_repeat>",asm)
+        self.assertNotIn(b"<rt_repeat_owned_native>",asm)
 
     def test_native_repeat_consumes_last_used_owner(self):
         self.source("""

@@ -909,8 +909,6 @@ int rt_unique_repeat_native(State *s, unsigned char **dst, const unsigned char *
                             size_t units, uint64_t times, unsigned info);
 int rt_move_repeat_native(State *s, unsigned char **dst, unsigned char **src,
                           uint64_t times, unsigned info);
-int rt_repeat_owned_native(State *s, unsigned char **dst, const unsigned char *text,
-                           size_t units, uint64_t times, unsigned info);
 void copy_elements(unsigned char *dst, Value source, size_t width);
 int duplicate(State *s, Value *dst, Value source, size_t capacity, Type list);
 int compare_value(Type type, Value a, Value b);

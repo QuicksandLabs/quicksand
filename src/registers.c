@@ -777,7 +777,7 @@ static bool native_replace(Instance *i, Instruction *op) {
 }
 
 static bool native_repeat(Instance *i, Instruction *op) {
-    return op->op == TEXT_REPEAT && ((op->imm & (REPEAT_NONUNIT | REPEAT_OWNED_SOURCE)) || op->dst == op->a) &&
+    return op->op == TEXT_REPEAT &&
            op->dst > i->arguments && op->dst < i->slots && op->a > 0 && op->a < i->slots &&
            (op->a > i->arguments || candidate_text_slot(i, op->a)) && op->b > 0 && op->b < i->slots;
 }
@@ -6772,7 +6772,7 @@ static bool unique_text_producer(Instance *fn, Instruction *op) {
     return op->op == INPUT || typed_scalar_format(op) ||
            (native_format_words(op) && !(op->imm >> 16)) ||
            whole_join_parts(fn, op) || whole_text_operation(fn, op) || native_text_transform(fn, op) ||
-           native_replace(fn, op) || (native_repeat(fn, op) && !(op->imm & REPEAT_OWNED_SOURCE));
+           native_replace(fn, op) || native_repeat(fn, op);
 }
 
 static bool whole_text_read(Instance *fn, Instruction *op) {

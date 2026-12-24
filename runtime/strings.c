@@ -140,10 +140,7 @@ int rt_text_repeat(State *s, Value *dst, Value *text, Value *count, unsigned typ
         replace(dst, empty);
         return OK;
     }
-    if (times == 1) {
-        if (dst != text) replace(dst, retain(*text));
-        return OK;
-    }
+    if (times == 1 && dst == text) return OK;
     size_t filled = (size_t)text->length;
     if (times > MAX_LENGTH / filled) return failure(s, E_MEMORY);
     size_t length = filled * times;

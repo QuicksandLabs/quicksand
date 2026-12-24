@@ -12,10 +12,10 @@ static inline __attribute__((always_inline)) int repeat_selected(State *s, unsig
         else rt_drop_whole_text(dst);
         return OK;
     }
-    if (times == 1) {
-        if (grow) return OK;
-        return failure(s, E_MEMORY);
-    }
+    // A non-consuming repetition creates an independent whole string,
+    // including at a runtime count of one. Only in-place growth or the
+    // compiler-proved move helper may return the existing allocation.
+    if (times == 1 && grow) return OK;
     size_t length;
     if (!checked_repeated_length(units, times, &length)) return failure(s, E_MEMORY);
     unsigned char *header;

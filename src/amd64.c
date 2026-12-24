@@ -2475,7 +2475,6 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
     if (op->op == TEXT_REPEAT && e->function->storage[op->dst].text_home == TEXT_HOME_OWNED) {
         bool grow = op->dst == op->a;
         if (!e->function->storage[op->a].text_home ||
-            (!grow && !(op->imm & (REPEAT_NONUNIT | REPEAT_OWNED_SOURCE))) ||
             ((op->imm & REPEAT_OWNED_SOURCE) && e->function->storage[op->a].text_home != TEXT_HOME_OWNED))
             fatal("invalid native repeat source");
         if (op->pins) preserve_pins(e, op->pins, false);
@@ -2498,9 +2497,7 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         address(e, SI, op->dst);
         text_span_words(e, op->a, DX, CX);
         load_constant(e, 9, (unsigned)op->imm | (grow ? GROW_TEXT : 0));
-        if (unique_text && (op->imm & REPEAT_OWNED_SOURCE)) fatal("unit-repeat requires explicit ownership transfer");
-        invoke_helper(e, op, unique_text ? rt_unique_repeat_native :
-                            op->imm & REPEAT_OWNED_SOURCE ? rt_repeat_owned_native : rt_repeat_native);
+        invoke_helper(e, op, unique_text ? rt_unique_repeat_native : rt_repeat_native);
         check(e, op->target);
         return;
     }
