@@ -976,6 +976,48 @@ match make(1,5,4) { panic(InvariantFailed e)=>print(e) ok(_)=>assert false }
         rejected=self.command("check","--require-algebraic-result",status=1)
         self.assertIn(b"proof-only clause",rejected.stderr)
 
+    def test_principal_local_catalog_and_restricted_reader_keep_separate_types(self):
+        source="""
+#import <db>
+dataclass Row { int n }
+dataclass Other { int flag }
+read(store,int id) { return store.get(Row,id).n }
+insert(store) { store.put("rows",1,Row(9)) }
+create(store) {
+    local=db.memory()
+    insert(local)
+    return read(local,1)+read(store,1)
+}
+bool first(int id) { return id==1 }
+bool second(int id) { return id==2 }
+limited(store) heap(0) {
+    base=store.only(Db.get).restrict(get=first)
+    match base.restrict(get=second) { err(OutOfMemory _) => return read(base,1) }
+    return -1
+}
+shop=db.memory()
+shop.put("rows",1,Row(4))
+shop.put("rows",2,Row(6))
+apply(alloc=arena) { print(create(shop)) }
+apply(alloc=pool(8KiB)) { print(create(shop)) }
+print(limited(shop),read(shop,2))
+"""
+        self.source(source)
+        report=self.command("lower","--require-algebraic-result","--inference-all").stdout
+        self.assertEqual(report.count(b"create: algebraic result int"),2)
+        self.assertIn(b"limited: algebraic result int",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"13\n13\n4 6\n")
+        self.command("build","--no-type-seed")
+        binary=(self.work/"main").read_bytes()
+        self.command("build","--no-cache")
+        self.assertEqual(binary,(self.work/"main").read_bytes())
+        self.source(source.replace("insert(local)", 'insert(local); local.put("rows",1,Other(2))'))
+        self.command("check","--require-algebraic-result",status=1)
+        self.source(source.replace("base=store.only(Db.get).restrict(get=first)", 'base=store.only(Db.get).restrict(get=first); base.put("rows",1,Row(99))'))
+        self.command("check","--require-algebraic-result",status=1)
+        self.source(source.replace("return id==1", 'print(id); return id==1'))
+        self.command("check","--require-algebraic-result",status=1)
+
     def test_principal_contextual_io_provider_effects_follow_selected_signature(self):
         provider=self.work/"memory.q"
         provider.write_text('print(int x) { assert x==27 }\nread_line(int max=50) { return "27" }\n')

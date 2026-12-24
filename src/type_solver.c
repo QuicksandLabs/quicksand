@@ -3349,10 +3349,9 @@ static unsigned solve_type_edges(TypeSolver *s, unsigned i) {
         } else if (a->term.kind == APPLICATION_SHAPE || b->term.kind == APPLICATION_SHAPE) {
             solve_application(s, &a->term, &b->term, bound.site);
         } else if (b->term.kind == DATABASE_OP_SHAPE) {
-            Type receiver = type_single_atom(s, bound.lower);
-            if (!s->database_inference || !receiver)
+            if (!s->database_inference || (a->term.kind != DATABASE_MEMORY_SHAPE && !type_single_atom(s,bound.lower)))
                 unsupported(bound.site, "this database receiver in principal inference");
-            s->database_inference(s->database_context, receiver, bound.upper, bound.site);
+            s->database_inference(s->database_context,bound.lower,bound.upper,bound.site);
             s->nodes[bound.upper].term.indexed = true;
         } else if (b->term.kind == DATABASE_ROW_SHAPE) {
             Type row = type_single_atom(s, bound.lower);
@@ -4030,6 +4029,16 @@ TypeTermId type_database_operation(TypeSolver *s, TypeTermId receiver, TypeTermI
     s->nodes[id].term.field = site;
     s->nodes[id].term.result = result;
     type_require_subtype(s, receiver, id, site);
+    return id;
+}
+
+/* A fresh local memory database has a lexical identity and an invariant
+ * row constraint, but no concrete catalog/ABI until normal specialization.
+ * This shape can never materialize a runtime capability or result type. */
+TypeTermId type_database_memory(TypeSolver *s, Token *site) {
+    TypeTermId schema=type_variable(s,site);
+    TypeTermId id=shape(s,DATABASE_MEMORY_SHAPE,site);
+    s->nodes[id].term.result=schema;
     return id;
 }
 

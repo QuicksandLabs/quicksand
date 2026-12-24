@@ -89,6 +89,25 @@ Type database_principal_transaction(Type type) {
     return handle(r->capability->catalog, DB_TX);
 }
 
+/* These only describe the already-existing catalog's narrower nominal
+ * result type. They neither construct nor change any runtime grant. */
+Type database_principal_only(Type type) {
+    Record *r=record(type);
+    if (!r || r->type != type || !r->capability) return UNKNOWN;
+    Capability *cap=r->capability;
+    if (cap->rights == DB_READER || cap->rights == DB_FILTERED) return type;
+    if (cap->rights != DB_FULL) return UNKNOWN;
+    return handle(cap->catalog,DB_READER);
+}
+
+Type database_principal_restrict(Type type) {
+    Record *r=record(type);
+    if (!r || r->type != type || !r->capability) return UNKNOWN;
+    Capability *cap=r->capability;
+    if (cap->rights != DB_READER && cap->rights != DB_FILTERED) return UNKNOWN;
+    return handle(cap->catalog,DB_FILTERED);
+}
+
 // The principal pass names the very same opaque capability types as
 // concrete lowering. These factories do not read a row, run a policy,
 // grant permission, or otherwise change a runtime capability.

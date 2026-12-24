@@ -92,7 +92,7 @@ typedef struct PrincipalOpenCall {
     struct PrincipalOpenCall *next;
 } PrincipalOpenCall;
 
-typedef enum { PRINCIPAL_DB_GET, PRINCIPAL_DB_PUT, PRINCIPAL_DB_TRANSACTION } PrincipalDatabaseKind;
+typedef enum { PRINCIPAL_DB_GET, PRINCIPAL_DB_PUT, PRINCIPAL_DB_TRANSACTION, PRINCIPAL_DB_ONLY, PRINCIPAL_DB_RESTRICT } PrincipalDatabaseKind;
 typedef struct PrincipalDatabaseCall {
     PrincipalDatabaseKind kind;
     TypeTermId requirement, result, arguments[3], body;
@@ -1888,6 +1888,22 @@ static bool principal_database_call(Inference *s, const PrincipalScope *scope, N
         // capability when the receiver constraint is solved.
         Function *f = &((TransactionBody *)body)->function;
         call.body = infer_function(s, f, NULL, depth + 1, NULL, NULL);
+    } else if (is(n->name,"only") && first && !first->name && !first->mode && !first->next &&
+               first->a->kind == FIELD && first->a->a->kind == IDENT && is(first->a->a->token,"Db") &&
+               is(first->a->name,"get")) {
+        call.kind=PRINCIPAL_DB_ONLY;
+    } else if (is(n->name,"restrict") && first && !first->next && first->name && is(first->name,"get") &&
+               !first->mode && first->a->kind == IDENT && !local_binding(scope->locals,first->a->token) &&
+               scope_parameter(scope->function,first->a->token) < 0) {
+        Function *policy=resolve(scope->function->module,first->a->token);
+        if (!policy || policy->count != 1 || policy->params[0].type != I32 || policy->params[0].copy || policy->contracts)
+            return false;
+        call.kind=PRINCIPAL_DB_RESTRICT;
+        call.body=infer_function(s,policy,NULL,depth+1,NULL,NULL);
+        const TypeTerm *arrow=type_term(s->solver,call.body);
+        type_require_subtype(s->solver,arrow->result,type_boolean(),n->name);
+        type_effect_limit(s->solver,arrow->effects,0,n->name);
+        type_reason_limit(s->solver,arrow->effects,0,n->name);
     } else if (is(n->name, "get") && first && first->a->kind == IDENT && !first->name && !first->mode &&
                first->next && !first->next->next && !first->next->name && !first->next->mode &&
                scope_parameter(scope->function, first->a->token) < 0 && !local_binding(scope->locals, first->a->token)) {
@@ -2426,6 +2442,15 @@ static unsigned expression_type(Inference *s, const PrincipalScope *scope, Node 
         }
         TypeTermId database_result;
         if (principal_database_call(s, scope, n, depth, &database_result)) return database_result;
+        if ((principal_namespace(scope,n,"db",false) && is(n->name,"memory")) ||
+            (principal_standard_call(scope,n,"db","memory") &&
+             !builtin_named(scope->function,scope->locals,n,"memory"))) {
+            if (n->b) error(n->token,"db.memory takes no arguments");
+            if (scope->contract) error(n->token,"cannot inspect a database capability");
+            type_effect_add(s->solver,scope->effects,1u << EFFECT_ALLOC,false);
+            type_reason_add(s->solver,scope->effects,(1u << E_MEMORY) | (1u << E_DENIED));
+            return type_database_memory(s->solver,n->token);
+        }
         Token *thread = principal_thread_member(scope, n);
         if (thread) {
             if (scope->contract || scope->in_default) error(thread, "a contract cannot start or join a thread");
@@ -3150,6 +3175,10 @@ static void print_shape(const Inference *s, unsigned id) {
         break;
     case DATABASE_ROW_SHAPE:
         printf("trusted flat database row");
+        break;
+    case DATABASE_MEMORY_SHAPE:
+        printf("local memory catalog with schema ");
+        print_shape(s,t->result);
         break;
     case POINTER_FIELD_SHAPE:
         printf("%s pointer field %s (presence and lifetime proof) -> ", t->writable ? "writable" : "readable", t->field->text);
@@ -5742,16 +5771,20 @@ static TypeTermId infer_projection(void *context, Type type, Module *scope, Toke
     return concrete_shape(context, type, scope, site, 0);
 }
 
-static void infer_database_operation(void *context, Type receiver, TypeTermId requirement, Token *site) {
+static void infer_database_operation(void *context, TypeTermId receiver_term, TypeTermId requirement, Token *site) {
     Inference *s = context;
     PrincipalDatabaseCall *call = s->database_calls;
     while (call && call->requirement != requirement) call = call->next;
     if (!call) fatal("missing principal database operation");
     TypeSolver *solver = s->solver;
-    unsigned rights;
-    Type schema;
-    bool protected_source;
-    if (!database_principal_layout(receiver, &rights, &schema, &protected_source)) {
+    unsigned rights=DB_FULL;
+    Type schema=UNKNOWN;
+    bool protected_source=false;
+    const TypeTerm *receiver_shape=type_term(solver,receiver_term);
+    bool local=receiver_shape->kind == DATABASE_MEMORY_SHAPE;
+    TypeTermId local_schema=local ? receiver_shape->result : 0;
+    Type receiver=local ? UNKNOWN : type_single_atom(solver,receiver_term);
+    if (!local && !database_principal_layout(receiver, &rights, &schema, &protected_source)) {
         // An ordinary user method may also be named put. The same
         // application terms resolve against its ordinary method signature.
         if (call->kind != PRINCIPAL_DB_PUT)
@@ -5764,11 +5797,27 @@ static void infer_database_operation(void *context, Type receiver, TypeTermId re
         type_require_subtype(solver, result, call->result, site);
         return;
     }
+    if (call->kind == PRINCIPAL_DB_ONLY || call->kind == PRINCIPAL_DB_RESTRICT) {
+        if (local) unsupported(site,"this local database capability projection in principal inference");
+        Type result=call->kind == PRINCIPAL_DB_ONLY ? database_principal_only(receiver) : database_principal_restrict(receiver);
+        if (!result) error(site,"operation not permitted by this capability");
+        if (call->kind == PRINCIPAL_DB_RESTRICT && rights == DB_FILTERED) {
+            type_effect_add(solver,call->effects,1u << EFFECT_ALLOC,false);
+            type_reason_add(solver,call->effects,(1u << E_MEMORY) | (1u << E_DENIED));
+        }
+        type_require_subtype(solver,type_atom(solver,result,site),call->result,site);
+        return;
+    }
     if (call->kind == PRINCIPAL_DB_GET) {
         if (rights != DB_FULL && rights != DB_TX && rights != DB_READER && rights != DB_FILTERED)
             error(site, "get with a row type requires a database or reader capability");
         database_principal_row(site, call->row);
         if (schema && schema != call->row) error(site, "memory database row type mismatch");
+        if (local) {
+            TypeTermId row=type_atom(solver,call->row,site);
+            type_require_subtype(solver,row,local_schema,site);
+            type_require_same(solver,row,local_schema,site);
+        }
         type_require_subtype(solver, call->arguments[0], type_atom(solver, I32, site), site);
         if (protected_source) {
             // A protected get is only a capability projection, not a row
@@ -5787,6 +5836,7 @@ static void infer_database_operation(void *context, Type receiver, TypeTermId re
     if (rights != DB_FULL && rights != DB_TX) error(site, "operation not permitted by this capability");
     if (protected_source) error(site, "protected source does not permit raw writes");
     if (call->kind == PRINCIPAL_DB_TRANSACTION) {
+        if (local) unsupported(site,"this local transaction catalog in principal inference");
         Type tx = database_principal_transaction(receiver);
         if (!tx) error(site, "transaction requires an unrestricted database capability");
         TypeTerm body = *type_term(solver, call->body);
@@ -5802,6 +5852,10 @@ static void infer_database_operation(void *context, Type receiver, TypeTermId re
         type_require_subtype(solver, call->arguments[1], type_atom(solver, I32, site), site);
         type_require_database_row(solver, call->arguments[2], site);
         if (schema) type_require_same(solver, call->arguments[2], type_atom(solver, schema, site), site);
+        if (local) {
+            type_require_subtype(solver,call->arguments[2],local_schema,site);
+            type_require_same(solver,call->arguments[2],local_schema,site);
+        }
         type_require_subtype(solver, type_atom(solver, VOID, site), call->result, site);
         type_effect_add(solver, call->effects, (1u << EFFECT_ALLOC) | (1u << EFFECT_DB_WRITE), false);
         type_reason_add(solver, call->effects, (1u << E_MEMORY) | (1u << E_DENIED));
