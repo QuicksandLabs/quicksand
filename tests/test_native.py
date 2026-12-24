@@ -1001,6 +1001,8 @@ consume()
         listing = self.command("build", "--asm", "--no-cache").stdout
         self.assertEqual(self.command("run", stdin=b"abcdef\nghijkl\nmnopqr\n").stdout,
                          b"bcd ghijkl\nhij mnopqr\nnop\n")
+        self.assertNotIn(b"<rt_drop_slice>",listing)
+        self.assertNotIn(b"<rt_move_view_text_owned_whole>",listing)
 
     def test_borrowed_utf8_span_keeps_encoding_checks(self):
         self.source("""
@@ -1127,7 +1129,9 @@ grow("abc","de")
         self.source(code)
         self.assertEqual(self.command("run").stdout, b"abcdebc\n")
         listing = self.command("build", "--asm", "--no-cache").stdout
-        self.assertTextHelper(b"<rt_extend_text_spans>", listing)
+        self.assertIn(b"<rt_unique_extend_text_spans>", listing)
+        self.assertIn(b"<rt_view_text_span>", listing)
+        self.assertNotIn(b"<rt_drop_slice>", listing)
         self.assertNoTextHelper(b"<rt_clone_native_text>", listing)
         (self.work / "main").unlink(missing_ok=True)
         self.reject(code.replace("print(text)", "print(text, view)"),
@@ -1325,6 +1329,9 @@ consume()
         for target in ("--target=v1", "--target=v2", "--target=v3", "--target=v4"):
             self.assertEqual(self.command("run", target, stdin="hé𐐨\n".encode()).stdout, expected)
         self.assertEqual(self.command("run", stdin="hé𐐨\n".encode()).stdout, expected)
+        listing = self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_view_text_span16>",listing)
+        self.assertNotIn(b"<rt_drop_slice>",listing)
 
     def test_native_text_index_literal_and_reversed(self):
         self.output("""
@@ -2109,6 +2116,10 @@ print(measure("abc","defg",false),measure("abc","defg",true))
         self.reject(escaped, "a string view cannot escape its local owner")
         self.source(escaped.replace("return view", "return copy(view)"))
         self.assertEqual(self.command("run").stdout, b"bcdefg fgabc\n")
+        listing = self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_view_text_span>",listing)
+        self.assertNotIn(b"<rt_drop_slice>",listing)
+        self.assertNotIn(b"<rt_move_view_text_owned_whole>",listing)
 
     def test_native_trim_borrowed_and_explicit_sets(self):
         self.source("""

@@ -34,6 +34,14 @@ static inline void text_owner_flow_merge(unsigned char *state, unsigned char inc
     if (incoming && (!*state || incoming < *state)) *state = incoming;
 }
 
+static inline void text_loan_forward_reads(const int *targets, const bool *falls, const bool *uses,
+                                           bool *reachable, int count) {
+    reachable[count+1] = false;
+    for (int pc = count; pc > 0; --pc)
+        reachable[pc] = uses[pc] || (falls[pc] && reachable[pc+1]) ||
+                        (targets[pc] && reachable[targets[pc]]);
+}
+
 static inline void text_loan_rewinds(int *rewind, int operations) {
     for (int j = 1; j <= operations; ++j)
         if (rewind[j - 1] > rewind[j]) rewind[j] = rewind[j - 1];

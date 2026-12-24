@@ -11,6 +11,16 @@ int rt_view_text_span(State *s, TextBytes *dst, const unsigned char *data, size_
     return OK;
 }
 
+int rt_view_text_span16(State *s, TextBytes *dst, const unsigned char *data, size_t length,
+                        const int64_t *bounds, unsigned flags) {
+    SliceWindow window;
+    Reason reason = borrowed_wide_window(data, (uint32_t)length, bounds[0], bounds[1], flags, &window);
+    if (reason != R_OK) return failure(s, reason);
+    if (window.length) data += (size_t)window.first * 2;
+    *dst = (TextBytes){(uintptr_t)data, window.length};
+    return OK;
+}
+
 static uint64_t compare_text_span(const unsigned char *a, size_t first, const unsigned char *b,
                                   size_t second, unsigned info, CompareBytes compare) {
     size_t common = first < second ? first : second;

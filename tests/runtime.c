@@ -1105,36 +1105,29 @@ static void borrowed_text_spans(State *s) {
     assert(!s->heap);
 }
 
-static void owned_text_slices(State *s) {
+static void borrowed_text_slices(State *s) {
     static const unsigned char utf8[] = {'h', 195, 169, 'l', 'l', 'o'};
-    TextBytes part = {(uintptr_t)utf8, sizeof(utf8)};
-    unsigned char *whole = NULL;
-    PackedSlice first = {0}, second = {0};
+    TextBytes part = {(uintptr_t)utf8, sizeof(utf8)}, first = {0}, second = {0};
+    unsigned char *whole = NULL, *copy = NULL;
     const int64_t valid[] = {0, 3}, nested[] = {1, 3}, split[] = {2, 3};
-    assert(rt_concat_text_spans(s, &whole, &part, 1) == OK);
-    const size_t used = s->heap;
-    Allocation *owner = whole_text_owner(whole);
-    assert(rt_view_text_owned_whole(s, &first, whole, valid, UTF8) == OK);
-    assert(first.allocation == owner && first.offset == TEXT_PREFIX && first.length == 3);
-    assert(rt_view_text_owned_slice(s, &second, &first, nested, UTF8) == OK);
-    assert(second.allocation == owner && second.offset == TEXT_PREFIX + 1 && second.length == 2);
-    assert(s->heap == used);
-    assert(rt_move_view_text_owned_whole(s, &second, &whole, split, UTF8) == ERROR);
-    assert(s->problem == E_ENCODING && whole_text_owner(whole) == owner && second.length == 2);
+    assert(rt_unique_concat_text_spans(s, &whole, &part, 1) == OK);
+    size_t used = s->heap;
+    const unsigned char *data = whole_text_chars(whole);
+    assert(rt_view_text_span(s, &first, data, sizeof(utf8), valid, UTF8) == OK);
+    assert(first.address == (uintptr_t)data && first.length == 3);
+    assert(rt_view_text_span(s, &second, (const unsigned char *)first.address, first.length, nested, UTF8) == OK);
+    assert(second.address == (uintptr_t)data+1 && second.length == 2 && s->heap == used);
+    assert(rt_view_text_span(s, &second, data, sizeof(utf8), split, UTF8) == ERROR);
+    assert(s->problem == E_ENCODING && second.address == (uintptr_t)data+1 && second.length == 2);
     rt_catch(s, NULL);
-    assert(rt_move_view_text_owned_whole(s, &second, &whole, valid, UTF8) == OK);
-    assert(!whole && second.allocation == owner && second.offset == TEXT_PREFIX && second.length == 3);
-    assert(rt_move_view_text_owned_slice(s, &second, &second, nested, UTF8) == OK);
-    assert(second.offset == TEXT_PREFIX + 1 && second.length == 2);
-    assert(rt_move_view_text_owned_slice(s, &second, &first, nested, UTF8) == OK);
-    assert(!first.allocation && second.allocation == owner && second.length == 2);
-    assert(!memcmp(owner->data + second.offset, utf8 + 1, second.length) && s->heap == used);
-    rt_drop_slice(&second);
+    assert(rt_unique_clone_native_text(s, &copy, (const unsigned char *)second.address, second.length) == OK);
+    rt_drop_unique_whole_text(&whole);
+    assert(whole_text_length(copy) == 2 && !memcmp(whole_text_chars(copy), utf8+1, 2));
+    rt_drop_unique_whole_text(&copy);
     assert(!s->heap);
     const int64_t empty[] = {0, 0, 1};
-    assert(rt_view_text_owned_whole(s, &first, NULL, empty, UTF8) == OK);
-    assert(!first.allocation && !first.length);
-    rt_drop_slice(&first);
+    assert(rt_view_text_span(s, &first, NULL, 0, empty, UTF8) == OK);
+    assert(!first.address && !first.length);
 }
 
 static void native_transcoding(State *s) {
@@ -1623,7 +1616,7 @@ static void native_reversals(State *s) {
 static void native_wide_views(State *s) {
     unsigned char *header = NULL;
     static const unsigned char input[] = {'a', 0xf0, 0x90, 0x90, 0xa8, 'b'};
-    assert(rt_transcode_native(s, &header, input, sizeof(input), UTF16) == OK);
+    assert(rt_unique_transcode_native(s, &header, input, sizeof(input), UTF16) == OK);
     assert(whole_text_length(header) == 4);
     const int64_t good[] = {1, 3, 1}, split[] = {2, 3, 1}, nested[] = {0, 2, 1};
     TextBytes span = {0};
@@ -1632,19 +1625,18 @@ static void native_wide_views(State *s) {
     assert(rt_view_text_span16(s, &span, whole_text_chars(header), 4, split, UTF16) == ERROR);
     assert(s->problem == E_ENCODING && span.length == 2);
     rt_catch(s, NULL);
-    PackedSlice first = {0}, second = {0};
-    assert(rt_view_text_owned_whole16(s, &first, header, good, UTF16) == OK);
-    assert(first.length == 2 && first.offset == TEXT_PREFIX + 2);
-    assert(rt_view_text_owned_slice16(s, &second, &first, nested, UTF16) == OK);
-    assert(second.length == 2 && second.offset == first.offset && second.allocation == first.allocation);
-    assert(rt_view_text_owned_whole16(s, &second, header, split, UTF16) == ERROR);
-    assert(s->problem == E_ENCODING && second.length == 2 && second.offset == first.offset);
+    TextBytes first = span, second = {0};
+    assert(rt_view_text_span16(s, &second, (const unsigned char *)first.address, first.length, nested, UTF16) == OK);
+    assert(second.length == 2 && second.address == first.address);
+    assert(rt_view_text_span16(s, &second, whole_text_chars(header), 4, split, UTF16) == ERROR);
+    assert(s->problem == E_ENCODING && second.length == 2 && second.address == first.address);
     rt_catch(s, NULL);
-    rt_drop_whole_text(&header);
-    assert(read_unit16(first.allocation->data + first.offset) == 0xd801);
-    assert(read_unit16(second.allocation->data + second.offset + 2) == 0xdc28);
-    rt_drop_slice(&first);
-    rt_drop_slice(&second);
+    unsigned char *copy = NULL;
+    assert(rt_unique_clone_native_text16(s, &copy, (const unsigned char *)second.address, second.length) == OK);
+    rt_drop_unique_whole_text(&header);
+    assert(read_unit16(whole_text_chars(copy)) == 0xd801);
+    assert(read_unit16(whole_text_chars(copy)+2) == 0xdc28);
+    rt_drop_unique_whole_text(&copy);
     assert(!s->heap);
     assert(rt_transcode_native(s, &header, input, sizeof(input), UTF16) == OK);
     assert(rt_view_text_span16(s, &span, whole_text_chars(header), 4, good, UTF16) == OK);
@@ -5121,7 +5113,7 @@ int main(void) {
     native_replacements(&s);
     whole_text_comparisons(&s);
     borrowed_text_spans(&s);
-    owned_text_slices(&s);
+    borrowed_text_slices(&s);
     diagnostic_payload(&s);
     page_churn(&s);
     direct_growth(&s);

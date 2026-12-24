@@ -3279,44 +3279,8 @@ static void emit_operation(Encoder *e, Instruction *op, bool transfer) {
         store_scalar(e, op->dst, AX);
         return;
     }
-    if (op->op == VIEW && e->function->storage[op->dst].text_home == TEXT_HOME_SLICE) {
-        Storage source = e->function->storage[op->a];
-        if ((source.text_home != TEXT_HOME_OWNED && source.text_home != TEXT_HOME_SLICE) || e->coverage)
-            fatal("invalid owned text slice");
-        unsigned reserve = op->scratch ? 0 : 16;
-        if (reserve > e->function->call_stack_bytes || e->temporary_stack) fatal("invalid owned text slice bounds");
-        adjust_frame(e, reserve, true);
-        e->temporary_stack = reserve;
-        if (reserve)
-            for (int j = 0; j < 2; ++j) {
-                load_scalar(e, AX, op->b + j);
-                encode(e, 0x48, 0x89);
-                address_bytes(e, SP, AX, (unsigned)j * 8);
-            }
-        else {
-            unsigned first = displacement(e, op->b);
-            if (displacement(e, op->b + 1) != first + 8)
-                fatal("noncontiguous owned text bounds");
-        }
-        location(e, op->token);
-        runtime_context(e, op);
-        address(e, SI, op->dst);
-        if (source.text_home == TEXT_HOME_SLICE || transfer) address(e, DX, op->a);
-        else whole_text_pointer(e, DX, op->a);
-        if (reserve) encode(e, 0x48, 0x89, 0xe1);
-        else address(e, CX, op->b);
-        load_constant(e, 8, (unsigned)op->imm);
-        bool wide = wide_string(instruction_type(op->imm));
-        invoke_helper(e, op, source.text_home == TEXT_HOME_SLICE ?
-                      (transfer ? (wide ? rt_move_view_text_owned_slice16 : rt_move_view_text_owned_slice) :
-                                  (wide ? rt_view_text_owned_slice16 : rt_view_text_owned_slice)) :
-                      (transfer ? (wide ? rt_move_view_text_owned_whole16 : rt_move_view_text_owned_whole) :
-                                  (wide ? rt_view_text_owned_whole16 : rt_view_text_owned_whole)));
-        adjust_frame(e, reserve, false);
-        e->temporary_stack = 0;
-        check(e, op->target);
-        return;
-    }
+    if (op->op == VIEW && e->function->storage[op->dst].text_home == TEXT_HOME_SLICE)
+        unsupported(op->token, "string view without a statically proven owner lifetime");
     if (op->op == VIEW && e->function->storage[op->dst].text_home == TEXT_HOME_SPAN) {
         Storage source = e->function->storage[op->a];
         if (source.text_home == TEXT_HOME_VALUE || source.text_home == TEXT_HOME_SLICE || e->coverage)
@@ -4792,9 +4756,7 @@ static bool last_slice(Encoder *e, Instruction *op) {
     Instruction *drop = op->next;
     return op->op == VIEW && op->scratch && e->function->storage[op->dst].slice_home &&
            drop && drop->op == DROP && op->a && op->a == drop->dst && op->a != op->dst &&
-           (e->function->storage[op->a].list_home || e->function->storage[op->a].slice_home ||
-            (e->function->storage[op->dst].text_home == TEXT_HOME_SLICE &&
-             e->function->storage[op->a].text_home == TEXT_HOME_OWNED)) &&
+           (e->function->storage[op->a].list_home || e->function->storage[op->a].slice_home) &&
            e->frame_mode == FULL_FRAME && !e->reporting && op->profile == drop->profile &&
            !drop->target && !drop->reasons && !op->inactive && !drop->inactive && !op->pins && !drop->pins;
 }

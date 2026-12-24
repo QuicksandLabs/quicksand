@@ -1114,9 +1114,9 @@ static bool piece_call_origin_homes(Instance *i, const unsigned char *kinds, con
     return true;
 }
 
-typedef struct PieceDropPlan PieceDropPlan;
+typedef struct TextDropPlan TextDropPlan;
 static bool *prove_local_text_views(Instance *fn, int operations, const unsigned char *kinds,
-                                    const int *pieces, PieceDropPlan *drops);
+                                    const int *pieces, TextDropPlan *drops);
 static bool piece_span_plan(Instance *fn, const unsigned char *kinds, const bool *external, const Storage *layout, int **result);
 
 static uint64_t returned_span_sources(Instruction *op) {
@@ -3993,7 +3993,7 @@ typedef struct {
     bool blocked, interference, pieces;
 } MultiTextLoan;
 
-struct PieceDropPlan { Instruction *drop, *after, *original_next; };
+struct TextDropPlan { Instruction *drop, *after, *original_next; int witness, after_position; };
 
 static unsigned text_loan_home(Instance *fn, const unsigned char *kinds, int slot) {
     if (!kinds) return fn->storage[slot].text_home;
@@ -4107,8 +4107,8 @@ static bool iteration_text_loan(Instance *fn, const unsigned char *kinds, const 
         if (generation.drop && pc == generation.drop && (op->op != DROP || op->dst != owner)) return false;
         if (op->op == DROP || op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
         int outputs = instruction_output_slots(op);
-        if (op->dst && op->dst <= owner && owner - op->dst < outputs) ++owner_defs;
         if (pc < generation.write || pc > loan->last) continue;
+        if (op->dst && op->dst <= owner && owner - op->dst < outputs) ++owner_defs;
         if (op->op == FINISH || op->op == PROPAGATE || op->resource || op->pins || op->tail || inline_call(op)) return false;
         int other = op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
                     op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
@@ -4143,15 +4143,17 @@ static bool iteration_text_loan(Instance *fn, const unsigned char *kinds, const 
  * explicit control edge may cross the closed region. Unhandled failures
  * still release the owning home during ordinary frame unwinding. */
 static bool plan_text_owner_drop(Instance *fn, int owner, const MultiTextLoan *loan,
-                                  MultiTextLoan generation, const int *rewind, const int *pieces, PieceDropPlan *plan) {
+                                  MultiTextLoan generation, const int *rewind, const int *pieces, int witness, TextDropPlan *plans) {
     if (loan->owners != 1 || loan->blocked || !generation.interference ||
         generation.write <= 0 || generation.write >= loan->first || loan->last < loan->first ||
-        rewind[generation.write] >= loan->first ||
         fn->resources || fn->needs_cleanup || fn->pointers || fn->has_handlers ||
         fn->tail_loop || fn->tail_slots || fn->pin_slots || fn->function->inlining == INLINE_CALL)
         return false;
+    bool iteration = !loan->pieces && loan->last < rewind[generation.write] &&
+                     rewind[loan->last] == rewind[generation.write];
+    if (!iteration && rewind[generation.write] >= loan->first) return false;
     int pc = 0, destruction = 0;
-    int endpoint = text_loan_closing_position(loan->last, rewind[loan->last]);
+    int endpoint = iteration ? loan->last : text_loan_closing_position(loan->last, rewind[loan->last]);
     if (!loan->pieces && endpoint != loan->last) return false;
     // A list used in a loop keeps the original storage live through
     // the backedge. Permit only its immediately adjacent exit labels,
@@ -4197,7 +4199,7 @@ static bool plan_text_owner_drop(Instance *fn, int owner, const MultiTextLoan *l
                 return false;
         }
     }
-    if (!drop || !after || drop == after || rewind[destruction] >= destruction) return false;
+    if (!drop || !after || drop == after || (!iteration && rewind[destruction] >= destruction)) return false;
     pc = 0;
     for (Instruction *op = fn->first; op; op = op->next) {
         ++pc;
@@ -4205,21 +4207,28 @@ static bool plan_text_owner_drop(Instance *fn, int owner, const MultiTextLoan *l
             !loan_drop_edge_closed((size_t)destruction, (size_t)endpoint + 1, (size_t)pc, op->target->position))
             return false;
     }
-    *plan = (PieceDropPlan){.drop = drop, .after = after};
+    TextDropPlan *plan = &plans[destruction];
+    if (plan->drop && plan->drop != drop) return false;
+    if (!plan->drop || plan->after_position < endpoint)
+        *plan = (TextDropPlan){.drop = drop, .after = after, .witness = witness, .after_position = endpoint};
     return true;
 }
 
-static void apply_text_owner_drops(Instance *fn, PieceDropPlan *plans, bool undo) {
-    for (int j = 1; j < fn->slots; ++j) {
-        PieceDropPlan *plan = &plans[undo ? fn->slots - j : j];
+static int apply_text_owner_drops(Instance *fn, TextDropPlan *plans, int count, bool undo) {
+    for (int j = 1; j <= count; ++j) {
+        TextDropPlan *plan = &plans[undo ? count + 1 - j : j];
         if (!plan->drop) continue;
         Instruction **link = &fn->first;
-        while (*link && *link != plan->drop) link = &(*link)->next;
-        if (!*link) fatal("lost statically extended text source");
-        if (!undo) plan->original_next = plan->drop->next;
-        *link = plan->drop->next;
-        if (!undo) link = &plan->after->next;
-        else {
+        if (!undo || plan->after) {
+            while (*link && *link != plan->drop) link = &(*link)->next;
+            if (!*link) fatal("lost statically extended text source");
+            if (!undo) plan->original_next = plan->drop->next;
+            *link = plan->drop->next;
+        }
+        if (!undo) {
+            if (!plan->after) continue;
+            link = &plan->after->next;
+        } else {
             link = &fn->first;
             while (*link && *link != plan->original_next) link = &(*link)->next;
             if (*link != plan->original_next) fatal("lost original text source destruction position");
@@ -4227,12 +4236,108 @@ static void apply_text_owner_drops(Instance *fn, PieceDropPlan *plans, bool undo
         plan->drop->next = *link;
         *link = plan->drop;
     }
-    size_t pc = 0;
+    int pc = 0;
     for (Instruction *op = fn->first; op; op = op->next) {
         ++pc;
-        if (op->op == LABEL) op->target->position = pc;
+        if (op->op == LABEL) op->target->position = (size_t)pc;
         fn->last = op;
     }
+    return pc;
+}
+
+static bool plan_forward_view_owner(Instance *fn, int owner, const MultiTextLoan *loan,
+                                    int operations, int witness, TextDropPlan *plans, size_t *budget,
+                                    const unsigned char *kinds, const int *pieces, TextOrigin *groups, int root) {
+    if (loan->pieces || loan->blocked || owner <= fn->arguments || operations < 0 ||
+        (size_t)operations > *budget || fn->resources || fn->needs_cleanup || fn->pointers ||
+        fn->tail_slots || fn->tail_loop || fn->pin_slots || fn->function->inlining == INLINE_CALL)
+        return false;
+    *budget -= (size_t)operations;
+    size_t size = (size_t)operations+2;
+    int *targets = allocate(size*sizeof(*targets));
+    bool *falls = allocate(size*sizeof(*falls)), *uses = allocate(size*sizeof(*uses));
+    bool *reaches_use = allocate(size*sizeof(*reaches_use));
+    int pc = 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        if (++pc > operations) return false;
+        if (op->target && op->op != LABEL) {
+            if (op->target->position <= (size_t)pc || op->target->position > (size_t)operations) return false;
+            targets[pc] = (int)op->target->position;
+        }
+        falls[pc] = op->op != JUMP && op->op != FAIL && op->op != PROPAGATE && op->op != FINISH;
+        if (op->op != DROP && op->op != IF_TAG && op->op != IF_REASON && op->op < KEEP_ALIVE) {
+            int second = op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
+                         op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+            int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+            uses[pc] = view_loan_range(fn,kinds,pieces,groups,root,op->dst,instruction_output_slots(op)) ||
+                       view_loan_range(fn,kinds,pieces,groups,root,op->a,instruction_input_slots(op)) ||
+                       view_loan_range(fn,kinds,pieces,groups,root,op->b,second) ||
+                       view_loan_range(fn,kinds,pieces,groups,root,op->c,third);
+        }
+    }
+    if (pc != operations) return false;
+    text_loan_forward_reads(targets, falls, uses, reaches_use, operations);
+    pc = 0;
+    int definition = 0, first_drop = 0, last_drop = 0, later_drop = 0;
+    Instruction *endpoint = NULL;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        if (pc == loan->last) endpoint = op;
+        if (op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE ||
+            !op->dst || op->dst > owner || owner - op->dst >= instruction_output_slots(op)) continue;
+        if (op->op != DROP) {
+            if (definition || pc >= loan->first) return false;
+            definition = pc;
+            continue;
+        }
+        if (op->dst != owner || !definition || op->inactive || op->pins || op->target ||
+            op->resource || op->tail || op->reasons || plans[pc].drop) return false;
+        if (pc <= loan->last && reaches_use[pc+1]) {
+            if (!first_drop) first_drop = pc;
+            last_drop = pc;
+        } else if (pc > loan->last && !later_drop) later_drop = pc;
+    }
+    if (!definition || !first_drop || !endpoint || loan->last < first_drop) return false;
+    int end = later_drop ? later_drop : loan->last;
+    pc = 0;
+    Instruction *old = NULL;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        if (pc == first_drop) old = op;
+        if (pc < first_drop || pc > end) continue;
+        if (op->resource || op->pins || op->tail || op->op == PIN || op->op == UNPIN ||
+            inline_call(op) || op->op == FINISH || op->op == PROPAGATE || op->profile != old->profile)
+            return false;
+        if (op->target && op->op != LABEL && op->target->position > (size_t)end) return false;
+        if (op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE || op->op == DROP) continue;
+        int inputs = instruction_input_slots(op);
+        int second = op->op == DB_WRITE ? (int)op->imm : op->op == VIEW ? 2 :
+                     op->op == THREAD_START ? 3 : op->b && vector_op(op) ? vector_slots(op, 2) : 1;
+        int third = path_indices(op) ? (int)path_indices(op) : op->c && vector_op(op) ? vector_slots(op, 3) : 1;
+        if ((op->a && op->a <= owner && owner-op->a < inputs) ||
+            (op->b && op->b <= owner && owner-op->b < second) ||
+            (op->c && op->c <= owner && owner-op->c < third)) return false;
+    }
+    pc = 0;
+    for (Instruction *op = fn->first; op; op = op->next) {
+        ++pc;
+        if (pc < first_drop || pc > last_drop || op->op != DROP || op->dst != owner ||
+            !reaches_use[pc+1]) continue;
+        plans[pc] = (TextDropPlan){.drop = op, .after = !later_drop && pc == last_drop ? endpoint : NULL,
+                                  .witness = witness, .after_position = end};
+    }
+    return true;
+}
+
+static int text_owner_event_position(Instance *fn, const unsigned char *kinds, const int *pieces,
+                                     TextOrigin *groups, int root, const MultiTextLoan *loan,
+                                     Instruction *op, int owner, int pc) {
+    if (pc != loan->last || loan->pieces || op->dst != owner || !text_growth_shape(op) ||
+        op->pins || op->resource || op->tail || op->inactive || pc == INT_MAX)
+        return pc;
+    if (op->op == TEXT_EXTEND)
+        return view_loan_range(fn, kinds, pieces, groups, root, op->b, 1) ? pc+1 : pc;
+    return view_loan_range(fn, kinds, pieces, groups, root, op->a, instruction_input_slots(op)) ? pc+1 : pc;
 }
 
 static int independent_text_origin(Instance *fn, Instruction *op) {
@@ -4242,7 +4347,7 @@ static int independent_text_origin(Instance *fn, Instruction *op) {
 }
 
 static void prove_independent_text_loans(Instance *fn, int operations, const unsigned char *kinds,
-                                          const int *rewind, bool *borrowed, PieceDropPlan *drops, size_t *budget) {
+                                          const int *rewind, bool *borrowed, TextDropPlan *drops, size_t *budget) {
     bool unresolved = false;
     for (int j = 1; j < fn->slots; ++j)
         unresolved |= text_loan_home(fn, kinds, j) == TEXT_HOME_SLICE && !borrowed[j];
@@ -4304,17 +4409,20 @@ static void prove_independent_text_loans(Instance *fn, int operations, const uns
             for (Instruction *op = fn->first; op; op = op->next) {
                 ++pc;
                 if (op->op == IF_TAG || op->op == IF_REASON || op->op >= KEEP_ALIVE) continue;
-                if (op->dst && op->dst <= owner && owner - op->dst < instruction_output_slots(op))
-                    text_loan_owner_event(loan->first, loan->last, pc, op->op == DROP,
+                if (op->dst && op->dst <= owner && owner - op->dst < instruction_output_slots(op)) {
+                    int at = text_owner_event_position(fn, kinds, NULL, views, root, loan, op, owner, pc);
+                    text_loan_owner_event(loan->first, loan->last, at, op->op == DROP,
                                           &generation.write, &generation.drop, &generation.interference);
+                }
             }
             bool safe = !generation.interference && text_loan_interval(loan->first, loan->last,
                 generation.write, generation.drop, rewind[generation.write], rewind[loan->last]);
             if (!safe) safe = iteration_text_loan(fn, kinds, NULL, views, root, owner, loan, generation,
                                                   rewind, operations, budget) ||
                               forward_text_loan(fn, kinds, NULL, views, root, owner, operations, budget);
-            if (!safe && drops && !drops[owner].drop)
-                safe = plan_text_owner_drop(fn, owner, loan, generation, rewind, NULL, &drops[owner]);
+            if (!safe && drops)
+                safe = plan_text_owner_drop(fn, owner, loan, generation, rewind, NULL, j, drops) ||
+                       plan_forward_view_owner(fn, owner, loan, operations, j, drops, budget, kinds, NULL, views, root);
             proven[root] = safe ? 2 : 1;
             if (safe) borrowed[owner] = true;
         }
@@ -4324,7 +4432,7 @@ static void prove_independent_text_loans(Instance *fn, int operations, const uns
 
 /* The same lifetime proof is used before an interprocedural unique
  * result is selected and again when its native homes are assigned. */
-static bool *prove_local_text_views(Instance *fn, int operations, const unsigned char *kinds, const int *pieces, PieceDropPlan *drops) {
+static bool *prove_local_text_views(Instance *fn, int operations, const unsigned char *kinds, const int *pieces, TextDropPlan *drops) {
     // Direct whole-string split/lines can create a loan without a VIEW.
     bool any = pieces != NULL;
     for (Instruction *op = fn->first; !any && op; op = op->next)
@@ -4423,7 +4531,8 @@ static bool *prove_local_text_views(Instance *fn, int operations, const unsigned
             MultiTextLoan *loan = &loans[text_origin_root(groups, j)];
             if (!loan->owner || !loan->first) continue;
             MultiTextLoan *generation = &loans[j];
-            text_loan_owner_event(loan->first, loan->last, pc, op->op == DROP,
+            int at = text_owner_event_position(fn, kinds, pieces, groups, text_origin_root(groups, j), loan, op, j, pc);
+            text_loan_owner_event(loan->first, loan->last, at, op->op == DROP,
                                   &generation->write, &generation->drop, &generation->interference);
         }
     }
@@ -4451,7 +4560,8 @@ static bool *prove_local_text_views(Instance *fn, int operations, const unsigned
                 // no owner selector or retain operation is necessary.
                 if (!lexical && !iteration_text_loan(fn, kinds, pieces, groups, root, owner, loan, generation, rewind, operations, &budget) &&
                     !forward_text_loan(fn, kinds, pieces, groups, root, owner, operations, &budget)) {
-                    if (drops && plan_text_owner_drop(fn, owner, loan, generation, rewind, pieces, &drops[owner]))
+                    if (drops && (plan_text_owner_drop(fn, owner, loan, generation, rewind, pieces, j, drops) ||
+                                  plan_forward_view_owner(fn, owner, loan, operations, j, drops, &budget, kinds, pieces, groups, text_origin_root(groups, j))))
                         continue;
                     safe = false;
                     break;
@@ -4568,7 +4678,8 @@ static bool piece_span_plan(Instance *fn, const unsigned char *kinds, const bool
     return true;
 }
 
-static int *mark_text_views(Instance *fn, Range *ranges, int operations) {
+static int *mark_text_views(Instance *fn, Range *ranges, int *count) {
+    int operations = *count;
     bool incoming = false;
     for (Instruction *op = fn->first; op; op = op->next) incoming |= text_result_call(op) || piece_result_call(op) || product_result_call(op);
     unsigned char *kinds = allocate((size_t)fn->slots);
@@ -4587,24 +4698,25 @@ static int *mark_text_views(Instance *fn, Range *ranges, int operations) {
             // External backing storage outlives the whole call; only local
             // ownership generations require exact scheduled drop intervals.
             remove_external_piece_intervals(fn, pieces, kinds, external, ranges);
-            PieceDropPlan *drops = allocate((size_t)fn->slots * sizeof(*drops));
+            TextDropPlan *drops = allocate(((size_t)operations + 1) * sizeof(*drops));
             bool *borrowed = prove_local_text_views(fn, operations, kinds, pieces, drops);
             bool deferred = false;
             for (int j = 1; j < fn->slots; ++j) {
                 if (pieces[j] && (!borrowed || !borrowed[pieces[j]])) { planned = false; break; }
-                deferred |= drops[j].drop != NULL;
             }
+            for (int j = 1; j <= operations; ++j) deferred |= drops[j].drop != NULL;
+            int plan_count = operations;
             if (planned && deferred) {
-                apply_text_owner_drops(fn, drops, false);
+                operations = apply_text_owner_drops(fn, drops, plan_count, false);
                 borrowed = prove_local_text_views(fn, operations, kinds, pieces, NULL);
                 for (int j = 1; j < fn->slots; ++j)
                     if (pieces[j] && (!borrowed || !borrowed[pieces[j]])) { planned = false; break; }
-                for (int j = 1; planned && j < fn->slots; ++j)
-                    if (drops[j].drop && (!borrowed || !borrowed[j])) planned = false;
-                if (!planned) apply_text_owner_drops(fn, drops, true);
+                for (int j = 1; planned && j <= plan_count; ++j)
+                    if (drops[j].drop && (!borrowed || !borrowed[drops[j].witness])) planned = false;
+                if (!planned) operations = apply_text_owner_drops(fn, drops, plan_count, true);
             }
             if (planned && !piece_call_origin_homes(fn, kinds, external, borrowed, ranges)) {
-                if (deferred) apply_text_owner_drops(fn, drops, true);
+                if (deferred) operations = apply_text_owner_drops(fn, drops, plan_count, true);
                 planned = false;
             }
         }
@@ -4626,17 +4738,18 @@ static int *mark_text_views(Instance *fn, Range *ranges, int operations) {
         bool direct_views = false;
         for (int j = 1; j < fn->slots; ++j) direct_views |= kinds[j] == 3;
         if (direct_views) {
-            PieceDropPlan *drops = allocate((size_t)fn->slots * sizeof(*drops));
+            TextDropPlan *drops = allocate(((size_t)operations + 1) * sizeof(*drops));
             prove_local_text_views(fn, operations, kinds, NULL, drops);
             bool deferred = false;
-            for (int j = 1; j < fn->slots; ++j) deferred |= drops[j].drop != NULL;
+            for (int j = 1; j <= operations; ++j) deferred |= drops[j].drop != NULL;
             if (deferred) {
-                apply_text_owner_drops(fn, drops, false);
+                int plan_count = operations;
+                operations = apply_text_owner_drops(fn, drops, plan_count, false);
                 bool *borrowed = prove_local_text_views(fn, operations, kinds, NULL, NULL);
                 bool valid = true;
-                for (int j = 1; j < fn->slots; ++j)
-                    if (drops[j].drop && (!borrowed || !borrowed[j])) valid = false;
-                if (!valid) apply_text_owner_drops(fn, drops, true);
+                for (int j = 1; j <= plan_count; ++j)
+                    if (drops[j].drop && (!borrowed || !borrowed[drops[j].witness])) valid = false;
+                if (!valid) operations = apply_text_owner_drops(fn, drops, plan_count, true);
             }
         }
     }
@@ -4647,6 +4760,7 @@ static int *mark_text_views(Instance *fn, Range *ranges, int operations) {
     }
     for (Instruction *op = fn->first; op; op = op->next)
         if (candidate_text_view(fn, op, true) && kinds[op->dst]) ranges[op->dst].text_view = true;
+    *count = operations;
     return pieces;
 }
 
@@ -4699,7 +4813,7 @@ static bool usage(Instance *fn, Range *ranges, LoopWindow **windows, bool *leaf,
                 op->text = (char *)native_row_layout(fn->storage[slot]);
         }
     }
-    int *piece_anchors = whole_text && (text_views || slice_results || text_pieces) ? mark_text_views(fn, ranges, n) : NULL;
+    int *piece_anchors = whole_text && (text_views || slice_results || text_pieces) ? mark_text_views(fn, ranges, &n) : NULL;
     LoopWindow *loops = NULL;
     int pc = 0;
     for (Instruction *op = fn->first; op; op = op->next) {
@@ -8191,7 +8305,7 @@ static bool header_same_position(Instance *fn, const HeaderUse *uses, Instructio
 }
 
 static bool header_index_read(Instance *fn, const HeaderUse *uses, TextOrigin *groups, TextOrigin *texts,
-                              const LocalTextLoan *loans, Instruction *get, PieceDropPlan *drops, int *ends,
+                              const LocalTextLoan *loans, Instruction *get, TextDropPlan *drops, int *ends,
                               const unsigned char *kinds) {
     if (!texts || !header_index_shape(fn, get)) return false;
     const LocalTextLoan *loan = &loans[text_origin_root(texts, get->dst)];
@@ -8271,7 +8385,7 @@ static bool header_index_read(Instance *fn, const HeaderUse *uses, TextOrigin *g
     if (deferred) {
         if (!after || (drops[get->a].drop && drops[get->a].drop != deferred)) return false;
         if (ends[get->a] < loan->last) {
-            drops[get->a] = (PieceDropPlan){.drop = deferred, .after = after};
+            drops[get->a] = (TextDropPlan){.drop = deferred, .after = after};
             ends[get->a] = loan->last;
         }
     }
@@ -8384,7 +8498,7 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
         header_use_range(uses, fn->slots, op->c, third, false, pc);
     }
     if (indexed) header_read_plans(fn, uses, texts, loans);
-    PieceDropPlan *drops = indexed ? allocate(n * sizeof(*drops)) : NULL;
+    TextDropPlan *drops = indexed ? allocate(n * sizeof(*drops)) : NULL;
     int *ends = drops ? allocate(n * sizeof(*ends)) : NULL;
     if (outcome) for (int j = 1; j < fn->slots; ++j) {
         unsigned mode = fn->outcome_header_slots[j];
@@ -8489,7 +8603,7 @@ static bool header_list_homes(Instance *fn, Range *ranges) {
     if (drops) {
         for (int j = 1; j < fn->slots; ++j)
             if (!fn->storage[j].header_list_home) drops[j].drop = NULL;
-        apply_text_owner_drops(fn, drops, false);
+        apply_text_owner_drops(fn, drops, fn->slots - 1, false);
     }
     return selected;
 }

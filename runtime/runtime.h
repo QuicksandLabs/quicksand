@@ -978,14 +978,6 @@ int rt_extend_text_spans(State *s, unsigned char **dst, const TextBytes *parts, 
 int rt_unique_extend_text_spans(State *s, unsigned char **dst, const TextBytes *parts, unsigned count);
 int rt_view_text_span(State *s, TextBytes *dst, const unsigned char *data, size_t length, const int64_t *bounds, unsigned flags);
 int rt_view_text_span16(State *s, TextBytes *dst, const unsigned char *data, size_t length, const int64_t *bounds, unsigned flags);
-int rt_view_text_owned_whole(State *s, PackedSlice *dst, unsigned char *header, const int64_t *bounds, unsigned flags);
-int rt_view_text_owned_whole16(State *s, PackedSlice *dst, unsigned char *header, const int64_t *bounds, unsigned flags);
-int rt_move_view_text_owned_whole(State *s, PackedSlice *dst, unsigned char **src, const int64_t *bounds, unsigned flags);
-int rt_move_view_text_owned_whole16(State *s, PackedSlice *dst, unsigned char **src, const int64_t *bounds, unsigned flags);
-int rt_view_text_owned_slice(State *s, PackedSlice *dst, const PackedSlice *src, const int64_t *bounds, unsigned flags);
-int rt_view_text_owned_slice16(State *s, PackedSlice *dst, const PackedSlice *src, const int64_t *bounds, unsigned flags);
-int rt_move_view_text_owned_slice(State *s, PackedSlice *dst, PackedSlice *src, const int64_t *bounds, unsigned flags);
-int rt_move_view_text_owned_slice16(State *s, PackedSlice *dst, PackedSlice *src, const int64_t *bounds, unsigned flags);
 int rt_concat_whole(State *s, unsigned char **dst, unsigned char *a, unsigned char *b);
 int rt_unique_concat_whole(State *s, unsigned char **dst, unsigned char *a, unsigned char *b);
 int rt_extend_whole(State *s, unsigned char **dst, unsigned char *suffix);

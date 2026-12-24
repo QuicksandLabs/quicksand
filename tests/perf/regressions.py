@@ -2086,6 +2086,44 @@ consume() {{
 }}
 consume()
 """, f"{(7 * loops) & 0x7fffffff}\n".encode(), "a𐐨b𐐨\n".encode()),
+        "native-trim-owner-epochs": Case("""
+noinline visit(int n) {
+    mut growable(utf8) text=utf8(" "+str(n)+" ")
+    let saved=copy(text.strip())
+    text+="!"
+    return saved.len()+str(text).strip().len()
+}
+int64 total=0
+n=read_int(stdin)
+for i in 1..n {total+=(int64)visit(i)}
+print(total)
+""",f"{sum(2*len(str(i))+2 for i in range(1,loops+1))}\n".encode(),f"{loops}\n".encode()),
+        "native-view-last-use-growth": Case("""
+noinline visit(int n) {
+    mut growable(str) text=str(n)+str(n+1)
+    let view=text[:2]
+    text+=view
+    return text.len()
+}
+int64 total=0
+n=read_int(stdin)
+for i in 1..n {total+=(int64)visit(i)}
+print(total)
+""",f"{sum(len(str(i))+len(str(i+1))+2 for i in range(1,loops+1))}\n".encode(),f"{loops}\n".encode()),
+        "native-branch-view-copy": Case("""
+noinline join(str a,str b) {return a+b}
+noinline visit(str a,str b,bool flag) {
+    left=join(a,b)
+    right=join(b,a)
+    view=left[1:]
+    if flag {view=right[2:]}
+    return copy(view)
+}
+int64 total=0
+n=read_int(stdin)
+for i in 1..n {total+=(int64)visit(str(i),"abcdefgh",(i & 1)==1).len()}
+print(total)
+""",f"{sum(len(str(i))+8-1-(i & 1) for i in range(1,loops+1))}\n".encode(),f"{loops}\n".encode()),
         "native-trim-frames": Case(f"""
 noinline clean(tainted str line) {{ return copy(utf16(line).strip()) }}
 noinline measure(tainted utf16 text) {{ return text.strip(utf16("xy")).len() }}
