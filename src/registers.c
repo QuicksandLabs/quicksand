@@ -973,6 +973,7 @@ static TextOrigin *packed_argument_origins(Instance *i) {
             dst->defined = dst->whole = dst->result = true;
         } else if (list && !op->contract &&
                    (op->op == NEW_LIST || op->op == CLONE ||
+                    (op->op == STACK_ARGS && !op->spreads && !(op->imm & PACK_OWNED)) ||
                     (op->op == ARRAY_STORAGE && !(op->imm & PACK_LAZY)))) {
             dst->defined = dst->whole = true;
         } else if (list_preserving_mutation(op)) {
@@ -2212,6 +2213,20 @@ static void packed_list_homes(Instance *fn, Range *ranges) {
         Type type = instruction_type(op->imm);
         bool numeric_list = scalar_list(type);
         unsigned width = numeric_list ? element_bytes(element(type)) : 0;
+        if (op->op == STACK_ARGS && numeric_list && !op->contract && !op->spreads &&
+            !(op->imm & PACK_OWNED) && op->dst > fn->arguments) {
+            // The argument packet is a caller-owned, nonescaping stack
+            // array. A typed read-only callee needs only its pointer/count.
+            // Any incompatible consumer below pins this group back to the
+            // old layout until that consumer has a typed ABI.
+            Range *r = &ranges[op->dst];
+            r->list_create = r->list_borrowed = true;
+            mark_list_width(r, width);
+            layout_root(ranges, op->dst);
+            for (unsigned j = 0; j < stack_count(op->imm); ++j)
+                pin_layout(ranges, op->a + (int)j, 1, true);
+            continue;
+        }
         if ((op->op == NEW_LIST || (op->op == TABLE_COLLECT && native_table_operation(fn->storage, op))) &&
             numeric_list && op->dst > fn->arguments) {
             ranges[op->dst].list_create = true;

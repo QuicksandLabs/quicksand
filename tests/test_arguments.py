@@ -142,6 +142,26 @@ c.show()
 
 
 class StackArguments(CompilerCase):
+    def test_native_scalar_rest_uses_caller_owned_pointer_count(self):
+        self.output("""
+noinline total(int ...xs) { return xs.sum() }
+noinline real(double ...xs) { return xs.sum() }
+noinline work(int n) heap(0,static) {
+    return total(n,n+1,n+2,n+3,n+4) + total(n+5,n+6)
+}
+print(work(4), work(9), real(1.25,2.5,0.125))
+""", "49 84 3.875\n")
+        lower = self.command("lower").stdout
+        self.assertIn(b"native pointer/count pack int arguments", lower)
+        self.assertIn(b"native pointer/count pack double arguments", lower)
+        self.assertIn(b"packed list arguments", lower)
+        self.output("""
+noinline mutate(int ...xs) { xs[0]=17; return xs }
+xs=mutate(1,2,3)
+print(xs)
+""","[17, 2, 3]\n")
+        self.assertNotIn(b"native pointer/count pack", self.command("lower").stdout)
+
     def test_all_primitive_representations(self):
         cases = [
             ("bool", "true, false, true"),

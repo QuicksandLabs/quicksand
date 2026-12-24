@@ -1143,14 +1143,22 @@ static void stack_arguments(Encoder *e, Instruction *op) {
     unsigned base = displacement(e, op->dst);
     frame_access(e, 0x8d, DX, op->scratch);
     memory(e, 0x89, DX, base);
-    memory(e, 0xc7, 0, base + 8);
-    word(e, 0);
-    memory(e, 0xc7, 0, base + 16);
-    word(e, count);
-    memory(e, 0xc7, 0, base + 24);
-    word(e, stride);
+    Storage destination = e->function->storage[op->dst];
+    if (destination.borrowed_list) {
+        memory(e, 0xc7, 0, base + 8);
+        word(e, count);
+    } else {
+        memory(e, 0xc7, 0, base + 8);
+        word(e, 0);
+        memory(e, 0xc7, 0, base + 16);
+        word(e, count);
+        memory(e, 0xc7, 0, base + 24);
+        word(e, stride);
+    }
     for (unsigned j = 0; j < count; ++j)
         write_numeric(e, op->a + (int)j, type, -1, j * stride, false);
+    if (destination.borrowed_list && destination.length_reg)
+        load_constant(e, destination.length_reg, count);
 }
 
 static void cut_link(Encoder *e, unsigned source, unsigned field, unsigned inverse) {

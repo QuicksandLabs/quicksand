@@ -1584,6 +1584,13 @@ run() {{
 }}
 run()
 """,f"{35*loops+(loops//32)*528+sum((i&31)+1 for i in range(1,loops%32+1))}\n".encode()),
+        "native-scalar-rest-pack": Case(f"""
+noinline total(int ...xs) {{ return xs.sum() }}
+noinline measure(int n) heap(0,static) {{ return total(n,n+1,n+2,n+3,n+4) }}
+int64 result=0
+for i in 1..{loops} {{ result+=measure(i & 63) }}
+print(result)
+""", f"{{10*loops+5*((loops//64)*2016+sum(i&63 for i in range(1,loops%64+1)))}}\n".encode()),
         "native-dead-text-alias-frames": Case(f"""
 noinline join(str a, str b) {{ return a+b }}
 noinline measure(str a, str b) {{

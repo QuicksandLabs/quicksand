@@ -463,6 +463,9 @@ void native_report(Program *p, Instance *i) {
     if (i->lowered) printf("  expanded to %u operations\n", i->lowered->count);
     for (Instruction *op = i->first; op; op = op->next) {
         const char *name = native_decision(p, op);
+        if (op->op == STACK_ARGS && i->storage && i->storage[op->dst].borrowed_list)
+            name = format("native pointer/count pack %s arguments on stack, at most %u elements",
+                          type_string(element(stack_type(op))), (unsigned)(op->imm >> 32));
         if (op->op == COPY && i->storage && native_table_home(i->storage[op->dst]) &&
             i->storage[op->dst].borrowed_list)
             name = "static table alias to owner slot, no runtime copy";
