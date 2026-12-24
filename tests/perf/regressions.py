@@ -1704,6 +1704,19 @@ noinline measure(int n) {{
 }}
 print(measure({loops}))
 """,f"{2*loops+2*((loops+1)//2)+2}\n".encode()),
+        "native-nested-scalar-list-named-owners": Case(f"""
+noinline measure(int n) {{
+    tainted wrap int total=0
+    for i in 1..n {{
+        first=[i & 7,(i+1) & 7]
+        second=[(i+2) & 7,(i+3) & 7]
+        xs=[first,second]
+        total+=(tainted wrap int)(xs[i & 1].len()+xs[i & 1][1])
+    }}
+    return total & 2147483647
+}}
+print(measure({loops}))
+""",f"{sum(2+((i+1+2*(i&1))&7) for i in range(1,loops+1))}\n".encode()),
         "native-nested-scalar-list-owners": Case(f"""
 noinline measure(int n) {{
     tainted wrap int total=0

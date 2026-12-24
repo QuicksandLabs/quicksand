@@ -1561,6 +1561,43 @@ broken({index})
 """)
             self.assertIn(b"OutOfBounds",self.command("run",status=1).stderr)
 
+    def test_native_nested_scalar_list_named_child_moves(self):
+        self.source("""
+noinline named(int i) {
+    first=[i,i+1]
+    renamed=first
+    print(renamed[0])
+    second=[i+2,i+3]
+    xs=[renamed,second]
+    add=[i+4,i+5]
+    xs.insert(1,add)
+    replacement=[i+6,i+7]
+    xs[2]=replacement
+    print(xs[0][1],xs[1][0],xs[2][1])
+}
+named(3)
+""")
+        for target in ("v1","v3"):
+            flags=("--target="+target,)
+            self.assertEqual(self.command("run",*flags).stdout,b"3\n4 7 10\n")
+            asm=self.command("build","--asm","--no-cache",*flags).stdout
+            for helper in (b"<rt_new_nested_list>",b"<rt_push_nested_list>",b"<rt_insert_nested_list>",
+                           b"<rt_set_nested_list>"):
+                self.assertIn(helper,asm)
+            for helper in (b"<rt_append>",b"<rt_get>",b"<rt_copy_packed>",b"<rt_move_packed>"):
+                self.assertNotIn(helper,asm)
+        self.source("""
+noinline aliased(int i) {
+    first=[i,i+1]
+    xs=[first,[i+2]]
+    print(first[0],xs[0][1])
+}
+aliased(3)
+""")
+        self.assertEqual(self.command("run").stdout,b"3 4\n")
+        # A live non-transferring source cannot claim a unique child move.
+        self.assertNotIn(b"<rt_push_nested_list>",self.command("build","--asm","--no-cache").stdout)
+
     def test_native_nested_scalar_list_borrow_and_last_use_transfer(self):
         self.source("""
 noinline measure(int i,int j) {
