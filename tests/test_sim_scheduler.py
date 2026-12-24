@@ -418,7 +418,7 @@ sim "timers" (runs=3,sched=Sim(threads=128)) {
     assert finished.load() == 156
 }
 """)
-        self.report("--seed=10")
+        self.report("--seed=10","--require-algebraic-result")
 
     def test_repeated_spawn_await_releases_each_stack_under_a_small_heap(self):
         self.source("""work(int n) { return n+1 }
@@ -430,7 +430,7 @@ batch() heap(128 KiB) {
 }
 sim "serial stack reuse" (runs=2) { batch() }
 """)
-        self.report()
+        self.report("--require-algebraic-result")
 
     def test_helper_context_is_instantiated_from_test_and_sim_roots(self):
         self.source("""twice(int v) { return v*2 }

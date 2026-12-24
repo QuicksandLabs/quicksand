@@ -76,6 +76,77 @@ print(join(choose(true)))
         self.source(source.replace("return perform Read(n)","return n*n"))
         self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"16\n")
 
+    def test_linear_operation_arguments_and_continuation_results(self):
+        self.source("""class Joiner {
+    handle {
+        Finish(t), k => k(join(t))
+        Relay(t), k => k(t)
+    }
+}
+noinline worker(int n) {return n*n}
+apply (handler=Joiner()) {
+    a=thread.start(worker,7)
+    print(perform Finish(a))
+    b=thread.start(worker,8)
+    c=perform Relay(b)
+    print(join(c))
+}
+""")
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"49\n64\n")
+        self.source("""class Joiner {
+    handle {
+        Halt(t), k => { print(join(t)) }
+        Decide(t,b), k => {
+            if b { print(join(t)); return }
+            k(t)
+        }
+    }
+}
+noinline worker(int n) {return n*n}
+apply (handler=Joiner()) {
+    a=thread.start(worker,7)
+    perform Halt(a)
+}
+print("after halt")
+apply (handler=Joiner()) {
+    b=thread.start(worker,8)
+    c=perform Decide(b,false)
+    print(join(c))
+}
+apply (handler=Joiner()) {
+    d=thread.start(worker,9)
+    e=perform Decide(d,true)
+    print(join(e))
+}
+print("end")
+""")
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"49\nafter halt\n64\n81\nend\n")
+        self.source("""linear(close, fail=cancel) struct Ticket { int id }
+close(Ticket t) { return destruct t }
+cancel(Ticket t) { _ = destruct t }
+class H {
+    handle {
+        Use(t), k => k(close(t))
+        Relay(t), k => k(t)
+    }
+}
+apply (handler=H()) {
+    a=Ticket(7)
+    print(perform Use(a))
+    b=perform Relay(Ticket(8))
+    print(close(b))
+}
+""")
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"7\n8\n")
+        self.source("""class Bad { handle { Leak(t), k => k(0) } }
+noinline worker(int n) {return n}
+apply (handler=Bad()) {
+    a=thread.start(worker,1)
+    print(perform Leak(a))
+}
+""")
+        self.assertIn(b"linear value 't' is not ended",self.command("check","--require-algebraic-result",status=1).stderr)
+
     def test_immediate_arms_resume_with_a_value_or_nothing(self):
         self.output(STUB + """
 work(int n) {

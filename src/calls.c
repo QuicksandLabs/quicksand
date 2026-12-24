@@ -548,8 +548,8 @@ Ref perform_call(Check *s, Node *n) {
     int count = 0;
     for (Node *arg = n->b; arg; arg = arg->next) {
         if (arg->name || arg->a->kind == SPREAD) unsupported(arg->token, "named or spread operation arguments");
+        if (count == MAX_ARGS) error(arg->token, "too many operation arguments");
         args[count] = value(s, arg->a, UNKNOWN);
-        if (linear(args[count].type)) unsupported(arg->token, "passing a linear value to a handler arm");
         ++count;
     }
     HandlerExit saved;

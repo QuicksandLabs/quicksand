@@ -4547,7 +4547,7 @@ static void symbolic_predicate_clause(void *state, const FlowBinding *locals, No
     TypeSolver *solver = s->inference->solver;
     PrincipalScope scope = s->scope;
     scope.locals = locals;
-    scope.contract = reason;
+    scope.contract = reason == P_ASSERT && !clause->mode ? R_OK : reason;
     // Proof and comptime predicates are checked, not executed by the function.
     if (clause->mode) scope.effects = type_effect_row(solver, clause->token);
     unsigned predicate = expression_type(s->inference, &scope, clause->a, depth + 1);
