@@ -337,11 +337,16 @@ class Verification(unittest.TestCase):
             header_transfer = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/native_text_header_transfer.c"]
             self.assertEqual(len(header_transfer), 1)
             self.assertIn("--unsigned-overflow-check", header_transfer[0])
-            for model in ("header_list_index.c", "header_list_set.c", "header_list_take.c", "header_list_insert.c"):
+            for model in ("header_list_index.c", "header_list_set.c", "header_list_take.c"):
                 checks = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/" + model]
                 self.assertEqual(len(checks), 1)
                 self.assertIn("--unsigned-overflow-check", checks[0])
                 self.assertGreaterEqual(int(checks[0][checks[0].index("--unwind") + 1]), 10)
+            header_insert = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/header_list_insert.c"]
+            self.assertEqual(len(header_insert), 6)
+            for mode, command in enumerate(header_insert):
+                self.assertIn(f"HEADER_INSERT_MODE={mode}", command)
+                self.assertIn("--unsigned-overflow-check",command)
             header_search = [cmd for cmd in all_commands if cmd[-1] == "tests/verification/header_list_search.c"]
             self.assertEqual(len(header_search), 2)
             for width, command in zip((1, 2), header_search):
