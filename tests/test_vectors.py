@@ -111,11 +111,11 @@ ys = copy(xs)
 xs.sort()
 print(xs[0], xs[4], xs.min(), xs.max(), xs.sum(), xs.count(2), xs.index(9))
 print(xs != ys, xs == [-1, 2, 2, 5, 9], 2 in xs, 3 not in ys)
-print(xs[:].sum(), xs[:].sum(), xs[:].index(2))
+print(xs[:].sum(), xs[1:4].sum(), xs[2:5].index(9))
 """)
         self.command("build")
         self.assertNotIn(b"UnsupportedCpu", (self.work / "main").read_bytes())
-        self.run_model("qemu64,-popcnt", b"-1 9 -1 9 17 2 4\ntrue true true true\n17 10 2\n")
+        self.run_model("qemu64,-popcnt", b"-1 9 -1 9 17 2 4\ntrue true true true\n17 9 2\n")
 
     def test_non_search_string_operations_do_not_require_avx2(self):
         self.source(r'''print("  Hello! ".strip().upper(), ascii("TEST").lower())
@@ -224,10 +224,10 @@ main() {{ print(total({[1] * n})) }}
         for name in ["int8", "uint8", "int16", "uint16", "int", "uint32", "int64", "uint64", "float", "double"]:
             with self.subTest(name=name):
                 items = [0, 1, 2, 3] * 20
-                self.source(f"list({name}) xs = {items}\nprint(xs.sum(), xs[:].sum())")
+                self.source(f"list({name}) xs = {items}\nprint(xs.sum(), xs[8:72].sum())")
                 self.command("build")
                 self.assertNotIn(b"UnsupportedCpu", (self.work / "main").read_bytes())
-                result = b"120.0 80.0\n" if name in {"float", "double"} else b"120 80\n"
+                result = b"120.0 96.0\n" if name in {"float", "double"} else b"120 96\n"
                 self.run_model("qemu64,-popcnt", result)
 
     def test_native_fma_does_not_require_avx2(self):
