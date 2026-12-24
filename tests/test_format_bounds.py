@@ -56,7 +56,15 @@ view(str name) { value = f"[{name}]"; return copy(value[1:]) }
 print(label("red"), label("blue"), view("red"), view("blue"))
 """, "(red) (blue) red] blue]\n")
         lower = self.command("lower").stdout
-        self.assertEqual(lower.count(b"interpolate, dynamic allocation"), 2)
+        # Both escaped results must still own their heap storage. The
+        # native packet result path proves that ownership statically.
+        self.assertEqual(lower.count(b"interpolate using native scalar and byte-span packet"), 2)
+        self.assertEqual(lower.count(b"statically unique result owner"),4)
+        self.assertNotIn(b"stack bytes",lower)
+        asm=self.command("build","--asm","--no-cache").stdout
+        self.assertIn(b"<rt_unique_format_native_parts_plain>",asm)
+        self.assertIn(b"<rt_unique_clone_native_text>",asm)
+        self.assertIn(b"<rt_drop_unique_whole_text>",asm)
 
     def test_element_count_does_not_bound_string_payloads(self):
         self.output("""
