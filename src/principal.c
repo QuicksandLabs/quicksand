@@ -5431,7 +5431,10 @@ static TypeTermId concrete_shape(Inference *s, Type type, Module *scope, Token *
         r->count == r->callable->captures && r->count <= MAX_ARGS) {
         TypeTermId captures[MAX_ARGS];
         for (int j = 0; j < r->count; ++j)
-            captures[j] = concrete_shape(s, r->fields[j].type, scope, site, depth + 1);
+            // A move closure stores its mutable captured state by value,
+            // but invocation borrows that exact field as a native pointer.
+            // Use the same argument representation as concrete call lowering.
+            captures[j] = concrete_shape(s, capture_argument_type(r,j), scope, site, depth + 1);
         // This is an existing checked closure record with a known
         // capture layout and creation context. Preserve that nominal
         // witness; never synthesize it using the caller's current context.

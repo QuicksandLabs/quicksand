@@ -976,6 +976,28 @@ match make(1,5,4) { panic(InvariantFailed e)=>print(e) ok(_)=>assert false }
         rejected=self.command("check","--require-algebraic-result",status=1)
         self.assertIn(b"proof-only clause",rejected.stderr)
 
+    def test_principal_move_closure_call_borrows_stored_mutable_capture(self):
+        source="""
+apply_twice(f,x) { return f(f(x)) }
+run() {
+    let k=5
+    mut acc=0
+    mut add=move (int v) { acc+=v+k; return acc }
+    print(add(1),add(2),acc,apply_twice(add,1),add(0))
+}
+run()
+"""
+        self.source(source)
+        report=self.command("lower","--inference-all","--require-algebraic-result").stdout
+        self.assertIn(b"apply_twice: algebraic result int",report)
+        self.assertEqual(self.command("run","--require-algebraic-result").stdout,b"6 13 0 43 18\n")
+        self.command("build","--no-type-seed")
+        binary=(self.work/"main").read_bytes()
+        self.command("build","--no-cache")
+        self.assertEqual(binary,(self.work/"main").read_bytes())
+        self.source(source.replace("mut add=move", "let add=move"))
+        self.command("check","--require-algebraic-result",status=1)
+
     def test_principal_implicit_receiver_borrow_matches_explicit_address(self):
         source="""
 struct Box {
